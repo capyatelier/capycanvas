@@ -590,6 +590,8 @@ struct ShellBridge {
     pending_close_request: bool,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
+    cursors: ctk::CursorDecision,
+    cursor_device: ctk::CursorDevice,
     modifiers: WidgetKeyModifiers,
     next_press_serial: u32,
     next_press_gen: u64,
@@ -781,10 +783,9 @@ impl ShellBridge {
             ShellCmd::StartMove(grant) => {
                 let _ = self.consume_grant(grant);
             }
-            ShellCmd::SetCursor(icon) => {
-                self.window.cursor = icon;
-                *self.cursor.lock().unwrap() = icon;
-                *self.shared.telemetry.current_cursor.lock().unwrap() = icon;
+            ShellCmd::SetCursor(decision) => {
+                self.cursors = decision;
+                self.apply_cursor();
             }
             ShellCmd::Maximize => {
                 let serial = self.window.maximize();
@@ -868,9 +869,25 @@ impl ShellBridge {
         }
     }
 
+    fn apply_cursor(&mut self) {
+        let icon = self.cursors.for_device(self.cursor_device);
+        self.window.cursor = icon;
+        *self.cursor.lock().unwrap() = icon;
+        *self.shared.telemetry.current_cursor.lock().unwrap() = icon;
+    }
+
     fn handle_event(&mut self, event: HeadlessEvent, time: InputTimestamp) {
         let scale = self.window.scale as f32;
         let now = time.event_ns;
+        let device = match event {
+            HeadlessEvent::PointerMove { .. } | HeadlessEvent::PointerButton { .. } => Some(ctk::CursorDevice::Pointer),
+            HeadlessEvent::Pen { .. } => Some(ctk::CursorDevice::Pen(self.pen_device.id)),
+            _ => None,
+        };
+        if let Some(device) = device.filter(|device| *device != self.cursor_device) {
+            self.cursor_device = device;
+            self.apply_cursor();
+        }
         match event {
             HeadlessEvent::PointerMove { position_logical } => {
                 self.route_input(RouterInput::PointerMove {
@@ -1198,6 +1215,8 @@ fn run_headless_shell(
         pending_close_request: false,
         ime_state,
         cursor,
+        cursors: ctk::CursorDecision::uniform(CursorIcon::Default),
+        cursor_device: ctk::CursorDevice::Pointer,
         modifiers: WidgetKeyModifiers::default(),
         next_press_serial: 0,
         next_press_gen: 0,

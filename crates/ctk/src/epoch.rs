@@ -1,4 +1,6 @@
-use ctk_scene::{CursorIcon, Rect};
+use ctk_scene::Rect;
+
+use crate::pointer::CursorDecision;
 
 use crate::text_edit::ImeCursorState;
 
@@ -134,7 +136,7 @@ impl PopupSurfaceSpec {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DesiredPlatformState {
-    pub cursor: CursorIcon,
+    pub cursor: CursorDecision,
     pub ime: Option<ImeCursorState>,
     pub menu_popup: Option<PopupSurfaceSpec>,
     pub tooltip_popup: Option<PopupSurfaceSpec>,
@@ -143,7 +145,7 @@ pub struct DesiredPlatformState {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlatformDiff {
-    pub cursor: Option<CursorIcon>,
+    pub cursor: Option<CursorDecision>,
     pub ime: Option<Option<ImeCursorState>>,
     pub menu_popup: Option<Option<PopupSurfaceSpec>>,
     pub tooltip_popup: Option<Option<PopupSurfaceSpec>>,
@@ -214,19 +216,19 @@ mod tests {
 
         let mut rec = PlatformReconciler::new();
         let mut desired = DesiredPlatformState {
-            cursor: CursorIcon::Default,
+            cursor: CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             ..Default::default()
         };
         let first = rec.reconcile(&desired);
-        assert_eq!(first.cursor, Some(CursorIcon::Default));
+        assert_eq!(first.cursor, Some(CursorDecision::uniform(ctk_scene::CursorIcon::Default)));
         assert!(first.a11y_changed);
 
         let second = rec.reconcile(&desired);
         assert!(second.is_empty());
 
-        desired.cursor = CursorIcon::Pointer;
+        desired.cursor = CursorDecision::uniform(ctk_scene::CursorIcon::Pointer);
         let third = rec.reconcile(&desired);
-        assert_eq!(third.cursor, Some(CursorIcon::Pointer));
+        assert_eq!(third.cursor, Some(CursorDecision::uniform(ctk_scene::CursorIcon::Pointer)));
         assert!(!third.a11y_changed);
     }
 }

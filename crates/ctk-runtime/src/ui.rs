@@ -276,8 +276,8 @@ pub trait CtkApp: Send + 'static {
         ImeCursorState::default()
     }
 
-    fn desired_cursor(&self) -> CursorIcon {
-        CursorIcon::Default
+    fn cursor_decision(&self) -> ctk::CursorDecision {
+        ctk::CursorDecision::uniform(CursorIcon::Default)
     }
 
     fn next_timer_ns(&self) -> Option<u64> {
@@ -369,7 +369,7 @@ pub enum UiCoalesceKey {
     Snapshot,
     Viewport,
     PointerMove(PointerSource),
-    PointerHover,
+    PointerHover(Option<PointerSource>),
     PopupMotion(PopupSlot, u64),
     Scroll(usize, [u32; 2], u8),
     ScrollSync(ScrollAreaKey),
@@ -389,7 +389,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
             UiMsg::Pointer { phase: PointerPhase::Move, source, .. } => {
                 UiCoalesceKey::PointerMove(*source)
             }
-            UiMsg::PointerHover { .. } => UiCoalesceKey::PointerHover,
+            UiMsg::PointerHover { source, .. } => UiCoalesceKey::PointerHover(*source),
             UiMsg::PopupPointerMotion { slot, generation, .. } => {
                 UiCoalesceKey::PopupMotion(*slot, *generation)
             }
@@ -629,7 +629,7 @@ impl<App: CtkApp> UiLoop<App> {
     fn capture_platform(&mut self, sc: f32) -> Arc<FramePlatform> {
         let next_ime = self.app.ime_state();
         let desired = DesiredPlatformState {
-            cursor: self.app.desired_cursor(),
+            cursor: self.app.cursor_decision(),
             ime: next_ime.enabled.then_some(next_ime),
             menu_popup: self.app.active_popup(PopupSlot::Menu, sc),
             tooltip_popup: self
@@ -659,7 +659,7 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn capture_presented_pointer(&mut self, presented: Arc<FramePlatform>, sc: f32) -> Arc<FramePlatform> {
         let desired = DesiredPlatformState {
-            cursor: self.app.desired_cursor(),
+            cursor: self.app.cursor_decision(),
             tooltip_popup: self.app.active_popup(PopupSlot::Tooltip, sc),
             ..presented.desired.clone()
         };
@@ -1347,9 +1347,15 @@ mod tests {
             },
             UiMsg::PointerHover {
                 position_logical: None,
-                source: None,
+                source: Some(primary),
                 modifiers: KeyModifiers::default(),
                 input_ns: 19,
+            },
+            UiMsg::PointerHover {
+                position_logical: Some([2.0, 2.0]),
+                source: Some(PointerSource::Pen { tool_id: 4 }),
+                modifiers: KeyModifiers::default(),
+                input_ns: 21,
             },
             UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 1, position_logical: [1.0, 1.0] },
             UiMsg::PopupPointerMotion { slot: PopupSlot::Menu, generation: 2, position_logical: [3.0, 3.0] },
@@ -1378,6 +1384,7 @@ mod tests {
                 "pointer Move Touch { id: 2 } [2.0, 0.0] 11 11",
                 "pointer Move Touch { id: 1 } [4.0, 0.0] 12 12",
                 "hover None 20",
+                "hover Some([2.0, 2.0]) 21",
                 "popup Menu 1 [1.0, 1.0]",
                 "popup Menu 2 [3.0, 3.0]",
                 "popup Tooltip 1 [2.0, 2.0]",
@@ -1532,7 +1539,7 @@ mod tests {
                 }
                 ShellCmd::SetImeState(_) => "ime",
                 ShellCmd::SetCursor(icon) => {
-                    self.cursors.lock().unwrap().push(icon);
+                    self.cursors.lock().unwrap().push(icon.idle);
                     "cursor"
                 }
                 _ => "other",
@@ -1821,8 +1828,8 @@ mod tests {
             ImeCursorState { enabled: self.ime_enabled, ..Default::default() }
         }
 
-        fn desired_cursor(&self) -> CursorIcon {
-            self.cursor
+        fn cursor_decision(&self) -> ctk::CursorDecision {
+            ctk::CursorDecision::uniform(self.cursor)
         }
 
         fn next_timer_ns(&self) -> Option<u64> {

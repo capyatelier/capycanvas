@@ -177,11 +177,11 @@ fn input_transparent_panel_preserves_parent_capture_and_command_menu_replaces_it
 fn captured_client_reentry_applies_the_current_native_cursor_without_setcursor() {
     let window = NativeWindow::new("ctk.test.native-cursor-source");
     window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTCLIENT as isize);
-    window.command(ShellCmd::SetCursor(CursorIcon::Hidden));
+    window.command(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Hidden)));
     assert!(window.cursor().is_invalid());
     window.message(WM_LBUTTONDOWN, 1, 20 | (20 << 16));
     window.message(WM_MOUSELEAVE, 0, 0);
-    window.command(ShellCmd::SetCursor(CursorIcon::Text));
+    window.command(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Text)));
     window.message(WM_MOUSEMOVE, 1, 30 | (30 << 16));
     assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap());
     window.message(WM_LBUTTONUP, 0, 30 | (30 << 16));
@@ -347,13 +347,18 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
 #[test]
 fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor() {
     let window = NativeWindow::new("ctk.test.pen-edge-cursor");
+    let pen = Some(ctk::CursorDevice::Pen(7));
     window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTTOP as isize | ((WM_MOUSEMOVE as isize) << 16));
     assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_SIZENS) }.unwrap(), "the top band shows the resize shape");
-    window.command(ShellCmd::SetCursor(CursorIcon::Hidden));
-    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE));
+    window.command(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Hidden)));
+    window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE, pen));
     assert!(window.cursor().is_invalid(), "a client pen hover applies the canvas cursor without WM_SETCURSOR");
-    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERLEAVE));
-    window.command(ShellCmd::SetCursor(CursorIcon::Text));
-    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE));
-    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the pen picks up a cursor requested while it was away");
+    window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERLEAVE, pen));
+    let mut decision = ctk::CursorDecision::uniform(CursorIcon::Hidden);
+    decision.devices[0] = Some((ctk::CursorDevice::Pointer, CursorIcon::Text));
+    window.command(ShellCmd::SetCursor(decision));
+    window.message(WM_MOUSEMOVE, 0, 30 | (30 << 16));
+    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the mouse shows its own decision");
+    window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE, pen));
+    assert!(window.cursor().is_invalid(), "the pen shows its own decision");
 }

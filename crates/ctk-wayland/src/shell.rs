@@ -1814,7 +1814,7 @@ struct ShellState {
     ime_desired: ImeCursorState,
     pending_ime: PendingImeBuffer,
     serials: InputSerials,
-    desired_cursor: CursorIcon,
+    desired_cursor: ctk::CursorDecision,
     pointer_cursor: CursorApplyTracker,
     pointer_cursor_surface: Option<WlSurface>,
     tablet_cursors: HashMap<ObjectId, TabletToolCursor>,
@@ -1869,7 +1869,7 @@ impl ShellState {
         } else {
             self.resize_edge_at(self.router.pointer_logical())
         };
-        let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
+        let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor.for_device(ctk::CursorDevice::Pointer));
         let mut target = WaylandPointerCursorTarget {
             pointer,
             shape_device: self.cursor_shape_device.as_ref(),
@@ -1907,16 +1907,14 @@ impl ShellState {
                 continue;
             }
             let on_popup = tc.surface.popup().is_some();
+            let tool = self.tablet.tools.get(id);
             let resize_edge = if on_popup {
                 None
             } else {
-                self.tablet
-                    .tools
-                    .get(id)
-                    .and_then(|tool| tool.hover_position())
-                    .and_then(|pos| resize_edge_for_layout(&layout, pos))
+                tool.and_then(|tool| tool.hover_position()).and_then(|pos| resize_edge_for_layout(&layout, pos))
             };
-            let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor);
+            let desired = tool.map_or(self.desired_cursor.idle, |tool| self.desired_cursor.for_device(ctk::CursorDevice::Pen(tool.device_id)));
+            let next = resolve_effective_cursor(on_popup, resize_edge, desired);
             let mut target = WaylandTabletCursorTarget {
                 tool: &tc.proxy,
                 shape_device: tc.shape_device.as_ref(),
@@ -2267,8 +2265,8 @@ impl ShellState {
                 self.xdg_toplevel.set_title(title);
                 let _ = conn.flush();
             }
-            ShellCmd::SetCursor(icon) => {
-                self.desired_cursor = icon;
+            ShellCmd::SetCursor(decision) => {
+                self.desired_cursor = decision;
                 self.apply_pointer_cursor(conn);
                 self.apply_tablet_cursors(conn);
             }
@@ -2493,7 +2491,7 @@ fn run_shell(
         ime_desired: ImeCursorState::default(),
         pending_ime: PendingImeBuffer::default(),
         serials: InputSerials::default(),
-        desired_cursor: CursorIcon::Default,
+        desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),
         pointer_cursor: CursorApplyTracker::default(),
         pointer_cursor_surface: None,
         tablet_cursors: HashMap::new(),

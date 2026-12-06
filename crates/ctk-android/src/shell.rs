@@ -323,7 +323,7 @@ impl ShellState {
             match cmd {
                 ShellCmd::OpenPopup(spec) => self.open_popup(spec),
                 ShellCmd::ClosePopup { slot, generation } => self.close_popup(slot, Some(generation), false),
-                ShellCmd::SetCursor(icon) => *self.shared.telemetry.current_cursor.lock().unwrap() = icon,
+                ShellCmd::SetCursor(decision) => *self.shared.telemetry.current_cursor.lock().unwrap() = decision.for_device(ctk::CursorDevice::Pointer),
                 ShellCmd::RequestClose => {
                     self.sync_content_sink();
                     if let Some(sink) = &self.content_sink {

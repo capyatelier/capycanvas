@@ -43,6 +43,32 @@ impl HoverCursors {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CursorDevice { Pointer, Pen(u64) }
+impl CursorDevice {
+    pub const fn of(source: PointerSource) -> Option<Self> {
+        match source {
+            PointerSource::Mouse { .. } => Some(Self::Pointer),
+            PointerSource::Pen { tool_id } => Some(Self::Pen(tool_id)),
+            PointerSource::Touch { .. } => None,
+        }
+    }
+}
+
+pub const CURSOR_DEVICES: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorDecision {
+    pub idle: CursorIcon,
+    pub devices: [Option<(CursorDevice, CursorIcon)>; CURSOR_DEVICES],
+}
+impl CursorDecision {
+    pub const fn uniform(icon: CursorIcon) -> Self { Self { idle: icon, devices: [None; CURSOR_DEVICES] } }
+    pub fn for_device(&self, device: CursorDevice) -> CursorIcon {
+        self.devices.iter().flatten().find(|(known, _)| *known == device).map_or(self.idle, |&(_, icon)| icon)
+    }
+}
+
 pub const fn resolve_cursor(
     os_edge: Option<CursorIcon>,
     capture: Option<CursorIcon>,

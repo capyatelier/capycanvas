@@ -84,7 +84,7 @@ pub use paint::{
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use pointer::{
-    CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
+    CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
 pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, ReorderDrag, ReorderStep};

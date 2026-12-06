@@ -448,6 +448,7 @@ impl WorkspaceHost {
         self.components.set_focus_with_modality(node, true);
     }
     pub fn desired_cursor(&self) -> CursorIcon { self.state.desired_cursor() }
+    pub fn cursor_decision(&self) -> ctk::CursorDecision { self.state.cursor_decision() }
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
         self.state.set_canvas_cursor_hint(cursor)
     }

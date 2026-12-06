@@ -2612,6 +2612,42 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
 }
 
 #[test]
+fn each_pointer_device_keeps_its_own_cursor_decision() {
+    use crate::{CursorDevice, DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
+    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let mut comps = crate::Components::<ToyComponent>::new();
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    let mut hits = crate::OwnedHits::new();
+    hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Text, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let (mouse, pen) = (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 });
+    let (on_chrome, on_canvas) = ([20.0, 20.0], [300.0, 300.0]);
+    shell.set_canvas_cursor_hint(CursorIcon::Hidden);
+    let mut hover = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, pos: Option<[f32; 2]>, source| {
+        let _ = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, false, pos, Some(source),
+            crate::KeyModifiers::default(), &[], 1, 10, &style, |_| None);
+        let decision = shell.cursor_decision();
+        [decision.for_device(CursorDevice::Pointer), decision.for_device(CursorDevice::Pen(3))]
+    };
+    use CursorIcon::{Default, Grab, Hidden, Text};
+    assert_eq!(hover(&mut shell, Some(on_chrome), mouse), [Text, Hidden], "mouse over chrome, pen not seen yet");
+    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Hidden], "the pen draws on the canvas while the mouse rests on chrome");
+    shell.set_canvas_cursor_hint(Grab);
+    assert_eq!(hover(&mut shell, Some(on_canvas), pen), [Text, Grab], "a tool change reaches the device over the canvas only");
+    assert_eq!(hover(&mut shell, Some(on_chrome), pen), [Text, Text], "the pen moves onto chrome");
+    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Grab, Text], "the mouse moves onto the canvas; the pen keeps chrome");
+    assert_eq!(hover(&mut shell, None, pen), [Grab, Grab], "pen proximity out forgets its chrome cursor");
+    let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
+    shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &menu_style, 20);
+    assert_eq!(hover(&mut shell, Some(on_canvas), mouse), [Default, Default], "a grabbing menu owns every device outside it");
+}
+
+#[test]
 fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     use crate::{
         Component, ComponentInput, Components, DefaultClass, DefaultTheme, KeyModifiers,

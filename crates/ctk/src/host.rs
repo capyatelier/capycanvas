@@ -13,7 +13,7 @@ use crate::interaction::InteractionSnapshot;
 use crate::motion::CompositorMotionState;
 use crate::mount::MountId;
 use crate::overlay::stack::{PopupItemSpec, PopupStack};
-use crate::pointer::{SecondaryClickEvent, allows_hover, resolve_cursor};
+use crate::pointer::{CURSOR_DEVICES, CursorDecision, CursorDevice, SecondaryClickEvent, allows_hover, resolve_cursor};
 use crate::style::{MenuStyle, TooltipStyle};
 use crate::text_edit::KeyModifiers;
 use crate::update::{Update, UpdateOp};
@@ -144,6 +144,8 @@ pub struct WindowShell<PK, PM, G, T, O> {
     pub pending_full_redraw: bool,
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
+    cursor_device: Option<CursorDevice>,
+    resting_cursors: Vec<(CursorDevice, Option<CursorIcon>)>,
     capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
     last_tooltip_key: Option<(T, u64)>,
@@ -177,6 +179,8 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             pending_full_redraw: true,
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
+            cursor_device: None,
+            resting_cursors: Vec::new(),
             capture_cursor: None,
             hover_sample: None,
             last_tooltip_key: None,
@@ -223,6 +227,29 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     pub fn desired_cursor(&self) -> CursorIcon {
         let captured = if let Some(CaptureCursor::Fixed(cursor)) = self.capture_cursor { Some(cursor) } else { None };
         resolve_cursor(None, captured, self.hovered_cursor, self.canvas_cursor_hint)
+    }
+
+    pub fn cursor_decision(&self) -> CursorDecision {
+        let grabbed = self.popups.top_menu().is_some_and(|menu| menu.grab);
+        let resting = |hovered| if grabbed { CursorIcon::Default } else { resolve_cursor(None, None, hovered, self.canvas_cursor_hint) };
+        let mut decision = CursorDecision::uniform(resting(None));
+        let active = self.cursor_device.map(|device| (device, self.desired_cursor()));
+        let others = self.resting_cursors.iter().map(|&(device, hovered)| (device, resting(hovered)));
+        for (slot, entry) in decision.devices.iter_mut().zip(active.into_iter().chain(others)) {
+            *slot = Some(entry);
+        }
+        decision
+    }
+
+    fn focus_cursor_device(&mut self, source: Option<PointerSource>) {
+        let Some(device) = source.and_then(CursorDevice::of) else { return };
+        let Some(previous) = self.cursor_device.replace(device).filter(|previous| *previous != device) else { return };
+        self.resting_cursors.retain(|(known, _)| *known != previous);
+        self.resting_cursors.insert(0, (previous, self.hovered_cursor));
+        self.hovered_cursor = self.resting_cursors.iter().position(|(known, _)| *known == device)
+            .and_then(|index| self.resting_cursors.remove(index).1);
+        self.resting_cursors.truncate(CURSOR_DEVICES - 1);
+        self.epochs.bump_cursor();
     }
 
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
@@ -474,8 +501,14 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         T: Clone + PartialEq + Hash,
     {
         let mut out = WindowOutcome::default();
+        let prev_cursor = self.cursor_decision();
+        if let Some(device) = source.and_then(CursorDevice::of).filter(|device| pos.is_none() && self.cursor_device != Some(*device)) {
+            self.resting_cursors.retain(|(known, _)| *known != device);
+            out.cursor_changed = self.cursor_decision() != prev_cursor;
+            return out;
+        }
+        self.focus_cursor_device(source);
         let effective_pos = self.remember_hover(pos, source, modifiers);
-        let prev_cursor = self.desired_cursor();
         let before = components.interaction_snapshot();
         let menu_open = self.popups.top_menu().is_some();
         let pt = effective_pos.filter(|_| !has_active_drag && self.capture_cursor.is_none());
@@ -496,7 +529,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
         self.invalidate_pointer_paint(components, &before, &mut out);
-        out.cursor_changed = self.desired_cursor() != prev_cursor;
+        out.cursor_changed = self.cursor_decision() != prev_cursor;
         let changed = if menu_open || pt.is_none() {
             self.close_tooltip()
         } else if let Some((hit, rect, _)) = next {
@@ -698,7 +731,7 @@ where
             out.popup_changed = true;
             out.a11y_changed = true;
         }
-        shell.desired_cursor()
+        shell.cursor_decision()
     };
     let before = components.interaction_snapshot();
     let (upd, transition) = {
@@ -709,7 +742,7 @@ where
     shell.apply_capture_transition(transition, None, &mut out);
     shell.invalidate_pointer_paint(components, &before, &mut out);
     shell.apply_update(components, upd, &mut out);
-    if shell.desired_cursor() != prev_cursor {
+    if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
     out
@@ -796,6 +829,8 @@ where
     let hit = current.map(|(routed, rect, _)| (routed.clone(), rect));
     let cursor = current.map(|(_, _, cursor)| cursor);
     let shell = state.as_mut();
+    let prev_cursor = shell.cursor_decision();
+    shell.focus_cursor_device(Some(event.source));
     let before_glass = shell.glass.revision();
     let cancelled_hover = shell.remember_pointer_position(&event);
     if down {
@@ -805,11 +840,11 @@ where
         }
         if on_down(components, state, &event, &hit, &mut out) {
             out.glass_changed |= state.as_mut().glass.revision() != before_glass;
+            out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;
         }
     }
     let before = components.interaction_snapshot();
-    let prev_cursor = state.as_mut().desired_cursor();
     let (source, phase) = (event.source, event.phase);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
@@ -831,7 +866,7 @@ where
         components.route_hover(None);
     }
     shell.invalidate_pointer_paint(components, &before, &mut out);
-    if shell.desired_cursor() != prev_cursor {
+    if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
@@ -859,7 +894,7 @@ where
             out.popup_changed = true;
             out.a11y_changed = true;
         }
-        shell.desired_cursor()
+        shell.cursor_decision()
     };
     cancel_active_capture(components, state, now_ns, &mut out, make_ctx);
     let before = components.interaction_snapshot();
@@ -867,7 +902,7 @@ where
     let shell = state.as_mut();
     shell.hover_sample = None;
     shell.set_hovered_cursor(None);
-    if shell.desired_cursor() != prev_cursor {
+    if shell.cursor_decision() != prev_cursor {
         out.cursor_changed = true;
     }
     shell.invalidate_pointer_paint(components, &before, &mut out);

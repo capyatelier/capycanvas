@@ -1327,7 +1327,7 @@ pub enum ShellCmd {
     ShowWindowMenu([f32; 2]),
     SetLogicalSize([u32; 2]),
     SetTitle(String),
-    SetCursor(CursorIcon),
+    SetCursor(ctk::CursorDecision),
     OpenPopup(PopupOpenSpec),
     ClosePopup { slot: PopupSlot, generation: u64 },
     SetImeState(ImeCursorState),

@@ -1290,8 +1290,8 @@ impl CtkApp for CapyCtkApp {
         self.host.ime_state()
     }
 
-    fn desired_cursor(&self) -> CursorIcon {
-        self.host.desired_cursor()
+    fn cursor_decision(&self) -> ctk::CursorDecision {
+        self.host.cursor_decision()
     }
 
     fn next_timer_ns(&self) -> Option<u64> {

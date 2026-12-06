@@ -869,7 +869,8 @@ struct ShellState {
     mouse_buttons_down: u8,
     configure_serial: u32,
     cursors: Win32CursorCache,
-    desired_cursor: CursorIcon,
+    desired_cursor: ctk::CursorDecision,
+    cursor_device: ctk::CursorDevice,
     applied_cursor: Option<CursorIcon>,
     cached_modifiers: KeyModifiers,
     ime_desired: ImeCursorState,
@@ -970,22 +971,25 @@ impl ShellState {
         }
     }
     fn apply_cursor(&mut self) {
+        let icon = self.desired_cursor.for_device(self.cursor_device);
         unsafe {
-            SetCursor(self.cursors.handle(self.desired_cursor));
+            SetCursor(self.cursors.handle(icon));
         }
-        if self.applied_cursor != Some(self.desired_cursor) {
-            self.applied_cursor = Some(self.desired_cursor);
-            *self.shared.telemetry.current_cursor.lock().unwrap() = self.desired_cursor;
+        if self.applied_cursor != Some(icon) {
+            self.applied_cursor = Some(icon);
+            *self.shared.telemetry.current_cursor.lock().unwrap() = icon;
         }
     }
 
     fn mouse_client_input(&mut self) {
         self.pointer_in_client = true;
-        if self.applied_cursor != Some(self.desired_cursor) { self.apply_cursor(); }
+        self.cursor_device = ctk::CursorDevice::Pointer;
+        if self.applied_cursor != Some(self.desired_cursor.for_device(self.cursor_device)) { self.apply_cursor(); }
     }
 
-    fn contact_cursor_input(&mut self, msg: u32) {
+    fn contact_cursor_input(&mut self, msg: u32, device: Option<ctk::CursorDevice>) {
         self.pointer_in_client = msg != WM_POINTERLEAVE;
+        self.cursor_device = device.unwrap_or(self.cursor_device);
         if self.pointer_in_client { self.apply_cursor(); } else { self.applied_cursor = None; }
     }
 
@@ -1312,9 +1316,9 @@ impl ShellState {
                     let wide = to_wide_null(&title);
                     let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(wide.as_ptr())) };
                 }
-                ShellCmd::SetCursor(icon) => {
+                ShellCmd::SetCursor(decision) => {
                     let mut state = cell.borrow_mut();
-                    state.desired_cursor = icon;
+                    state.desired_cursor = decision;
                     if state.pointer_in_client {
                         state.apply_cursor();
                     }
@@ -1379,12 +1383,11 @@ impl ShellState {
         }
         match kind {
             PT_PEN => {
-                self.contact_cursor_input(msg);
                 self.handle_pen_pointer(msg, pointer_id);
                 PointerOutcome::Handled
             }
             PT_TOUCH => {
-                self.contact_cursor_input(msg);
+                self.contact_cursor_input(msg, None);
                 self.handle_touch_pointer(msg, pointer_id);
                 PointerOutcome::Handled
             }
@@ -1411,6 +1414,7 @@ impl ShellState {
         let modifiers = self.cached_modifiers;
         let (device, device_flags) = self.pen_device_for(base.sourceDevice);
         let device_id = device.id;
+        self.contact_cursor_input(msg, Some(ctk::CursorDevice::Pen(device_id)));
         let scale = self.scale.max(0.5) as f32;
         let mut pending: Option<(ContactInput, bool)> = None;
         let mut leave = None;
@@ -2226,7 +2230,8 @@ fn spawn_win32_shell_thread(
                     mouse_buttons_down: 0,
                     configure_serial: 0,
                     cursors,
-                    desired_cursor: CursorIcon::Default,
+                    desired_cursor: ctk::CursorDecision::uniform(CursorIcon::Default),
+                    cursor_device: ctk::CursorDevice::Pointer,
                     applied_cursor: None,
                     cached_modifiers: KeyModifiers::default(),
                     ime_desired: ImeCursorState::default(),

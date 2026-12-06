@@ -708,7 +708,7 @@ impl InputRouter {
                 if self.pointer_surface.take().is_none() {
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: None,
-                        source: None,
+                        source: Some(MOUSE_HOVER),
                         modifiers: KeyModifiers::default(),
                         input_ns: time_ns,
                     });
@@ -789,7 +789,7 @@ impl InputRouter {
                         if self.pointer_over_chrome {
                             self.pointer_over_chrome = false;
                             self.ui_tx.send(ShellUiMsg::PointerHover {
-                                position_logical: None, source: None, modifiers, input_ns: time.event_ns,
+                                position_logical: None, source: Some(MOUSE_HOVER), modifiers, input_ns: time.event_ns,
                             });
                         }
                         emit(RouterAction::ContentPointer {
@@ -1239,7 +1239,7 @@ impl InputRouter {
                     self.pen_over_chrome = false;
                     self.ui_tx.send(ShellUiMsg::PointerHover {
                         position_logical: None,
-                        source: None,
+                        source: Some(PointerSource::Pen { tool_id }),
                         modifiers,
                         input_ns,
                     });
@@ -1306,7 +1306,7 @@ impl InputRouter {
         } else if was_over_chrome {
             self.ui_tx.send(ShellUiMsg::PointerHover {
                 position_logical: None,
-                source: None,
+                source: Some(PointerSource::Pen { tool_id }),
                 modifiers: KeyModifiers::default(),
                 input_ns,
             });
@@ -1691,7 +1691,7 @@ mod tests {
         });
         assert!(matches!(down.as_slice(), [RouterAction::ContentPointer { phase: PointerPhase::Down, .. }]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
-            position_logical: None, source: None, input_ns: 20, ..
+            position_logical: None, source: Some(PointerSource::Mouse { .. }), input_ns: 20, ..
         }));
         for i in 1..=10 {
             let moves = f.send(RouterInput::PointerMove {
@@ -1864,7 +1864,7 @@ mod tests {
             }]
         );
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
-            position_logical: None, source: None, input_ns: 50, ..
+            position_logical: None, source: Some(PointerSource::Mouse { .. }), input_ns: 50, ..
         }));
         let actions = f.send(RouterInput::PointerMove {
             position_logical: [40.0, 40.0],
@@ -1908,7 +1908,7 @@ mod tests {
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::PointerHover {
                 position_logical: None,
-                source: None,
+                source: Some(PointerSource::Mouse { .. }),
                 input_ns: 80,
                 ..
             }

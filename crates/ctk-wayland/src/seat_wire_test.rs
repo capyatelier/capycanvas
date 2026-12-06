@@ -305,7 +305,7 @@ impl ContentEventSink for PenContacts {
 }
 
 #[test]
-fn display_tablet_tool_cursor_follows_the_decision_while_drawing() {
+fn display_tablet_tool_and_resting_mouse_take_their_own_decisions_while_drawing() {
     use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
     let (client, socket) = UnixStream::pair().unwrap();
     let mut server = SeatServer::new(socket);
@@ -319,6 +319,8 @@ fn display_tablet_tool_cursor_follows_the_decision_while_drawing() {
     }
     let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
     let (tablet, tool) = (0xff00_0000, 0xff00_0001);
+    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[290, server.surface, 10 << 8, 10 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
     server.event(manager, zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE, &[tablet]);
     server.event(tablet, zwp_tablet_v2::EVT_NAME_OPCODE, &SeatServer::string("ctk wire display pen"));
     server.event(tablet, zwp_tablet_v2::EVT_DONE_OPCODE, &[]);
@@ -334,9 +336,17 @@ fn display_tablet_tool_cursor_follows_the_decision_while_drawing() {
     let contacts: Vec<_> = pen_rx.try_iter().collect();
     assert_eq!(contacts.last().map(|(phase, _)| *phase), Some(PenPhase::Down));
     assert!(contacts.iter().all(|(_, flags)| !flags.contains(content_input::SampleFlags::INDIRECT_POINTER)), "a display tablet is a screen pointer");
-    ready.shell.send(ShellCmd::SetCursor(CursorIcon::Hidden));
-    assert_eq!(server.wait_request(tool, zwp_tablet_tool_v2::REQ_SET_CURSOR_OPCODE), [300, 0, 0, 0],
-        "the drawing tool hides its own cursor with its proximity serial");
+    let mut decision = ctk::CursorDecision::uniform(CursorIcon::Hidden);
+    decision.devices[0] = Some((ctk::CursorDevice::Pointer, CursorIcon::Default));
+    ready.shell.send(ShellCmd::SetCursor(decision));
+    let pointer = server.devices[0];
+    let before_tool = std::iter::from_fn(|| Some(server.request()))
+        .take_while(|(object, opcode, _)| (*object, *opcode) != (tool, zwp_tablet_tool_v2::REQ_SET_CURSOR_OPCODE))
+        .filter(|(object, _, _)| *object == pointer).count();
+    assert_eq!(before_tool, 0, "the mouse resting on chrome keeps its own cursor while the pen hides");
+    ready.shell.send(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Hidden)));
+    assert_eq!(server.wait_request(pointer, wl_pointer::REQ_SET_CURSOR_OPCODE), [290, 0, 0, 0],
+        "the mouse follows its own decision with its enter serial");
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }

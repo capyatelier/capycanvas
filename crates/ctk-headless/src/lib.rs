@@ -279,10 +279,10 @@ mod tests {
         let (ready, controller, ui_rx, thread) = spawn_test_shell(shared);
 
         assert_eq!(controller.cursor(), CursorIcon::Default);
-        ready.shell.send(ShellCmd::SetCursor(CursorIcon::ZoomIn));
+        ready.shell.send(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::ZoomIn)));
         controller.sync_shell();
         assert_eq!(controller.cursor(), CursorIcon::ZoomIn);
-        ready.shell.send(ShellCmd::SetCursor(CursorIcon::Hidden));
+        ready.shell.send(ShellCmd::SetCursor(ctk::CursorDecision::uniform(CursorIcon::Hidden)));
         controller.sync_shell();
         assert_eq!(controller.cursor(), CursorIcon::Hidden);
 
