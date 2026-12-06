@@ -2172,6 +2172,17 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
 }
 
 #[test]
+fn test_1_a_held_frame_defers_document_work_but_not_the_commits_and_wakes_it_waits_on() {
+    for command in [Command::Stop, Command::CanvasTransition(Default::default()), Command::Hidden(true), Command::Wake,
+        Command::CanvasFrameOffered, Command::PreparationReady, Command::ReleaseChrome(1), Command::ReleaseCanvasEpoch { geometry: 3, chrome: 0 }] {
+        assert!(!command.waits_behind_a_held_frame());
+    }
+    for command in [Command::FinishStartupCatalog, Command::RetireStrokeSources, Command::DisplayRate(60)] {
+        assert!(command.waits_behind_a_held_frame());
+    }
+}
+
+#[test]
 fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.present_ms.store(300, Ordering::Release);

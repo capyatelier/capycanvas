@@ -6,3 +6,4 @@ pub mod protocol;
 pub mod remote_input;
 pub mod resize;
 pub mod timing;
+pub mod wait;

@@ -887,6 +887,10 @@ enum Command {
 }
 impl Command {
     fn ready_after_frames(&self, pending: bool) -> bool { !pending || !matches!(self, Self::LaunchFrame(Some(_))) }
+    fn waits_behind_a_held_frame(&self) -> bool {
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::CanvasFrameOffered
+            | Self::PreparationReady | Self::ReleaseChrome(_) | Self::ReleaseCanvasEpoch { .. })
+    }
     fn take_presentation(&mut self) -> Option<Presentation> {
         match self {
             Self::Frame(_, presentation) | Self::Present(presentation) => presentation.take(),
@@ -2739,15 +2743,7 @@ impl Worker {
                 let _ = reply.send((pending_frames.len(), missing));
                 continue;
             }
-            if context_capture.is_some() {
-                match command {
-                    Command::Stop => break,
-                    Command::Park(reply) => { park = Some(reply); break; },
-                    command => deferred.push_back(command),
-                }
-                continue;
-            }
-            if self.initial_completion.is_some() && !matches!(command, Command::Stop | Command::Park(_) | Command::CanvasTransition(_) | Command::Hidden(_) | Command::Wake | Command::CanvasFrameOffered | Command::PreparationReady | Command::ReleaseChrome(_) | Command::ReleaseCanvasEpoch { .. }) {
+            if (context_capture.is_some() || self.initial_completion.is_some()) && command.waits_behind_a_held_frame() {
                 deferred.push_back(command);
                 continue;
             }

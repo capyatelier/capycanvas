@@ -14,18 +14,8 @@ use layer_ui_driver::protocol::{DriverInput, JourneySession};
 use ctk_headless::{
     HeadlessEvent, ImeEvent, KEYSYM_ESCAPE, KeyEvent, KeyModifiers, PopupSlot, PresentationMode,
 };
-use std::time::{Duration, Instant};
-
-fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if cond() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    cond()
-}
+use layer_ui_driver::wait::wait_until;
+use std::time::Duration;
 
 fn rect_center(rect: [f32; 4]) -> [f32; 2] {
     [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
@@ -2459,15 +2449,17 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
         })
         .expect("dispatch AutoSelect");
 
-    let start = Instant::now();
-    let after = loop {
+    let mut after = None;
+    let mut sample = |done: fn(&layer_ui_owner::owner_state::OwnerQuery) -> bool| {
         let query = headless.app().query_owner().unwrap();
-        let quiet = query.frames_idle && !query.compiling_shaders && !query.pending_document_edits;
-        if query.region_cache_prepared || quiet && start.elapsed() >= Duration::from_secs(10) {
-            break query;
-        }
-        std::thread::sleep(Duration::from_millis(2));
+        let finished = done(&query);
+        after = Some(query);
+        finished
     };
+    wait_until(Duration::from_secs(10), || sample(|query| query.region_cache_prepared));
+    wait_until(Duration::from_secs(60), || sample(|query| query.region_cache_prepared
+        || query.frames_idle && !query.compiling_shaders && !query.pending_document_edits));
+    let after = after.unwrap();
     headless.close();
     assert!(
         after.region_cache_prepared,
@@ -2834,20 +2826,19 @@ fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
 fn quiesce(headless: &HeadlessApp) -> layer_ui_owner::owner_state::OwnerQuery {
     let app = headless.app();
     let gate = &app.shared.canvas_geometry;
-    let deadline = Instant::now() + Duration::from_secs(30);
     let mut previous = None;
     loop {
         headless.sync_shell();
         app.query_owner().expect("owner query");
         app.sync_ui();
-        let query = loop {
+        let mut drawn = None;
+        assert!(wait_until(Duration::from_secs(30), || {
             let query = app.query_owner().expect("owner query");
-            if query.frames_drawn && gate.offered_chrome().is_none() {
-                break query;
-            }
-            assert!(Instant::now() < deadline, "the canvas or the window never finished its frame");
-            std::thread::yield_now();
-        };
+            let finished = query.frames_drawn && gate.offered_chrome().is_none();
+            drawn = Some(query);
+            finished
+        }), "the canvas or the window never finished its frame");
+        let query = drawn.unwrap();
         let state = (query.frames_rendered, query.camera_revision, gate.requested(), gate.can_parent_commit(),
             headless.canvas().presents(), headless.presentation().main_presents(), app.ui_presents());
         if previous == Some(state) {
@@ -2905,11 +2896,8 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     for _ in 0..3 {
         vblank = refresh(&headless, vblank).0;
     }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while stats.lock().unwrap().camera_views.len() < headless.canvas().presents() as usize {
-        assert!(Instant::now() < deadline, "canvas feedback never arrived");
-        std::thread::yield_now();
-    }
+    assert!(wait_until(Duration::from_secs(30), || stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize),
+        "canvas feedback never arrived");
     let (views, chromes): (Vec<[f32; 6]>, Vec<u64>) = {
         let stats = stats.lock().unwrap();
         (stats.camera_views.iter().map(|view| view.1).collect(), stats.camera_publications.iter().map(|publication| publication.1).collect())
