@@ -441,8 +441,7 @@ pub(crate) fn update_snapshot(
     let drafted = state.dialogs.sync(dialog.map_or((0, 0), |dialog| (dialog.page_key(single_pane), dialog.depth(single_pane))), values, components.focused_node(), CAPY_METRICS.typography.body.size);
     if let Some(node) = drafted.and_then(|item| crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
         item, target: layer_ui_kit::components::form::FormTarget::Field }).node()) {
-        components.set_focus(Some(node));
-        components.focus_mut().set_focused_takes_text(true);
+        components.focus_when_mounted(node);
     }
     state.dialogs.acknowledge(next.acked_action_seq);
     crate::brush_settings::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);

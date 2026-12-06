@@ -13292,3 +13292,78 @@ fn p9_bare_search_fields_are_named_by_their_placeholder() {
     let name = dialog.view().shortcut_copy.search_actions.clone();
     assert_eq!(dialog.node(dialog_node(D::PickerSearch, T::Field)).label(), Some(name.as_ref()));
 }
+
+#[test]
+fn p10_profile_manager_stacks_over_preferences() {
+    use layer_ui::{saved_profiles::SavedProfileAction, SettingsPage};
+    use layer_ui_kit::components::header::ids::page_dialog_node;
+    let mut dialog = PrefsDialog::open(SettingsPage::Color);
+    dialog.session.dispatch(UiAction::SavedProfile { action: SavedProfileAction::Manage }).unwrap();
+    dialog.publish(crate::UiEventOutcome::default());
+    let tree = dialog.host.build_accessibility_tree();
+    let label = |layer| tree.nodes.iter().find(|(id, _)| *id == page_dialog_node(layer)).and_then(|(_, node)| node.label().map(str::to_owned));
+    assert_eq!(label(0).as_deref(), Some(dialog.view().title.as_str()), "Preferences stays open beneath");
+    assert_eq!(label(1).as_deref(), Some(&*dialog.snap.profile_manager.as_ref().unwrap().title), "the manager is the top dialog");
+    let closed = key(&mut dialog.host, ctk::text_edit::KEYSYM_ESCAPE, "", dialog.t + 1);
+    dialog.publish(closed);
+    assert!(dialog.snap.profile_manager.is_none() && dialog.snap.preferences.is_some());
+}
+
+#[test]
+fn p12_the_whole_preference_row_toggles_and_offers_reset() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceAction, PreferenceId, PreferenceKind, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Color);
+    let switch = dialog.node(dialog_node(D::Preference(PreferenceId::PassThroughGroups), T::Activate)).bounds().unwrap();
+    let label = [(switch.x0 - 300.0) as f32, ((switch.y0 + switch.y1) * 0.5) as f32];
+    let down = dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, label, [1200.0, 900.0], dialog.t + 1);
+    let mut actions: Vec<_> = down.into_ui_actions().collect();
+    actions.extend(dialog.host.pointer_event(ContactPhase::Up, PointerButton::Primary, label, [1200.0, 900.0], dialog.t + 2).into_ui_actions());
+    for action in actions { dialog.session.dispatch(action).unwrap(); }
+    dialog.publish(crate::UiEventOutcome::default());
+    assert!(matches!(dialog.row(PreferenceId::PassThroughGroups).kind, PreferenceKind::Switch { active: true }), "clicking the row label toggles like GTK's SwitchRow");
+    dialog.click(dialog_node(D::Pages, T::Option(0)));
+    let chip = dialog.node(dialog_node(D::Preference(PreferenceId::DarkBase), T::Option(0))).bounds().unwrap();
+    let label = [(chip.x0 - 300.0) as f32, ((chip.y0 + chip.y1) * 0.5) as f32];
+    assert!(dialog.host.secondary_click(label, dialog.t + 3).popup_changed, "the row label opens the context menu");
+    let reset = UiAction::Preferences { action: PreferenceAction::Reset { id: PreferenceId::DarkBase } };
+    assert!(dialog.host.active_menu_popup().unwrap().items.iter().any(|i| i.action.as_ref() == Some(&reset)));
+}
+
+#[test]
+fn p13_the_custom_hex_entry_opens_focused_with_its_text_selected() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let item = D::Preference(PreferenceId::LightBase);
+    let layer_ui::PreferenceKind::Swatches { swatches, .. } = dialog.row(PreferenceId::LightBase).kind else { unreachable!() };
+    dialog.click(dialog_node(item, T::Option(swatches.iter().position(|s| s.custom).unwrap())));
+    assert_eq!(dialog.host.focused_a11y_node(), Some(dialog_node(item, T::Field)), "the entry takes focus");
+    for ch in "#a0b0c0".chars() {
+        let out = key(&mut dialog.host, ch as u32, &ch.to_string(), dialog.t + 1);
+        dialog.publish(out);
+    }
+    let out = key(&mut dialog.host, ctk::text_edit::KEYSYM_RETURN, "", dialog.t + 1);
+    dialog.publish(out);
+    assert_eq!(dialog.saved().light_base.to_string(), "#a0b0c0", "typing replaces the selected text");
+}
+
+#[test]
+fn shortcuts_search_escape_clears_its_own_query_before_closing() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::SettingsPage;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Shortcuts);
+    dialog.click(dialog_node(D::ShortcutSearch, T::Field));
+    for ch in "undo".chars() {
+        let out = key(&mut dialog.host, ch as u32, &ch.to_string(), dialog.t + 1);
+        dialog.publish(out);
+    }
+    assert_eq!(dialog.view().shortcut_query, "undo");
+    let out = key(&mut dialog.host, ctk::text_edit::KEYSYM_ESCAPE, "", dialog.t + 1);
+    dialog.publish(out);
+    assert!(dialog.session.state().settings_open, "Escape first clears the shortcut search, like GTK");
+    assert_eq!(dialog.view().shortcut_query, "");
+}

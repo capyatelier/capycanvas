@@ -153,8 +153,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
     let (back, cancel, apply) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY));
-    let dialog = frame.snapshot.and_then(OpenDialog::of);
-    let pages = dialog.as_ref().map_or_else(Vec::new, |dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar));
+    let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar)).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));

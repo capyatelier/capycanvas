@@ -763,6 +763,7 @@ pub struct PreferencesView {
     /// Changes when typing outside an editor should reveal and focus search.
     pub search_focus: u64,
     pub search_results: Vec<PreferenceSearchResult>,
+    pub custom_swatch: Option<PreferenceId>,
     pub shortcut_query: String,
     pub shortcut_editor: Option<ShortcutEditor>,
     pub modifier_editor: Option<ModifierKeyEditor>,
@@ -1921,6 +1922,7 @@ impl PreferencesState {
             searching: self.searching && (platform != Platform::Android || !query.is_empty()),
             search_focus: self.search_focus,
             search_results,
+            custom_swatch: self.custom_swatch,
             shortcut_query: self.shortcut_query.clone(),
             shortcut_editor,
             modifier_editor,

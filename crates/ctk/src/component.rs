@@ -283,6 +283,7 @@ pub struct Components<C: Component> {
     focus: FocusManager,
     focus_owners: HashMap<NodeId, (C::Key, C::Key)>,
     fallback_focus: Option<NodeId>,
+    mounted_focus: Option<NodeId>,
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
     gestures: Option<gestures::MountedContacts<C>>,
@@ -302,7 +303,7 @@ impl<C: Component> Components<C> {
         Self {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
-            focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
+            focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
@@ -488,6 +489,8 @@ impl<C: Component> Components<C> {
             self.interaction.bump(e);
         }
     }
+
+    pub fn focus_when_mounted(&mut self, node: NodeId) { self.mounted_focus = Some(node); }
 
     fn update_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
         let prev = self.focus.focused();
@@ -801,6 +804,12 @@ impl<C: Component> Components<C> {
             }
             self.bump_focus_owners(before_modal);
             self.bump_focus_owners(self.focus.focused());
+        }
+        if let Some(node) = self.mounted_focus.take_if(|node| self.focus.contains_entry(*node)) {
+            let modality = self.focus.modality();
+            self.update_focus(Some(node), modality);
+            let takes_text = self.focus.focused_entry().is_some_and(|entry| entry.takes_text);
+            self.focus.set_focused_takes_text(takes_text);
         }
         if self.focus.reconcile_mounts(&self.mounts) {
             if let Some(ref r) = prev_render { self.interaction.bump(r); }

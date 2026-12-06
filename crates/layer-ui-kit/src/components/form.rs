@@ -21,7 +21,7 @@ use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset, Row }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -754,6 +754,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         binding: &mut FormBinding<'_, O, I>,
     ) {
         let pad = if m.boxed { m.f.row_pad[0] } else { 0.0 };
+        if m.boxed && row.enabled { ctx.hit(area, (binding.bind)(FormPart { item: row.id, target: FormTarget::Row }).0); }
         let inner = Rect::new(area.x + pad, area.y, area.width - pad * 2.0, area.height);
         let stacked = m.stacked(&row.control);
         let control_width = if stacked { inner.width } else { self.control_width(ctx, theme, m, row, inner.width) };

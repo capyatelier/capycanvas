@@ -118,23 +118,32 @@ pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, D
 }
 
 impl<'a> OpenDialog<'a> {
-    pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
-        snap.profile_manager.as_deref().map(Self::ProfileManager)
-            .or_else(|| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))))
-            .or_else(|| snap.palette_prompt.as_deref().map(Self::PalettePrompt))
-            .or_else(|| snap.paper_picker.as_deref().map(Self::PaperPicker))
-            .or_else(|| snap.document.new_drawing.as_ref().map(Self::NewDrawing)).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
-            .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
-            .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
-            .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
-            .or_else(|| snap.export_dialog.as_deref().map(Self::Export))
-            .or_else(|| snap.document_properties.as_deref().map(Self::Properties))
-            .or_else(|| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace))
-            .or_else(|| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine))
-            .or_else(|| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation))
-            .or_else(|| snap.import_prompt.as_deref().map(Self::ImportPrompt))
-            .or_else(|| snap.source_dialog.as_deref().map(Self::Source))
-            .or_else(|| snap.color_change_dialog.as_deref().map(Self::ColorChange))
+    pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).next() }
+
+    pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
+
+    fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 18] = [
+            |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
+            |snap| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
+            |snap| snap.palette_prompt.as_deref().map(Self::PalettePrompt),
+            |snap| snap.paper_picker.as_deref().map(Self::PaperPicker),
+            |snap| snap.document.new_drawing.as_ref().map(Self::NewDrawing),
+            |snap| snap.preferences.as_ref().as_ref().map(Self::Preferences),
+            |snap| snap.tool_picker.as_deref().map(Self::ToolPicker),
+            |snap| snap.toolbar_manager.as_deref().map(Self::ToolbarManager),
+            |snap| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize),
+            |snap| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize),
+            |snap| snap.export_dialog.as_deref().map(Self::Export),
+            |snap| snap.document_properties.as_deref().map(Self::Properties),
+            |snap| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace),
+            |snap| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine),
+            |snap| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation),
+            |snap| snap.import_prompt.as_deref().map(Self::ImportPrompt),
+            |snap| snap.source_dialog.as_deref().map(Self::Source),
+            |snap| snap.color_change_dialog.as_deref().map(Self::ColorChange),
+        ];
+        open.into_iter().filter_map(move |open| open(snap))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool { self.depth(single_pane) > 0 }
@@ -202,7 +211,8 @@ impl<'a> OpenDialog<'a> {
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible && control.kind != NumericKind::Slider =>
                             Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
-                        PreferenceKind::Swatches { custom, editing: true, .. } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Text(custom))),
+                        PreferenceKind::Swatches { custom, editing: true, .. } if row.visible =>
+                            Some((DialogItem::Preference(row.id), if view.custom_swatch == Some(row.id) { FormValue::Draft(custom) } else { FormValue::Text(custom) })),
                         _ => None,
                     })).collect(),
             Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
@@ -246,7 +256,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
         let search_item = match self {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
-            Self::Preferences(_) => Some(DialogItem::Search),
+            Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::PaperPicker(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
@@ -259,7 +269,11 @@ impl<'a> OpenDialog<'a> {
         match (self, escape) {
             (Self::NewDrawing(_), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
             (Self::NewDrawing(_), _) => Some(new_drawing(NewDrawingAction::Back)),
-            (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(PreferenceAction::Search { query: String::new() })),
+            (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(match search_item {
+                Some(DialogItem::ShortcutSearch) => PreferenceAction::SearchShortcuts { query: String::new() },
+                Some(DialogItem::PickerSearch) => PreferenceAction::SearchActionPicker { query: String::new() },
+                _ => PreferenceAction::Search { query: String::new() },
+            })),
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
             (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
@@ -397,7 +411,7 @@ impl<'a> OpenDialog<'a> {
                 let edit = |value| Some(Activation::Action(preference(PreferenceAction::Edit { id, value })));
                 match (&row.kind, target) {
                     (PreferenceKind::Switch { active }, _) => edit(PreferenceValue::Bool(!active)),
-                    (PreferenceKind::Choice { options, selected, .. }, T::Activate) => Some(menu(&row.title,
+                    (PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. }, T::Activate | T::Row) => Some(menu(&row.title,
                         options.iter().enumerate().map(|(index, label)| (index as u32, label.clone(), true)), *selected,
                         |choice| preference(PreferenceAction::Edit { id, value: PreferenceValue::Choice(choice) }))),
                     (PreferenceKind::Choice { .. }, T::Option(index)) => edit(PreferenceValue::Choice(index as u32)),
