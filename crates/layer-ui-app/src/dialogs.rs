@@ -162,7 +162,7 @@ impl<'a> OpenDialog<'a> {
                 view.page_requested).subpage) + u8::from(shortcuts::back(view).is_some()),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
-            Self::Export(export) => match export.view.page { ExportDialogPage::Root => 0, ExportDialogPage::SavePreset => 2, _ => 1 },
+            Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
             Self::PaperPicker(view) => u8::from(view.rename.is_some()),
@@ -364,6 +364,9 @@ impl<'a> OpenDialog<'a> {
         match (self, part.item, part.target) {
             (Self::Workspace(view), D::Header(header), _) => workspace::header(view, header).map(Activation::Action),
             (Self::Workspace(view), _, _) => workspace::activate(view, part, single_pane, fields),
+            (Self::Export(export), D::PromptHeader(DialogHeaderAction::Primary), _) =>
+                export.view.name_valid.then(|| Activation::Action(export_action(export, ExportDialogAction::SavePreset))),
+            (Self::Export(export), D::PromptHeader(_), _) => Some(Activation::Action(export_action(export, ExportDialogAction::PresetCancel))),
             (_, D::Header(header), _) => self.header(header, single_pane).map(Activation::Action),
             (Self::NewDrawing(view), item, target) => {
                 let setup = &view.setup;
@@ -677,7 +680,7 @@ impl<'a> OpenDialog<'a> {
             }
         };
         let mut header = intent.header(self.subpage(single_pane));
-        if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = Some(DialogHeaderAction::Close); }
+        if let Self::Export(export) = self && export.view.page != ExportDialogPage::Root { header.end = Some(DialogHeaderAction::Close); }
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
@@ -741,7 +744,11 @@ impl<'a> OpenDialog<'a> {
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
     ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
-        let prompt = match self { Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar), _ => None };
+        let prompt = match self {
+            Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar),
+            Self::Export(export) => export_preset_prompt(export, fields, presentation, pool, shows_scrollbar),
+            _ => None,
+        };
         self.page(fields, labels, presentation, pool, shows_scrollbar).into_iter().chain(prompt).collect()
     }
 
@@ -1020,7 +1027,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             shown(view.show_conversion, FormBlock::Heading(&copy.conversion)),
             shown(view.show_conversion, row(D::ExportIntent, &copy.intent, FormControl::MenuBelow(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
         ]),
-        ExportDialogPage::Presets => {
+        ExportDialogPage::Presets | ExportDialogPage::SavePreset => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
             let shown_operations = [view.preset_save, view.preset_update, view.preset_remove, view.preset_reset];
             let operations = view.preset_labels.iter().zip(shown_operations).enumerate().filter(|(_, (_, shown))| *shown)
@@ -1029,12 +1036,30 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::MenuBelow(preset))), note(view.preset_status.as_deref())]
                 .into_iter().chain(operations).collect())
         }
-        ExportDialogPage::SavePreset => (&copy.save_preset_title, vec![
-            Some(row(D::ExportPresetName, &copy.preset_name, FormControl::Field { field: fields.field(D::ExportPresetName), placeholder: "", unit: "", steps: false })),
-            note(view.preset_status.as_deref()),
-        ]),
     };
     (title, Form { blocks: blocks.into_iter().flatten().collect() })
+}
+
+fn export_preset_prompt<'a>(
+    export: &'a ExportDialogPublished, fields: &'a FormHost<DialogItem>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
+    let (view, copy) = (&export.view, &export.view.copy);
+    if view.page != ExportDialogPage::SavePreset { return None; }
+    let button = |action, label, enabled, class| PageButton { item: FormPart { item: DialogItem::PromptHeader(action), target: FormTarget::Activate }, label, icon: None,
+        kind: PageButtonKind::Text, class, enabled };
+    let form = Form { blocks: [Some(FormBlock::Row(FormRow { id: DialogItem::ExportPresetName, label: "", description: "",
+        control: FormControl::Field { field: fields.field(DialogItem::ExportPresetName), placeholder: &copy.preset_name, unit: "", steps: false }, enabled: true })),
+        view.preset_status.as_deref().filter(|status| !status.is_empty()).map(FormBlock::Error)].into_iter().flatten().collect() };
+    let layer = layer_ui_kit::components::header::ids::page_dialog_node(1);
+    Some(PageDialog {
+        name: &copy.save_preset_title, title: &copy.save_preset_title, intent: copy.preset_dialog, natural: [0.0; 2], height: PageHeight::Natural, presentation,
+        start: Some(button(DialogHeaderAction::Cancel, &copy.common.cancel, true, CapyButton::Standard)),
+        end: Some(button(DialogHeaderAction::Primary, &copy.common.save, view.name_valid, CapyButton::Accent)),
+        footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::PresetPrompt.key()), slider_key: PropertyTarget::FormSlider,
+        shows_scrollbar, page: ctk::DialogPage { key: ctk::hash_key(("export-preset", export.id)), direction: std::cmp::Ordering::Equal,
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+    })
 }
 
 fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {

@@ -11880,6 +11880,40 @@ fn canvas_size_alert_anchors_and_applies_the_pending_width_and_image_size_cancel
 }
 
 #[test]
+fn ex_8_export_save_preset_is_an_alert_over_the_presets_page_and_enter_saves() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportDialogPresetOperation, ExportFormat, ExportPresets};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let source = session.capture_project_export(id).unwrap();
+    let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
+    session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+    for action in [ExportDialogAction::Navigate { page: ExportDialogPage::Presets }, ExportDialogAction::BeginPreset { operation: ExportDialogPresetOperation::Save }] {
+        session.dispatch(UiAction::ExportDialog { id, action }).unwrap();
+    }
+    assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::SavePreset);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let tree = host.build_accessibility_tree();
+    let shown = |node| tree.nodes.iter().any(|(id, n)| *id == node && n.bounds().is_some());
+    assert!(shown(dialog_node(D::ExportPreset, T::Activate)), "the presets page stays under the alert");
+    assert!(tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::AlertDialog), "the name is asked in an alert");
+    let name = dialog_node(D::ExportPresetName, T::Field);
+    let typed = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Web".into())), 1_000_000);
+    publish_dialog(&mut host, &mut session, typed, &mut snap, 2_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 3_000_000);
+    assert!(entered.ui_actions().any(|a| *a == UiAction::ExportDialog { id, action: ExportDialogAction::SavePreset }), "Enter saves the named preset");
+    let cancel = node_center(&mut host, dialog_node(D::PromptHeader(DialogHeaderAction::Cancel), T::Activate));
+    let cancelled = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, [1200.0, 900.0], 4_000_000);
+    assert!(cancelled.ui_actions().any(|a| *a == UiAction::ExportDialog { id, action: ExportDialogAction::PresetCancel }));
+}
+
+#[test]
 fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_confirmed_request() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{DialogHeaderAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportFormat, ExportPresets, ExportSize};
