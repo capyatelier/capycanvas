@@ -219,7 +219,13 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
             let named = self.root.saved_names("", packed, packed, false)?;
             return self.offer(checkpoints(packed)?.into_iter().filter(|drawing| !named.contains(drawing)).collect(), None);
         }
-        for folder in set_aside_folders(packed.parent().ok_or("Saved sessions have no folder")?, layout) {
+        let outside = packed.parent().ok_or("Saved sessions have no folder")?;
+        for (folder, lists) in released_set_asides(packed, layout) {
+            let Ok(Some(_owner)) = (self.claim)(&folder.join(layout.lock)) else { continue };
+            if lists.is_empty() { self.offer(checkpoints(&folder)?, Some(&folder))?; }
+            for list in &lists { set_aside_window(&folder, list, outside, &BTreeSet::new())?; }
+        }
+        for folder in set_aside_folders(outside, layout) {
             self.offer(checkpoints(&folder)?, Some(&folder))?;
         }
         Ok(())
@@ -300,6 +306,19 @@ fn checkpoints(folder: &Path) -> Result<Vec<String>, String> {
     Ok(drawings)
 }
 
+fn set_aside_name(path: &Path) -> bool {
+    path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE) && !name.ends_with(".lock"))
+}
+
+fn released_set_asides(packed: &Path, layout: &SessionLayout) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    std::fs::read_dir(packed).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| path.is_dir()).filter_map(|folder| {
+        if set_aside_name(&folder) { return Some((folder, Vec::new())); }
+        let lists = std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|entry| entry.path())
+            .filter(|path| path.is_file() && set_aside_name(path)).collect::<Vec<_>>();
+        (!lists.is_empty() && !folder.join(layout.manifest).exists()).then_some((folder, lists))
+    }).collect()
+}
+
 fn set_aside_folders(folder: &Path, layout: &SessionLayout) -> Vec<PathBuf> {
     std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
         .filter(|path| path.is_dir() && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE))
@@ -368,10 +387,9 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
     fn set_aside_lists(&self) -> Vec<Notice> {
         let NativeRoot { packed, layout, .. } = &*self.root;
         let Some(folder) = (if layout.per_window { packed.parent() } else { Some(packed.as_path()) }) else { return Vec::new() };
-        let named = |path: &Path| path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE) && !name.ends_with(".lock"));
-        let released = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| !layout.per_window && named(path) && path.is_file());
+        let released = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| !layout.per_window && set_aside_name(path) && path.is_file());
         let mut lists = set_aside_folders(folder, layout).into_iter()
-            .flat_map(|aside| std::fs::read_dir(aside).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| named(path) && path.is_file()))
+            .flat_map(|aside| std::fs::read_dir(aside).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| set_aside_name(path) && path.is_file()))
             .chain(released)
             .map(|path| Notice { error: SessionManifest::read(&path).err().map(|error| error.to_string()).unwrap_or_default(), path })
             .collect::<Vec<_>>();
