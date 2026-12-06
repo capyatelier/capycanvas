@@ -657,11 +657,7 @@ mod tests {
     fn interaction_handles_drag_double_click_right_click_capabilities_and_button_cancel() {
         use crate::update::PressAuthority;
         let grant = |serial| {
-            PressGrant::from_native_boundary(PressAuthority::Headless {
-                contact_id: 1,
-                press_gen: u64::from(serial),
-                serial,
-            })
+            PressGrant::from_native_boundary(PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial))
         };
         let mut chrome = WindowChromeInteraction::new();
 

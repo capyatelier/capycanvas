@@ -112,7 +112,7 @@ pub use tree::{
     PodDamageTracker, StableTransformPool, WidgetId,
     hash_key,
 };
-pub use update::{OutcomeOp, PressAuthority, PressGrant, Update, UpdateOp};
+pub use update::{NativeSerial, OutcomeOp, PressAuthority, PressGrant, Update, UpdateOp};
 pub use widget::number_field::{
     NumberFieldPolicy, NumericControlAction, NumericControlsState, NumericControlsUpdate,
     NumericDialBegin, NumericFieldBegin, NumericRangeBegin,

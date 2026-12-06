@@ -4380,11 +4380,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         })
         .expect("empty header drag point");
     let grant = |serial| {
-        ctk::PressGrant::from_native_boundary(ctk::PressAuthority::Headless {
-            contact_id: 1,
-            press_gen: u64::from(serial),
-            serial,
-        })
+        ctk::PressGrant::from_native_boundary(ctk::PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial))
     };
     let no_grant_down =
         host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 5_000_000);

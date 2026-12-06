@@ -328,7 +328,7 @@ mod tests {
         (host, snap)
     }
     fn grant(serial: u32) -> PressGrant {
-        PressGrant::from_native_boundary(PressAuthority::Headless { contact_id: 1, press_gen: u64::from(serial), serial })
+        PressGrant::from_native_boundary(PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial))
     }
 
     #[test]

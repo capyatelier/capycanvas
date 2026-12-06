@@ -4,10 +4,26 @@ use crate::dispatch::{CaptureAction, Effect};
 use crate::window_chrome::WindowCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PressAuthority {
-    Wayland { seat_id: u32, contact_id: u64, press_gen: u64, serial: u32 },
-    Win32 { contact_id: u64, press_gen: u64 },
-    Headless { contact_id: u64, press_gen: u64, serial: u32 },
+pub struct NativeSerial {
+    pub seat_id: u32,
+    pub serial: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressAuthority {
+    pub contact_id: u64,
+    pub press_gen: u64,
+    pub native_serial: Option<NativeSerial>,
+}
+
+impl PressAuthority {
+    pub const fn new(contact_id: u64, press_gen: u64) -> Self {
+        Self { contact_id, press_gen, native_serial: None }
+    }
+
+    pub const fn with_native_serial(self, seat_id: u32, serial: u32) -> Self {
+        Self { native_serial: Some(NativeSerial { seat_id, serial }), ..self }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -27,11 +43,9 @@ impl PressGrant {
     }
 
     pub const fn serial(&self) -> Option<u32> {
-        match self.0 {
-            PressAuthority::Wayland { serial, .. } | PressAuthority::Headless { serial, .. } => {
-                Some(serial)
-            }
-            PressAuthority::Win32 { .. } => None,
+        match self.0.native_serial {
+            Some(native) => Some(native.serial),
+            None => None,
         }
     }
 }

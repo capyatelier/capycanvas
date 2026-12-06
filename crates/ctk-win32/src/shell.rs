@@ -871,19 +871,12 @@ impl ShellState {
         self.active_win32_grants.insert(press_gen, (contact_id, false));
         (
             press_gen,
-            PressGrant::from_native_boundary(PressAuthority::Win32 {
-                contact_id,
-                press_gen,
-            }),
+            PressGrant::from_native_boundary(PressAuthority::new(contact_id, press_gen)),
         )
     }
 
     fn consume_win32_grant(&mut self, grant: PressGrant) -> bool {
-        let PressAuthority::Win32 {
-            contact_id,
-            press_gen,
-        } = grant.into_authority()
-        else {
+        let PressAuthority { contact_id, press_gen, native_serial: None } = grant.into_authority() else {
             return false;
         };
         let Some((stored_contact, consumed)) = self.active_win32_grants.get_mut(&press_gen) else {

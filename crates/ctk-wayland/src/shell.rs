@@ -7,7 +7,7 @@ use calloop::{EventLoop, LoopHandle, LoopSignal};
 use calloop_wayland_source::WaylandSource;
 use ctk::{
     ImeCursorState, ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerPhase, PointerSource,
-    PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
+    NativeSerial, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
@@ -994,12 +994,9 @@ impl InputSerials {
         );
         (
             press_gen,
-            PressGrant::from_native_boundary(PressAuthority::Wayland {
-                seat_id,
-                contact_id: device.contact_id(),
-                press_gen,
-                serial,
-            }),
+            PressGrant::from_native_boundary(
+                PressAuthority::new(device.contact_id(), press_gen).with_native_serial(seat_id, serial),
+            ),
         )
     }
 
@@ -1094,11 +1091,10 @@ impl InputSerials {
     }
 
     pub(crate) fn consume_move_grant(&mut self, seat_id: u32, grant: PressGrant) -> Option<u32> {
-        let PressAuthority::Wayland {
-            seat_id: grant_seat,
+        let PressAuthority {
             contact_id,
             press_gen,
-            serial,
+            native_serial: Some(NativeSerial { seat_id: grant_seat, serial }),
         } = grant.into_authority()
         else {
             return None;

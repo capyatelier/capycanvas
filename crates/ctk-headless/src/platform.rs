@@ -10,7 +10,7 @@ use accesskit::{ActionRequest, TreeUpdate};
 use ctk::{
     ImeCursorState, ImeEvent as WidgetImeEvent, KeyModifiers as WidgetKeyModifiers,
     KeyPress as WidgetKeyPress, MouseButton as CtkMouseButton, PointerPhase, PointerSource,
-    PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
+    NativeSerial, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
@@ -615,19 +615,11 @@ impl ShellBridge {
         let serial = self.next_press_serial;
         let press_gen = self.next_press_gen;
         self.active_grants.insert(press_gen, (contact_id, serial, false));
-        PressGrant::from_native_boundary(PressAuthority::Headless {
-            contact_id,
-            press_gen,
-            serial,
-        })
+        PressGrant::from_native_boundary(PressAuthority::new(contact_id, press_gen).with_native_serial(0, serial))
     }
 
     fn consume_grant(&mut self, grant: PressGrant) -> Option<u32> {
-        let PressAuthority::Headless {
-            contact_id,
-            press_gen,
-            serial,
-        } = grant.into_authority()
+        let PressAuthority { contact_id, press_gen, native_serial: Some(NativeSerial { serial, .. }) } = grant.into_authority()
         else {
             return None;
         };
