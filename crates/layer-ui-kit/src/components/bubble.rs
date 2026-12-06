@@ -19,6 +19,10 @@ use layer_ui::BUBBLE_RING_DISABLED_ALPHA;
 pub fn bubble_lift_transition() -> ctk::Transition {
     ctk::Transition::new(ctk::AnimProp::Scale, crate::CAPY_METRICS.motion.ease_out, std::time::Duration::from_millis(120))
 }
+pub fn bubble_fade_transition(returning: bool) -> ctk::Transition {
+    let fade = ctk::Transition::new(ctk::AnimProp::Opacity, ctk::Curve::Smoothstep, std::time::Duration::from_millis(140));
+    ctk::Transition { delay: std::time::Duration::from_millis(if returning { 180 } else { 0 }), ..fade }
+}
 
 const BEAD_SHADOW_SPREAD: f32 = 3.0;
 const BEAD_SHADOW_DROP: f32 = 1.0;
@@ -44,6 +48,8 @@ pub struct BubbleVisualState {
     pub lifted: bool,
     pub homing: bool,
     pub lift_scale: f32,
+    pub opacity: f32,
+    pub targetable: bool,
 }
 
 impl BubbleVisualState {
@@ -54,7 +60,7 @@ impl BubbleVisualState {
     }
 
     pub fn alpha(&self, enabled: bool) -> f32 {
-        let base = if enabled { 1.0 } else { BUBBLE_DISABLED_ALPHA };
+        let base = self.opacity * if enabled { 1.0 } else { BUBBLE_DISABLED_ALPHA };
         if self.homing { base * BUBBLE_HOMING_ALPHA } else { base }
     }
 }
@@ -147,6 +153,24 @@ pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Rad
 
 #[allow(clippy::too_many_arguments)]
 pub fn paint_bubble<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    bubble: &BubblePresentation,
+    stamp_texture: Option<(u64, f32)>,
+    brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
+    wheel_display: (f32, SdrRendition),
+    state: BubbleVisualState,
+    glass: GlassState,
+    a11y: Option<BubbleA11y>,
+    hit: impl FnMut(BubblePart) -> T,
+) -> BubblePaintResult {
+    let glass = GlassState { include_in_backdrops: glass.include_in_backdrops && state.targetable, ..glass };
+    ctx.with_interactive(ctx.interactive && state.targetable, |ctx|
+        paint_bubble_parts(ctx, theme, bubble, stamp_texture, brush_swatch, wheel_display, state, glass, a11y, hit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bubble_parts<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
@@ -657,6 +681,8 @@ mod tests {
             lifted: false,
             homing: false,
             lift_scale: 1.0,
+            opacity: 1.0,
+            targetable: true,
         };
         let (res, cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(
@@ -712,6 +738,8 @@ mod tests {
             lifted: false,
             homing: true,
             lift_scale: 1.0,
+            opacity: 1.0,
+            targetable: true,
         };
         let (homing_res, homing_cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(
@@ -739,6 +767,8 @@ mod tests {
             lifted: true,
             homing: false,
             lift_scale: BUBBLE_LIFTED_SCALE,
+            opacity: 1.0,
+            targetable: true,
         };
         let (lifted_res, lifted_cmds) = capture([240.0, 240.0], |ctx| {
             paint_bubble(

@@ -3264,3 +3264,18 @@ fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last(
     }
     panic!("Charger was not reached across chooser pages; saw {seen:?}");
 }
+
+#[test]
+fn published_snapshots_carry_the_running_stroke_fade_and_each_bubble_menu() {
+    let mut s = desk();
+    let id = take_control(&mut s, ToolbarControl::Color, FAR);
+    let mut snapshot = UiSnapshot::from_state(s.state(), UiChange::default(), 0).publish_session(&mut s, UiChange { regions: regions::ALL, ..Default::default() }, 0);
+    assert_eq!(snapshot.bubble_menus.iter().map(|(bubble, menu)| (*bubble, menu.clone())).collect::<Vec<_>>(),
+        [(id, s.context_menu(ContextTarget::Bubble { id }).unwrap())]);
+    for (phase, faded) in [(PenPhase::Down, vec![id]), (PenPhase::Up, Vec::new())] {
+        s.bubble_stroke(phase, FAR);
+        let regions = s.take_bubble_changes();
+        snapshot = snapshot.publish_session(&mut s, UiChange { regions, ..Default::default() }, 1);
+        assert_eq!(*snapshot.faded_bubbles, *faded, "{phase:?}");
+    }
+}

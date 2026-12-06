@@ -168,6 +168,8 @@ pub struct UiSnapshot {
     pub workspace_update: Arc<WorkspaceUpdate>,
     pub bubbles: Arc<[BubblePresentation]>,
     pub bubble_placements: Arc<[BubblePlacement]>,
+    pub faded_bubbles: Arc<[u32]>,
+    pub bubble_menus: Arc<[(u32, crate::ContextMenu)]>,
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
@@ -410,6 +412,8 @@ impl UiSnapshot {
             workspace_update: Arc::new(WorkspaceUpdate::default()),
             bubbles: Arc::from([]),
             bubble_placements: Arc::from([]),
+            faded_bubbles: Arc::from([]),
+            bubble_menus: Arc::from([]),
             sdr_rendition: layer_core::color::hdr::SdrRendition::default(),
             is_float_document: false,
             display_headroom: 1.0,
@@ -607,6 +611,8 @@ impl UiSnapshot {
             workspace_update: Arc::clone(&self.workspace_update),
             bubbles: Arc::clone(&self.bubbles),
             bubble_placements: Arc::clone(&self.bubble_placements),
+            faded_bubbles: Arc::clone(&self.faded_bubbles),
+            bubble_menus: Arc::clone(&self.bubble_menus),
             sdr_rendition: self.sdr_rendition,
             is_float_document: self.is_float_document,
             display_headroom: self.display_headroom,
@@ -696,6 +702,13 @@ impl UiSnapshot {
         {
             next.bubbles = Arc::from(session.bubble_presentations());
             next.bubble_placements = Arc::from(session.bubble_placements());
+            let (stroke, faded) = session.bubble_fade();
+            if stroke || !self.faded_bubbles.is_empty() { next.faded_bubbles = Arc::from(if stroke { faded } else { Vec::new() }); }
+        }
+        if (mask & (regions::BUBBLES | regions::LAYOUT | regions::BRUSH | regions::DOCUMENT | regions::SETTINGS)) != 0 && (has_bubbles || !self.bubble_menus.is_empty()) {
+            let menus: Vec<_> = session.state().workspace.layout.bubbles.bubbles.iter()
+                .filter_map(|bubble| session.context_menu(crate::ContextTarget::Bubble { id: bubble.id }).ok().map(|menu| (bubble.id, menu))).collect();
+            if *self.bubble_menus != *menus { next.bubble_menus = menus.into(); }
         }
         next.proof_mode = session.proof_panel_mode();
         let document = session.engine().document();

@@ -78,6 +78,7 @@ impl Component for CapyComponent {
         if matches!(ev.source, ctk::PointerSource::Mouse { button } if button != ctk::MouseButton::Primary) { return None; }
         let layout = ctx.layout();
         if !ctx.state().layout.parts.contains(*hit) { return None; }
+        if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
         if let Some(part) = layout.parts.workspace(*hit) {
             return match part {
                 W::CollapsedColumnIcon { .. } => Some(G::TAP | G::HOLD_DRAG),
@@ -217,6 +218,13 @@ impl Component for CapyComponent {
             }
             (Self::Bubble(_), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); BubblesController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
+            }
+            (Self::Bubble(_), I::ContactGesture(gesture)) => {
+                let (layout, viewport) = (ctx.layout_arc(), ctx.layout().viewport);
+                BubblesController::handle_gesture_in(ctx.state_mut(), &layout, gesture, hit_target, viewport)
+            }
+            (Self::Bubble(b), I::SecondaryClick(ctk::SecondaryClickEvent { pos, .. }) | I::LongPress(ctk::LongPressEvent { pos, .. })) => {
+                hit_target.map_or_else(Update::ignored, |hit| bubbles::open_menu(b.id, hit, pos))
             }
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
@@ -428,7 +436,7 @@ pub(crate) fn build_scene_inner(
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
     } else if let Some(snap) = snapshot.as_ref() {
         let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
-        state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, now_ns, reduced);
+        state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, &snap.faded_bubbles, now_ns, reduced);
         motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
             state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
         header_geom = Some(Arc::new(resolve_header_geometry_with_order(

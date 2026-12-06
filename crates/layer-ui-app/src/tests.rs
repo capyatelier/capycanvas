@@ -82,7 +82,7 @@ impl WorkspaceHost {
         };
         self.dispatch_pointer(ctk::PointerEvent::from_source(source, phase, pos, vp, now))
     }
-    fn secondary_click(&mut self, pos: [f32; 2], now_ns: u64) -> crate::UiEventOutcome {
+    pub(super) fn secondary_click(&mut self, pos: [f32; 2], now_ns: u64) -> crate::UiEventOutcome {
         self.secondary_click_for_scene(ctk::SecondaryClickEvent { source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary }, pos, modifiers: KeyModifiers::default(), now_ns }, 0, None)
     }
     pub(super) fn pointer_hover(&mut self, pos: Option<[f32; 2]>, now: u64) -> crate::UiEventOutcome {
@@ -7779,7 +7779,7 @@ fn layer_blend_button_stays_closed_while_held_and_cancels_release_outside() {
     assert!(!host.has_pointer_capture());
 }
 
-fn world_rect_of_cmd(
+pub(crate) fn world_rect_of_cmd(
     scene: &ctk_scene::SceneTransaction,
     rect: ctk_scene::Rect,
     transform: ctk_scene::TransformId,

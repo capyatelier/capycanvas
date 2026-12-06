@@ -1944,3 +1944,113 @@ fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
         assert!(moved, "held at inset {inset}: original {:?}, held {held:?}", (width, edge));
     }
 }
+
+fn touch(headless: &HeadlessApp, slot: i32, phase: ctk_headless::InputPhase, position_logical: [f32; 2]) {
+    headless.inject(HeadlessEvent::Touch { slot, phase, position_logical });
+    headless.sync_shell();
+    headless.advance_frame();
+}
+
+#[test]
+fn a_single_finger_on_the_canvas_draws_moves_or_rests_as_the_finger_setting_says() {
+    use ctk_headless::InputPhase;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    let from = [(area[0] + area[2] * 0.35) as f32, (area[1] + area[3] * 0.5) as f32];
+    for (mode, draws, moves) in [(layer_ui::FingerDrawing::Off, false, false), (layer_ui::FingerDrawing::On, true, false),
+        (layer_ui::FingerDrawing::MoveCanvas, false, true)] {
+        let settings = layer_ui::Settings { finger_drawing: mode, ..Default::default() };
+        app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+        let before = headless.wait_idle(timeout).unwrap();
+        touch(&headless, 0, InputPhase::Down, from);
+        for step in 1..=8 { touch(&headless, 0, InputPhase::Move, [from[0] + step as f32 * 20., from[1] + step as f32 * 6.]); }
+        touch(&headless, 0, InputPhase::Up, [from[0] + 160., from[1] + 48.]);
+        let after = headless.wait_idle(timeout).unwrap();
+        assert_eq!(after.document_revision != before.document_revision, draws, "{mode:?} draws");
+        assert_eq!(after.camera_revision != before.camera_revision, moves, "{mode:?} moves the canvas");
+    }
+    headless.close();
+}
+
+#[test]
+fn holding_a_finger_on_the_canvas_picks_its_color_and_a_moving_finger_does_not() {
+    use ctk_headless::InputPhase;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    app.dispatch(UiAction::SetColor { rgba: [0.1, 0.2, 0.7, 1.] }).unwrap();
+    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let color = || app.query_owner().unwrap().color_linear_srgb;
+    let start = color();
+    let hold = || for _ in 0..40 { headless.advance_frame(); std::thread::sleep(Duration::from_millis(20)); };
+    touch(&headless, 0, InputPhase::Down, spot);
+    touch(&headless, 0, InputPhase::Move, [spot[0] + 60., spot[1]]);
+    hold();
+    touch(&headless, 0, InputPhase::Up, [spot[0] + 60., spot[1]]);
+    headless.wait_idle(timeout).unwrap();
+    assert_eq!(color(), start, "a finger that moves before the hold picks nothing");
+    touch(&headless, 0, InputPhase::Down, spot);
+    hold();
+    touch(&headless, 0, InputPhase::Up, spot);
+    assert!(wait_until(timeout, || { headless.advance_frame(); color()[..3].iter().all(|c| *c > 0.7) }),
+        "holding a finger on the paper picks it: {:?} -> {:?}", start, color());
+    headless.close();
+}
+
+#[test]
+fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
+    use ctk_headless::InputPhase;
+    use layer_ui::{BubbleAction, BubbleGrab, ToolVariant};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1200., 900.] } }).unwrap();
+    }
+    let id = {
+        let mut found = None;
+        assert!(wait_until(timeout, || {
+            headless.advance_frame();
+            found = headless.accessibility().latest_tree().and_then(|tree| tree.nodes.iter()
+                .find_map(|(_, node)| node.author_id()?.strip_prefix("bubble-")?.parse::<u32>().ok()));
+            found.is_some()
+        }), "the bubble reaches the canvas");
+        found.unwrap()
+    };
+    let center = |app: &layer_ui_owner::GpuApp| rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
+    let c = center(app);
+    touch(&headless, 0, InputPhase::Down, c);
+    assert!(wait_until(timeout, || { headless.advance_ms(16); app.menu_popup_mapped() }), "holding a bubble opens its menu");
+    let to = [c[0] + 80., c[1] + 50.];
+    touch(&headless, 0, InputPhase::Move, [c[0] + 30., c[1] + 20.]);
+    touch(&headless, 0, InputPhase::Move, to);
+    assert!(wait_until(timeout, || { headless.advance_frame(); !app.menu_popup_mapped() }), "dragging after the hold closes the menu");
+    touch(&headless, 0, InputPhase::Up, to);
+    let mut landed = c;
+    assert!(wait_until(timeout, || { headless.advance_frame(); landed = center(app); (landed[0] - c[0]).hypot(landed[1] - c[1]) > 40. }),
+        "and moves the bubble: {c:?} -> {landed:?}");
+    headless.wait_idle(timeout).unwrap();
+    let c = center(app);
+    let fingers = [[-14., 0.], [14., 0.]];
+    for (slot, offset) in fingers.iter().enumerate() { touch(&headless, slot as i32, InputPhase::Down, [c[0] + offset[0], c[1] + offset[1]]); }
+    for step in 1..=8 {
+        for (slot, offset) in fingers.iter().enumerate() {
+            touch(&headless, slot as i32, InputPhase::Move, [c[0] + offset[0] - step as f32 * 8., c[1] + offset[1] + step as f32 * 5.]);
+        }
+    }
+    for (slot, offset) in fingers.iter().enumerate() { touch(&headless, slot as i32, InputPhase::Up, [c[0] + offset[0] - 64., c[1] + offset[1] + 40.]); }
+    let mut moved = c;
+    assert!(wait_until(timeout, || { headless.advance_frame(); moved = center(app); c[0] - moved[0] > 40. }),
+        "two fingers on a face move the bubble: {c:?} -> {moved:?}");
+    assert!(!app.menu_popup_mapped());
+    headless.close();
+}

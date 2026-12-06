@@ -17,6 +17,7 @@ pub enum AppPopupKey {
     HeaderTool(u32),
     PanelContext(PanelMenuKey),
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
+    Bubble { id: u32 },
 }
 
 impl AppPopupKey {
@@ -33,6 +34,7 @@ impl AppPopupKey {
             Self::WorkspaceOptions => snap.workspace_switcher_options.as_deref(),
             Self::DrawingSelector => snap.drawing_selector_menu.as_deref(),
             Self::CanvasBarMenu { context, id } => snap.canvas_bar_menu(*context, *id),
+            Self::Bubble { id } => snap.bubble_menus.iter().find(|(bubble, _)| bubble == id).map(|(_, menu)| menu),
             Self::LayerBlend { document_id, layer_id, .. } => {
                 let tools = &snap.document.layer_tools;
                 (active_document_id_str(snap) == document_id.as_deref() && tools.controls.blend

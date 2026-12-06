@@ -211,6 +211,7 @@ fn menu_style(theme: &layer_ui_kit::CapyTheme, key: Option<&AppPopupKey>) -> ctk
             | AppPopupKey::DrawingSelector | AppPopupKey::HeaderOverflow { .. }) => Some(MenuTarget::Button.presentation()),
         Some(AppPopupKey::CanvasBarMenu { .. }) => Some(MenuTarget::CanvasBar.presentation()),
         Some(AppPopupKey::ColorContext { target, .. }) => Some(target.presentation()),
+        Some(AppPopupKey::Bubble { id }) => Some(layer_ui::ContextTarget::Bubble { id: *id }.presentation()),
         _ => None,
     };
     theme.popup_menu_style(key.map(AppPopupKey::menu_class).unwrap_or_default(), presentation)
@@ -318,6 +319,7 @@ fn menu_is_live(
         AppPopupKey::ColorContext { context, .. } => snap.color_menu_context.is_some_and(|live| live.edit == *context)
             && same_document(),
         AppPopupKey::PanelContext(scope) => scope.is_live(snap),
+        AppPopupKey::Bubble { .. } => key.published_model(snap).is_some(),
         AppPopupKey::LayerContext { request, target } => {
             same_document()
                 && snap.document.document_file.epoch == target.document_epoch
