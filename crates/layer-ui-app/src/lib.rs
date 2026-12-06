@@ -27,6 +27,7 @@ mod zoom;
 
 pub use a11y::{DRAWING_CANVAS_NODE_ID, LAYERS_LIST_NODE_ID, LAYER_BLEND_NODE_ID, LAYER_RENAME_NODE_ID,
     ROOT_NODE_ID, HEADER_MENU_BASE, ZEN_NODE_ID, slider_node_id};
+pub use dialogs::page_dialog_dismissal;
 pub use drawers::measure_column_drawers_action;
 pub use hit::TargetQuery;
 pub use host::{AppOutputOp, BuiltScene, FileDrag, UiEventOutcome, WorkspaceHost};

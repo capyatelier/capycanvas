@@ -439,7 +439,7 @@ impl ActionSink<CapyAction> for CapyActionSink {
     }
 
     fn on_request_close(&self) {
-        self.owner.send(OwnerMsg::RequestClose);
+        self.owner.send(OwnerMsg::WindowCloseRequested);
     }
 }
 
@@ -658,7 +658,7 @@ impl ContentEventSink for CapyContentSink {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
             }
             RoutedContentEvent::RequestClose => {
-                self.owner.send(OwnerMsg::RequestClose);
+                self.owner.send(OwnerMsg::WindowCloseRequested);
             }
         }
     }

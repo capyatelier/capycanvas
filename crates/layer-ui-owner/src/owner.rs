@@ -3611,6 +3611,16 @@ impl OwnerLoopState {
                 self.rt.request_window_close();
                 *immediate_expedite = true;
             }
+            OwnerMsg::WindowCloseRequested => {
+                match self.rt.session.phone_layout().and_then(|_| layer_ui_app::page_dialog_dismissal(&self.rt.snapshot)) {
+                    Some(dismiss) => {
+                        let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
+                        self.rt.handle_dispatch_async(dismiss, seq, now_ns);
+                    }
+                    None => self.rt.request_window_close(),
+                }
+                *immediate_expedite = true;
+            }
             OwnerMsg::RespondDocumentClose { id, decision, reply } => {
                 let res = self.rt.respond_document_close(id, decision);
                 if let Some(reply) = reply {
@@ -5597,6 +5607,23 @@ mod tests {
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
         settle(&mut owner, "the hold ends once the next background checkpoint is done");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn act15_a_window_close_dismisses_a_page_presented_dialog_before_it_closes_the_window() {
+        for (viewport, page) in [([360, 640], true), ([1200, 800], false)] {
+            let mut owner = super::fixture::OwnerFixture::new(viewport);
+            assert_eq!(owner.session().phone_layout().is_some(), page);
+            owner.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance });
+            owner.turn();
+            assert!(owner.state().settings_open);
+            owner.send(OwnerMsg::WindowCloseRequested);
+            for _ in 0..4 { owner.turn(); }
+            assert_eq!(owner.state().settings_open, !page, "{viewport:?}");
+            assert_eq!(owner.closing(), !page, "{viewport:?}");
+            owner.send(OwnerMsg::WindowCloseRequested);
+            assert!(settle_until(&mut owner, |owner| owner.closing()), "{viewport:?}: the next close closes the window");
+        }
     }
 
     #[test]

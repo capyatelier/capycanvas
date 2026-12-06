@@ -69,6 +69,10 @@ pub(crate) enum Activation {
     Copy(String),
 }
 
+pub fn page_dialog_dismissal(snap: &UiSnapshot) -> Option<UiAction> {
+    OpenDialog::of(snap).and_then(|dialog| dialog.dismiss())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum OpenDialog<'a> {
     NewDrawing(&'a NewDrawingDialogView),
@@ -301,6 +305,13 @@ impl<'a> OpenDialog<'a> {
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
             (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
             (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
+        }
+    }
+
+    fn dismiss(&self) -> Option<UiAction> {
+        match self {
+            Self::Workspace(view) => workspace::header(view, DialogHeaderAction::Cancel),
+            _ => self.header(DialogHeaderAction::Cancel, true),
         }
     }
 

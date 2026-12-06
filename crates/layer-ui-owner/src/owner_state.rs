@@ -144,6 +144,7 @@ pub enum OwnerMsg {
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,
+    WindowCloseRequested,
     RespondDocumentClose {
         id: u32,
         decision: layer_ui::CloseDecision,
