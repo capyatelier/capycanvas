@@ -19,6 +19,8 @@ mod pacing;
 mod presented;
 #[cfg(target_vendor = "apple")]
 mod shell;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod text_input;
 #[cfg(target_os = "ios")]
 mod uikit;
 #[cfg(target_vendor = "apple")]

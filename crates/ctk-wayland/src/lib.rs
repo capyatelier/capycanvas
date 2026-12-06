@@ -5,6 +5,7 @@ mod services;
 pub mod shell;
 pub mod single_instance;
 pub mod tablet;
+mod text_input;
 
 pub use a11y::AccessibilityBridge;
 pub use shell::{WaylandEmbeddedSurface, WaylandRuntimePlatform};

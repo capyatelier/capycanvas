@@ -80,7 +80,7 @@ use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_tool_v2::{self, ZwpTa
 use wayland_protocols::wp::tablet::zv2::client::zwp_tablet_v2::{self, ZwpTabletV2};
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_manager_v3::ZwpTextInputManagerV3;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
-    self, ContentHint, ContentPurpose, ZwpTextInputV3,
+    self, ZwpTextInputV3,
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
@@ -1863,6 +1863,8 @@ struct ShellState {
     tablet: TabletRegistry,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
+    compose: crate::text_input::Compose,
+    composed_keys: ctk_runtime::ime::ComposedKeys,
     key_repeat: Option<ctk::KeyRepeat>,
     cached_modifiers: KeyModifiers,
     ime_entered: bool,
@@ -2238,19 +2240,11 @@ impl ShellState {
                 ti.enable();
                 self.ime_enabled_sent = true;
             }
-            ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
-            let mut text = self.ime_desired.surrounding_text.clone();
-            if text.len() > 3800 {
-                let mut limit = 3800;
-                while limit > 0 && !text.is_char_boundary(limit) {
-                    limit -= 1;
-                }
-                text.truncate(limit);
-            }
-            let max_b = text.len() as i32;
-            let cursor = (self.ime_desired.cursor_byte as i32).clamp(0, max_b);
-            let anchor = (self.ime_desired.anchor_byte as i32).clamp(0, max_b);
-            ti.set_surrounding_text(text, cursor, anchor);
+            let (hint, purpose) = crate::text_input::content_type(self.ime_desired.purpose);
+            ti.set_content_type(hint, purpose);
+            let desired = &self.ime_desired;
+            let (text, cursor, anchor) = crate::text_input::surrounding_window(&desired.surrounding_text, desired.cursor_byte as usize, desired.anchor_byte as usize);
+            ti.set_surrounding_text(text.to_owned(), cursor, anchor);
             let r = self.ime_desired.cursor_rect;
             ti.set_cursor_rectangle(
                 r.x.round() as i32,
@@ -2538,6 +2532,7 @@ fn run_shell(
 
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
     let initial_size = config.initial_size;
+    let xkb_context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
     let mut state = ShellState {
         color_feedback: color_feedback::ColorFeedback::new(colors),
         services: Arc::new(crate::services::WaylandServices::new(data_tx)),
@@ -2581,7 +2576,9 @@ fn run_shell(
         presentation_monotonic: false,
         viewport,
         tablet: TabletRegistry::default(),
-        xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
+        compose: crate::text_input::Compose::from_locale(&xkb_context),
+        composed_keys: ctk_runtime::ime::ComposedKeys::default(),
+        xkb_context,
         xkb_state: None,
         key_repeat: None,
         cached_modifiers: KeyModifiers::default(),
@@ -3543,6 +3540,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                 }
             }
             wl_keyboard::Event::Leave { .. } => {
+                state.compose.reset();
                 state.route_input(RouterInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Cancel), time_ns: monotonic_ns() }, conn);
             }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
@@ -3559,9 +3557,14 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                     wl_keyboard::KeyState::Pressed => {
                         state.serials.record_keyboard(serial);
                         let repeat = state.key_repeat.filter(|_| kb.is_some_and(|kb| kb.get_keymap().key_repeats(kc)));
-                        ctk::KeyEvent::Press { key: KeyPress { keysym, utf8: kb.map_or_else(String::new, |kb| kb.key_get_utf8(kc)),
-                            modifiers: state.current_modifiers() }, phase: ctk::KeyPhase::Down(repeat) }
+                        let utf8 = kb.map_or_else(String::new, |kb| kb.key_get_utf8(kc));
+                        let Some((keysym, utf8)) = state.compose.key(keysym, utf8) else {
+                            state.composed_keys.own(key);
+                            return;
+                        };
+                        ctk::KeyEvent::Press { key: KeyPress { keysym, utf8, modifiers: state.current_modifiers() }, phase: ctk::KeyPhase::Down(repeat) }
                     }
+                    wl_keyboard::KeyState::Released if !state.composed_keys.release_reaches_app(key) => return,
                     wl_keyboard::KeyState::Released => ctk::KeyEvent::End(ctk::KeyEnd::Released(keysym)),
                     _ => return,
                 };

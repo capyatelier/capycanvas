@@ -2,6 +2,8 @@ use crate::clock::{AppleClock, thread_cpu_ms, uptime_ns};
 use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
 use crate::native::{self, NativeWindow};
 use crate::presented::PresentationFeedback;
+use crate::text_input::{KeyCode, TextInput};
+use ctk_runtime::ime::{ComposedKeys, ImeComposer};
 use crate::vsync::{self, DisplayTiming, Vsync};
 use ctk::{
     PlacementRequest, Point, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
@@ -181,6 +183,8 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         desired_cursor: CursorIcon::Default,
         pointer_inside: false,
         next_press_gen: 0,
+        ime: ImeComposer::default(),
+        composed_keys: ComposedKeys::default(),
         mouse_press: None,
         #[cfg(target_os = "macos")]
         mouse_buttons_down: 0,
@@ -264,7 +268,18 @@ fn drain_commands() {
             }
             ShellCmd::RequestClose => request_close(),
             ShellCmd::CloseWindow => close_window(),
-            ShellCmd::SetImeState(_) => {}
+            ShellCmd::SetImeState(ime) => {
+                let changed = with_state(|state| {
+                    let before = state.ime.clone();
+                    let focus = state.ime.set_state(ime);
+                    (Rc::clone(&state.native), focus, !before.same_document(&state.ime))
+                });
+                if let Some((native, focus, moved)) = changed
+                    && (focus.is_some() || moved)
+                {
+                    native.text_input_changed(focus);
+                }
+            }
             command => {
                 if let Some(native) = native_window() {
                     native.apply(&command);
@@ -371,6 +386,8 @@ pub(crate) struct ShellState {
     desired_cursor: CursorIcon,
     pointer_inside: bool,
     next_press_gen: u64,
+    ime: ImeComposer,
+    composed_keys: ComposedKeys,
     mouse_press: Option<u64>,
     #[cfg(target_os = "macos")]
     mouse_buttons_down: u8,
@@ -435,6 +452,35 @@ impl ShellState {
         if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
             self.close_popup(surface.slot, Some(surface.generation), false);
         }
+    }
+
+    pub(crate) fn ime(&self) -> &ImeComposer {
+        &self.ime
+    }
+
+    pub(crate) fn text_input(&mut self, inputs: impl IntoIterator<Item = TextInput>) {
+        for input in inputs {
+            let routed = match input {
+                TextInput::Edit(edit) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns: uptime_ns() }),
+                TextInput::Key(key) => Some(RouterInput::Key { key, time_ns: uptime_ns() }),
+            };
+            if let Some(input) = routed {
+                self.route(input);
+            }
+        }
+    }
+
+    pub(crate) fn own_key(&mut self, code: KeyCode) {
+        self.composed_keys.own(code.code());
+    }
+
+    pub(crate) fn key(&mut self, code: KeyCode, text: &str, base: &str, modifiers: ctk::KeyModifiers, pressed: bool, repeat: bool) -> bool {
+        if !pressed && !self.composed_keys.release_reaches_app(code.code()) {
+            return true;
+        }
+        let Some(key) = crate::text_input::key_event(code, text, base, modifiers, pressed, repeat) else { return false };
+        self.route(RouterInput::Key { key, time_ns: uptime_ns() });
+        true
     }
 
     pub(crate) fn route(&mut self, input: RouterInput) {

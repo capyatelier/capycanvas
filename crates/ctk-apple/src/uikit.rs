@@ -5,6 +5,10 @@ use crate::fingers::FingerInput;
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::pacing::FALLBACK_PERIOD_NS;
+use crate::text_input::{self, KeyCode};
+use ctk::{KeyModifiers, TextFieldKind};
+use ctk_runtime::ime::ImeFocus;
+use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
 use content_input::PenPhase;
 use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
@@ -14,11 +18,14 @@ use ctk_runtime::platform::{FormFactor, ShellLaunchConfig};
 use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect};
-use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSRange,
+    NSSet, NSString, NSURL,
+};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
 use ctk_runtime::services::{DragSession, DropPhase};
@@ -29,6 +36,10 @@ use objc2_ui_kit::{
     UIHoverGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
+    NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
+    UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput, UITextInputDelegate, UITextInputStringTokenizer,
+    UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange, UITextSelectionRect,
+    UITextSpellCheckingType, UITextStorageDirection,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -39,6 +50,8 @@ pub(crate) struct ViewIvars {
     fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
+    input_delegate: RefCell<Option<Weak<ProtocolObject<dyn UITextInputDelegate>>>>,
+    tokenizer: RefCell<Option<Retained<UITextInputStringTokenizer>>>,
 }
 
 define_class!(
@@ -129,10 +142,368 @@ define_class!(
         }
     }
 
+    impl CtkView {
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if edit_presses(self.mtm(), presses, true) {
+                let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            edit_presses(self.mtm(), presses, false);
+            let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            edit_presses(self.mtm(), presses, false);
+            let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+        }
+    }
+
     unsafe impl NSObjectProtocol for CtkView {}
+
+    unsafe impl UITextInputTraits for CtkView {
+        #[unsafe(method(keyboardType))]
+        fn keyboard_type(&self) -> UIKeyboardType {
+            match self.purpose() {
+                TextFieldKind::Number => UIKeyboardType::DecimalPad,
+                TextFieldKind::Text | TextFieldKind::Search => UIKeyboardType::Default,
+            }
+        }
+
+        #[unsafe(method(returnKeyType))]
+        fn return_key_type(&self) -> UIReturnKeyType {
+            match self.purpose() {
+                TextFieldKind::Search => UIReturnKeyType::Search,
+                TextFieldKind::Text | TextFieldKind::Number => UIReturnKeyType::Done,
+            }
+        }
+
+        #[unsafe(method(autocorrectionType))]
+        fn autocorrection_type(&self) -> UITextAutocorrectionType {
+            UITextAutocorrectionType::No
+        }
+
+        #[unsafe(method(autocapitalizationType))]
+        fn autocapitalization_type(&self) -> UITextAutocapitalizationType {
+            UITextAutocapitalizationType::None
+        }
+
+        #[unsafe(method(spellCheckingType))]
+        fn spell_checking_type(&self) -> UITextSpellCheckingType {
+            UITextSpellCheckingType::No
+        }
+    }
+
+    unsafe impl UIKeyInput for CtkView {
+        #[unsafe(method(hasText))]
+        fn has_text(&self) -> bool {
+            self.document_len() > 0
+        }
+
+        #[unsafe(method(insertText:))]
+        fn insert_text(&self, text: &NSString) {
+            self.replace(text.to_string(), None);
+        }
+
+        #[unsafe(method(deleteBackward))]
+        fn delete_backward(&self) {
+            with_state(|state| state.text_input([text_input::delete_backward()]));
+        }
+    }
+
+    unsafe impl UITextInput for CtkView {
+        #[unsafe(method_id(textInRange:))]
+        fn text_in_range(&self, range: &UITextRange) -> Option<Retained<NSString>> {
+            with_state(|state| NSString::from_str(&state.ime().document_text(bounds(range))))
+        }
+
+        #[unsafe(method(replaceRange:withText:))]
+        fn replace_range_with_text(&self, range: &UITextRange, text: &NSString) {
+            self.replace(text.to_string(), Some(bounds(range)));
+        }
+
+        #[unsafe(method_id(selectedTextRange))]
+        fn selected_text_range(&self) -> Option<Retained<UITextRange>> {
+            with_state(|state| state.ime().selected_range_utf16()).map(|range| text_range(self.mtm(), range))
+        }
+
+        #[unsafe(method(setSelectedTextRange:))]
+        fn set_selected_text_range(&self, _range: Option<&UITextRange>) {}
+
+        #[unsafe(method_id(markedTextRange))]
+        fn marked_text_range(&self) -> Option<Retained<UITextRange>> {
+            with_state(|state| state.ime().marked_range_utf16()).flatten().map(|range| text_range(self.mtm(), range))
+        }
+
+        #[unsafe(method_id(markedTextStyle))]
+        fn marked_text_style(&self) -> Option<Retained<NSDictionary<NSAttributedStringKey, AnyObject>>> {
+            None
+        }
+
+        #[unsafe(method(setMarkedTextStyle:))]
+        fn set_marked_text_style(&self, _style: Option<&NSDictionary<NSAttributedStringKey, AnyObject>>) {}
+
+        #[unsafe(method(setMarkedText:selectedRange:))]
+        fn set_marked_text(&self, text: Option<&NSString>, selected: NSRange) {
+            let input = text_input::marked_text(text.map(NSString::to_string).unwrap_or_default(), selected.location..selected.end());
+            with_state(|state| state.text_input([input]));
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            with_state(|state| state.text_input([text_input::unmark_text()]));
+        }
+
+        #[unsafe(method_id(beginningOfDocument))]
+        fn beginning_of_document(&self) -> Retained<UITextPosition> {
+            text_position(self.mtm(), 0)
+        }
+
+        #[unsafe(method_id(endOfDocument))]
+        fn end_of_document(&self) -> Retained<UITextPosition> {
+            text_position(self.mtm(), self.document_len())
+        }
+
+        #[unsafe(method_id(textRangeFromPosition:toPosition:))]
+        fn text_range_from_position(&self, from: &UITextPosition, to: &UITextPosition) -> Option<Retained<UITextRange>> {
+            let (from, to) = (index(from), index(to));
+            Some(text_range(self.mtm(), from.min(to)..from.max(to)))
+        }
+
+        #[unsafe(method_id(positionFromPosition:offset:))]
+        fn position_from_position_offset(&self, position: &UITextPosition, offset: NSInteger) -> Option<Retained<UITextPosition>> {
+            self.offset_position(index(position), offset)
+        }
+
+        #[unsafe(method_id(positionFromPosition:inDirection:offset:))]
+        fn position_from_position_in_direction(
+            &self, position: &UITextPosition, direction: UITextLayoutDirection, offset: NSInteger,
+        ) -> Option<Retained<UITextPosition>> {
+            self.offset_position(index(position), if backward(direction) { -offset } else { offset })
+        }
+
+        #[unsafe(method(comparePosition:toPosition:))]
+        fn compare_position(&self, position: &UITextPosition, other: &UITextPosition) -> NSComparisonResult {
+            index(position).cmp(&index(other)).into()
+        }
+
+        #[unsafe(method(offsetFromPosition:toPosition:))]
+        fn offset_from_position(&self, from: &UITextPosition, to: &UITextPosition) -> NSInteger {
+            index(to) as NSInteger - index(from) as NSInteger
+        }
+
+        #[unsafe(method_id(inputDelegate))]
+        fn input_delegate(&self) -> Option<Retained<ProtocolObject<dyn UITextInputDelegate>>> {
+            self.ivars().input_delegate.borrow().as_ref().and_then(Weak::load)
+        }
+
+        #[unsafe(method(setInputDelegate:))]
+        fn set_input_delegate(&self, delegate: Option<&ProtocolObject<dyn UITextInputDelegate>>) {
+            self.ivars().input_delegate.replace(delegate.map(Weak::from));
+        }
+
+        #[unsafe(method_id(tokenizer))]
+        fn tokenizer(&self) -> Retained<ProtocolObject<dyn UITextInputTokenizer>> {
+            let tokenizer = self.ivars().tokenizer.borrow_mut().get_or_insert_with(|| unsafe {
+                UITextInputStringTokenizer::initWithTextInput(UITextInputStringTokenizer::alloc(self.mtm()), self)
+            }).clone();
+            ProtocolObject::from_retained(tokenizer)
+        }
+
+        #[unsafe(method_id(positionWithinRange:farthestInDirection:))]
+        fn position_within_range(&self, range: &UITextRange, direction: UITextLayoutDirection) -> Option<Retained<UITextPosition>> {
+            let range = bounds(range);
+            Some(text_position(self.mtm(), if backward(direction) { range.start } else { range.end }))
+        }
+
+        #[unsafe(method_id(characterRangeByExtendingPosition:inDirection:))]
+        fn character_range_by_extending_position(&self, position: &UITextPosition, direction: UITextLayoutDirection) -> Option<Retained<UITextRange>> {
+            let at = index(position);
+            let range = if backward(direction) { at.saturating_sub(1)..at } else { at..(at + 1).min(self.document_len()) };
+            Some(text_range(self.mtm(), range))
+        }
+
+        #[unsafe(method(baseWritingDirectionForPosition:inDirection:))]
+        fn base_writing_direction(&self, _position: &UITextPosition, _direction: UITextStorageDirection) -> NSWritingDirection {
+            NSWritingDirection::Natural
+        }
+
+        #[unsafe(method(setBaseWritingDirection:forRange:))]
+        fn set_base_writing_direction(&self, _direction: NSWritingDirection, _range: &UITextRange) {}
+
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect_for_range(&self, _range: &UITextRange) -> CGRect {
+            self.caret_rect()
+        }
+
+        #[unsafe(method(caretRectForPosition:))]
+        fn caret_rect_for_position(&self, _position: &UITextPosition) -> CGRect {
+            self.caret_rect()
+        }
+
+        #[unsafe(method_id(selectionRectsForRange:))]
+        fn selection_rects_for_range(&self, _range: &UITextRange) -> Retained<NSArray<UITextSelectionRect>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position_to_point(&self, _point: CGPoint) -> Option<Retained<UITextPosition>> {
+            with_state(|state| state.ime().selected_range_utf16().end).map(|at| text_position(self.mtm(), at))
+        }
+
+        #[unsafe(method_id(closestPositionToPoint:withinRange:))]
+        fn closest_position_to_point_within_range(&self, _point: CGPoint, range: &UITextRange) -> Option<Retained<UITextPosition>> {
+            Some(text_position(self.mtm(), bounds(range).start))
+        }
+
+        #[unsafe(method_id(characterRangeAtPoint:))]
+        fn character_range_at_point(&self, _point: CGPoint) -> Option<Retained<UITextRange>> {
+            None
+        }
+    }
 );
 
+define_class!(
+    #[unsafe(super(UITextPosition, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleTextPosition"]
+    #[ivars = usize]
+    struct TextPosition;
+
+    unsafe impl NSObjectProtocol for TextPosition {}
+);
+
+define_class!(
+    #[unsafe(super(UITextRange, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleTextRange"]
+    #[ivars = [usize; 2]]
+    struct TextRange;
+
+    impl TextRange {
+        #[unsafe(method_id(start))]
+        fn start(&self) -> Retained<UITextPosition> {
+            text_position(self.mtm(), self.ivars()[0])
+        }
+
+        #[unsafe(method_id(end))]
+        fn end(&self) -> Retained<UITextPosition> {
+            text_position(self.mtm(), self.ivars()[1])
+        }
+
+        #[unsafe(method(isEmpty))]
+        fn is_empty(&self) -> bool {
+            self.ivars()[0] == self.ivars()[1]
+        }
+    }
+
+    unsafe impl NSObjectProtocol for TextRange {}
+);
+
+fn text_position(mtm: MainThreadMarker, at: usize) -> Retained<UITextPosition> {
+    let position: Retained<TextPosition> = unsafe { msg_send![super(TextPosition::alloc(mtm).set_ivars(at)), init] };
+    Retained::into_super(position)
+}
+
+fn text_range(mtm: MainThreadMarker, range: Range<usize>) -> Retained<UITextRange> {
+    let text_range: Retained<TextRange> = unsafe { msg_send![super(TextRange::alloc(mtm).set_ivars([range.start, range.end])), init] };
+    Retained::into_super(text_range)
+}
+
+fn index(position: &UITextPosition) -> usize {
+    let object: &AnyObject = position.as_ref();
+    object.downcast_ref::<TextPosition>().map_or(0, |position| *position.ivars())
+}
+
+fn bounds(range: &UITextRange) -> Range<usize> {
+    let object: &AnyObject = range.as_ref();
+    object.downcast_ref::<TextRange>().map_or(0..0, |range| range.ivars()[0]..range.ivars()[1])
+}
+
+fn backward(direction: UITextLayoutDirection) -> bool {
+    direction == UITextLayoutDirection::Left || direction == UITextLayoutDirection::Up
+}
+
+fn editing() -> bool {
+    with_state(|state| state.ime().enabled()).unwrap_or(false)
+}
+
+fn press_key(mtm: MainThreadMarker, press: &UIPress, pressed: bool) -> bool {
+    let Some(key) = press.key(mtm) else { return false };
+    let code = KeyCode::Hid(key.keyCode().0 as i64);
+    let (text, base) = (key.characters().to_string(), key.charactersIgnoringModifiers().to_string());
+    with_state(|state| state.key(code, &text, &base, key_modifiers(key.modifierFlags()), pressed, false)).unwrap_or(false)
+}
+
+fn route_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
+    if editing() {
+        return true;
+    }
+    presses.iter().fold(false, |unhandled, press| !press_key(mtm, &press, pressed) | unhandled)
+}
+
+fn edit_presses(mtm: MainThreadMarker, presses: &NSSet<UIPress>, pressed: bool) -> bool {
+    presses.iter().fold(false, |unhandled, press| {
+        let text_system = press.key(mtm).is_some_and(|key| {
+            let code = KeyCode::Hid(key.keyCode().0 as i64);
+            pressed && text_input::editing_key_goes_to_text_system(code, key_modifiers(key.modifierFlags()))
+                && with_state(|state| state.own_key(code)).is_some()
+        });
+        unhandled | text_system | (!text_system && !press_key(mtm, &press, pressed))
+    })
+}
+
+fn key_modifiers(flags: UIKeyModifierFlags) -> KeyModifiers {
+    KeyModifiers {
+        shift: flags.contains(UIKeyModifierFlags::Shift),
+        ctrl: flags.contains(UIKeyModifierFlags::Control),
+        alt: flags.contains(UIKeyModifierFlags::Alternate),
+        logo: flags.contains(UIKeyModifierFlags::Command),
+    }
+}
+
 impl CtkView {
+    fn purpose(&self) -> TextFieldKind {
+        with_state(|state| state.ime().state().purpose).unwrap_or_default()
+    }
+
+    fn document_len(&self) -> usize {
+        with_state(|state| state.ime().document_utf16_len()).unwrap_or(0)
+    }
+
+    fn offset_position(&self, at: usize, offset: NSInteger) -> Option<Retained<UITextPosition>> {
+        let target = at.checked_add_signed(offset).filter(|target| *target <= self.document_len())?;
+        Some(text_position(self.mtm(), target))
+    }
+
+    fn caret_rect(&self) -> CGRect {
+        let caret = with_state(|state| state.ime().state().cursor_rect).unwrap_or_default();
+        CGRect::new(CGPoint::new(f64::from(caret.x), f64::from(caret.y)), objc2_core_foundation::CGSize::new(f64::from(caret.width), f64::from(caret.height)))
+    }
+
+    fn replace(&self, text: String, range: Option<Range<usize>>) {
+        with_state(|state| {
+            let inputs = text_input::insert_text(state.ime(), text, range);
+            state.text_input(inputs);
+        });
+    }
+
+    fn notify_text_changed(&self) {
+        let Some(delegate) = self.ivars().input_delegate.borrow().as_ref().and_then(Weak::load) else { return };
+        let input = ProtocolObject::<dyn UITextInput>::from_ref(self);
+        delegate.selectionWillChange(Some(input));
+        delegate.selectionDidChange(Some(input));
+    }
+
     fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars::default());
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -319,6 +690,32 @@ define_class!(
         fn prefers_home_indicator_auto_hidden(&self) -> bool {
             true
         }
+
+        #[unsafe(method(canBecomeFirstResponder))]
+        fn can_become_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(pressesBegan:withEvent:))]
+        fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if route_presses(self.mtm(), presses, true) {
+                let _: () = unsafe { msg_send![super(self), pressesBegan: presses, withEvent: event] };
+            }
+        }
+
+        #[unsafe(method(pressesEnded:withEvent:))]
+        fn presses_ended(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if route_presses(self.mtm(), presses, false) {
+                let _: () = unsafe { msg_send![super(self), pressesEnded: presses, withEvent: event] };
+            }
+        }
+
+        #[unsafe(method(pressesCancelled:withEvent:))]
+        fn presses_cancelled(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
+            if route_presses(self.mtm(), presses, false) {
+                let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
+            }
+        }
     }
 );
 
@@ -432,6 +829,22 @@ impl NativeWindow for UIKitWindow {
         }
         self.window.setHidden(true);
     }
+
+    fn text_input_changed(&self, focus: Option<ImeFocus>) {
+        match focus {
+            Some(ImeFocus::Gained) => {
+                self.view.reloadInputViews();
+                self.view.becomeFirstResponder();
+            }
+            Some(ImeFocus::Lost) => {
+                self.view.resignFirstResponder();
+                if let Some(controller) = self.window.rootViewController() {
+                    controller.becomeFirstResponder();
+                }
+            }
+            None => self.view.notify_text_changed(),
+        }
+    }
 }
 
 thread_local! {
@@ -448,6 +861,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     controller.setView(Some(&view));
     window.setRootViewController(Some(&controller));
     window.makeKeyAndVisible();
+    controller.becomeFirstResponder();
     let host_layer = view.layer();
     let screen = scene.screen();
     let maximum = screen.maximumFramesPerSecond() as f32;

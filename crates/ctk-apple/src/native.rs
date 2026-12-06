@@ -17,6 +17,7 @@ pub(crate) trait NativeWindow {
     fn set_cursor(&self, icon: CursorIcon);
     fn start_move(&self);
     fn close(&self);
+    fn text_input_changed(&self, focus: Option<ctk_runtime::ime::ImeFocus>);
 }
 
 pub(crate) struct OpenedWindow {

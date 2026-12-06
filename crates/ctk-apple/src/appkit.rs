@@ -1,6 +1,8 @@
 use crate::pacing::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
+use crate::text_input::{self, KeyCode, NOT_FOUND};
+use ctk_runtime::ime::ImeFocus;
 use crate::vsync::{Vsync, VsyncTarget};
 use ctk::{DoubleClickPolicy, KeyModifiers, MouseButton, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
@@ -9,17 +11,20 @@ use ctk_runtime::platform::ShellLaunchConfig;
 use ctk_runtime::state::ShellCmd;
 use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::services::{DragSession, DropPhase};
 use crate::clock::uptime_ns;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
-    NSEventModifierFlags, NSEventPhase, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSEventModifierFlags, NSEventPhase, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
+    NSString, NSUInteger,
+};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +34,7 @@ pub(crate) struct ViewIvars {
     last_press: RefCell<Option<Retained<NSEvent>>>,
     cursor_hidden: Cell<bool>,
     drag: RefCell<DragSession>,
+    key_down: RefCell<Option<Retained<NSEvent>>>,
 }
 
 define_class!(
@@ -169,6 +175,32 @@ define_class!(
             accepts
         }
 
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let code = KeyCode::Mac(event.keyCode());
+            let editing = with_state(|state| state.ime().enabled()).unwrap_or(false);
+            if editing && text_input::editing_key_goes_to_text_system(code, modifiers(event)) {
+                self.ivars().key_down.replace(Some(event.retain()));
+                self.interpretKeyEvents(&NSArray::from_retained_slice(&[event.retain()]));
+                if self.ivars().key_down.take().is_some() {
+                    with_state(|state| state.own_key(code));
+                }
+                return;
+            }
+            self.route_key(event, true);
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            self.route_key(event, false);
+        }
+
+        #[unsafe(method(flagsChanged:))]
+        fn flags_changed(&self, event: &NSEvent) {
+            let key = ctk::KeyEvent::Modifiers(modifiers(event));
+            with_state(|state| state.route(RouterInput::Key { key, time_ns: seconds_to_ns(event.timestamp()) }));
+        }
+
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
             if !event.momentumPhase().is_empty() {
@@ -193,6 +225,78 @@ define_class!(
     }
 
     unsafe impl NSObjectProtocol for CtkView {}
+
+    unsafe impl NSTextInputClient for CtkView {
+        #[unsafe(method(hasMarkedText))]
+        fn has_marked_text(&self) -> bool {
+            with_state(|state| state.ime().marked_range_utf16().is_some()).unwrap_or(false)
+        }
+
+        #[unsafe(method(markedRange))]
+        fn marked_range(&self) -> NSRange {
+            with_state(|state| state.ime().marked_range_utf16()).flatten().map_or(NSRange::new(NOT_FOUND, 0), ns_range)
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selected_range(&self) -> NSRange {
+            with_state(|state| ns_range(state.ime().selected_range_utf16())).unwrap_or(NSRange::new(NOT_FOUND, 0))
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        fn set_marked_text(&self, string: &AnyObject, selected_range: NSRange, _replacement_range: NSRange) {
+            let input = text_input::marked_text(plain_text(string), selected_range.location..selected_range.end());
+            with_state(|state| state.text_input([input]));
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmark_text(&self) {
+            with_state(|state| state.text_input([text_input::unmark_text()]));
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn valid_attributes_for_marked_text(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::new()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        fn attributed_substring_for_proposed_range(&self, range: NSRange, _actual_range: *mut NSRange) -> Option<Retained<NSAttributedString>> {
+            with_state(|state| state.ime().document_text(range.location..range.end()))
+                .map(|text| NSAttributedString::from_nsstring(&NSString::from_str(&text)))
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn character_index_for_point(&self, _point: NSPoint) -> NSUInteger {
+            NOT_FOUND
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        fn first_rect_for_character_range(&self, _range: NSRange, _actual_range: *mut NSRange) -> NSRect {
+            let caret = with_state(|state| state.ime().state().cursor_rect).unwrap_or_default();
+            let local = NSRect::new(
+                NSPoint::new(f64::from(caret.x), f64::from(caret.y)),
+                NSSize::new(f64::from(caret.width), f64::from(caret.height)),
+            );
+            let in_window = self.convertRect_toView(local, None);
+            self.window().map_or(in_window, |window| window.convertRectToScreen(in_window))
+        }
+
+        #[unsafe(method(insertText:replacementRange:))]
+        fn insert_text(&self, string: &AnyObject, replacement_range: NSRange) {
+            self.ivars().key_down.take();
+            let replacement = replacement_range.location..replacement_range.end();
+            with_state(|state| {
+                let inputs = text_input::insert_text(state.ime(), plain_text(string), Some(replacement));
+                state.text_input(inputs);
+            });
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        fn do_command_by_selector(&self, _selector: Sel) {
+            if let Some(event) = self.ivars().key_down.take() {
+                self.route_key(&event, true);
+            }
+        }
+    }
 
     unsafe impl NSWindowDelegate for CtkView {
         #[unsafe(method(windowShouldClose:))]
@@ -238,6 +342,18 @@ define_class!(
     }
 );
 
+fn ns_range(range: std::ops::Range<usize>) -> NSRange {
+    NSRange::new(range.start, range.end - range.start)
+}
+
+fn plain_text(string: &AnyObject) -> String {
+    if let Some(attributed) = string.downcast_ref::<NSAttributedString>() {
+        attributed.string().to_string()
+    } else {
+        string.downcast_ref::<NSString>().map(NSString::to_string).unwrap_or_default()
+    }
+}
+
 fn other_button(event: &NSEvent) -> MouseButton {
     if event.buttonNumber() == 2 { MouseButton::Middle } else { MouseButton::Other }
 }
@@ -269,6 +385,13 @@ fn system_cursor(icon: CursorIcon) -> Retained<NSCursor> {
 }
 
 impl CtkView {
+    fn route_key(&self, event: &NSEvent, pressed: bool) {
+        let text = event.characters().map(|text| text.to_string()).unwrap_or_default();
+        let base = event.charactersIgnoringModifiers().map(|text| text.to_string()).unwrap_or_default();
+        let (code, modifiers, repeat) = (KeyCode::Mac(event.keyCode()), modifiers(event), pressed && event.isARepeat());
+        with_state(|state| state.key(code, &text, &base, modifiers, pressed, repeat));
+    }
+
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars::default());
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -390,6 +513,14 @@ impl NativeWindow for AppKitWindow {
         self.view.show_cursor(CursorIcon::Default);
         self.window.setDelegate(None);
         self.window.close();
+    }
+
+    fn text_input_changed(&self, focus: Option<ImeFocus>) {
+        let Some(context) = self.view.inputContext() else { return };
+        if focus == Some(ImeFocus::Lost) {
+            context.discardMarkedText();
+        }
+        context.invalidateCharacterCoordinates();
     }
 }
 
