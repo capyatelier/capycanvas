@@ -1,9 +1,8 @@
+use crate::services::FILE_URL_TYPE;
 use ctk_runtime::services::{DataKinds, DragSession, FileHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const FILE_URL: &str = "public.file-url";
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const DROPPED_DATA: &str = "public.data";
 
@@ -36,10 +35,9 @@ pub(crate) fn keep(source: &Path) -> std::io::Result<FileHandle> {
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn started<S: AsRef<str>>(types: &[S]) -> DragSession {
-    DragSession::new(if types.iter().any(|offered| offered.as_ref() == FILE_URL) { DataKinds::FILES } else { DataKinds::empty() })
+    DragSession::new(if types.iter().any(|offered| offered.as_ref() == FILE_URL_TYPE) { DataKinds::FILES } else { DataKinds::empty() })
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn file(url: &str) -> Option<FileHandle> {
     let path = url.strip_prefix("file://")?;
     let path = percent_encoding::percent_decode_str(path.strip_prefix("localhost").unwrap_or(path)).decode_utf8().ok()?;
@@ -54,7 +52,7 @@ mod tests {
     #[test]
     fn dragged_file_urls_become_shared_drop_input_with_the_app_verdict() {
         assert!(!started(&["public.utf8-plain-text"]).wanted());
-        let drag = started(&["public.utf8-plain-text", FILE_URL]);
+        let drag = started(&["public.utf8-plain-text", FILE_URL_TYPE]);
         assert!(drag.accepts());
         let files: Vec<_> = ["file:///Users/painter/My%20Photos/beach.heic", "file://localhost/tmp/a.capy", "https://example.org/b.png"]
             .into_iter().filter_map(file).collect();

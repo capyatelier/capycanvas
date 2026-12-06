@@ -21,16 +21,16 @@ block2 = "0.6.2"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "MTLDrawable"] }
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFRunLoop", "CFDate"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSEnumerator", "NSError", "NSGeometry", "NSItemProvider", "NSLocale", "NSObjCRuntime", "NSObject", "NSProgress", "NSRunLoop", "NSDictionary", "NSSet", "NSString", "NSURL", "NSValue", "NSAttributedString", "NSRange"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSArray", "NSEnumerator", "NSError", "NSGeometry", "NSItemProvider", "NSLocale", "NSObjCRuntime", "NSObject", "NSProgress", "NSRunLoop", "NSDictionary", "NSSet", "NSString", "NSURL", "NSValue", "NSAttributedString", "NSRange", "NSData"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-metal", "CABase", "CADisplayLink", "CAFrameRateRange", "CALayer", "CAMetalLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = "0.27"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient", "NSTextInputContext", "NSTrackingArea", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient", "NSTextInputContext", "NSTrackingArea", "NSView", "NSWindow", "NSOpenPanel", "NSPanel", "NSSavePanel"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 accesskit_ios = "0.2"
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UICommand", "UIDragItem", "UIDragSession", "UIDropInteraction", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIInteraction", "UIHoverGestureRecognizer", "UIKey", "UIKeyConstants", "UIPress", "UIPressesEvent", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "NSText", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIUpdateActionPhase", "UIUpdateInfo", "UIUpdateLink", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UICommand", "UIDragItem", "UIDragSession", "UIDropInteraction", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIInteraction", "UIHoverGestureRecognizer", "UIKey", "UIKeyConstants", "UIPress", "UIPressesEvent", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "NSText", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIUpdateActionPhase", "UIUpdateInfo", "UIUpdateLink", "UIView", "UIViewController", "UIWindow", "UIWindowScene", "UIDocumentPickerViewController", "UIPasteboard"] }
 
 [dev-dependencies]
 accesskit_consumer = "0.39"

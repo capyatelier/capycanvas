@@ -16,14 +16,17 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, 
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::services::{DragSession, DropPhase};
 use crate::clock::uptime_ns;
+use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest};
+use block2::RcBlock;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
+    NSOpenPanel, NSSavePanel, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
     NSEventModifierFlags, NSEventPhase, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
-    NSString, NSUInteger,
+    NSString, NSUInteger, NSURL,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -431,13 +434,9 @@ impl CtkView {
     }
 
     fn lifecycle_changed(&self) {
-        let Some(window) = self.window() else { return };
-        let visible = !window.isMiniaturized() && window.occlusionState().contains(NSWindowOcclusionState::Visible);
-        shell::lifecycle_changed(match (visible, window.isKeyWindow()) {
-            (false, _) => Lifecycle::Hidden,
-            (true, true) => Lifecycle::Active,
-            (true, false) => Lifecycle::Inactive,
-        });
+        if let Some(window) = self.window() {
+            shell::lifecycle_changed(window_lifecycle(&window));
+        }
     }
 
     fn show_cursor(&self, icon: CursorIcon) {
@@ -449,6 +448,19 @@ impl CtkView {
             system_cursor(icon).set();
         }
     }
+}
+
+fn window_lifecycle(window: &NSWindow) -> Lifecycle {
+    let visible = !window.isMiniaturized() && window.occlusionState().contains(NSWindowOcclusionState::Visible);
+    match (visible, window.isKeyWindow()) {
+        (false, _) => Lifecycle::Hidden,
+        (true, true) => Lifecycle::Active,
+        (true, false) => Lifecycle::Inactive,
+    }
+}
+
+fn chosen_urls(urls: &NSArray<NSURL>) -> Vec<String> {
+    urls.iter().filter_map(|url| url.absoluteString().map(|url| url.to_string())).collect()
 }
 
 struct AppKitWindow {
@@ -526,6 +538,105 @@ impl NativeWindow for AppKitWindow {
         }
         context.invalidateCharacterCoordinates();
     }
+
+    fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) {
+        let mtm = MainThreadMarker::from(&*self.window);
+        let filters = &request.filters;
+        let (panel, urls): (Retained<NSSavePanel>, Box<dyn Fn() -> Vec<String>>) = match &request.mode {
+            FileChooserMode::Open { multiple } => {
+                let open = NSOpenPanel::openPanel(mtm);
+                open.setAllowsMultipleSelection(*multiple);
+                open.setCanChooseDirectories(false);
+                open.setCanChooseFiles(true);
+                let chosen = open.clone();
+                (Retained::into_super(open), Box::new(move || chosen_urls(&chosen.URLs())))
+            }
+            FileChooserMode::Save { name } => {
+                let save = NSSavePanel::savePanel(mtm);
+                save.setNameFieldStringValue(&NSString::from_str(&crate::services::save_name(name, filters)));
+                save.setCanCreateDirectories(true);
+                let chosen = save.clone();
+                (save, Box::new(move || chosen.URL().and_then(|url| url.absoluteString()).map(|url| url.to_string()).into_iter().collect()))
+            }
+        };
+        let types = crate::services::content_types(&crate::services::chooser_extensions(filters));
+        let _: () = unsafe { msg_send![&*panel, setAllowedContentTypes: &*types] };
+        panel.setMessage(Some(&NSString::from_str(&request.title)));
+        panel.setPrompt(Some(&NSString::from_str(&request.accept_label)));
+        if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
+            panel.setDirectoryURL(Some(&crate::services::file_url(folder)));
+        }
+        let done = std::cell::Cell::new(Some(done));
+        let finished = RcBlock::new(move |response: isize| {
+            if let Some(done) = done.take() {
+                let urls = if response == NSModalResponseOK { urls() } else { Vec::new() };
+                done(Ok(crate::services::picked(&urls)));
+            }
+        });
+        let _: () = unsafe { msg_send![&*panel, beginSheetModalForWindow: &*self.window, completionHandler: &*finished] };
+    }
+
+    fn lifecycle(&self) -> Lifecycle {
+        window_lifecycle(&self.window)
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleAppDelegate"]
+    struct AppDelegate;
+
+    impl AppDelegate {
+        #[unsafe(method(workspaceWillSleep:))]
+        fn workspace_will_sleep(&self, _notification: &NSNotification) {
+            shell::lifecycle_changed(Lifecycle::Suspended);
+        }
+
+        #[unsafe(method(workspaceDidWake:))]
+        fn workspace_did_wake(&self, _notification: &NSNotification) {
+            shell::native_lifecycle_changed();
+        }
+    }
+
+    unsafe impl NSObjectProtocol for AppDelegate {}
+
+    unsafe impl NSApplicationDelegate for AppDelegate {
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn application_should_terminate(&self, _sender: &NSApplication) -> NSApplicationTerminateReply {
+            if shell::is_open() {
+                shell::request_close();
+                NSApplicationTerminateReply::TerminateCancel
+            } else {
+                NSApplicationTerminateReply::TerminateNow
+            }
+        }
+
+        #[unsafe(method(application:openURLs:))]
+        fn application_open_urls(&self, _application: &NSApplication, urls: &NSArray<NSURL>) {
+            crate::services::OPENED.lock().unwrap().opened(chosen_urls(urls).iter().filter_map(|url| crate::drop::file(url)).collect());
+        }
+    }
+);
+
+impl AppDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this: Retained<Self> = unsafe { msg_send![Self::alloc(mtm), init] };
+        if let Some(workspace) = objc2::runtime::AnyClass::get(c"NSWorkspace") {
+            let center: Retained<NSObject> = unsafe { msg_send![workspace, sharedWorkspace] };
+            let center: Retained<NSObject> = unsafe { msg_send![&*center, notificationCenter] };
+            for (selector, name) in [(sel!(workspaceWillSleep:), "NSWorkspaceWillSleepNotification"), (sel!(workspaceDidWake:), "NSWorkspaceDidWakeNotification")] {
+                let _: () = unsafe {
+                    msg_send![&*center, addObserver: &*this, selector: selector, name: &*NSString::from_str(name), object: Option::<&NSObject>::None]
+                };
+            }
+        }
+        this
+    }
+}
+
+thread_local! {
+    static APP_DELEGATE: RefCell<Option<Retained<AppDelegate>>> = const { RefCell::new(None) };
 }
 
 pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsync: &Arc<Vsync>) -> Result<OpenedWindow, String> {
@@ -578,6 +689,9 @@ pub fn run_app(launch: impl FnOnce() + Send + 'static) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("The AppKit shell must start on the main thread")?;
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    let delegate = AppDelegate::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    APP_DELEGATE.with(|slot| slot.replace(Some(delegate)));
     NSEvent::setMouseCoalescingEnabled(false);
     std::thread::Builder::new().name("ctk-apple-launch".into()).spawn(launch).map_err(|e| e.to_string())?;
     app.run();

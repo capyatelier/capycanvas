@@ -11,7 +11,7 @@ mod host {
     use layer_ui::{Platform, ScreenInfo};
     use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, WindowControlOrder};
     use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, OnceLock, mpsc};
     use std::time::Duration;
 
     pub const APP_ID: &str = layer_host::StorageIdentity::APPLE.chosen(cfg!(feature = "release-identity"));
@@ -115,8 +115,14 @@ mod host {
         if let Err(err) = app.wait_configured(Duration::from_secs(30)) {
             eprintln!("{err}");
         }
+        let (open_tx, open_rx) = mpsc::channel::<Vec<PathBuf>>();
+        ctk_apple::on_opened_files(move |paths| {
+            let _ = open_tx.send(paths);
+        });
         while app.is_open() {
-            std::thread::sleep(Duration::from_millis(25));
+            if let Ok(paths) = open_rx.recv_timeout(Duration::from_millis(25)) {
+                app.open_files(paths);
+            }
         }
         app.close();
         ctk_apple::terminate_app();

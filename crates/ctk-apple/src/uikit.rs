@@ -28,10 +28,10 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
-use ctk_runtime::services::{DragSession, DropPhase};
+use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, ServiceError};
 use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
-    UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction,
+    UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
     UIHoverGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
@@ -41,8 +41,10 @@ use objc2_ui_kit::{
     UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange, UITextSelectionRect,
     UITextSpellCheckingType, UITextStorageDirection,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
@@ -849,6 +851,113 @@ impl NativeWindow for UIKitWindow {
             None => self.view.notify_text_changed(),
         }
     }
+
+    fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) {
+        let mtm = MainThreadMarker::from(&*self.window);
+        let (picker, placeholder) = match &request.mode {
+            FileChooserMode::Open { multiple } => {
+                let types = crate::services::content_types(&crate::services::chooser_extensions(&request.filters));
+                let picker: Retained<UIDocumentPickerViewController> =
+                    unsafe { msg_send![UIDocumentPickerViewController::alloc(mtm), initForOpeningContentTypes: &*types, asCopy: false] };
+                picker.setAllowsMultipleSelection(*multiple);
+                (picker, None)
+            }
+            FileChooserMode::Save { name } => match crate::services::save_placeholder(&crate::services::save_name(name, &request.filters)) {
+                Ok(placeholder) => {
+                    let urls = NSArray::from_retained_slice(&[crate::services::file_url(&placeholder)]);
+                    (UIDocumentPickerViewController::initForExportingURLs_asCopy(UIDocumentPickerViewController::alloc(mtm), &urls, false), Some(placeholder))
+                }
+                Err(error) => return done(Err(ServiceError::Failed(error.to_string()))),
+            },
+        };
+        if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
+            picker.setDirectoryURL(Some(&crate::services::file_url(folder)));
+        }
+        let delegate = DocumentPicker::new(mtm, done, placeholder);
+        picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        PICKER.with(|slot| slot.replace(Some(delegate)));
+        if let Some(controller) = self.window.rootViewController() {
+            let _: () = unsafe {
+                msg_send![&*controller, presentViewController: &*picker, animated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None]
+            };
+        }
+    }
+}
+
+struct PickerIvars {
+    done: Cell<Option<Completion<FileChoice>>>,
+    placeholder: Option<PathBuf>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleDocumentPicker"]
+    #[ivars = PickerIvars]
+    struct DocumentPicker;
+
+    unsafe impl NSObjectProtocol for DocumentPicker {}
+
+    unsafe impl UIDocumentPickerDelegate for DocumentPicker {
+        #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
+        fn picked(&self, _picker: &UIDocumentPickerViewController, urls: &NSArray<NSURL>) {
+            let urls: Vec<String> = urls.iter().filter_map(|url| crate::services::accessed_url(&url)).collect();
+            self.finish(crate::services::picked(&urls));
+        }
+
+        #[unsafe(method(documentPickerWasCancelled:))]
+        fn cancelled(&self, _picker: &UIDocumentPickerViewController) {
+            self.finish(FileChoice::Cancelled);
+        }
+    }
+);
+
+impl DocumentPicker {
+    fn new(mtm: MainThreadMarker, done: Completion<FileChoice>, placeholder: Option<PathBuf>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PickerIvars { done: Cell::new(Some(done)), placeholder });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn finish(&self, choice: FileChoice) {
+        if let Some(folder) = self.ivars().placeholder.as_ref().and_then(|placeholder| placeholder.parent()) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        if let Some(done) = self.ivars().done.take() {
+            done(Ok(choice));
+        }
+    }
+}
+
+thread_local! {
+    static PICKER: RefCell<Option<Retained<DocumentPicker>>> = const { RefCell::new(None) };
+}
+
+fn open_url_contexts(contexts: &NSSet<AnyObject>) {
+    let urls: Vec<String> = contexts.iter().filter_map(|context| {
+        let url: Option<Retained<NSURL>> = unsafe { msg_send![&*context, URL] };
+        url.and_then(|url| crate::services::accessed_url(&url))
+    }).collect();
+    crate::services::OPENED.lock().unwrap().opened(urls.iter().filter_map(|url| crate::drop::file(url)).collect());
+}
+
+fn flush_in_background(mtm: MainThreadMarker) {
+    let task = Arc::new(AtomicUsize::new(0));
+    let end = {
+        let task = Arc::clone(&task);
+        move || {
+            let id = task.swap(0, Ordering::AcqRel);
+            if id != 0 && let Some(mtm) = MainThreadMarker::new() {
+                let _: () = unsafe { msg_send![&*UIApplication::sharedApplication(mtm), endBackgroundTask: id] };
+            }
+        }
+    };
+    let expired = RcBlock::new(end.clone());
+    let name = NSString::from_str("Finish background work");
+    let id: usize = unsafe {
+        msg_send![&*UIApplication::sharedApplication(mtm), beginBackgroundTaskWithName: &*name, expirationHandler: &*expired]
+    };
+    task.store(id, Ordering::Release);
+    shell::suspend(Box::new(move || dispatch2::DispatchQueue::main().exec_async(end)));
 }
 
 thread_local! {
@@ -908,6 +1017,11 @@ define_class!(
         fn did_finish_launching(&self, _application: &UIApplication, _options: Option<&NSDictionary>) -> bool {
             true
         }
+
+        #[unsafe(method(applicationDidReceiveMemoryWarning:))]
+        fn did_receive_memory_warning(&self, _application: &UIApplication) {
+            shell::memory_pressure();
+        }
     }
 );
 
@@ -932,7 +1046,7 @@ define_class!(
 
         #[unsafe(method(sceneDidEnterBackground:))]
         fn scene_did_enter_background(&self, _scene: &UIScene) {
-            shell::lifecycle_changed(Lifecycle::Hidden);
+            flush_in_background(MainThreadMarker::from(self));
         }
 
         #[unsafe(method(sceneWillEnterForeground:))]
@@ -941,7 +1055,9 @@ define_class!(
         }
 
         #[unsafe(method(scene:willConnectToSession:options:))]
-        fn scene_will_connect(&self, scene: &UIScene, _session: &UISceneSession, _options: &UISceneConnectionOptions) {
+        fn scene_will_connect(&self, scene: &UIScene, _session: &UISceneSession, options: &UISceneConnectionOptions) {
+            let contexts: Retained<NSSet<AnyObject>> = unsafe { msg_send![options, URLContexts] };
+            open_url_contexts(&contexts);
             let Ok(scene) = scene.retain().downcast::<UIWindowScene>() else { return };
             SCENE.with(|slot| slot.replace(Some(scene)));
             if let Some(launch) = LAUNCH.lock().unwrap().take() {
@@ -951,6 +1067,13 @@ define_class!(
     }
 
     unsafe impl UIWindowSceneDelegate for SceneDelegate {}
+
+    impl SceneDelegate {
+        #[unsafe(method(scene:openURLContexts:))]
+        fn scene_open_url_contexts(&self, _scene: &UIScene, contexts: &NSSet<AnyObject>) {
+            open_url_contexts(contexts);
+        }
+    }
 );
 
 pub fn run_app(launch: impl FnOnce() + Send + 'static) -> Result<(), String> {

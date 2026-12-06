@@ -1,5 +1,8 @@
 use crate::shell::WindowState;
 use ctk::DoubleClickPolicy;
+#[cfg(target_os = "macos")]
+use ctk_runtime::lifecycle::Lifecycle;
+use ctk_runtime::services::{Completion, FileChoice, FileChooserRequest};
 use ctk_runtime::state::ShellCmd;
 use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
@@ -19,6 +22,9 @@ pub(crate) trait NativeWindow {
     fn close(&self);
     fn text_input_changed(&self, focus: Option<ctk_runtime::ime::ImeFocus>);
     fn accessibility_view(&self) -> *mut std::ffi::c_void;
+    fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>);
+    #[cfg(target_os = "macos")]
+    fn lifecycle(&self) -> Lifecycle;
 }
 
 pub(crate) struct OpenedWindow {

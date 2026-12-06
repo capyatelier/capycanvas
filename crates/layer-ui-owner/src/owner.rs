@@ -1972,6 +1972,7 @@ impl OwnerRuntime {
         let change = controller.tick(&mut self.session, wall_now_ms());
         let changed = self.apply_workspace_change(change);
         self.advance_window_close();
+        self.settle_background();
         changed
     }
 
@@ -2036,6 +2037,7 @@ impl OwnerRuntime {
     }
 
     fn drain_queued_requests(&mut self) {
+        self.settle_background();
         if self.close_state != WindowCloseState::Open || self.has_pending_document_request() || self.requests.busy() {
             return;
         }
@@ -2217,13 +2219,28 @@ impl OwnerRuntime {
     fn lifecycle(&mut self, state: Lifecycle) {
         self.session.renderer_mut().set_hidden(!state.presents());
         self.needs_present |= state.presents();
-        let Some(background) = background_change(self.backgrounded, state) else { return };
-        self.backgrounded = background;
-        if self.close_state != WindowCloseState::Open { return; }
-        if background {
-            self.checkpoint_recovery_soon();
+        if let Some(background) = background_change(self.backgrounded, state) {
+            self.backgrounded = background;
+            if self.close_state == WindowCloseState::Open {
+                if background {
+                    self.checkpoint_recovery_soon();
+                }
+                self.workspace_input(if background { WorkspaceInput::Suspend } else { WorkspaceInput::Resume }, wall_now_ms());
+            }
+            if !background {
+                self.shared.shell.background.release();
+            }
         }
-        self.workspace_input(if background { WorkspaceInput::Suspend } else { WorkspaceInput::Resume }, wall_now_ms());
+        self.settle_background();
+    }
+
+    fn settle_background(&self) {
+        let settled = !self.requests.busy()
+            && self.workspaces.as_ref().is_none_or(WorkspaceController::suspend_settled)
+            && self.recovery.as_ref().is_none_or(|recovery| recovery.checkpointed(web_time::Instant::now()));
+        if self.backgrounded && settled {
+            self.shared.shell.background.release();
+        }
     }
 
     fn finish_window_close(&mut self) {
@@ -3444,6 +3461,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::Recovery(reply) => {
                 self.rt.on_recovery(reply);
+                self.rt.settle_background();
                 *immediate_expedite = true;
             }
             OwnerMsg::RespondSessionRecovery { serial, choice } => {
@@ -5440,6 +5458,45 @@ mod tests {
         owner.finish_host_requests(|_| {});
         assert_eq!(owner.pending_requests(), 0);
         assert!(owner.host_error().is_some());
+    }
+
+    #[test]
+    fn mob_2_a_backgrounded_process_ends_its_background_hold_only_after_the_last_settings_write() {
+        let (dir, roots, mut owner) = settings_fixture();
+        let ended = Arc::new(AtomicBool::new(false));
+        let hold = |owner: &super::fixture::OwnerFixture| {
+            let ended = Arc::clone(&ended);
+            owner.background().hold(Box::new(move || ended.store(true, Ordering::SeqCst)));
+        };
+        let settle = |owner: &mut super::fixture::OwnerFixture, why: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !ended.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < deadline, "{why}");
+                owner.turn();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        owner.hold_storage(true);
+        owner.dispatch(UiAction::SetTheme { theme: Some(layer_ui::Theme::Dark) });
+        owner.turn();
+        hold(&owner);
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
+        for _ in 0..8 {
+            owner.turn();
+            assert!(!ended.load(Ordering::SeqCst), "the background hold stays while the settings write is held");
+        }
+        owner.hold_storage(false);
+        settle(&mut owner, "the hold ends once the write and the recovery checkpoint are done");
+        assert_eq!(saved_theme(&roots), Some(layer_ui::Theme::Dark));
+        ended.store(false, Ordering::SeqCst);
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        owner.turn();
+        hold(&owner);
+        owner.turn();
+        assert!(!ended.load(Ordering::SeqCst), "a foreground process keeps a later hold until it goes to the background");
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
+        settle(&mut owner, "the hold ends once the next background checkpoint is done");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

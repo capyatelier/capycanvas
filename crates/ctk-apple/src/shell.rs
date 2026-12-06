@@ -122,7 +122,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             },
             compositor,
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
-            services: Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(
+            services: Arc::new(crate::services::AppleServices::new(
                 objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()).collect())),
             initial_scale: opened.scale,
             form_factor: opened.form_factor,
@@ -206,7 +206,7 @@ pub(crate) fn accessibility_view() -> Option<*mut c_void> {
     with_state(|state| state.native.accessibility_view())
 }
 
-fn native_window() -> Option<Rc<dyn NativeWindow>> {
+pub(crate) fn native_window() -> Option<Rc<dyn NativeWindow>> {
     with_state(|state| Rc::clone(&state.native))
 }
 
@@ -216,6 +216,37 @@ pub(crate) fn layout_changed() {
 
 pub(crate) fn lifecycle_changed(lifecycle: Lifecycle) {
     with_state(|state| state.publish_lifecycle(lifecycle));
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn native_lifecycle_changed() {
+    with_state(|state| state.publish_lifecycle(state.native.lifecycle()));
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn suspend(release: ctk_runtime::platform::Job) {
+    let mut release = Some(release);
+    with_state(|state| {
+        if let Some(release) = release.take() {
+            state.shared.shell.background.hold(release);
+        }
+        state.publish_lifecycle(Lifecycle::Suspended);
+    });
+    if let Some(release) = release {
+        release();
+    }
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn memory_pressure() {
+    with_state(|state| {
+        PlatformEvent::MemoryPressure(ctk_runtime::lifecycle::MemoryPressure::Critical).publish(&state.shared, &state.comp_tx, &state.ui_tx);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_open() -> bool {
+    with_state(|_| ()).is_some()
 }
 
 pub(crate) fn request_close() {

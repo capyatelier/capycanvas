@@ -11,6 +11,8 @@ mod layers;
 mod menu_bar;
 #[cfg(target_vendor = "apple")]
 mod native;
+#[cfg(target_vendor = "apple")]
+mod pasteboard;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod fingers;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -19,6 +21,8 @@ mod pencil;
 mod pacing;
 #[cfg(target_vendor = "apple")]
 mod presented;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod services;
 #[cfg(target_vendor = "apple")]
 mod shell;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
@@ -38,6 +42,7 @@ pub use uikit::{run_app, terminate_app};
 pub use clock::{thread_cpu_ms, uptime_ns};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
+pub use services::on_opened_files;
 #[cfg(target_vendor = "apple")]
 pub use shell::{AppleEmbeddedSurface, AppleRuntimePlatform};
 #[cfg(target_vendor = "apple")]

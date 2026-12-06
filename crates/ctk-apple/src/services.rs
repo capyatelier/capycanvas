@@ -1,0 +1,221 @@
+use ctk_runtime::services::{DataKinds, FileChoice, FileFilter, FileHandle};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub(crate) const TEXT_TYPE: &str = "public.utf8-plain-text";
+pub(crate) const PNG_TYPE: &str = "public.png";
+pub(crate) const FILE_URL_TYPE: &str = "public.file-url";
+
+pub(crate) fn chooser_extensions(filters: &[FileFilter]) -> Vec<&'static str> {
+    let mut extensions: Vec<&'static str> = Vec::new();
+    for extension in filters.iter().flat_map(|filter| filter.extensions.iter().copied()) {
+        if !extensions.iter().any(|known| known.eq_ignore_ascii_case(extension)) {
+            extensions.push(extension);
+        }
+    }
+    extensions
+}
+
+pub(crate) fn save_name(name: &str, filters: &[FileFilter]) -> String {
+    let extensions = chooser_extensions(filters);
+    let typed = Path::new(name).extension().and_then(|typed| typed.to_str())
+        .is_some_and(|typed| extensions.iter().any(|known| known.eq_ignore_ascii_case(typed)));
+    match extensions.first() {
+        Some(extension) if !typed => format!("{name}.{extension}"),
+        _ => name.to_owned(),
+    }
+}
+
+pub(crate) fn picked<S: AsRef<str>>(urls: &[S]) -> FileChoice {
+    let files: Vec<FileHandle> = urls.iter().filter_map(|url| crate::drop::file(url.as_ref())).collect();
+    if files.is_empty() { FileChoice::Cancelled } else { FileChoice::Selected(files) }
+}
+
+pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) -> DataKinds {
+    types.iter().fold(DataKinds::empty(), |kinds, offered| kinds | match offered.as_ref() {
+        TEXT_TYPE => DataKinds::TEXT,
+        PNG_TYPE => DataKinds::PNG,
+        FILE_URL_TYPE => DataKinds::FILES,
+        other if Some(other) == app => DataKinds::APP,
+        _ => DataKinds::empty(),
+    })
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn save_placeholder(name: &str) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let folder = std::env::temp_dir()
+        .join(format!("ctk-save-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&folder)?;
+    let placeholder = folder.join(Path::new(name).file_name().ok_or_else(|| std::io::Error::other("The file has no name"))?);
+    std::fs::File::create(&placeholder)?;
+    Ok(placeholder)
+}
+
+pub(crate) type OpenFileHandler = Box<dyn Fn(Vec<PathBuf>) + Send>;
+
+#[derive(Default)]
+pub(crate) struct OpenedFiles {
+    handler: Option<OpenFileHandler>,
+    waiting: Vec<PathBuf>,
+}
+
+impl OpenedFiles {
+    pub(crate) fn opened(&mut self, files: Vec<FileHandle>) {
+        let paths = files.iter().filter_map(|file| file.local_path().map(Path::to_path_buf));
+        match &self.handler {
+            Some(handler) => handler(paths.collect()),
+            None => self.waiting.extend(paths),
+        }
+    }
+
+    pub(crate) fn listen(&mut self, handler: OpenFileHandler) {
+        let waiting = std::mem::take(&mut self.waiting);
+        if !waiting.is_empty() {
+            handler(waiting);
+        }
+        self.handler = Some(handler);
+    }
+}
+
+pub(crate) static OPENED: Mutex<OpenedFiles> = Mutex::new(OpenedFiles { handler: None, waiting: Vec::new() });
+
+pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
+    OPENED.lock().unwrap().listen(Box::new(handler));
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) use apple::{AppleServices, content_types, file_url};
+#[cfg(target_os = "ios")]
+pub(crate) use apple::accessed_url;
+
+#[cfg(target_vendor = "apple")]
+mod apple {
+    use ctk_runtime::services::{
+        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
+        ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
+    };
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::msg_send;
+    use objc2_foundation::{NSArray, NSString, NSURL};
+    use std::sync::Mutex;
+
+    pub(crate) struct AppleServices {
+        app: Mutex<Option<&'static str>>,
+        settings: SystemSettingsSource,
+    }
+
+    impl AppleServices {
+        pub(crate) fn new(languages: Vec<String>) -> Self {
+            Self { app: Mutex::default(), settings: SystemSettingsSource::new(SystemSettings { languages, ..SystemSettings::default() }) }
+        }
+
+        fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
+    }
+
+    impl PlatformServices for AppleServices {
+        fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+            dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
+                Some(native) => native.choose_files(request, done),
+                None => done(Err(ServiceError::Failed("The window closed".into()))),
+            });
+            Pending::done()
+        }
+
+        fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
+            match source {
+                ClipboardSource::Clipboard => super::pasteboard_kinds(&crate::pasteboard::types(), self.app_type()),
+                ClipboardSource::Primary => DataKinds::empty(),
+            }
+        }
+
+        fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+            let app = self.app_type();
+            match source {
+                ClipboardSource::Clipboard => complete_on_worker(done, move || Ok(crate::pasteboard::read(accept, app))),
+                ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+            }
+            Pending::done()
+        }
+
+        fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+            if source == ClipboardSource::Primary {
+                complete_on_worker(done, || Err(ServiceError::Unsupported));
+                return;
+            }
+            if let Some(app) = &payload.app {
+                *self.app.lock().unwrap() = Some(app.media_type);
+            }
+            complete_on_worker(done, move || crate::pasteboard::write(&payload));
+        }
+
+        fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+    }
+
+    pub(crate) fn content_types(extensions: &[&str]) -> Retained<NSArray<AnyObject>> {
+        let Some(class) = AnyClass::get(c"UTType") else { return NSArray::new() };
+        let types: Vec<Retained<AnyObject>> = if extensions.is_empty() {
+            let item: Option<Retained<AnyObject>> = unsafe { msg_send![class, typeWithIdentifier: &*NSString::from_str("public.item")] };
+            item.into_iter().collect()
+        } else {
+            extensions.iter().filter_map(|extension| -> Option<Retained<AnyObject>> {
+                unsafe { msg_send![class, typeWithFilenameExtension: &*NSString::from_str(extension)] }
+            }).collect()
+        };
+        NSArray::from_retained_slice(&types)
+    }
+
+    pub(crate) fn file_url(path: &std::path::Path) -> Retained<NSURL> {
+        NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn accessed_url(url: &NSURL) -> Option<String> {
+        let _ = unsafe { url.startAccessingSecurityScopedResource() };
+        url.absoluteString().map(|url| url.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn filter(extensions: &[&'static str]) -> FileFilter {
+        FileFilter { name: "Images".into(), extensions: extensions.to_vec() }
+    }
+
+    #[test]
+    fn mob_1_chooser_requests_and_pasteboard_types_convert_to_shared_kinds() {
+        let filters = [filter(&["capy"]), filter(&["png", "PNG", "jpg"])];
+        assert_eq!(chooser_extensions(&filters), ["capy", "png", "jpg"]);
+        assert_eq!(save_name("Sketch", &filters), "Sketch.capy");
+        assert_eq!(save_name("Sketch.PNG", &filters), "Sketch.PNG");
+        assert_eq!(save_name("Notes.v2", &[]), "Notes.v2");
+        assert_eq!(picked::<&str>(&[]), FileChoice::Cancelled);
+        assert_eq!(picked(&["file:///Users/painter/Sky%20study.capy", "https://example.org/a.png"]),
+            FileChoice::Selected(vec![FileHandle::local("/Users/painter/Sky study.capy")]));
+        let offered = [TEXT_TYPE, PNG_TYPE, FILE_URL_TYPE, "application/x-capycanvas-clip", "public.tiff"];
+        assert_eq!(pasteboard_kinds(&offered, None), DataKinds::TEXT | DataKinds::PNG | DataKinds::FILES);
+        assert_eq!(pasteboard_kinds(&offered, Some("application/x-capycanvas-clip")),
+            DataKinds::TEXT | DataKinds::PNG | DataKinds::FILES | DataKinds::APP);
+        let placeholder = save_placeholder("Sketch.capy").unwrap();
+        assert_eq!((placeholder.file_name().unwrap().to_str(), std::fs::metadata(&placeholder).unwrap().len()), (Some("Sketch.capy"), 0));
+        std::fs::remove_dir_all(placeholder.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn mob_3_files_opened_before_the_app_listens_reach_it_first_and_in_order() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let mut opened = OpenedFiles::default();
+        opened.opened(vec![FileHandle::local("/Users/painter/a.capy"), FileHandle::local("/Users/painter/b.png")]);
+        let sink = Arc::clone(&received);
+        opened.listen(Box::new(move |paths| sink.lock().unwrap().push(paths)));
+        opened.opened(vec![FileHandle::local("/Users/painter/c.capy")]);
+        assert_eq!(*received.lock().unwrap(), [
+            vec![PathBuf::from("/Users/painter/a.capy"), PathBuf::from("/Users/painter/b.png")],
+            vec![PathBuf::from("/Users/painter/c.capy")],
+        ]);
+    }
+}

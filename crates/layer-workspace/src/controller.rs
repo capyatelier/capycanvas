@@ -1563,6 +1563,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         [save, renew, incoming].into_iter().flatten().min()
     }
 
+    pub fn suspend_settled(&self) -> bool {
+        self.suspended && !self.close_after_task && self.task.is_none()
+    }
+
     pub fn tick<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) -> UiChange {
         self.manager.clock.set(now);
         self.refresh_notice(session);

@@ -255,6 +255,10 @@ impl OwnerFixture {
         &self.body.app().rt.session
     }
 
+    pub(super) fn background(&self) -> &ctk_runtime::lifecycle::BackgroundFlush {
+        &self.body.app().rt.shared.shell.background
+    }
+
     pub(super) fn host_requests_busy(&self) -> bool {
         self.body.app().rt.requests.busy()
     }

@@ -1,5 +1,5 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
-use crate::lifecycle::{Lifecycle, PlatformEvent};
+use crate::lifecycle::{BackgroundFlush, Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::services::DropInput;
@@ -655,6 +655,7 @@ pub struct ShellOwned {
     next_input_seq: AtomicU64,
     lifecycle: AtomicU8,
     pub layout: ArcSwap<ShellLayout>,
+    pub background: BackgroundFlush,
 }
 
 impl ShellOwned {
@@ -850,6 +851,7 @@ impl RuntimeCore {
                 next_input_seq: AtomicU64::new(1),
                 lifecycle: AtomicU8::new(Lifecycle::Active as u8),
                 layout: ArcSwap::from_pointee(ShellLayout::default()),
+                background: BackgroundFlush::default(),
             },
             ui: UiOwned {
                 presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),

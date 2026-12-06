@@ -119,6 +119,10 @@ impl OwnerRecovery {
     pub(super) fn checkpoint_due(&self) -> Option<web_time::Instant> {
         (self.stores.is_some() && !self.busy && !self.restoring && !self.closing).then_some(self.next_checkpoint)
     }
+
+    pub(super) fn checkpointed(&self, now: web_time::Instant) -> bool {
+        !self.busy && self.checkpoint_due().is_none_or(|due| due > now)
+    }
 }
 
 fn interval() -> std::time::Duration { std::time::Duration::from_millis(SessionStores::checkpoint_interval_ms()) }
