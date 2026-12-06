@@ -107,7 +107,7 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             .finish();
         return;
     }
-    let focus_ring = state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
+    let focus_ring = (style.item_focus_ring && state.contains(Interaction::FOCUS_VISIBLE)).then_some(FocusRing {
         color: style.check_color,
         width: 2.0,
         offset: 1.0,

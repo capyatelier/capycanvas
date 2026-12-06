@@ -82,6 +82,19 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_focused_menu_rows_show_the_libadwaita_fill_without_a_ring() {
+        let theme = CapyTheme::default();
+        let style = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::default());
+        let model = PopupModel::from_sections(1, (), "Layer".into(), vec![vec![PopupItemSpec::command("New", Some(()))]], Rect::new(0., 0., 40., 24.), &style, 0);
+        let mut focused = model.clone();
+        focused.keyboard_focus = true;
+        let scene = MenuPopup { class: CapyMenu::Context, popup: &focused, hovered_item: Some(0), scale: 1. }.scene(&theme);
+        let hover = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::HOVER).item_fill;
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover.0)));
+        assert!(!scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
+    }
+
+    #[test]
     fn menu_choices_show_the_gtk_check_mark_and_choice_lists_keep_their_radio_ring() {
         let theme = CapyTheme::default();
         let mut choice = PopupItemSpec::command("Normal", Some(()));
