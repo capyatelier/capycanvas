@@ -1,7 +1,7 @@
 //! One cancellable color candidate, prepared on the existing GPU owner/device.
 use super::*;
 use layer_core::{BrushSnapshot, Document, color::DocumentColor};
-use std::time::Instant;
+use web_time::Instant;
 
 #[cfg(any(test, feature = "test-support"))]
 static COLOR_PROVIDER_HOOK: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = std::sync::Mutex::new(None);
@@ -145,13 +145,13 @@ impl RenderWorker {
 }
 
 impl Worker {
-    pub(super) fn prepare_color(&mut self, request: Request, startup_busy: bool) {
+    pub(super) async fn prepare_color(&mut self, request: Request, startup_busy: bool, wait: &WorkerWait) {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = COLOR_PROVIDER_HOOK.lock().unwrap().clone() { hook(); }
         let result = if startup_busy || self.prepared_color.is_some() {
             Err("The canvas renderer is still preparing another operation".into())
         } else {
-            self.color_candidate(&request)
+            self.color_candidate(&request, wait).await
         };
         let result = result.map(|candidate| {
             self.prepared_color = Some(candidate);
@@ -161,7 +161,7 @@ impl Worker {
         }
     }
 
-    fn color_candidate(&self, request: &Request) -> Result<Prepared, String> {
+    async fn color_candidate(&self, request: &Request, wait: &WorkerWait) -> Result<Prepared, String> {
         let deadline = Instant::now() + Duration::from_secs(60);
         let check = || {
             if request.cancelled.load(Ordering::Acquire) {
@@ -188,7 +188,7 @@ impl Worker {
         renderer.finish_startup_catalog();
         while !renderer.poll_startup().map_err(error)?.brush_ready {
             check()?;
-            std::thread::sleep(Duration::from_millis(2));
+            wait.after(Duration::from_millis(2)).await;
         }
         check()?;
         let document = &request.project;
@@ -217,7 +217,7 @@ impl Worker {
                 std::task::Poll::Pending => {},
             }
             check()?;
-            std::thread::sleep(Duration::from_millis(2));
+            wait.after(Duration::from_millis(2)).await;
         }
         let (completed,finished)=mpsc::channel();
         renderer.on_gpu_done(move || {let _=completed.send(());});
@@ -228,7 +228,7 @@ impl Worker {
                 Err(mpsc::TryRecvError::Empty)=>{},
             }
             check()?;
-            std::thread::sleep(Duration::from_millis(2));
+            wait.after(Duration::from_millis(2)).await;
         }
         let mut presenter = workspace_presenter(
             &renderer,
@@ -239,7 +239,7 @@ impl Worker {
         while !presenter.prepare_chrome(&renderer) {
             check()?;
             renderer.poll_startup().map_err(error)?;
-            std::thread::sleep(Duration::from_millis(2));
+            wait.after(Duration::from_millis(2)).await;
         }
         check()?;
         Ok(Prepared {

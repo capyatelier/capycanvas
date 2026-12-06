@@ -332,6 +332,9 @@ struct WorkerWait {
 }
 impl WorkerWait {
     fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default() } }
+    async fn after(&self, delay: Duration) {
+        self.until(Some(self.clock.now_ns().saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64))).await
+    }
     async fn until(&self, deadline_ns: Option<u64>) {
         self.deadline_ns.set(deadline_ns);
         let mut yielded = false;
@@ -2829,7 +2832,7 @@ impl Worker {
                     if result.is_ok() { self.pending_present = self.last_view.is_some(); }
                     let _ = reply.send(result);
                 }
-                Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty()),
+                Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty(), wait).await,
                 Command::AdoptColor(id) => {
                     self.adopt_color(id, telemetry_enabled)?;
                     startup_input = None;
