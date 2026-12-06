@@ -498,20 +498,7 @@ pub fn win32_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
     })
 }
 
-pub(crate) fn key_modifiers_for_platform(
-    modifiers: ctk::KeyModifiers,
-    platform: layer_ui::Platform,
-) -> layer_ui::Modifiers {
-    layer_ui::Modifiers {
-        command: if platform.apple() {
-            modifiers.logo
-        } else {
-            modifiers.ctrl
-        },
-        shift: modifiers.shift,
-        alt: modifiers.alt,
-    }
-}
+pub(crate) use layer_ui_app::key_modifiers_for_platform;
 
 pub(crate) fn key_press_to_ui_input(
     key: &KeyPress,

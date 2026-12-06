@@ -39,7 +39,7 @@ pub enum DialogItem {
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifiers,
-    AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
+    AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
@@ -56,6 +56,11 @@ mod workspace;
 const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
 const PRESET_OPERATIONS: [ExportDialogPresetOperation; 4] = [ExportDialogPresetOperation::Save, ExportDialogPresetOperation::Update,
     ExportDialogPresetOperation::Remove, ExportDialogPresetOperation::Reset];
+
+fn search_toggle(view: &PreferencesView) -> PageButton<'_, DialogItem> {
+    PageButton { item: FormPart { item: DialogItem::Search, target: FormTarget::Activate }, label: &view.search_label, icon: None,
+        kind: PageButtonKind::Search { active: view.searching }, class: CapyButton::Header, enabled: true }
+}
 
 pub(crate) enum Activation {
     Action(UiAction),
@@ -520,6 +525,10 @@ impl<'a> OpenDialog<'a> {
         Some(color(ColorEditorAction::Wheel { action }))
     }
 
+    pub(crate) fn key(&self, item: DialogItem, key: &ctk::KeyPress, platform: layer_ui::Platform) -> Option<UiAction> {
+        match self { Self::Preferences(_) => shortcuts::search_key(item, key, platform), _ => None }
+    }
+
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent, fields: &FormHost<DialogItem>) -> Option<UiAction> {
         if let Self::Workspace(view) = self { return workspace::commit(view, item, event, fields); }
         if let (Self::ProfileManager(_), DialogItem::ProfileSearch, TextFieldEvent::Edited(query)) = (self, item, event) {
@@ -630,9 +639,7 @@ impl<'a> OpenDialog<'a> {
                 } else if single_pane {
                     (None, preferences_form(view, fields))
                 } else {
-                    let toggle = PageButton { item: FormPart { item: DialogItem::Search, target: FormTarget::Activate }, label: &view.search_label, icon: None,
-                        kind: PageButtonKind::Search { active: view.searching }, class: CapyButton::Header, enabled: true };
-                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(toggle), form: navigation }), preferences_form(view, fields))
+                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), form: navigation }), preferences_form(view, fields))
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
@@ -704,6 +711,7 @@ impl<'a> OpenDialog<'a> {
                 item: FormPart { item: DialogItem::PropertiesAppearance, target: FormTarget::Activate }, label: &properties.view.proof,
                 icon: None, kind: PageButtonKind::Text, class: CapyButton::Standard, enabled: true,
             })),
+            Self::Preferences(view) if single_pane && !self.subpage(single_pane) => (Some(search_toggle(view)), header.end.map(button)),
             _ => (header.start.map(button), header.end.map(button)),
         };
         let (start, end, footer) = match self {

@@ -175,6 +175,15 @@ pub fn clipboard_command(key: &KeyPress) -> Option<ClipboardCommand> {
     }
 }
 
+pub fn shortcut_search_key(key: &KeyPress) -> bool {
+    let Some(KeyName { name, .. }) = key.name() else { return false };
+    let m = key.modifiers;
+    let named = name.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()) || name.starts_with("XF86");
+    let edits = clipboard_command(key).is_some() || (m.ctrl != m.logo && !m.alt && !m.shift
+        && matches!(name.to_ascii_lowercase().as_str(), "a" | "backspace" | "delete" | "arrowleft" | "arrowright" | "home" | "end"));
+    (m.ctrl || m.alt || m.logo || named) && !matches!(key.keysym, 0xffe1..=0xffee) && !edits
+}
+
 pub fn context_menu_key(key: &KeyPress) -> bool {
     !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
         && (key.keysym == KEYSYM_MENU || key.keysym == KEYSYM_F10 && key.modifiers.shift)
@@ -681,6 +690,20 @@ mod context_menu_keys {
         assert_eq!(press(0x31, "!").name(), Some(KeyName { name: "!".into(), latin: Some("1".into()) }));
         assert_eq!(name(0x0100_0444, "").as_deref(), Some("ф"));
         assert_eq!(name(0xff61, ""), None, "an unnamed function key is not a stray character");
+    }
+
+    #[test]
+    fn s4_shortcut_search_takes_chords_and_function_keys_but_not_text_editing() {
+        let key = |keysym, modifiers| KeyPress { keysym, utf8: String::new(), modifiers };
+        let ctrl = KeyModifiers { ctrl: true, ..Default::default() };
+        assert!(shortcut_search_key(&key(0x6b, ctrl)));
+        assert!(shortcut_search_key(&key(0x7a, ctrl)));
+        assert!(shortcut_search_key(&key(0xffbe, KeyModifiers::default())));
+        assert!(shortcut_search_key(&key(0x61, KeyModifiers { ctrl: true, shift: true, ..Default::default() })));
+        for keysym in [0x61, 0x63, 0x76, 0x78, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_HOME, KEYSYM_END, 0xffe3] {
+            assert!(!shortcut_search_key(&key(keysym, ctrl)), "{keysym:#x}");
+        }
+        assert!(!shortcut_search_key(&key(0x6b, KeyModifiers::default())));
     }
 
     #[test]

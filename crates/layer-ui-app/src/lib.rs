@@ -37,5 +37,9 @@ pub use panels::{SessionCommand, measure_header_action, measure_panel_batch};
 pub use textures::{TextureNamespace, TileImage};
 pub use property_nodes::SliderId;
 
+pub fn key_modifiers_for_platform(modifiers: ctk::KeyModifiers, platform: layer_ui::Platform) -> layer_ui::Modifiers {
+    layer_ui::Modifiers { command: if platform.apple() { modifiers.logo } else { modifiers.ctrl }, shift: modifiers.shift, alt: modifiers.alt }
+}
+
 #[cfg(test)]
 mod tests;

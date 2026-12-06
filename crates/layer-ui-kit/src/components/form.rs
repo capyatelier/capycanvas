@@ -924,17 +924,6 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let top = if m.panel { area.y + m.gap } else if stacked { area.y } else { area.y + ((area.height - text_height) * 0.5).round() };
         let label = Rect::new(inner.x, top, label_width, m.label.line_height);
         ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-        if let Some(tooltip) = reset {
-            let side = m.label.line_height;
-            let x = (label.x + ctx.measure_text(row.label, m.label, None).width.ceil() + m.gap).min(label.max_x() - side);
-            let target = Rect::new(x, label.y, side, side);
-            let state = bind_control(ctx, binding, FormPart { item: row.id, target: FormTarget::Reset }, target, row.enabled, MountedFocus::Button,
-                |r| labeled_node(Role::Button, "", tooltip, Some(r)));
-            let dot = side * 0.4;
-            let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
-            ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
-        }
         if let Some(height) = description {
             let below = Rect::new(inner.x, label.max_y() + m.f.subtitle_gap, label_width, height);
             ctx.declare(below).text(subtitle, m.subtitle, m.dim, TextAlign::Start).max_lines(None).finish();
@@ -946,6 +935,17 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             Rect::new(inner.max_x() - control_width, area.y + ((area.height - control_height) * 0.5).round(), control_width, control_height)
         };
         self.paint_control(ctx, theme, m, row, control, area, radii, binding);
+        if let Some(tooltip) = reset {
+            let side = m.label.line_height;
+            let x = (label.x + ctx.measure_text(row.label, m.label, None).width.ceil() + m.gap).min(label.max_x() - side);
+            let target = Rect::new(x, label.y, side, side);
+            let state = bind_control(ctx, binding, FormPart { item: row.id, target: FormTarget::Reset }, target, row.enabled, MountedFocus::Button,
+                |r| labeled_node(Role::Button, "", tooltip, Some(r)));
+            let dot = side * 0.4;
+            let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
+            ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
+                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1542,6 +1542,7 @@ pub enum FormValue<'a> {
     Text(&'a str),
     Draft(&'a str),
     Search(&'a str),
+    KeySearch(&'a str),
     Scrub(&'a str),
     Number(&'a NumericControl, f64),
 }
@@ -1586,6 +1587,7 @@ pub struct FormHost<I: Eq + Hash> {
     direction: std::cmp::Ordering,
     images: HashMap<u64, u64>,
     scrubs: HashSet<I>,
+    key_searches: HashSet<I>,
     press: Option<FieldPress<I>>,
     clicks: DoubleClickTracker<I>,
 }
@@ -1594,7 +1596,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
+            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -1619,6 +1621,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.scroll.show(page);
         self.numbers.clear();
         self.scrubs.clear();
+        self.key_searches.clear();
         let mut live = Vec::new();
         let mut drafted = None;
         for (id, value) in values {
@@ -1631,6 +1634,10 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                     (TextFieldKind::Text, text.to_owned())
                 }
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
+                FormValue::KeySearch(text) => {
+                    self.key_searches.insert(id);
+                    (TextFieldKind::Search, text.to_owned())
+                }
                 FormValue::Number(control, value) => {
                     self.numbers.insert(id, (control.clone(), value));
                     (TextFieldKind::Number, control.resolve(value, NumericOperation::Format).map(|v| v.edit).unwrap_or_default())
@@ -1740,6 +1747,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }
         if let Some((item, field)) = focused_in(&mut self.fields, focused) {
             if escape && !field.is_composing() { return Update::intent(FormEvent::Escape(Some((item, field.value())))); }
+            if self.key_searches.contains(&item) && !field.is_composing() && ctk::text_edit::shortcut_search_key(key) {
+                return Update::intent(FormEvent::Key { item, key: key.clone() });
+            }
             let steps = match key.keysym { KEYSYM_UP => 1.0, KEYSYM_DOWN => -1.0, _ => 0.0 };
             if steps != 0.0 && self.scrubs.contains(&item) && !field.is_composing() {
                 return Update::intent(FormEvent::Step { item, steps, modifiers: key.modifiers });

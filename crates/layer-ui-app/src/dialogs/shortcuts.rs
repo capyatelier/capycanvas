@@ -1,9 +1,9 @@
 use ctk::TextFieldEvent;
 use layer_ui::{
-    ActionPickerView, ContextMenu, ContextMenuItem, GESTURE_TRIGGERS, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
-    PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutRow, TriggerRow, UiAction,
+    ActionPickerView, ContextMenu, ContextMenuItem, GESTURE_TRIGGERS, KeyChord, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
+    Platform, PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutKeyInput, ShortcutRow, TriggerRow, UiAction,
 };
-use layer_ui_kit::components::form::{Form, FormBlock, FormControl, FormEntry, FormHost, FormRow, FormTarget, FormValue};
+use layer_ui_kit::components::form::{Form, FormBlock, FormControl, FormEntry, FormHost, FormRow, FormSetting, FormTarget, FormValue};
 
 use super::{Activation, DialogItem as D, entry, row};
 
@@ -67,7 +67,7 @@ pub(super) fn back(view: &PreferencesView) -> Option<PreferenceAction> {
 
 pub(super) fn field_values(view: &PreferencesView) -> Option<(D, FormValue<'_>)> {
     if let Some(picker) = picker(view) { return Some((D::PickerSearch, FormValue::Search(&picker.query))); }
-    (shown(view) && view.shortcut_editor.is_none() && view.modifier_editor.is_none()).then(|| (D::ShortcutSearch, FormValue::Search(&view.shortcut_query)))
+    (shown(view) && view.shortcut_editor.is_none() && view.modifier_editor.is_none()).then(|| (D::ShortcutSearch, FormValue::KeySearch(&view.shortcut_query)))
 }
 
 fn visible_modifiers(view: &PreferencesView) -> impl Iterator<Item = &layer_ui::ModifierKeyRow> { view.shortcut_page.modifiers.iter().filter(|m| m.visible) }
@@ -110,9 +110,9 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::ShortcutShow, _) => Some(menu(&copy.choose_actions, page.shows.iter().map(|c| (c.show, c.label.clone())), &page.show,
             |show| PreferenceAction::ShortcutShow { show })),
         (D::ShortcutCategories, FormTarget::Option(index)) => action(PreferenceAction::ShortcutCategory { id: Some(page.categories.get(index)?.id.clone()) }),
-        (D::Shortcut(group, index), _) => {
-            let groups = groups(view);
-            action(PreferenceAction::EditShortcut { id: groups.get(usize::from(group))?.1.get(usize::from(index))?.id.clone() })
+        (D::Shortcut(group, index), target) => {
+            let id = groups(view).get(usize::from(group))?.1.get(usize::from(index))?.id.clone();
+            action(if target == FormTarget::Reset { PreferenceAction::ResetShortcut { id } } else { PreferenceAction::EditShortcut { id } })
         }
         (D::ResetAllShortcuts, _) => action(PreferenceAction::ResetAllShortcuts),
         (D::ImportKeymap, _) => action(PreferenceAction::ChooseKeymapFile),
@@ -148,6 +148,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         }
         (D::ResetPen, _) => action(PreferenceAction::ResetTrigger { trigger: pen(view)?.trigger.clone() }),
         (D::PickerNothing, _) => action(PreferenceAction::ChooseAction { id: String::new() }),
+        (D::PickerReset, _) => action(PreferenceAction::ResetTrigger { trigger: picker(view).filter(|picker| picker.modified)?.trigger.clone() }),
         (D::PickerSection(section), FormTarget::Option(index)) => {
             let id = picker_ids(picker(view)?).find(|(s, i, _)| *s == Some(section) && *i == index)?.2.to_owned();
             action(PreferenceAction::ChooseAction { id })
@@ -170,6 +171,12 @@ pub(super) fn commit(item: D, event: &TextFieldEvent) -> Option<UiAction> {
         (D::PickerSearch, TextFieldEvent::Edited(query)) => Some(preference(PreferenceAction::SearchActionPicker { query: query.clone() })),
         _ => None,
     }
+}
+
+pub(super) fn search_key(item: D, key: &ctk::KeyPress, platform: Platform) -> Option<UiAction> {
+    let ctk::KeyName { name, latin } = key.name().filter(|_| item == D::ShortcutSearch)?;
+    let chord = KeyChord::new(&name, crate::key_modifiers_for_platform(key.modifiers, platform));
+    Some(preference(PreferenceAction::SearchShortcutKey { chord: ShortcutKeyInput { chord, latin } }))
 }
 
 pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Option<Form<'a, D>> {
@@ -220,19 +227,25 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         blocks.push(FormBlock::Heading(&empty.title));
         blocks.push(FormBlock::Note(&empty.description));
     } else if page.category.as_deref() == Some(MODIFIER_SECTION) {
-        blocks.push(FormBlock::List { id: D::ShortcutModifiers, entries: visible_modifiers(view).map(|m| FormEntry {
-            detail: &m.action, ..entry(&m.label)
-        }).collect() });
+        blocks.push(modifier_list(view));
         match view.capture.as_ref().filter(|capture| capture.id == MODIFIER_CAPTURE) {
             Some(capture) => capture_blocks(view, capture, &mut blocks),
             None => blocks.push(row(D::AddModifier, "", FormControl::Action(&copy.add_modifier))),
         }
     } else if page.category.is_some() || page.filtering {
+        if page.filtering && visible_modifiers(view).next().is_some() {
+            blocks.extend(page.categories.iter().find(|c| c.id == MODIFIER_SECTION).map(|c| FormBlock::Heading(&c.label)));
+            blocks.push(modifier_list(view));
+        }
         for (index, (title, rows)) in groups(view).into_iter().enumerate() {
             if !title.is_empty() { blocks.push(FormBlock::Heading(title)); }
-            blocks.extend(rows.into_iter().enumerate().map(|(row, spec)| FormBlock::Row(FormRow {
-                id: D::Shortcut(index as u16, row as u16), label: &spec.label, description: &spec.detail,
-                control: FormControl::Detail { value: label(view, spec), next: false }, enabled: true,
+            blocks.extend(rows.into_iter().enumerate().map(|(row, spec)| FormBlock::Setting(FormSetting {
+                row: FormRow {
+                    id: D::Shortcut(index as u16, row as u16), label: &spec.label, description: &spec.detail,
+                    control: FormControl::Detail { value: label(view, spec), next: false }, enabled: true,
+                },
+                reset: spec.modified.then_some(&*copy.reset_default),
+                toggles: Vec::new(),
             })));
         }
     } else {
@@ -241,6 +254,10 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         }).collect() });
     }
     Form { blocks }
+}
+
+fn modifier_list(view: &PreferencesView) -> FormBlock<'_, D> {
+    FormBlock::List { id: D::ShortcutModifiers, entries: visible_modifiers(view).map(|m| FormEntry { detail: &m.action, ..entry(&m.label) }).collect() }
 }
 
 fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> Form<'a, D> {
@@ -314,6 +331,7 @@ fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fiel
         FormBlock::Note(&picker.description),
         row(D::PickerSearch, "", FormControl::Field { field: fields.field(D::PickerSearch), placeholder: &copy.search_actions, unit: "", steps: false }),
     ];
+    if picker.modified { blocks.push(row(D::PickerReset, "", FormControl::Action(&copy.reset_default))); }
     if picker.nothing_visible {
         blocks.push(FormBlock::List { id: D::PickerNothing, entries: vec![FormEntry { selected: picker.nothing, ..entry(&picker.nothing_label) }] });
     }
@@ -339,14 +357,19 @@ mod tests {
 
     const VIEWPORT: [f32; 2] = [1400.0, 900.0];
 
-    struct Mounted { session: UiSession<DummyRenderer>, host: WorkspaceHost, t: u64 }
+    struct Mounted { session: UiSession<DummyRenderer>, host: WorkspaceHost, t: u64, viewport: [f32; 2] }
 
     impl Mounted {
+        fn open(page: SettingsPage, viewport: [f32; 2]) -> Self {
+            let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, viewport.map(|v| v as u32)), host: WorkspaceHost::new(), t: 0, viewport };
+            m.sync([UiAction::OpenSettings { page }]);
+            m
+        }
         fn sync(&mut self, actions: impl IntoIterator<Item = UiAction>) {
             for action in actions { self.session.dispatch(action).unwrap(); }
             self.t += 1_000_000;
             self.host.update_snapshot(Arc::new(snapshot_of(&mut self.session)), self.t);
-            let _ = self.host.build_scene(VIEWPORT, 1.0, Some(true), self.t);
+            let _ = self.host.build_scene(self.viewport, 1.0, Some(true), self.t);
         }
         fn view(&mut self) -> PreferencesView { snapshot_of(&mut self.session).preferences.as_ref().clone().unwrap() }
         fn hit(&self, item: D, target: FormTarget) -> Option<ctk_scene::Rect> {
@@ -362,25 +385,25 @@ mod tests {
                     .filter(|rect| layout.hits.hit_test_owned_scrolled([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], &[])
                         .is_some_and(|(_, _, hit, _)| layout.parts.with_overlay(*hit, |p| *p == part) == Some(true)))
             };
+            let viewport = self.viewport;
             for _ in 0..40 {
                 if find(&self.host).is_some() { break; }
                 self.t += 1_000;
-                let _ = self.host.scroll_event([VIEWPORT[0] * 0.5, VIEWPORT[1] * 0.5], [0.0, 40.0], self.t);
-                let _ = self.host.build_scene(VIEWPORT, 1.0, Some(true), self.t);
+                let _ = self.host.scroll_event([viewport[0] * 0.5, viewport[1] * 0.5], [0.0, 40.0], self.t);
+                let _ = self.host.build_scene(viewport, 1.0, Some(true), self.t);
             }
             let rect = find(&self.host).unwrap_or_else(|| panic!("{item:?} {target:?}"));
             let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
             self.t += 1_000;
-            let mut actions: Vec<_> = self.host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, VIEWPORT, self.t).into_ui_actions().collect();
-            actions.extend(self.host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, VIEWPORT, self.t + 1).into_ui_actions());
+            let mut actions: Vec<_> = self.host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, self.t).into_ui_actions().collect();
+            actions.extend(self.host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, self.t + 1).into_ui_actions());
             actions
         }
     }
 
     #[test]
     fn shortcut_editor_records_a_key_through_the_session_and_saves_it() {
-        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
-        m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         assert_eq!(m.click(D::ImportKeymap, FormTarget::Activate), [preference(PreferenceAction::ChooseKeymapFile)]);
         assert_eq!(m.click(D::ExportKeymap, FormTarget::Activate), [preference(PreferenceAction::ExportKeymap)]);
         let details = m.click(D::KeymapDetails, FormTarget::Activate);
@@ -420,8 +443,7 @@ mod tests {
 
     #[test]
     fn modifier_key_page_opens_its_per_tool_editor_and_the_action_picker() {
-        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
-        m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let index = m.view().shortcut_page.categories.iter().position(|c| c.id == MODIFIER_SECTION).unwrap();
         let open = m.click(D::ShortcutCategories, FormTarget::Option(index));
         m.sync(open);
@@ -445,8 +467,7 @@ mod tests {
 
     #[test]
     fn touch_trigger_rows_join_their_preference_group_like_gtk() {
-        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
-        m.sync([UiAction::OpenSettings { page: SettingsPage::Touch }]);
+        let mut m = Mounted::open(SettingsPage::Touch, VIEWPORT);
         let view = m.view();
         let fields = FormHost::default();
         let form = super::super::preferences_form(&view, &fields);
@@ -467,8 +488,7 @@ mod tests {
 
     #[test]
     fn pen_button_rows_open_their_per_tool_page_and_the_action_picker() {
-        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
-        m.sync([UiAction::OpenSettings { page: SettingsPage::Input }]);
+        let mut m = Mounted::open(SettingsPage::Input, VIEWPORT);
         let view = m.view();
         let groups = trigger_groups(&view);
         let (group, index) = groups.iter().enumerate().find_map(|(g, (_, rows))| rows.iter()
@@ -483,5 +503,87 @@ mod tests {
         assert!(m.view().shortcut_page.picker.is_some(), "the pen button picker opens on the Input page");
         let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
         assert_eq!(back, [preference(PreferenceAction::CloseActionPicker)]);
+    }
+
+    fn modifier_category() -> UiAction { preference(PreferenceAction::ShortcutCategory { id: Some(MODIFIER_SECTION.into()) }) }
+
+    #[test]
+    fn s1_a_changed_touch_gesture_resets_from_its_action_picker() {
+        let mut m = Mounted::open(SettingsPage::Touch, VIEWPORT);
+        let pick = m.click(D::Trigger(0, 0), FormTarget::Activate);
+        m.sync(pick.clone());
+        assert!(m.hit(D::PickerReset, FormTarget::Activate).is_none(), "an unchanged gesture offers no reset");
+        let trigger = m.view().shortcut_page.picker.unwrap().trigger;
+        let nothing = m.click(D::PickerNothing, FormTarget::Option(0));
+        m.sync(nothing.into_iter().chain(pick));
+        assert_eq!(m.click(D::PickerReset, FormTarget::Activate), [preference(PreferenceAction::ResetTrigger { trigger })]);
+    }
+
+    #[test]
+    fn s2_a_search_that_matches_only_modifier_keys_lists_them() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let query = m.view().shortcut_page.categories.iter().find(|c| c.id == MODIFIER_SECTION).unwrap().label.clone();
+        m.sync([preference(PreferenceAction::SearchShortcuts { query })]);
+        let view = m.view();
+        assert!(view.shortcuts.iter().all(|row| !row.visible) && view.shortcut_page.modifiers.iter().any(|row| row.visible));
+        let edit = m.click(D::ShortcutModifiers, FormTarget::Option(0));
+        assert!(matches!(&edit[..], [UiAction::Preferences { action: PreferenceAction::EditModifierKey { .. } }]), "{edit:?}");
+    }
+
+    #[test]
+    fn s3_the_modifier_page_keeps_add_and_the_recorder_with_no_modifier_keys() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let removals: Vec<_> = m.view().shortcut_page.modifiers.iter().map(|row| preference(PreferenceAction::RemoveModifierKey { key: row.key.clone() })).collect();
+        m.sync(removals.into_iter().chain([modifier_category()]));
+        assert!(m.view().shortcut_page.modifiers.is_empty());
+        let add = m.click(D::AddModifier, FormTarget::Activate);
+        assert_eq!(add, [preference(PreferenceAction::AddModifierKey)]);
+        m.sync(add);
+        assert!(m.hit(D::CancelCapture, FormTarget::Activate).is_some(), "the recorder shows");
+    }
+
+    #[test]
+    fn s4_pressing_a_shortcut_in_the_search_field_searches_by_key() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let focus = m.click(D::ShortcutSearch, FormTarget::Field);
+        m.sync(focus);
+        let press = KeyPress { keysym: 's' as u32, utf8: "s".into(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
+        let actions: Vec<_> = m.host.key_event(&press, m.t + 10).into_ui_actions().collect();
+        let chord = KeyChord::new("s", Modifiers { command: true, shift: false, alt: false });
+        assert_eq!(actions, [preference(PreferenceAction::SearchShortcutKey { chord: ShortcutKeyInput { chord, latin: None } })]);
+        let select_all = KeyPress { keysym: 'a' as u32, utf8: "a".into(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
+        assert!(m.host.key_event(&select_all, m.t + 20).ui_actions().next().is_none(), "text editing keys stay in the field");
+    }
+
+    #[test]
+    fn s8_back_while_recording_a_modifier_key_ends_the_recording() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m.sync([modifier_category()]);
+        let add = m.click(D::AddModifier, FormTarget::Activate);
+        m.sync(add);
+        assert!(m.view().capture.is_some());
+        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
+        m.sync(back);
+        assert!(m.view().capture.is_none(), "keys no longer go to a hidden recorder");
+    }
+
+    #[test]
+    fn s13_a_changed_shortcut_row_resets_from_the_list() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let category = m.view().shortcut_page.categories.iter().find(|c| c.id != MODIFIER_SECTION).unwrap().id.clone();
+        m.sync([preference(PreferenceAction::ShortcutCategory { id: Some(category) })]);
+        let id = m.view().shortcuts.iter().find(|row| row.visible && !row.bindings.is_empty()).unwrap().id.clone();
+        m.sync([PreferenceAction::EditShortcut { id: id.clone() }, PreferenceAction::RemoveShortcut { id: id.clone(), index: 0 },
+            PreferenceAction::CloseShortcutEditor].map(preference));
+        let view = m.view();
+        let (group, index) = groups(&view).iter().enumerate().find_map(|(g, (_, rows))| rows.iter().position(|row| row.id == id).map(|i| (g, i))).unwrap();
+        assert_eq!(m.click(D::Shortcut(group as u16, index as u16), FormTarget::Reset), [preference(PreferenceAction::ResetShortcut { id })]);
+    }
+
+    #[test]
+    fn p15_the_phone_page_list_keeps_the_search_button() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, [412.0, 860.0]);
+        m.sync([preference(PreferenceAction::PageList)]);
+        assert_eq!(m.click(D::Search, FormTarget::Activate), [preference(PreferenceAction::ToggleSearch { open: true })]);
     }
 }

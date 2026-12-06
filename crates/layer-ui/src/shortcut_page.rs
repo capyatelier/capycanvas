@@ -715,7 +715,7 @@ pub(crate) fn view_localized(
             .map(|(id, label, count)| ShortcutCategoryView { id, label, count, count_label: count.to_string() })
             .filter(|c| c.count > 0 || c.id == MODIFIER_SECTION)
             .collect(),
-        empty: ((filtering || state.category.is_some()) && visible == 0).then(|| empty(state, query, platform, l)),
+        empty: (filtering && visible == 0).then(|| empty(state, query, platform, l)),
         triggers,
         picker,
         modifiers,

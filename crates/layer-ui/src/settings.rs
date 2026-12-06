@@ -2249,6 +2249,9 @@ impl PreferencesState {
                 }) {
                     return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_UNKNOWN_SHORTCUT_CATEGORY).to_string()));
                 }
+                if id.as_deref() != Some(crate::shortcut_page::MODIFIER_SECTION) && self.capture.as_ref().is_some_and(|c| c.id == crate::shortcuts::MODIFIER_CAPTURE) {
+                    self.capture = None;
+                }
                 self.shortcut_page.category = id;
             }
             PreferenceAction::SearchShortcutKey { chord } => {
