@@ -739,6 +739,12 @@ impl InputRouter {
                         if self.pointer_surface.is_some() || self.hits_ui(pos) {
                             self.withdraw_content_hover(&mut emit);
                         }
+                        if self.pointer_surface.is_none() && self.hits_ui(pos) {
+                            self.pointer_over_chrome = true;
+                            self.ui_tx.send(ShellUiMsg::PointerHover {
+                                position_logical: Some(pos), source: Some(MOUSE_HOVER), modifiers, input_ns: time.event_ns,
+                            });
+                        }
                     }
                     return;
                 }
@@ -1163,8 +1169,15 @@ impl InputRouter {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                 }
                 let Some((_, target)) = self.pen_captures.remove(&tool_id) else {
-                    self.content_hover = (phase == PenPhase::Up && surface.is_none() && !self.hits_ui(position_logical))
+                    let over_chrome = self.hits_ui(position_logical);
+                    self.content_hover = (phase == PenPhase::Up && surface.is_none() && !over_chrome)
                         .then_some(PointerSource::Pen { tool_id });
+                    if phase == PenPhase::Up && surface.is_none() && over_chrome {
+                        self.pen_over_chrome = true;
+                        self.ui_tx.send(ShellUiMsg::PointerHover {
+                            position_logical: Some(position_logical), source: Some(PointerSource::Pen { tool_id }), modifiers, input_ns,
+                        });
+                    }
                     return true;
                 };
                 if target == CaptureTarget::Ui {
@@ -1614,8 +1627,12 @@ mod tests {
             ShellUiMsg::TransientDismissed { generation: 12, input_ns: 40 }));
         assert_eq!(f.pen(9, PenPhase::Move, [30.0, 80.0], 41), (true, vec![]));
         assert_eq!(f.pen(9, PenPhase::Up, [30.0, 80.0], 42), (true, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { source: Some(PointerSource::Pen { tool_id: 9 }), .. }));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 43), (true, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
+            position_logical: None, source: Some(PointerSource::Pen { tool_id: 9 }), ..
+        }));
         assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice");
         assert_eq!(f.pen(9, PenPhase::Up, [500.0, 80.0], 44), (true, vec![]));
     }
@@ -1642,6 +1659,9 @@ mod tests {
         }
         f.send(button(false, 21));
         assert_eq!(f.shared.shell.hover_sample(), Some(PointerHoverSample { pos: [100., 100.], source, modifiers }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
+            position_logical: Some([100., 100.]), source: Some(PointerSource::Mouse { .. }), input_ns: 21, ..
+        }), "a stroke released over chrome takes the chrome cursor at once");
         assert!(f.ui_rx.try_recv().is_err());
         f.send(RouterInput::PointerLeave { time_ns: 22 });
         assert!(f.shared.shell.hover_sample().is_none());
@@ -1901,6 +1921,9 @@ mod tests {
                 time_ns: 75,
             }, RouterAction::ContentPointerHover(None)]
         );
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
+            position_logical: Some([40.0, 40.0]), source: Some(PointerSource::Mouse { .. }), input_ns: 70, ..
+        }), "a canvas stroke released over chrome hovers the chrome");
 
         let leave = f.send(RouterInput::PointerLeave { time_ns: 80 });
         assert!(leave.is_empty(), "released canvas hover was already withdrawn");
@@ -2006,6 +2029,9 @@ mod tests {
         assert_eq!(f.pen(2, PenPhase::Down, [500.0, 500.0], 200), (true, vec![]));
         assert_eq!(f.pen(2, PenPhase::Move, [50.0, 50.0], 205), (true, vec![]));
         assert_eq!(f.pen(2, PenPhase::Up, [50.0, 50.0], 210), (true, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
+            position_logical: Some([50.0, 50.0]), source: Some(PointerSource::Pen { tool_id: 2 }), input_ns: 210, ..
+        }));
         assert!(f.ui_rx.try_recv().is_err());
 
         assert_eq!(f.pen(2, PenPhase::Down, [50.0, 50.0], 220), (false, vec![]));
@@ -2451,6 +2477,9 @@ mod tests {
         }
         let (up_to_content, up_actions) = f.pen(7, PenPhase::Up, [100.0, 400.0], 1000);
         assert!(up_to_content && up_actions.is_empty());
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover {
+            position_logical: Some([100.0, 400.0]), source: Some(PointerSource::Pen { tool_id: 7 }), input_ns: 1000, ..
+        }), "only the release over chrome reaches the UI");
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.comp_rx.try_recv().is_err());
     }
@@ -2723,7 +2752,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_latched_pen_crossing_ui_panel_sends_zero_ui_messages() {
+    fn canvas_latched_pen_crossing_ui_panel_sends_only_its_release_hover() {
         let mut f = RouterFixture::new();
         assert_eq!(f.pen(5, PenPhase::Down, [450.0, 200.0], 10), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
@@ -2733,6 +2762,7 @@ mod tests {
             assert!(f.ui_rx.try_recv().is_err());
         }
         assert_eq!(f.pen(5, PenPhase::Up, [80.0, 60.0], 100), (true, vec![]));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::PointerHover { source: Some(PointerSource::Pen { tool_id: 5 }), .. }));
         assert!(f.ui_rx.try_recv().is_err());
     }
 }

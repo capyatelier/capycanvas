@@ -74,6 +74,11 @@ fn canvas_system_cursor_follows_tools_and_every_input_source() {
     headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: canvas });
     expect("nonpainting touch on the canvas", CursorIcon::Hidden);
     headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Up, position_logical: canvas });
+    headless.pointer_press(ctk_headless::MouseButton::Primary, canvas);
+    headless.pointer_move(chrome);
+    expect("mouse stroke dragged over chrome", CursorIcon::Hidden);
+    headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
+    expect("mouse stroke released over chrome, before any further motion", CursorIcon::Default);
     headless.close();
 }
 
