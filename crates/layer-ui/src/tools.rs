@@ -1147,6 +1147,11 @@ impl ToolMemory {
             localizer.format(MessageId::BRUSH_SETTINGS_NAME_TAKEN, &args)
         })
     }
+    fn free_name(&self, stem: &str, group: ToolGroup, localizer: &Localizer) -> String {
+        let short = stem.chars().take(BRUSH_NAME_LIMIT - 8).collect::<String>();
+        crate::customization::unused_name(stem, |number| crate::color::numbered_name(localizer, &short, number),
+            |name| self.name_refusal(None, group, name, localizer).is_none())
+    }
     pub(crate) fn duplicate(&mut self, id: u32, localizer: &Localizer) -> Result<u32, String> {
         let base = self.base(id)? as u32;
         let mut settings = self.brushes.get(&id).map(|own| own.settings.clone()).unwrap_or_default();
@@ -1161,8 +1166,7 @@ impl ToolMemory {
         let mut args = fluent_bundle::FluentArgs::new();
         args.set("name", self.label(id, localizer).unwrap_or_default().chars().take(BRUSH_NAME_LIMIT - 5).collect::<String>());
         let stem = localizer.format(MessageId::WORKSPACE_COPY_NAME, &args).chars().take(BRUSH_NAME_LIMIT).collect::<String>();
-        let name = crate::customization::unused_name(&stem, |number| crate::color::numbered_name(localizer, &stem.chars().take(BRUSH_NAME_LIMIT - 8).collect::<String>(), number),
-            |name| self.name_refusal(None, group(base), name, localizer).is_none());
+        let name = self.free_name(&stem, group(base), localizer);
         let after_last = self.brushes.keys().next_back().map_or(Some(OWN_BRUSH_FIRST), |last| last.checked_add(1));
         let copy = after_last.zip(self.next_brush).map_or(after_last, |(after, next)| Some(after.max(next))).ok_or("There is no room for another brush")?;
         self.next_brush = copy.checked_add(1);
@@ -1270,9 +1274,10 @@ impl ToolMemory {
             items.insert(at, item);
         }
     }
-    pub(crate) fn restore(&mut self, id: u32, before: &Self) -> Result<(), String> {
-        let own = before.brushes.get(&id).filter(|_| !self.brushes.contains_key(&id)).ok_or("This brush can't be restored")?;
-        self.brushes.insert(id, own.clone());
+    pub(crate) fn restore(&mut self, id: u32, before: &Self, localizer: &Localizer) -> Result<(), String> {
+        let mut own = before.brushes.get(&id).filter(|_| !self.brushes.contains_key(&id)).ok_or("This brush can't be restored")?.clone();
+        own.name = self.free_name(&own.name, group(own.base), localizer);
+        self.brushes.insert(id, own);
         if let Some(values) = before.overrides.get(&id) { self.overrides.insert(id, values.clone()); }
         if let Some(colors) = before.colors.get(&id) { self.colors.insert(id, colors.clone()); }
         if let Some(curves) = before.curves.get(&id) { self.curves.insert(id, curves.clone()); }

@@ -152,6 +152,30 @@ fn delete_returns_references_to_the_base_brush_and_undo_restores_them() {
 }
 
 #[test]
+fn undoing_a_delete_after_its_name_was_reused_restores_the_brush_under_a_free_name() {
+    use crate::{BrushSettingsAction, NoticeActionId};
+    let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    let spray = DefaultBrushPreset::Spray as u32;
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let deleted = s.state.brush.preset;
+    let label = |s: &UiSession<Recorder>, id| s.tools.label(id, &s.state.localization).unwrap().to_string();
+    let name = label(&s, deleted);
+    brush_settings(&mut s, BrushSettingsAction::Delete).unwrap();
+    let notice = s.state.notice.clone().expect("the deletion offers Undo");
+    s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let newer = s.state.brush.preset;
+    assert_eq!(label(&s, newer), name, "the new copy takes the freed name");
+
+    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert_eq!(s.state.brush.preset, deleted);
+    assert_eq!(label(&s, newer), name, "the newer brush keeps its name");
+    assert_ne!(label(&s, deleted), name, "the restored brush takes a free name");
+    assert!(s.check_brush_name(newer, &label(&s, deleted)).is_err() && s.check_brush_name(deleted, &name).is_err(), "both names stay distinct in the group");
+    s.tools.validate().unwrap();
+}
+
+#[test]
 fn own_brushes_survive_saving_and_restoring_the_editing_state() {
     use crate::BrushSettingsAction;
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);

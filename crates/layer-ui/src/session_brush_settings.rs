@@ -961,7 +961,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn restore_brush(&mut self, id: u32, before: &ToolMemory, bookmarks: Option<crate::toolbar_preview::SliderBookmarks>) -> Result<(), String> {
-        self.tools.restore(id, before)?;
+        self.tools.restore(id, before, &self.state.localization)?;
         if let Some(bookmarks) = bookmarks {
             self.state.settings.slider_bookmarks.insert(id.to_string(), bookmarks);
             self.request_settings_save()?;
