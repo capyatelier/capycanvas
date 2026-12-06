@@ -18,7 +18,7 @@ pub fn report_panics() {
 }
 
 #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
-pub fn launch<App: CtkApp<Action = ()>>(parent_id: &str, title: &str, app: App, gpu: WebGpu) -> Result<(), String> {
+pub fn launch<App: CtkApp<Action = ()>>(parent_id: &str, title: &str, app: App, gpu: WebGpu) -> Result<CtkAppHost<App>, String> {
     report_panics();
     let config = ShellLaunchConfig { app_id: title.into(), title: title.into(), initial_size: [800, 600], min_size: [1, 1] };
     let (host, _) = CtkAppHost::launch(
@@ -30,7 +30,6 @@ pub fn launch<App: CtkApp<Action = ()>>(parent_id: &str, title: &str, app: App, 
         Arc::new(|| 0.0),
         Box::new(WebPlatform::new(parent_id)),
     )?;
-    std::mem::forget(host);
-    Ok(())
+    Ok(host)
 }
 

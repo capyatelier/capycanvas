@@ -3752,7 +3752,7 @@ impl ModelApp for OwnerLoopState {
             }
             now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
         });
-        while let Some(msg) = inbox.try_recv() {
+        while let Some(msg) = inbox.next_pending() {
             if let OwnerMsg::LocalWork(work) = msg {
                 work();
             }

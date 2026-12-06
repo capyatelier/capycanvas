@@ -1,5 +1,6 @@
 use crate::clock::{event_ns, now_ns};
-use crate::host::{self, Detached, FrameLoopHost};
+use crate::host::{self, FrameLoopHost};
+use ctk_loop::{ExitNotice, ShellJoin};
 use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk::{KeyModifiers, MouseButton, PointerPhase};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
@@ -33,11 +34,70 @@ extern "C" {
 
 const LAYERS: [&str; 4] = ["content", "ui", "menu", "tooltip"];
 
-type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>);
+struct ResizeWatch {
+    observer: web_sys::ResizeObserver,
+    _callback: Closure<dyn FnMut(js_sys::Array)>,
+}
+
+impl Drop for ResizeWatch {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
+struct Listener {
+    target: web_sys::EventTarget,
+    name: &'static str,
+    closure: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.target.remove_event_listener_with_callback(self.name, self.closure.as_ref().unchecked_ref());
+    }
+}
+
+#[derive(Default)]
+struct Exit {
+    stopped: bool,
+    waiting: Option<ExitNotice>,
+}
+
+struct WebShellExit;
+
+impl ShellJoin for WebShellExit {
+    fn join(self: Box<Self>) {}
+
+    fn on_exit(self: Box<Self>, done: ExitNotice) {
+        let done = EXIT.with(|exit| {
+            let mut exit = exit.borrow_mut();
+            if exit.stopped { Some(done) } else { exit.waiting.replace(done).and(None) }
+        });
+        if let Some(done) = done {
+            done();
+        }
+    }
+}
+
+fn stop_shell() {
+    let shell = SHELL.with(|shell| shell.borrow_mut().take());
+    drop(shell);
+    host::clear_shell_hooks();
+    COMMANDS.with(|commands| commands.borrow_mut().clear());
+    let waiting = EXIT.with(|exit| {
+        let mut exit = exit.borrow_mut();
+        exit.stopped = true;
+        exit.waiting.take()
+    });
+    if let Some(done) = waiting {
+        done();
+    }
+}
 
 thread_local! {
     static SHELL: RefCell<Option<WebShell>> = const { RefCell::new(None) };
     static COMMANDS: RefCell<VecDeque<ShellCmd>> = const { RefCell::new(VecDeque::new()) };
+    static EXIT: RefCell<Exit> = RefCell::default();
 }
 
 pub struct WebPlatform {
@@ -68,7 +128,7 @@ struct WebShell {
     pen: Arc<InputDevice>,
     cursors: ctk::CursorDecision,
     cursor_device: ctk::CursorDevice,
-    _listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
+    _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
 }
 
@@ -109,6 +169,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         let pen = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0),
             DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::HOVER.0 | DeviceFeatures::ERASER.0), 2));
         let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
+        EXIT.with(|exit| *exit.borrow_mut() = Exit::default());
         SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
             root: root.clone(),
             layers,
@@ -125,14 +186,16 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
         let gate = frame_gate.clone();
         host::set_shell_hooks(
-            Box::new(move |time_ns, period_ns| {
+            std::rc::Rc::new(move |time_ns, period_ns| {
                 with_shell(|shell| {
                     let target = FrameTarget { expected_present_ns: time_ns + period_ns, deadline_ns: time_ns + period_ns / 2, period_ns };
                     gate.tick(&shell.input.link.core, &shell.input.link.comp_tx, target);
                 });
             }),
-            Box::new(|| {
-                with_shell(WebShell::drain_commands);
+            std::rc::Rc::new(|| {
+                if with_shell(WebShell::drain_commands) == Some(true) {
+                    stop_shell();
+                }
             }),
         );
         Ok((
@@ -145,7 +208,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 form_factor: FormFactor::Desktop,
             },
             bind,
-            Box::new(Detached),
+            Box::new(WebShellExit),
         ))
     }
 }
@@ -166,17 +229,17 @@ fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
     SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
 }
 
-fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document) -> Vec<Closure<dyn FnMut(web_sys::Event)>> {
+fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document) -> Vec<Listener> {
     let window = web_sys::window().expect("window");
     let options = web_sys::AddEventListenerOptions::new();
     options.set_passive(false);
     let mut listeners = Vec::new();
-    let mut on = |target: &web_sys::EventTarget, name: &str, handler: fn(&mut WebShell, web_sys::Event)| {
+    let mut on = |target: &web_sys::EventTarget, name: &'static str, handler: fn(&mut WebShell, web_sys::Event)| {
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
             with_shell(|shell| handler(shell, event));
         });
         let _ = target.add_event_listener_with_callback_and_add_event_listener_options(name, closure.as_ref().unchecked_ref(), &options);
-        listeners.push(closure);
+        listeners.push(Listener { target: target.clone(), name, closure });
     };
     for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
         on(root, name, WebShell::pointer);
@@ -206,7 +269,15 @@ fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
     let options = web_sys::ResizeObserverOptions::new();
     options.set_box(web_sys::ResizeObserverBoxOptions::DevicePixelContentBox);
     observer.observe_with_options(root, &options);
-    Some((observer, closure))
+    Some(ResizeWatch { observer, _callback: closure })
+}
+
+impl Drop for WebShell {
+    fn drop(&mut self) {
+        for canvas in &self.layers {
+            canvas.remove();
+        }
+    }
 }
 
 impl WebShell {
@@ -407,7 +478,7 @@ impl WebShell {
         self.hide_popups(closed);
     }
 
-    fn drain_commands(&mut self) {
+    fn drain_commands(&mut self) -> bool {
         self.input.link.sync_sink();
         while let Some(command) = COMMANDS.with(|commands| commands.borrow_mut().pop_front()) {
             match command {
@@ -431,9 +502,11 @@ impl WebShell {
                     }
                 }
                 ShellCmd::RequestClose => self.input.link.request_close(),
+                ShellCmd::CloseWindow => return true,
                 _ => {}
             }
         }
+        false
     }
 
     fn hide_popups(&mut self, closed: Vec<PopupSlot>) {
@@ -494,7 +567,9 @@ impl ShellHandle for WebShellHandle {
         host::wake();
     }
 
-    fn stop(&self) {}
+    fn stop(&self) {
+        stop_shell();
+    }
 }
 
 struct WebCompositor {

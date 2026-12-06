@@ -6,6 +6,7 @@ use ctk_headless::{
     KEYSYM_RETURN, KeyEvent, KeyModifiers, MouseButton, PenPhase as HeadlessPenPhase, PenTool,
     PopupSlot as HeadlessPopupSlot, PresentationMode, SyntheticClock,
 };
+use ctk_runtime::platform::RuntimePlatform;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
@@ -542,6 +543,13 @@ pub struct HeadlessApp {
 
 impl HeadlessApp {
     pub fn launch(config: HeadlessAppConfig) -> Result<Self, String> {
+        Self::launch_on(config, |platform| platform)
+    }
+
+    fn launch_on(
+        config: HeadlessAppConfig,
+        platform: impl FnOnce(Box<HeadlessRuntimePlatform>) -> Box<dyn RuntimePlatform<HeadlessEmbeddedHost>>,
+    ) -> Result<Self, String> {
         let app_id = config.window.app_id.clone();
         let initial_size = config.window.initial_size;
         let screen = Some(config.screen.unwrap_or(ScreenInfo {
@@ -554,15 +562,15 @@ impl HeadlessApp {
             downloads_dir: config.downloads_dir,
             settings_path: std::env::temp_dir().join(format!("capy-headless-settings-{}.json", layer_core::PortableId::random())),
         });
-        let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
-        let platform_services = platform.services();
+        let (platform_box, controller_rx) = HeadlessRuntimePlatform::new(config.window);
+        let platform_services = platform_box.services();
         let canvas_slot = Arc::new(Mutex::new(None));
         let canvas_slot_init = canvas_slot.clone();
         let app = GpuApp::launch_with_platform(
             &app_id,
             initial_size,
             services,
-            platform,
+            platform(platform_box),
             move |embedded: HeadlessEmbeddedHost| {
                 let (parent, handle) = HeadlessCanvasParent::new(embedded.driver);
                 *canvas_slot_init.lock().unwrap() = Some(handle);
@@ -912,5 +920,59 @@ impl HeadlessApp {
 
     pub fn close(self) {
         self.app.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk_runtime::platform::{
+        AccessibilityFactory, JobLane, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellLaunchConfig, SpawnedShell,
+    };
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
+
+    struct WithoutPrewarm(Box<HeadlessRuntimePlatform>);
+
+    struct LanesWithoutPrewarm(Arc<dyn LoopHost>);
+
+    impl LoopHost for LanesWithoutPrewarm {
+        fn clock(&self) -> Arc<dyn RuntimeClock> {
+            self.0.clock()
+        }
+        fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String> {
+            self.0.register(stage, name)
+        }
+        fn job_lane(&self, name: &str) -> Result<JobLane, String> {
+            if name == "ui-shader-prewarm" { Err("no prewarm thread".into()) } else { self.0.job_lane(name) }
+        }
+        fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) {
+            self.0.exit_signal()
+        }
+    }
+
+    impl RuntimePlatform<HeadlessEmbeddedHost> for WithoutPrewarm {
+        fn loop_host(&self) -> Arc<dyn LoopHost> {
+            Arc::new(LanesWithoutPrewarm(self.0.loop_host()))
+        }
+        fn accessibility_factory(&self) -> AccessibilityFactory {
+            self.0.accessibility_factory()
+        }
+        fn spawn_shell(
+            self: Box<Self>,
+            config: ShellLaunchConfig,
+            shared: Arc<RuntimeCore>,
+            comp_tx: CompSender,
+            ui_tx: ShellUiSender,
+        ) -> Result<SpawnedShell<HeadlessEmbeddedHost>, String> {
+            self.0.spawn_shell(config, shared, comp_tx, ui_tx)
+        }
+    }
+
+    #[test]
+    fn launch_presents_with_lazy_pipelines_when_the_prewarm_lane_is_unavailable() {
+        let headless = HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithoutPrewarm(platform))).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        assert!(headless.app().ui_presents() > 0);
+        headless.close();
     }
 }

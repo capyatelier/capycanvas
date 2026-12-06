@@ -1,7 +1,7 @@
 use crate::compositor::start_compositor_loop;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    COMPOSITOR_STAGE, FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig, UI_STAGE,
+    COMPOSITOR_STAGE, FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig, Teardown, UI_STAGE,
 };
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
@@ -79,7 +79,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         )?;
         let comp_thread = start_compositor_loop::<App>(
             comp_slot,
-            loop_host.job_lane("ui-shader-prewarm")?,
+            loop_host.job_lane("ui-shader-prewarm").ok(),
             shell_ready.compositor,
             gpu_factory.clone(),
             thread_cpu_ms,
@@ -231,29 +231,30 @@ impl<App: CtkApp> CtkAppHost<App> {
         Ok(())
     }
 
-    fn signal_shutdown(&self) {
-        let _ = self.ui_tx.send(UiMsg::Shutdown);
-        let _ = self.comp_tx.send(CompMsg::Shutdown);
+    pub fn teardown(&mut self) -> Teardown {
+        if std::mem::replace(&mut self.closed, true) {
+            return Teardown::default();
+        }
+        let (ui_tx, comp_tx, shell, gpu) = (self.ui_tx.clone(), self.comp_tx.clone(), self.shell.clone(), self.gpu_factory.clone());
+        Teardown::default()
+            .then(move || {
+                let _ = ui_tx.send(UiMsg::Shutdown);
+                let _ = comp_tx.send(CompMsg::Shutdown);
+            })
+            .after(self.ui_thread.take())
+            .after(self.comp_thread.take())
+            .then(move || {
+                shell.send(ShellCmd::CloseWindow);
+                shell.stop();
+            })
+            .after(self.shell_join.take())
+            .then(move || gpu.on_shutdown())
     }
 
     pub fn finish_shutdown(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        self.signal_shutdown();
-        if let Some(t) = self.ui_thread.take() {
-            t.join();
-        }
-        if let Some(t) = self.comp_thread.take() {
-            t.join();
-        }
-        self.shell.send(ShellCmd::CloseWindow);
-        self.shell.stop();
-        if let Some(shell) = self.shell_join.take() {
-            shell.join();
-        }
-        self.gpu_factory.on_shutdown();
+        let (finished, waiting) = self.loop_host.exit_signal();
+        self.teardown().start(finished);
+        waiting.join();
     }
 }
 

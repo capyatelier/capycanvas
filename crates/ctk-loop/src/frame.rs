@@ -26,6 +26,7 @@ struct Entry {
     deadline_ns: Option<u64>,
     handles: u8,
     renders: u8,
+    due: bool,
     exits: Vec<ExitNotice>,
 }
 
@@ -38,7 +39,7 @@ impl Entry {
     }
 
     fn handleable(&self) -> bool {
-        self.body.is_some() && self.handles < HANDLES_PER_TURN && self.woken.load(Ordering::Acquire)
+        self.body.is_some() && self.handles < HANDLES_PER_TURN && (self.due || self.woken.load(Ordering::Acquire))
     }
 
     fn renderable(&self, now_ns: u64) -> bool {
@@ -62,6 +63,46 @@ impl LoopWaker for ScheduledWaker {
     }
 
     fn wait_until(&self, _deadline_ns: Option<u64>) {}
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameKind {
+    Animation,
+    Task,
+}
+
+pub struct FrameRequests {
+    visible: bool,
+    pending: Option<FrameKind>,
+}
+
+impl Default for FrameRequests {
+    fn default() -> Self {
+        Self { visible: true, pending: None }
+    }
+}
+
+impl FrameRequests {
+    pub fn request(&mut self) -> Option<FrameKind> {
+        if self.pending.is_some() {
+            return None;
+        }
+        let kind = if self.visible { FrameKind::Animation } else { FrameKind::Task };
+        self.pending = Some(kind);
+        Some(kind)
+    }
+
+    pub fn settle(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn set_visible(&mut self, visible: bool) -> Option<(FrameKind, FrameKind)> {
+        if std::mem::replace(&mut self.visible, visible) == visible {
+            return None;
+        }
+        let cancelled = self.pending.take()?;
+        self.request().map(|scheduled| (cancelled, scheduled))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -98,6 +139,7 @@ impl FrameScheduler {
             deadline_ns: None,
             handles: 0,
             renders: 0,
+            due: false,
             exits: Vec::new(),
         });
         (id, Arc::new(ScheduledWaker { woken, request: self.request.clone() }))
@@ -126,7 +168,7 @@ impl FrameScheduler {
     }
 
     pub fn deliver(&self) -> bool {
-        self.begin_turn();
+        self.begin_turn(None);
         while let Some((index, step)) = self.next_step(None) {
             self.run(index, step);
         }
@@ -134,7 +176,7 @@ impl FrameScheduler {
     }
 
     pub fn frame(&self, now_ns: u64) -> Option<u64> {
-        self.begin_turn();
+        self.begin_turn(Some(now_ns));
         while let Some((index, step)) = self.next_step(Some(now_ns)) {
             self.run(index, step);
         }
@@ -145,10 +187,11 @@ impl FrameScheduler {
             .min()
     }
 
-    fn begin_turn(&self) {
+    fn begin_turn(&self, frame_ns: Option<u64>) {
         for entry in self.entries.borrow_mut().iter_mut() {
             entry.handles = 0;
             entry.renders = 0;
+            entry.due = frame_ns.zip(entry.deadline_ns).is_some_and(|(now_ns, deadline_ns)| deadline_ns <= now_ns);
         }
     }
 
@@ -167,6 +210,7 @@ impl FrameScheduler {
             match step {
                 Step::Handle => {
                     entry.woken.store(false, Ordering::Release);
+                    entry.due = false;
                     entry.handles += 1;
                 }
                 Step::Render => {
@@ -236,6 +280,7 @@ impl FrameScheduler {
 mod tests {
     use super::*;
     use crate::{ChannelSender, channel};
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::{Mutex, mpsc};
 
@@ -404,14 +449,13 @@ mod tests {
     struct Ticker {
         log: Log,
         deadlines: VecDeque<Option<u64>>,
-        handles_left: usize,
+        stop: Arc<AtomicBool>,
     }
 
     impl LoopBody for Ticker {
         fn handle(&mut self) -> Handled {
             self.log.lock().unwrap().push("ticker.handle".into());
-            self.handles_left -= 1;
-            if self.handles_left == 0 { Handled::Stop } else { Handled::Changed }
+            if self.stop.load(Ordering::Acquire) { Handled::Stop } else { Handled::Idle }
         }
 
         fn render(&mut self) -> Option<u64> {
@@ -420,42 +464,111 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_deadline_renders_once_due_run_again_waits_for_the_next_frame_and_a_stopped_body_leaves_with_its_exit_notices() {
-        let world = World::new();
+    fn ticker(world: &World, deadlines: impl Into<VecDeque<Option<u64>>>) -> (u64, Arc<dyn LoopWaker>, Arc<AtomicBool>) {
         let (id, waker) = world.scheduler.register(LoopStage(0));
-        let log = world.log.clone();
-        world.scheduler.start(id, Box::new(move || {
-            Some(Box::new(Ticker { log, deadlines: [Some(50), crate::RUN_AGAIN, None].into(), handles_left: 2 }) as Box<dyn LoopBody>)
-        }));
+        let (log, stop, deadlines) = (world.log.clone(), Arc::new(AtomicBool::new(false)), deadlines.into());
+        let body_stop = stop.clone();
+        world.scheduler.start(id, Box::new(move || Some(Box::new(Ticker { log, deadlines, stop: body_stop }) as Box<dyn LoopBody>)));
+        (id, waker, stop)
+    }
+
+    fn exit_counter(exits: &Arc<AtomicUsize>) -> ExitNotice {
+        let exits = exits.clone();
+        Box::new(move || {
+            exits.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+
+    #[test]
+    fn a_due_deadline_is_handled_once_before_its_render_and_run_again_waits_for_the_next_frame() {
+        let world = World::new();
+        let _ticker = ticker(&world, [Some(50), crate::RUN_AGAIN, None]);
         assert_eq!(world.scheduler.frame(10), Some(50));
         assert_eq!(world.take(), ["ticker.render"]);
         assert_eq!(world.scheduler.frame(40), Some(50));
         assert!(world.take().is_empty());
         assert_eq!(world.scheduler.frame(50), crate::RUN_AGAIN);
+        assert_eq!(world.take(), ["ticker.handle", "ticker.render"]);
         assert_eq!(world.scheduler.frame(60), None);
-        assert_eq!(world.take(), ["ticker.render", "ticker.render"]);
+        assert_eq!(world.take(), ["ticker.handle", "ticker.render"]);
+        assert_eq!(world.scheduler.frame(70), None);
+        assert!(world.take().is_empty());
+    }
 
+    #[test]
+    fn a_stopped_body_leaves_with_its_exit_notices_and_later_notices_run_at_once() {
+        let world = World::new();
+        let (id, waker, stop) = ticker(&world, [None]);
+        assert_eq!(world.scheduler.frame(10), None);
         let exits = Arc::new(AtomicUsize::new(0));
-        let notice = |exits: &Arc<AtomicUsize>| {
-            let exits = exits.clone();
-            Box::new(move || {
-                exits.fetch_add(1, Ordering::Relaxed);
-            }) as ExitNotice
-        };
-        world.scheduler.on_exit(id, notice(&exits));
+        world.scheduler.on_exit(id, exit_counter(&exits));
         waker.wake();
-        assert!(world.scheduler.deliver());
+        assert!(!world.scheduler.deliver());
         assert_eq!(exits.load(Ordering::Relaxed), 0);
+        stop.store(true, Ordering::Release);
         waker.wake();
         assert!(!world.scheduler.deliver());
         assert_eq!(exits.load(Ordering::Relaxed), 1);
-        world.scheduler.on_exit(id, notice(&exits));
+        world.scheduler.on_exit(id, exit_counter(&exits));
         assert_eq!(exits.load(Ordering::Relaxed), 2);
-        assert_eq!(world.take(), ["ticker.handle", "ticker.handle"]);
         waker.wake();
         assert!(!world.scheduler.has_pending());
-        assert_eq!(world.scheduler.frame(70), None);
-        assert!(world.take().is_empty());
+    }
+
+    thread_local! {
+        static TEARDOWN: FrameScheduler = FrameScheduler::new(Arc::new(|| {}));
+    }
+
+    struct ScheduledExit(u64);
+
+    impl crate::ShellJoin for ScheduledExit {
+        fn join(self: Box<Self>) {}
+
+        fn on_exit(self: Box<Self>, done: ExitNotice) {
+            TEARDOWN.with(|scheduler| scheduler.on_exit(self.0, done));
+        }
+    }
+
+    #[test]
+    fn a_teardown_runs_each_step_after_the_previous_loop_exits_and_releases_last() {
+        let log = Log::default();
+        let loops: Vec<_> = (0..2).map(|_| TEARDOWN.with(|scheduler| {
+            let (id, waker) = scheduler.register(LoopStage(0));
+            let (log, stop) = (log.clone(), Arc::new(AtomicBool::new(false)));
+            let body_stop = stop.clone();
+            scheduler.start(id, Box::new(move || Some(Box::new(Ticker { log, deadlines: VecDeque::new(), stop: body_stop }) as Box<dyn LoopBody>)));
+            (id, waker, stop)
+        })).collect();
+        TEARDOWN.with(FrameScheduler::deliver);
+        let order = Log::default();
+        let step = |name: &'static str| {
+            let order = order.clone();
+            move || order.lock().unwrap().push(name.into())
+        };
+        let join = |index: usize| Some(Box::new(ScheduledExit(loops[index].0)) as Box<dyn crate::ShellJoin>);
+        crate::Teardown::default().then(step("signal")).after(join(0)).then(step("close shell")).after(join(1))
+            .then(step("release gpu")).start(Box::new(step("done")));
+        assert_eq!(*order.lock().unwrap(), ["signal"]);
+        for (index, expected) in [(0, vec!["signal", "close shell"]), (1, vec!["signal", "close shell", "release gpu", "done"])] {
+            loops[index].2.store(true, Ordering::Release);
+            loops[index].1.wake();
+            TEARDOWN.with(FrameScheduler::deliver);
+            assert_eq!(*order.lock().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn hiding_replaces_a_pending_animation_frame_with_a_task_and_showing_swaps_it_back() {
+        let mut requests = FrameRequests::default();
+        assert_eq!(requests.request(), Some(FrameKind::Animation));
+        assert_eq!(requests.request(), None);
+        assert_eq!(requests.set_visible(false), Some((FrameKind::Animation, FrameKind::Task)));
+        assert_eq!(requests.set_visible(false), None);
+        requests.settle();
+        assert_eq!(requests.request(), Some(FrameKind::Task));
+        assert_eq!(requests.set_visible(true), Some((FrameKind::Task, FrameKind::Animation)));
+        requests.settle();
+        assert_eq!(requests.set_visible(false), None);
+        assert_eq!(requests.request(), Some(FrameKind::Task));
     }
 }

@@ -1,7 +1,10 @@
 use crate::clock::{WebClock, now_ns};
-use ctk_loop::{ExitNotice, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin};
+use ctk_loop::{
+    ExitNotice, FrameKind, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -9,14 +12,14 @@ use wasm_bindgen::closure::Closure;
 const DEFAULT_PERIOD_NS: u64 = 16_666_667;
 const JOB_SLICE_NS: u64 = 4_000_000;
 
-type FrameHook = Box<dyn Fn(u64, u64)>;
-type TurnHook = Box<dyn Fn()>;
+type FrameHook = Rc<dyn Fn(u64, u64)>;
+type TurnHook = Rc<dyn Fn()>;
 
 struct Driver {
     delivery_posted: Cell<bool>,
-    frame_requested: Cell<bool>,
+    requests: RefCell<FrameRequests>,
+    frame_handle: Cell<Option<i32>>,
     timer: Cell<Option<i32>>,
-    visible: Cell<bool>,
     last_frame_ns: Cell<u64>,
     period_ns: Cell<u64>,
     port: Option<web_sys::MessagePort>,
@@ -37,9 +40,9 @@ impl Driver {
         });
         Self {
             delivery_posted: Cell::new(false),
-            frame_requested: Cell::new(false),
+            requests: RefCell::default(),
+            frame_handle: Cell::new(None),
             timer: Cell::new(None),
-            visible: Cell::new(true),
             last_frame_ns: Cell::new(0),
             period_ns: Cell::new(DEFAULT_PERIOD_NS),
             port,
@@ -79,6 +82,10 @@ impl LoopHost for FrameLoopHost {
 
     fn job_lane(&self, _name: &str) -> Result<JobLane, String> {
         Ok(Arc::new(FrameLane))
+    }
+
+    fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {
+        (Box::new(|| {}), Box::new(Detached))
     }
 }
 
@@ -132,8 +139,20 @@ pub(crate) fn set_shell_hooks(before_frame: FrameHook, after_turn: TurnHook) {
     });
 }
 
+pub(crate) fn clear_shell_hooks() {
+    DRIVER.with(|driver| {
+        driver.before_frame.take();
+        driver.after_turn.take();
+    });
+}
+
 pub(crate) fn set_visible(visible: bool) {
-    if DRIVER.with(|driver| !driver.visible.replace(visible) && visible) {
+    let swap = DRIVER.with(|driver| driver.requests.borrow_mut().set_visible(visible));
+    if let Some((cancelled, scheduled)) = swap {
+        DRIVER.with(|driver| cancel_frame(driver, cancelled));
+        schedule_frame(scheduled);
+    }
+    if visible {
         driver_frame_reset();
         request_frame();
     }
@@ -154,20 +173,32 @@ pub fn wake() {
 }
 
 pub(crate) fn request_frame() {
+    if let Some(kind) = DRIVER.with(|driver| driver.requests.borrow_mut().request()) {
+        schedule_frame(kind);
+    }
+}
+
+fn schedule_frame(kind: FrameKind) {
     DRIVER.with(|driver| {
-        if driver.frame_requested.replace(true) {
-            return;
-        }
-        let Some(window) = web_sys::window() else { return };
-        let requested = if driver.visible.get() {
-            window.request_animation_frame(driver.on_frame.as_ref().unchecked_ref()).is_ok()
-        } else {
-            window
+        let handle = web_sys::window().and_then(|window| match kind {
+            FrameKind::Animation => window.request_animation_frame(driver.on_frame.as_ref().unchecked_ref()).ok(),
+            FrameKind::Task => window
                 .set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_hidden_frame.as_ref().unchecked_ref(), 0)
-                .is_ok()
-        };
-        driver.frame_requested.set(requested);
+                .ok(),
+        });
+        driver.frame_handle.set(handle);
+        if handle.is_none() {
+            driver.requests.borrow_mut().settle();
+        }
     });
+}
+
+fn cancel_frame(driver: &Driver, kind: FrameKind) {
+    let (Some(window), Some(handle)) = (web_sys::window(), driver.frame_handle.take()) else { return };
+    match kind {
+        FrameKind::Animation => drop(window.cancel_animation_frame(handle)),
+        FrameKind::Task => window.clear_timeout_with_handle(handle),
+    }
 }
 
 fn driver_frame_reset() {
@@ -186,7 +217,8 @@ fn deliver() {
 
 fn frame(time_ns: u64) {
     let period_ns = DRIVER.with(|driver| {
-        driver.frame_requested.set(false);
+        driver.requests.borrow_mut().settle();
+        driver.frame_handle.set(None);
         let last = driver.last_frame_ns.replace(time_ns);
         let delta = time_ns.saturating_sub(last);
         if last != 0 && (4_000_000..=50_000_000).contains(&delta) {
@@ -195,11 +227,9 @@ fn frame(time_ns: u64) {
         driver.period_ns.get()
     });
     let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
-    DRIVER.with(|driver| {
-        if let Some(hook) = driver.before_frame.borrow().as_ref() {
-            hook(time_ns, period_ns);
-        }
-    });
+    if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
+        hook(time_ns, period_ns);
+    }
     let next = SCHEDULER.with(|scheduler| scheduler.frame(now_ns()));
     after_turn();
     finish_turn(posted);
@@ -207,11 +237,9 @@ fn frame(time_ns: u64) {
 }
 
 fn after_turn() {
-    DRIVER.with(|driver| {
-        if let Some(hook) = driver.after_turn.borrow().as_ref() {
-            hook();
-        }
-    });
+    if let Some(hook) = DRIVER.with(|driver| driver.after_turn.borrow().clone()) {
+        hook();
+    }
 }
 
 fn schedule(next: Option<u64>, period_ns: u64) {

@@ -1,6 +1,7 @@
 mod frame;
 
-pub use frame::{FrameScheduler, TurnRequest};
+pub use frame::{FrameKind, FrameRequests, FrameScheduler, TurnRequest};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -146,10 +147,7 @@ pub fn channel<T>(waker: Arc<dyn LoopWaker>) -> (ChannelSender<T>, mpsc::Receive
     (ChannelSender::new(tx, waker), rx)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub type ExitNotice = Box<dyn FnOnce() + Send>;
-#[cfg(target_arch = "wasm32")]
-pub type ExitNotice = Box<dyn FnOnce()>;
+pub type ExitNotice = Job;
 
 pub trait ShellJoin: Send + 'static {
     fn join(self: Box<Self>);
@@ -298,6 +296,51 @@ pub trait LoopHost: Send + Sync + 'static {
     fn clock(&self) -> Arc<dyn RuntimeClock>;
     fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
     fn job_lane(&self, name: &str) -> Result<JobLane, String>;
+    fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>);
+}
+
+enum TeardownStep {
+    Exit(Box<dyn ShellJoin>),
+    Run(ExitNotice),
+}
+
+#[derive(Default)]
+#[must_use]
+pub struct Teardown(VecDeque<TeardownStep>);
+
+impl Teardown {
+    pub fn after(mut self, join: Option<Box<dyn ShellJoin>>) -> Self {
+        self.0.extend(join.map(TeardownStep::Exit));
+        self
+    }
+
+    pub fn then(mut self, work: impl FnOnce() + MaybeSend + 'static) -> Self {
+        self.0.push_back(TeardownStep::Run(Box::new(work)));
+        self
+    }
+
+    pub fn chain(mut self, next: Teardown) -> Self {
+        self.0.extend(next.0);
+        self
+    }
+
+    pub fn start(mut self, done: ExitNotice) {
+        loop {
+            match self.0.pop_front() {
+                None => return done(),
+                Some(TeardownStep::Run(work)) => work(),
+                Some(TeardownStep::Exit(join)) => return join.on_exit(Box::new(move || self.start(done))),
+            }
+        }
+    }
+}
+
+struct ExitWait(mpsc::Receiver<()>);
+
+impl ShellJoin for ExitWait {
+    fn join(self: Box<Self>) {
+        let _ = self.0.recv();
+    }
 }
 
 type GateWaiters = Option<Vec<Arc<dyn LoopWaker>>>;
@@ -357,6 +400,10 @@ impl LoopHost for GatedHost {
 
     fn job_lane(&self, name: &str) -> Result<JobLane, String> {
         self.host.job_lane(name)
+    }
+
+    fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {
+        self.host.exit_signal()
     }
 }
 
@@ -434,6 +481,14 @@ impl LoopHost for ThreadLoopHost {
         let waker = (self.wakers)()?;
         let thread_waker = waker.clone();
         Ok(LoopSlot::new(waker, move |start| spawn_loop(name, start, thread_waker)))
+    }
+
+    fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {
+        let (finished, wait) = mpsc::sync_channel(1);
+        let notice: ExitNotice = Box::new(move || {
+            let _ = finished.send(());
+        });
+        (notice, Box::new(ExitWait(wait)))
     }
 
     fn job_lane(&self, name: &str) -> Result<JobLane, String> {

@@ -926,7 +926,7 @@ struct CompositorLoop<App: CtkApp> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_compositor_loop<App: CtkApp>(
     slot: LoopSlot,
-    prewarm: JobLane,
+    prewarm: Option<JobLane>,
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -934,7 +934,7 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     ui_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<Box<dyn ShellJoin>, String> {
-    slot.start(Box::new(move || match CompositorLoop::<App>::new(&prewarm, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
+    slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm.as_ref(), platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
         Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
         Err(err) => {
             eprintln!("ctk-comp error: {err}");
@@ -945,7 +945,7 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
 
 impl<App: CtkApp> CompositorLoop<App> {
     fn new(
-        prewarm: &JobLane,
+        prewarm: Option<&JobLane>,
         platform: Box<dyn CompositorPlatform>,
         gpu_factory: Arc<dyn GpuBackendFactory>,
         thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -998,7 +998,10 @@ impl<App: CtkApp> CompositorLoop<App> {
             font_epoch = ep;
         }
         let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
-        ui_renderer.prewarm_pipelines(&device).submit(prewarm);
+        let pipelines = ui_renderer.prewarm_pipelines(&device);
+        if let Some(lane) = prewarm {
+            pipelines.submit(lane);
+        }
         let driver = CompositorDriver::new(&device, &queue, ui_renderer);
 
         let menu_popup =

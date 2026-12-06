@@ -5,7 +5,7 @@ use crate::capy_app::{
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 use crate::owner_state::{OwnerMsg, OwnerQuery};
 use ctk_runtime::app::CtkAppHost;
-use ctk_runtime::platform::{MODEL_STAGE, RuntimePlatform, ShellJoin, ShellLaunchConfig};
+use ctk_runtime::platform::{MODEL_STAGE, RuntimePlatform, ShellJoin, ShellLaunchConfig, Teardown};
 use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
@@ -377,12 +377,9 @@ impl GpuApp {
         }
         self.closed = true;
         self.owner.send(OwnerMsg::Shutdown);
-
-        if let Some(t) = self.owner_thread.take() {
-            t.join();
-        }
-        self.host.finish_shutdown();
-        release_gpu_lifecycle();
+        let (finished, waiting) = self.host.loop_host.exit_signal();
+        Teardown::default().after(self.owner_thread.take()).chain(self.host.teardown()).then(release_gpu_lifecycle).start(finished);
+        waiting.join();
     }
 }
 

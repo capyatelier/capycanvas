@@ -66,7 +66,7 @@ impl Component for Hello {
 async fn start() -> Result<(), JsValue> {
     let gpu = ctk_web::WebGpu::request(|_| wgpu::DeviceDescriptor::default()).await?;
     let app = ComponentApp::new([Hello::default()], Box::new(|_, ()| {})).with_ui_font(&SANS);
-    ctk_web::launch("app", "Hello ctk", app, gpu)?;
+    std::mem::forget(ctk_web::launch("app", "Hello ctk", app, gpu)?);
     web_sys::window().map(|window| js_sys::Reflect::set(&window, &"ctkReady".into(), &true.into()));
     Ok(())
 }

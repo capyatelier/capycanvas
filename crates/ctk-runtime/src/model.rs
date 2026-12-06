@@ -120,6 +120,10 @@ impl<M> Inbox<M> {
         self.rx.try_recv().ok()
     }
 
+    pub fn next_pending(&mut self) -> Option<M> {
+        self.carried.pop_front().or_else(|| self.rx.try_recv().ok())
+    }
+
     pub fn carry(&mut self, msg: M) {
         self.carried.push_back(msg);
     }
@@ -149,10 +153,11 @@ impl<M: ModelMsg> Inbox<M> {
                 Route::Shutdown => shutdown = true,
             }
         }
-        (!shutdown).then(|| Batch {
-            input,
-            queued: coalesce(queued),
-        })
+        if shutdown {
+            self.carried.extend(input.into_iter().chain(queued));
+            return None;
+        }
+        Some(Batch { input, queued: coalesce(queued) })
     }
 }
 
@@ -226,7 +231,7 @@ impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {
         match self.app.shutdown(&mut self.inbox) {
             ControlFlow::Continue(deadline_ns) => {
                 self.closing = Some(deadline_ns);
-                Handled::Idle
+                Handled::Changed
             }
             ControlFlow::Break(()) => Handled::Stop,
         }
@@ -512,6 +517,65 @@ mod tests {
             vec![None, Some(10_000), Some(11_000), Some(20_000)]
         );
         assert_eq!(app.shutdowns, 2);
+    }
+
+    struct Closer {
+        drained: Arc<Mutex<Vec<Toy>>>,
+        shutdowns: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ModelApp for Closer {
+        type Msg = Toy;
+
+        fn handle(&mut self, _: Batch<Toy>, _: &mut Inbox<Toy>) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+        fn after_messages(&mut self) {}
+        fn now_ns(&self) -> u64 {
+            0
+        }
+        fn period_ns(&self) -> u64 {
+            0
+        }
+        fn demand(&mut self, _: u64, _: u64) -> Demand {
+            Demand::Wait
+        }
+        fn render(&mut self, _: u64, _: u64, _: Demand, _: &mut Inbox<Toy>) {}
+        fn next_wake(&mut self, _: u64) -> NextWake {
+            NextWake::after(0)
+        }
+        fn shutdown(&mut self, inbox: &mut Inbox<Toy>) -> Closing {
+            self.drained.lock().unwrap().extend(std::iter::from_fn(|| inbox.next_pending()));
+            if self.shutdowns.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                ControlFlow::Continue(Some(20_000))
+            } else {
+                ControlFlow::Break(())
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_model_keeps_its_batch_for_shutdown_and_times_out_on_a_frame_host_without_input() {
+        use crate::platform::LoopStage;
+        let scheduler = ctk_loop::FrameScheduler::new(Arc::new(|| {}));
+        let (id, waker) = scheduler.register(LoopStage(0));
+        let (tx, rx) = ctk_loop::channel(waker.clone());
+        let (drained, shutdowns) = (Arc::new(Mutex::new(Vec::new())), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let app = Closer { drained: drained.clone(), shutdowns: shutdowns.clone() };
+        scheduler.start(id, Box::new(move || Some(Box::new(ModelLoop::new(app, Inbox::new(rx, waker))) as Box<dyn LoopBody>)));
+        assert_eq!(scheduler.frame(0), None);
+        for msg in [Toy::Click(5), Toy::Quit, Toy::Stroke(6)] {
+            tx.send(msg).unwrap();
+        }
+        assert!(scheduler.deliver());
+        assert_eq!(*drained.lock().unwrap(), [Toy::Stroke(6), Toy::Click(5)]);
+        assert_eq!(scheduler.frame(10), Some(20_000));
+        assert_eq!(scheduler.frame(19_999), Some(20_000));
+        assert_eq!(shutdowns.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(scheduler.frame(20_000), None);
+        assert_eq!(shutdowns.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert!(!scheduler.has_pending());
+        drop(tx);
     }
 
     #[test]
