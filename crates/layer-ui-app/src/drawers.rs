@@ -9,7 +9,7 @@ use layer_ui_kit::components::surface::{
     GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
-    CAPY_METRICS, DRAWER_ANIM_DURATION_NS,
+    CAPY_METRICS,
 };
 use crate::{
     a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
@@ -94,7 +94,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
 pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> bool {
     let reduced = state.motion.reduced_motion();
     let done: Vec<_> = state.drawer_transitions.iter().filter(|(_, t)| {
-        reduced || now_ns.saturating_sub(t.start_ns) >= DRAWER_ANIM_DURATION_NS
+        drawer_slide_progress(now_ns.saturating_sub(t.start_ns), reduced) >= 1.0
     }).map(|(&id, t)| (id, t.retiring.is_some())).collect();
     for &(id, retiring) in &done {
         state.drawer_transitions.remove(&id);

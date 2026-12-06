@@ -30,7 +30,6 @@ use layer_ui::{
     UI_TEXT_PT,
 };
 
-pub const DRAWER_ANIM_DURATION_NS: u64 = (PANEL_EXPANSION_MS as u64) * 1_000_000;
 pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 const HOVER_TR: Transition =

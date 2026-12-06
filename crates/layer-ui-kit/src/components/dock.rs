@@ -1,12 +1,12 @@
-use std::{collections::HashMap, sync::{Arc, OnceLock}, time::Duration};
+use std::{collections::HashMap, sync::{Arc, OnceLock}};
 
-use ctk::{AnimProp, Curve, Lerp, PaintCtx, StyleTweens, Transition};
+use ctk::{AnimProp, Lerp, PaintCtx, StyleTweens, Transition};
 use ctk::widget::tab_bar::{DockTabAllocation, TabSlideTracker};
 use layer_ui::{Bounds, Edge, GroupPlacement, Panel, ResolvedLayout, TabHit};
-use crate::{CapyTheme, DRAWER_ANIM_DURATION_NS, bounds_to_rect, rect_to_bounds};
+use crate::{CAPY_METRICS, CapyTheme, bounds_to_rect, rect_to_bounds};
 use super::surface::{DockTabFrame, DockTabNodes, paint_dock_tabs};
 
-pub(super) const DOCK_TRANSITION: Transition = Transition::new(AnimProp::Scale, Curve::EASE_OUT_CUBIC, Duration::from_nanos(DRAWER_ANIM_DURATION_NS));
+pub(super) const DOCK_TRANSITION: Transition = Transition::new(AnimProp::Scale, CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized);
 
 #[derive(Debug, Default)]
 pub struct DockTabSnapshot {

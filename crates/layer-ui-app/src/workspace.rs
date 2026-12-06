@@ -1578,7 +1578,7 @@ mod tests {
             (ContactPhase::Cancel, start),
         ].into_iter().enumerate() {
             let t = (i as u64 + 1) * 1_000_000_000;
-            let settled = t + layer_ui_kit::DRAWER_ANIM_DURATION_NS;
+            let settled = t + layer_ui_kit::CAPY_METRICS.motion.emphasized.as_nanos() as u64;
             let out = host.touch_event(9, phase, pos, vp, t);
             assert!(out.consumed, "{phase:?}");
             for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }

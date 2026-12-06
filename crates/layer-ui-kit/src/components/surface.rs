@@ -377,8 +377,10 @@ pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
 }
 
 pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {
-    if reduced_motion || elapsed_ns >= crate::DRAWER_ANIM_DURATION_NS { return 1.0; }
-    super::dock::DOCK_TRANSITION.curve.sample(elapsed_ns as f32 / crate::DRAWER_ANIM_DURATION_NS as f32)
+    let transition = super::dock::DOCK_TRANSITION.effective(reduced_motion);
+    let duration = transition.duration.as_nanos() as u64;
+    if elapsed_ns >= duration { return 1.0; }
+    transition.curve.sample(elapsed_ns as f32 / duration as f32)
 }
 
 pub struct DrawerSurfaceGeometry {
