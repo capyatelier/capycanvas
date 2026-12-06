@@ -2656,7 +2656,7 @@ fn run_shell(
 
     let mut failure = None;
     while state.running && failure.is_none() {
-        let dispatched = event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state);
+        let dispatched = event_loop.dispatch(None, &mut state);
         state.end_touch_frame(&conn);
         failure = match dispatched {
             Err(err) => Some(format!("dispatch: {err}")),
