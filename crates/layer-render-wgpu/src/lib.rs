@@ -4215,24 +4215,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn request_snapshot(&mut self, request: layer_render::SnapshotRequest) -> Result<bool, Self::Error> {
         if self.snapshot_job.is_some() { return Ok(false); }
-        #[cfg(not(target_arch = "wasm32"))]
-        let job = snapshot::SnapshotJob::start(self.snapshot_gpu(), request);
-        #[cfg(target_arch = "wasm32")]
-        let job = {
-            let mut request = request;
-            let context = self.evaluation_context();
-            let query = match &mut request {
-                layer_render::SnapshotRequest::ArtworkSample(request) => Some(&mut request.query),
-                layer_render::SnapshotRequest::ArtworkStatistics(request) => Some(&mut request.query),
-                layer_render::SnapshotRequest::LevelsStatistics(query) => Some(query), _ => None,
-            };
-            if let Some(query) = query { query.set_context(context); }
-            snapshot::SnapshotJob::start(self.snapshot_worker_callback.clone()
-                .ok_or_else(|| GpuRasterError::Color("Snapshot worker unavailable".into()))?, request)
-        };
-        self.snapshot_job = Some(job.map_err(GpuRasterError::Color)?);
-        #[cfg(target_arch="wasm32")]
-        if let Some(wake)=&self.preparation_wake {self.snapshot_job.as_ref().unwrap().set_wake(wake.clone());}
+        self.snapshot_job = Some(self.start_snapshot(request)?);
         Ok(true)
     }
     fn take_snapshot(&mut self) -> Option<Result<layer_render::SnapshotResult, Self::Error>> {

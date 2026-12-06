@@ -118,6 +118,29 @@ impl SnapshotJob {
     }
 }
 
+impl WgpuRasterizer {
+    pub fn start_snapshot(&self, request: layer_render::SnapshotRequest) -> Result<SnapshotJob, GpuRasterError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return SnapshotJob::start(self.snapshot_gpu(), request).map_err(GpuRasterError::Color);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut request = request;
+            let context = self.evaluation_context();
+            let query = match &mut request {
+                layer_render::SnapshotRequest::ArtworkSample(request) => Some(&mut request.query),
+                layer_render::SnapshotRequest::ArtworkStatistics(request) => Some(&mut request.query),
+                layer_render::SnapshotRequest::LevelsStatistics(query) => Some(query), _ => None,
+            };
+            if let Some(query) = query { query.set_context(context); }
+            let worker = self.snapshot_worker_callback.clone()
+                .ok_or_else(|| GpuRasterError::Color("Snapshot worker unavailable".into()))?;
+            let job = SnapshotJob::start(worker, request).map_err(GpuRasterError::Color)?;
+            if let Some(wake) = &self.preparation_wake { job.set_wake(wake.clone()); }
+            Ok(job)
+        }
+    }
+}
+
 #[cfg(test)]
 mod completion_tests {
     use super::*;

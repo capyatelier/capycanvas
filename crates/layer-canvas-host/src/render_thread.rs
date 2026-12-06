@@ -2935,7 +2935,7 @@ impl Worker {
                 Command::AcceptAnalysis(candidate) => { self.renderer.apply_effect_analysis(candidate); self.report_frame(report); },
                 Command::RetainAnalyses(layers) => { self.renderer.retain_effect_analyses(&layers).map_err(error)?; self.report_frame(report); },
                 Command::Snapshot(request, sender) => {
-                    let _ = sender.send(layer_render_wgpu::snapshot::SnapshotJob::start(self.renderer.snapshot_gpu(), request));
+                    let _ = sender.send(self.renderer.start_snapshot(request).map_err(error));
                 }
                 Command::ColorSample(request) => {
                     let result = self.renderer.request_color_sample(request);
