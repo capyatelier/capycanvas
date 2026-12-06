@@ -8,6 +8,7 @@ pub mod model;
 pub mod pacing;
 pub mod platform;
 pub mod router;
+pub mod services;
 pub mod state;
 pub mod ui;
 

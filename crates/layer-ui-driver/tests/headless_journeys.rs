@@ -1308,19 +1308,19 @@ fn save_command_publishes_the_edit_before_clearing_modified() {
 
 #[test]
 fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_drawing() {
-    use layer_ui_owner::{FileChoice, FileChooserMode};
+    use ctk_runtime::services::{FileChoice, FileChooserMode};
+    use layer_ui_owner::FileHandle;
     let directory = unique_workspaces_dir("file-chooser");
     let fixture = directory.join("app-preview.capy");
     std::fs::write(&fixture, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
     let saved = directory.join("Saved drawing.capy");
-    let config = HeadlessAppConfig::default();
-    let chooser = config.file_chooser.clone();
-    let headless = HeadlessApp::launch(config).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
     let initial_layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
     let app = headless.app();
     let settled = |asked: usize, location: Option<&str>| wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
-        chooser.requests().len() == asked && app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
+        chooser.chooser_requests().len() == asked && app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
             !s.document.document_file.busy && s.host.requests.is_empty() && s.host.host_error.is_none()
                 && s.document.document_file.location.as_ref().map(|l| l.name.as_str()) == location
         })
@@ -1328,26 +1328,26 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
 
     app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
     assert!(settled(1, None), "a cancelled Open completes without an error");
-    let open = &chooser.requests()[0];
+    let open = &chooser.chooser_requests()[0];
     assert_eq!((&open.mode, &open.folder), (&FileChooserMode::Open { multiple: true }, &None));
     assert!(["capy", "png", "jpg"].iter().all(|extension| open.filters[0].extensions.contains(extension)));
 
     app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
     headless.wait_idle(Duration::from_secs(10)).unwrap();
-    chooser.answer(FileChoice::Selected(vec![saved.clone()]));
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&saved)]));
     app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
     assert!(settled(2, Some("Saved drawing.capy")), "an untitled Save publishes to the chosen path");
-    assert_eq!(chooser.requests()[1].mode, FileChooserMode::Save { name: "Untitled.capy".into() });
+    assert_eq!(chooser.chooser_requests()[1].mode, FileChooserMode::Save { name: "Untitled.capy".into() });
     assert!(!app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.document_file.modified);
 
     app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
     headless.wait_idle(Duration::from_secs(10)).unwrap();
     let copy = directory.join("Saved copy.capy");
     std::fs::copy(&saved, &copy).unwrap();
-    chooser.answer(FileChoice::Selected(vec![fixture, copy]));
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(fixture), FileHandle::local(copy)]));
     app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
     assert!(settled(3, Some("Saved copy.capy")), "Open adopts every chosen drawing");
-    assert_eq!(chooser.requests()[2].folder.as_deref(), Some(directory.as_path()));
+    assert_eq!(chooser.chooser_requests()[2].folder, Some(FileHandle::local(&directory)));
     assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len(), initial_layers + 1);
     let tabs = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.tabs.clone();
     assert_eq!(tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>(), ["Saved drawing.capy", "app-preview.capy", "Saved copy.capy"]);
@@ -2082,9 +2082,8 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
 
 fn recorded_strokes(tag: &str, draw: impl FnOnce(&HeadlessApp, &dyn Fn(f64, f64) -> [f32; 2])) -> Vec<layer_engine::recording::Record> {
     let file = unique_workspaces_dir(tag).join("strokes.capystrokes");
-    let config = HeadlessAppConfig::default().with_initial_size([1200, 900]);
-    config.file_chooser.answer(layer_ui_owner::FileChoice::Selected(vec![file.clone()]));
-    let headless = HeadlessApp::launch(config).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    headless.services().answer(ctk_runtime::services::FileChoice::Selected(vec![layer_ui_owner::FileHandle::local(file.clone())]));
     let timeout = Duration::from_secs(10);
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let settings = layer_ui::Settings { finger_drawing: layer_ui::FingerDrawing::On, ..Default::default() };

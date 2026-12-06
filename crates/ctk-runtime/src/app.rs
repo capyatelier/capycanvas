@@ -4,6 +4,7 @@ use crate::platform::{
     GpuBackendFactory, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
 };
 use crate::router::ContentEventSink;
+use crate::services::PlatformServices;
 use crate::state::{
     ActionSink, CompMsg, CompSender, PopupFrameSample, SharedState, ShellCmd, ShellLayout,
     ShellUiSender, UiMsg, WindowFrameSample,
@@ -20,6 +21,7 @@ pub struct CtkAppHost<App: CtkApp> {
     pub comp_tx: CompSender,
     pub ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     pub shell: Arc<dyn ShellHandle>,
+    pub services: Arc<dyn PlatformServices>,
     pub initial_scale: f64,
     content_bind_tx: Option<mpsc::Sender<Arc<dyn ContentEventSink>>>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
@@ -83,6 +85,7 @@ impl<App: CtkApp> CtkAppHost<App> {
                 comp_tx,
                 ui_tx,
                 shell: shell_ready.shell,
+                services: shell_ready.services,
                 initial_scale: shell_ready.initial_scale,
                 content_bind_tx: Some(content_bind_tx),
                 gpu_factory,

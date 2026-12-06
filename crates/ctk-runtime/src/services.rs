@@ -1,0 +1,337 @@
+use std::fmt;
+use std::io::{self, Read, Seek, Write};
+use std::ops::{BitOr, Deref};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use arc_swap::ArcSwap;
+
+use crate::state::PopupSurface;
+
+pub type Completion<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceError {
+    Unsupported,
+    Denied,
+    Failed(String),
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("This device does not offer that service"),
+            Self::Denied => f.write_str("The system denied access"),
+            Self::Failed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<ServiceError> for String {
+    fn from(error: ServiceError) -> Self { error.to_string() }
+}
+
+#[must_use]
+pub struct Pending(Option<Box<dyn FnOnce() + Send>>);
+
+impl Pending {
+    pub fn new(cancel: impl FnOnce() + Send + 'static) -> Self { Self(Some(Box::new(cancel))) }
+    pub fn done() -> Self { Self(None) }
+    pub fn cancel(self) {
+        if let Some(cancel) = self.0 { cancel(); }
+    }
+}
+
+pub fn complete_on_worker<T: Send + 'static>(
+    done: Completion<T>, work: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+) {
+    let _ = std::thread::Builder::new().name("ctk-service".into()).spawn(move || done(work()));
+}
+
+pub trait PlatformServices: Send + Sync + 'static {
+    fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
+    fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
+    fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending;
+    fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>);
+    fn system_settings(&self) -> &SystemSettingsSource;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChooserMode {
+    Open { multiple: bool },
+    Save { name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFilter {
+    pub name: Arc<str>,
+    pub extensions: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChooserRequest {
+    pub mode: FileChooserMode,
+    pub title: Arc<str>,
+    pub accept_label: Arc<str>,
+    pub filters: Vec<FileFilter>,
+    pub folder: Option<FileHandle>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileChoice {
+    Selected(Vec<FileHandle>),
+    Cancelled,
+}
+
+impl FileChoice {
+    pub fn first(self) -> Option<FileHandle> {
+        match self {
+            Self::Selected(files) => files.into_iter().next(),
+            Self::Cancelled => None,
+        }
+    }
+}
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+pub trait PlatformFile: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn uri(&self) -> &str;
+    fn local_path(&self) -> Option<&Path>;
+    fn read(&self) -> io::Result<Box<dyn ReadSeek>>;
+    fn write(&self) -> io::Result<Box<dyn Write + Send>>;
+}
+
+#[derive(Clone)]
+pub struct FileHandle(Arc<dyn PlatformFile>);
+
+impl FileHandle {
+    pub fn new(file: impl PlatformFile) -> Self { Self(Arc::new(file)) }
+    pub fn local(path: impl Into<PathBuf>) -> Self { Self::new(LocalFile::new(path.into())) }
+}
+
+impl Deref for FileHandle {
+    type Target = dyn PlatformFile;
+    fn deref(&self) -> &Self::Target { &*self.0 }
+}
+
+impl PartialEq for FileHandle {
+    fn eq(&self, other: &Self) -> bool { self.uri() == other.uri() }
+}
+
+impl Eq for FileHandle {}
+
+impl fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_tuple("FileHandle").field(&self.uri()).finish() }
+}
+
+struct LocalFile {
+    path: PathBuf,
+    uri: String,
+    name: String,
+}
+
+impl LocalFile {
+    fn new(path: PathBuf) -> Self {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let text = path.to_string_lossy();
+        let uri = if cfg!(windows) { text.into_owned() } else { format!("file://{text}") };
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { path, uri, name }
+    }
+}
+
+impl PlatformFile for LocalFile {
+    fn name(&self) -> &str { &self.name }
+    fn uri(&self) -> &str { &self.uri }
+    fn local_path(&self) -> Option<&Path> { Some(&self.path) }
+    fn read(&self) -> io::Result<Box<dyn ReadSeek>> { Ok(Box::new(std::fs::File::open(&self.path)?)) }
+    fn write(&self) -> io::Result<Box<dyn Write + Send>> { Ok(Box::new(std::fs::File::create(&self.path)?)) }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataKinds(u8);
+
+impl DataKinds {
+    pub const TEXT: Self = Self(1);
+    pub const PNG: Self = Self(2);
+    pub const FILES: Self = Self(4);
+    pub const APP: Self = Self(8);
+
+    pub const fn empty() -> Self { Self(0) }
+    pub const fn is_empty(self) -> bool { self.0 == 0 }
+    pub const fn contains(self, other: Self) -> bool { self.0 & other.0 == other.0 }
+    pub const fn intersection(self, other: Self) -> Self { Self(self.0 & other.0) }
+}
+
+impl BitOr for DataKinds {
+    type Output = Self;
+    fn bitor(self, other: Self) -> Self { Self(self.0 | other.0) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppData {
+    pub media_type: &'static str,
+    pub bytes: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataPayload {
+    pub text: Option<String>,
+    pub png: Option<Arc<[u8]>>,
+    pub files: Vec<FileHandle>,
+    pub app: Option<AppData>,
+}
+
+impl DataPayload {
+    pub fn text(text: impl Into<String>) -> Self { Self { text: Some(text.into()), ..Self::default() } }
+
+    pub fn kinds(&self) -> DataKinds {
+        [
+            (self.text.is_some(), DataKinds::TEXT),
+            (self.png.is_some(), DataKinds::PNG),
+            (!self.files.is_empty(), DataKinds::FILES),
+            (self.app.is_some(), DataKinds::APP),
+        ].into_iter().filter(|(present, _)| *present).fold(DataKinds::empty(), |kinds, (_, kind)| kinds | kind)
+    }
+
+    pub fn accepted(self, accept: DataKinds) -> Option<Self> {
+        let payload = Self {
+            text: self.text.filter(|_| accept.contains(DataKinds::TEXT)),
+            png: self.png.filter(|_| accept.contains(DataKinds::PNG)),
+            files: if accept.contains(DataKinds::FILES) { self.files } else { Vec::new() },
+            app: self.app.filter(|_| accept.contains(DataKinds::APP)),
+        };
+        (!payload.kinds().is_empty()).then_some(payload)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardSource {
+    Clipboard,
+    Primary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropPhase {
+    Enter,
+    Move,
+    Leave,
+    Drop,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DropInput {
+    pub phase: DropPhase,
+    pub surface: Option<PopupSurface>,
+    pub position_logical: [f32; 2],
+    pub kinds: DataKinds,
+    pub payload: Option<DataPayload>,
+    pub time_ns: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemSettings {
+    pub dark: Option<bool>,
+    pub accent: Option<[u8; 3]>,
+    pub reduced_motion: bool,
+    pub high_contrast: bool,
+    pub reduced_transparency: bool,
+    pub text_scale: f32,
+    pub caret_blink_ms: Option<u32>,
+    pub clock_24h: Option<bool>,
+    pub window_controls: Option<ctk::WindowControlOrder>,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            dark: None,
+            accent: None,
+            reduced_motion: false,
+            high_contrast: false,
+            reduced_transparency: false,
+            text_scale: 1.0,
+            caret_blink_ms: None,
+            clock_24h: None,
+            window_controls: None,
+        }
+    }
+}
+
+type SettingsSubscriber = Arc<dyn Fn() + Send + Sync>;
+
+pub struct SystemSettingsSource {
+    current: ArcSwap<SystemSettings>,
+    subscribers: Mutex<Vec<SettingsSubscriber>>,
+}
+
+impl Default for SystemSettingsSource {
+    fn default() -> Self { Self::new(SystemSettings::default()) }
+}
+
+impl SystemSettingsSource {
+    pub fn new(initial: SystemSettings) -> Self {
+        Self { current: ArcSwap::from_pointee(initial), subscribers: Mutex::default() }
+    }
+
+    pub fn current(&self) -> Arc<SystemSettings> { self.current.load_full() }
+
+    pub fn publish(&self, next: SystemSettings) {
+        if *self.current.load_full() == next { return; }
+        self.current.store(Arc::new(next));
+        let subscribers = self.subscribers.lock().unwrap().clone();
+        for changed in subscribers { changed(); }
+    }
+
+    pub fn subscribe(&self, changed: SettingsSubscriber) { self.subscribers.lock().unwrap().push(changed); }
+}
+
+#[derive(Default)]
+pub struct UnsupportedServices {
+    settings: SystemSettingsSource,
+}
+
+impl PlatformServices for UnsupportedServices {
+    fn choose_files(&self, _request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+        complete_on_worker(done, || Err(ServiceError::Unsupported));
+        Pending::done()
+    }
+
+    fn clipboard_kinds(&self, _source: ClipboardSource) -> DataKinds { DataKinds::empty() }
+
+    fn read_clipboard(&self, _source: ClipboardSource, _accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+        complete_on_worker(done, || Err(ServiceError::Unsupported));
+        Pending::done()
+    }
+
+    fn write_clipboard(&self, _source: ClipboardSource, _payload: DataPayload, done: Completion<()>) {
+        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    }
+
+    fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_files_keep_the_saved_location_format() {
+        let file = FileHandle::local("drawings/Saved drawing.capy");
+        let absolute = std::env::current_dir().unwrap().join("drawings/Saved drawing.capy");
+        let text = absolute.to_str().unwrap();
+        assert_eq!(file.uri(), if cfg!(windows) { text.to_owned() } else { format!("file://{text}") });
+        assert_eq!((file.name(), file.local_path()), ("Saved drawing.capy", Some(absolute.as_path())));
+        assert_eq!(file, FileHandle::local(absolute));
+    }
+
+    #[test]
+    fn payloads_keep_only_accepted_kinds() {
+        let payload = DataPayload { png: Some(Arc::from(&b"png"[..])), ..DataPayload::text("caption") };
+        assert_eq!(payload.kinds(), DataKinds::TEXT | DataKinds::PNG);
+        assert_eq!(payload.clone().accepted(DataKinds::TEXT | DataKinds::FILES), Some(DataPayload::text("caption")));
+        assert_eq!(payload.accepted(DataKinds::FILES), None);
+    }
+}

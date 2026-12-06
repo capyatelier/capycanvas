@@ -10,7 +10,7 @@ mod host {
     use layer_host::storage::StorageRoots;
     use layer_ui::{Platform, ScreenInfo};
     use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, WindowControlOrder};
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
@@ -41,9 +41,6 @@ mod host {
             }
         }
 
-        fn choose_files(&self, _request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
-            Ok(layer_ui_owner::FileChoice::Cancelled)
-        }
 
         fn platform(&self) -> Platform {
             if cfg!(target_os = "ios") { Platform::Ios } else { Platform::Mac }
@@ -67,7 +64,7 @@ mod host {
 
         fn import_photo(
             &self,
-            _path: &Path,
+            _file: &layer_ui_owner::FileHandle,
             _policy: layer_ui::PhotoOpenPolicy,
             _localization: &layer_ui::Localizer,
         ) -> Result<(layer_core::Document, Option<layer_ui::DocumentLocation>), String> {

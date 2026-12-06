@@ -42,7 +42,7 @@ use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController,
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 #[cfg(test)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -328,6 +328,7 @@ pub struct OwnerInit {
     pub parent: Arc<dyn CanvasParent>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub services: Arc<dyn HostServices>,
+    pub platform: Arc<dyn ctk_runtime::services::PlatformServices>,
     pub shell: Arc<dyn ShellHandle>,
     pub waker: Arc<dyn LoopWaker>,
     pub initial_logical: [u32; 2],
@@ -2744,10 +2745,10 @@ impl OwnerRuntime {
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
-            requests: HostRequests::new(owner_tx.clone(), init.services)?,
+            requests: HostRequests::new(owner_tx.clone(), init.services, init.platform.clone())?,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
-            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone()),
+            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -3231,8 +3232,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::StrokeRecording => {
                 let now = self.rt.now_ns();
-                let result = self.rt.recording.click(self.rt.session.engine().recording.clone(),
-                    now, self.rt.services.clone(), &self.rt.localization);
+                let result = self.rt.recording.click(self.rt.session.engine().recording.clone(), now, &self.rt.localization);
                 self.rt.publish_recording(result);
             }
             OwnerMsg::StrokeRecordingDelivered(result) => {
@@ -3479,7 +3479,7 @@ impl ModelApp for OwnerLoopState {
         }
         if let Some(deadline) = self.rt.recording.deadline() {
             if now_wait >= deadline || self.rt.recording.stopped() {
-                let result = self.rt.recording.check_limit(now_wait, self.rt.services.clone(), &self.rt.localization);
+                let result = self.rt.recording.check_limit(now_wait, &self.rt.localization);
                 self.rt.publish_recording(result);
                 if let Some(remaining) = self.rt.recording.deadline() { next.at(remaining); }
             } else {
@@ -3868,6 +3868,7 @@ pub fn clear_frame_pace(
 mod tests {
     use super::*;
     use super::requests::{is_capy_package, open_capy_package};
+    use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;
 
     #[test]
@@ -4776,11 +4777,11 @@ mod tests {
         let png_path = dir.join("not-a-package.png");
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        assert!(is_capy_package(&capy_path));
-        assert!(!is_capy_package(&png_path));
+        assert!(is_capy_package(&FileHandle::local(&capy_path)));
+        assert!(!is_capy_package(&FileHandle::local(png_path)));
 
         let (opened, location, fingerprint) =
-            open_capy_package(&capy_path, Default::default(), &localization).unwrap();
+            open_capy_package(&FileHandle::local(capy_path), Default::default(), &localization).unwrap();
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
         assert!(fingerprint.is_some());
@@ -4957,33 +4958,36 @@ mod tests {
     fn stroke_recording_save_is_single_flight_keeps_its_origin_and_retries_after_cancel_and_write_failure() {
         use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
         use layer_engine::recording::{Record, Recording, RecordingPhase};
+        use ctk_runtime::services::*;
         struct Chooser(mpsc::Sender<std::thread::ThreadId>, std::sync::Mutex<mpsc::Receiver<Option<PathBuf>>>);
-        impl HostServices for Chooser {
-            fn choose_files(&self, request: &crate::FileChooserRequest) -> Result<crate::FileChoice, String> {
+        impl PlatformServices for Chooser {
+            fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
                 assert_eq!((&*request.title, &request.mode), ("Save stroke recording",
-                    &crate::FileChooserMode::Save { name: "stroke-recording.capystrokes".into() }));
+                    &FileChooserMode::Save { name: "stroke-recording.capystrokes".into() }));
                 assert_eq!(request.filters[0].extensions, ["capystrokes"]);
                 self.0.send(std::thread::current().id()).unwrap();
-                Ok(self.1.lock().unwrap().recv().unwrap().map_or(crate::FileChoice::Cancelled, |path| crate::FileChoice::Selected(vec![path])))
+                let choice = self.1.lock().unwrap().recv().unwrap();
+                done(Ok(choice.map_or(FileChoice::Cancelled, |path| FileChoice::Selected(vec![FileHandle::local(path)]))));
+                Pending::done()
             }
-            fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform { unreachable!() }
-            fn workspaces_dir(&self) -> Option<PathBuf> { None }
-            fn import_photo(&self, _: &Path, _: layer_ui::PhotoOpenPolicy, _: &Localizer) -> Result<(layer_core::Document, Option<DocumentLocation>), String> { unreachable!() }
+            fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
+            fn read_clipboard(&self, _: ClipboardSource, _: DataKinds, _: Completion<Option<DataPayload>>) -> Pending { unreachable!() }
+            fn write_clipboard(&self, _: ClipboardSource, _: DataPayload, _: Completion<()>) { unreachable!() }
+            fn system_settings(&self) -> &SystemSettingsSource { unreachable!() }
         }
         struct Waker;
         impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (owner, messages) = owner_channel(Arc::new(Waker));
-        let mut button = RecordingWork::new(owner);
         let (requests, opened) = mpsc::channel();
         let (choices, answers) = mpsc::channel();
-        let service = Arc::new(Chooser(requests, std::sync::Mutex::new(answers)));
+        let mut button = RecordingWork::new(owner, Arc::new(Chooser(requests, std::sync::Mutex::new(answers))));
         let loc = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, loc.clone()).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
         session.frame(0, 0).unwrap();
         let origin = session.engine().recording.clone();
         let other = Recording::default();
-        let trigger = |button: &mut RecordingWork, current: &Recording| button.click(current.clone(), 0, service.clone(), &loc).unwrap();
+        let trigger = |button: &mut RecordingWork, current: &Recording| button.click(current.clone(), 0, &loc).unwrap();
         trigger(&mut button, &origin);
         assert_eq!(button.view().phase, RecordingPhase::Recording);
         assert!(button.deadline().is_some());

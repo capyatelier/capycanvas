@@ -2,6 +2,7 @@ pub mod a11y;
 pub mod clock;
 pub mod input;
 pub mod platform;
+pub mod services;
 pub mod surface;
 pub mod window;
 
@@ -14,6 +15,7 @@ pub use input::{
     KeyModifiers, MouseButton, PenPhase, PenTool, PinchPhase,
 };
 pub use platform::{HeadlessEmbeddedHost, HeadlessRuntimePlatform, HeadlessShellController};
+pub use services::HeadlessServices;
 pub use surface::{
     HeadlessPresentationDriver, OffscreenFrameSnapshot, OffscreenSurface, PopupSlot,
     PresentationMode,

@@ -1,7 +1,6 @@
-use layer_ui_owner::{FileChoice, FileChooserMode, FileChooserRequest};
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileHandle};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
 use windows::Win32::Foundation::{E_HANDLE, ERROR_CANCELLED, HWND};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -17,8 +16,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use windows::core::{HSTRING, PCWSTR, Result};
 
-pub(super) fn choose(window_id: u64, request: &FileChooserRequest) -> Result<FileChoice> {
-    let owner = HWND(window_id as usize as _);
+pub(crate) fn choose(window: usize, request: &FileChooserRequest) -> Result<FileChoice> {
+    let owner = HWND(window as _);
     if !unsafe { IsWindow(Some(owner)) }.as_bool() {
         return Err(E_HANDLE.into());
     }
@@ -78,8 +77,8 @@ fn show(dialog: &IFileDialog, owner: HWND, request: &FileChooserRequest, options
         if let Some(extension) = request.filters.first().and_then(|filter| filter.extensions.first()) {
             dialog.SetDefaultExtension(&HSTRING::from(*extension))?;
         }
-        if let Some(folder) = &request.folder
-            && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder.as_path()), None)
+        if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path())
+            && let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(folder), None)
         {
             dialog.SetFolder(&item)?;
         }
@@ -87,12 +86,12 @@ fn show(dialog: &IFileDialog, owner: HWND, request: &FileChooserRequest, options
     }
 }
 
-fn path(item: &IShellItem) -> Result<PathBuf> {
+fn path(item: &IShellItem) -> Result<FileHandle> {
     unsafe {
         let path = item.GetDisplayName(SIGDN_FILESYSPATH)?;
         let selected = OsString::from_wide(path.as_wide());
         CoTaskMemFree(Some(path.0.cast()));
-        Ok(PathBuf::from(selected))
+        Ok(FileHandle::local(selected))
     }
 }
 

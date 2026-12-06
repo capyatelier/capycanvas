@@ -1,7 +1,7 @@
 use crate::protocol::{DriverInput, InputDriver, PenInputPhase};
 use ctk_headless::{
     HeadlessAccessibilityHandle, HeadlessEmbeddedHost, HeadlessEvent, HeadlessPresentationDriver,
-    HeadlessRuntimePlatform, HeadlessShellController, HeadlessWindowConfig,
+    HeadlessRuntimePlatform, HeadlessServices, HeadlessShellController, HeadlessWindowConfig,
     ImeEvent as HeadlessImeEvent, ImeState as HeadlessImeState, InputPhase, KEYSYM_ESCAPE,
     KEYSYM_RETURN, KeyEvent, KeyModifiers, MouseButton, PenPhase as HeadlessPenPhase, PenTool,
     PopupSlot as HeadlessPopupSlot, PresentationMode, SyntheticClock,
@@ -14,10 +14,10 @@ use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
 use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
-    CanvasHostInit, FileChoice, FileChooserRequest, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
+    CanvasHostInit, FileHandle, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
 };
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,26 +27,6 @@ pub struct HeadlessAppConfig {
     pub window: HeadlessWindowConfig,
     pub workspaces_dir: Option<PathBuf>,
     pub screen: Option<ScreenInfo>,
-    pub file_chooser: HeadlessFileChooser,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct HeadlessFileChooser(Arc<Mutex<(VecDeque<FileChoice>, Vec<FileChooserRequest>)>>);
-
-impl HeadlessFileChooser {
-    pub fn answer(&self, choice: FileChoice) {
-        self.0.lock().unwrap().0.push_back(choice);
-    }
-
-    pub fn requests(&self) -> Vec<FileChooserRequest> {
-        self.0.lock().unwrap().1.clone()
-    }
-
-    fn choose(&self, request: &FileChooserRequest) -> FileChoice {
-        let mut script = self.0.lock().unwrap();
-        script.1.push(request.clone());
-        script.0.pop_front().unwrap_or(FileChoice::Cancelled)
-    }
 }
 
 impl Default for HeadlessAppConfig {
@@ -60,7 +40,6 @@ impl Default for HeadlessAppConfig {
                 extent: [1600, 1000],
                 ppi: Some(96),
             }),
-            file_chooser: HeadlessFileChooser::default(),
         }
     }
 }
@@ -326,7 +305,6 @@ impl CanvasSurface for HeadlessCanvasSurface {
 
 struct HeadlessHostServices {
     workspaces_dir: Option<PathBuf>,
-    file_chooser: HeadlessFileChooser,
 }
 
 impl HostServices for HeadlessHostServices {
@@ -335,8 +313,6 @@ impl HostServices for HeadlessHostServices {
             layer_core::temp_files::set_directory(std::env::temp_dir()).expect("headless temporary storage");
         }
     }
-
-    fn choose_files(&self, request: &FileChooserRequest) -> Result<FileChoice, String> { Ok(self.file_chooser.choose(request)) }
 
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
         layer_linux_common::canvas::platform()
@@ -348,14 +324,11 @@ impl HostServices for HeadlessHostServices {
 
     fn import_photo(
         &self,
-        path: &Path,
+        file: &FileHandle,
         _policy: layer_ui::PhotoOpenPolicy,
         _localization: &layer_ui::Localizer,
     ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-        Err(format!(
-            "headless host services does not run external photo decoder for {}",
-            path.display()
-        ))
+        Err(format!("headless host services does not run external photo decoder for {}", file.uri()))
     }
 }
 
@@ -518,6 +491,7 @@ impl InputDriver for HeadlessInputDriver {
 pub struct HeadlessApp {
     app: GpuApp,
     controller: HeadlessController,
+    services: HeadlessServices,
 }
 
 impl HeadlessApp {
@@ -530,9 +504,9 @@ impl HeadlessApp {
         }));
         let services: Arc<dyn HostServices> = Arc::new(HeadlessHostServices {
             workspaces_dir: config.workspaces_dir,
-            file_chooser: config.file_chooser,
         });
         let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
+        let platform_services = platform.services();
         let canvas_slot = Arc::new(Mutex::new(None));
         let canvas_slot_init = canvas_slot.clone();
         let app = GpuApp::launch_with_platform(
@@ -562,6 +536,7 @@ impl HeadlessApp {
         Ok(Self {
             app,
             controller: HeadlessController { shell, canvas },
+            services: platform_services,
         })
     }
 
@@ -575,6 +550,10 @@ impl HeadlessApp {
 
     pub fn controller(&self) -> &HeadlessController {
         &self.controller
+    }
+
+    pub fn services(&self) -> &HeadlessServices {
+        &self.services
     }
 
     pub fn clock(&self) -> &Arc<SyntheticClock> {

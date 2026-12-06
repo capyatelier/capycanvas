@@ -897,12 +897,15 @@ dependencies = [
  "ctk",
  "ctk-runtime",
  "ctk-scene",
+ "futures-lite",
  "libc",
+ "percent-encoding",
  "raw-window-handle",
  "wayland-client",
  "wayland-protocols",
  "wgpu",
  "xkbcommon",
+ "zbus",
 ]
 
 [[package]]
@@ -2283,7 +2286,6 @@ dependencies = [
  "ctk",
  "ctk-scene",
  "ctk-wayland",
- "futures-lite",
  "layer-core",
  "layer-linux-common",
  "layer-render",
@@ -2292,7 +2294,6 @@ dependencies = [
  "layer-ui-app",
  "layer-ui-driver",
  "layer-ui-owner",
- "percent-encoding",
  "pollster",
  "serde_json",
  "zbus",

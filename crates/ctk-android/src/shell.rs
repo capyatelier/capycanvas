@@ -562,6 +562,7 @@ fn spawn_shell_thread(
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
+                services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
                 initial_scale: f64::from(view.density).max(0.5),
             };
             let mut state = ShellState {

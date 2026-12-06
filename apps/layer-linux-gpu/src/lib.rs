@@ -1,17 +1,14 @@
 use ctk_wayland::{WaylandEmbeddedSurface, WaylandRuntimePlatform};
 use layer_linux_common::wayland::Parent;
 use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, ScreenInfo};
-use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, wayland_pen_device_info};
+use layer_ui_owner::{CanvasHostInit, FileHandle, GpuApp, HostServices, wayland_pen_device_info};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use layer_ui_owner::app;
 
-mod file_chooser;
-
-#[derive(Default)]
-struct LinuxHostServices { portal_parent: std::sync::OnceLock<String> }
+struct LinuxHostServices;
 
 fn portal_setting_string(namespace: &str, key: &str, timeout: std::time::Duration) -> Option<String> {
     let connection = zbus::blocking::connection::Builder::session().ok()?
@@ -68,9 +65,6 @@ fn preferred_window_control_order() -> Option<layer_ui_owner::WindowControlOrder
 }
 
 impl HostServices for LinuxHostServices {
-    fn choose_files(&self, request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
-        file_chooser::choose(self.portal_parent.get().map(String::as_str).unwrap_or(""), request)
-    }
     fn init_process(&self) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         layer_linux_common::heap::cap_arenas();
@@ -104,22 +98,16 @@ impl HostServices for LinuxHostServices {
 
     fn import_photo(
         &self,
-        path: &Path,
+        file: &FileHandle,
         policy: layer_ui::PhotoOpenPolicy,
         localization: &layer_ui::Localizer,
     ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let file = layer_linux_common::files::reader::cancellable_file(path, cancelled.clone())
-            .map_err(|e| e.to_string())?;
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Photo".into());
+        let cancelled = AtomicBool::new(false);
         let outcome = layer_ui::read_import_with_decoder(
-            file,
+            file.read().map_err(|e| e.to_string())?,
             ImportIntent::Open,
             policy,
-            layer_ui::photo_name(&file_name, localization),
+            layer_ui::photo_name(file.name(), localization),
             Default::default(),
             layer_ui::photo_decode_limits(),
             &cancelled,
@@ -131,24 +119,20 @@ impl HostServices for LinuxHostServices {
             ImportOutcome::Package(_) => return Err("Unsupported preserved package in L0".into()),
         };
         let location = imported.source.adoption_location(Some(DocumentLocation {
-            uri: format!("file://{}", path.display()),
-            name: file_name,
+            uri: file.uri().to_owned(),
+            name: file.name().to_owned(),
         }));
         Ok((imported.project, location))
     }
 }
 
 pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
-    let services = Arc::new(LinuxHostServices::default());
     GpuApp::launch_with_platform(
         app_id,
         initial_size,
-        services.clone(),
+        Arc::new(LinuxHostServices),
         Box::new(WaylandRuntimePlatform),
         |embedded: WaylandEmbeddedSurface| {
-            if let Some(handle) = embedded.exported_toplevel {
-                let _ = services.portal_parent.set(format!("wayland:{handle}"));
-            }
             let parent = Parent::from_raw(embedded.display_ptr, embedded.surface_ptr)?
                 .with_managed_opaque_region()
                 .with_viewport_crop();

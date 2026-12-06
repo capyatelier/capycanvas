@@ -1,6 +1,5 @@
 pub mod app;
 pub mod capy_app;
-pub mod file_chooser;
 pub mod owner;
 pub mod owner_state;
 mod filter_previews;
@@ -12,9 +11,9 @@ mod stroke_recording;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp};
-pub use file_chooser::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter};
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
+pub use ctk_runtime::services::FileHandle;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,

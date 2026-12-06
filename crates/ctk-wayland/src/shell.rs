@@ -1710,7 +1710,6 @@ impl CompositorPlatform for WaylandCompositorPlatform {
 }
 
 pub struct WaylandEmbeddedSurface {
-    pub exported_toplevel: Option<String>,
     pub display_ptr: usize,
     pub surface_ptr: usize,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
@@ -1757,7 +1756,7 @@ mod color_output;
 
 struct ShellState {
     color_feedback: color_feedback::ColorFeedback,
-    exported_toplevel: Option<String>,
+    services: Arc<crate::services::WaylandServices>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2424,7 +2423,7 @@ fn run_shell(
     let initial_size = config.initial_size;
     let mut state = ShellState {
         color_feedback: color_feedback::ColorFeedback::new(colors),
-        exported_toplevel: None,
+        services: Arc::default(),
         shared,
         comp_tx,
         ui_tx,
@@ -2514,7 +2513,6 @@ fn run_shell(
 
     let _ = ready_tx.send(Ok(ShellReady {
         embedded: WaylandEmbeddedSurface {
-            exported_toplevel: state.exported_toplevel.take(),
             display_ptr,
             surface_ptr,
             surface_lease: Arc::new(surface),
@@ -2526,6 +2524,7 @@ fn run_shell(
             cmd_tx,
             loop_signal,
         }),
+        services: state.services.clone(),
         initial_scale,
     }));
 
@@ -2594,7 +2593,7 @@ delegate_noop!(ShellState: ignore ZxdgExporterV2);
 
 impl Dispatch<ZxdgExportedV2, ()> for ShellState {
     fn event(state: &mut Self, _: &ZxdgExportedV2, event: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let zxdg_exported_v2::Event::Handle { handle } = event { state.exported_toplevel = Some(handle); }
+        if let zxdg_exported_v2::Event::Handle { handle } = event { state.services.exported(handle); }
     }
 }
 delegate_noop!(ShellState: ignore WpViewport);

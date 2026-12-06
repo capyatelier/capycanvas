@@ -5,9 +5,6 @@ pub mod canvas;
 #[cfg(target_os = "windows")]
 pub mod display;
 #[cfg(target_os = "windows")]
-mod file_chooser;
-
-#[cfg(target_os = "windows")]
 mod host {
     use crate::canvas::Win32CanvasParent;
     use layer_windows_common::photo_reader;
@@ -18,10 +15,9 @@ mod host {
     };
     use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, Platform, ScreenInfo};
     use layer_ui_owner::{
-        CanvasHostInit, GpuApp, HostServices, LaunchProbeInfo, win32_pen_device_info,
+        CanvasHostInit, FileHandle, GpuApp, HostServices, LaunchProbeInfo, win32_pen_device_info,
     };
-    use std::fs::File;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -39,10 +35,6 @@ mod host {
             if let Ok(roots) = storage::roots() {
                 let _ = roots.clear_temp();
             }
-        }
-
-        fn choose_files(&self, request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
-            crate::file_chooser::choose(self.window_id.load(Ordering::Acquire), request).map_err(|error| error.to_string())
         }
 
         fn platform(&self) -> Platform {
@@ -121,21 +113,16 @@ mod host {
 
         fn import_photo(
             &self,
-            path: &Path,
+            file: &FileHandle,
             policy: layer_ui::PhotoOpenPolicy,
             localization: &layer_ui::Localizer,
         ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {
-            let file = File::open(path).map_err(|e| e.to_string())?;
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Photo".into());
             let cancelled = AtomicBool::new(false);
             let outcome = layer_ui::read_import_with_decoder(
-                file,
+                file.read().map_err(|e| e.to_string())?,
                 ImportIntent::Open,
                 policy,
-                layer_ui::photo_name(&file_name, localization),
+                layer_ui::photo_name(file.name(), localization),
                 Default::default(),
                 layer_ui::photo_decode_limits(),
                 &cancelled,
@@ -148,8 +135,8 @@ mod host {
                 }
             };
             let location = imported.source.adoption_location(Some(DocumentLocation {
-                uri: path.to_string_lossy().into_owned(),
-                name: file_name,
+                uri: file.uri().to_owned(),
+                name: file.name().to_owned(),
             }));
             Ok((imported.project, location))
         }

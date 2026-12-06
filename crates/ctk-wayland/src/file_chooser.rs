@@ -1,12 +1,12 @@
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileHandle};
 use futures_lite::{StreamExt, future};
-use layer_ui_owner::{FileChoice, FileChooserMode, FileChooserRequest};
 use std::{collections::HashMap, os::unix::ffi::{OsStrExt, OsStringExt}, path::PathBuf};
 use zbus::{Connection, MatchRule, MessageStream, Proxy, message::Type, zvariant::{OwnedObjectPath, OwnedValue, Value}};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 
-pub(super) fn choose(parent: &str, request: &FileChooserRequest) -> Result<FileChoice, String> {
+pub(crate) fn choose(parent: &str, request: &FileChooserRequest) -> Result<FileChoice, String> {
     future::block_on(async {
         let connection = Connection::session().await?;
         portal_request(&connection, parent, request).await
@@ -29,7 +29,7 @@ fn options(request: &FileChooserRequest) -> HashMap<&'static str, Value<'_>> {
         ("accept_label", Value::from(&*request.accept_label)),
         ("filters", Value::from(filters)),
     ]);
-    if let Some(folder) = &request.folder {
+    if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
         options.insert("current_folder", Value::from(folder.as_os_str().as_bytes().iter().copied().chain([0]).collect::<Vec<u8>>()));
     }
     match &request.mode {
@@ -61,8 +61,8 @@ async fn portal_request(connection: &Connection, parent: &str, request: &FileCho
     match code {
         0 => {
             let uris: Vec<String> = results.remove("uris").map(TryInto::try_into).transpose()?.unwrap_or_default();
-            let paths = uris.iter().map(|uri| file_path(uri)).collect::<Result<Vec<_>, _>>().map_err(zbus::Error::Failure)?;
-            Ok(if paths.is_empty() { FileChoice::Cancelled } else { FileChoice::Selected(paths) })
+            let files = uris.iter().map(|uri| file_path(uri).map(FileHandle::local)).collect::<Result<Vec<_>, _>>().map_err(zbus::Error::Failure)?;
+            Ok(if files.is_empty() { FileChoice::Cancelled } else { FileChoice::Selected(files) })
         }
         1 => Ok(FileChoice::Cancelled),
         _ => Err(zbus::Error::Failure("File chooser failed".into())),
@@ -81,7 +81,7 @@ fn file_path(uri: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_ui_owner::FileFilter;
+    use ctk_runtime::services::FileFilter;
 
     struct FileChooser(std::sync::atomic::AtomicU32);
 
@@ -143,11 +143,11 @@ mod tests {
             folder: None,
         };
         let choose = |request| choose("wayland:exported-owner", request);
-        assert_eq!(choose(&save).unwrap(), FileChoice::Selected(vec![PathBuf::from("/tmp/test name.capy")]));
+        assert_eq!(choose(&save).unwrap(), FileChoice::Selected(vec![FileHandle::local("/tmp/test name.capy")]));
         assert_eq!(choose(&save).unwrap(), FileChoice::Cancelled);
         assert!(choose(&save).is_err());
-        let open = FileChooserRequest { mode: FileChooserMode::Open { multiple: true }, folder: Some("/tmp/drawings".into()), ..save.clone() };
-        assert_eq!(choose(&open).unwrap(), FileChoice::Selected(vec!["/tmp/a.capy".into(), "/tmp/b c.png".into()]));
+        let open = FileChooserRequest { mode: FileChooserMode::Open { multiple: true }, folder: Some(FileHandle::local("/tmp/drawings")), ..save.clone() };
+        assert_eq!(choose(&open).unwrap(), FileChoice::Selected(vec![FileHandle::local("/tmp/a.capy"), FileHandle::local("/tmp/b c.png")]));
     }
 
     #[test]

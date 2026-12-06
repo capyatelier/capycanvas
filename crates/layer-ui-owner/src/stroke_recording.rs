@@ -1,18 +1,20 @@
-use crate::{FileChooserMode, FileChooserRequest, FileFilter, HostServices, OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
+use crate::{OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
 use layer_ui::{Localizer, MessageId, snapshot::RecordingButton};
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{io::Write, sync::{Arc, mpsc}};
 
 pub(crate) struct RecordingWork {
     owner: OwnerSender,
+    platform: Arc<dyn PlatformServices>,
     origin: Option<Recording>,
     deadline: Option<u64>,
     saving: bool,
 }
 
 impl RecordingWork {
-    pub fn new(owner: OwnerSender) -> Self {
-        Self { owner, origin: None, deadline: None, saving: false }
+    pub fn new(owner: OwnerSender, platform: Arc<dyn PlatformServices>) -> Self {
+        Self { owner, platform, origin: None, deadline: None, saving: false }
     }
 
     pub fn view(&self) -> RecordingButton {
@@ -27,7 +29,7 @@ impl RecordingWork {
         self.origin.as_ref().is_some_and(|recording| !recording.is_active())
     }
 
-    pub fn click(&mut self, current: Recording, now: u64, services: Arc<dyn HostServices>, loc: &Localizer) -> Result<(), String> {
+    pub fn click(&mut self, current: Recording, now: u64, loc: &Localizer) -> Result<(), String> {
         if self.saving { return Ok(()); }
         let origin = self.origin.get_or_insert(current);
         let mut recorder = origin.lock().unwrap();
@@ -41,18 +43,18 @@ impl RecordingWork {
             RecordingPhase::Ready => {}
         }
         drop(recorder);
-        self.save(services, loc)
+        self.save(loc)
     }
 
-    pub fn check_limit(&mut self, now: u64, services: Arc<dyn HostServices>, loc: &Localizer) -> Result<(), String> {
+    pub fn check_limit(&mut self, now: u64, loc: &Localizer) -> Result<(), String> {
         if let Some(remaining) = self.origin.as_ref().and_then(|r| r.lock().unwrap().time_remaining()) {
             self.deadline = Some(now.saturating_add(remaining.as_nanos() as u64));
             return Ok(());
         }
-        self.save(services, loc)
+        self.save(loc)
     }
 
-    fn save(&mut self, services: Arc<dyn HostServices>, loc: &Localizer) -> Result<(), String> {
+    fn save(&mut self, loc: &Localizer) -> Result<(), String> {
         self.deadline = None;
         let origin = self.origin.as_ref().unwrap().clone();
         let owner = self.owner.clone();
@@ -63,9 +65,13 @@ impl RecordingWork {
             filters: vec![FileFilter { name: loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING_FILE_TYPE), extensions: vec!["capystrokes"] }],
             folder: None,
         };
+        let platform = self.platform.clone();
         std::thread::Builder::new().name("stroke-recording-save".into()).spawn(move || {
-            let result = deliver(&origin, services.choose_files(&chooser).map(crate::FileChoice::first));
-            owner.send(OwnerMsg::StrokeRecordingDelivered(result));
+            let (chosen, choice) = mpsc::channel();
+            let _ = platform.choose_files(chooser, Box::new(move |result| { let _ = chosen.send(result); }));
+            let destination = choice.recv().map_err(|_| "File chooser stopped".to_owned())
+                .and_then(|result| result.map(FileChoice::first).map_err(String::from));
+            owner.send(OwnerMsg::StrokeRecordingDelivered(deliver(&origin, destination)));
         }).map_err(|error| error.to_string())?;
         self.saving = true;
         Ok(())
@@ -80,11 +86,12 @@ impl RecordingWork {
     }
 }
 
-fn deliver(origin: &Recording, destination: Result<Option<PathBuf>, String>) -> Result<RecordingDelivery, String> {
-    let Some(path) = destination? else { return Ok(RecordingDelivery::Cancelled); };
+fn deliver(origin: &Recording, destination: Result<Option<FileHandle>, String>) -> Result<RecordingDelivery, String> {
+    let Some(file) = destination? else { return Ok(RecordingDelivery::Cancelled); };
+    let path = file.local_path().ok_or("Choose a file on this device")?;
     let data = origin.lock().unwrap().snapshot().map_err(|error| error.to_string())?;
     let bytes = compress(&data).map_err(|error| error.to_string())?;
-    layer_core::package::session_store::atomic_publish(&path,
+    layer_core::package::session_store::atomic_publish(path,
         |file| file.write_all(&bytes).map_err(|error| error.to_string()), || Ok(()))?;
     Ok(RecordingDelivery::Saved)
 }

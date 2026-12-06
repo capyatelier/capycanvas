@@ -30,7 +30,7 @@ use layer_ui_app::{
     LAYER_THUMB_TEXTURE_BASE, PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, DRAWING_CANVAS_NODE_ID,
     TargetQuery, UiEventOutcome, WAVEFORM_TEXTURE_ID, WorkspaceHost,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -273,7 +273,6 @@ impl ChromePublisher {
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 
 pub trait HostServices: Send + Sync + 'static {
-    fn choose_files(&self, request: &crate::FileChooserRequest) -> Result<crate::FileChoice, String>;
     fn init_process(&self) {}
     fn platform(&self) -> layer_ui::Platform {
         layer_ui::Platform::Gtk
@@ -292,7 +291,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
     fn import_photo(
         &self,
-        path: &Path,
+        file: &ctk_runtime::services::FileHandle,
         policy: layer_ui::PhotoOpenPolicy,
         localization: &layer_ui::Localizer,
     ) -> Result<(layer_core::Document, Option<DocumentLocation>), String>;

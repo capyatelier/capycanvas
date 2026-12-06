@@ -7,7 +7,7 @@ use layer_canvas_host::platform::CanvasPlatform;
 use layer_host::StorageRoots;
 use layer_ui::{DocumentLocation, PenDeviceInfo};
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,9 +22,6 @@ struct AndroidHostServices {
 }
 
 impl HostServices for AndroidHostServices {
-    fn choose_files(&self, _request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
-        Ok(layer_ui_owner::FileChoice::Cancelled)
-    }
 
     fn init_process(&self) {
         if let Err(error) = self.roots.clear_temp() {
@@ -50,7 +47,7 @@ impl HostServices for AndroidHostServices {
 
     fn import_photo(
         &self,
-        _path: &Path,
+        _file: &layer_ui_owner::FileHandle,
         _policy: layer_ui::PhotoOpenPolicy,
         _localization: &layer_ui::Localizer,
     ) -> Result<(layer_core::Document, Option<DocumentLocation>), String> {

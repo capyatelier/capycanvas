@@ -2185,6 +2185,7 @@ fn spawn_win32_shell_thread(
                     embedded,
                     compositor,
                     shell: shell_handle,
+                    services: Arc::new(crate::services::Win32Services::new(Arc::clone(&hwnd_for_shell))),
                     initial_scale: scale,
                 };
                 Ok((state, ready))

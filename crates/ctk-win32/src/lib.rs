@@ -9,6 +9,10 @@ pub mod a11y;
 #[cfg(target_os = "windows")]
 pub mod dcomp;
 #[cfg(target_os = "windows")]
+mod file_chooser;
+#[cfg(target_os = "windows")]
+mod services;
+#[cfg(target_os = "windows")]
 pub mod shell;
 
 pub use clock::{qpc_now_ns, qpc_ticks_to_ns, thread_cpu_ms};

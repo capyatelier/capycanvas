@@ -445,6 +445,7 @@ pub struct HeadlessRuntimePlatform {
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
+    services: crate::HeadlessServices,
     controller_tx: Mutex<Option<mpsc::Sender<HeadlessShellController>>>,
 }
 
@@ -475,11 +476,14 @@ impl HeadlessRuntimePlatform {
                 a11y,
                 ime_state,
                 cursor,
+                services: crate::HeadlessServices::default(),
                 controller_tx: Mutex::new(Some(controller_tx)),
             }),
             controller_rx,
         )
     }
+
+    pub fn services(&self) -> crate::HeadlessServices { self.services.clone() }
 }
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
@@ -571,6 +575,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
                 embedded,
                 compositor,
                 shell: shell_handle,
+                services: Arc::new(self.services),
                 initial_scale,
             },
             content_bind_tx,

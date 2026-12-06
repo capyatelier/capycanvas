@@ -1,6 +1,7 @@
 use super::{DrawingTabStore, OwnerSender};
-use crate::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, HostServices, OwnerMsg, worker::SerialWorker};
+use crate::{HostServices, OwnerMsg, worker::SerialWorker};
 use ctk_runtime::platform::ShellHandle;
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
 use layer_render::CanvasRenderer;
 use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, NewDrawingAction,
     PhotoOpenPolicy, ScreenInfo, UiAction, UiChange, UiSession, snapshot::RequestProgress};
@@ -18,8 +19,8 @@ struct RequestId {
 
 enum ResultKind {
     Action(Result<(), String>),
-    Chosen(Result<Option<SaveDestination>, String>),
-    Picked(Result<FileChoice, String>),
+    Reused(Option<SaveDestination>, FileChooserRequest),
+    Picked(Result<FileChoice, ServiceError>),
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
 }
@@ -37,19 +38,15 @@ impl SaveDestination {
         Self { location, path, expectation: Some(expected) }
     }
 
-    fn choose(services: &dyn HostServices, chooser: &FileChooserRequest, expected: Option<DestinationExpectation>,
-        localization: &Localizer,
-    ) -> Result<Option<Self>, String> {
-        if let Some(expected) = expected {
-            let existing = Self::existing(expected);
-            if existing.path.is_absolute() && existing.expectation.as_ref().is_some_and(|e| e.can_reuse_path(&existing.path)) {
-                return Ok(Some(existing));
-            }
-        }
-        services.choose_files(chooser)?.first().map(|path| {
-            let location = native_location(&path, localization)?;
-            Ok(Self { location, path, expectation: None })
-        }).transpose()
+    fn reusable(expected: DestinationExpectation) -> Option<Self> {
+        let existing = Self::existing(expected);
+        (existing.path.is_absolute() && existing.expectation.as_ref().is_some_and(|e| e.can_reuse_path(&existing.path)))
+            .then_some(existing)
+    }
+
+    fn chosen(file: &FileHandle, localization: &Localizer) -> Result<Self, String> {
+        let location = native_location(file, localization)?;
+        Ok(Self { location, path: file.local_path().map(Path::to_path_buf).unwrap_or_default(), expectation: None })
     }
 }
 
@@ -70,7 +67,7 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooser
         filters: vec![FileFilter { name, extensions }],
         folder: session.state().document_file.location.as_ref()
             .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
-            .filter(|folder| folder.is_absolute()),
+            .filter(|folder| folder.is_absolute()).map(FileHandle::local),
     }
 }
 
@@ -85,7 +82,7 @@ type OpenReply = std::sync::mpsc::Sender<Result<[u32; 2], String>>;
 #[derive(Clone)]
 pub(super) struct OpenBatch {
     id: RequestId,
-    rest: std::vec::IntoIter<PathBuf>,
+    rest: std::vec::IntoIter<FileHandle>,
     error: Option<String>,
     name: Option<String>,
 }
@@ -125,6 +122,7 @@ pub(super) struct HostRequests {
     worker: SerialWorker,
     owner: OwnerSender,
     services: Arc<dyn HostServices>,
+    platform: Arc<dyn PlatformServices>,
     running: HashMap<RequestId, Arc<AtomicBool>>,
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
@@ -133,8 +131,8 @@ pub(super) struct HostRequests {
 }
 
 impl HostRequests {
-    pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, running: HashMap::new(),
+    pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
+        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, platform, running: HashMap::new(),
             progress: HashMap::new(), dialogs: HashSet::new(), next_job: 0, opening: 0 })
     }
 
@@ -156,14 +154,14 @@ impl HostRequests {
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
 
     pub(super) fn open_path(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, reply: OpenReply) {
-        self.open(path, policy, localization, OpenOrigin::External(reply));
+        self.open(FileHandle::local(path), policy, localization, OpenOrigin::External(reply));
     }
 
-    fn open(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
-        self.load(origin, move |services| if is_capy_package(&path) {
-            open_capy_package(&path, policy, &localization)
+    fn open(&mut self, file: FileHandle, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
+        self.load(origin, move |services| if is_capy_package(&file) {
+            open_capy_package(&file, policy, &localization)
         } else {
-            services.import_photo(&path, policy, &localization).map(|(drawing, location)| (drawing, location, None))
+            services.import_photo(&file, policy, &localization).map(|(drawing, location)| (drawing, location, None))
         });
     }
 
@@ -190,8 +188,8 @@ impl HostRequests {
         };
         if let Err(error) = result { batch.error.get_or_insert(error); }
         let cancelled = self.running.get(&batch.id).is_some_and(|job| job.load(Ordering::Relaxed));
-        if !cancelled && let Some(path) = batch.rest.next() {
-            self.open(path, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
+        if !cancelled && let Some(file) = batch.rest.next() {
+            self.open(file, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
             return Ok(None);
         }
         self.retire(&batch.id);
@@ -206,6 +204,13 @@ impl HostRequests {
             (None, Some(error)) => Err(error),
             (shown, _) => Ok(shown),
         }
+    }
+
+    fn choose(&self, id: RequestId, chooser: FileChooserRequest) {
+        let owner = self.owner.clone();
+        let _ = self.platform.choose_files(chooser, Box::new(move |result| {
+            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Picked(result) }));
+        }));
     }
 
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
@@ -233,17 +238,13 @@ impl HostRequests {
                         .and_then(|path| path.map_or(Ok(()), |path| write_settings(&path, &settings)))));
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
-                    let expectation = session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref());
                     let chooser = document_chooser(request, session);
-                    let localization = session.localization().clone();
-                    self.submit(id, move || ResultKind::Chosen(SaveDestination::choose(
-                        services.as_ref(), &chooser, expectation, &localization,
-                    )));
+                    match session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref()) {
+                        Some(expected) => self.submit(id, move || ResultKind::Reused(SaveDestination::reusable(expected), chooser)),
+                        None => self.choose(id, chooser),
+                    }
                 }
-                HostRequestKind::Document { request: request @ DocumentRequest::Open } => {
-                    let chooser = document_chooser(request, session);
-                    self.submit(id, move || ResultKind::Picked(services.choose_files(&chooser)));
-                }
+                HostRequestKind::Document { request: request @ DocumentRequest::Open } => self.choose(id, document_chooser(request, session)),
                 HostRequestKind::Document { request: DocumentRequest::New } => {
                     new.push(id);
                     continue;
@@ -296,28 +297,47 @@ impl HostRequests {
         let id = completion.id;
         let Some(job) = self.retire(&id) else { return Ok(None) };
         let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
+        let cancelled = job.load(Ordering::Relaxed);
+        let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
         let result = match completion.result {
-            ResultKind::Chosen(Ok(Some(destination))) if !job.load(Ordering::Relaxed) => {
+            ResultKind::Reused(Some(destination), _) if !cancelled => {
                 self.running.insert(id, job.clone());
                 self.track(id, session);
                 self.save(session, id, destination, job);
                 return Ok(None);
             }
-            ResultKind::Chosen(result) => session.complete_document_request(id.request, result.map(|_| false)),
-            ResultKind::Picked(Ok(FileChoice::Selected(paths))) if !job.load(Ordering::Relaxed) => {
-                let mut rest = paths.into_iter();
+            ResultKind::Reused(None, chooser) if !cancelled => {
+                self.running.insert(id, job);
+                self.choose(id, chooser);
+                return Ok(None);
+            }
+            ResultKind::Reused(..) => session.complete_document_request(id.request, Ok(false)),
+            ResultKind::Picked(Ok(choice)) if saving && !cancelled => match choice.first() {
+                Some(file) => match SaveDestination::chosen(&file, session.localization()) {
+                    Ok(destination) => {
+                        self.running.insert(id, job.clone());
+                        self.track(id, session);
+                        self.save(session, id, destination, job);
+                        return Ok(None);
+                    }
+                    Err(error) => session.complete_document_request(id.request, Err(error)),
+                },
+                None => session.complete_document_request(id.request, Ok(false)),
+            },
+            ResultKind::Picked(Ok(FileChoice::Selected(files))) if !cancelled => {
+                let mut rest = files.into_iter();
                 match rest.next() {
-                    Some(path) => {
+                    Some(file) => {
                         self.running.insert(id, job);
                         self.track(id, session);
                         let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
-                        self.open(path, policy, localization, OpenOrigin::Request(OpenBatch { id, rest, error: None, name: None }));
+                        self.open(file, policy, localization, OpenOrigin::Request(OpenBatch { id, rest, error: None, name: None }));
                         return Ok(None);
                     }
                     None => session.complete_document_request(id.request, Ok(false)),
                 }
             }
-            ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false)),
+            ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false).map_err(String::from)),
             ResultKind::Saved(result) => finish_save(session, id.request, result, &job),
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
@@ -333,13 +353,10 @@ pub(super) fn write_settings(path: &Path, settings: &layer_ui::Settings) -> Resu
         .and_then(|bytes| layer_core::package::session_store::atomic_replace(path, &bytes))
 }
 
-fn native_location(path: &Path, localization: &Localizer) -> Result<DocumentLocation, String> {
-    let error = || layer_ui::DocumentHostError::ChooseDeviceFile.message(localization);
-    let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let path = absolute.to_str().ok_or_else(error)?;
-    let name = absolute.file_name().and_then(|s| s.to_str()).ok_or_else(error)?.to_owned();
-    let uri = if cfg!(windows) { path.to_owned() } else { format!("file://{path}") };
-    Ok(DocumentLocation { uri, name })
+fn native_location(file: &FileHandle, localization: &Localizer) -> Result<DocumentLocation, String> {
+    let path = file.local_path().filter(|path| path.to_str().is_some() && path.file_name().and_then(|name| name.to_str()).is_some());
+    path.map(|_| DocumentLocation { uri: file.uri().to_owned(), name: file.name().to_owned() })
+        .ok_or_else(|| layer_ui::DocumentHostError::ChooseDeviceFile.message(localization))
 }
 
 pub(super) struct CapturedSave {
@@ -398,17 +415,17 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
     }
 }
 
-pub(super) fn is_capy_package(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
+pub(super) fn is_capy_package(file: &FileHandle) -> bool {
+    let Ok(mut reader) = file.read() else {
         return false;
     };
     let mut header = [0u8; 4];
     use std::io::Read;
-    file.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04"
+    reader.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04"
 }
 
 pub(super) fn open_capy_package(
-    path: &Path,
+    file: &FileHandle,
     policy: layer_ui::PhotoOpenPolicy,
     localization: &Localizer,
 ) -> Result<
@@ -419,17 +436,14 @@ pub(super) fn open_capy_package(
     ),
     String,
 > {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Drawing.capy".into());
+    let reader = file.read().map_err(|e| e.to_string())?;
+    let file_name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
     let cancelled = AtomicBool::new(false);
     let outcome = layer_ui::read_import_with_decoder(
-        file,
+        reader,
         layer_ui::ImportIntent::Open,
         policy,
-        layer_ui::photo_name(&file_name, localization),
+        layer_ui::photo_name(file_name, localization),
         Default::default(),
         layer_ui::photo_decode_limits(),
         &cancelled,
@@ -442,6 +456,6 @@ pub(super) fn open_capy_package(
         }
     };
     let fingerprint = imported.destination_fingerprint(&cancelled)?;
-    let location = imported.source.adoption_location(Some(native_location(path, localization)?));
+    let location = imported.source.adoption_location(Some(native_location(file, localization)?));
     Ok((imported.project, location, fingerprint))
 }

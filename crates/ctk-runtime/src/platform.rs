@@ -5,6 +5,7 @@ use std::time::Instant;
 use accesskit::{ActionRequest, TreeUpdate};
 
 use crate::router::ContentEventSink;
+use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
@@ -154,6 +155,7 @@ pub struct ShellReady<E> {
     pub embedded: E,
     pub compositor: Box<dyn CompositorPlatform>,
     pub shell: Arc<dyn ShellHandle>,
+    pub services: Arc<dyn PlatformServices>,
     pub initial_scale: f64,
 }
 

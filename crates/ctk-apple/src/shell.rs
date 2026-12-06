@@ -120,6 +120,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             },
             compositor,
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
+            services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
             initial_scale: opened.scale,
         };
         Ok((ready, content_bind_tx, Box::new(exit)))

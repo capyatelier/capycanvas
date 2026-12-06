@@ -116,6 +116,7 @@ impl GpuApp {
                 parent: canvas_init.parent,
                 surface_lease: canvas_init.surface_lease,
                 services,
+                platform: host.services.clone(),
                 shell: host.shell.clone(),
                 waker: owner_waker,
                 initial_logical: initial_size,
