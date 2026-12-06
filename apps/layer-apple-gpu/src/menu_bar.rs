@@ -1,0 +1,113 @@
+use ctk_apple::{MenuBarItem, MenuBarSource, MenuKey};
+use layer_ui::{ApplicationMenu, ContextMenuItem, Localizer, MessageId, NativeKeyBinding, UiAction, UiLanguage, UiSnapshot};
+use layer_ui_owner::{CapySharedState, OwnerMsg, OwnerSender};
+use std::sync::{Arc, Mutex, mpsc};
+
+const QUIT: u64 = u64::MAX;
+
+pub struct ApplicationMenuBar {
+    shared: Arc<CapySharedState>,
+    owner: OwnerSender,
+    actions: Mutex<Vec<Vec<UiAction>>>,
+}
+
+impl ApplicationMenuBar {
+    pub fn new(shared: Arc<CapySharedState>, owner: OwnerSender) -> Self {
+        Self { shared, owner, actions: Mutex::new(vec![Vec::new(); ApplicationMenu::ALL.len() + 1]) }
+    }
+
+    fn snapshot(&self) -> Option<Arc<UiSnapshot>> {
+        (*self.shared.model.snapshot.load_full()).clone()
+    }
+
+    fn localization(&self) -> Arc<Localizer> {
+        self.snapshot().map_or_else(|| Localizer::shared(UiLanguage::English), |snap| Arc::clone(&snap.settings.localization))
+    }
+}
+
+fn key_equivalent(binding: &NativeKeyBinding) -> Option<MenuKey> {
+    let named = match binding.chord.key.as_str() {
+        "plus" => "+",
+        "minus" => "-",
+        "equal" => "=",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        "space" => " ",
+        "tab" => "\t",
+        "escape" => "\u{1b}",
+        "backspace" | "delete" => "\u{8}",
+        key if key.chars().count() == 1 => key,
+        _ => return None,
+    };
+    Some(MenuKey {
+        key: named.to_lowercase(),
+        command: binding.chord.command,
+        shift: binding.chord.shift,
+        option: binding.chord.alt,
+        control: binding.control,
+    })
+}
+
+fn convert(sections: &[Vec<ContextMenuItem>], menu: usize, actions: &mut Vec<UiAction>) -> Vec<Vec<MenuBarItem>> {
+    sections.iter().map(|section| section.iter().map(|item| MenuBarItem {
+        label: item.label.clone(),
+        enabled: item.enabled,
+        checked: item.selected,
+        key: item.bindings.first().and_then(key_equivalent),
+        action: item.action.clone().map(|action| {
+            actions.push(action);
+            (menu as u64) << 32 | (actions.len() - 1) as u64
+        }),
+        sections: convert(&item.sections, menu, actions),
+    }).collect()).collect()
+}
+
+impl MenuBarSource for ApplicationMenuBar {
+    fn titles(&self) -> Vec<String> {
+        let localization = self.localization();
+        std::iter::once(localization.language().app_name().to_owned())
+            .chain(ApplicationMenu::ALL.map(|menu| menu.localized_label(&localization).to_string()))
+            .collect()
+    }
+
+    fn sections(&self, menu: usize) -> Vec<Vec<MenuBarItem>> {
+        let Some(snap) = self.snapshot() else { return Vec::new() };
+        let mut actions = Vec::new();
+        let sections = match menu.checked_sub(1).and_then(|index| ApplicationMenu::ALL.get(index)) {
+            Some(&id) => snap.application_menu(id).map_or_else(Vec::new, |model| convert(&model.sections, menu, &mut actions)),
+            None => {
+                let primary: Vec<_> = snap.application_menu(ApplicationMenu::Primary).map_or_else(Vec::new, |model| {
+                    model.sections.iter().filter(|section| section.iter().all(|item| item.page.is_none())).cloned().collect()
+                });
+                let quit = MenuBarItem {
+                    label: snap.settings.localization.text(MessageId::COMMON_QUIT).to_string(),
+                    enabled: true,
+                    key: Some(MenuKey { key: "q".into(), command: true, ..MenuKey::default() }),
+                    action: Some(QUIT),
+                    ..MenuBarItem::default()
+                };
+                let mut sections = convert(&primary, menu, &mut actions);
+                sections.push(vec![quit]);
+                sections
+            }
+        };
+        if let Some(slot) = self.actions.lock().unwrap().get_mut(menu) {
+            *slot = actions;
+        }
+        sections
+    }
+
+    fn activate(&self, action: u64) {
+        if action == QUIT {
+            self.owner.send(OwnerMsg::RequestClose);
+            return;
+        }
+        let (menu, index) = ((action >> 32) as usize, (action & u64::from(u32::MAX)) as usize);
+        let chosen = self.actions.lock().unwrap().get(menu).and_then(|actions| actions.get(index)).cloned();
+        if let Some(chosen) = chosen {
+            let (reply, _) = mpsc::channel();
+            self.owner.send(OwnerMsg::Dispatch(chosen, reply));
+        }
+    }
+}

@@ -1,5 +1,7 @@
 #[cfg(target_vendor = "apple")]
 pub mod canvas;
+#[cfg(target_os = "macos")]
+mod menu_bar;
 
 #[cfg(target_vendor = "apple")]
 mod host {
@@ -74,7 +76,7 @@ mod host {
     }
 
     pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
-        GpuApp::launch_with_platform(
+        let app = GpuApp::launch_with_platform(
             app_id,
             initial_size,
             Arc::new(AppleHostServices),
@@ -91,7 +93,10 @@ mod host {
                     pen_info_fn: Arc::new(layer_ui_owner::headless_pen_device_info),
                 })
             },
-        )
+        )?;
+        #[cfg(target_os = "macos")]
+        ctk_apple::install_menu_bar(Arc::new(crate::menu_bar::ApplicationMenuBar::new(Arc::clone(&app.shared), app.owner.clone())));
+        Ok(app)
     }
 
     fn run_launched() {

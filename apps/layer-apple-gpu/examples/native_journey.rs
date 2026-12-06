@@ -13,10 +13,10 @@ fn main() {}
 mod journey {
     use layer_ui_owner::GpuApp;
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenuDelegate};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGDataProvider, CGImage, CGWindowImageOption, CGWindowListOption};
-    use objc2_foundation::{NSPoint, NSProcessInfo};
+    use objc2_foundation::{NSPoint, NSProcessInfo, NSString};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -49,6 +49,19 @@ mod journey {
     fn click(position: [f32; 2]) {
         post(NSEventType::LeftMouseDown, position);
         post(NSEventType::LeftMouseUp, position);
+    }
+
+    fn perform_menu_item(title: &'static str) -> bool {
+        dispatch2::run_on_main(move |mtm: MainThreadMarker| {
+            let bar = NSApplication::sharedApplication(mtm).mainMenu()?;
+            (0..bar.numberOfItems()).find_map(|top| {
+                let menu = bar.itemAtIndex(top)?.submenu()?;
+                menu.delegate()?.menuNeedsUpdate(&menu);
+                let index = menu.indexOfItemWithTitle(&NSString::from_str(title));
+                (index >= 0).then(|| menu.performActionForItemAtIndex(index))
+            })
+        })
+        .is_some()
     }
 
     fn capture(path: &Path) -> Result<(), String> {
@@ -113,7 +126,15 @@ mod journey {
         wait_for("stroke commit", Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.document_revision > before))?;
         std::thread::sleep(Duration::from_millis(500));
         capture(&out.join("stroke.png"))?;
-        println!("mouse stroke changed document revision {before} -> {}", app.query_owner()?.document_revision);
+        let stroked = app.query_owner()?.document_revision;
+        println!("mouse stroke changed document revision {before} -> {stroked}");
+        if !perform_menu_item("Undo") {
+            return Err("the menu bar has no enabled Undo item".into());
+        }
+        wait_for("menu bar undo", Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.document_revision != stroked))?;
+        std::thread::sleep(Duration::from_millis(300));
+        capture(&out.join("undo.png"))?;
+        println!("menu bar Edit > Undo changed document revision {stroked} -> {}", app.query_owner()?.document_revision);
         Ok(())
     }
 
