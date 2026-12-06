@@ -3236,12 +3236,12 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
 }
 
 #[test]
-fn a_tap_only_control_shows_its_press_yields_unclaimed_drags_to_its_ancestor_and_keeps_its_taps() {
+fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ancestor_and_keeps_its_taps() {
     use crate::{Component, ComponentInput, Components, GestureOffers};
 
     const BODY: u8 = 1;
     const BUTTON: u8 = 2;
-    struct Probe { body: GestureOffers, received: Vec<(u8, PointerPhase)> }
+    struct Probe { button: GestureOffers, body: GestureOffers, received: Vec<(u8, PointerPhase)> }
     struct Panel;
     impl Component for Panel {
         type Key = u8;
@@ -3257,7 +3257,7 @@ fn a_tap_only_control_shows_its_press_yields_unclaimed_drags_to_its_ancestor_and
             out.end_hit_children(body);
         }
         fn gesture_offers(probe: &Probe, target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
-            Some(if *target == BUTTON { GestureOffers::TAP_YIELDING_DRAGS } else { probe.body })
+            Some(if *target == BUTTON { probe.button } else { probe.body })
         }
         fn handle(&mut self, probe: &mut Probe, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
             let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
@@ -3271,12 +3271,14 @@ fn a_tap_only_control_shows_its_press_yields_unclaimed_drags_to_its_ancestor_and
     }
 
     let pressed = |components: &Components<Panel>| components.pressed().map(|(_, target)| *target);
-    for (body, axis, drag_owner) in [(GestureOffers::DRAG, [1., 0.], BODY), (GestureOffers::SCROLL, [0., 1.], BODY), (GestureOffers::NONE, [1., 0.], BUTTON)] {
+    let (yielding, holding) = (GestureOffers::TAP_YIELDING_DRAGS, GestureOffers::TAP | GestureOffers::HOLD);
+    for (button, body, axis, drag_owner) in [(yielding, GestureOffers::DRAG, [1., 0.], BODY), (yielding, GestureOffers::SCROLL, [0., 1.], BODY),
+        (yielding, GestureOffers::NONE, [1., 0.], BUTTON), (holding, GestureOffers::DRAG, [1., 0.], BODY)] {
         let mut components = Components::new();
         components.push(Panel);
         let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200., 100.], 1., 0.);
         components.build_scene(&(), [200., 100.], 1., &mut assembly.splice_target());
-        let mut probe = Probe { body, received: Vec::new() };
+        let mut probe = Probe { button, body, received: Vec::new() };
         let mut route = |components: &mut Components<Panel>, phase, travel: f32, ms: u64| {
             let event = PointerEvent::touch(1, phase, [40. + axis[0] * travel, 40. + axis[1] * travel], [200., 100.], ms * 1_000_000);
             let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);

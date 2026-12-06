@@ -229,7 +229,8 @@ impl<C: Component> Components<C> {
             }
             let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));
             group.directional = directional;
-            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) {
+            let scrolls = event.source.is_touch() && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::PREFER_SCROLL) != 0);
+            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls)) {
                 group.press = Some((leaf.owner.clone(), leaf.target.clone()));
                 self.interaction.set_pressed(group.press.clone());
             }
