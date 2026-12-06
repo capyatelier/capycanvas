@@ -1,6 +1,7 @@
 #![cfg_attr(not(target_os = "android"), allow(dead_code))]
 
 mod a11y;
+mod display;
 mod drag;
 mod ime;
 mod insets;
@@ -16,6 +17,7 @@ mod looper;
 #[cfg(target_os = "android")]
 mod shell;
 
+pub use display::{DisplayColor, current_display_color};
 #[cfg(target_os = "android")]
 pub use host::{NativeWindow, wait_opened_files};
 #[cfg(target_os = "android")]

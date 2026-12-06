@@ -559,6 +559,25 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDisplay<'local>(
+    env: JNIEnv<'local>,
+    _: JClass<'local>,
+    sdk: jint,
+    wide_gamut: jboolean,
+    hdr_types: jni::objects::JIntArray<'local>,
+    max_luminance: jfloat,
+) {
+    crate::jni_entry((), || {
+        let length = env.get_array_length(&hdr_types).unwrap_or(0).max(0) as usize;
+        let mut types = vec![0; length];
+        if env.get_int_array_region(&hdr_types, 0, &mut types).is_err() {
+            types.clear();
+        }
+        crate::display::publish(crate::display::display_color(sdk, wide_gamut != 0, &types, max_luminance));
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeBack(_: JNIEnv, _: JClass) {
     crate::jni_entry((), || {
         if let Some(host) = HOST.get() {

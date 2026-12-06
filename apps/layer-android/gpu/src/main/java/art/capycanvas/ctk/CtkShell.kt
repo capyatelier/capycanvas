@@ -297,6 +297,7 @@ object CtkShell : SurfaceHolder.Callback {
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val view = host ?: return
         surfaceSize = intArrayOf(width, height)
+        reportDisplay(view)
         listenForTransform(view)
         configure(view, bufferTransformHint(view))
         onFirstSurface?.also { onFirstSurface = null }?.invoke()
@@ -396,7 +397,17 @@ object CtkShell : SurfaceHolder.Callback {
         return true
     }
 
-    fun configurationChanged() = nativeLocalesChanged()
+    fun configurationChanged() {
+        nativeLocalesChanged()
+        host?.let(::reportDisplay)
+    }
+
+    private fun reportDisplay(view: SurfaceView) {
+        val capabilities = view.display?.hdrCapabilities
+        @Suppress("DEPRECATION")
+        val hdrTypes = capabilities?.supportedHdrTypes ?: IntArray(0)
+        nativeDisplay(Build.VERSION.SDK_INT, view.resources.configuration.isScreenWideColorGamut, hdrTypes, capabilities?.desiredMaxLuminance ?: 0f)
+    }
 
     fun started() = nativeLifecycle(1)
     fun resumed() = nativeLifecycle(2)
@@ -496,4 +507,5 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeLifecycle(callback: Int)
     @JvmStatic private external fun nativeInsets(keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
     @JvmStatic private external fun nativeBack()
+    @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)
 }

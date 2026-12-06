@@ -5,7 +5,8 @@ use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
-use layer_color::screen::ScreenColor;
+use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
+use layer_core::color::RgbSpace;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ pub fn platform() -> CanvasPlatform {
             descriptor.backends = wgpu::Backends::VULKAN;
             descriptor
         },
-        hdr_color_space: (wgpu::SurfaceColorSpaces::PASS_THROUGH, wgpu::SurfaceColorSpace::PassThrough),
+        hdr_color_space: (wgpu::SurfaceColorSpaces::BT2100_PQ, wgpu::SurfaceColorSpace::Bt2100Pq),
         presentation_refusal: |_| None,
         configure_surface: |config, caps| {
             config.alpha_mode = [wgpu::CompositeAlphaMode::Opaque, wgpu::CompositeAlphaMode::Inherit]
@@ -91,7 +92,7 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
-        Ok(None)
+        Ok(ctk_android::current_display_color().1.hdr10.then_some(layer_render_wgpu::SdrSurfaceColor::Bt2100Pq))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
@@ -122,7 +123,19 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn screen_color(&self) -> (u64, ScreenColor) {
-        (1, ScreenColor::Unreported)
+        let (revision, display) = ctk_android::current_display_color();
+        let gamut = Chromaticities::of(if display.wide_gamut { RgbSpace::DisplayP3 } else { RgbSpace::Srgb });
+        let screen = match (display.hdr10, display.peak_nits) {
+            (true, Some(peak)) => ScreenColor::Described(CompositorDescription {
+                primaries: Chromaticities::BT2020,
+                target: gamut,
+                transfer: Transfer::Pq,
+                reference_white: layer_core::color::hdr::REFERENCE_WHITE_NITS,
+                target_peak: Some(peak),
+            }),
+            _ => ScreenColor::Unreported,
+        };
+        (revision + 1, screen)
     }
 
     fn feedback_pending(&self) -> bool {
