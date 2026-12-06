@@ -555,6 +555,7 @@ pub enum ContextTarget {
     ColorSlot { slot: crate::ColorSlot },
     ColorWheel,
     WorkspaceRow { row: u32 },
+    Preference { id: crate::PreferenceId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -887,7 +888,7 @@ impl DockLayout {
         let entry = ContextMenuItem::edit;
         let (title, sections) = match target {
             ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel
-                | ContextTarget::WorkspaceRow { .. } => {
+                | ContextTarget::WorkspaceRow { .. } | ContextTarget::Preference { .. } => {
                 return Err("Tool variations require session state".into());
             }
             ContextTarget::Header { id } => {

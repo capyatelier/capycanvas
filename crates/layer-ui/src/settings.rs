@@ -569,6 +569,7 @@ pub enum PreferenceKind {
     Link {
         label: String,
         url: String,
+        link: crate::ApplicationLink,
     },
     Action {
         label: String,
@@ -796,6 +797,17 @@ pub struct PreferencesLayout { pub single_pane: bool, pub subpage: bool }
 impl PreferencesLayout {
     pub fn in_panes(single_pane: bool, subpage: bool, page_requested: bool) -> Self {
         Self { single_pane, subpage: subpage || single_pane && page_requested }
+    }
+}
+
+impl PreferencesView {
+    pub fn row_menu(&self, id: PreferenceId) -> Option<crate::ContextMenu> {
+        let row = self.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).find(|row| row.id == id && row.visible)?;
+        let reset = row.reset.as_ref()?;
+        let mut item = crate::ContextMenuItem::command(format!("{} ({})", reset.label, reset.value), UiAction::Preferences { action: PreferenceAction::Reset { id } });
+        item.enabled = reset.enabled;
+        item.hint = reset.hint.clone();
+        Some(crate::ContextMenu { title: row.title.clone(), sections: vec![vec![item]] })
     }
 }
 
@@ -1405,6 +1417,7 @@ impl Settings {
                         PreferenceKind::Link {
                             label: crate::ApplicationLink::Website.display().into(),
                             url: crate::ApplicationLink::Website.url().into(),
+                            link: crate::ApplicationLink::Website,
                         },
                     ),
                     row(
@@ -1414,6 +1427,7 @@ impl Settings {
                         PreferenceKind::Link {
                             label: crate::ApplicationLink::SourceCode.display().into(),
                             url: crate::ApplicationLink::SourceCode.url().into(),
+                            link: crate::ApplicationLink::SourceCode,
                         },
                     ),
                     row(

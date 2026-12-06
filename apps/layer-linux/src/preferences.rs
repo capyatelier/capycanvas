@@ -940,7 +940,7 @@ impl Preferences {
                         }
                         PreferenceKind::Info { .. } | PreferenceKind::Link { .. } => {
                             let control = text_row(&row.title, &row.description);
-                            if let PreferenceKind::Link { label, url } = &row.kind {
+                            if let PreferenceKind::Link { label, url, .. } = &row.kind {
                                 let link = gtk::LinkButton::with_label(url, label);
                                 link.set_valign(gtk::Align::Center);
                                 if let Some(text) = link.child().and_downcast::<gtk::Label>() {

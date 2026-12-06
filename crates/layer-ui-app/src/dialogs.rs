@@ -405,6 +405,7 @@ impl<'a> OpenDialog<'a> {
                         Some(Activation::Action(preference(PreferenceAction::EditCustom { id }))),
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) => edit(PreferenceValue::Text(swatches.get(index)?.value.clone())),
                     (PreferenceKind::Action { action, .. }, _) => Some(Activation::Action((**action).clone())),
+                    (PreferenceKind::Link { link, .. }, _) => Some(Activation::Action(UiAction::Invoke { command: link.command() })),
                     _ => None,
                 }
             }
@@ -1293,7 +1294,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     FormControl::Slider { numeric: control, value: fields.slider_value(id, *value) },
                 PreferenceKind::Number { control, .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: &control.unit, steps: true },
                 PreferenceKind::Info { value } => FormControl::Value(value),
-                PreferenceKind::Link { label, .. } => FormControl::Value(label),
+                PreferenceKind::Link { label, .. } => FormControl::Link(label),
                 PreferenceKind::Action { label, .. } => FormControl::Action(label),
             };
             blocks.push(FormBlock::Row(FormRow { id, label: &pref.title, description: &pref.description, control, enabled: pref.enabled }));

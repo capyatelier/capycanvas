@@ -19358,7 +19358,7 @@ mod tests {
                 .iter()
                 .flat_map(|g| &g.rows)
                 .filter_map(|r| {
-                    if let PreferenceKind::Link { label, url } = &r.kind {
+                    if let PreferenceKind::Link { label, url, .. } = &r.kind {
                         Some((r.title.as_str(), label.as_str(), url.as_str()))
                     } else {
                         None

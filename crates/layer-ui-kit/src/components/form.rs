@@ -39,6 +39,7 @@ pub enum FormControl<'a, I> {
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
     Value(&'a str),
+    Link(&'a str),
     Grid { columns: usize, options: Vec<FormOption<'a>> },
     Slider { numeric: &'a NumericControl, value: f32 },
     Color(FormSwatch),
@@ -329,7 +330,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
             FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
-            FormControl::Value(value) => text(value),
+            FormControl::Value(value) | FormControl::Link(value) => text(value),
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } => f32::MAX,
@@ -946,6 +947,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) => {
                 let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), control.width, m.label.line_height);
                 ctx.declare(r).text(*value, m.label, text_ink, TextAlign::End).max_lines(Some(1)).finish();
+            }
+            FormControl::Link(label) => {
+                let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), control.width, m.label.line_height);
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), r, row.enabled, MountedFocus::Button,
+                    |r| labeled_node(Role::Link, "", *label, Some(r)));
+                let ink = if row.enabled { theme.state_tint(theme.palette.accent, state, 0.16, 0.32) } else { m.off };
+                ctx.declare(r).text(*label, m.label, ink, TextAlign::End).max_lines(Some(1)).finish();
             }
             FormControl::Grid { columns, options } => {
                 let columns = (*columns).max(1);

@@ -8543,7 +8543,7 @@ fn native_preferences_and_shortcuts() {
                     .flat_map(|p| &p.groups)
                     .flat_map(|g| &g.rows)
                 {
-                    if let PreferenceKind::Link { label, url } = &row.kind {
+                    if let PreferenceKind::Link { label, url, .. } = &row.kind {
                         let native: adw::ActionRow = find_named(
                             w.preferences.dialog.upcast_ref(),
                             &format!("setting-{}", row.id.key()),

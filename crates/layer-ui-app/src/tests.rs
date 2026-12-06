@@ -13159,3 +13159,34 @@ fn p3_p4_numeric_preferences_use_their_kind_and_show_their_unit() {
         assert_eq!((slider.role(), slider.value()), (accesskit::Role::Slider, Some(readout)), "{id:?} is a slider with its unit like GTK's NumberControl");
     }
 }
+
+#[test]
+fn p5_about_links_open_their_site() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::About);
+    let link = dialog_node(D::Preference(PreferenceId::Website), T::Activate);
+    assert_eq!(dialog.node(link).role(), accesskit::Role::Link);
+    let at = node_center(&mut dialog.host, link);
+    let out = dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], dialog.t + 1);
+    assert!(out.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::Website }));
+}
+
+#[test]
+fn p6_secondary_click_on_a_preference_offers_reset_to_default() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceAction, PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    dialog.click(dialog_node(D::Preference(PreferenceId::ZenShowCapy), T::Activate));
+    let at = node_center(&mut dialog.host, dialog_node(D::Preference(PreferenceId::ZenShowCapy), T::Activate));
+    assert!(dialog.host.secondary_click(at, dialog.t + 1).popup_changed, "the row opens its context menu");
+    let reset = UiAction::Preferences { action: PreferenceAction::Reset { id: PreferenceId::ZenShowCapy } };
+    let item = dialog.host.active_menu_popup().unwrap().items.iter().find(|i| i.action.as_ref() == Some(&reset)).expect("reset item").clone();
+    assert!(item.label.starts_with("Reset to Default"), "{}", item.label);
+    let at = dialog.host.menu_row_center(item.rect);
+    let out = dialog.host.popup_pointer_click(at);
+    dialog.publish(out);
+    assert!(matches!(dialog.row(PreferenceId::ZenShowCapy).kind, layer_ui::PreferenceKind::Switch { active: true }));
+}

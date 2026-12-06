@@ -25,10 +25,13 @@ impl ApplicationLink {
         self.localized_label(&Localizer::shared(UiLanguage::English))
     }
     pub fn localized_label(self, localization: &Localizer) -> std::sync::Arc<str> {
-        localization.text(match self {
-            Self::Website => CommandId::Website.message_id(),
-            Self::SourceCode => CommandId::SourceCode.message_id(),
-        })
+        localization.text(self.command().message_id())
+    }
+    pub fn command(self) -> CommandId {
+        match self {
+            Self::Website => CommandId::Website,
+            Self::SourceCode => CommandId::SourceCode,
+        }
     }
     pub fn display(self) -> &'static str {
         match self {

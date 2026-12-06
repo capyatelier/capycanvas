@@ -303,6 +303,7 @@ impl UiSnapshot {
             T::Bubble { .. } | T::BubblePalettes { .. } =>
                 Some(self.bubble_menus.iter().find(|(menu_target, _)| *menu_target == target).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
             T::WorkspaceRow { row } => Some(self.workspace_manager.as_ref().and_then(|view| view.row_menu(row as usize, &settings.localization)).ok_or_else(String::new)),
+            T::Preference { id } => Some(self.preferences.as_ref().as_ref().and_then(|view| view.row_menu(id)).ok_or_else(String::new)),
             _ => None,
         }).ok()
     }
@@ -311,6 +312,7 @@ impl UiSnapshot {
         !Arc::ptr_eq(&self.layout, &previous.layout) || !Arc::ptr_eq(&self.customization, &previous.customization)
             || !Arc::ptr_eq(&self.tool_menus, &previous.tool_menus) || !Arc::ptr_eq(&self.bubble_menus, &previous.bubble_menus)
             || self.color_menu_changed(previous) || self.workspace_manager != previous.workspace_manager
+            || !Arc::ptr_eq(&self.preferences, &previous.preferences)
     }
 
     pub(crate) fn color_menu_changed(&self, previous: &Self) -> bool {

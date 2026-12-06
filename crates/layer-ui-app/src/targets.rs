@@ -153,6 +153,8 @@ impl ScenePartTables {
             Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: FormTarget::Option(row) | FormTarget::Grip(row) }))
                 if snap.workspace_manager.as_ref().is_some_and(|view| view.page == Some(layer_ui::ManagerPage::Workspaces) && view.prompt.is_none()) =>
                 (C::WorkspaceRow { row: *row as u32 }, true),
+            Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::Preference(id), .. }))
+                if snap.preferences.as_ref().as_ref().is_some_and(|view| view.row_menu(*id).is_some()) => (C::Preference { id: *id }, true),
             _ => return None,
         })
     }
