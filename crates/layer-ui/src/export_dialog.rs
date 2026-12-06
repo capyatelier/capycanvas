@@ -73,6 +73,7 @@ pub enum ExportDialogAction {
     Flatten { enabled: bool },
     Dither { enabled: bool },
     Intent { value: RenderingIntent },
+    Conversion { open: bool },
     MetadataKeep { value: MetadataKeep },
     RemoveLocation { enabled: bool },
     Rendition { sdr: bool },
@@ -102,6 +103,7 @@ pub struct ExportDialogState {
     ppi: u32,
     flatten: bool,
     dither: bool,
+    conversion: bool,
     clip: bool,
     preset: usize,
     destination: usize,
@@ -162,6 +164,7 @@ pub struct ExportDialogView {
     pub show_depth: bool,
     pub depth_enabled: bool,
     pub show_conversion: bool,
+    pub conversion_open: bool,
     pub show_dither: bool,
     pub show_quality: bool,
     pub show_flatten: bool,
@@ -211,7 +214,7 @@ impl ExportDialogState {
         let mut state = Self {
             context, library, profiles, fields: recipe.clone().with_profile(0), page: ExportDialogPage::Root,
             output: ExportDialogOutput::Sdr, bounds: extent, enlarge: false, ppi: 300,
-            flatten: false, dither: false, clip: false, preset: 0, destination: 0, name: String::new(),
+            flatten: false, dither: false, conversion: false, clip: false, preset: 0, destination: 0, name: String::new(),
             preset_busy: false, preset_outcome: None, profile_error: None,
             profile_revision: 0, preview_revision: 1, preview: Default::default(), recommend: false, preview_sdr: false,
             preset_request: None, confirmed: false,
@@ -306,6 +309,7 @@ impl ExportDialogState {
             A::Flatten { enabled }=>self.flatten=enabled,
             A::Dither { enabled }=>self.dither=enabled,
             A::Intent { value }=>self.fields.encoding.conversion.intent=value,
+            A::Conversion { open }=>{self.conversion=open;edited=false;preview=false;}
             A::MetadataKeep { value }=>{self.fields.metadata.keep=value;preview=false;}
             A::RemoveLocation { enabled }=>{self.fields.metadata.remove_location=enabled;preview=false;}
             A::Rendition { sdr }=>{self.preview_sdr=sdr&&matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif);edited=false;preview=false;}
@@ -469,7 +473,7 @@ impl ExportDialogState {
             resolutions:vec![ExportChoice {value:ExportResolution::Master,label:copy.keep_resolution.clone()},ExportChoice {value:ExportResolution::Ppi(self.ppi),label:copy.custom.clone()},ExportChoice {value:ExportResolution::Omit,label:copy.omit.clone()}],
             bounds:self.bounds,enlarge:self.enlarge,ppi:self.ppi,flatten:self.flatten,dither:self.dither,clip:self.clip,
             show_output,show_size:matches!(self.fields.size,ExportSize::Fit {..}),show_ppi:matches!(self.fields.resolution,ExportResolution::Ppi(_)),
-            show_color:!hdr||(jpeg&&(transparent||self.flatten)),show_background:!hdr||jpeg,show_depth:!hdr&&draft.depths.len()>1,depth_enabled:draft.depths.len()>1,show_conversion:!hdr,
+            show_color:!hdr||(jpeg&&(transparent||self.flatten)),show_background:!hdr||jpeg,show_depth:!hdr&&draft.depths.len()>1,depth_enabled:draft.depths.len()>1,show_conversion:!hdr,conversion_open:self.conversion,
             show_dither:!hdr&&self.fields.depth==SampleDepth::U8,show_quality:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif)||(!hdr&&self.fields.format==ExportFormat::Jpeg),
             show_flatten:jpeg&&(transparent||self.flatten),show_rendition:matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif),
             show_clip:hdr&&self.output!=ExportDialogOutput::Exr&&(self.clip||self.preview.range_exceeded),

@@ -10,7 +10,7 @@ use layer_ui_kit::components::form::{
     TileSize,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, PanelFooter, mount_floating_panel}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{Activation, DialogItem};
@@ -262,7 +262,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         name: form.field(item(BrushItem::Name)).filter(|_| view.naming).map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
-        side: view.available.then(|| rail(view, form.field(item(BrushItem::Search)), &search)),
+        side: view.available.then(|| PanelRail { width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH, form: rail(view, form.field(item(BrushItem::Search)), &search) }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         shows_scrollbar: frame.scrollbars.is_some(),

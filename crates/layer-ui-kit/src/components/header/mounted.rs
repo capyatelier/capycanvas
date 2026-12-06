@@ -61,6 +61,12 @@ pub(super) struct ChromeMount<O, P> { pub owner: O, id: MountId, pub parts: Part
 impl<O: Copy, P: ChromeControl> ChromeMount<O, P> {
     pub fn new(owner: O, id: MountId) -> Self { Self { owner, id, parts: PartTable::new() } }
     pub fn hit(&mut self, part: P) -> LocalHit { self.parts.register_hit(self.id, part.key(), part) }
+    pub fn tipped_hit(&mut self, part: P, tip: &str) -> LocalHit {
+        let key = part.key();
+        let hit = self.hit(part);
+        self.parts.declare_tip(&key, tip);
+        hit
+    }
     pub fn button(&mut self, part: P, enabled: bool) -> MountedButton {
         let node = part.focus_node().expect("mounted button must have a focus node");
         MountedButton { node, hit: self.hit(part), enabled }

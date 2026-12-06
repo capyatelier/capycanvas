@@ -138,6 +138,10 @@ pub struct ActionPickerView {
     pub sections: Vec<PickerSection>,
 }
 
+impl ActionPickerView {
+    pub fn is_empty(&self) -> bool { !self.nothing_visible && self.sections.is_empty() }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ShortcutPageView {
     pub contexts: Vec<ShortcutContextChoice>,
@@ -518,6 +522,8 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
             } else {
                 state.category.as_deref() == Some(section.id())
             };
+            let scope_caption = scope_caption(&definition.scope, l);
+            let subtitle = [detail.as_str(), scope_caption.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
             ShortcutRow {
                 visible,
                 modified,
@@ -526,7 +532,8 @@ pub(crate) fn rows_localized(settings: &Settings, platform: Platform, state: &Sh
                 gestures,
                 detail,
                 subgroup,
-                scope_caption: scope_caption(&definition.scope, l),
+                scope_caption,
+                subtitle,
                 scope,
                 id: definition.id.clone(),
                 label: definition.label.resolve(l),

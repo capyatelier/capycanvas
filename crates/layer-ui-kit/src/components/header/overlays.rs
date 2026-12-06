@@ -326,7 +326,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub rename: Option<FormPart<I>>,
     pub grip: FormPart<I>,
     pub tools: Vec<PageButton<'a, I>>,
-    pub side: Option<Form<'a, I>>,
+    pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
     pub scroll: &'a DialogScroll,
     pub pool: &'a StableTransformPool<K>,
@@ -385,8 +385,14 @@ impl<I, K> FloatingPanel<'_, I, K> {
     }
 }
 
+pub struct PanelRail<'a, I> {
+    pub width: f32,
+    pub form: Form<'a, I>,
+}
+
 struct PaneForms<'p, 'a, I, K> {
     side: Option<&'p Form<'a, I>>,
+    rail: Option<f32>,
     form: &'p Form<'a, I>,
     scroll: &'p DialogScroll,
     pool: &'p StableTransformPool<K>,
@@ -402,7 +408,7 @@ struct PaneForms<'p, 'a, I, K> {
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
-        Self { side: page.side.as_ref().map(|side| &side.form), form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
+        Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
             slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None }
     }
 }
@@ -656,22 +662,27 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
 ) {
     let owner = controls.owner;
     let gap = theme.metrics.spacing.lg;
-    let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
+    let width = page.rail.unwrap_or((body.width * 0.32).clamp(120.0, 220.0)).min(body.width);
+    let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, width, body.height));
     let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
     let leading = page.side.filter(|_| page.stacked).map(|side| (side, side.height(ctx, theme, content.width, page.style)));
     let lead = leading.map_or(0.0, |(_, height)| height + gap);
     let height = lead + page.form.height(ctx, theme, content.width, page.style);
     let target = controls.hit(OverlayPart::DialogBody);
-    let mut bind = |part: FormPart<I>| {
+    let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");
-        (controls.hit(part), node)
+        (controls.tipped_hit(part, tip), node)
     };
     let (pool, slider_key) = (page.pool, page.slider_key);
     let mut thumb = |ctx: &mut PaintCtx<'_, LocalHit, O>, part: FormPart<I>, track: Rect, fill: f32|
         ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill);
     let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
     if let (Some(side), Some(pane)) = (page.side, pane) {
+        if page.rail.is_some() {
+            ctx.declare(pane).fill(theme.palette.sidebar).finish();
+            ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
+        }
         side.paint(ctx, theme, pane, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
@@ -701,10 +712,10 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         .map(|side| (side, Rect::new(card.x, card.y, f.sidebar_width(card.width).min(card.width), card.height)));
     let pane = sidebar.map_or(card, |(_, r)| Rect::new(r.max_x(), card.y, card.max_x() - r.max_x(), card.height));
     let target = controls.hit(OverlayPart::DialogBody);
-    let bind = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>| {
+    let bind = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");
-        (controls.hit(part), node)
+        (controls.tipped_hit(part, tip), node)
     };
     let (pool, slider_key) = (page.pool, page.slider_key);
     let mut thumb = |ctx: &mut PaintCtx<'_, LocalHit, O>, part: FormPart<I>, track: Rect, fill: f32|
@@ -717,7 +728,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, bar.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
     }
     let chrome = PageChrome::of(page, theme);
     let header = chrome.header;
@@ -741,7 +752,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
         let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
         page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-            &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
         buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
     }
     let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
@@ -761,7 +772,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
         }
         page.form.paint(ctx, theme, column, page.style,
-            &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
     }));
 }
 
@@ -792,7 +803,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
     let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
-    let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
+    let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
     DialogSurface {
         class: CapyDialog::Floating, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",

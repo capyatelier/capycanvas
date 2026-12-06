@@ -518,6 +518,7 @@ pub struct ShortcutRow {
     pub detail: String,
     pub scope: String,
     pub scope_caption: String,
+    pub subtitle: String,
     pub bindings: Vec<Vec<String>>,
     pub gestures: Vec<String>,
     pub shortcut: String,

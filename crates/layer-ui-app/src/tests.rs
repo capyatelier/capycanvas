@@ -13701,6 +13701,33 @@ fn uc5_every_icon_the_workspace_and_preferences_paint_is_in_the_bundle() {
 }
 
 #[test]
+fn bs8_the_wide_brush_settings_rail_is_gtks_fixed_sidebar_pane() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
+    session.dispatch(measure).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    assert!(!session.state().brush_settings.as_ref().unwrap().narrow, "a wide brush settings panel");
+    let layout = host.latest_layout();
+    let entry = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
+        (*part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: DialogItem::Brush(B::Sections), target: T::Option(0) })).then_some(*rect)).flatten())
+        .expect("a section entry");
+    let margin = layer_ui_kit::CapyTheme::light_default().metrics.form.nav_row_margin;
+    assert!((entry.width - (layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH - margin * 2.0)).abs() < 0.5, "sections fill GTK's 176 px rail: {entry:?}");
+}
+
+#[test]
 fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
@@ -13762,6 +13789,83 @@ fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and
     let [sensitivity, axes] = [C::Sensitivity, C::Axes].map(|item| bounds(&host, dialog_node(DialogItem::Calibration(item), T::Option(0))));
     assert!((sensitivity.y0 - axes.y0).abs() < 1.0 && sensitivity.x1 < axes.x0 && axes.x1 > f64::from(panel.x + panel.width * 0.75),
         "sensitivity and direction share one row with direction at its end: {sensitivity:?} {axes:?}");
+}
+
+#[test]
+fn ex6_conversion_is_a_collapsed_expander_row_that_reveals_the_intent() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let source = session.capture_project_export(id).unwrap();
+    let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png], profile_import: false };
+    session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+    session.dispatch(UiAction::ExportDialog { id, action: layer_ui::ExportDialogAction::Navigate { page: layer_ui::ExportDialogPage::Color } }).unwrap();
+    assert!(session.export_dialog().unwrap().view.show_conversion);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 1);
+    for step in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), 1 + step * 20_000_000); }
+    let shown = |host: &WorkspaceHost, item| {
+        let layout = host.latest_layout();
+        layout.hits.iter().any(|(_, hit)| layout.parts.with_overlay(*hit, |part|
+            matches!(part, crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: shown, .. }) if *shown == item)).unwrap_or(false))
+    };
+    let bottom = |host: &mut WorkspaceHost, t: u64| {
+        host.scroll_event([600.0, 450.0], [0.0, 10_000.0], t);
+        for step in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 1 + step * 20_000_000); }
+    };
+    bottom(&mut host, 100_000_000);
+    assert!(shown(&host, D::ExportConversion) && !shown(&host, D::ExportIntent), "Conversion starts collapsed with Intent inside");
+    click_dialog(&mut host, &mut session, dialog_node(D::ExportConversion, T::Activate), &mut snap, 1_000_000_000);
+    assert!(session.export_dialog().unwrap().view.conversion_open);
+    bottom(&mut host, 2_000_000_000);
+    assert!(shown(&host, D::ExportIntent), "expanding Conversion shows the intent row");
+}
+
+#[test]
+fn ex7_preset_operations_show_their_help_as_tooltips_and_a_failed_status_is_red() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorFeatureError, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportDialogPresetOperation, ExportFormat, ExportPresets};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let source = session.capture_project_export(id).unwrap();
+    let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png], profile_import: false };
+    session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+    for action in [ExportDialogAction::Navigate { page: ExportDialogPage::Presets }, ExportDialogAction::Profile { result: Err(ColorFeatureError::ProfileMissing) },
+        ExportDialogAction::BeginPreset { operation: ExportDialogPresetOperation::Save }] {
+        session.dispatch(UiAction::ExportDialog { id, action }).unwrap();
+    }
+    let view = &session.export_dialog().unwrap().view;
+    assert!(view.preset_error);
+    let (help, status) = (view.copy.save_preset_help.to_string(), view.preset_status.clone().unwrap());
+    let viewport = [1200.0, 900.0];
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap_from(&mut session, None, 1), 1);
+    let mut built = None;
+    for step in 0..30 { built = Some(host.build_scene(viewport, 1.0, Some(false), 1 + step * 20_000_000)); }
+    let built = built.unwrap();
+    let ink = built.scene.text_runs_in_view().find(|(run, _)| *run.text == *status).map(|(run, _)| run.color).expect("status row painted");
+    let error = layer_ui_kit::CapyTheme::light_default().palette.error;
+    assert_eq!(ink, error.0, "a failed preset status is GTK's .error row");
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+    let layout = host.latest_layout();
+    let save = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
+        (*part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: D::ExportPresetOperation(0), target: T::Activate })).then_some(*rect)).flatten())
+        .expect("save operation row");
+    let point = [save.x + save.width * 0.5, save.y + save.height * 0.5];
+    let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+    let now = 2_000_000_000;
+    host.presented_hover(Some((point, mouse, ctk::KeyModifiers::default())), now);
+    host.tick_timers(now + ctk::TOOLTIP_DELAY_NS);
+    let popup = host.active_tooltip_popup().expect("help tooltip on the save operation");
+    assert!(matches!(&popup.kind, ctk::PopupKind::Tooltip(tip) if *tip.text == *help), "{:?}", popup.kind);
 }
 
 #[test]

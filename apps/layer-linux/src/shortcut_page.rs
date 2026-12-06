@@ -372,10 +372,6 @@ fn current(w: &Workspace) -> Option<PreferencesView> {
     w.gpu.borrow().as_ref()?.session.preferences()
 }
 
-fn subtitle(row: &ShortcutRow) -> String {
-    [row.detail.as_str(), &row.scope_caption].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
-}
-
 fn is_text_editing(key: &str, modifiers: gtk::gdk::ModifierType) -> bool {
     use gtk::gdk::ModifierType as M;
     let only_control = modifiers & (M::CONTROL_MASK | M::ALT_MASK | M::SUPER_MASK | M::SHIFT_MASK) == M::CONTROL_MASK;
@@ -1127,11 +1123,11 @@ impl ShortcutPage {
             ShortcutWidget { row, keys, reset, signature: RefCell::default() }
         });
         widget.reset.set_tooltip_text(Some(&w.localization().text(MessageId::SETTINGS_RESET_TO_DEFAULT)));
-        let signature = serde_json::to_string(&(&spec.label, &spec.shortcut, &spec.detail, &spec.scope_caption, spec.modified)).unwrap();
+        let signature = serde_json::to_string(&(&spec.label, &spec.shortcut, &spec.subtitle, spec.modified)).unwrap();
         if widget.signature.replace(signature.clone()) != signature {
             widget.row.set_title(&spec.label);
             widget.reset.set_visible(spec.modified);
-            widget.row.set_subtitle(&subtitle(spec));
+            widget.row.set_subtitle(&spec.subtitle);
             let disabled = spec.shortcut.is_empty() && spec.modified;
             let disabled_label = w.localization().text(MessageId::SHORTCUT_DISABLED);
             widget.keys.set_text(if disabled { &disabled_label } else { &spec.shortcut });

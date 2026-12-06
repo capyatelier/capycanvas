@@ -174,6 +174,9 @@ impl ScenePartTables {
     fn panel_tip(&self, hit: LocalHit) -> Option<&ctk::TooltipContent> {
         match self.0.get(&hit.mount)?.as_ref() { MountedParts::Panel(_, parts) => parts.hits.tip(hit), _ => None }
     }
+    fn overlay_tip(&self, hit: LocalHit) -> Option<&ctk::TooltipContent> {
+        match self.0.get(&hit.mount)?.as_ref() { MountedParts::Overlay(parts) => parts.tip(hit), _ => None }
+    }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? {
             Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key),
@@ -270,6 +273,9 @@ pub(crate) fn tooltip_for(
                 snap.settings.settings.action_tooltip_localized(&tip.text, action, snap.settings.platform, loc).into(),
             _ => tip.clone(),
         });
+    }
+    if let Some(tip) = parts.overlay_tip(hit) {
+        return Some(tip.clone());
     }
     text_tooltip_for(part, snap, loc, max).map(Into::into)
 }

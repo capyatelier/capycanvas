@@ -34,14 +34,14 @@ pub enum DialogItem {
     Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
-    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName,
+    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportConversion, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName,
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, WorkspaceActions, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
-    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifiers,
+    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifier(u16),
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
-    ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
+    ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -882,6 +882,7 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
         (D::ExportBackground, _) => Some(choices(&copy.background, &view.backgrounds, &view.fields.background, |value| edit(ExportDraftAction::Background(*value)))),
         (D::ExportDither, _) => act(A::Dither { enabled: !view.dither }),
         (D::ExportPrintProfile, _) => act(A::UsePrintProfile),
+        (D::ExportConversion, _) => act(A::Conversion { open: !view.conversion_open }),
         (D::ExportIntent, _) => Some(choices(&copy.intent, &view.intents, &view.fields.encoding.conversion.intent, |value| export_action(export, A::Intent { value: *value }))),
         (D::ExportPreset, _) => Some(menu(&copy.preset, view.preset_names.iter().zip(&view.preset_enabled).enumerate()
             .map(|(index, (name, enabled))| (index, name.clone(), *enabled)), view.preset, |index| export_action(export, A::Preset { index }))),
@@ -1062,17 +1063,20 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             shown(view.show_dither, described(D::ExportDither, &copy.reduce_banding, &copy.dither_gradients, FormControl::Switch(view.dither))),
             note(view.jpeg_note.then_some(&*copy.jpeg_note)),
             note(view.precision_note.as_deref()),
-            shown(view.show_conversion, FormBlock::Heading(&copy.conversion)),
-            shown(view.show_conversion, row(D::ExportIntent, &copy.intent, FormControl::MenuBelow(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
+            shown(view.show_conversion, FormBlock::Break),
+            shown(view.show_conversion, row(D::ExportConversion, &copy.conversion, FormControl::Expander(view.conversion_open))),
+            shown(view.show_conversion && view.conversion_open, row(D::ExportIntent, &copy.intent, FormControl::MenuBelow(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
         ]),
         ExportDialogPage::Presets | ExportDialogPage::SavePreset => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
             let shown_operations = [view.preset_save, view.preset_update, view.preset_remove, view.preset_reset];
-            let operations = view.preset_labels.iter().zip(shown_operations).enumerate().filter(|(_, (_, shown))| *shown)
-                .map(|(index, (label, _))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
-                    control: FormControl::Button { label, destructive: PRESET_OPERATIONS[index] == ExportDialogPresetOperation::Remove }, enabled: !view.preset_busy })));
+            let tips = [&copy.save_preset_help, &copy.update_preset_help, &copy.remove_preset_help, &copy.reset_preset_help];
+            let operations = view.preset_labels.iter().zip(shown_operations).zip(tips).enumerate().filter(|(_, ((_, shown), _))| *shown)
+                .map(|(index, ((label, _), tip))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
+                    control: FormControl::Button { label, destructive: PRESET_OPERATIONS[index] == ExportDialogPresetOperation::Remove, tip },
+                    enabled: !view.preset_busy })));
             let status = view.preset_status.as_deref().map(|status| FormBlock::Row(FormRow { id: D::ExportPresetStatus, label: status, description: "",
-                control: FormControl::Value(""), enabled: true }));
+                control: FormControl::Status { text: "", problem: view.preset_error }, enabled: true }));
             (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::MenuBelow(preset))), Some(FormBlock::Break), status]
                 .into_iter().chain(operations).collect())
         }
@@ -1206,6 +1210,7 @@ fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogIte
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
     let mut blocks: Vec<_> = view.name.as_ref().map(|_| row(D::ToolName, &view.name_label, field(D::ToolName, &view.name_label))).into_iter().collect();
     blocks.push(row(D::ToolSearch, "", field(D::ToolSearch, &view.search_hint)));
+    blocks.push(FormBlock::Break);
     blocks.push(FormBlock::Checks { id: D::ToolChoices, entries: view.choices.iter().map(|choice| FormEntry {
         detail: &choice.description, icon: Some(choice.icon), selected: choice.selected, enabled: !view.disabled.contains(&choice.control),
         ..entry(&choice.label)
@@ -1217,13 +1222,14 @@ fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogIte
 
 fn toolbar_manager_form(view: &ToolbarManagerView) -> Form<'_, DialogItem> {
     let list = if view.toolbars.is_empty() { FormBlock::Note(&view.empty_label) } else {
-        FormBlock::List { id: DialogItem::Toolbars, entries: view.toolbars.iter().map(|toolbar| FormEntry {
+        FormBlock::Choices { id: DialogItem::Toolbars, entries: view.toolbars.iter().map(|toolbar| FormEntry {
             detail: &toolbar.subtitle, icon: Some(toolbar.icon), selected: view.selected == Some(toolbar.panel), ..entry(&toolbar.title)
         }).collect() }
     };
     Form { blocks: vec![
         FormBlock::Note(&view.description),
         list,
+        FormBlock::Break,
         FormBlock::Row(FormRow { id: DialogItem::DeleteToolbar, label: "", description: "", control: FormControl::Action(&view.delete_label),
             enabled: view.delete_action.is_some() }),
     ] }
