@@ -636,7 +636,7 @@ fn maximize_without_input_reaches_quiet() {
     let app = HeadlessApp::launch(HeadlessAppConfig::default()
         .with_initial_size([1100, 760])
         .with_maximized_size([1440, 900])).unwrap();
-    layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app());
+    layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app(), &|elapsed| { app.advance_ms(elapsed.as_millis() as u64); });
     app.close();
 }
 
@@ -687,7 +687,7 @@ fn released_column_edge_reaches_quiet() {
         let gate = &app.shared.canvas_geometry;
         let epoch = gate.requested();
         q.frames_idle && !q.pending_document_edits && !q.workspace_images_pending &&
-            !q.workspace_busy && gate.can_commit(epoch) && !gate.requires_commit(epoch)
+            !q.workspace_busy && gate.can_commit(epoch) && !gate.requires_commit(epoch) && app.ui_settled()
     };
     let timeout = Duration::from_secs(15);
     assert!(wait_until(timeout, || { headless.tick_vblank(); settled() }));
@@ -2569,6 +2569,16 @@ fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
     headless.wait_ready(timeout).unwrap();
     let app = headless.app();
     let geometry = || (app.query_owner().unwrap().work_area_logical[2], app.target_rect(TargetQuery::RightColumnEdge).unwrap()[0]);
+    let settled_geometry = |reached: &dyn Fn((f64, f32)) -> bool| {
+        let mut last = geometry();
+        let found = (0..120).any(|_| {
+            headless.advance_frame();
+            headless.wait_settled(timeout).unwrap();
+            last = geometry();
+            reached(last)
+        });
+        (found, last)
+    };
     for (inset, y) in [(-8., 118.), (14., 238.)] {
         headless.wait_idle(timeout).unwrap();
         let (width, edge) = geometry();
@@ -2581,22 +2591,11 @@ fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
         send(InputPhase::Down, x);
         for dx in [-18., -40., -72., -110.] { send(InputPhase::Move, x + dx); }
         headless.advance_ms(300);
-        let mut held = geometry();
-        let moved = wait_until(Duration::from_secs(2), || {
-            headless.advance_frame();
-            held = geometry();
-            held.0 < width - 60. && held.1 < edge - 60.
-        });
+        let (moved, held) = settled_geometry(&|(w, e)| w < width - 60. && e < edge - 60.);
         for position in [x - 55., x - 25., edge + 3.] { send(InputPhase::Move, position); }
         headless.advance_ms(250);
         send(InputPhase::Up, edge + 3.);
-        headless.wait_idle(timeout).unwrap();
-        let mut released = geometry();
-        let restored = wait_until(Duration::from_secs(2), || {
-            headless.advance_frame();
-            released = geometry();
-            (released.0 - width).abs() <= 2. && (released.1 - edge).abs() <= 2.
-        });
+        let (restored, released) = settled_geometry(&|(w, e)| (w - width).abs() <= 2. && (e - edge).abs() <= 2.);
         assert!(restored, "released at inset {inset}: original {:?}, held {held:?}, released {released:?}", (width, edge));
         assert!(moved, "held at inset {inset}: original {:?}, held {held:?}", (width, edge));
     }

@@ -885,22 +885,8 @@ impl HeadlessApp {
     }
 
     fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
-        let deadline = Instant::now() + timeout;
         self.controller.sync_shell();
-        self.app.sync_ui();
-        loop {
-            let query = self.app.query_owner()?;
-            if let Some(error) = &query.host_error {
-                return Err(error.clone());
-            }
-            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled(&query) {
-                return Ok(query);
-            }
-            if Instant::now() >= deadline {
-                return Err(timed_out.into());
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        crate::protocol::wait_owner_idle(&self.app, timeout, settled, timed_out)
     }
 
     pub fn readback_main_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {

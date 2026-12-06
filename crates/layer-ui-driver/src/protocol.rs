@@ -115,6 +115,24 @@ pub trait InputDriver {
     fn finish(&self) {}
 }
 
+pub fn wait_owner_idle(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
+    let deadline = Instant::now() + timeout;
+    app.sync_ui();
+    loop {
+        let query = app.query_owner()?;
+        if let Some(error) = &query.host_error {
+            return Err(error.clone());
+        }
+        if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled(&query) {
+            return Ok(query);
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out.into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 pub fn wait_owner_quiet(
     app: &GpuApp,
     timeout: Duration,
