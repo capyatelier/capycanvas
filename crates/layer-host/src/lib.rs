@@ -2,7 +2,6 @@
 //! Call from one engine/render owner; platform callbacks enqueue owned batches.
 #[cfg(not(target_arch="wasm32"))]
 pub mod bubbles;
-#[cfg(not(target_arch="wasm32"))]
 pub mod clipboard;
 #[cfg(not(target_arch="wasm32"))]
 pub mod export;
@@ -28,7 +27,6 @@ pub mod papers;
 #[cfg(not(target_arch="wasm32"))]
 pub mod photo_reader;
 pub mod preparation;
-#[cfg(not(target_arch="wasm32"))]
 pub mod profiles;
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]

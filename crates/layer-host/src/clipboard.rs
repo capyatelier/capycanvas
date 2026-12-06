@@ -1,5 +1,6 @@
 //! Clipboard copies: frozen on the owner thread, composed and encoded on a
 //! worker from an immutable snapshot, never on the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
 use crate::Renderer;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use layer_ui::{ClipboardCapture, PixelClip, UiSession};
@@ -12,6 +13,7 @@ pub struct ClipTask {
 
 impl ClipTask {
     /// Freeze the pending Copy, Cut or Copy Merged request `request`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture(session: &mut UiSession<Renderer>, request: u32) -> Result<Self, String> {
         let gpu = crate::tasks::gpu(session)?.snapshot_gpu();
         Self::new(session, request, gpu)

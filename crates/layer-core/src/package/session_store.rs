@@ -24,6 +24,15 @@ struct Head { current: Generation, previous: Option<Generation> }
 mod native;
 #[cfg(not(target_arch="wasm32"))]
 pub use native::*;
+#[cfg(target_arch="wasm32")]
+pub fn atomic_publish(_path: &Path, _write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+    _ready: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    Err("Browsers save drawings through a file handle, not a path".into())
+}
+#[cfg(target_arch="wasm32")]
+pub fn atomic_replace(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
+    Err("Browsers save files through a file handle, not a path".into())
+}
 
 pub(super) const PACK_BYTES: u64 = 64 * 1024 * 1024;
 const GENERATION_ENVELOPE_BYTES: u64 = 1024 * 1024;

@@ -17,7 +17,6 @@ impl DestinationExpectation {
             _ => false,
         }
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub fn can_reuse_path(&self,path:&std::path::Path)->bool {
         std::fs::OpenOptions::new().write(true).open(path).is_ok()
             && (!self.required || self.matches(DestinationFingerprint::observe_path(path,self.fingerprint.as_ref()).as_ref()))
@@ -43,7 +42,6 @@ impl DestinationFingerprint {
         let observed=Self::read(reader.take(self.bytes.saturating_add(1))).ok()?;
         (observed.bytes==self.bytes).then_some(observed)
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub fn observe_path(path:&std::path::Path,expected:Option<&Self>)->Option<Self> {
         let expected=expected?;let file=std::fs::File::open(path).ok()?;
         if file.metadata().ok()?.len()!=expected.bytes {return None;}

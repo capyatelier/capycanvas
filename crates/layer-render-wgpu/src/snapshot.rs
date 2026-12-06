@@ -1035,6 +1035,13 @@ impl SelectionCoverage {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod clip;
+#[cfg(target_arch = "wasm32")]
+impl SnapshotRenderer {
+    pub fn write_clip(&mut self, _crop: [u32; 4], _coverage: Option<&Arc<layer_core::Selection>>, _source: bool, _limit: usize)
+        -> Result<(Option<layer_core::color::source::SourceImage>, Vec<u8>), String> {
+        Err("Copying pixels in the browser needs its clipboard worker".into())
+    }
+}
 #[cfg(not(target_arch = "wasm32"))]
 mod flatten;
 #[cfg(not(target_arch = "wasm32"))]
