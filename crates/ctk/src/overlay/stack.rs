@@ -182,6 +182,7 @@ pub struct PopupModel<M, A> {
     pub has_leading_gutter: bool,
     pub keyboard_focus: bool,
     highlighted: Option<usize>,
+    highlight_painted: bool,
     page: bool,
     pub items: Vec<PopupItemLayout<A>>,
     pub separator_ys: Vec<f32>,
@@ -298,6 +299,7 @@ impl<M, A> PopupModel<M, A> {
             has_leading_gutter,
             keyboard_focus: false,
             highlighted: None,
+            highlight_painted: false,
             page: false,
             items,
             separator_ys,
@@ -328,6 +330,7 @@ impl<M, A> PopupModel<M, A> {
             has_leading_gutter: false,
             keyboard_focus: false,
             highlighted: None,
+            highlight_painted: false,
             page: false,
             items: Vec::new(),
             separator_ys: Vec::new(),
@@ -536,6 +539,7 @@ impl<M, A> PopupStack<M, A> {
             if pane.page == old.page { pane.rows_id = old.rows_id; }
             pane.scroll_to(old.scroll_y);
             pane.highlighted = old.highlighted.filter(|i| *i < pane.items.len());
+            pane.highlight_painted = old.highlight_painted;
             if pane.keyboard_focus && let Some(i) = pane.highlighted { pane.reveal(i); }
         }
     }
@@ -605,10 +609,11 @@ impl<M, A> PopupStack<M, A> {
     fn set_highlighted_with_mode(&mut self, index: Option<usize>, keyboard_focus: bool) -> bool {
         let Some(top) = self.menus.last_mut() else { return false };
         let scrolled = keyboard_focus && index.is_some_and(|i| top.reveal(i));
-        if !scrolled && top.highlighted == index && top.keyboard_focus == keyboard_focus {
+        if !scrolled && top.highlighted == index && top.keyboard_focus == keyboard_focus && top.highlight_painted == index.is_some() {
             return false;
         }
         top.highlighted = index;
+        top.highlight_painted = index.is_some();
         top.keyboard_focus = keyboard_focus;
         self.bump_content_rev();
         true
@@ -715,6 +720,7 @@ impl<M, A> PopupStack<M, A> {
             }
             pane.scroll_to(old.scroll_y);
             pane.keyboard_focus = old.keyboard_focus;
+            pane.highlight_painted = old.highlight_painted;
             pane.highlighted = old.highlighted.and_then(|idx| {
                 let before = old.items.get(idx)?;
                 let matches = |row: &PopupItemLayout<A>| row.is_interactive() && row.label == before.label
@@ -788,8 +794,10 @@ impl<M, A> PopupStack<M, A> {
         self.next_id += 1;
         child.keyboard_focus = keyboard;
         child.highlighted = if keyboard { child.first_interactive() } else { None };
+        child.highlight_painted = keyboard;
         let parent = self.menus.last_mut().unwrap();
         parent.highlighted = Some(index);
+        parent.highlight_painted = true;
         parent.keyboard_focus = keyboard;
         self.menus.push(child);
         self.bump_content_rev();
@@ -1304,7 +1312,7 @@ impl<M, A> PopupStack<M, A> {
                 let outline = PopoverSurface::new(at.rect, self.pane_pointer(level, popup, at), style).outline.translated(-bounds.x, -bounds.y);
                 let pane = outline.rect;
                 outline.input_rects(|rect| { input.push(rect, true, None); });
-                MenuPopup { class, popup, hovered_item: popup.highlighted, scale }.paint_pane(
+                MenuPopup { class, popup, hovered_item: popup.highlighted.filter(|_| popup.highlight_painted), scale }.paint_pane(
                     ctx, theme, &PopoverSurface { outline }, style, level + 1 == menus.len() && popup.keyboard_focus,
                 );
                 if popup.natural_size[1] > popup.logical_size[1] {
@@ -1748,6 +1756,13 @@ mod tests {
         let root = &frame.nodes.iter().find(|(id, _)| *id == ids.root).unwrap().1;
         assert_eq!(root.children(), &[canvas, ids.pane_node(menu.id), dialog]);
         assert_eq!(frame.focus, ids.item_node(menu.rows_id, 0));
+        let theme = DefaultTheme::dark();
+        let hover = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::HOVER.with(Interaction::SELECTED, true)).item_fill;
+        let lit = |menus: &PopupStack<(), ()>| menus.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &theme).unwrap().display_list.commands.iter()
+            .any(|c| matches!(c, ctk_scene::DrawCmd::QuadSdf { fill, .. } if *fill == hover.0));
+        assert!(!lit(&menus), "a pointer-opened menu paints no highlight on its checked row");
+        assert!(menus.set_highlighted_with_mode(Some(0), false));
+        assert!(lit(&menus));
     }
 
     #[test]
