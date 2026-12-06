@@ -128,11 +128,15 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     if item.section_has_gutter {
         match item.selected {
             Some(crate::ChoiceIndicator::Check(true)) => { ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish(); }
-            Some(crate::ChoiceIndicator::Radio(true)) => {
-                let d = style.radio_diameter;
-                let inset = (style.icon_size - d) * 0.5;
-                ctx.declare(Rect::new(first_r.x + inset, first_r.y + inset, d, d))
-                    .shape(ctk_scene::ShapeKind::Circle).radius(d * 0.5).fill(check_tint).finish();
+            Some(crate::ChoiceIndicator::Radio(active)) => {
+                let ring = style.radio_ring_diameter;
+                let center = [first_r.max_x() - ring * 0.5, first_r.y + first_r.height * 0.5];
+                let centered = |d: f32| Rect::new(center[0] - d * 0.5, center[1] - d * 0.5, d, d);
+                ctx.declare(centered(ring)).shape(ctk_scene::ShapeKind::Circle).radius(ring * 0.5).border(style.radio_ring).finish();
+                if active {
+                    let d = style.radio_diameter;
+                    ctx.declare(centered(d)).shape(ctk_scene::ShapeKind::Circle).radius(d * 0.5).fill(check_tint).finish();
+                }
             }
             _ => {}
         }

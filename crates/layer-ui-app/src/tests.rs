@@ -10668,6 +10668,17 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
             }).collect();
             assert_eq!(dots.len(), 1, "{current:?} must draw one radio dot (dark={dark})");
             assert!(dots[0].max_x() < text.x && (dots[0].y + dots[0].height * 0.5 - text.y - text.height * 0.5).abs() <= 1.);
+            let ink = scene.text_runs_in_view().find(|(run, _)| run.text.as_ref() == active).unwrap().0.color;
+            let rings: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, border_color, border_width, shape: ctk_scene::ShapeKind::Circle, transform, .. }
+                    if fill[3] == 0. && *border_width == 1. && border_color[..3] == ink[..3] && (border_color[3] - ink[3] * 0.30).abs() < 1e-4 =>
+                    Some(world_rect_of_cmd(&scene, *rect, *transform)),
+                _ => None,
+            }).collect();
+            assert_eq!(rings.len(), layer_ui::COLOR_SAMPLE_WIDTHS.len(), "every radio row draws its outline (dark={dark})");
+            assert!(rings.iter().all(|ring| ring.width == 18. && ring.height == 18.));
+            assert!(rings.iter().any(|ring| ring.max_x() + 6. == text.x), "the outline ends one GTK indicator margin before its label");
+            assert!(dots[0].width == 8. && rings.iter().any(|ring| ring.x + 5. == dots[0].x && ring.y + 5. == dots[0].y));
             let mut activate = None;
             let mut rows = 0;
             for (id, node) in &tree.nodes {

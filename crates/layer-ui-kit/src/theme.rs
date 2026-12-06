@@ -423,6 +423,8 @@ pub struct CapyMetrics {
     pub bubble_tag_radius: f32,
     pub status_radius: f32,
     pub brush_thumb_radius: f32,
+    pub menu_radio_ring: f32,
+    pub menu_radio_dot: f32,
 }
 
 impl CapyMetrics {
@@ -523,6 +525,8 @@ impl CapyMetrics {
             bubble_tag_radius: 9.0,
             status_radius: 12.0,
             brush_thumb_radius: TOOLBAR_SLIDER_PAINT.radius / crate::metrics::CORNER_FIT,
+            menu_radio_ring: 18.0,
+            menu_radio_dot: 8.0,
         }
     };
 
@@ -1288,7 +1292,9 @@ impl MenuCatalog for CapyTheme {
         s.shortcut_color = foreground.with_alpha(s.text_color.0[3] * 0.55);
         s.separator_color = c.border;
         s.icon_size = m.icon.md;
-        s.radio_diameter = m.spacing.sm;
+        s.radio_diameter = m.menu_radio_dot;
+        s.radio_ring_diameter = m.menu_radio_ring;
+        s.radio_ring = Border::new(foreground.with_alpha(s.text_color.0[3] * if self.high_contrast { 0.80 } else { 0.30 }), m.border.standard);
         s.submenu_color = foreground.with_alpha(s.text_color.0[3] * 0.30);
         let mix = if state.is_disabled() { 0. } else if state.is_pressed() { 0.19 } else if state.is_hovered() { 0.10 } else { 0. };
         s.item_fill = foreground.with_alpha(foreground.0[3] * mix);
