@@ -1,4 +1,4 @@
-use content_input::{Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
+use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
@@ -112,8 +112,6 @@ impl ToolState {
             .filter(|(present, _)| *present)
             .fold(Axes::default(), |axes, (_, axis)| Axes(axes.0 | axis.0));
         let device = Arc::new(InputDevice {
-            id: self.device_id,
-            class: DeviceClass::Pen,
             identity: DeviceIdentity {
                 vendor: tablet.and_then(|t| t.vid).and_then(|v| u16::try_from(v).ok()),
                 product: tablet.and_then(|t| t.pid).and_then(|p| u16::try_from(p).ok()),
@@ -122,10 +120,7 @@ impl ToolState {
                 hardware_id: self.hardware_id_wacom,
                 os_key: None,
             },
-            axes,
-            features: DeviceFeatures::HOVER,
-            buttons: 3,
-            tilt_frame: InputDevice::UPRIGHT_TILT,
+            ..InputDevice::pen(self.device_id, axes, DeviceFeatures::HOVER, 3)
         });
         let flags = [
             (tablet.is_some_and(|t| t.indirect_pointer), SampleFlags::INDIRECT_POINTER),

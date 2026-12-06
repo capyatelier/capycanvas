@@ -1,5 +1,5 @@
 use content_input::{
-    Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
+    Axes, BatchKind, ContentBatch, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample,
     SampleFlags, SampleRun, ToolKind,
 };
 use std::collections::HashMap;
@@ -142,17 +142,12 @@ pub(crate) struct PencilInput {
 
 impl Default for PencilInput {
     fn default() -> Self {
-        let device = InputDevice {
-            id: PENCIL_DEVICE,
-            class: DeviceClass::Pen,
-            identity: DeviceIdentity::default(),
-            axes: Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0 | Axes::DISTANCE.0),
-            features: DeviceFeatures(
-                DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0,
-            ),
-            buttons: 0,
-            tilt_frame: InputDevice::UPRIGHT_TILT,
-        };
+        let device = InputDevice::pen(
+            PENCIL_DEVICE,
+            Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0 | Axes::DISTANCE.0),
+            DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0),
+            0,
+        );
         Self { device: Arc::new(device), contacts: HashMap::new(), serials: 0, estimates: Estimates::default() }
     }
 }

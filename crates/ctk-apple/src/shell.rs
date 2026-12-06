@@ -3,14 +3,14 @@ use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
 use crate::native::{self, NativeWindow};
 use crate::presented::PresentationFeedback;
 use crate::vsync::{self, DisplayTiming, Vsync};
-use accesskit::TreeUpdate;
 use ctk::{
     PlacementRequest, Point, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
     WindowInsets, WindowLogical, place_anchored,
 };
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::shell::InactiveAccessibility;
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck,
+    AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck,
     RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
     SpawnedShell, ThreadLoopHost,
 };
@@ -127,17 +127,6 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         };
         Ok((ready, content_bind_tx, Box::new(exit)))
     }
-}
-
-struct InactiveAccessibility;
-
-impl AccessibilityPlatform for InactiveAccessibility {
-    fn is_active(&self) -> bool {
-        false
-    }
-    fn update_tree(&mut self, _update: TreeUpdate) {}
-    fn set_root_bounds(&mut self, _width: f64, _height: f64) {}
-    fn set_focused(&mut self, _focused: bool) {}
 }
 
 struct ShellParts {

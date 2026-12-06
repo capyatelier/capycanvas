@@ -1393,13 +1393,13 @@ impl ShellState {
                 let external = unsafe { GetPointerDevice(handle, &mut info) }.is_ok()
                     && info.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN;
                 (Arc::new(content_input::InputDevice {
-                    id,
-                    class: content_input::DeviceClass::Pen,
                     identity: content_input::DeviceIdentity { name: "Windows Pen".into(), serial: id, ..Default::default() },
-                    axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::TWIST.0),
-                    features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
-                    buttons: 2,
-                    tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+                    ..content_input::InputDevice::pen(
+                        id,
+                        content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::TWIST.0),
+                        content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
+                        2,
+                    )
                 }), if external { content_input::SampleFlags::INDIRECT_POINTER } else { content_input::SampleFlags::NONE })
             })
             .clone()

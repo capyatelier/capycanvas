@@ -2,11 +2,11 @@ use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
 use crate::looper::{FrameClock, FrameRequests, FrameTimeline, Looper};
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use content_input::PenPhase;
-use accesskit::TreeUpdate;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::thread_cpu_ms;
+use ctk_runtime::shell::InactiveAccessibility;
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
+    AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
@@ -31,17 +31,6 @@ pub struct AndroidEmbeddedSurface {
 
 #[derive(Default)]
 pub struct AndroidRuntimePlatform;
-
-struct InactiveAccessibility;
-
-impl AccessibilityPlatform for InactiveAccessibility {
-    fn is_active(&self) -> bool {
-        false
-    }
-    fn update_tree(&mut self, _update: TreeUpdate) {}
-    fn set_root_bounds(&mut self, _width: f64, _height: f64) {}
-    fn set_focused(&mut self, _focused: bool) {}
-}
 
 impl RuntimePlatform<AndroidEmbeddedSurface> for AndroidRuntimePlatform {
     fn thread_cpu_ms(&self) -> f64 {
@@ -386,15 +375,12 @@ impl ShellState {
     fn pen_device(&mut self, device_id: i32, predicts: bool) -> Arc<content_input::InputDevice> {
         Arc::clone(self.pens.entry((device_id, predicts)).or_insert_with(|| {
             let prediction = if predicts { content_input::DeviceFeatures::PREDICTION.0 } else { 0 };
-            Arc::new(content_input::InputDevice {
-                id: u64::from(device_id.unsigned_abs()).max(1),
-                class: content_input::DeviceClass::Pen,
-                identity: content_input::DeviceIdentity::default(),
-                axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::DISTANCE.0),
-                features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0 | prediction),
-                buttons: 2,
-                tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
-            })
+            Arc::new(content_input::InputDevice::pen(
+                u64::from(device_id.unsigned_abs()).max(1),
+                content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::DISTANCE.0),
+                content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0 | prediction),
+                2,
+            ))
         }))
     }
 

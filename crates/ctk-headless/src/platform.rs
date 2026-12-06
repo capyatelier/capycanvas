@@ -1168,13 +1168,9 @@ fn run_headless_shell(
     rx: mpsc::Receiver<ShellMessage>,
 ) {
     let pen_device = Arc::new(content_input::InputDevice {
-        id: 2,
-        class: content_input::DeviceClass::Pen,
         identity: content_input::DeviceIdentity { name: "Headless Pen".into(), ..Default::default() },
-        axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0),
-        features: content_input::DeviceFeatures::HOVER,
-        buttons: 1,
-        tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        ..content_input::InputDevice::pen(2, content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0),
+            content_input::DeviceFeatures::HOVER, 1)
     });
     let Ok(sink) = content_bind_rx.recv() else {
         return;
