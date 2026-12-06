@@ -447,6 +447,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
             let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
             Update::intent(MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model)).open(anchor, Some((hit.mount, node))))
         }
+        Some(Activation::Copy(text)) => Update::consumed().with_effect(ctk::Effect::WriteClipboardText(text)),
         None => Update::consumed(),
     };
     match node { Some(node) => update.with_focus(node), None => update }
@@ -496,7 +497,8 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     if let Some(slide) = slide { return form_update(ctx, slide); }
     let pressed_rect = track.as_ref().map(|(part, rect, ..)| (*part, *rect)).or_else(|| pressed.zip(hit).and_then(|(part, hit)|
         Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == hit).then_some(*rect))?))));
-    let field = ctx.state_mut().brush_settings.form.pointer(pressed_rect, ev);
+    let focused = ctx.focused();
+    let field = ctx.state_mut().brush_settings.form.pointer(pressed_rect, ev, focused);
     let mut update = form_update(ctx, field);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(match (pressed, hit) {
@@ -523,7 +525,7 @@ pub(crate) fn secondary(ctx: &CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rec
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
     let focused = ctx.focused();
     if ctk::dialog_key(key) == ctk::DialogKey::Swallow && ctx.state().brush_settings.form.focused(focused).is_none() { return Update::ignored(); }
-    let form = ctx.state_mut().brush_settings.form.key(focused, key);
+    let form = ctx.state_mut().brush_settings.form.key(focused, None, key);
     form_update(ctx, form)
 }
 

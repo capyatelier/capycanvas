@@ -102,7 +102,7 @@ pub(crate) enum PanelPart {
     },
     LayerSwipeAction { document: u64, id: u64, key: u64, swipe: layer_ui::LayerSwipePolicy, action: UiAction },
     LayerRenameInput { id: u64 }, ProofDial { size: f32 }, NavigatorOverview,
-    CurvePlot { layer_id: u64, key: String, label: String, epoch: u64, inset: f32 },
+    CurvePlot { layer_id: u64, key: String, label: String, epoch: u64, inset: f32, points: usize },
     GradientBar { target: layer_ui::GradientDestination, positions: Vec<f32>, selected: usize, can_add: bool, node: NodeId },
     ColorWheelStage {
         stage_size: f32, wheel: Rect,

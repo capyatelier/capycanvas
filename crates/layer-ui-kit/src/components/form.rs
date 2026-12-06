@@ -1,13 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
-use ctk::text_edit::{ImeEvent, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, Interaction, ListMotion, ListRows, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase, ReorderDrag, ReorderStep,
-    SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind, TextFieldView, ToggleSwitch, TypeStyle,
-    Update, dialog_key, hash_key};
+use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, DoubleClickTracker, Interaction, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
+    PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
+    TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
 
 use layer_ui::{NumericControl, NumericOperation};
@@ -34,7 +34,7 @@ pub enum FormControl<'a, I> {
     Menu(&'a str),
     Action(&'a str),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
-    Fields(Vec<FormField<'a, I>>),
+    Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
     Value(&'a str),
     Grid { columns: usize, options: Vec<FormOption<'a>> },
     Slider { numeric: &'a NumericControl, value: f32 },
@@ -50,7 +50,9 @@ pub struct FormSetting<'a, I> {
     pub toggles: Vec<FormToggle<'a>>,
 }
 
-pub struct FormField<'a, I> { pub item: I, pub field: Option<&'a TextField>, pub name: &'a str }
+pub struct FormField<'a, I> { pub item: I, pub field: Option<&'a TextField>, pub name: &'a str, pub invalid: bool }
+
+pub struct FormIcon<'a> { pub icon: &'static str, pub label: &'a str }
 
 pub struct FormRow<'a, I> {
     pub id: I,
@@ -282,7 +284,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Field { .. } if row.label.is_empty() => f32::MAX,
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
-            FormControl::Fields(fields) => fields.len() as f32 * (m.control * 3.0 + m.gap),
+            FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
             FormControl::Value(value) => text(value),
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } => f32::MAX,
@@ -615,7 +617,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let width = (row.width - m.gap) * 0.5;
                         for (index, field) in fields.iter().enumerate() {
                             let input = Rect::new(row.x + index as f32 * (width + m.gap), row.max_y() + m.gap, width, m.control);
-                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name }, field.name, input, !curve.disabled);
+                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name, invalid: field.invalid }, field.name, input, !curve.disabled);
                         }
                     }
                 }
@@ -773,7 +775,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let step = if *steps { m.f.field_height + m.gap } else { 0.0 };
                 let unit_width = if unit.is_empty() { 0.0 } else { ctx.measure_text(unit, m.label, None).width.ceil() + m.gap };
                 let input = Rect::new(control.x, control.y, (control.width - step * 2.0 - unit_width).max(m.control), control.height);
-                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label }, placeholder, input, row.enabled);
+                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, placeholder, input, row.enabled);
                 if !unit.is_empty() {
                     let r = Rect::new(input.max_x() + m.gap, control.y + (control.height - m.label.line_height) * 0.5, unit_width - m.gap, m.label.line_height);
                     ctx.declare(r).text(*unit, m.label, m.dim, TextAlign::Start).max_lines(Some(1)).finish();
@@ -787,11 +789,20 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
             }
-            FormControl::Fields(fields) => {
-                let width = (control.width - m.gap * (fields.len() as f32 - 1.0)) / fields.len().max(1) as f32;
+            FormControl::Fields(fields, icon) => {
+                let reserved = if icon.is_some() { m.control + m.gap } else { 0.0 };
+                let width = (control.width - reserved - m.gap * (fields.len() as f32 - 1.0)) / fields.len().max(1) as f32;
                 for (index, entry) in fields.iter().enumerate() {
                     let input = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
-                    paint_field(ctx, theme, binding, FormField { item: entry.item, field: entry.field, name: entry.name }, entry.name, input, row.enabled);
+                    let entry = FormField { item: entry.item, field: entry.field, name: entry.name, invalid: entry.invalid };
+                    let name = entry.name;
+                    paint_field(ctx, theme, binding, entry, name, input, row.enabled);
+                }
+                if let Some(icon) = icon {
+                    let button = Rect::new(control.max_x() - m.control, control.y, m.control, m.control);
+                    let state = bind_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Button, "", icon.label, Some(r)));
+                    Button::new(CapyButton::Standard, button).icon(icon.icon).state(state).paint(ctx, theme);
                 }
             }
             FormControl::Value(value) => {
@@ -860,9 +871,9 @@ fn paint_field<O: Copy + Eq + Hash, I>(
     let Some(field) = entry.field else { return };
     field.set_node(node);
     field.place(world);
-    TextFieldView { class: CapyClass, field, rect: input, state, placeholder: Some(placeholder), invalid: false }.paint(ctx, theme);
+    TextFieldView { class: CapyClass, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme);
     if ctx.declares_a11y() {
-        ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, false));
+        ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, entry.invalid));
     }
 }
 
@@ -1069,6 +1080,7 @@ pub enum FormValue<'a> {
     Text(&'a str),
     Draft(&'a str),
     Search(&'a str),
+    Scrub(&'a str),
     Number(&'a NumericControl, f64),
 }
 
@@ -1080,8 +1092,13 @@ pub enum FormEvent<I> {
     Escape(Option<(I, String)>),
     Press(NodeId),
     Reorder { item: I, from: usize, to: usize },
-    Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect },
+    Contact { item: I, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect, secondary: bool, double: bool },
+    Scrub { item: I, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers },
+    Step { item: I, steps: f32, modifiers: KeyModifiers },
+    Key { item: I, key: KeyPress },
 }
+
+struct FieldPress<I> { item: I, start: [f32; 2], scrubbing: bool }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
@@ -1101,13 +1118,16 @@ pub struct FormHost<I: Eq + Hash> {
     page: (u64, u8),
     direction: std::cmp::Ordering,
     images: HashMap<u64, u64>,
+    scrubs: HashSet<I>,
+    press: Option<FieldPress<I>>,
+    clicks: DoubleClickTracker<I>,
 }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(),
+            page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -1131,12 +1151,17 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.page = (page, depth);
         self.scroll.show(page);
         self.numbers.clear();
+        self.scrubs.clear();
         let mut live = Vec::new();
         for (id, value) in values {
             live.push(id);
             let draft = matches!(value, FormValue::Draft(_));
             let (kind, text) = match value {
                 FormValue::Text(text) | FormValue::Draft(text) => (TextFieldKind::Text, text.to_owned()),
+                FormValue::Scrub(text) => {
+                    self.scrubs.insert(id);
+                    (TextFieldKind::Text, text.to_owned())
+                }
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
                 FormValue::Number(control, value) => {
                     self.numbers.insert(id, (control.clone(), value));
@@ -1188,18 +1213,21 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }
     }
 
-    pub fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent) -> Update<FormEvent<I>> {
-        let contact = |(item, rect, start)| FormEvent::Contact { item, phase: event.phase, point: event.pos, start, rect };
+    pub fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Update<FormEvent<I>> {
+        let contact = |(item, rect, start), secondary, double| FormEvent::Contact { item, phase: event.phase, point: event.pos, start, rect, secondary, double };
         if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Surface) {
             self.contact = Some((part.item, rect, event.pos));
-            return Update::intent(contact((part.item, rect, event.pos))).with_capture();
+            let secondary = matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
+            let double = !secondary && self.clicks.record(part.item, event.pos, event.now_ns);
+            return Update::intent(contact((part.item, rect, event.pos), secondary, double)).with_capture();
         }
+        if let Some(update) = self.scrub(pressed, event, focused) { return update; }
         if let Some(held) = self.contact {
             return match event.phase {
-                PointerPhase::Move => Update::intent(contact(held)),
+                PointerPhase::Move => Update::intent(contact(held, false, false)),
                 PointerPhase::Up | PointerPhase::Cancel => {
                     self.contact = None;
-                    Update::intent(contact(held)).with_release()
+                    Update::intent(contact(held, false, false)).with_release()
                 }
                 PointerPhase::Down | PointerPhase::Leave => Update::consumed(),
             };
@@ -1212,10 +1240,42 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         selection.map_or_else(Update::ignored, |(item, update)| events(&self.numbers, item, update))
     }
 
-    pub fn key(&mut self, focused: Option<NodeId>, key: &KeyPress) -> Update<FormEvent<I>> {
+    fn scrub(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Option<Update<FormEvent<I>>> {
+        if event.phase == PointerPhase::Down {
+            let (part, _) = pressed.filter(|(part, _)| part.target == FormTarget::Field && self.scrubs.contains(&part.item))?;
+            if self.fields.get(&part.item).is_some_and(|field| field.focused_by(focused)) { return None; }
+            self.press = Some(FieldPress { item: part.item, start: event.pos, scrubbing: false });
+            return Some(Update::consumed().with_capture());
+        }
+        let press = self.press.as_mut()?;
+        let pixels = press.start[1] - event.pos[1];
+        let scrub = |item, phase| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
+        match event.phase {
+            PointerPhase::Move => {
+                press.scrubbing |= pixels.abs() >= 4.0;
+                Some(if press.scrubbing { Update::intent(scrub(press.item, PointerPhase::Move)) } else { Update::consumed() })
+            }
+            PointerPhase::Up | PointerPhase::Cancel => {
+                let press = self.press.take()?;
+                if press.scrubbing { return Some(Update::intent(scrub(press.item, event.phase)).with_release()); }
+                let node = self.fields.get(&press.item).and_then(TextField::node);
+                Some(node.map_or_else(Update::consumed, |node| Update::consumed().with_focus(node)).with_release())
+            }
+            PointerPhase::Down | PointerPhase::Leave => Some(Update::consumed()),
+        }
+    }
+
+    pub fn key(&mut self, focused: Option<NodeId>, surface: Option<I>, key: &KeyPress) -> Update<FormEvent<I>> {
         let escape = dialog_key(key) == DialogKey::Escape;
+        if let Some(item) = surface.filter(|_| dialog_key(key) == DialogKey::Swallow) {
+            return Update::intent(FormEvent::Key { item, key: key.clone() });
+        }
         if let Some((item, field)) = focused_in(&mut self.fields, focused) {
             if escape && !field.is_composing() { return Update::intent(FormEvent::Escape(Some((item, field.value())))); }
+            let steps = match key.keysym { KEYSYM_UP => 1.0, KEYSYM_DOWN => -1.0, _ => 0.0 };
+            if steps != 0.0 && self.scrubs.contains(&item) && !field.is_composing() {
+                return Update::intent(FormEvent::Step { item, steps, modifiers: key.modifiers });
+            }
             let update = field.key(key);
             if update.consumed || update.has_intents() { return events(&self.numbers, item, update); }
         }
@@ -1362,15 +1422,15 @@ mod tests {
         host.field(1).unwrap().set_node(width);
         let shortcut = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
 
-        let _ = host.key(Some(name), &shortcut(0x61));
-        let cut = host.key(Some(name), &shortcut(0x78));
+        let _ = host.key(Some(name), None, &shortcut(0x61));
+        let cut = host.key(Some(name), None, &shortcut(0x78));
         assert!(cut.effects_iter().eq([&Effect::WriteClipboardText("Harbor".into())]));
         assert!(cut.intents_iter().eq([&FormEvent::Text(0, TextFieldEvent::Edited(String::new()))]));
 
         let shown = host.field(1).unwrap().value();
-        let _ = host.key(Some(width), &shortcut(0x61));
-        assert!(host.key(Some(width), &shortcut(0x63)).effects_iter().eq([&Effect::WriteClipboardText(shown)]));
-        assert!(host.key(Some(width), &shortcut(0x76)).effects_iter().eq([&Effect::ReadClipboardText(width)]));
+        let _ = host.key(Some(width), None, &shortcut(0x61));
+        assert!(host.key(Some(width), None, &shortcut(0x63)).effects_iter().eq([&Effect::WriteClipboardText(shown)]));
+        assert!(host.key(Some(width), None, &shortcut(0x76)).effects_iter().eq([&Effect::ReadClipboardText(width)]));
         let _ = host.ime(Some(width), &ImeEvent { commit: Some("800".into()), ..ImeEvent::default() });
         assert!(host.blur(width).intents_iter().eq([&FormEvent::Number(1, 800.)]));
     }
@@ -1392,5 +1452,39 @@ mod tests {
         assert_eq!(host.slider_value(7, 0.1), dragged);
         assert!(host.acknowledge(41));
         assert_eq!(host.slider_value(7, 0.5), 0.5, "once acknowledged the published value wins");
+    }
+
+    #[test]
+    fn scrub_fields_drag_step_or_focus_and_surfaces_take_keys_and_double_or_secondary_presses() {
+        let mut host = FormHost::<u8>::default();
+        host.sync((1, 0), [(0, FormValue::Scrub("59"))], None, 13.);
+        let node = NodeId(30);
+        host.field(0).unwrap().set_node(node);
+        let field = Some((FormPart { item: 0, target: FormTarget::Field }, Rect::new(0., 0., 60., 30.)));
+        let mouse = |button, phase, pos, now| PointerEvent::mouse(button, phase, pos, [400., 400.], now);
+        let primary = |phase, pos, now| mouse(MouseButton::Primary, phase, pos, now);
+        let pressed = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 1), None);
+        assert!(pressed.consumed && pressed.intents_iter().next().is_none());
+        let moved = host.pointer(None, &primary(PointerPhase::Move, [10., 8.], 2), None);
+        assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { item: 0, phase: PointerPhase::Move, pixels, .. }) if *pixels == 12.));
+        let ended = host.pointer(None, &primary(PointerPhase::Up, [10., 8.], 3), None);
+        assert!(matches!(ended.intents_iter().next(), Some(FormEvent::Scrub { phase: PointerPhase::Up, .. })));
+        let _ = host.pointer(field, &primary(PointerPhase::Down, [10., 20.], 4), None);
+        let clicked = host.pointer(None, &primary(PointerPhase::Up, [10., 21.], 5), None);
+        assert!(clicked.intents_iter().next().is_none() && clicked.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(focus) if *focus == node)));
+        let up = KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers { shift: true, ..Default::default() } };
+        assert!(matches!(host.key(Some(node), None, &up).intents_iter().next(), Some(FormEvent::Step { item: 0, steps: 1., modifiers }) if modifiers.shift));
+
+        let left = KeyPress { keysym: ctk::text_edit::KEYSYM_LEFT, utf8: String::new(), modifiers: KeyModifiers::default() };
+        assert!(matches!(host.key(Some(NodeId(31)), Some(7), &left).intents_iter().next(), Some(FormEvent::Key { item: 7, .. })));
+        let surface = Some((FormPart { item: 7, target: FormTarget::Surface }, Rect::new(0., 0., 100., 100.)));
+        let mut press = |button, now| {
+            let down = host.pointer(surface, &mouse(button, PointerPhase::Down, [40., 40.], now), None);
+            let _ = host.pointer(None, &mouse(button, PointerPhase::Up, [40., 40.], now + 1), None);
+            down.intents_iter().find_map(|event| match event { FormEvent::Contact { secondary, double, .. } => Some((*secondary, *double)), _ => None })
+        };
+        assert_eq!(press(MouseButton::Primary, 10_000_000), Some((false, false)));
+        assert_eq!(press(MouseButton::Primary, 20_000_000), Some((false, true)));
+        assert_eq!(press(MouseButton::Secondary, 900_000_000), Some((true, false)));
     }
 }

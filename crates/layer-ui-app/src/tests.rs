@@ -12428,3 +12428,52 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
     assert!(snap.paper_picker.as_ref().is_some_and(|view| view.rename.is_none()), "renaming returns to the tiles");
     assert!(session.state().requests.iter().any(|r| matches!(&r.kind, HostRequestKind::Paper { request: PaperRequest::Rename { id: renamed, name } } if *renamed == id && name == "Hot press")));
 }
+
+#[test]
+fn color_editor_copies_steps_scrubs_and_flags_the_refused_field() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorEditorField, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let hex = snap.color_editor.as_ref().unwrap().editor.hex.clone();
+    let at = node_center(&mut host, dialog_node(D::ColorHex, T::Activate));
+    let copied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 1_050_000);
+    assert!(copied.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if *text == hex)));
+
+    let red = dialog_node(D::ColorValue(0, 0), T::Field);
+    let start = snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap();
+    let at = node_center(&mut host, red);
+    let mut scrubbed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 2_000_000).into_ui_actions().collect();
+    scrubbed.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 2_050_000).into_ui_actions());
+    scrubbed.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 2_100_000).into_ui_actions());
+    for action in scrubbed { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 3);
+    host.update_snapshot(snap.clone(), 3_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 3_000_000);
+    let dragged = snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap();
+    assert_eq!(dragged, (start + 10.0).min(255.0), "dragging up 20 px scrubs ten steps");
+
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, red, None, 4_000_000);
+    let stepped = key(&mut host, ctk::text_edit::KEYSYM_DOWN, "", 5_000_000);
+    publish_dialog(&mut host, &mut session, stepped, &mut snap, 6_000_000);
+    assert_eq!(snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap(), dragged - 1.0);
+
+    let green = dialog_node(D::ColorValue(0, 1), T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, green, Some(accesskit::ActionData::Value("lots".into())), 7_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 8_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 9_000_000);
+    assert_eq!(snap.color_editor.as_ref().unwrap().invalid, Some(ColorEditorField::Value { row: 0, index: 1 }));
+    let tree = host.build_accessibility_tree();
+    let node = tree.nodes.iter().find(|(id, _)| *id == green).map(|(_, node)| node).unwrap();
+    assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
+}

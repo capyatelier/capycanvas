@@ -40,6 +40,7 @@ pub enum ColorEditorDialogAction {
     Open { request: u32 },
     OpenBrush { id: String },
     Edit { action: ColorEditorAction },
+    Step { target: ColorEditorTarget, steps: f32, speed: ColorScrubSpeed },
     Apply,
     Cancel,
 }
@@ -48,7 +49,28 @@ pub(super) struct ColorEditorDialog {
     target: ColorEditTarget,
     editor: ColorEditor,
     epoch: u64,
-    error: Option<ColorEditorError>,
+    error: Option<(Option<ColorEditorField>, ColorEditorError)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorEditorField { Hex, Value { row: usize, index: usize }, Intensity }
+
+impl ColorEditorField {
+    fn of(action: &ColorEditorAction) -> Option<Self> {
+        match action {
+            ColorEditorAction::Text { row: None, .. } => Some(Self::Hex),
+            ColorEditorAction::Value { row, index, .. } => Some(Self::Value { row: *row, index: *index }),
+            ColorEditorAction::Intensity { .. } => Some(Self::Intensity),
+            ColorEditorAction::Scrub { target, .. } => Some(Self::target(*target)),
+            _ => None,
+        }
+    }
+    fn target(target: ColorEditorTarget) -> Self {
+        match target {
+            ColorEditorTarget::Value { row, index } => Self::Value { row, index },
+            ColorEditorTarget::Intensity => Self::Intensity,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -66,6 +88,7 @@ pub struct ColorEditorDialogView {
     pub cancel: Arc<str>,
     pub add_current: Arc<str>,
     pub error: Option<String>,
+    pub invalid: Option<ColorEditorField>,
     pub recent: Vec<ColorChipView>,
     pub sheet: Option<SwatchSheetView>,
 }
@@ -86,7 +109,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             copy: ColorCopy::new(l),
             cancel: l.text(MessageId::COMMON_CANCEL),
             add_current: l.text(MessageId::NATIVE_PALETTES_ADD_CURRENT),
-            error: dialog.error.as_ref().map(|error| error.message(l)),
+            error: dialog.error.as_ref().map(|(_, error)| error.message(l)),
+            invalid: dialog.error.as_ref().and_then(|(field, _)| *field),
             recent: library.history.iter().map(|&color| ColorChipView { color, detail: ColorLibrary::tile_detail("", color) }).collect(),
             sheet,
         })
@@ -111,7 +135,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             ColorEditorDialogAction::Edit { action } => {
                 let dialog = self.color_editor.as_mut().ok_or("The color editor is not open")?;
-                dialog.error = dialog.editor.apply(action).err();
+                let field = ColorEditorField::of(&action);
+                dialog.error = dialog.editor.apply(action).err().map(|error| (field, error));
+                Ok(Vec::new())
+            }
+            ColorEditorDialogAction::Step { target, steps, speed } => {
+                let dialog = self.color_editor.as_mut().ok_or("The color editor is not open")?;
+                let stepped = dialog.editor.apply(ColorEditorAction::Scrub { target, pixels: steps * 2., speed })
+                    .and_then(|()| dialog.editor.apply(ColorEditorAction::EndScrub { cancel: false }));
+                dialog.error = stepped.err().map(|error| (Some(ColorEditorField::target(target)), error));
                 Ok(Vec::new())
             }
             ColorEditorDialogAction::Apply | ColorEditorDialogAction::Cancel => {

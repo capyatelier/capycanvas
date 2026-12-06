@@ -7,10 +7,10 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
-    ContactPhase, ContextMenu, CurveEditorTarget, EffectAction,
+    ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction,
     MessageId, Panel, PaperPickerAction, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
 };
-use layer_ui_kit::components::curve::{CurveEditor, curve_contact};
+use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
     visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_toggle,
 };
@@ -30,17 +30,22 @@ struct CurveDrag { layer_id: u64, key: String, epoch: u64, inset: f32, rect: Rec
 
 impl CurveDrag {
     fn contact_msg(&self, phase: ContactPhase, pos: [f32; 2]) -> AppIntent {
-        AppIntent::from(UiAction::CurveEditor {
-            target: CurveEditorTarget::Effect { layer: self.layer_id, key: self.key.clone() },
-            action: curve_contact(self.rect, self.inset, self.epoch, phase, pos),
-        })
+        curve_intent(self.layer_id, &self.key, curve_contact(self.rect, self.inset, self.epoch, phase, pos))
     }
 }
+
+fn curve_intent(layer: u64, key: &str, action: CurveEditorAction) -> AppIntent {
+    AppIntent::from(UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key: key.into() }, action })
+}
+
+#[derive(Default)]
+struct CurveClicks { tracker: ctk::DoubleClickTracker<(u64, String)>, points: usize }
 
 pub struct PropertiesPanel {
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
     curve_drag: Option<CurveDrag>,
+    curve_clicks: CurveClicks,
     gradient: super::gradient::GradientEditor,
     pub(super) numbers: NumericPanelControls,
 }
@@ -48,13 +53,18 @@ pub struct PropertiesPanel {
 impl PropertiesPanel {
     pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
         let sliders = SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_) | SliderId::LayerProperty { .. } | SliderId::GradientPosition { target: layer_ui::GradientDestination::Effect { .. }, .. }));
-        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary) }
+        Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, curve_clicks: CurveClicks::default(), gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary) }
     }
 
-    fn curve_pointer(curve_drag: &mut Option<CurveDrag>, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
+    fn curve_pointer(curve_drag: &mut Option<CurveDrag>, clicks: &mut CurveClicks, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
-                let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }) = part else { return None };
+                let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, points, .. }) = part else { return None };
+                if clicks.tracker.record((*layer_id, key.clone()), event.pos, event.now_ns) {
+                    let remove = curve_remove(rect, *inset, *epoch, event.pos, Some(clicks.points));
+                    return Some(Update::intent(curve_intent(*layer_id, key, remove)));
+                }
+                clicks.points = *points;
                 let d = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect };
                 let msg = d.contact_msg(ContactPhase::Down, event.pos);
                 *curve_drag = Some(d);
@@ -187,7 +197,8 @@ impl PanelModule for PropertiesPanel {
                         ctx.record(ElementKind::CustomDrawing, plot_r, None);
                         if row_enabled {
                             let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(),
-                                epoch: control.curve.as_ref().map_or(0, |c| c.epoch), inset: control.curve.as_ref().map_or(0.0, |c| c.inset) };
+                                epoch: control.curve.as_ref().map_or(0, |c| c.epoch), inset: control.curve.as_ref().map_or(0.0, |c| c.inset),
+                                points: match &control.value { EffectValue::Curve(points) => points.len(), _ => 0 } };
                             if let Some(wr) = ctx.push_part_cursor(plot_r, CursorIcon::Default, part) {
                                 ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
                                 curve_seq += 1;
@@ -204,11 +215,20 @@ impl PanelModule for PropertiesPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        let (gradient, curve_drag) = (&mut self.gradient, &mut self.curve_drag);
+        let (gradient, curve_drag, clicks) = (&mut self.gradient, &mut self.curve_drag, &mut self.curve_clicks);
         self.numbers.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, event| {
             let gradient = gradient.event(event);
             match event {
-                PanelEvent::Pointer { event, part, hit_rect, .. } => gradient.or_else(|| Self::curve_pointer(curve_drag, event, *part, *hit_rect)),
+                PanelEvent::Pointer { event, part, hit_rect, .. } => gradient.or_else(|| Self::curve_pointer(curve_drag, clicks, event, *part, *hit_rect)),
+                PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, .. } =>
+                    Some(Update::intent(curve_intent(*layer_id, key, curve_remove(*hit_rect, *inset, *epoch, event.pos, None)))),
+                PanelEvent::Key { key: press, phase: ctk::KeyPhase::Down(_), hit: Some(hit), ctx, .. } => gradient.or_else(|| ctx.parts.with_panel(*hit, |_, part| {
+                    let PanelPart::CurvePlot { layer_id, key, epoch, .. } = part else { return None };
+                    let [down, up] = curve_key(*epoch, press)?;
+                    let mut update = Update::intent(curve_intent(*layer_id, key, down));
+                    update.push_intent(curve_intent(*layer_id, key, up));
+                    Some(update)
+                }).flatten()),
                 _ => gradient,
             }
         })
@@ -219,19 +239,22 @@ impl PanelModule for PropertiesPanel {
 mod tests {
     use ctk::{MouseButton, PointerEvent, PointerPhase, ScrollAreaKey, UpdateOp};
     use super::*;
-    use layer_ui::CurveEditorAction;
 
     #[test]
     fn pointer_leave_cancels_active_curve_drag_instead_of_wedging() {
         let mut panel = PropertiesPanel::new(ScrollAreaKey(3), None);
         let plot_r = Rect::new(10.0, 20.0, 120.0, 124.0);
-        let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4, inset: 0.0 };
+        let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4, inset: 0.0, points: 2 };
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 0);
-        let u1 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &down, Some(&part), plot_r).expect("down captured");
+        let u1 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &down, Some(&part), plot_r).expect("down captured");
         assert!(panel.has_extra_interaction() && u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_))));
 
         let leave = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Leave, [40.0, 60.0], [400.0, 400.0], 10);
-        let u2 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &leave, None, plot_r).expect("leave cancels drag");
+        let u2 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &leave, None, plot_r).expect("leave cancels drag");
+        let second = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 20);
+        let removed = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &mut panel.curve_clicks, &second, Some(&part), plot_r).expect("double click");
+        assert!(removed.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor {
+            action: CurveEditorAction::RemoveAt { point_count: Some(2), .. }, .. }))))), "a double click removes the point under it");
         assert!(!panel.has_extra_interaction());
         assert!(u2.ops.iter().any(|op| matches!(op, UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::CurveEditor { action: CurveEditorAction::Contact { phase: ContactPhase::Cancel, .. }, .. }))))));
     }

@@ -185,7 +185,8 @@ pub(crate) fn handle_popups_pointer(
     let (dialogs, shell) = (&mut state.dialogs, &mut state.shell);
     let slide = dialogs.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
     if let Some(slide) = slide { return form_update(ctx, slide); }
-    let form = ctx.state_mut().dialogs.pointer(pressed, ev);
+    let focused = ctx.focused();
+    let form = ctx.state_mut().dialogs.pointer(pressed, ev, focused);
     let mut update = form_update(ctx, form);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx, p, h))).unwrap_or_else(Update::ignored));
@@ -220,8 +221,11 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
-        (FormEvent::Contact { item, phase, point, start, rect }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
+        (FormEvent::Contact { item, phase, point, start, rect, .. }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
         (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
+        (FormEvent::Scrub { item, phase, pixels, modifiers }, Some(dialog)) => action(dialog.scrub(item, phase, pixels, modifiers)),
+        (FormEvent::Step { item, steps, modifiers }, Some(dialog)) => action(dialog.step(item, steps, modifiers)),
+        (FormEvent::Key { .. }, Some(_)) => Update::consumed(),
     })
 }
 
@@ -264,6 +268,7 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     let Some(snapshot) = state.snapshot.as_deref() else { return Update::consumed() };
     let update = match dialog.activate(part, single_pane(state), &state.dialogs, (&snapshot.saved_profiles, &snapshot.settings.localization)) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
+        Some(Activation::Copy(text)) => Update::consumed().with_effect(ctk::Effect::WriteClipboardText(text)),
         Some(Activation::Sequence(actions)) => actions.into_iter().fold(Update::consumed(), |mut update, action| {
             update.push_intent(AppIntent::from(action));
             update
@@ -321,7 +326,11 @@ fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppInt
     if ctx.state().snapshot.as_deref().is_some_and(key_capture) { return Some(Update::ignored()); }
     let focused = ctx.focused();
     ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
-        let form = ctx.state_mut().dialogs.key(focused, key);
+        let surface = focused.and_then(|node| ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
+            OverlayPart::Form(form) if form.target == FormTarget::Surface && part.node() == Some(node) => Some(form.item),
+            _ => None,
+        }).flatten()));
+        let form = ctx.state_mut().dialogs.key(focused, surface, key);
         form_update(ctx, form)
     })
 }

@@ -1,3 +1,4 @@
+use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KeyPress};
 use ctk::{Border, PaintCtx};
 use ctk_scene::{Edges, PolylineVertex, Rect, ShapeKind, StrokeAlign};
 use layer_ui::{ContactPhase, CurveEditorAction, CurveEditorView};
@@ -9,6 +10,21 @@ fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect { Rect::new(cx - radius, c
 pub fn curve_contact(rect: Rect, inset: f32, epoch: u64, phase: ContactPhase, pos: [f32; 2]) -> CurveEditorAction {
     let plot = rect.inset(Edges::all(inset));
     CurveEditorAction::Contact { epoch, phase, point: [pos[0] - plot.x, pos[1] - plot.y], extent: [plot.width.max(1.0), plot.height.max(1.0)] }
+}
+
+pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_count: Option<usize>) -> CurveEditorAction {
+    let plot = rect.inset(Edges::all(inset));
+    CurveEditorAction::RemoveAt { epoch, point: [pos[0] - plot.x, pos[1] - plot.y], extent: [plot.width.max(1.0), plot.height.max(1.0)], point_count }
+}
+
+pub fn curve_key(epoch: u64, key: &KeyPress) -> Option<[CurveEditorAction; 2]> {
+    let key_event = match key.keysym {
+        KEYSYM_LEFT => "ArrowLeft", KEYSYM_RIGHT => "ArrowRight", KEYSYM_UP => "ArrowUp", KEYSYM_DOWN => "ArrowDown",
+        KEYSYM_DELETE => "Delete", KEYSYM_BACKSPACE => "Backspace",
+        _ => return None,
+    };
+    let modifiers = layer_ui::Modifiers { command: key.modifiers.ctrl || key.modifiers.logo, shift: key.modifiers.shift, alt: key.modifiers.alt };
+    Some([true, false].map(|pressed| CurveEditorAction::Key { epoch, key_event: key_event.into(), pressed, repeat: false, modifiers }))
 }
 
 pub struct CurveEditor<'a> {
@@ -27,6 +43,12 @@ impl CurveEditor<'_> {
     pub fn contact(&self, rect: Rect, phase: ContactPhase, pos: [f32; 2]) -> CurveEditorAction {
         curve_contact(rect, self.view.controls.inset, self.view.controls.epoch, phase, pos)
     }
+
+    pub fn remove(&self, rect: Rect, pos: [f32; 2], point_count: Option<usize>) -> CurveEditorAction {
+        curve_remove(rect, self.view.controls.inset, self.view.controls.epoch, pos, point_count)
+    }
+
+    pub fn key(&self, key: &KeyPress) -> Option<[CurveEditorAction; 2]> { curve_key(self.view.controls.epoch, key) }
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
         let view = self.view;
@@ -114,5 +136,17 @@ mod tests {
         let Some(CurveEditorAction::Contact { point, extent, epoch, .. }) = Some(curve_contact(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, ContactPhase::Down, [68.0, 53.0]))
             else { unreachable!() };
         assert_eq!((point, extent, epoch), ([50.0, 25.0], [100.0, 100.0], 3));
+        let removed = curve_remove(Rect::new(10.0, 20.0, 116.0, 116.0), 8.0, 3, [68.0, 53.0], Some(4));
+        assert_eq!(removed, CurveEditorAction::RemoveAt { epoch: 3, point: [50.0, 25.0], extent: [100.0, 100.0], point_count: Some(4) });
+    }
+
+    #[test]
+    fn arrow_and_delete_keys_press_and_release_the_shared_curve_key() {
+        let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: ctk::text_edit::KeyModifiers { shift: true, ..Default::default() } };
+        let [down, up] = curve_key(5, &key(KEYSYM_LEFT)).unwrap();
+        assert!(matches!(down, CurveEditorAction::Key { epoch: 5, ref key_event, pressed: true, modifiers, .. } if key_event == "ArrowLeft" && modifiers.shift));
+        assert!(matches!(up, CurveEditorAction::Key { pressed: false, .. }));
+        assert!(matches!(curve_key(5, &key(KEYSYM_DELETE)), Some([CurveEditorAction::Key { ref key_event, .. }, _]) if key_event == "Delete"));
+        assert!(curve_key(5, &key(0x61)).is_none());
     }
 }
