@@ -3611,7 +3611,10 @@ impl OwnerLoopState {
                 let result = self.rt.recording.delivered(result);
                 self.rt.publish_recording(result);
             }
-            OwnerMsg::WindowHidden => self.rt.session.renderer_mut().release_presentations(),
+            OwnerMsg::WindowHidden(hidden) => {
+                self.rt.session.renderer_mut().set_hidden(hidden);
+                self.rt.needs_present |= !hidden;
+            }
             OwnerMsg::RestartCanvas => {
                 if let Err(err) = self.rt.restart_canvas() {
                     self.rt.surface_host_error(err);
@@ -6041,6 +6044,17 @@ mod tests {
         owner.turn();
         assert!(owner.session().state().requests.is_empty());
         assert!(owner.asked_to_show_drawings());
+    }
+
+    #[test]
+    fn act16_a_hidden_window_parks_the_canvas_worker_until_it_is_shown() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        for hidden in [true, false] {
+            owner.send(OwnerMsg::WindowHidden(hidden));
+            owner.turn();
+            assert_eq!(owner.worker.hidden(), hidden);
+        }
     }
 
     #[test]

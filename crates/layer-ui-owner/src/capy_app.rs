@@ -1107,8 +1107,8 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
             AppEvent::Platform(event) => {
-                if let PlatformEvent::Lifecycle(Lifecycle::Hidden | Lifecycle::Suspended) = event {
-                    self.chrome.owner.send(OwnerMsg::WindowHidden);
+                if let PlatformEvent::Lifecycle(lifecycle) = event {
+                    self.chrome.owner.send(OwnerMsg::WindowHidden(matches!(lifecycle, Lifecycle::Hidden | Lifecycle::Suspended)));
                 }
                 NotifyOutcome::default()
             }
@@ -2122,12 +2122,12 @@ mod tests {
     }
 
     #[test]
-    fn a_hidden_or_suspended_window_releases_the_canvas_frames_awaiting_the_glass() {
+    fn act16_every_lifecycle_change_tells_the_owner_whether_the_window_is_hidden() {
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
-        for (lifecycle, releases) in [(Lifecycle::Inactive, false), (Lifecycle::Hidden, true), (Lifecycle::Suspended, true), (Lifecycle::Active, false)] {
+        for (lifecycle, hidden) in [(Lifecycle::Inactive, false), (Lifecycle::Hidden, true), (Lifecycle::Suspended, true), (Lifecycle::Active, false)] {
             app.notify(AppEvent::Platform(PlatformEvent::Lifecycle(lifecycle)));
-            assert_eq!(matches!(inbox.try_recv(), Ok(OwnerMsg::WindowHidden)), releases, "{lifecycle:?}");
+            assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::WindowHidden(sent)) if sent == hidden), "{lifecycle:?}");
         }
     }
 

@@ -1330,7 +1330,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(),
+            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false,
         };
         (worker, detached)
     }
@@ -2216,6 +2216,7 @@ pub struct DetachedWorker {
     startup_generation: u64,
     launch_requests: Vec<Option<u64>>,
     hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
+    hidden: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2227,6 +2228,7 @@ impl DetachedWorker {
                 Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
                 Command::Frame(..) => { self.in_flight.fetch_sub(1, Ordering::AcqRel); }
                 Command::HdrView(rendition, preview_sdr) => self.hdr_views.push((rendition, preview_sdr)),
+                Command::Hidden(hidden) => self.hidden = hidden,
                 _ => {}
             }
         }
@@ -2247,6 +2249,9 @@ impl DetachedWorker {
     }
     pub fn report_display_headroom(&self, headroom: f32) {
         let _ = self.replies.send(Reply::DisplayHeadroom(headroom, None));
+    }
+    pub fn hidden(&self) -> bool {
+        self.hidden
     }
     pub fn take_hdr_views(&mut self) -> Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)> {
         std::mem::take(&mut self.hdr_views)
