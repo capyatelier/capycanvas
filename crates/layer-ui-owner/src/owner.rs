@@ -413,6 +413,15 @@ struct OwnerExit {
     comp_tx: CompSender,
 }
 
+fn saved_launch_settings(services: &dyn HostServices) -> (Option<String>, Arc<Localizer>) {
+    let saved = services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
+    let localization = match saved.as_deref() {
+        Some(saved) => layer_ui::launch_localization(saved, &[]),
+        None => Localizer::shared(UiLanguage::English),
+    };
+    (saved, localization)
+}
+
 impl Drop for OwnerExit {
     fn drop(&mut self) {
         self.gate.register_owner(0);
@@ -2795,11 +2804,7 @@ impl OwnerRuntime {
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Self, String> {
-        let saved_settings = init.services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
-        let localization = match saved_settings.as_deref() {
-            Some(saved) => layer_ui::launch_localization(saved, &[]),
-            None => Localizer::shared(UiLanguage::English),
-        };
+        let (saved_settings, localization) = saved_launch_settings(init.services.as_ref());
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
@@ -5000,6 +5005,29 @@ mod tests {
         assert!(session.state().host_error.is_none(), "cancellation is not a failure");
         assert_eq!(std::fs::read(&path).unwrap(), b"saved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_reads_released_absent_or_oversized_settings_without_writing_them() {
+        let released = include_bytes!("../../layer-ui/tests/compat/1.0.15/settings-complete.json").to_vec();
+        let mut oversized = released.clone();
+        oversized.resize(layer_ui::Settings::MAX_FILE_BYTES + 1, b' ');
+        for saved in [None, Some(released), Some(oversized)] {
+            let dir = std::env::temp_dir().join(format!("capy-launch-settings-{}", layer_core::PortableId::random()));
+            let roots = layer_host::StorageRoots::within(&dir);
+            if let Some(saved) = &saved {
+                std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+                std::fs::write(roots.settings(), saved).unwrap();
+            }
+            let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            assert!(!owner.host_requests_busy(), "launch asks the host to write nothing");
+            assert_eq!(std::fs::read(roots.settings()).ok(), saved, "reading saved settings never writes them");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

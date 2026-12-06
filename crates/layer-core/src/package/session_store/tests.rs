@@ -209,6 +209,21 @@
     impl Drop for Directory { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
     #[cfg(windows)]
     #[test]
+    fn a_replace_refused_while_a_reader_holds_the_file_keeps_the_last_good_file_and_a_retry_succeeds() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = Directory::new();
+        let path = directory.0.join("settings.json");
+        atomic_replace(&path, b"last good").unwrap();
+        let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
+        assert!(atomic_replace(&path, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"last good");
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1, "the failed temporary file is removed");
+        drop(reader);
+        atomic_replace(&path, b"replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
+    #[cfg(windows)]
+    #[test]
     fn restore_diagnostics_publish_and_clear_in_long_directories() {
         use std::os::windows::ffi::OsStrExt;
         let directory = Directory::new();

@@ -26,9 +26,13 @@ impl CanvasParent for DetachedParent {
     }
 }
 
-struct FixtureServices;
+struct FixtureServices(Option<layer_host::StorageRoots>);
 
 impl HostServices for FixtureServices {
+    fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
+        Ok(self.0.clone())
+    }
+
     fn canvas_platform(&self) -> CanvasPlatform {
         CanvasPlatform::test()
     }
@@ -49,6 +53,10 @@ pub(super) struct OwnerFixture {
 
 impl OwnerFixture {
     pub(super) fn new(initial_logical: [u32; 2]) -> Self {
+        Self::with_storage(initial_logical, None)
+    }
+
+    pub(super) fn with_storage(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -71,14 +79,15 @@ impl OwnerFixture {
             geometry_gate: Arc::clone(&shared.canvas_geometry),
         });
         let (status_activity, status) = mpsc::channel();
-        let localization = Localizer::shared(UiLanguage::English);
+        let services = FixtureServices(storage);
+        let (saved_settings, localization) = saved_launch_settings(&services);
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let init = OwnerInit {
             loop_host: Arc::new(ctk_runtime::platform::ThreadLoopHost),
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
-            services: Arc::new(FixtureServices),
+            services: Arc::new(services),
             platform: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
             shell: Arc::new(DetachedShell),
             waker: waker.clone(),
@@ -91,7 +100,7 @@ impl OwnerFixture {
             status_activity,
         };
         let rt = OwnerRuntime::with_renderer(init, shared.clone(), owner.clone(), wake, ui_tx, comp_tx.clone(),
-            (renderer, startup_doc, localization, None)).unwrap();
+            (renderer, startup_doc, localization, saved_settings)).unwrap();
         let state = OwnerLoopState {
             rt,
             pace: FramePaceState::default(),
@@ -113,6 +122,10 @@ impl OwnerFixture {
         self.deliver();
         let _ = self.body.render();
         self.worker.handle_commands();
+    }
+
+    pub(super) fn host_requests_busy(&self) -> bool {
+        self.body.app().rt.requests.busy()
     }
 
     pub(super) fn frame_demand(&self) -> Demand {
