@@ -4904,7 +4904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_front_buffer_renders_each_fresh_input_without_waiting_for_the_next_deadline() {
+    fn fresh_input_renders_on_arrival_without_waiting_for_the_next_deadline() {
         let (period, phase) = (11_111_111, 10_000_000_000);
         let ctx = |now_ns, fresh_input| PaceContext {
             now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true, fresh_input,
@@ -4920,6 +4920,12 @@ mod tests {
         assert_eq!(pace.next_deadline_ns, now + 500_000 + period);
         assert!(!pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, false), false, &mut expedite));
         assert!(pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, true), false, &mut expedite));
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::VsyncOnArrival);
+        let mut arrival = FramePaceState::default();
+        assert!(arrival.should_render(&clock, Demand::Work, ctx(now, true), false, &mut expedite));
+        assert!(!arrival.arm_after_render(&clock, Demand::Work, ctx(now + 500_000, false), now, false));
+        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, false), false, &mut expedite));
+        assert!(arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, true), false, &mut expedite));
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Vsync);
         let mut paced = FramePaceState::default();
         paced.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite);

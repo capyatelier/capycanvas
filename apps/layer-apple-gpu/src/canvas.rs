@@ -29,7 +29,7 @@ pub fn platform() -> CanvasPlatform {
         thread_cpu_ms: ctk_apple::thread_cpu_ms,
         frames_in_flight: 2,
         release_after_gpu: false,
-        ink: InkPresentation::Retained,
+        ink: if cfg!(target_os = "ios") { InkPresentation::RetainedOnArrival } else { InkPresentation::Retained },
     }
 }
 

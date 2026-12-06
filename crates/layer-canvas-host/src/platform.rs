@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InkPresentation {
     Retained,
+    RetainedOnArrival,
     FrontBuffer,
 }
 

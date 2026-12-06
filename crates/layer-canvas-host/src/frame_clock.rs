@@ -1,4 +1,5 @@
 use crate::pacing::{StrokeFrame, StrokePacer};
+use crate::platform::InkPresentation;
 use std::sync::{
     Mutex,
     atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -11,13 +12,15 @@ pub enum PresentTiming {
     Vsync,
     Immediate,
     OnArrival,
+    VsyncOnArrival,
 }
 
 impl PresentTiming {
-    pub fn for_present_mode(mode: wgpu::PresentMode) -> Self {
+    pub fn for_surface(mode: wgpu::PresentMode, ink: InkPresentation) -> Self {
         match mode {
             wgpu::PresentMode::Immediate => Self::Immediate,
             wgpu::PresentMode::SharedDemandRefresh => Self::OnArrival,
+            _ if ink == InkPresentation::RetainedOnArrival => Self::VsyncOnArrival,
             _ => Self::Vsync,
         }
     }
@@ -49,14 +52,15 @@ impl FrameClock {
         match self.timing.load(Ordering::Acquire) {
             1 => PresentTiming::Immediate,
             2 => PresentTiming::OnArrival,
+            3 => PresentTiming::VsyncOnArrival,
             _ => PresentTiming::Vsync,
         }
     }
     pub fn immediate(&self) -> bool {
-        self.present_timing() != PresentTiming::Vsync
+        matches!(self.present_timing(), PresentTiming::Immediate | PresentTiming::OnArrival)
     }
     pub fn renders_on_arrival(&self) -> bool {
-        self.present_timing() == PresentTiming::OnArrival
+        matches!(self.present_timing(), PresentTiming::OnArrival | PresentTiming::VsyncOnArrival)
     }
     pub fn frame_rate(&self, now_ns: u64) -> Option<layer_render::FrameRate> {
         layer_render::FrameRate::measure(&self.presented_frames, &self.submitted_frames, now_ns)
@@ -211,7 +215,7 @@ impl FrameClock {
         match self.present_timing() {
             PresentTiming::Immediate => now,
             PresentTiming::OnArrival => now + self.period(),
-            PresentTiming::Vsync => self.next_presentation(now).unwrap_or_else(|| now + self.period()),
+            PresentTiming::Vsync | PresentTiming::VsyncOnArrival => self.next_presentation(now).unwrap_or_else(|| now + self.period()),
         }
     }
 }
@@ -393,11 +397,14 @@ mod clock_tests {
         let clock = FrameClock::default();
         let period = 11_111_111;
         clock.observe(100_000_000, period);
-        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::SharedDemandRefresh));
-        assert!(clock.immediate());
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::SharedDemandRefresh, InkPresentation::FrontBuffer));
+        assert!(clock.immediate() && clock.renders_on_arrival());
         assert_eq!(clock.presentation(105_000_000), 105_000_000 + period);
-        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::Fifo));
-        assert!(!clock.immediate());
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::FrontBuffer));
+        assert!(!clock.immediate() && !clock.renders_on_arrival());
+        assert_eq!(clock.presentation(105_000_000), 100_000_000 + period);
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::RetainedOnArrival));
+        assert!(!clock.immediate() && clock.renders_on_arrival());
         assert_eq!(clock.presentation(105_000_000), 100_000_000 + period);
     }
 }
