@@ -12,14 +12,20 @@ use layer_render::{
     ReadbackImage, TipOutline, ViewState,
 };
 use layer_render_wgpu::{TargetRetention, ViewportPresenter, WgpuRasterizer};
+use ctk_loop::{ChannelSender, LoopBody, LoopHost, LoopRole, LoopWaker, ShellJoin};
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
+    future::Future,
+    ops::ControlFlow,
+    pin::Pin,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    thread::JoinHandle,
+    task::Poll,
     time::Duration,
 };
 mod color;
@@ -269,8 +275,8 @@ struct ThumbnailDemand {
     queued: bool,
     frame_admissible: bool,
     filter_previews_pending: bool,
-    quiet: std::time::Instant,
-    now: std::time::Instant,
+    quiet: web_time::Instant,
+    now: web_time::Instant,
 }
 impl ThumbnailDemand {
     fn demand(self) -> FrameDemand {
@@ -283,17 +289,76 @@ impl ThumbnailDemand {
         }
     }
 }
-fn receive<T>(receiver: &mpsc::Receiver<T>, demand: FrameDemand) -> Result<T, mpsc::RecvTimeoutError> {
-    match demand {
-        FrameDemand::Animate | FrameDemand::Work => receiver.try_recv().map_err(|failure| match failure {
-            mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
-            mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
-        }),
-        FrameDemand::WaitUntil(deadline) => receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
-        FrameDemand::Wait => receiver.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+#[derive(Clone)]
+struct WorkerWait {
+    now_ns: fn() -> u64,
+    deadline_ns: Rc<Cell<Option<u64>>>,
+}
+impl WorkerWait {
+    fn new(now_ns: fn() -> u64) -> Self { Self { now_ns, deadline_ns: Rc::default() } }
+    async fn until(&self, deadline_ns: Option<u64>) {
+        self.deadline_ns.set(deadline_ns);
+        let mut yielded = false;
+        std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await
+    }
+    async fn receive<T>(&self, receiver: &mpsc::Receiver<T>, demand: FrameDemand) -> Result<T, mpsc::RecvTimeoutError> {
+        loop {
+            let deadline_ns = match receiver.try_recv() {
+                Ok(command) => return Ok(command),
+                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => match demand {
+                    FrameDemand::Animate | FrameDemand::Work => return Err(mpsc::RecvTimeoutError::Timeout),
+                    FrameDemand::WaitUntil(deadline) => {
+                        let remaining = deadline.saturating_duration_since(web_time::Instant::now());
+                        if remaining.is_zero() { return Err(mpsc::RecvTimeoutError::Timeout); }
+                        Some((self.now_ns)().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+                    }
+                    FrameDemand::Wait => None,
+                },
+            };
+            self.until(deadline_ns).await;
+        }
     }
 }
-struct PreparationSignal { commands:mpsc::Sender<Command>,queued:AtomicBool }
+type WorkerRun = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+type WorkerFinish = Box<dyn FnOnce(Result<(), String>, WorkerRun)>;
+struct WorkerLoop {
+    run: Option<WorkerRun>,
+    wait: WorkerWait,
+    finish: Option<WorkerFinish>,
+    exited: Arc<AtomicBool>,
+}
+impl LoopBody for WorkerLoop {
+    fn handle(&mut self) -> ControlFlow<()> {
+        let Some(mut run) = self.run.take() else { return ControlFlow::Break(()) };
+        let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        }));
+        let result = match polled {
+            Ok(Poll::Pending) => {
+                self.run = Some(run);
+                return ControlFlow::Continue(());
+            }
+            Ok(Poll::Ready(result)) => result,
+            Err(payload) => Err(payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "GPU worker panicked".into())),
+        };
+        if let Some(finish) = self.finish.take() { finish(result, run); }
+        ControlFlow::Break(())
+    }
+    fn render(&mut self) -> Option<u64> { self.wait.deadline_ns.get() }
+}
+impl Drop for WorkerLoop {
+    fn drop(&mut self) { self.exited.store(true, Ordering::Release); }
+}
+struct WorkerThread { join: Box<dyn ShellJoin>, exited: Arc<AtomicBool> }
+impl WorkerThread {
+    fn is_finished(&self) -> bool { self.exited.load(Ordering::Acquire) }
+}
+struct PreparationSignal { commands:ChannelSender<Command>,queued:AtomicBool }
 impl PreparationSignal {
     fn notify(&self) {
         if !self.queued.swap(true,Ordering::AcqRel)
@@ -301,8 +366,8 @@ impl PreparationSignal {
     }
 }
 fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
-    draw_start: &mut std::time::Instant, report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
-    let checking = std::time::Instant::now();
+    draw_start: &mut web_time::Instant, report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
+    let checking = web_time::Instant::now();
     let result = match renderer.submission_turn(packet, preview) {
         layer_render::SubmissionTurn::Ready(ready) => { *draw_start += checking.elapsed(); renderer.submit_ready(ready, packet).map_err(|error| (None, error)) },
         layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
@@ -317,7 +382,7 @@ fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'
         Err((_, error)) => Err(error),
     })
 }
-fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, draw_start: &mut std::time::Instant, report: &FrameReport)
+fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, draw_start: &mut web_time::Instant, report: &FrameReport)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
         match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), draw_start, report) {
@@ -591,7 +656,7 @@ pub struct CanvasTransition {
 struct TransitionState {
     ready: bool,
     value: Option<NativeTransition>,
-    wake: Option<mpsc::Sender<Command>>,
+    wake: Option<ChannelSender<Command>>,
     forward: Option<TransitionReply>,
 }
 impl Drop for TransitionState {
@@ -669,7 +734,7 @@ impl CanvasTransition {
             drop(native);
         });
     }
-    fn listen(&self, commands: mpsc::Sender<Command>) {
+    fn listen(&self, commands: ChannelSender<Command>) {
         let mut state = self.state.lock().unwrap();
         if state.ready { let _ = commands.send(Command::Wake); }
         else { state.wake = Some(commands); }
@@ -915,7 +980,7 @@ pub struct RenderWorker {
     telemetry: Arc<std::sync::Mutex<layer_render::RendererTelemetry>>,
     observed_telemetry: std::cell::RefCell<layer_render::RendererTelemetry>,
     telemetry_enabled: bool,
-    commands: mpsc::Sender<Command>,
+    commands: ChannelSender<Command>,
     chrome_updates: mpsc::Sender<ChromeUpdate>,
     chrome_sent: Option<(u64, bool)>,
     initial_chrome_granted: bool,
@@ -928,7 +993,7 @@ pub struct RenderWorker {
     retouch: Option<layer_render::RetouchPreparation>,
     liquify: Option<SourceTarget>,
     regions:Option<layer_render::RegionPreparation>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<WorkerThread>,
     color: layer_core::color::DocumentColor,
     next_color_request: u64,
     pending_color: Option<color::Pending>,
@@ -1085,7 +1150,9 @@ impl RenderWorker {
     }
     pub fn telemetry_enabled(&self) -> bool { self.telemetry_enabled }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_host(
+        loop_host: &dyn LoopHost,
         platform: CanvasPlatform,
         parent: impl CanvasParent + 'static,
         lease: Option<Box<dyn std::any::Any>>,
@@ -1095,7 +1162,8 @@ impl RenderWorker {
         transition: Option<CanvasTransition>,
     ) -> Result<Self, String> {
         let parent: Box<dyn CanvasParent> = Box::new(parent);
-        let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone());
+        let waker = loop_host.waker(Arc::new(platform.monotonic_ns));
+        let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone(), waker.clone());
         renderer.parent = lease;
         renderer.transition = transition.clone();
         #[cfg(any(test, feature = "test-support"))]
@@ -1117,61 +1185,65 @@ impl RenderWorker {
         let preparation = Arc::new(PreparationSignal { commands:renderer.commands.clone(),queued:AtomicBool::new(false) });
         #[cfg(any(test, feature = "test-support"))]
         let worker_stats = renderer.stats.clone();
-        renderer.thread = Some(std::thread::Builder::new()
-            .name("canvas-gpu".into())
-            .spawn(move || {
-                let _final_context = ContextRequest { value: worker_report.final_context.clone() };
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if let Some(pause) = pause {
-                        while pause.load(Ordering::Acquire) {
-                            std::thread::sleep(Duration::from_millis(1));
-                        }
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        let join = loop_host.start(LoopRole::Canvas, Box::new(move || {
+            let final_context = ContextRequest { value: worker_report.final_context.clone() };
+            let receiver = Rc::new(receiver);
+            let worker_receiver = receiver.clone();
+            let worker_reply = reply.clone();
+            let wait = WorkerWait::new(platform.monotonic_ns);
+            let worker_wait = wait.clone();
+            let run = async move {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(pause) = pause {
+                    while pause.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
-                    worker.probe_info = worker_probe_info;
-                    worker.latency_trace = worker_latency_trace;
-                    worker.transition = transition;
-                    let signal = preparation.clone();
-                    let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
-                    wake.install(&mut worker.renderer);
-                    worker.device_failure=Some(worker.watch.wake_on_failure(wake.signal()));
-                    worker.preparation_wake=Some(wake);
-                    worker.preparation=Some(preparation);
-                    worker.run(
-                        (&receiver, &chrome_requests, &reply),
-                        &worker_telemetry,
-                        &count,
-                        &worker_report,
-                        #[cfg(any(test, feature = "test-support"))]
-                        worker_stats,
-                    )
-                }))
-                .unwrap_or_else(|payload| {
-                    Err(payload
-                        .downcast_ref::<String>()
-                        .cloned()
-                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
-                        .unwrap_or_else(|| "GPU worker panicked".into()))
-                });
+                }
+                let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
+                worker.probe_info = worker_probe_info;
+                worker.latency_trace = worker_latency_trace;
+                worker.transition = transition;
+                let signal = preparation.clone();
+                let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
+                wake.install(&mut worker.renderer);
+                worker.device_failure=Some(worker.watch.wake_on_failure(wake.signal()));
+                worker.preparation_wake=Some(wake);
+                worker.preparation=Some(preparation);
+                worker.run(
+                    (&worker_receiver, &chrome_requests, &worker_reply),
+                    &worker_telemetry,
+                    &count,
+                    &worker_report,
+                    &worker_wait,
+                    #[cfg(any(test, feature = "test-support"))]
+                    worker_stats,
+                ).await
+            };
+            let finish: WorkerFinish = Box::new(move |result, run| {
+                let _final_context = final_context;
                 finished_chrome.value.store(CHROME_RETIRED, Ordering::Release);
                 if let Err(error) = &result {
                     eprintln!("Canvas GPU worker failed: {error}");
                 }
+                drop(run);
                 drop(receiver);
                 if let Err(error) = result {
                     let _ = worker_failure.set(error.clone());
                     let _ = reply.send(Reply::Error(error));
                     wake_canvas(&failure_wake, &finished_chrome);
                 }
-            })
-            .map_err(error)?);
+            });
+            Some(Box::new(WorkerLoop { run: Some(Box::pin(run)), wait, finish: Some(finish), exited: worker_exited }) as Box<dyn LoopBody>)
+        }), waker)?;
+        renderer.thread = Some(WorkerThread { join, exited });
         Ok(renderer)
     }
-    fn channels(platform: CanvasPlatform, color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
+    fn channels(platform: CanvasPlatform, color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>, waker: Arc<dyn LoopWaker>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let proof_owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
-        let (commands, receiver) = mpsc::channel();
+        let (commands, receiver) = ctk_loop::channel(waker);
         let (chrome_updates, chrome_requests) = mpsc::channel();
         let (reply, replies) = mpsc::channel();
         let presented_chrome = Arc::new(ChromeStatus::new(proof_owner));
@@ -1477,7 +1549,7 @@ impl RenderWorker {
         let _ = self.discard_prepared_color();
         self.presented_chrome.accepting.store(false, Ordering::Release);
         let _ = self.send(command);
-        self.commands = mpsc::channel().0;
+        self.commands = ChannelSender::new(mpsc::channel().0, self.commands.waker().clone());
         self.chrome_updates = mpsc::channel().0;
         let replies = std::mem::replace(&mut self.replies, mpsc::channel().1);
         let backdrop = self.backdrop.lock().ok().and_then(|mut slot| slot.take());
@@ -1488,7 +1560,7 @@ impl RenderWorker {
             std::mem::take(&mut self.overlays), self.startup_key.take());
         let retirement = if let Some(thread) = self.thread.take() {
             let wake = self.wake.clone();
-            crate::retirement::reap_with(thread, resources, self.parent.take(), move |work| wake.schedule_local(work))
+            crate::retirement::reap_with(thread.join, resources, self.parent.take(), move |work| wake.schedule_local(work))
         } else {
             self.report.final_context.complete(Err("GPU worker stopped before capture".into()));
             drop(resources);
@@ -2109,7 +2181,7 @@ struct Worker {
     screen_generation: u64,
     checked_generation: u64,
     screen_reported: Option<u64>,
-    last_publish: std::time::Instant,
+    last_publish: web_time::Instant,
     chrome: ChromeHandoff,
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
@@ -2163,7 +2235,7 @@ impl Worker {
         // or touching any other application's GPU device.
         self.renderer.queue().submit([encoder.finish()]);
     }
-    fn run(
+    async fn run(
         mut self,
         (receiver, chrome_requests, reply): (
             &mpsc::Receiver<Command>,
@@ -2173,6 +2245,7 @@ impl Worker {
         worker_telemetry: &std::sync::Mutex<layer_render::RendererTelemetry>,
         count: &Arc<AtomicUsize>,
         report: &FrameReport,
+        wait: &WorkerWait,
         #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
     ) -> Result<(), String> {
         let reply = &Replies { sender: reply.clone(), wake: self.wake.clone(), status: self.presented_chrome.clone() };
@@ -2196,7 +2269,7 @@ impl Worker {
         let mut thumbnail_waiting = false;
         let mut pending_stamp = None;
         let mut stamp_flight = false;
-        let mut last_canvas_frame = std::time::Instant::now();
+        let mut last_canvas_frame = web_time::Instant::now();
         let mut filter_preview_generation = 0;
         let mut document_drawn = false;
         #[cfg(any(test, feature = "test-support"))]
@@ -2301,7 +2374,7 @@ impl Worker {
             let admitted = admit_frame(None, &mut pending_frames,
                 |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
             if admitted != 0 {
-                last_canvas_frame = std::time::Instant::now();
+                last_canvas_frame = web_time::Instant::now();
                 document_drawn = true;
                 self.release_frames(count, admitted);
                 self.check_backing_publications();
@@ -2435,7 +2508,7 @@ impl Worker {
                         frame_admissible,
                         filter_previews_pending: self.renderer.filter_previews_pending(),
                         quiet,
-                        now: std::time::Instant::now(),
+                        now: web_time::Instant::now(),
                     }
                     .demand();
                     let screen = if self.hdr_encoding.is_some() { FrameDemand::after(Duration::from_millis(100)) }
@@ -2454,7 +2527,7 @@ impl Worker {
                     };
                     let demand = [worker, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
                         .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
-                    receive(receiver, demand)
+                    wait.receive(receiver, demand).await
                 }
             };
             let mut command = match next {
@@ -2777,7 +2850,7 @@ impl Worker {
                     let admitted = admit_frame(Some(frame), &mut pending_frames,
                         |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
                     if admitted != 0 {
-                        last_canvas_frame = std::time::Instant::now();
+                        last_canvas_frame = web_time::Instant::now();
                         document_drawn = true;
                         self.release_frames(count, admitted);
                     }
@@ -2976,7 +3049,7 @@ impl Worker {
             screen_generation: 0,
             checked_generation: 0,
             screen_reported: None,
-            last_publish: std::time::Instant::now(),
+            last_publish: web_time::Instant::now(),
             chrome: ChromeHandoff::default(),
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
@@ -3248,7 +3321,7 @@ impl Worker {
         if let Some(failure) = self.watch.failure() {
             return Err(failure);
         }
-        let mut draw_start = std::time::Instant::now();
+        let mut draw_start = web_time::Instant::now();
         if frame.present {
             self.set_chrome(&frame.chrome)?;
             self.apply_pending_chrome()?;
@@ -3497,7 +3570,7 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
-        self.last_publish = std::time::Instant::now();
+        self.last_publish = web_time::Instant::now();
         let camera = self.last_view.expect("rendered document");
         let surround = self.surround;
         #[cfg(any(test, feature = "test-support"))]
@@ -3622,8 +3695,8 @@ impl Worker {
 pub mod test_worker {
     use super::*;
 
-    pub struct CommandSender(mpsc::Sender<Command>);
-    pub struct CommandReceiver(mpsc::Receiver<Command>);
+    pub struct CommandSender(ChannelSender<Command>);
+    pub struct CommandReceiver(mpsc::Receiver<Command>, Arc<dyn LoopWaker>);
     pub struct ReplySender(mpsc::Sender<Reply>);
     pub struct ReplyReceiver(mpsc::Receiver<Reply>);
 
@@ -3633,9 +3706,14 @@ pub mod test_worker {
         Other,
     }
 
+    fn test_now_ns() -> u64 {
+        ctk_loop::RuntimeClock::now_ns(&ctk_loop::StdMonotonicClock)
+    }
+
     pub fn command_channel() -> (CommandSender, CommandReceiver) {
-        let (tx, rx) = mpsc::channel();
-        (CommandSender(tx), CommandReceiver(rx))
+        let waker: Arc<dyn LoopWaker> = Arc::new(ctk_loop::CondvarWaker::new(Arc::new(test_now_ns as fn() -> u64)));
+        let (tx, rx) = ctk_loop::channel(waker.clone());
+        (CommandSender(tx), CommandReceiver(rx, waker))
     }
 
     pub fn reply_channel() -> (ReplySender, ReplyReceiver) {
@@ -3683,7 +3761,16 @@ pub mod test_worker {
         pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
         pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
         pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
-            self.0.run((&commands.0, &mpsc::channel().1, &reply.0), &Default::default(), &Arc::new(AtomicUsize::new(0)), &Default::default(), Arc::default())
+            let wait = WorkerWait::new(test_now_ns);
+            let chrome_requests = mpsc::channel().1;
+            let (telemetry, count, report) = (Default::default(), Arc::new(AtomicUsize::new(0)), Default::default());
+            let mut run = std::pin::pin!(self.0.run((&commands.0, &chrome_requests, &reply.0), &telemetry, &count, &report, &wait, Arc::default()));
+            loop {
+                match run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                    Poll::Ready(result) => return result,
+                    Poll::Pending => commands.1.wait_until(wait.deadline_ns.get()),
+                }
+            }
         }
     }
 }

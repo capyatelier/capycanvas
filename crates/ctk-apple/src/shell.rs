@@ -1,4 +1,4 @@
-use crate::clock::{AppleClock, CondvarLoopWaker, thread_cpu_ms, uptime_ns};
+use crate::clock::{AppleClock, thread_cpu_ms, uptime_ns};
 use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
 use crate::native::{self, NativeWindow};
 use crate::presented::PresentationFeedback;
@@ -10,7 +10,7 @@ use ctk::{
 };
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck,
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, CondvarWaker, LoopWaker, PopupAck,
     RuntimeClock, RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
     SpawnedShell,
 };
@@ -70,7 +70,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
     }
 
     fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        Ok(Arc::new(CondvarLoopWaker::default()))
+        Ok(Arc::new(CondvarWaker::new(Arc::new(AppleClock))))
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {

@@ -1,4 +1,4 @@
-use crate::capy_app::{CapyUiEvent, CapyUiMsg, filter_preview_key, filter_preview_pool};
+use crate::capy_app::{CapyUiEvent, CapyUiSender, filter_preview_key, filter_preview_pool};
 use crate::owner::OwnerSender;
 use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
 use crate::owner_state::{DecodedFilterPreview, FilterPreviewDemand, OwnerMsg};
@@ -8,7 +8,7 @@ use layer_core::color::RgbSpace;
 use layer_render::{CanvasRenderer, FilterPreviewImage};
 use layer_ui::{FilterPreviewCache, UiSession};
 use std::collections::HashSet;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 
 fn bundled_bytes(id: &str) -> Option<&'static [u8]> {
     let swatches: &[(&str, &'static [u8])] = include!(concat!(env!("OUT_DIR"), "/filter_swatches.rs"));
@@ -89,7 +89,7 @@ impl FilterPreviewUpload {
     pub fn deadline(&self) -> Option<u64> { self.deadline }
 
     pub fn poll<R: CanvasRenderer>(
-        &mut self, session: &mut UiSession<R>, ui: &mpsc::Sender<CapyUiMsg>,
+        &mut self, session: &mut UiSession<R>, ui: &CapyUiSender,
         now_ns: u64, period_ns: u64,
     ) {
         let visible = !self.demand.visible.is_empty();

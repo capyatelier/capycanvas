@@ -1,11 +1,11 @@
 use crate::state::{PopupGesture, PopupSurface};
-use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
+use crate::model::{Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
-use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
+use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopHost, LoopRole, ShellHandle, ShellJoin};
 use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
-    PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg,
+    PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg, UiSender,
 };
 use ctk::{
     CompositorMotionState, DesiredPlatformState, DirectScrollTarget, Effect,
@@ -19,8 +19,6 @@ use ctk_scene::{CursorIcon, SceneTransaction};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AppDirty {
@@ -246,7 +244,7 @@ pub trait CtkApp: Send + 'static {
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
         _renderer: &mut UiRenderer,
-        _ui_tx: &mpsc::Sender<UiMsg<Self::Snapshot, Self::Query>>,
+        _ui_tx: &UiSender<Self::Snapshot, Self::Query>,
     ) -> Vec<wgpu::Texture> {
         Vec::new()
     }
@@ -501,70 +499,70 @@ impl<S, Q> DispatchedMsg<S, Q> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_ui_thread<App: CtkApp>(
+pub fn start_ui_loop<App: CtkApp>(
+    host: &dyn LoopHost,
     mut app: App,
     shared: Arc<SharedState<App::Snapshot>>,
-    ui_self_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
+    ui_self_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<UiMsg<App::Snapshot, App::Query>>,
     comp_tx: CompSender,
     a11y_factory: AccessibilityFactory,
     action_sink: Arc<dyn ActionSink<App::Action>>,
     shell: Arc<dyn ShellHandle>,
     services: Arc<dyn PlatformServices>,
-) -> JoinHandle<()> {
+) -> Result<Box<dyn ShellJoin>, String> {
     ctk::style::text_measure::preload_resident_fonts();
-    std::thread::Builder::new()
-        .name("ctk-ui".into())
-        .spawn(move || {
-            let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
-            let font_tx = ui_self_tx.clone();
-            ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| {
-                let _ = font_tx.send(UiMsg::FontsLoaded);
-            })));
-            let a11y_action_tx = ui_self_tx.clone();
-            let paste_tx = ui_self_tx.clone();
-            let a11y = a11y_factory(
-                app.initial_accessibility_tree(),
-                Box::new(move |req| {
-                    let _ = a11y_action_tx.send(UiMsg::AccessibilityAction(req));
-                }),
-                Box::new(move || {
-                    let _ = ui_self_tx.send(UiMsg::AccessibilityActivated);
-                }),
-            );
-            let mut ui = UiLoop {
-                app,
-                shared,
-                comp_tx,
-                a11y,
-                a11y_tracker: AccessibilityDeltaTracker::default(),
-                action_sink,
-                shell,
-                services,
-                paste_tx,
-                logical_size: [1100, 760],
-                scale: 1.0,
-                configure_generation: 0,
-                initialized: false,
-                scene_seq: 0,
-                last_presented_scene_seq: 0,
-                last_presented_scrolls: Arc::from([]),
-                retained_from: 0,
-                last_font_epoch: ctk::style::text_measure::font_epoch(),
-                reconciler: PlatformReconciler::new(),
-                last_platform: Arc::default(),
-                parent_platform: None,
-                dirty: AppDirty::default(), repaint: false,
-                a11y_activated: false,
-                accessible_from: 0,
-                latest_input_ns: 0,
-                flow: ControlFlow::Continue(()),
-                pending_queries: Vec::new(),
-                pending_custom: Vec::new(),
-            };
-            model::run(&mut ui, Inbox::blocking(rx));
-        })
-        .expect("spawn ctk-ui thread")
+    let waker = ui_self_tx.waker().clone();
+    let inbox_waker = waker.clone();
+    host.start(LoopRole::Ui, Box::new(move || {
+        let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
+        let font_tx = ui_self_tx.clone();
+        ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| {
+            let _ = font_tx.send(UiMsg::FontsLoaded);
+        })));
+        let a11y_action_tx = ui_self_tx.clone();
+        let paste_tx = ui_self_tx.clone();
+        let a11y = a11y_factory(
+            app.initial_accessibility_tree(),
+            Box::new(move |req| {
+                let _ = a11y_action_tx.send(UiMsg::AccessibilityAction(req));
+            }),
+            Box::new(move || {
+                let _ = ui_self_tx.send(UiMsg::AccessibilityActivated);
+            }),
+        );
+        let ui = UiLoop {
+            app,
+            shared,
+            comp_tx,
+            a11y,
+            a11y_tracker: AccessibilityDeltaTracker::default(),
+            action_sink,
+            shell,
+            services,
+            paste_tx,
+            logical_size: [1100, 760],
+            scale: 1.0,
+            configure_generation: 0,
+            initialized: false,
+            scene_seq: 0,
+            last_presented_scene_seq: 0,
+            last_presented_scrolls: Arc::from([]),
+            retained_from: 0,
+            last_font_epoch: ctk::style::text_measure::font_epoch(),
+            reconciler: PlatformReconciler::new(),
+            last_platform: Arc::default(),
+            parent_platform: None,
+            dirty: AppDirty::default(), repaint: false,
+            a11y_activated: false,
+            accessible_from: 0,
+            latest_input_ns: 0,
+            flow: ControlFlow::Continue(()),
+            pending_queries: Vec::new(),
+            pending_custom: Vec::new(),
+        };
+        Some(Box::new(ModelLoop::new(ui, Inbox::new(rx, inbox_waker))) as Box<dyn LoopBody>)
+    }), waker)
 }
 
 #[derive(Debug, Default)]
@@ -591,7 +589,7 @@ struct UiLoop<App: CtkApp> {
     action_sink: Arc<dyn ActionSink<App::Action>>,
     shell: Arc<dyn ShellHandle>,
     services: Arc<dyn PlatformServices>,
-    paste_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
+    paste_tx: UiSender<App::Snapshot, App::Query>,
     logical_size: [u32; 2],
     scale: f64,
     configure_generation: u64,
@@ -1077,7 +1075,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let timer = if now_ns >= deadline_ns {
                 Demand::Work
             } else {
-                Demand::WaitUntil(Instant::now() + Duration::from_nanos(deadline_ns - now_ns))
+                Demand::WaitUntil(deadline_ns)
             };
             demand = demand.sooner(timer);
         }
@@ -1102,7 +1100,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             dirty.merge(std::mem::take(&mut self.dirty));
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
-            let build_start = std::time::Instant::now();
+            let build_start = web_time::Instant::now();
             if repaint && !dirty.rebuild { self.app.prepare_repaint(); }
             let built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -1242,10 +1240,6 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         next
     }
 
-    fn on_wait_timeout(&mut self, deadline_ns: u64) {
-        self.shared.core.on_wait_timeout(deadline_ns);
-    }
-
     fn shutdown(&mut self, _: &mut Inbox<Self::Msg>) {}
 }
 
@@ -1295,7 +1289,7 @@ mod tests {
                 modifiers: KeyModifiers::default(), input_seq: 1, input_ns: 1,
             }));
         }
-        let merged = model::coalesce(messages);
+        let merged = crate::model::coalesce(messages);
         assert_eq!(merged.len(), 4);
         for (message, expected) in merged.into_iter().zip([2, 1, 1, 1]) {
             let UiMsg::Scroll { pins, presentation: Some(receipt), .. } = message else { unreachable!() };
@@ -1329,7 +1323,7 @@ mod tests {
         };
         let primary = PointerSource::Mouse { button: MouseButton::Primary };
         let secondary = PointerSource::Mouse { button: MouseButton::Secondary };
-        let out: Vec<String> = model::coalesce(vec![
+        let out: Vec<String> = crate::model::coalesce(vec![
             pointer(PointerPhase::Down, primary, 1.0, 1),
             pointer(PointerPhase::Move, primary, 2.0, 3),
             pointer(PointerPhase::Move, primary, 3.0, 2),
@@ -1491,6 +1485,10 @@ mod tests {
         assert_eq!(a11y.updates.len(), 3);
         assert!(a11y.updates[2].tree.is_some());
         assert_eq!(a11y.updates[2].nodes.len(), 3);
+    }
+
+    fn test_ui_channel<S: Send + Sync + 'static, Q: Send + 'static>() -> (UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
+        ctk_loop::channel(Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))))
     }
 
     struct NoopWaker;
@@ -1832,7 +1830,7 @@ mod tests {
         }
     }
 
-    fn sync_ui_barrier(tx: &mpsc::Sender<UiMsg<u32, ToyQuery>>) -> Option<[f32; 4]> {
+    fn sync_ui_barrier(tx: &UiSender<u32, ToyQuery>) -> Option<[f32; 4]> {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(UiMsg::App(ToyQuery::BoxRect(reply_tx), Delivery::AfterRender)).unwrap();
         reply_rx.recv().unwrap()
@@ -1841,16 +1839,18 @@ mod tests {
     #[test]
     fn compositor_scroll_sample_updates_accessibility_without_new_scene() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app, shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         let first = comp_rx.try_iter().find_map(|msg| match msg { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).unwrap();
@@ -1872,13 +1872,13 @@ mod tests {
         assert_eq!(count("a11y_tree"), tree_count + 1);
         assert_eq!(shared.ui.presented_scene_seq(), first.scene_seq);
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn toy_ctk_app_handles_all_app_input_and_app_event_variants() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
         let sink = Arc::new(RecordingSink::default());
@@ -1886,7 +1886,8 @@ mod tests {
         let app = ToyApp::new();
         let inputs = Arc::clone(&app.inputs);
         let events = Arc::clone(&app.events);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -1896,7 +1897,8 @@ mod tests {
             sink.clone(),
             shell.clone(),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         assert_eq!(sync_ui_barrier(&ui_tx), Some([1.0, 2.0, 3.0, 4.0]));
@@ -2021,7 +2023,7 @@ mod tests {
         assert!((scroll_targets[0].offset_y - 80.0).abs() < 1e-4);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
 
         let recorded_inputs = inputs.lock().unwrap().clone();
         for tag in [
@@ -2053,7 +2055,7 @@ mod tests {
 
     #[test]
     fn ui_thread_handles_its_whole_shutdown_batch_without_building_a_scene() {
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let sink = Arc::new(RecordingSink::default());
         let app = ToyApp::new();
@@ -2074,7 +2076,8 @@ mod tests {
         ] {
             ui_tx.send(msg).unwrap();
         }
-        spawn_ui_thread(
+        start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::new(SharedState::<u32>::default()),
             ui_tx,
@@ -2085,8 +2088,8 @@ mod tests {
             Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
         )
-        .join()
-        .unwrap();
+        .unwrap()
+        .join();
 
         assert_eq!(*sink.actions.lock().unwrap(), vec!["key", "key"]);
         assert_eq!(*events.lock().unwrap(), vec!["window_chrome", "snapshot"]);
@@ -2097,18 +2100,20 @@ mod tests {
     fn hidden_lifecycle_defers_scene_builds_until_the_window_presents_again() {
         use crate::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
         let shell_ui_tx = crate::state::ShellUiSender::from_ui_tx(ui_tx.clone());
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app, Arc::clone(&shared), ui_tx.clone(), ui_rx, comp_tx.clone(),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
         let publish = |event: PlatformEvent| event.publish(&shared, &comp_tx, &shell_ui_tx);
         let drain = || comp_rx.try_iter().map(|msg| match msg {
             CompMsg::Scene { .. } => "scene",
@@ -2131,20 +2136,22 @@ mod tests {
         assert_eq!(events.lock().unwrap().iter().filter(|tag| **tag == "platform").count(), 3);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn each_same_size_configure_requires_a_new_live_scene() {
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             ToyApp::new(), Arc::new(SharedState::<u32>::default()),
             ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
         let mut scenes = Vec::new();
         for generation in 1..=2 {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
@@ -2158,7 +2165,7 @@ mod tests {
             }));
         }
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
         assert_eq!(scenes.len(), 2, "each accepted configure, even unchanged size, needs its own live scene");
         assert_eq!([scenes[0].0, scenes[1].0], [1, 2]);
         assert_ne!(scenes[0].1, scenes[1].1);
@@ -2167,11 +2174,12 @@ mod tests {
 
     #[test]
     fn stale_compositor_settled_is_ignored_until_matching_scene_seq() {
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::new(SharedState::<u32>::default()),
             ui_tx.clone(),
@@ -2181,7 +2189,8 @@ mod tests {
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -2221,24 +2230,26 @@ mod tests {
         );
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn pending_frame_does_not_hide_pointer_changes_on_presented_layout_or_leak_future_menu() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let shell = Arc::new(RecordingShell::default());
         let mut app = ToyApp::new();
         app.open_popup_on_snapshot = Some(2);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
             CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), shell.clone(),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         let a = comp_rx.try_iter().filter_map(|msg| match msg {
@@ -2273,17 +2284,18 @@ mod tests {
         let _ = sync_ui_barrier(&ui_tx);
         assert!(shell.opened_popups.lock().unwrap().iter().any(|p| p.slot == PopupSlot::Menu && p.generation == 2));
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn cursor_reconciliation_sends_set_cursor_only_on_transitions() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, _comp_rx) = mpsc::channel();
         let shell = Arc::new(RecordingShell::default());
         let app = ToyApp::new();
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2293,7 +2305,8 @@ mod tests {
             Arc::new(RecordingSink::default()),
             shell.clone(),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
 
         let _ = sync_ui_barrier(&ui_tx);
         let _ = sync_ui_barrier(&ui_tx);
@@ -2325,19 +2338,20 @@ mod tests {
         assert_eq!(*shared.telemetry.current_cursor.lock().unwrap(), CursorIcon::Default);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn next_timer_ns_wakes_ui_thread_on_deadline_without_messages_and_respects_cancel() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, _comp_rx) = mpsc::channel();
         let (tick_tx, tick_rx) = mpsc::channel();
         let mut app = ToyApp::new();
         app.timer_notify = Some(tick_tx);
         let timer_ticks = Arc::clone(&app.timer_ticks);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2347,7 +2361,8 @@ mod tests {
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingShell::default()),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
 
         let now = shared.now_ns();
         let deadline = now + 30_000_000;
@@ -2355,11 +2370,11 @@ mod tests {
             .send(UiMsg::App(ToyQuery::ArmTimer(Some(deadline)), Delivery::Inline))
             .unwrap();
         let fired_ns = tick_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(std::time::Duration::from_secs(2))
             .expect("TimerTick must fire without incoming messages");
         assert!(fired_ns >= deadline);
         assert_eq!(timer_ticks.lock().unwrap().len(), 1);
-        assert!(tick_rx.recv_timeout(Duration::from_millis(40)).is_err());
+        assert!(tick_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
 
         let cancelled_deadline = shared.now_ns() + 60_000_000;
         ui_tx
@@ -2373,24 +2388,25 @@ mod tests {
             .send(UiMsg::App(ToyQuery::ArmTimer(None), Delivery::Inline))
             .unwrap();
         let _ = sync_ui_barrier(&ui_tx);
-        assert!(tick_rx.recv_timeout(Duration::from_millis(90)).is_err());
+        assert!(tick_rx.recv_timeout(std::time::Duration::from_millis(90)).is_err());
         assert_eq!(timer_ticks.lock().unwrap().len(), 1);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
     fn popup_reconciler_closes_on_snapshot_relayouts_same_gen_and_rejects_stale_callbacks() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let sink = Arc::new(RecordingSink::default());
         let shell = Arc::new(RecordingShell::default());
         let mut app = ToyApp::new();
         app.close_popup_on_snapshot = Some(99);
         let inputs = Arc::clone(&app.inputs);
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2400,7 +2416,8 @@ mod tests {
             sink.clone(),
             shell.clone(),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -2471,7 +2488,7 @@ mod tests {
         assert_eq!(*shell.closed_popups.lock().unwrap(), vec![(PopupSlot::Menu, 11)]);
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 
     #[test]
@@ -2513,10 +2530,11 @@ mod tests {
         }
 
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(
+            &crate::platform::ThreadLoopHost,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2526,7 +2544,8 @@ mod tests {
             Arc::new(LogActions(Arc::clone(&log))),
             Arc::new(LogShell(Arc::clone(&log))),
             Arc::new(crate::services::UnsupportedServices::default()),
-        );
+        )
+        .unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         log.lock().unwrap().clear();
 
@@ -2554,6 +2573,6 @@ mod tests {
         assert!(eff_idx < act_idx && act_idx < cmd_idx, "expected effect -> action -> cmd, got {events:?}");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 }

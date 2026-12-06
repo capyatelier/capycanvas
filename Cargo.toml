@@ -10,6 +10,7 @@ members = [
     "crates/display-geometry",
     "crates/contact-gestures",
     "crates/content-input",
+    "crates/ctk-loop",
     "crates/ctk-scene",
     "crates/ctk-render",
     "crates/ctk",

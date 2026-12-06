@@ -29,17 +29,11 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-struct RuntimeClockAdapter(Arc<SyntheticClock>, HeadlessPresentationDriver);
+struct RuntimeClockAdapter(Arc<SyntheticClock>);
 
 impl RuntimeClock for RuntimeClockAdapter {
     fn now_ns(&self) -> u64 {
         self.0.now_ns()
-    }
-
-    fn on_wait_timeout(&self, deadline_ns: u64) {
-        if self.1.mode() == PresentationMode::Auto {
-            self.0.advance_to(deadline_ns);
-        }
     }
 }
 
@@ -488,7 +482,7 @@ impl HeadlessRuntimePlatform {
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(RuntimeClockAdapter(self.clock.clone(), self.driver.clone()))
+        Arc::new(RuntimeClockAdapter(self.clock.clone()))
     }
 
     fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {

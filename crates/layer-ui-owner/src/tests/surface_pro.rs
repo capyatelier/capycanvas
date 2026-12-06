@@ -1,7 +1,7 @@
 use super::*;
 use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
 use ctk_runtime::state::{CompMsg, CompSender, Delivery, ShellLayout, ShellUiSender};
-use ctk_runtime::ui::spawn_ui_thread;
+use ctk_runtime::ui::start_ui_loop;
 use layer_ui::{CustomizationAction, Panel, WorkspacePreset};
 use std::time::Duration;
 
@@ -37,17 +37,17 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
         let shared = Arc::new(SharedState::<UiSnapshot>::default());
         shared.shell.layout.store(Arc::new(ShellLayout { geometry_epoch: 1, size: SurfaceSize::Logical([1440, 912]),
             scale: f64::from(scale), configured: true, maximized: true, ..Default::default() }));
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
         app.host = WorkspaceHost::with_platform(Platform::Windows);
-        let handle = spawn_ui_thread(app, shared.clone(), ui_tx.clone(), ui_rx,
+        let handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, app, shared.clone(), ui_tx.clone(), ui_rx,
             CompSender::new(comp_tx, Arc::new(TestNoopWaker)), Box::new(|_, _, _| Box::new(TestNoopA11y)),
             Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
             Arc::new(ctk_runtime::services::UnsupportedServices::default()),
-        );
+        ).unwrap();
         let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
             ShellUiSender::from_ui_tx(ui_tx.clone()));
         let present = || loop {
@@ -120,6 +120,6 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
             assert_eq!(activations, [expected]);
         }
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        handle.join().unwrap();
+        handle.join();
     }
 }

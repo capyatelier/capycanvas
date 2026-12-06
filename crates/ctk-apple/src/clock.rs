@@ -1,6 +1,4 @@
-use ctk_runtime::platform::{LoopWaker, RuntimeClock};
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use ctk_runtime::platform::RuntimeClock;
 
 fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -27,35 +25,5 @@ pub(crate) struct AppleClock;
 impl RuntimeClock for AppleClock {
     fn now_ns(&self) -> u64 {
         uptime_ns()
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct CondvarLoopWaker {
-    signaled: Mutex<bool>,
-    cv: Condvar,
-}
-
-impl LoopWaker for CondvarLoopWaker {
-    fn wake(&self) {
-        *self.signaled.lock().unwrap() = true;
-        self.cv.notify_all();
-    }
-
-    fn wait_until(&self, deadline_ns: Option<u64>) {
-        let mut signaled = self.signaled.lock().unwrap();
-        while !*signaled {
-            match deadline_ns {
-                None => signaled = self.cv.wait(signaled).unwrap(),
-                Some(deadline) => {
-                    let now = uptime_ns();
-                    if now >= deadline {
-                        break;
-                    }
-                    signaled = self.cv.wait_timeout(signaled, Duration::from_nanos(deadline - now)).unwrap().0;
-                }
-            }
-        }
-        *signaled = false;
     }
 }

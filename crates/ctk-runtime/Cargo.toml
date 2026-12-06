@@ -13,6 +13,8 @@ ctk-scene = { path = "../ctk-scene" }
 ctk-render = { path = "../ctk-render" }
 ctk = { path = "../ctk" }
 content-input = { path = "../content-input" }
+ctk-loop = { path = "../ctk-loop" }
+web-time = "1.1.0"
 wgpu.workspace = true
 arc-swap = "1.9"
 serde = { version = "1", features = ["derive"] }

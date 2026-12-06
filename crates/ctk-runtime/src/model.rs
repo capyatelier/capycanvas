@@ -1,16 +1,15 @@
-use crate::platform::LoopWaker;
+use crate::platform::{LoopBody, LoopWaker};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Demand {
     Animate,
     Work,
-    WaitUntil(Instant),
+    WaitUntil(u64),
     Wait,
 }
 
@@ -109,23 +108,12 @@ pub struct Batch<M> {
 pub struct Inbox<M> {
     rx: mpsc::Receiver<M>,
     carried: VecDeque<M>,
-    waker: Option<Arc<dyn LoopWaker>>,
+    waker: Arc<dyn LoopWaker>,
 }
 
 impl<M> Inbox<M> {
     pub fn new(rx: mpsc::Receiver<M>, waker: Arc<dyn LoopWaker>) -> Self {
-        Self {
-            waker: Some(waker),
-            ..Self::blocking(rx)
-        }
-    }
-
-    pub(crate) fn blocking(rx: mpsc::Receiver<M>) -> Self {
-        Self {
-            rx,
-            carried: VecDeque::new(),
-            waker: None,
-        }
+        Self { rx, carried: VecDeque::new(), waker }
     }
 
     pub fn try_recv(&self) -> Option<M> {
@@ -141,44 +129,18 @@ impl<M> Inbox<M> {
     }
 
     pub fn wake(&self) {
-        if let Some(waker) = &self.waker {
-            waker.wake();
-        }
+        self.waker.wake();
     }
 }
 
 impl<M: ModelMsg> Inbox<M> {
-    fn next_batch(&mut self, wait: Option<Duration>) -> Option<(Batch<M>, bool)> {
-        let mut timed_out = false;
-        let first = match self.waker {
-            None if self.carried.is_empty() => match wait {
-                None => Some(self.rx.recv().ok()?),
-                Some(timeout) if timeout.is_zero() => match self.rx.try_recv() {
-                    Ok(msg) => Some(msg),
-                    Err(mpsc::TryRecvError::Empty) => {
-                        timed_out = true;
-                        None
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => return None,
-                },
-                Some(timeout) => match self.rx.recv_timeout(timeout) {
-                    Ok(msg) => Some(msg),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        timed_out = true;
-                        None
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-                },
-            },
-            _ => None,
-        };
+    fn next_batch(&mut self) -> Option<Batch<M>> {
         let mut input = Vec::new();
         let mut queued = Vec::new();
         let mut shutdown = false;
         let carried = std::mem::take(&mut self.carried);
         for msg in carried
             .into_iter()
-            .chain(first)
             .chain(std::iter::from_fn(|| self.rx.try_recv().ok()))
         {
             match msg.route() {
@@ -187,14 +149,9 @@ impl<M: ModelMsg> Inbox<M> {
                 Route::Shutdown => shutdown = true,
             }
         }
-        (!shutdown).then(|| {
-            (
-                Batch {
-                    input,
-                    queued: coalesce(queued),
-                },
-                timed_out,
-            )
+        (!shutdown).then(|| Batch {
+            input,
+            queued: coalesce(queued),
         })
     }
 }
@@ -233,35 +190,40 @@ pub trait ModelApp {
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand;
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<Self::Msg>);
     fn next_wake(&mut self, period_ns: u64) -> NextWake;
-    fn on_wait_timeout(&mut self, _deadline_ns: u64) {}
     fn shutdown(&mut self, inbox: &mut Inbox<Self::Msg>);
 }
 
-pub fn run<A: ModelApp>(app: &mut A, mut inbox: Inbox<A::Msg>) {
-    let mut wait: Option<(u64, Duration)> = None;
-    while let Some((batch, timed_out)) = inbox.next_batch(wait.map(|(_, d)| d)) {
-        let prev_deadline = wait.take().map(|(deadline, _)| deadline);
-        if timed_out && let Some(deadline_ns) = prev_deadline {
-            app.on_wait_timeout(deadline_ns);
-        }
-        if app.handle(batch, &mut inbox).is_break() {
-            break;
-        }
-        app.after_messages();
-        let now_ns = app.now_ns();
-        let period_ns = app.period_ns();
-        let demand = app.demand(now_ns, period_ns);
-        app.render(now_ns, period_ns, demand, &mut inbox);
-        let next = app.next_wake(period_ns);
-        if let Some(waker) = &inbox.waker {
-            waker.wait_until(next.deadline_ns());
-        } else {
-            wait = next.deadline_ns().map(|deadline_ns| {
-                (deadline_ns, Duration::from_nanos(deadline_ns.saturating_sub(app.now_ns())))
-            });
-        }
+pub struct ModelLoop<A: ModelApp> {
+    app: A,
+    inbox: Inbox<A::Msg>,
+}
+
+impl<A: ModelApp> ModelLoop<A> {
+    pub fn new(app: A, inbox: Inbox<A::Msg>) -> Self {
+        Self { app, inbox }
     }
-    app.shutdown(&mut inbox);
+}
+
+impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {
+    fn handle(&mut self) -> ControlFlow<()> {
+        let flow = match self.inbox.next_batch() {
+            Some(batch) => self.app.handle(batch, &mut self.inbox),
+            None => ControlFlow::Break(()),
+        };
+        match flow {
+            ControlFlow::Continue(()) => self.app.after_messages(),
+            ControlFlow::Break(()) => self.app.shutdown(&mut self.inbox),
+        }
+        flow
+    }
+
+    fn render(&mut self) -> Option<u64> {
+        let now_ns = self.app.now_ns();
+        let period_ns = self.app.period_ns();
+        let demand = self.app.demand(now_ns, period_ns);
+        self.app.render(now_ns, period_ns, demand, &mut self.inbox);
+        self.app.next_wake(period_ns).deadline_ns()
+    }
 }
 
 #[cfg(test)]
@@ -508,8 +470,9 @@ mod tests {
             ])),
             waits: Mutex::new(Vec::new()),
         });
-        let mut app = ToyApp::default();
-        run(&mut app, Inbox::new(rx, waker.clone()));
+        let mut body = ModelLoop::new(ToyApp::default(), Inbox::new(rx, waker.clone()));
+        ctk_loop::run(&mut body, waker.as_ref());
+        let app = body.app;
 
         assert_eq!(
             app.handled,
@@ -533,44 +496,19 @@ mod tests {
     }
 
     #[test]
-    fn blocking_run_waits_on_its_channel_runs_carried_work_and_ends_when_it_closes() {
-        let (tx, rx) = mpsc::channel();
-        for msg in [
-            Toy::Slide { id: 1, value: 1 },
-            Toy::Stroke(2),
-            Toy::Slide { id: 1, value: 2 },
-            Toy::Click(3),
-        ] {
-            tx.send(msg).unwrap();
-        }
-        drop(tx);
-        let mut app = ToyApp::default();
-        run(&mut app, Inbox::blocking(rx));
-
-        assert_eq!(
-            app.handled,
-            vec![
-                vec![
-                    Toy::Stroke(2),
-                    Toy::Slide { id: 1, value: 2 },
-                    Toy::Click(3)
-                ],
-                vec![Toy::Hover(7)],
-            ]
-        );
-        assert_eq!(app.demands, vec![Demand::Work, Demand::Work]);
-        assert!(app.shut_down);
-    }
-
-    #[test]
     fn run_ends_after_handling_a_whole_batch_the_app_breaks_on() {
         let (tx, rx) = mpsc::channel();
         for msg in [Toy::Click(1), Toy::Stop, Toy::Click(3)] {
             tx.send(msg).unwrap();
         }
-        drop(tx);
-        let mut app = ToyApp::default();
-        run(&mut app, Inbox::blocking(rx));
+        let waker = Arc::new(ScriptWaker {
+            tx: Mutex::new(tx),
+            script: Mutex::new(VecDeque::new()),
+            waits: Mutex::new(Vec::new()),
+        });
+        let mut body = ModelLoop::new(ToyApp::default(), Inbox::new(rx, waker.clone()));
+        ctk_loop::run(&mut body, waker.as_ref());
+        let app = body.app;
 
         assert_eq!(
             app.handled,

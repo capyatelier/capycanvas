@@ -497,27 +497,44 @@ fn resident_covers_query(
         .any(|g| g.id != 0)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn run_worker_loop<S: FontSource>(
-    mut source: S,
-    shared: Arc<StoreShared>,
-    rx: mpsc::Receiver<WorkerMsg>,
-) {
-    let mut probe_layout_cx = LayoutContext::new();
-    while let Ok(msg) = rx.recv() {
+struct FontWorker {
+    source: Box<dyn FontSource>,
+    probe_layout_cx: LayoutContext<()>,
+}
+
+impl FontWorker {
+    fn handle(&mut self, shared: &StoreShared, msg: WorkerMsg) {
         match msg {
             WorkerMsg::PreloadInitial => {
-                let packages = source.load_initial();
+                let packages = self.source.load_initial();
                 shared.publish_packages(packages, true, true);
-                shared.finish_job();
             }
             WorkerMsg::Fallback(query) => {
-                if !resident_covers_query(&shared, &mut probe_layout_cx, query)
-                    && let Some(package) = source.load_fallback(query)
+                if !resident_covers_query(shared, &mut self.probe_layout_cx, query)
+                    && let Some(package) = self.source.load_fallback(query)
                 {
                     shared.publish_packages(vec![package], false, false);
                 }
-                shared.finish_job();
+            }
+        }
+        shared.finish_job();
+    }
+}
+
+enum FontLoader {
+    None,
+    Thread(mpsc::Sender<WorkerMsg>),
+    Inline(Box<Mutex<FontWorker>>),
+}
+
+impl FontLoader {
+    fn request(&self, shared: &StoreShared, msg: WorkerMsg) -> bool {
+        match self {
+            Self::None => false,
+            Self::Thread(tx) => tx.send(msg).is_ok(),
+            Self::Inline(worker) => {
+                worker.lock().unwrap().handle(shared, msg);
+                true
             }
         }
     }
@@ -525,7 +542,7 @@ fn run_worker_loop<S: FontSource>(
 
 pub struct ResidentFontStore {
     shared: Arc<StoreShared>,
-    tx: Option<mpsc::Sender<WorkerMsg>>,
+    loader: FontLoader,
 }
 
 impl ResidentFontStore {
@@ -534,33 +551,33 @@ impl ResidentFontStore {
     }
 
     pub fn with_source<S: FontSource>(source: S) -> Arc<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let shared = Arc::new(StoreShared::new(false, 1));
-            let (tx, rx) = mpsc::channel();
-            let _ = tx.send(WorkerMsg::PreloadInitial);
-            let worker_shared = Arc::clone(&shared);
-            let spawned = std::thread::Builder::new()
-                .name("ctk-font-loader".into())
-                .spawn(move || run_worker_loop(source, worker_shared, rx));
-            if spawned.is_err() {
-                shared.ready.store(true, Ordering::Release);
-                shared.finish_job();
-                return Arc::new(Self { shared, tx: None });
-            }
-            Arc::new(Self { shared, tx: Some(tx) })
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = source;
-            Arc::new(Self { shared: Arc::new(StoreShared::new(true, 0)), tx: None })
-        }
+        let shared = Arc::new(StoreShared::new(false, 1));
+        let worker = Arc::new(Mutex::new(Some(FontWorker { source: Box::new(source), probe_layout_cx: LayoutContext::new() })));
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(WorkerMsg::PreloadInitial);
+        let (thread_worker, worker_shared) = (Arc::clone(&worker), Arc::clone(&shared));
+        let spawned = std::thread::Builder::new()
+            .name("ctk-font-loader".into())
+            .spawn(move || {
+                let Some(mut worker) = thread_worker.lock().unwrap().take() else { return };
+                while let Ok(msg) = rx.recv() {
+                    worker.handle(&worker_shared, msg);
+                }
+            });
+        let loader = match spawned {
+            Ok(_) => FontLoader::Thread(tx),
+            Err(_) => worker.lock().unwrap().take().map_or(FontLoader::None, |mut inline| {
+                inline.handle(&shared, WorkerMsg::PreloadInitial);
+                FontLoader::Inline(Box::new(Mutex::new(inline)))
+            }),
+        };
+        Arc::new(Self { shared, loader })
     }
 
     pub fn from_packages(packages: Vec<FontPackage>) -> Arc<Self> {
         let shared = Arc::new(StoreShared::new(true, 0));
         shared.publish_packages(packages, true, true);
-        Arc::new(Self { shared, tx: None })
+        Arc::new(Self { shared, loader: FontLoader::None })
     }
 
     pub fn epoch(&self) -> u64 {
@@ -588,9 +605,9 @@ impl ResidentFontStore {
     }
 
     pub fn request_fallback(&self, query: FallbackQuery) -> bool {
-        let Some(tx) = &self.tx else {
+        if matches!(self.loader, FontLoader::None) {
             return false;
-        };
+        }
         {
             let mut state = self.shared.state.lock().unwrap();
             if !state.requested_fallbacks.insert(query) {
@@ -598,7 +615,7 @@ impl ResidentFontStore {
             }
             self.shared.pending_jobs.fetch_add(1, Ordering::AcqRel);
         }
-        if tx.send(WorkerMsg::Fallback(query)).is_err() {
+        if !self.loader.request(&self.shared, WorkerMsg::Fallback(query)) {
             self.shared.finish_job();
             return false;
         }

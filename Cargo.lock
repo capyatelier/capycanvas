@@ -852,6 +852,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctk-loop"
+version = "1.1.0"
+
+[[package]]
 name = "ctk-render"
 version = "1.1.0"
 dependencies = [
@@ -874,10 +878,12 @@ dependencies = [
  "arc-swap",
  "content-input",
  "ctk",
+ "ctk-loop",
  "ctk-render",
  "ctk-scene",
  "libc",
  "serde",
+ "web-time",
  "wgpu",
 ]
 
@@ -2138,6 +2144,7 @@ dependencies = [
 name = "layer-canvas-host"
 version = "1.1.0"
 dependencies = [
+ "ctk-loop",
  "layer-color",
  "layer-core",
  "layer-engine",
@@ -2146,6 +2153,7 @@ dependencies = [
  "layer-render-wgpu",
  "layer-ui",
  "pollster",
+ "web-time",
  "wgpu",
 ]
 
@@ -2231,6 +2239,7 @@ name = "layer-linux"
 version = "1.1.0"
 dependencies = [
  "contact-gestures",
+ "ctk-loop",
  "glib",
  "glib-unix",
  "gtk4",
@@ -2456,6 +2465,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "web-time",
  "wgpu",
 ]
 

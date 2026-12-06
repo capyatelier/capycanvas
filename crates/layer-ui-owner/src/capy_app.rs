@@ -272,6 +272,13 @@ impl ChromePublisher {
     }
 }
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
+pub type CapyUiSender = ctk_runtime::state::UiSender<UiSnapshot, CapyUiEvent>;
+
+#[cfg(test)]
+pub(crate) fn test_ui_channel() -> (CapyUiSender, mpsc::Receiver<CapyUiMsg>) {
+    use ctk_runtime::platform::{CondvarWaker, StdMonotonicClock};
+    ctk_runtime::state::channel(Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock))))
+}
 
 pub trait HostServices: Send + Sync + 'static {
     fn init_process(&self) {}
@@ -819,7 +826,7 @@ impl CtkApp for CapyCtkApp {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         renderer: &mut UiRenderer,
-        ui_tx: &mpsc::Sender<CapyUiMsg>,
+        ui_tx: &CapyUiSender,
     ) -> Vec<wgpu::Texture> {
         layer_ui_kit::color_shaders::register_capy_render_nodes(renderer);
         let proof_rgba = layer_ui::proof_panel::sdr_direction_texture(PROOF_DIAL_TEXTURE_EDGE);
@@ -1461,7 +1468,7 @@ mod tests {
             CompSender, Delivery, PopupOpenSpec, PopupSlot, PopupSurface, SharedState, ShellCmd,
             ShellUiSender, UiMsg,
         };
-        use ctk_runtime::ui::spawn_ui_thread;
+        use ctk_runtime::ui::start_ui_loop;
         use layer_ui::{
             CommandId, LayerAction, Platform, PreparedWorkspace, UiAction, UiChange, UiSession,
             UiSnapshot, WorkspaceCapture, WorkspacePreset, regions,
@@ -1601,7 +1608,7 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
@@ -1609,7 +1616,7 @@ mod tests {
         let non_canvas = Arc::new(AtomicBool::new(false));
         let chrome = Arc::new(CapyChrome::default());
         let app = CapyCtkApp::new(non_canvas, owner, chrome);
-        let ui_handle = spawn_ui_thread(
+        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -1619,7 +1626,7 @@ mod tests {
             Arc::new(TestSink { tx: action_tx }),
             shell.clone(),
             Arc::new(ctk_runtime::services::UnsupportedServices::default()),
-        );
+        ).unwrap();
         let mut router = InputRouter::new(
             shared.runtime_core(),
             CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)),
@@ -1627,7 +1634,7 @@ mod tests {
         );
 
         let menu_scene = std::cell::RefCell::new(None);
-        let sync_ui = |tx: &mpsc::Sender<CapyUiMsg>| {
+        let sync_ui = |tx: &CapyUiSender| {
             loop {
                 let (reply_tx, reply_rx) = mpsc::channel();
                 tx.send(UiMsg::App(CapyUiEvent::Sync(reply_tx), Delivery::AfterRender)).unwrap();
@@ -1648,7 +1655,7 @@ mod tests {
                 tx.send(UiMsg::ScenePresented { scene_seq }).unwrap();
             }
         };
-        let query_rect = |tx: &mpsc::Sender<CapyUiMsg>, target: TargetQuery| {
+        let query_rect = |tx: &CapyUiSender, target: TargetQuery| {
             let (reply_tx, reply_rx) = mpsc::channel();
             tx.send(UiMsg::App(
                 CapyUiEvent::QueryTarget(target, reply_tx),
@@ -1671,7 +1678,7 @@ mod tests {
                                         snap: &mut UiSnapshot,
                                         seq: &mut u64,
                                         action_rx: &mpsc::Receiver<CapyAction>,
-                                        ui_tx: &mpsc::Sender<CapyUiMsg>|
+                                        ui_tx: &CapyUiSender|
          -> Vec<UiAction> {
             let mut ui_actions = Vec::new();
             for act in action_rx.try_iter() {
@@ -1935,7 +1942,7 @@ mod tests {
         assert!(actions.contains(&last_action));
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        ui_handle.join().unwrap();
+        ui_handle.join();
     }
 
     #[derive(Default)]
@@ -2257,7 +2264,7 @@ mod tests {
         use ctk_runtime::state::{
             CompMsg, CompSender, Delivery, SharedState, ShellUiSender, UiMsg,
         };
-        use ctk_runtime::ui::spawn_ui_thread;
+        use ctk_runtime::ui::start_ui_loop;
         use layer_ui::{CommandId, LayerAction, UiAction, UiSnapshot};
         use layer_ui_app::TargetQuery;
         use std::time::Duration;
@@ -2277,11 +2284,11 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let ui_handle = spawn_ui_thread(
+        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2291,7 +2298,7 @@ mod tests {
             Arc::new(TestActionSink(action_tx)),
             Arc::new(TestNoopShell),
             Arc::new(ctk_runtime::services::UnsupportedServices::default()),
-        );
+        ).unwrap();
         let mut router = InputRouter::new(
             shared.runtime_core(),
             CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
@@ -2501,7 +2508,7 @@ mod tests {
             "crossing the toolbar during canvas capture must do zero per-sample UI work");
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        ui_handle.join().unwrap();
+        ui_handle.join();
     }
 
     #[test]
@@ -2509,7 +2516,7 @@ mod tests {
         use ctk::{KeyModifiers, MouseButton};
         use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
         use ctk_runtime::state::{CompMsg, CompSender, Delivery, SharedState, ShellUiSender, UiMsg};
-        use ctk_runtime::ui::spawn_ui_thread;
+        use ctk_runtime::ui::start_ui_loop;
         use layer_ui::{CommandId, LayerAction, UiAction, UiSnapshot};
         use layer_ui_app::TargetQuery;
         use std::time::Duration;
@@ -2530,18 +2537,18 @@ mod tests {
             size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]), configured: true,
             ..Default::default()
         }));
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (staged_tx, staged_rx) = mpsc::channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (router_comp_tx, router_comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let handle = spawn_ui_thread(
+        let handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
             Box::new(|_, _, _| Box::new(TestNoopA11y)), Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
             Arc::new(ctk_runtime::services::UnsupportedServices::default()),
-        );
+        ).unwrap();
         let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(router_comp_tx, Arc::new(TestNoopWaker)), ShellUiSender::from_channel(staged_tx));
         let sync = || {
             let (tx, rx) = mpsc::channel();
@@ -2609,7 +2616,7 @@ mod tests {
             CapyAction(OwnerMsg::DispatchAsync { action: UiAction::Layer { action: LayerAction::SelectRow { id, extend: false, toggle: false } }, .. }) => Some(id),
             _ => None,
         }).collect();
-        ui_tx.send(UiMsg::Shutdown).unwrap(); handle.join().unwrap();
+        ui_tx.send(UiMsg::Shutdown).unwrap(); handle.join();
         assert!(selected.contains(&ids[0]), "pinned old visible row {} retargeted after same-scene scroll to {:?}; row B={}", ids[0], selected, ids[1]);
     }
 
@@ -2620,7 +2627,7 @@ mod tests {
         use ctk_runtime::state::{
             CompMsg, CompSender, Delivery, SharedState, ShellUiSender, UiMsg,
         };
-        use ctk_runtime::ui::spawn_ui_thread;
+        use ctk_runtime::ui::start_ui_loop;
         use layer_ui::{CommandId, LayerAction, UiAction, UiSnapshot};
         use layer_ui_app::TargetQuery;
         use std::time::Duration;
@@ -2639,12 +2646,12 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (staged_tx, staged_rx) = mpsc::channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let ui_handle = spawn_ui_thread(
+        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2654,7 +2661,7 @@ mod tests {
             Arc::new(TestActionSink(action_tx)),
             Arc::new(TestNoopShell),
             Arc::new(ctk_runtime::services::UnsupportedServices::default()),
-        );
+        ).unwrap();
         let mut router = InputRouter::new(
             shared.runtime_core(),
             CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
@@ -2791,7 +2798,7 @@ mod tests {
         );
 
         ui_tx.send(UiMsg::Shutdown).unwrap();
-        ui_handle.join().unwrap();
+        ui_handle.join();
     }
 
     fn make_test_session_and_snap() -> (layer_ui::UiSession<TestDummyRenderer>, UiSnapshot) {

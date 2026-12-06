@@ -9,6 +9,8 @@ license.workspace = true
 test-support = []
 
 [dependencies]
+ctk-loop = { path = "../ctk-loop" }
+web-time = "1.1.0"
 layer-core = { path = "../layer-core" }
 layer-color = { path = "../layer-color" }
 layer-render = { path = "../layer-render" }

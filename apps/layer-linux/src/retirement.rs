@@ -7,5 +7,5 @@ pub(crate) fn reap<T: Send + 'static, P: 'static>(
     parent: P,
 ) -> Retirement {
     let context = gtk::glib::MainContext::ref_thread_default();
-    reap_with(thread, resources, parent, move |work| context.invoke(work))
+    reap_with(Box::new(thread), resources, parent, move |work| context.invoke(work))
 }

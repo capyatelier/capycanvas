@@ -79,7 +79,7 @@ pub(crate) fn local_callback(work: impl FnOnce() + 'static) -> Box<dyn FnOnce() 
 }
 
 pub fn reap_with<T: Send + 'static, P: 'static>(
-    thread: std::thread::JoinHandle<()>,
+    thread: Box<dyn ctk_loop::ShellJoin>,
     resources: T,
     parent: P,
     schedule_local: impl FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
@@ -94,13 +94,13 @@ pub fn reap_with<T: Send + 'static, P: 'static>(
     let worker = pending.clone();
     let spawned = std::thread::Builder::new().name("capy-retire".into()).spawn(move || {
         if let Some((thread, resources, finish_local)) = worker.lock().unwrap().take() {
-            let _ = thread.join();
+            thread.join();
             drop(resources);
             schedule_local(finish_local);
         }
     });
     if spawned.is_err() && let Some((thread, resources, finish_local)) = pending.lock().unwrap().take() {
-        let _ = thread.join();
+        thread.join();
         drop(resources);
         finish_local();
     }
@@ -122,7 +122,7 @@ mod tests {
         struct Resource(mpsc::Sender<std::thread::ThreadId>);
         impl Drop for Resource { fn drop(&mut self) { self.0.send(std::thread::current().id()).unwrap(); } }
         let thread = std::thread::spawn(move || { wait.recv().unwrap(); });
-        let retired = reap_with(thread, Resource(destroyed), parent, move |work| { let _ = local_tx.send(work); });
+        let retired = reap_with(Box::new(thread), Resource(destroyed), parent, move |work| { let _ = local_tx.send(work); });
         let drained = owners.close().unwrap();
         assert!(!retired.is_complete());
         assert!(!drained.is_complete());

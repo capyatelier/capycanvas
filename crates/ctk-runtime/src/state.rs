@@ -1,8 +1,9 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::platform::{BackdropSource, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::services::DropInput;
+pub use ctk_loop::{ChannelSender, channel};
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
@@ -823,10 +824,6 @@ impl RuntimeCore {
         self.clock.now_ns()
     }
 
-    pub(crate) fn on_wait_timeout(&self, deadline_ns: u64) {
-        self.clock.on_wait_timeout(deadline_ns);
-    }
-
     pub fn record_vblank(&self, vblank_ns: u64, period_ns: u64) {
         self.compositor.ui_clock.observe(vblank_ns, period_ns);
     }
@@ -911,33 +908,9 @@ impl<S: Send + Sync + 'static> Default for SharedState<S> {
     }
 }
 
-pub struct ChannelSender<T> {
-    tx: mpsc::Sender<T>,
-    waker: Arc<dyn LoopWaker>,
-}
-
-impl<T> Clone for ChannelSender<T> {
-    fn clone(&self) -> Self {
-        Self {
-            tx: self.tx.clone(),
-            waker: self.waker.clone(),
-        }
-    }
-}
-
-impl<T> ChannelSender<T> {
-    pub fn new(tx: mpsc::Sender<T>, waker: Arc<dyn LoopWaker>) -> Self {
-        Self { tx, waker }
-    }
-
-    pub fn send(&self, msg: T) -> Result<(), mpsc::SendError<T>> {
-        self.tx.send(msg)?;
-        self.waker.wake();
-        Ok(())
-    }
-}
-
 pub type CompSender = ChannelSender<CompMsg>;
+
+pub type UiSender<S, Q> = ChannelSender<UiMsg<S, Q>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureKey {
@@ -1118,7 +1091,7 @@ pub struct ShellUiSender {
 
 impl ShellUiSender {
     pub fn from_ui_tx<S: Send + Sync + 'static, Q: Send + 'static>(
-        tx: mpsc::Sender<UiMsg<S, Q>>,
+        tx: UiSender<S, Q>,
     ) -> Self {
         Self {
             send_fn: Arc::new(move |msg| {

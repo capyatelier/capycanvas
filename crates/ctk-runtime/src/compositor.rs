@@ -1,9 +1,12 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
-use crate::platform::{BackdropSource, CompositorPlatform, GpuBackendFactory, LoopWaker, PopupAck};
+use crate::platform::{
+    BackdropSource, CompositorPlatform, GpuBackendFactory, LoopBody, LoopHost, LoopRole, LoopWaker, PopupAck, ShellJoin,
+};
+use ctk_loop::RUN_AGAIN;
 use crate::state::{
     CanvasPair, CompMsg, PendingFrameMeta, PendingPopupFeedback, PopupFrameSample, PopupSlot, SharedState,
-    SharedTelemetry, SurfaceConfigure, SurfaceSize, TextureKey, TexturePoolSpec, UiMsg,
+    SharedTelemetry, SurfaceConfigure, SurfaceSize, TextureKey, TexturePoolSpec, UiMsg, UiSender,
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
@@ -11,8 +14,8 @@ use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpac
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 
 const LATCH_WAKE_EPSILON_NS: u64 = 200_000;
 const LATCH_PACED_SLACK_NS: u64 = 500_000;
@@ -783,34 +786,6 @@ pub fn upload_rgba_texture(
     tex
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_compositor_thread<App: CtkApp>(
-    platform: Box<dyn CompositorPlatform>,
-    gpu_factory: Arc<dyn GpuBackendFactory>,
-    thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
-    waker: Arc<dyn LoopWaker>,
-    shared: Arc<SharedState<App::Snapshot>>,
-    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
-    rx: mpsc::Receiver<CompMsg>,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
-        .name("ctk-comp".into())
-        .spawn(move || {
-            if let Err(err) = run_compositor::<App>(
-                platform,
-                gpu_factory,
-                thread_cpu_ms,
-                waker,
-                shared,
-                ui_tx,
-                rx,
-            ) {
-                eprintln!("ctk-comp error: {err}");
-            }
-        })
-        .expect("spawn ctk-comp thread")
-}
-
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 fn configure_hal_ui_surface(surface: &wgpu::Surface<'_>) {
     unsafe {
@@ -879,116 +854,207 @@ fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode
         .unwrap_or(caps.alpha_modes[0])
 }
 
+struct CompositorLoop<App: CtkApp> {
+    texture_pools: TexturePoolManager,
+    _app_textures: Vec<wgpu::Texture>,
+    menu_popup: PooledPopupState,
+    tooltip_popup: PooledPopupState,
+    driver: CompositorDriver,
+    main_target: CompositorTarget,
+    output: SurfaceOutput,
+    frame_scene: Option<SceneTransaction>,
+    latest_frame: Option<Arc<crate::state::Frame>>,
+    backdrop_source: Option<Arc<dyn BackdropSource>>,
+    motion: CompositorMotionState,
+    scroll_order: ScrollInputOrder,
+    configure: MainConfigureTracker,
+    pending_damage: PendingSceneDamage,
+    current_extent: Option<BucketedExtent>,
+    format: wgpu::TextureFormat,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    present_mode: wgpu::PresentMode,
+    font_epoch: u64,
+    resident_fonts: &'static Arc<ctk::style::text_measure::ResidentFontStore>,
+    current_scene_seq: u64,
+    last_presented_scene_seq: u64,
+    was_animating: bool,
+    animating: bool,
+    dirty: bool,
+    scene_replaced: bool,
+    latest_scene_presented: bool,
+    dirty_input_ns: u64,
+    latest_ui_build_ns: u64,
+    frame_callback_inflight: bool,
+    has_presented_once: bool,
+    last_submitted_present_ns: u64,
+    presents: bool,
+    parent_commit_only: bool,
+    resumed: bool,
+    shared: Arc<SharedState<App::Snapshot>>,
+    ui_tx: UiSender<App::Snapshot, App::Query>,
+    rx: mpsc::Receiver<CompMsg>,
+    thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    _adapter: wgpu::Adapter,
+    _instance: wgpu::Instance,
+    platform: Box<dyn CompositorPlatform>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_compositor<App: CtkApp>(
+pub(crate) fn start_compositor_loop<App: CtkApp>(
+    host: &dyn LoopHost,
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
     waker: Arc<dyn LoopWaker>,
     shared: Arc<SharedState<App::Snapshot>>,
-    ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
+    ui_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<CompMsg>,
-) -> Result<(), String> {
-    let instance = gpu_factory.create_instance();
-    let (gpu, mut main_target, format, alpha_mode, present_mode, mut output) =
-        if let Some(offscreen_format) = platform.offscreen_format() {
-            let gpu = gpu_factory.create_headless(&instance)?;
-            (
-                gpu,
-                CompositorTarget::Offscreen {
-                    format: offscreen_format,
-                    texture: None,
-                },
-                offscreen_format,
-                wgpu::CompositeAlphaMode::PreMultiplied,
-                wgpu::PresentMode::Mailbox,
-                SurfaceOutput::default(),
-            )
-        } else {
-            let wgpu_surface = platform.create_main_surface(&instance)?;
-            configure_hal_ui_surface(&wgpu_surface);
-            let gpu = gpu_factory.create_for_surface(&instance, &wgpu_surface)?;
-            let caps = wgpu_surface.get_capabilities(&gpu.adapter);
-            let format = pick_surface_format(&caps);
-            let alpha_mode = pick_alpha_mode(&caps);
-            let present_mode = pick_present_mode(SurfaceRole::MainWindow, &caps);
-            (
-                gpu,
-                CompositorTarget::Surface(wgpu_surface),
-                format,
-                alpha_mode,
-                present_mode,
-                SurfaceOutput::new(&caps, format, platform.as_ref(), None),
-            )
-        };
-    let device = gpu.device;
-    let queue = gpu.queue;
-    let adapter = gpu.adapter;
+) -> Result<Box<dyn ShellJoin>, String> {
+    host.start(
+        LoopRole::Compositor,
+        Box::new(move || match CompositorLoop::<App>::new(platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
+            Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
+            Err(err) => {
+                eprintln!("ctk-comp error: {err}");
+                None
+            }
+        }),
+        waker,
+    )
+}
 
-    let mut ui_renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
-    let mut font_epoch = 0u64;
-    let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
-    if resident_fonts.is_ready() {
-        let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
-        ui_renderer.set_font_context(font_cx);
-        font_epoch = ep;
+impl<App: CtkApp> CompositorLoop<App> {
+    fn new(
+        platform: Box<dyn CompositorPlatform>,
+        gpu_factory: Arc<dyn GpuBackendFactory>,
+        thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
+        shared: Arc<SharedState<App::Snapshot>>,
+        ui_tx: UiSender<App::Snapshot, App::Query>,
+        rx: mpsc::Receiver<CompMsg>,
+    ) -> Result<Self, String> {
+        let instance = gpu_factory.create_instance();
+        let (gpu, main_target, format, alpha_mode, present_mode, output) =
+            if let Some(offscreen_format) = platform.offscreen_format() {
+                let gpu = gpu_factory.create_headless(&instance)?;
+                (
+                    gpu,
+                    CompositorTarget::Offscreen {
+                        format: offscreen_format,
+                        texture: None,
+                    },
+                    offscreen_format,
+                    wgpu::CompositeAlphaMode::PreMultiplied,
+                    wgpu::PresentMode::Mailbox,
+                    SurfaceOutput::default(),
+                )
+            } else {
+                let wgpu_surface = platform.create_main_surface(&instance)?;
+                configure_hal_ui_surface(&wgpu_surface);
+                let gpu = gpu_factory.create_for_surface(&instance, &wgpu_surface)?;
+                let caps = wgpu_surface.get_capabilities(&gpu.adapter);
+                let format = pick_surface_format(&caps);
+                let alpha_mode = pick_alpha_mode(&caps);
+                let present_mode = pick_present_mode(SurfaceRole::MainWindow, &caps);
+                (
+                    gpu,
+                    CompositorTarget::Surface(wgpu_surface),
+                    format,
+                    alpha_mode,
+                    present_mode,
+                    SurfaceOutput::new(&caps, format, platform.as_ref(), None),
+                )
+            };
+        let device = gpu.device;
+        let queue = gpu.queue;
+        let adapter = gpu.adapter;
+
+        let mut ui_renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        let mut font_epoch = 0u64;
+        let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
+        if resident_fonts.is_ready() {
+            let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
+            ui_renderer.set_font_context(font_cx);
+            font_epoch = ep;
+        }
+        let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
+        ui_renderer.prewarm_pipelines(&device);
+        let driver = CompositorDriver::new(&device, &queue, ui_renderer);
+
+        let menu_popup =
+            PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Menu)?;
+        let tooltip_popup =
+            PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Tooltip)?;
+
+        let presents = shared.shell.lifecycle().presents();
+        shared.telemetry.ui_parked.store(!presents, Ordering::Release);
+        Ok(Self {
+            texture_pools: TexturePoolManager::default(),
+            _app_textures: app_textures,
+            menu_popup,
+            tooltip_popup,
+            driver,
+            main_target,
+            output,
+            frame_scene: None,
+            latest_frame: None,
+            backdrop_source: None,
+            motion: CompositorMotionState::new(),
+            scroll_order: ScrollInputOrder::default(),
+            configure: MainConfigureTracker::default(),
+            pending_damage: PendingSceneDamage::default(),
+            current_extent: None,
+            format,
+            alpha_mode,
+            present_mode,
+            font_epoch,
+            resident_fonts,
+            current_scene_seq: 0,
+            last_presented_scene_seq: 0,
+            was_animating: false,
+            animating: false,
+            dirty: false,
+            scene_replaced: false,
+            latest_scene_presented: true,
+            dirty_input_ns: 0,
+            latest_ui_build_ns: 0,
+            frame_callback_inflight: false,
+            has_presented_once: false,
+            last_submitted_present_ns: 0,
+            presents,
+            parent_commit_only: false,
+            resumed: false,
+            shared,
+            ui_tx,
+            rx,
+            thread_cpu_ms,
+            queue,
+            device,
+            _adapter: adapter,
+            _instance: instance,
+            platform,
+        })
     }
-    let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
-    ui_renderer.prewarm_pipelines(&device);
-    let mut driver = CompositorDriver::new(&device, &queue, ui_renderer);
 
-    let mut menu_popup =
-        PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Menu)?;
-    let mut tooltip_popup =
-        PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Tooltip)?;
-
-    let mut current_extent: Option<BucketedExtent> = None;
-    let mut latest_frame: Option<Arc<crate::state::Frame>> = None;
-    let mut frame_scene: Option<SceneTransaction> = None;
-    let mut current_scene_seq = 0u64;
-    let mut last_presented_scene_seq = 0u64;
-    let mut motion = CompositorMotionState::new();
-    let mut scroll_order = ScrollInputOrder::default();
-    let mut was_animating = false;
-    let mut animating = false;
-    let mut configure = MainConfigureTracker::default();
-    let mut dirty = false;
-    let mut scene_replaced = false;
-    let mut latest_scene_presented = true;
-    let mut pending_damage = PendingSceneDamage::default();
-    let mut dirty_input_ns = 0u64;
-    let mut latest_ui_build_ns = 0u64;
-    let mut frame_callback_inflight = false;
-    let mut has_presented_once = false;
-    let mut backdrop_source: Option<Arc<dyn BackdropSource>> = None;
-    let mut texture_pools = TexturePoolManager::default();
-    let mut last_submitted_present_ns = 0u64;
-    let mut presents = shared.shell.lifecycle().presents();
-    shared.telemetry.ui_parked.store(!presents, Ordering::Release);
-
-    loop {
-        let mut shutdown = false;
-        let mut disconnected = false;
-        let mut parent_commit_only = false;
-        let mut resumed = false;
-
-        let mut process = |msg: CompMsg| match msg {
+    fn process(&mut self, msg: CompMsg) {
+        match msg {
             CompMsg::Configure(cfg) => {
-                if configure.receive(cfg) {
-                    dirty = true;
-                    dirty_input_ns = dirty_input_ns.max(cfg.input_ns);
+                if self.configure.receive(cfg) {
+                    self.dirty = true;
+                    self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns);
                 }
             }
             CompMsg::SurfaceWorkingSpace { surface, space, output: preferred } => match surface {
                 None => {
-                    if output.update(&mut driver.composition, space, preferred) {
-                        driver.damage.clear();
-                        pending_damage.mark_full();
-                        dirty = true;
+                    if self.output.update(&mut self.driver.composition, space, preferred) {
+                        self.driver.damage.clear();
+                        self.pending_damage.mark_full();
+                        self.dirty = true;
                     }
                 }
                 Some(slot) => {
-                    let popup = match slot { PopupSlot::Menu => &mut menu_popup, PopupSlot::Tooltip => &mut tooltip_popup };
+                    let popup = match slot { PopupSlot::Menu => &mut self.menu_popup, PopupSlot::Tooltip => &mut self.tooltip_popup };
                     if popup.output.update(&mut popup.composition, space, preferred) { popup.tracker.dirty = true; }
                 }
             },
@@ -999,29 +1065,29 @@ fn run_compositor<App: CtkApp>(
                 input_ns,
                 ui_build_ns,
             } => {
-                if !latest_scene_presented
-                    && let Some(prev) = latest_frame.as_ref().map(|frame| &frame.scene)
+                if !self.latest_scene_presented
+                    && let Some(prev) = self.latest_frame.as_ref().map(|frame| &frame.scene)
                 {
-                    pending_damage.merge_scene(prev);
+                    self.pending_damage.merge_scene(prev);
                 }
-                latest_scene_presented = false;
-                current_scene_seq = frame.scene_seq;
-                latest_frame = Some(frame);
-                motion.clear_scroll_offsets();
-                scroll_order.clear_all();
-                motion.last_bounds.clear();
-                motion.sync_from(&next_motion);
-                animating = next_animating;
-                dirty = true;
-                scene_replaced = true;
-                dirty_input_ns = dirty_input_ns.max(input_ns);
-                latest_ui_build_ns = latest_ui_build_ns.saturating_add(ui_build_ns);
+                self.latest_scene_presented = false;
+                self.current_scene_seq = frame.scene_seq;
+                self.latest_frame = Some(frame);
+                self.motion.clear_scroll_offsets();
+                self.scroll_order.clear_all();
+                self.motion.last_bounds.clear();
+                self.motion.sync_from(&next_motion);
+                self.animating = next_animating;
+                self.dirty = true;
+                self.scene_replaced = true;
+                self.dirty_input_ns = self.dirty_input_ns.max(input_ns);
+                self.latest_ui_build_ns = self.latest_ui_build_ns.saturating_add(ui_build_ns);
             }
             CompMsg::ScrollTo { scene_seq, id, offset_y, input_ns, input_seq } => {
-                if scene_seq == current_scene_seq && scroll_order.accept(id, input_seq) {
-                    motion.set_scroll_offset(id, offset_y);
-                    dirty = true;
-                    dirty_input_ns = dirty_input_ns.max(input_ns);
+                if scene_seq == self.current_scene_seq && self.scroll_order.accept(id, input_seq) {
+                    self.motion.set_scroll_offset(id, offset_y);
+                    self.dirty = true;
+                    self.dirty_input_ns = self.dirty_input_ns.max(input_ns);
                 }
             }
             CompMsg::UploadTexture {
@@ -1031,47 +1097,46 @@ fn run_compositor<App: CtkApp>(
                 height,
                 rgba,
             } => {
-                if let Some((texture_id, redraw_direct)) = texture_pools.upload(
-                    &device,
-                    &queue,
-                    &mut driver.renderer,
+                if let Some((texture_id, redraw_direct)) = self.texture_pools.upload(
+                    &self.device,
+                    &self.queue,
+                    &mut self.driver.renderer,
                     key,
                     pool,
                     width,
                     height,
                     &rgba,
                 ) {
-                    let _ = ui_tx.send(UiMsg::TextureReady { key, texture_id });
+                    let _ = self.ui_tx.send(UiMsg::TextureReady { key, texture_id });
                     if redraw_direct {
-                        pending_damage.mark_full();
-                        dirty = true;
+                        self.pending_damage.mark_full();
+                        self.dirty = true;
                     }
                 }
             }
             CompMsg::StartScrollFling(fling) => {
-                motion.start_scroll_fling(fling);
-                dirty = true;
+                self.motion.start_scroll_fling(fling);
+                self.dirty = true;
             }
             CompMsg::CancelScrollFling(key) => {
-                motion.cancel_scroll_fling(key);
-                dirty = true;
+                self.motion.cancel_scroll_fling(key);
+                self.dirty = true;
             }
             CompMsg::FrameCallbackDone => {
-                frame_callback_inflight = false;
-                if motion.is_active() {
-                    dirty = true;
+                self.frame_callback_inflight = false;
+                if self.motion.is_active() {
+                    self.dirty = true;
                 }
-                if animating {
-                    let _ = ui_tx.send(UiMsg::AnimationTick);
+                if self.animating {
+                    let _ = self.ui_tx.send(UiMsg::AnimationTick);
                 }
             }
             CompMsg::CanvasReady => {},
-            CompMsg::Lifecycle(_) => {}
             CompMsg::ParentCommitOnly => {
-                parent_commit_only = true;
+                self.parent_commit_only = true;
             }
             CompMsg::SetBackdropSource(source) => {
-                backdrop_source = Some(source);
+                self.backdrop_source = Some(source);
             }
             CompMsg::PopupScene {
                 slot,
@@ -1080,8 +1145,8 @@ fn run_compositor<App: CtkApp>(
                 opened_input_ns,
             } => {
                 let target = match slot {
-                    PopupSlot::Menu => &mut menu_popup,
-                    PopupSlot::Tooltip => &mut tooltip_popup,
+                    PopupSlot::Menu => &mut self.menu_popup,
+                    PopupSlot::Tooltip => &mut self.tooltip_popup,
                 };
                 target.tracker.on_scene(generation, scene, opened_input_ns);
             }
@@ -1095,8 +1160,8 @@ fn run_compositor<App: CtkApp>(
                 opened_input_ns,
             } => {
                 let target = match slot {
-                    PopupSlot::Menu => &mut menu_popup,
-                    PopupSlot::Tooltip => &mut tooltip_popup,
+                    PopupSlot::Menu => &mut self.menu_popup,
+                    PopupSlot::Tooltip => &mut self.tooltip_popup,
                 };
                 target.tracker.on_configure(
                     generation,
@@ -1111,97 +1176,99 @@ fn run_compositor<App: CtkApp>(
             }
             CompMsg::PopupClose { slot, generation } => {
                 let target = match slot {
-                    PopupSlot::Menu => &mut menu_popup,
-                    PopupSlot::Tooltip => &mut tooltip_popup,
+                    PopupSlot::Menu => &mut self.menu_popup,
+                    PopupSlot::Tooltip => &mut self.tooltip_popup,
                 };
                 target.tracker.on_close(generation);
             }
-            CompMsg::Shutdown => {
-                shutdown = true;
-            }
-        };
+            CompMsg::Lifecycle(_) | CompMsg::Shutdown => {}
+        }
+    }
+}
 
+impl<App: CtkApp> LoopBody for CompositorLoop<App> {
+    fn handle(&mut self) -> ControlFlow<()> {
+        let mut flow = ControlFlow::Continue(());
         loop {
-            match rx.try_recv() {
+            match self.rx.try_recv() {
                 Ok(CompMsg::Lifecycle(state)) => {
-                    resumed |= state.presents() && !presents;
-                    presents = state.presents();
-                    shared.telemetry.ui_parked.store(!presents, Ordering::Release);
+                    self.resumed |= state.presents() && !self.presents;
+                    self.presents = state.presents();
+                    self.shared.telemetry.ui_parked.store(!self.presents, Ordering::Release);
                 }
-                Ok(msg) => process(msg),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+                Ok(CompMsg::Shutdown) => flow = ControlFlow::Break(()),
+                Ok(msg) => self.process(msg),
+                Err(mpsc::TryRecvError::Empty) => return flow,
+                Err(mpsc::TryRecvError::Disconnected) => return ControlFlow::Break(()),
             }
         }
-        if shutdown || disconnected {
-            break;
-        }
-        if !presents {
-            waker.wait_until(None);
-            continue;
+    }
+
+    fn render(&mut self) -> Option<u64> {
+        let parent_commit_only = std::mem::take(&mut self.parent_commit_only);
+        let resumed = std::mem::take(&mut self.resumed);
+        if !self.presents {
+            return None;
         }
         if resumed {
-            frame_callback_inflight = false;
-            driver.damage.clear();
-            pending_damage.mark_full();
-            dirty = true;
+            self.frame_callback_inflight = false;
+            self.driver.damage.clear();
+            self.pending_damage.mark_full();
+            self.dirty = true;
         }
 
-        let cur_font_epoch = resident_fonts.epoch();
-        if cur_font_epoch != font_epoch && resident_fonts.is_ready() {
-            let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
-            driver.renderer.set_font_context(font_cx);
-            font_epoch = ep;
-            pending_damage.mark_full();
-            dirty = true;
+        let cur_font_epoch = self.resident_fonts.epoch();
+        if cur_font_epoch != self.font_epoch && self.resident_fonts.is_ready() {
+            let (font_cx, ep, _) = self.resident_fonts.snapshot_font_context();
+            self.driver.renderer.set_font_context(font_cx);
+            self.font_epoch = ep;
+            self.pending_damage.mark_full();
+            self.dirty = true;
         }
-        menu_popup.render_if_ready(
-            &device,
-            &queue,
-            &mut driver.renderer,
-            platform.as_ref(),
-            &shared,
+        self.menu_popup.render_if_ready(
+            &self.device,
+            &self.queue,
+            &mut self.driver.renderer,
+            self.platform.as_ref(),
+            &self.shared,
         );
-        tooltip_popup.render_if_ready(
-            &device,
-            &queue,
-            &mut driver.renderer,
-            platform.as_ref(),
-            &shared,
+        self.tooltip_popup.render_if_ready(
+            &self.device,
+            &self.queue,
+            &mut self.driver.renderer,
+            self.platform.as_ref(),
+            &self.shared,
         );
 
-        let now_ns = shared.now_ns();
+        let now_ns = self.shared.now_ns();
         let mut submitted_slot_ns = 0u64;
         let mut target_present_ns = 0u64;
         let mut wait_deadline_ns: Option<u64> = None;
 
-        let live_geometry = shared.shell.layout.load().geometry_epoch;
-        let paired = shared.canvas_geometry.pending_pair();
-        let render_frame = paired.as_ref().map(|p| &p.frame).or(latest_frame.as_ref());
-        let rendering_earlier_pair = paired.as_ref().is_some_and(|p| latest_frame.as_ref().is_none_or(|latest| latest.scene_seq != p.frame.scene_seq));
+        let live_geometry = self.shared.shell.layout.load().geometry_epoch;
+        let paired = self.shared.canvas_geometry.pending_pair();
+        let render_frame = paired.as_ref().map(|p| &p.frame).or(self.latest_frame.as_ref());
+        let rendering_earlier_pair = paired.as_ref().is_some_and(|p| self.latest_frame.as_ref().is_none_or(|latest| latest.scene_seq != p.frame.scene_seq));
         let ready_configure = paired.as_ref().map(|pair| pair.configure).or_else(|| {
             let frame = render_frame?;
-            configure.ready(frame.configure_generation, Some(&frame.scene)).filter(|cfg| {
+            self.configure.ready(frame.configure_generation, Some(&frame.scene)).filter(|cfg| {
                 cfg.generation == live_geometry && frame.canvas_epoch.geometry == cfg.generation
             })
         });
-        let canvas_requires_commit = render_frame.is_some_and(|frame| shared.canvas_geometry.requires_commit(frame.canvas_epoch));
+        let canvas_requires_commit = render_frame.is_some_and(|frame| self.shared.canvas_geometry.requires_commit(frame.canvas_epoch));
         let slot_open = if ready_configure.is_none() {
             false
-        } else if !has_presented_once {
-            configure.pending.is_some()
-        } else if configure.pending.is_some() {
+        } else if !self.has_presented_once {
+            self.configure.pending.is_some()
+        } else if self.configure.pending.is_some() {
             true
-        } else if dirty || motion.is_active() || canvas_requires_commit {
-            if let Some(period_ns) = shared.compositor.ui_clock.refresh() {
-                let lead_ns = shared.compositor.ui_latch.lock().unwrap().effective_lead(period_ns);
+        } else if self.dirty || self.motion.is_active() || canvas_requires_commit {
+            if let Some(period_ns) = self.shared.compositor.ui_clock.refresh() {
+                let lead_ns = self.shared.compositor.ui_latch.lock().unwrap().effective_lead(period_ns);
                 if let Some((slot_present, latch_at)) = next_latch_slot(
-                    shared.compositor.ui_clock.as_ref(),
+                    self.shared.compositor.ui_clock.as_ref(),
                     now_ns,
-                    last_submitted_present_ns,
+                    self.last_submitted_present_ns,
                     lead_ns,
                 ) {
                     if now_ns.saturating_add(LATCH_WAKE_EPSILON_NS) >= latch_at {
@@ -1215,185 +1282,182 @@ fn run_compositor<App: CtkApp>(
                         false
                     }
                 } else {
-                    (dirty || canvas_requires_commit) && !frame_callback_inflight
+                    (self.dirty || canvas_requires_commit) && !self.frame_callback_inflight
                 }
             } else {
-                (dirty || canvas_requires_commit) && !frame_callback_inflight
+                (self.dirty || canvas_requires_commit) && !self.frame_callback_inflight
             }
         } else {
             false
         };
 
         if slot_open && paired.is_none() && let (Some(frame), Some(cfg)) = (render_frame, ready_configure) {
-            shared.canvas_geometry.offer_frame(CanvasPair {
+            self.shared.canvas_geometry.offer_frame(CanvasPair {
                 frame: Arc::clone(frame), configure: cfg,
-                input_ns: dirty_input_ns, ui_build_ns: latest_ui_build_ns,
+                input_ns: self.dirty_input_ns, ui_build_ns: self.latest_ui_build_ns,
             });
         }
         let ready = ready_configure.filter(|_| slot_open && render_frame.is_some_and(|frame| {
-            shared.canvas_geometry.can_commit(frame.canvas_epoch)
+            self.shared.canvas_geometry.can_commit(frame.canvas_epoch)
         }));
         let Some(cfg) = ready else {
-            if parent_commit_only && has_presented_once && configure.pending.is_none() {
-                shared.canvas_geometry.commit_parent_only(|| platform.commit_main_only());
+            if parent_commit_only && self.has_presented_once && self.configure.pending.is_none() {
+                self.shared.canvas_geometry.commit_parent_only(|| self.platform.commit_main_only());
             }
-            waker.wait_until(wait_deadline_ns);
-            continue;
+            return wait_deadline_ns;
         };
 
-        let frame_start_ns = shared.now_ns();
-        let cpu_before = thread_cpu_ms();
+        let frame_start_ns = self.shared.now_ns();
+        let cpu_before = (self.thread_cpu_ms)();
         let scale = cfg.scale;
-        let configuring = configure.presented.is_none_or(|prev| prev.generation != cfg.generation);
-        let configure_serial = configuring.then_some(if configure.presented.is_some_and(|prev| prev.serial == cfg.serial) { 0 } else { cfg.serial });
-        let force_full = configuring && configure.presented.is_none_or(|prev| {
+        let configuring = self.configure.presented.is_none_or(|prev| prev.generation != cfg.generation);
+        let configure_serial = configuring.then_some(if self.configure.presented.is_some_and(|prev| prev.serial == cfg.serial) { 0 } else { cfg.serial });
+        let force_full = configuring && self.configure.presented.is_none_or(|prev| {
             prev.size != cfg.size || prev.scale.to_bits() != scale.to_bits()
         });
         let is_resizing = cfg.resizing;
-        if configure.pending.is_some() { dirty_input_ns = dirty_input_ns.max(cfg.input_ns); }
+        if self.configure.pending.is_some() { self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns); }
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
-            .fitted(platform.crops_swapchain(), current_extent, !is_resizing && configure_serial == Some(0));
-        let quarter_turns = shared.shell.layout.load().buffer_transform.quarter_turns();
-        let rotated = driver.composition.set_rotation(quarter_turns);
+            .fitted(self.platform.crops_swapchain(), self.current_extent, !is_resizing && configure_serial == Some(0));
+        let quarter_turns = self.shared.shell.layout.load().buffer_transform.quarter_turns();
+        let rotated = self.driver.composition.set_rotation(quarter_turns);
         if rotated {
-            main_target.pre_rotate(quarter_turns);
+            self.main_target.pre_rotate(quarter_turns);
         }
-        let needs_reconfig = rotated || extent.needs_reconfigure(current_extent);
+        let needs_reconfig = rotated || extent.needs_reconfigure(self.current_extent);
         let buffer_extent = if quarter_turns % 2 == 1 { [extent.swapchain[1], extent.swapchain[0]] } else { extent.swapchain };
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space: output.swapchain_space(),
+            format: self.format,
+            color_space: self.output.swapchain_space(),
             width: buffer_extent[0],
             height: buffer_extent[1],
-            present_mode,
+            present_mode: self.present_mode,
             desired_maximum_frame_latency: 2,
-            alpha_mode,
-            view_formats: vec![format],
+            alpha_mode: self.alpha_mode,
+            view_formats: vec![self.format],
         };
         if needs_reconfig {
-            main_target.configure(&device, &make_config());
-            current_extent = Some(extent);
-            driver.damage.clear();
-            pending_damage.mark_full();
-            shared
+            self.main_target.configure(&self.device, &make_config());
+            self.current_extent = Some(extent);
+            self.driver.damage.clear();
+            self.pending_damage.mark_full();
+            self.shared
                 .telemetry
                 .swapchain_reconfigures
                 .fetch_add(1, Ordering::AcqRel);
         }
         if force_full {
-            pending_damage.mark_full();
+            self.pending_damage.mark_full();
         }
 
         let Some(base_scene) = render_frame.map(|frame| &frame.scene) else {
-            continue;
+            return RUN_AGAIN;
         };
 
-        let animations_active_before = motion.is_active();
-        let scroll_motion_before = motion.has_scroll_motion();
-        let motion_active_before = animations_active_before || motion.has_scroll_offsets();
+        let animations_active_before = self.motion.is_active();
+        let scroll_motion_before = self.motion.has_scroll_motion();
+        let motion_active_before = animations_active_before || self.motion.has_scroll_offsets();
         let active_scene: &SceneTransaction = if rendering_earlier_pair {
-            let working = match frame_scene.as_mut() {
+            let working = match self.frame_scene.as_mut() {
                 Some(existing) => { existing.copy_from(base_scene); existing }
-                None => frame_scene.insert(base_scene.clone()),
+                None => self.frame_scene.insert(base_scene.clone()),
             };
             working.full_redraw = true;
             working.dirty_rects.clear();
             working
-        } else if motion_active_before || !pending_damage.is_empty() {
-            let working = match frame_scene.as_mut() {
+        } else if motion_active_before || !self.pending_damage.is_empty() {
+            let working = match self.frame_scene.as_mut() {
                 Some(existing) => {
                     existing.copy_from(base_scene);
                     existing
                 }
-                None => frame_scene.insert(base_scene.clone()),
+                None => self.frame_scene.insert(base_scene.clone()),
             };
-            pending_damage.apply_to(working);
+            self.pending_damage.apply_to(working);
             if motion_active_before {
-                let step = motion.apply_and_step(frame_start_ns, working);
-                if !working.full_redraw && !scene_replaced && !step.dirty_rects.is_empty() {
+                let step = self.motion.apply_and_step(frame_start_ns, working);
+                if !working.full_redraw && !self.scene_replaced && !step.dirty_rects.is_empty() {
                     working.dirty_rects = step.dirty_rects;
                     working.full_redraw = false;
                 } else if !working.full_redraw && !step.dirty_rects.is_empty() {
                     working.dirty_rects.extend_from_slice(&step.dirty_rects);
                 }
                 for (key, offset_y) in step.scroll_updates {
-                    let _ = ui_tx.send(UiMsg::ScrollSync { key, offset_y });
+                    let _ = self.ui_tx.send(UiMsg::ScrollSync { key, offset_y });
                 }
-                if (was_animating || animations_active_before) && !step.any_active {
-                    let _ = ui_tx.send(UiMsg::CompositorSettled {
-                        scene_seq: current_scene_seq,
+                if (self.was_animating || animations_active_before) && !step.any_active {
+                    let _ = self.ui_tx.send(UiMsg::CompositorSettled {
+                        scene_seq: self.current_scene_seq,
                     });
                 }
-                was_animating = step.any_active;
-            } else if was_animating {
-                was_animating = false;
-                let _ = ui_tx.send(UiMsg::CompositorSettled {
-                    scene_seq: current_scene_seq,
+                self.was_animating = step.any_active;
+            } else if self.was_animating {
+                self.was_animating = false;
+                let _ = self.ui_tx.send(UiMsg::CompositorSettled {
+                    scene_seq: self.current_scene_seq,
                 });
             }
             working
         } else {
-            if was_animating {
-                was_animating = false;
-                let _ = ui_tx.send(UiMsg::CompositorSettled {
-                    scene_seq: current_scene_seq,
+            if self.was_animating {
+                self.was_animating = false;
+                let _ = self.ui_tx.send(UiMsg::CompositorSettled {
+                    scene_seq: self.current_scene_seq,
                 });
             }
             base_scene
         };
 
         let canvas_epoch = render_frame.expect("ready frame").canvas_epoch;
-        if !shared.canvas_geometry.requires_commit(canvas_epoch) && !scene_needs_present(
-            has_presented_once,
+        if !self.shared.canvas_geometry.requires_commit(canvas_epoch) && !scene_needs_present(
+            self.has_presented_once,
             needs_reconfig,
             force_full,
             configure_serial.is_some(),
             motion_active_before,
-            animating,
+            self.animating,
             active_scene,
-            &driver.damage,
+            &self.driver.damage,
         ) {
             if parent_commit_only {
-                shared.canvas_geometry.commit_parent_only(|| platform.commit_main_only());
+                self.shared.canvas_geometry.commit_parent_only(|| self.platform.commit_main_only());
             }
-            dirty = false;
-            scene_replaced = false;
-            latest_scene_presented = true;
-            if let Some(frame) = render_frame && frame.scene_seq != last_presented_scene_seq {
-                shared.ui.present_frame_sampled(frame, &active_scene.scrolls);
-                last_presented_scene_seq = frame.scene_seq;
-                let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+            self.dirty = false;
+            self.scene_replaced = false;
+            self.latest_scene_presented = true;
+            if let Some(frame) = render_frame && frame.scene_seq != self.last_presented_scene_seq {
+                self.shared.ui.present_frame_sampled(frame, &active_scene.scrolls);
+                self.last_presented_scene_seq = frame.scene_seq;
+                let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
             }
-            pending_damage.clear();
-            dirty_input_ns = 0;
-            latest_ui_build_ns = 0;
-            continue;
+            self.pending_damage.clear();
+            self.dirty_input_ns = 0;
+            self.latest_ui_build_ns = 0;
+            return RUN_AGAIN;
         }
 
-        if paired.is_none() && cfg.generation != shared.shell.layout.load().geometry_epoch { continue; }
-        let gate = &shared.canvas_geometry;
+        if paired.is_none() && cfg.generation != self.shared.shell.layout.load().geometry_epoch { return RUN_AGAIN; }
+        let gate = &self.shared.canvas_geometry;
         let Some((commit, frame)) = gate.acquire_frame_for_pair(canvas_epoch, paired.as_ref(), || {
-            main_target.acquire(&device, make_config, || {
-                driver.damage.clear();
-                pending_damage.mark_full();
-                shared.telemetry.swapchain_reconfigures.fetch_add(1, Ordering::AcqRel);
+            self.main_target.acquire(&self.device, make_config, || {
+                self.driver.damage.clear();
+                self.pending_damage.mark_full();
+                self.shared.telemetry.swapchain_reconfigures.fetch_add(1, Ordering::AcqRel);
             })
-        }) else { continue };
+        }) else { return RUN_AGAIN };
         let Some(frame) = frame else {
             drop(commit);
-            if let Some(backoff) = failed_acquire_backoff(
+            return failed_acquire_backoff(
                 submitted_slot_ns,
-                &mut last_submitted_present_ns,
-                shared.now_ns(),
-            ) {
-                waker.wait_until(Some(backoff));
-            }
-            continue;
+                &mut self.last_submitted_present_ns,
+                self.shared.now_ns(),
+            )
+            .or(RUN_AGAIN);
         };
 
-        let buffer_age = if needs_reconfig || pending_damage.full_redraw {
+        let buffer_age = if needs_reconfig || self.pending_damage.full_redraw {
             0
         } else {
             frame.buffer_age()
@@ -1402,7 +1466,7 @@ fn run_compositor<App: CtkApp>(
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let backdrop_opt = backdrop_source.as_ref().and_then(|src| src.latest());
+        let backdrop_opt = self.backdrop_source.as_ref().and_then(|src| src.latest());
         let backdrop_view = backdrop_opt.as_ref().map(|b| {
             b.texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
@@ -1413,9 +1477,9 @@ fn run_compositor<App: CtkApp>(
             .map(|(b, v)| BackdropBinding::new(v, b.extent, b.reprojection,
                 ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format())));
 
-        let profile = driver.render(
-            &device,
-            &queue,
+        let profile = self.driver.render(
+            &self.device,
+            &self.queue,
             &target_view,
             extent.swapchain,
             buffer_age,
@@ -1456,17 +1520,17 @@ fn run_compositor<App: CtkApp>(
         };
 
         commit.present(|| {
-            platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
+            self.platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
             if let Some(serial) = configure_serial {
-                platform.ack_main_configure(serial, extent.logical);
+                self.platform.ack_main_configure(serial, extent.logical);
             }
 
-            platform.request_main_frame_callback();
-            frame_callback_inflight = true;
+            self.platform.request_main_frame_callback();
+            self.frame_callback_inflight = true;
 
-            let frame_end_ns = shared.now_ns();
-            let cpu_after = thread_cpu_ms();
-            shared
+            let frame_end_ns = self.shared.now_ns();
+            let cpu_after = (self.thread_cpu_ms)();
+            self.shared
                 .compositor
                 .ui_latch
                 .lock()
@@ -1475,8 +1539,8 @@ fn run_compositor<App: CtkApp>(
             let meta = PendingFrameMeta {
                 frame_start_ns,
                 frame_end_ns,
-                newest_input_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(dirty_input_ns, |p| p.input_ns),
-                ui_build_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(latest_ui_build_ns, |p| p.ui_build_ns),
+                newest_input_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(self.dirty_input_ns, |p| p.input_ns),
+                ui_build_ns: paired.as_ref().filter(|_| rendering_earlier_pair).map_or(self.latest_ui_build_ns, |p| p.ui_build_ns),
                 target_present_ns,
                 logical_size: extent.logical,
                 cpu_prepare_ns: profile.cpu_prepare_ns,
@@ -1487,61 +1551,54 @@ fn run_compositor<App: CtkApp>(
                 swapchain_reconfigured: needs_reconfig,
                 thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
             };
-            register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta, |seq| main_target.time_next_present(seq));
+            register_main_presentation_feedback(&self.shared.telemetry, self.platform.as_ref(), meta, |seq| self.main_target.time_next_present(seq));
 
-            output.describe();
-            platform.flush_before_main_present();
+            self.output.describe();
+            self.platform.flush_before_main_present();
 
             drop(target_view);
             frame.present(
-                &device,
-                &queue,
-                platform.as_ref(),
+                &self.device,
+                &self.queue,
+                self.platform.as_ref(),
                 None,
                 extent.physical,
                 &present_damage,
             );
-            platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
-            platform.flush_main_commit();
+            self.platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
+            self.platform.flush_main_commit();
         });
 
-        let presented = main_target.past_presentations();
+        let presented = self.main_target.past_presentations();
         if !presented.is_empty() {
-            shared.record_presented(shared.compositor.ui_clock.refresh().unwrap_or(16_666_667), presented, []);
+            self.shared.record_presented(self.shared.compositor.ui_clock.refresh().unwrap_or(16_666_667), presented, []);
         }
         if submitted_slot_ns != 0 {
-            last_submitted_present_ns = submitted_slot_ns;
+            self.last_submitted_present_ns = submitted_slot_ns;
         }
-        current_extent = Some(extent);
-        has_presented_once = true;
-        configure.presented(cfg);
+        self.current_extent = Some(extent);
+        self.has_presented_once = true;
+        self.configure.presented(cfg);
         if let Some(frame) = render_frame
-            && (frame.scene_seq != last_presented_scene_seq || scroll_motion_before)
-            && shared.ui.present_frame_sampled(frame, &active_scene.scrolls)
+            && (frame.scene_seq != self.last_presented_scene_seq || scroll_motion_before)
+            && self.shared.ui.present_frame_sampled(frame, &active_scene.scrolls)
         {
-            last_presented_scene_seq = frame.scene_seq;
-            let _ = ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
+            self.last_presented_scene_seq = frame.scene_seq;
+            let _ = self.ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq });
         }
-        dirty = rendering_earlier_pair;
-        scene_replaced = rendering_earlier_pair;
-        latest_scene_presented = !rendering_earlier_pair;
+        self.dirty = rendering_earlier_pair;
+        self.scene_replaced = rendering_earlier_pair;
+        self.latest_scene_presented = !rendering_earlier_pair;
         if rendering_earlier_pair {
-            pending_damage.mark_full();
+            self.pending_damage.mark_full();
         } else {
-            pending_damage.clear();
-            dirty_input_ns = 0;
-            latest_ui_build_ns = 0;
+            self.pending_damage.clear();
+            self.dirty_input_ns = 0;
+            self.latest_ui_build_ns = 0;
         }
-        shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
+        self.shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
+        RUN_AGAIN
     }
-
-    drop(texture_pools);
-    drop(app_textures);
-    drop(menu_popup);
-    drop(tooltip_popup);
-    drop(driver);
-    drop(main_target);
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,37 +1,15 @@
-use std::sync::{Arc, OnceLock, mpsc};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::sync::{Arc, mpsc};
 
 use accesskit::{ActionRequest, TreeUpdate};
 
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
+pub use ctk_loop::{
+    CondvarWaker, LoopBody, LoopHost, LoopRole, LoopStart, LoopWaker, RuntimeClock, ShellJoin,
+    StdMonotonicClock, ThreadLoopHost,
+};
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
-
-pub trait RuntimeClock: Send + Sync + 'static {
-    fn now_ns(&self) -> u64;
-    fn on_wait_timeout(&self, _deadline_ns: u64) {}
-}
-
-pub struct StdMonotonicClock;
-
-impl RuntimeClock for StdMonotonicClock {
-    fn now_ns(&self) -> u64 {
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
-        let origin = *ORIGIN.get_or_init(Instant::now);
-        origin
-            .elapsed()
-            .as_nanos()
-            .min(u64::MAX as u128 - 1_000_000_000) as u64
-            + 1_000_000_000
-    }
-}
-
-pub trait LoopWaker: Send + Sync + 'static {
-    fn wake(&self);
-    fn wait_until(&self, deadline_ns: Option<u64>);
-}
 
 pub trait ShellHandle: Send + Sync + 'static {
     fn send(&self, cmd: ShellCmd);
@@ -159,16 +137,6 @@ pub struct ShellReady<E> {
     pub initial_scale: f64,
 }
 
-pub trait ShellJoin: Send + 'static {
-    fn join(self: Box<Self>);
-}
-
-impl ShellJoin for JoinHandle<()> {
-    fn join(self: Box<Self>) {
-        let _ = (*self).join();
-    }
-}
-
 pub struct ShellExit(mpsc::Receiver<()>);
 
 pub struct ShellExitNotice {
@@ -200,6 +168,9 @@ pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
     }
     fn thread_cpu_ms(&self) -> f64 {
         0.0
+    }
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        Arc::new(ThreadLoopHost)
     }
     fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String>;
     fn accessibility_factory(&self) -> AccessibilityFactory;

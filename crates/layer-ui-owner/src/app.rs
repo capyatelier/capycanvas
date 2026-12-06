@@ -2,10 +2,10 @@ use crate::capy_app::{
     CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState, CapyUiEvent,
     FrameClockAdapter, HostServices, PenInfoResolver,
 };
-use crate::owner::{OwnerInit, OwnerSender, owner_channel, spawn_owner_thread};
+use crate::owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 use crate::owner_state::{OwnerMsg, OwnerQuery, StatusInterest};
 use ctk_runtime::app::CtkAppHost;
-use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
+use ctk_runtime::platform::{RuntimePlatform, ShellJoin, ShellLaunchConfig};
 use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
@@ -63,7 +63,7 @@ pub struct GpuApp {
     pub shared: Arc<CapySharedState>,
     pub owner: OwnerSender,
     host: CtkAppHost<CapyCtkApp>,
-    owner_thread: Option<JoinHandle<()>>,
+    owner_thread: Option<Box<dyn ShellJoin>>,
     status_thread: Option<JoinHandle<()>>,
     closed: bool,
 }
@@ -111,8 +111,10 @@ impl GpuApp {
         let canvas_init = make_canvas_host(embedded)?;
         let status_services = services.clone();
         let status_owner = owner.clone();
-        let owner_thread = spawn_owner_thread(
+        let owner_thread = start_owner_loop(
+            host.loop_host.as_ref(),
             OwnerInit {
+                loop_host: host.loop_host.clone(),
                 parent: canvas_init.parent,
                 surface_lease: canvas_init.surface_lease,
                 services,
@@ -352,7 +354,7 @@ impl GpuApp {
         self.owner.send(OwnerMsg::Shutdown);
 
         if let Some(t) = self.owner_thread.take() {
-            let _ = t.join();
+            t.join();
         }
         self.host.finish_shutdown();
         if let Some(t) = self.status_thread.take() { let _ = t.join(); }

@@ -3,7 +3,7 @@ pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
 
 use crate::capy_app::{
-    CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
+    CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
@@ -16,9 +16,9 @@ use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
 use ctk_runtime::model::{
-    self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route, coalesce,
+    Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{LoopWaker, ShellHandle};
+use ctk_runtime::platform::{LoopBody, LoopHost, LoopRole, LoopWaker, ShellHandle, ShellJoin};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
@@ -45,7 +45,6 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn wall_now_ms() -> u64 {
@@ -325,6 +324,7 @@ impl WakeHost for OwnerWakeHost {
 }
 
 pub struct OwnerInit {
+    pub loop_host: Arc<dyn LoopHost>,
     pub parent: Arc<dyn CanvasParent>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub services: Arc<dyn HostServices>,
@@ -353,14 +353,15 @@ pub fn owner_channel(waker: Arc<dyn LoopWaker>) -> (OwnerSender, mpsc::Receiver<
     (OwnerSender(ChannelSender::new(tx, waker)), rx)
 }
 
-pub fn spawn_owner_thread(
+pub fn start_owner_loop(
+    host: &dyn LoopHost,
     init: OwnerInit,
     owner: OwnerSender,
     rx: mpsc::Receiver<OwnerMsg>,
     shared: Arc<SharedState>,
-    ui_tx: mpsc::Sender<UiMsg>,
+    ui_tx: CapyUiSender,
     comp_tx: CompSender,
-) -> Result<JoinHandle<()>, String> {
+) -> Result<Box<dyn ShellJoin>, String> {
     let release_owner = owner.clone();
     let end_gate = shared.canvas_geometry.clone();
     let end_comp = comp_tx.clone();
@@ -373,16 +374,37 @@ pub fn spawn_owner_thread(
         comp_tx: comp_tx.clone(),
         geometry_gate: Arc::clone(&shared.canvas_geometry),
     });
-    std::thread::Builder::new()
-        .name("capy-owner".into())
-        .spawn(move || {
-            if let Err(err) = run_owner(init, shared, rx, owner, wake, ui_tx, comp_tx) {
+    let waker = init.waker.clone();
+    host.start(LoopRole::Owner, Box::new(move || {
+        let exit = OwnerExit { gate: end_gate, comp_tx: end_comp };
+        let inbox = Inbox::new(rx, init.waker.clone());
+        match OwnerRuntime::start(init, shared, owner, wake, ui_tx, comp_tx) {
+            Ok(rt) => Some(Box::new(ModelLoop::new(OwnerLoopState {
+                rt,
+                pace: FramePaceState::default(),
+                last_workspace_tick: web_time::Instant::now(),
+                next_stats_sample_ns: 0,
+                tick: TickFlags::default(),
+                _exit: exit,
+            }, inbox)) as Box<dyn LoopBody>),
+            Err(err) => {
                 eprintln!("capy-owner error: {err}");
+                None
             }
-            end_gate.register_owner(0);
-            let _ = end_comp.send(CompMsg::CanvasReady);
-        })
-        .map_err(|e| e.to_string())
+        }
+    }), waker)
+}
+
+struct OwnerExit {
+    gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
+    comp_tx: CompSender,
+}
+
+impl Drop for OwnerExit {
+    fn drop(&mut self) {
+        self.gate.register_owner(0);
+        let _ = self.comp_tx.send(CompMsg::CanvasReady);
+    }
 }
 
 struct ThumbnailUploadQueue {
@@ -525,6 +547,7 @@ enum WindowCloseState {
 }
 
 struct OwnerRuntime {
+    loop_host: Arc<dyn LoopHost>,
     parent: Arc<dyn CanvasParent>,
     surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     services: Arc<dyn HostServices>,
@@ -533,7 +556,7 @@ struct OwnerRuntime {
     wake: Arc<dyn WakeHost>,
     localization: Arc<Localizer>,
     comp_tx: CompSender,
-    ui_tx: mpsc::Sender<UiMsg>,
+    ui_tx: CapyUiSender,
     shared: Arc<SharedState>,
     chrome: Arc<CapyChrome>,
     status_activity: mpsc::Sender<StatusInterest>,
@@ -1002,6 +1025,7 @@ fn retire_session_for_switch(
 }
 
 struct WorkerSpawnEnv<'a> {
+    loop_host: &'a Arc<dyn LoopHost>,
     services: &'a Arc<dyn HostServices>,
     parent: &'a Arc<dyn CanvasParent>,
     surface_lease: &'a Arc<dyn std::any::Any + Send + Sync>,
@@ -1020,6 +1044,7 @@ impl WorkerSpawnEnv<'_> {
         transition: Option<CanvasTransition>,
     ) -> Result<RenderWorker, String> {
         let renderer = RenderWorker::new_with_host(
+            self.loop_host.as_ref(),
             self.services.canvas_platform(),
             self.parent.clone(),
             Some(Box::new(self.surface_lease.clone())),
@@ -1104,18 +1129,18 @@ impl OwnerRuntime {
             && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2
     }
 
-    fn loop_demand(&self, navigating: bool) -> Demand {
+    fn loop_demand(&self, navigating: bool, now_ns: u64) -> Demand {
         let has_fresh_input = self.needs_present
             || self.session.engine().has_pending_input()
             || self.session.input_ui_pending();
-        owner_frame_demand(self.waiting_for_worker, navigating, has_fresh_input, self.frame_demand())
+        owner_frame_demand(self.waiting_for_worker, navigating, has_fresh_input, self.frame_demand(now_ns))
     }
 
-    fn frame_demand(&self) -> Demand {
+    fn frame_demand(&self, now_ns: u64) -> Demand {
         if self.waiting_for_worker {
             return Demand::Wait;
         }
-        let demand = model_demand(self.session.frame_demand());
+        let demand = model_demand(self.session.frame_demand(), now_ns);
         if self.needs_present
             || self.session.holding_input()
             || self
@@ -1498,6 +1523,7 @@ impl OwnerRuntime {
         let geom = self.geometry();
         let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
+            loop_host: &self.loop_host,
             services: &self.services,
             parent: &self.parent,
             surface_lease: &self.surface_lease,
@@ -2263,6 +2289,7 @@ impl OwnerRuntime {
         transition: Option<CanvasTransition>,
     ) -> Result<RenderWorker, String> {
         WorkerSpawnEnv {
+            loop_host: &self.loop_host,
             services: &self.services,
             parent: &self.parent,
             surface_lease: &self.surface_lease,
@@ -2368,6 +2395,7 @@ impl OwnerRuntime {
         let geom = self.geometry();
         let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
+            loop_host: &self.loop_host,
             services: &self.services,
             parent: &self.parent,
             surface_lease: &self.surface_lease,
@@ -2400,6 +2428,7 @@ impl OwnerRuntime {
         let geom = self.geometry();
         let gate = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
+            loop_host: &self.loop_host,
             services: &self.services,
             parent: &self.parent,
             surface_lease: &self.surface_lease,
@@ -2622,7 +2651,7 @@ impl OwnerRuntime {
         shared: Arc<SharedState>,
         owner_tx: OwnerSender,
         wake: Arc<dyn WakeHost>,
-        ui_tx: mpsc::Sender<UiMsg>,
+        ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Self, String> {
         let platform = init.services.platform();
@@ -2638,6 +2667,7 @@ impl OwnerRuntime {
             .wants_launch_probe()
             .then(|| Arc::new(LatencyTrace::new()));
         let renderer = RenderWorker::new_with_host(
+            init.loop_host.as_ref(),
             init.services.canvas_platform(),
             init.parent.clone(),
             Some(Box::new(init.surface_lease.clone())),
@@ -2708,6 +2738,7 @@ impl OwnerRuntime {
         let drawing_tabs = DrawingTabStore::new(&session);
         let pixel_work = SerialWorker::new("capy-pixels")?;
         let mut rt = Self {
+            loop_host: init.loop_host.clone(),
             parent: init.parent,
             surface_lease: init.surface_lease,
             services: init.services.clone(),
@@ -2802,9 +2833,10 @@ struct TickFlags {
 struct OwnerLoopState {
     rt: OwnerRuntime,
     pace: FramePaceState,
-    last_workspace_tick: Instant,
+    last_workspace_tick: web_time::Instant,
     next_stats_sample_ns: u64,
     tick: TickFlags,
+    _exit: OwnerExit,
 }
 
 impl OwnerLoopState {
@@ -3145,7 +3177,7 @@ impl OwnerLoopState {
                 if self.rt.tick_workspaces() {
                     *immediate_expedite = true;
                 }
-                self.last_workspace_tick = Instant::now();
+                self.last_workspace_tick = web_time::Instant::now();
             }
             OwnerMsg::SwitchWorkspace(id, reply) => {
                 match self.rt.switch_workspace(id) {
@@ -3157,7 +3189,7 @@ impl OwnerLoopState {
                         let _ = reply.send(Err(err));
                     }
                 }
-                self.last_workspace_tick = Instant::now();
+                self.last_workspace_tick = web_time::Instant::now();
             }
             OwnerMsg::OpenPath(path, reply) => {
                 if self.rt.close_state == WindowCloseState::Open && !self.rt.window_close_queued {
@@ -3397,7 +3429,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.last_camera_moving = navigating;
             let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ContentMoving(navigating), Delivery::Inline));
         }
-        self.rt.loop_demand(navigating)
+        self.rt.loop_demand(navigating, now_ns)
     }
 
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<OwnerMsg>) {
@@ -3427,7 +3459,7 @@ impl ModelApp for OwnerLoopState {
             if !post_navigating {
                 self.rt.navigation_input_ns = 0;
             }
-            let post_demand = self.rt.loop_demand(post_navigating);
+            let post_demand = self.rt.loop_demand(post_navigating, after);
             let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
             if self.pace.arm_after_render(
                 &self.rt.session.engine().backend().clock,
@@ -3458,7 +3490,7 @@ impl ModelApp for OwnerLoopState {
             && self.last_workspace_tick.elapsed() >= Duration::from_millis(250)
         {
             let _ = self.rt.tick_workspaces();
-            self.last_workspace_tick = Instant::now();
+            self.last_workspace_tick = web_time::Instant::now();
         }
         if self.rt.close_state == WindowCloseState::AwaitingSessionCapture {
             self.rt.advance_window_close();
@@ -3554,28 +3586,6 @@ fn finish_startup_without_workspaces<R: CanvasRenderer>(
     platform: layer_ui::Platform,
 ) -> Result<UiChange, String> {
     adopt_workspace_preset(session, platform, WorkspacePreset::initial(platform, false))
-}
-
-fn run_owner(
-    init: OwnerInit,
-    shared: Arc<SharedState>,
-    rx: mpsc::Receiver<OwnerMsg>,
-    owner_tx: OwnerSender,
-    wake: Arc<dyn WakeHost>,
-    ui_tx: mpsc::Sender<UiMsg>,
-    comp_tx: CompSender,
-) -> Result<(), String> {
-    let inbox = Inbox::new(rx, init.waker.clone());
-    let rt = OwnerRuntime::start(init, shared, owner_tx, wake, ui_tx, comp_tx)?;
-    let mut state = OwnerLoopState {
-        rt,
-        pace: FramePaceState::default(),
-        last_workspace_tick: Instant::now(),
-        next_stats_sample_ns: 0,
-        tick: TickFlags::default(),
-    };
-    model::run(&mut state, inbox);
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3692,11 +3702,14 @@ fn post_frame_needs_present(
             ))
 }
 
-fn model_demand(demand: layer_render::FrameDemand) -> Demand {
+fn model_demand(demand: layer_render::FrameDemand, now_ns: u64) -> Demand {
     match demand {
         layer_render::FrameDemand::Animate => Demand::Animate,
         layer_render::FrameDemand::Work => Demand::Work,
-        layer_render::FrameDemand::WaitUntil(deadline) => Demand::WaitUntil(deadline),
+        layer_render::FrameDemand::WaitUntil(deadline) => {
+            let remaining = deadline.saturating_duration_since(web_time::Instant::now());
+            Demand::WaitUntil(now_ns.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+        }
         layer_render::FrameDemand::Wait => Demand::Wait,
     }
 }
@@ -3746,9 +3759,8 @@ impl FramePaceState {
         self.timer_armed = false;
     }
 
-    fn arm_wait_until(&mut self, deadline: Instant, now_ns: u64) {
-        let rem_ns = deadline.saturating_duration_since(Instant::now()).as_nanos().min(u64::MAX as u128) as u64;
-        self.next_deadline_ns = now_ns.saturating_add(rem_ns);
+    fn arm_wait_until(&mut self, deadline_ns: u64) {
+        self.next_deadline_ns = deadline_ns;
         self.timer_armed = true;
         self.timer_is_frame_pace = false;
         self.last_stroke_lead = None;
@@ -3796,7 +3808,7 @@ impl FramePaceState {
                     ctx.now_ns >= self.next_deadline_ns
                 }
             }
-            Demand::WaitUntil(deadline) => Instant::now() >= deadline,
+            Demand::WaitUntil(deadline_ns) => ctx.now_ns >= deadline_ns,
             Demand::Wait => false,
         }
     }
@@ -3845,8 +3857,8 @@ impl FramePaceState {
                 self.timer_is_frame_pace = true;
                 false
             }
-            Demand::WaitUntil(deadline) => {
-                self.arm_wait_until(deadline, ctx.now_ns);
+            Demand::WaitUntil(deadline_ns) => {
+                self.arm_wait_until(deadline_ns);
                 false
             }
             Demand::Wait => {
@@ -3871,7 +3883,7 @@ impl FramePaceState {
                     self.timer_is_frame_pace = true;
                 }
             }
-            Demand::WaitUntil(deadline) => self.arm_wait_until(deadline, ctx.now_ns),
+            Demand::WaitUntil(deadline_ns) => self.arm_wait_until(deadline_ns),
             Demand::Wait => self.clear(),
         }
     }
@@ -5880,7 +5892,7 @@ mod tests {
         let mut filters = FilterPreviewUpload::new(decode_owner, SerialWorker::new("capy-pixels").unwrap());
         let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
             .expect("default catalog includes a bundled preview").id.clone();
-        let (ui_tx, _ui_rx) = mpsc::channel();
+        let (ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();
         let demand = crate::owner_state::FilterPreviewDemand { visible: vec![id.clone()], ..Default::default() };
         filters.set_demand(demand.clone(), 100);
         filters.poll(&mut session, &ui_tx, 100, FRAME_NS);

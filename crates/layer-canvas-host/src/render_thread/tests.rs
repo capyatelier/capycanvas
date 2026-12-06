@@ -76,8 +76,11 @@ fn diagnostics_retains_the_last_published_timings_while_the_worker_replaces_them
     assert_eq!(worker.telemetry().cpu.ordered(), [2., 5.]);
 }
 
+pub(super) fn test_waker() -> Arc<dyn LoopWaker> {
+    ctk_loop::ThreadLoopHost.waker(Arc::new(crate::platform::test_now_ns as fn() -> u64))
+}
 fn channels(color: layer_core::color::DocumentColor) -> (RenderWorker, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
-    RenderWorker::channels(CanvasPlatform::test(), color, Arc::new(NoopWake))
+    RenderWorker::channels(CanvasPlatform::test(), color, Arc::new(NoopWake), test_waker())
 }
 
 struct ReadyPreparation {
@@ -142,25 +145,34 @@ fn preparation_waits_without_ready_work_and_prioritizes_queued_commands() {
 }
 
 #[test]
-fn a_settled_worker_sleeps_on_its_receiver_until_a_wake_and_work_never_blocks() {
+fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() {
     let (commands, receiver) = mpsc::channel();
-    let soon = std::time::Instant::now() + Duration::from_millis(5);
+    let soon = web_time::Instant::now() + Duration::from_millis(5);
     assert_eq!(FrameDemand::Wait.sooner(FrameDemand::Wait), FrameDemand::Wait);
     assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
     assert_eq!(FrameDemand::WaitUntil(soon).sooner(FrameDemand::Work), FrameDemand::Work);
-    assert!(matches!(receive::<u8>(&receiver, FrameDemand::Work), Err(mpsc::RecvTimeoutError::Timeout)));
-    assert!(matches!(receive::<u8>(&receiver, FrameDemand::WaitUntil(soon)), Err(mpsc::RecvTimeoutError::Timeout)));
-    let started = std::time::Instant::now();
-    let wake = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); commands.send(7u8).unwrap(); });
-    assert_eq!(receive(&receiver, FrameDemand::Wait).unwrap(), 7);
-    assert!(started.elapsed() >= Duration::from_millis(300));
-    wake.join().unwrap();
-    assert!(matches!(receive::<u8>(&receiver, FrameDemand::Wait), Err(mpsc::RecvTimeoutError::Disconnected)));
+    let wait = WorkerWait::new(crate::platform::test_now_ns);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<u8, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
+    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::Work))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
+    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(web_time::Instant::now())))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
+    let before = crate::platform::test_now_ns();
+    let mut waiting = std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(soon + Duration::from_secs(1))));
+    assert!(poll(waiting.as_mut()).is_pending());
+    assert!(wait.deadline_ns.get().is_some_and(|deadline| deadline > before + 900_000_000 && deadline <= crate::platform::test_now_ns() + 1_005_000_000));
+    commands.send(7u8).unwrap();
+    assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(7))));
+    let mut idle = std::pin::pin!(wait.receive(&receiver, FrameDemand::Wait));
+    assert!(poll(idle.as_mut()).is_pending());
+    assert_eq!(wait.deadline_ns.get(), None);
+    assert!(poll(idle.as_mut()).is_pending());
+    drop(commands);
+    assert!(matches!(poll(idle.as_mut()), Poll::Ready(Err(mpsc::RecvTimeoutError::Disconnected))));
 }
 
 #[test]
 fn preparation_notifications_coalesce_until_the_next_completion() {
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = ctk_loop::channel(test_waker());
     let signal = PreparationSignal {
         commands,
         queued: AtomicBool::new(false),
@@ -180,20 +192,20 @@ fn preparation_notifications_coalesce_until_the_next_completion() {
 #[test]
 fn stop_retires_the_owner_without_waiting_for_its_worker_or_accepting_late_replies() {
     let (local_tx, local_rx) = mpsc::channel();
-    let (mut renderer, commands, _chrome, reply) = RenderWorker::channels(CanvasPlatform::test(), Default::default(), Arc::new(ChannelWake(local_tx.clone())));
+    let (mut renderer, commands, _chrome, reply) = RenderWorker::channels(CanvasPlatform::test(), Default::default(), Arc::new(ChannelWake(local_tx.clone())), test_waker());
     let status = renderer.chrome_status().clone();
     let (exit, wait) = mpsc::channel();
     let (observed, stopped) = mpsc::channel();
     let acknowledged = Arc::new(AtomicBool::new(false));
     let worker_acknowledged = acknowledged.clone();
-    renderer.thread = Some(std::thread::spawn(move || {
+    renderer.thread = Some(WorkerThread { exited: Arc::default(), join: Box::new(std::thread::spawn(move || {
         assert!(matches!(commands.recv().unwrap(), Command::Stop));
         reply.send(Reply::DisplayHeadroom(9., None)).unwrap();
         observed.send(()).unwrap();
         local_tx.send(Box::new(move || { exit.send(()).unwrap(); })).unwrap();
         wait.recv_timeout(Duration::from_secs(5)).expect("host must keep servicing input during retirement");
         worker_acknowledged.store(true, Ordering::Release);
-    }));
+    })) });
     let retirement = renderer.stop();
     assert!(!retirement.is_complete());
     assert!(!status.accepting.load(Ordering::Acquire));
@@ -818,7 +830,7 @@ fn a_worker_reply_wakes_the_canvas_that_waits_for_it() {
 #[test]
 fn switch_transition_failure_is_ready_before_its_wake() {
     let transition = CanvasTransition::default();
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = ctk_loop::channel(test_waker());
     transition.listen(commands);
     assert!(transition.take().is_none());
     drop(TransitionReply(transition.clone(), None));
@@ -831,7 +843,7 @@ fn switch_transition_failure_is_ready_before_its_wake() {
 fn switch_transition_completion_before_attach_wakes_the_incoming_worker() {
     let transition = CanvasTransition::default();
     TransitionReply(transition.clone(), None).finish(None);
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = ctk_loop::channel(test_waker());
     transition.listen(commands);
     assert!(matches!(receiver.try_recv(), Ok(Command::Wake)));
     assert!(matches!(transition.take(), Some(None)));
@@ -841,7 +853,7 @@ fn switch_transition_completion_before_attach_wakes_the_incoming_worker() {
 fn switch_transition_forwards_an_unfinished_switch_without_waiting() {
     let first = CanvasTransition::default();
     let next = CanvasTransition::default();
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = ctk_loop::channel(test_waker());
     next.listen(commands);
     let old_parent = Arc::new(ParentReleased::default());
     let next_parent = Arc::new(ParentReleased::default());
@@ -1912,6 +1924,7 @@ impl QuietWorker {
         let (woke_tx, woke_rx) = mpsc::channel();
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let mut worker = RenderWorker::new_with_host(
+            &ctk_loop::ThreadLoopHost,
             platform,
             QuietParent(presented_tx, pause_before_sleep.clone(), epoch == 0),
             None,

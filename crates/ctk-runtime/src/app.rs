@@ -1,32 +1,32 @@
-use crate::compositor::spawn_compositor_thread;
+use crate::compositor::start_compositor_loop;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    GpuBackendFactory, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
+    GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
 };
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
 use crate::state::{
     ActionSink, CompMsg, CompSender, PopupFrameSample, SharedState, ShellCmd, ShellLayout,
-    ShellUiSender, UiMsg, WindowFrameSample,
+    ShellUiSender, UiMsg, UiSender, WindowFrameSample,
 };
-use crate::ui::{CtkApp, spawn_ui_thread};
+use crate::ui::{CtkApp, start_ui_loop};
 use ctk_scene::CursorIcon;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub struct CtkAppHost<App: CtkApp> {
     pub shared: Arc<SharedState<App::Snapshot>>,
     pub comp_tx: CompSender,
-    pub ui_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
+    pub ui_tx: UiSender<App::Snapshot, App::Query>,
     pub shell: Arc<dyn ShellHandle>,
     pub services: Arc<dyn PlatformServices>,
+    pub loop_host: Arc<dyn LoopHost>,
     pub initial_scale: f64,
     content_bind_tx: Option<mpsc::Sender<Arc<dyn ContentEventSink>>>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
-    ui_thread: Option<JoinHandle<()>>,
-    comp_thread: Option<JoinHandle<()>>,
+    ui_thread: Option<Box<dyn ShellJoin>>,
+    comp_thread: Option<Box<dyn ShellJoin>>,
     shell_join: Option<Box<dyn ShellJoin>>,
     closed: bool,
 }
@@ -43,7 +43,9 @@ impl<App: CtkApp> CtkAppHost<App> {
         platform: Box<dyn RuntimePlatform<E>>,
     ) -> Result<(Self, E), String> {
         let clock = platform.clock();
+        let loop_host = platform.loop_host();
         let comp_waker = platform.create_loop_waker()?;
+        let ui_waker = platform.create_loop_waker()?;
         let a11y_factory = platform.accessibility_factory();
         let shared = Arc::new(SharedState::with_clocks(clock, ui_clock));
         shared.shell.layout.store(Arc::new(ShellLayout {
@@ -53,13 +55,14 @@ impl<App: CtkApp> CtkAppHost<App> {
 
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp_tx, comp_waker.clone());
-        let (ui_tx, ui_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = crate::state::channel(ui_waker);
         let shell_ui_tx = ShellUiSender::from_ui_tx(ui_tx.clone());
 
         let (shell_ready, content_bind_tx, shell_join) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
-        let ui_thread = spawn_ui_thread(
+        let ui_thread = start_ui_loop(
+            loop_host.as_ref(),
             app,
             shared.clone(),
             ui_tx.clone(),
@@ -69,8 +72,9 @@ impl<App: CtkApp> CtkAppHost<App> {
             action_sink,
             shell_ready.shell.clone(),
             shell_ready.services.clone(),
-        );
-        let comp_thread = spawn_compositor_thread::<App>(
+        )?;
+        let comp_thread = start_compositor_loop::<App>(
+            loop_host.as_ref(),
             shell_ready.compositor,
             gpu_factory.clone(),
             thread_cpu_ms,
@@ -78,7 +82,7 @@ impl<App: CtkApp> CtkAppHost<App> {
             shared.clone(),
             ui_tx.clone(),
             comp_rx,
-        );
+        )?;
 
         Ok((
             Self {
@@ -87,6 +91,7 @@ impl<App: CtkApp> CtkAppHost<App> {
                 ui_tx,
                 shell: shell_ready.shell,
                 services: shell_ready.services,
+                loop_host,
                 initial_scale: shell_ready.initial_scale,
                 content_bind_tx: Some(content_bind_tx),
                 gpu_factory,
@@ -223,10 +228,10 @@ impl<App: CtkApp> CtkAppHost<App> {
         self.closed = true;
         self.signal_shutdown();
         if let Some(t) = self.ui_thread.take() {
-            let _ = t.join();
+            t.join();
         }
         if let Some(t) = self.comp_thread.take() {
-            let _ = t.join();
+            t.join();
         }
         self.shell.send(ShellCmd::CloseWindow);
         self.shell.stop();

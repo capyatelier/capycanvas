@@ -37,6 +37,7 @@ layer-ui = { path = "../../crates/layer-ui" }
 layer-workspace = { path = "../../crates/layer-workspace", features = ["native"] }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
 layer-linux-common = { path = "../../crates/layer-linux-common" }
+ctk-loop = { path = "../../crates/ctk-loop" }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_22"] }
 pango = { version = "0.22", features = ["v1_56"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }

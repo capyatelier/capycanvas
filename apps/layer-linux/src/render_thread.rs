@@ -100,6 +100,7 @@ pub(crate) fn new(
     };
     let wake = GtkWake::new(area);
     let worker = RenderWorker::new_with_host(
+        &ctk_loop::ThreadLoopHost,
         layer_linux_common::canvas::platform(),
         parent,
         Some(Box::new(lease)),
