@@ -305,16 +305,12 @@ impl<T> HitRegistry<T> {
             .zip(self.targets.iter())
             .rev()
             .find_map(|(((r, &cursor), &is_vp), t)| {
-                let (rect, delta_y) = if !is_vp
-                    && let Some(sid) = r.scroll_id
-                    && let Some(off) = scrolls.iter().find(|s| s.scroll_id == sid)
-                {
-                    if !off.viewport_rect.contains(point) {
-                        return None;
-                    }
-                    (r.rect.translate(0.0, off.delta_y), off.delta_y)
-                } else {
-                    (r.rect, 0.0)
+                let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, off.delta_y))
+                    .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, 0.0))));
+                let (rect, delta_y) = match offset.flatten() {
+                    Some((viewport, _)) if !viewport.contains(point) => return None,
+                    Some((_, delta_y)) => (r.rect.translate(0.0, delta_y), delta_y),
+                    None => (r.rect, 0.0),
                 };
                 r.contains_at(rect, point)
                     .then(|| map(r.id, t, rect, cursor, delta_y))?

@@ -348,8 +348,10 @@ mod tests {
         fn click(&mut self, item: D, target: FormTarget) -> Vec<UiAction> {
             let find = |host: &WorkspaceHost| {
                 let layout = host.latest_layout();
-                layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
-                    (*part == OverlayPart::Form(FormPart { item, target })).then_some(*rect)).flatten())
+                let part = OverlayPart::Form(FormPart { item, target });
+                layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |p| (*p == part).then_some(*rect)).flatten())
+                    .filter(|rect| layout.hits.hit_test_owned_scrolled([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], &[])
+                        .is_some_and(|(_, _, hit, _)| layout.parts.with_overlay(*hit, |p| *p == part) == Some(true)))
             };
             for _ in 0..40 {
                 if find(&self.host).is_some() { break; }

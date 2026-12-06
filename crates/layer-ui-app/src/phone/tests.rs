@@ -332,6 +332,8 @@ fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
         let probe = |y: f32| crate::targets::hit_probe(phone.host.latest_layout(), &[[viewport[0] * 0.5, y]], &[]).remove(0).unwrap_or_default();
         assert!(probe(viewport[1] * 0.5).contains("Form("), "{viewport:?}: the tool picker page mounts: {}", probe(viewport[1] * 0.5));
         assert!(!probe(20.).contains("Form("), "{viewport:?}: the page keeps out of the status bar: {}", probe(20.));
+        assert!(!probe(viewport[1] - 12.).contains("Form("), "{viewport:?}: the list stops at the home indicator: {}", probe(viewport[1] - 12.));
+        assert!(phone.tap([viewport[0] * 0.5, viewport[1] - 12.]).is_empty(), "{viewport:?}: a tap on the home indicator picks nothing");
     }
 }
 
