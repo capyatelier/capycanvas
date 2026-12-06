@@ -71,6 +71,10 @@ impl Component for CapyComponent {
     fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
         workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
     }
+    fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
+        let layout = ctx.layout();
+        layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
+    }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
         use ctk::GestureOffers as G;
         use crate::panels::PanelPart as P;
@@ -82,7 +86,7 @@ impl Component for CapyComponent {
         if let Some(part) = layout.parts.workspace(*hit) {
             return match part {
                 W::CollapsedColumnIcon { .. } => Some(G::TAP | G::HOLD_DRAG),
-                W::CollapsedColumnBody { .. } if ctk::allows_long_press(ev.source) => Some(G::TAP | G::HOLD),
+                W::CollapsedColumnBody { .. } if ctk::allows_long_press(ev.source) => Some(G::TAP),
                 W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => Some(G::DRAG),
                 _ => None,
             };
@@ -190,6 +194,42 @@ impl Component for CapyComponent {
         let hit_target = hit.map(|h| h.target);
         let down_hit = matches!(input, I::Pointer(ev, _) if ev.phase == PointerPhase::Down)
             .then_some(hit_target).flatten();
+        let context = match &input {
+            I::SecondaryClick(ev) => Some((ev.pos, false)),
+            I::LongPress(ev) => Some((ev.pos, true)),
+            _ => None,
+        };
+        let opener = if let Self::Bubble(b) = self { Some(bubbles::menu_opener(b.id)) } else { None };
+        let update = self.handle_input(ctx, hit_target, down_hit, hit_rect, input);
+        match (context, hit_target) {
+            (Some((pos, long_press)), Some(hit)) if !update.consumed => crate::popup::open_context_menu(ctx, hit, hit_rect, Some(pos), long_press, opener)
+                .unwrap_or(update),
+            _ => update,
+        }
+    }
+
+    fn accessibility_action(
+        &mut self, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
+    ) -> Option<Update<AppIntent>> {
+        match self {
+            Self::Header(_) => header::accessibility_action(ctx, req),
+            Self::CollapsedColumn(id, _) => a11y::panels::action_collapsed_column(*id, ctx, req),
+            component @ (Self::Group(..) | Self::Drawer(..)) => a11y::panels::action_dock_surface(component.key(), ctx, req),
+            Self::Bubble(b) => bubbles::accessibility_action(b.id, ctx, req),
+            Self::Canvas => a11y::canvas::action(ctx, req),
+            Self::Popups => a11y::popups::action(ctx, req),
+            Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
+            _ => None,
+        }
+    }
+}
+
+impl CapyComponent {
+    fn handle_input(
+        &mut self, ctx: &mut CapyEventCtx<'_>, hit_target: Option<LocalHit>, down_hit: Option<LocalHit>,
+        hit_rect: Rect, input: ComponentInput<'_, LocalHit, ComponentKey>,
+    ) -> Update<AppIntent> {
+        use ComponentInput as I;
         match (self, input) {
             (Self::Header(h), I::Pointer(ev, inter)) => {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
@@ -200,19 +240,6 @@ impl Component for CapyComponent {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
                 }).unwrap_or_else(Update::ignored)
             }
-            (Self::Workspace, I::SecondaryClick(ctk::SecondaryClickEvent { pos, .. }) | I::LongPress(ctk::LongPressEvent { pos, .. })) => {
-                use crate::popup::{AppPopupKey, MenuSource};
-                use workspace::WorkspacePart as P;
-                let Some(hit) = hit_target else { return Update::ignored() };
-                let (column, panel, opener) = match ctx.parts().workspace(hit) {
-                    Some(P::CollapsedColumnBody { column, .. } | P::CollapsedColumnGrip { column, .. }) => (column, None, None),
-                    Some(P::CollapsedColumnIcon { column, group, panel }) => (column, Some(panel), Some(a11y::column_icon_node_id(column, group, panel))),
-                    _ => return Update::ignored(),
-                };
-                let Some(snap) = ctx.layout().snapshot.as_ref() else { return Update::ignored() };
-                let key = AppPopupKey::CollapsedColumn { workspace: snap.layout.workspace_id.clone(), column, panel };
-                Update::intent(MenuSource::Published(key).open(Rect::new(pos[0], pos[1], 1.0, 1.0), Some((hit.mount, opener))))
-            }
             (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
             }
@@ -222,9 +249,6 @@ impl Component for CapyComponent {
             (Self::Bubble(_), I::ContactGesture(gesture)) => {
                 let (layout, viewport) = (ctx.layout_arc(), ctx.layout().viewport);
                 BubblesController::handle_gesture_in(ctx.state_mut(), &layout, gesture, hit_target, viewport)
-            }
-            (Self::Bubble(b), I::SecondaryClick(ctk::SecondaryClickEvent { pos, .. }) | I::LongPress(ctk::LongPressEvent { pos, .. })) => {
-                hit_target.map_or_else(Update::ignored, |hit| bubbles::open_menu(b.id, hit, pos))
             }
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
@@ -290,21 +314,6 @@ impl Component for CapyComponent {
                 }
             }
             _ => Update::ignored(),
-        }
-    }
-
-    fn accessibility_action(
-        &mut self, ctx: &mut CapyEventCtx<'_>, req: &ActionRequest,
-    ) -> Option<Update<AppIntent>> {
-        match self {
-            Self::Header(_) => header::accessibility_action(ctx, req),
-            Self::CollapsedColumn(id, _) => a11y::panels::action_collapsed_column(*id, ctx, req),
-            component @ (Self::Group(..) | Self::Drawer(..)) => a11y::panels::action_dock_surface(component.key(), ctx, req),
-            Self::Bubble(b) => bubbles::accessibility_action(b.id, ctx, req),
-            Self::Canvas => a11y::canvas::action(ctx, req),
-            Self::Popups => a11y::popups::action(ctx, req),
-            Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
-            _ => None,
         }
     }
 }

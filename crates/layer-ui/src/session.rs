@@ -854,40 +854,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed(regions::SETTINGS, false)
     }
     pub fn context_menu(&self, target: ContextTarget) -> Result<ContextMenu, String> {
-        let mut menu = match target {
+        let scope = crate::customization::MenuScope {
+            header_editing: self.state.customization.header_editing, managed: self.managed_workspace.is_some(),
+            settings: &self.state.settings, platform: self.state.platform, localization: self.localization(),
+        };
+        self.state.workspace.context_menu(target, scope, |target| Some(match target {
             ContextTarget::ToolVariants { anchor } => self.tool_variants_menu(anchor),
             ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel => self.color_menu_context().menu(target, self.localization()),
             ContextTarget::Bubble { id } => self.bubble_menu(id),
             ContextTarget::BubblePalettes { id } => self.bubble_palette_menu(id),
-            ContextTarget::ZenMode => self.state.workspace.layout.header.capy_context_menu(self.state.workspace.zen_mode, self.localization()),
-            ContextTarget::Header { id } => self
-                .state
-                .workspace
-                .layout
-                .header
-                .projected_for(self.state.platform)
-                .context_menu_localized(id, self.state.customization.header_editing, self.localization()),
-            _ => self
-                .state
-                .workspace
-                .layout
-                .context_menu_localized_on(target, self.state.platform, self.localization()),
-        }?;
-        if !self.state.customization.header_editing {
-            let anchor=match target {
-                ContextTarget::Tile {panel,tile}=>Some(DrawerAnchor::Tile {panel,tile}),
-                ContextTarget::Header {id:Some(id)}=>Some(DrawerAnchor::Header {id}), _=>None,
-            };
-            if let Some(variants)=anchor.filter(|a| !self.state.workspace.layout.anchor_control(*a).is_some_and(ToolbarControl::opens_menu))
-                .and_then(|a|self.tool_variants_menu(a).ok()) {
-                menu.title=variants.title;
-                menu.sections.splice(0..0,variants.sections);
-            }
-        }
-        if self.managed_workspace.is_some() {
-            menu.bind_managed_workspace(target, &self.state.workspace.layout, self.localization());
-        }
-        Ok(menu.with_shortcuts_localized(&self.state.settings, self.state.platform, self.localization()))
+            _ => return None,
+        }))
     }
     pub fn workspace_menu(&self) -> ContextMenu {
         let command = |id: CommandId| {

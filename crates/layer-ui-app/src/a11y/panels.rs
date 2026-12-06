@@ -93,7 +93,7 @@ pub(crate) fn action_panel(
             match req.action {
                 Action::Click => ctx.activate_panel_hit(hit),
                 Action::Expand if menu => ctx.activate_panel_hit(hit),
-                Action::ShowContextMenu if !menu => ctx.show_panel_context_hit(hit, req.target_node),
+                Action::ShowContextMenu if !menu => ctx.show_context_hit(hit, req.target_node),
                 _ => None,
             }
         },
@@ -111,7 +111,7 @@ pub(crate) fn action_panel(
                         crate::panels::PanelPartKey::Action(crate::panels::layers::mask_action_key(document, id))
                     } else { crate::panels::PanelPartKey::LayerRow { document, layer: id } };
                     let hit = ctx.parts().panel_hit(mount, &key)?;
-                    ctx.show_panel_context_hit(hit, req.target_node)
+                    ctx.show_context_hit(hit, req.target_node)
                 }
                 (K::Row, Action::ScrollIntoView) => {
                     let layout = ctx.layout();

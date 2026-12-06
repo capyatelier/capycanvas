@@ -107,10 +107,8 @@ pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, so
     BubbleInteraction::gesture_offers(bubble_down(layout, hit)?.presented, source)
 }
 
-pub(crate) fn open_menu(id: u32, hit: LocalHit, pos: [f32; 2]) -> Update<AppIntent> {
-    let opener = Some((hit.mount, Some(BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE).root)));
-    Update::intent(crate::popup::MenuSource::Published(crate::popup::AppPopupKey::Bubble { id })
-        .open(ctk_scene::Rect::new(pos[0], pos[1], 1.0, 1.0), opener))
+pub(crate) fn menu_opener(id: u32) -> accesskit::NodeId {
+    BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE).root
 }
 
 pub(crate) fn card_panel(card: &BubbleCard) -> Panel {
@@ -958,7 +956,8 @@ mod tests {
     }
 
     fn bubble_menu_open(host: &WorkspaceHost, id: u32) -> bool {
-        matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::Bubble { id: open }, .. }) if *open == id)
+        matches!(host.active_menu_popup().map(|m| &m.kind), Some(ctk::PopupKind::Menu {
+            menu: crate::popup::AppPopupKey::Context { target: layer_ui::ContextTarget::Bubble { id: open }, .. }, .. }) if *open == id)
     }
 
     fn bubble_drag(actions: &[UiAction], id: u32) -> Vec<ContactPhase> {

@@ -607,6 +607,69 @@ fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
 }
 
 #[test]
+fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
+    use layer_ui::{ContextTarget, MenuAnchor};
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let viewport = [1440.0, 900.0];
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let target = ContextTarget::Panel { panel: Panel::Palettes };
+    assert_eq!((target.presentation().has_arrow, target.presentation().anchor), (true, MenuAnchor::Contact));
+    let expected = session.context_menu(target).unwrap();
+    let tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).unwrap();
+    let point = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+    let opened = |host: &WorkspaceHost| {
+        let popup = host.active_menu_popup().expect("tab menu");
+        assert!(matches!(&popup.kind, ctk::PopupKind::Menu { title, .. } if *title == expected.title));
+        assert!(popup.items.iter().map(|i| (&i.label, &i.action)).eq(expected.sections.iter().flatten().map(|i| (&i.label, &i.action))));
+        assert_eq!(popup.anchor_rect, ctk::overlay::pointer_anchor(point));
+        let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
+        assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Popover { outline, .. } if outline.pointer.is_some())));
+    };
+    assert!(host.secondary_click(point, 1).popup_changed);
+    opened(&host);
+    assert!(host.close_menu_popup());
+
+    assert!(host.touch_event(7, ContactPhase::Down, point, viewport, 10).consumed);
+    let due = host.next_timer_ns().expect("touch hold on the tab");
+    assert!(host.tick_timers(due).popup_changed);
+    opened(&host);
+    assert!(host.touch_event(7, ContactPhase::Up, point, viewport, due + 1).ui_actions().next().is_none());
+    let item = host.active_menu_popup().unwrap().items.iter()
+        .find(|i| i.is_interactive() && i.submenu.is_empty() && i.action.is_some()).expect("an action item").clone();
+    let clicked = host.popup_pointer_click(host.menu_row_center(item.rect));
+    assert!(clicked.ui_actions().any(|a| Some(a) == item.action.as_ref()));
+    assert!(host.active_menu_popup().is_none());
+}
+
+#[test]
+fn holding_a_panel_tab_or_grip_opens_its_menu_and_dragging_on_closes_it_and_moves_the_panel() {
+    let viewport = [1440.0, 900.0];
+    for query in [TargetQuery::Tab(Panel::Palettes), TargetQuery::GroupGrip(Panel::Palettes)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+        host.build_scene(viewport, 1.0, Some(true), 0);
+        let rect = host.target_rect(query).unwrap();
+        let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        assert!(host.touch_event(7, ContactPhase::Down, point, viewport, 10).consumed);
+        let due = host.next_timer_ns().expect("touch hold on the target");
+        assert!(host.tick_timers(due).popup_changed);
+        assert!(host.active_menu_popup().is_some(), "holding {query:?} opens its menu");
+        let to = [point[0] + 80., point[1] + 60.];
+        let moved: Vec<_> = host.touch_event(7, ContactPhase::Move, to, viewport, due + 1_000_000).into_ui_actions().collect();
+        assert!(host.active_menu_popup().is_none(), "dragging after the hold closes the menu of {query:?}");
+        let released: Vec<_> = host.touch_event(7, ContactPhase::Up, to, viewport, due + 2_000_000).into_ui_actions().collect();
+        let phases: Vec<_> = moved.iter().chain(&released).filter_map(|action| match action {
+            UiAction::DragWorkspace { phase, .. } => Some(*phase),
+            _ => None,
+        }).collect();
+        assert_eq!(phases, [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up], "and the drag of {query:?} carries on: {moved:?}");
+    }
+}
+
+#[test]
 fn collapsed_column_drawer_opens_with_animation_and_settles() {
     let mut session = test_session();
     let layers_group = collapse_layers_column(&mut session);

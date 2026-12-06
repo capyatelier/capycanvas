@@ -295,11 +295,13 @@ impl<'a> CapyEventCtx<'a> {
         self.activate_panel_part(hit.mount, &part, rect)
     }
 
-    pub(crate) fn show_panel_context_hit(&mut self, hit: LocalHit, opener: NodeId) -> Option<ctk::Update<AppIntent>> {
+    pub(crate) fn show_context_hit(&mut self, hit: LocalHit, opener: NodeId) -> Option<ctk::Update<AppIntent>> {
         let anchor = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
-        let (_, part) = self.parts().panel(hit)?;
-        let update = self.with_panel(hit.mount, |v, ctx| v.event(crate::panels::PanelEvent::ContextMenu { part: &part, anchor, opener, ctx }));
-        update.consumed.then_some(update)
+        if let Some((_, part)) = self.parts().panel(hit) {
+            let update = self.with_panel(hit.mount, |v, ctx| v.event(crate::panels::PanelEvent::ContextMenu { part: &part, anchor, opener, ctx }));
+            if update.consumed { return Some(update); }
+        }
+        crate::popup::open_context_menu(self, hit, anchor, None, false, Some(opener))
     }
 
     pub(crate) fn activate_panel_part(&mut self, mount: MountId, part: &PanelPart, rect: Rect) -> Option<ctk::Update<AppIntent>> {
@@ -892,7 +894,7 @@ impl WorkspaceHost {
             let layout = self.presented_input_layout();
             let mut ctx = CapyEventCtx::with_layout(&mut self.state, layout, &self.scroll_offsets, Some(entry.node), now_ns);
             let hit = LocalHit::probe(entry.mount, entry.part_key);
-            let update = if context_menu { ctx.show_panel_context_hit(hit, entry.node) } else { ctx.activate_panel_hit(hit) };
+            let update = if context_menu { ctx.show_context_hit(hit, entry.node) } else { ctx.activate_panel_hit(hit) };
             if let Some(update) = update {
                 let mut win = WindowOutcome::default();
                 self.state.apply_update(&mut self.components, update, &mut win);

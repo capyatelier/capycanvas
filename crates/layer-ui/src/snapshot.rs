@@ -169,7 +169,7 @@ pub struct UiSnapshot {
     pub bubbles: Arc<[BubblePresentation]>,
     pub bubble_placements: Arc<[BubblePlacement]>,
     pub faded_bubbles: Arc<[u32]>,
-    pub bubble_menus: Arc<[(u32, crate::ContextMenu)]>,
+    bubble_menus: Arc<[(u32, crate::ContextMenu)]>,
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
@@ -189,7 +189,7 @@ pub struct UiSnapshot {
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
-    pub header_menus: Arc<[(u32, crate::ContextMenu)]>,
+    tool_menus: Arc<[(crate::DrawerAnchor, crate::ContextMenu)]>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
 }
@@ -261,20 +261,30 @@ impl UiSnapshot {
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
-    pub fn workspace_layout_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
-        let (layout, settings) = (&self.layout.workspace.layout, &self.settings);
-        let mut menu = layout.context_menu_localized_on(target, settings.platform, &settings.localization).ok()?;
-        if self.layout.workspace_id.is_some() { menu.bind_managed_workspace(target, layout, &settings.localization); }
-        Some(menu.with_shortcuts_localized(&settings.settings, settings.platform, &settings.localization))
-    }
-
-    pub fn color_panel_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
+    pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
+        use crate::ContextTarget as T;
         let settings = &self.settings;
-        let menu = self.color_menu_context?.menu(target, &settings.localization).ok()?;
-        Some(menu.with_shortcuts_localized(&settings.settings, settings.platform, &settings.localization))
+        let scope = crate::customization::MenuScope {
+            header_editing: self.customization.header_editing, managed: self.layout.workspace_id.is_some(),
+            settings: &settings.settings, platform: settings.platform, localization: &settings.localization,
+        };
+        let unavailable = || Err(String::new());
+        self.layout.workspace.context_menu(target, scope, |target| match target {
+            T::ToolVariants { anchor } => Some(self.tool_menus.iter().find(|(key, _)| *key == anchor).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
+            T::ColorSlot { .. } | T::ColorWheel => Some(self.color_menu_context.map_or_else(unavailable, |context| context.menu(target, &settings.localization))),
+            T::Bubble { id } => Some(self.bubble_menus.iter().find(|(bubble, _)| *bubble == id).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
+            T::BubblePalettes { .. } => Some(unavailable()),
+            _ => None,
+        }).ok()
     }
 
-    pub fn color_menu_changed(&self, previous: &Self) -> bool {
+    pub fn context_menu_changed(&self, previous: &Self) -> bool {
+        !Arc::ptr_eq(&self.layout, &previous.layout) || !Arc::ptr_eq(&self.customization, &previous.customization)
+            || !Arc::ptr_eq(&self.tool_menus, &previous.tool_menus) || !Arc::ptr_eq(&self.bubble_menus, &previous.bubble_menus)
+            || self.color_menu_changed(previous)
+    }
+
+    pub(crate) fn color_menu_changed(&self, previous: &Self) -> bool {
         self.color_menu_context != previous.color_menu_context || !Arc::ptr_eq(&self.settings, &previous.settings) && {
             let (now, old) = (&self.settings, &previous.settings);
             now.platform != old.platform || !Arc::ptr_eq(&now.localization, &old.localization)
@@ -440,7 +450,7 @@ impl UiSnapshot {
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
             drawing_selector_menu: None,
-            header_menus: Arc::from([]),
+            tool_menus: Arc::from([]),
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -645,7 +655,7 @@ impl UiSnapshot {
             workspace_switcher_menu: self.workspace_switcher_menu.clone(),
             workspace_switcher_options: self.workspace_switcher_options.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
-            header_menus: self.header_menus.clone(),
+            tool_menus: self.tool_menus.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
@@ -707,7 +717,7 @@ impl UiSnapshot {
         }
         if (mask & (regions::BUBBLES | regions::LAYOUT | regions::BRUSH | regions::DOCUMENT | regions::SETTINGS)) != 0 && (has_bubbles || !self.bubble_menus.is_empty()) {
             let menus: Vec<_> = session.state().workspace.layout.bubbles.bubbles.iter()
-                .filter_map(|bubble| session.context_menu(crate::ContextTarget::Bubble { id: bubble.id }).ok().map(|menu| (bubble.id, menu))).collect();
+                .filter_map(|bubble| session.bubble_menu(bubble.id).ok().map(|menu| (bubble.id, menu))).collect();
             if *self.bubble_menus != *menus { next.bubble_menus = menus.into(); }
         }
         next.proof_mode = session.proof_panel_mode();
@@ -753,10 +763,11 @@ impl UiSnapshot {
         }
         if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();
-            next.header_menus = next.header_items.iter().filter(|item| item.menu).filter_map(|item|
-                session.context_menu(crate::ContextTarget::ToolVariants { anchor: crate::DrawerAnchor::Header { id: item.id } })
-                    .ok().map(|menu| (item.id, menu))
-            ).collect::<Vec<_>>().into();
+            let layout = &session.state().workspace.layout;
+            let anchors = layout.header.entries().map(|entry| crate::DrawerAnchor::Header { id: entry.id })
+                .chain(layout.panels.iter().flat_map(|panel| panel.tiles().iter().map(|tile| crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id })));
+            next.tool_menus = anchors.filter(|anchor| layout.anchor_control(*anchor).is_some_and(|control| control.opens_menu() || control.has_variants()))
+                .filter_map(|anchor| session.tool_variants_menu(anchor).ok().map(|menu| (anchor, menu))).collect::<Vec<_>>().into();
         }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)

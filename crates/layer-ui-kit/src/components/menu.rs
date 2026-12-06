@@ -20,3 +20,10 @@ pub fn menu_sections<A>(
     };
     sections.iter().map(|section| section.iter().map(row).collect()).collect()
 }
+
+pub fn menu_anchor(presentation: layer_ui::MenuPresentation, widget: ctk_scene::Rect, contact: Option<[f32; 2]>) -> ctk_scene::Rect {
+    match (presentation.anchor, contact) {
+        (layer_ui::MenuAnchor::Contact, Some(point)) => ctk::overlay::pointer_anchor(point),
+        _ => widget,
+    }
+}

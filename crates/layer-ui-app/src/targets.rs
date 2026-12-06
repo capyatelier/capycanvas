@@ -6,7 +6,7 @@ use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, Scrol
 use ctk_scene::Rect;
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui::{
-    ApplicationMenu, Axis, ColorAction, DrawerAnchor, HeaderItem, Localizer, MessageId,
+    ApplicationMenu, Axis, ColorAction, ContextTarget, DrawerAnchor, HeaderItem, Localizer, MessageId,
     Panel, UiAction,
 };
 
@@ -115,6 +115,29 @@ impl ScenePartTables {
             Part::Panel(_, PanelPart::TileGrip { group, panel, tx }) => Some(WorkspacePart::GroupGrip { group: *group, panel: *panel, transform_id: *tx }),
             _ => None,
         }
+    }
+    pub(crate) fn context_target(&self, hit: LocalHit, snap: &layer_ui::UiSnapshot) -> Option<(ContextTarget, bool)> {
+        use {ContextTarget as C, PanelPart as P, WorkspacePart as W};
+        let body = |panel: Panel| if panel.kind() == layer_ui::PanelKind::Tiles { C::Ribbon { panel } } else { C::Panel { panel } };
+        let entry = |item: fn(&HeaderItem) -> bool| snap.layout.workspace.layout.header.entries().find(|e| item(&e.item)).map(|e| e.id);
+        Some(match self.resolve(hit)? {
+            Part::Workspace(W::CollapsedColumnBody { column, .. }) => (C::Column { column }, true),
+            Part::Workspace(W::CollapsedColumnGrip { column, .. }) => (C::Column { column }, false),
+            Part::Workspace(W::PanelTab { panel, .. }) => (C::Panel { panel }, true),
+            Part::Workspace(W::CollapsedColumnIcon { panel, .. }) => (C::Panel { panel }, true),
+            Part::Workspace(W::GroupGrip { group, .. } | W::TabStripDrag { group }) => (C::Group { group }, true),
+            Part::Panel(_, P::TileGrip { group, .. }) => (C::Group { group: *group }, true),
+            Part::Workspace(W::GroupBody { panel, .. }) | Part::Panel(panel, P::ScrollArea { .. }) => (body(panel), true),
+            Part::Header(HeaderPart::Item { id, .. }) => (C::Header { id: Some(*id) }, true),
+            Part::Header(HeaderPart::MenuButton(_)) => (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::Menu | HeaderItem::MenuLabels))?) }, false),
+            Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabCompact { .. }) =>
+                (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::DocumentTitle))?) }, false),
+            Part::Header(HeaderPart::ZenButton) => (C::ZenMode, true),
+            Part::Bubble(part) => (C::Bubble { id: part.id() }, true),
+            Part::Panel(panel, P::ToolbarTile { tile_id, .. }) => (C::Tile { panel, tile: *tile_id }, true),
+            Part::Panel(panel, P::Slider { id: SliderId::ToolbarSize(tile) | SliderId::ToolbarStrength(tile), .. }) => (C::Tile { panel, tile: *tile }, false),
+            _ => return None,
+        })
     }
     pub(crate) fn contains(&self, hit: LocalHit) -> bool { self.resolve(hit).is_some() }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {

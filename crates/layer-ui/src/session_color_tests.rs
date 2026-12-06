@@ -1138,7 +1138,7 @@ fn published_color_menu_reuses_its_inputs_and_updates_after_a_completed_wheel_co
     let slot = ContextTarget::ColorSlot { slot: ColorSlot::Foreground };
     let wheel = ContextTarget::ColorWheel;
     for target in [slot, ContextTarget::ColorSlot { slot: ColorSlot::Background }, wheel] {
-        assert_eq!(published.color_panel_menu(target).unwrap(), s.context_menu(target).unwrap());
+        assert_eq!(published.context_menu(target).unwrap(), s.context_menu(target).unwrap());
     }
     let theme = s.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
     let restyled = published.publish_session(&mut s, theme, 1);
@@ -1149,7 +1149,7 @@ fn published_color_menu_reuses_its_inputs_and_updates_after_a_completed_wheel_co
     s.state.settings.shortcuts.insert("color.swap".into(), vec![key.clone()]);
     published = camera.publish_session(&mut s, UiChange { regions: regions::SETTINGS, ..Default::default() }, 3);
     assert!(published.color_menu_changed(&camera));
-    let updated = published.color_panel_menu(slot).unwrap();
+    let updated = published.context_menu(slot).unwrap();
     assert_eq!(updated, s.context_menu(slot).unwrap());
     assert_eq!(updated.sections[0][2].bindings, vec![key.native_binding(Platform::Gtk)]);
 
@@ -1158,12 +1158,12 @@ fn published_color_menu_reuses_its_inputs_and_updates_after_a_completed_wheel_co
         part: ColorWheelPart::Field, point: [140., 70.], size: 200.,
     } }).unwrap();
     let moved = published.publish_session(&mut s, move_change, 4);
-    assert!(!moved.color_panel_menu(wheel).unwrap().sections[0][0].enabled);
+    assert!(!moved.context_menu(wheel).unwrap().sections[0][0].enabled);
     let released = s.dispatch(UiAction::ColorContact { phase: ContactPhase::Up }).unwrap();
     assert_ne!(released.regions & regions::BRUSH, 0);
     let up = moved.publish_session(&mut s, released, 5);
     assert!(up.color_menu_changed(&moved));
-    let history = up.color_panel_menu(wheel).unwrap();
+    let history = up.context_menu(wheel).unwrap();
     assert_eq!(history, s.context_menu(wheel).unwrap());
     assert!(history.sections[0][0].enabled && !history.sections[0][1].enabled);
 }

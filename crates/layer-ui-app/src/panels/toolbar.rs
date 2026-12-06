@@ -34,7 +34,6 @@ fn brush_slider_id(tile: BrushSliderTile) -> SliderId {
 }
 
 pub struct ToolbarPanel {
-    panel: Panel,
     pub(crate) sliders: AppSliderGroup,
     controls: NumericPanelControls,
     tiles: ToolbarInteraction,
@@ -55,7 +54,6 @@ impl ToolbarPanel {
             )
         });
         Self {
-            panel,
             sliders,
             controls: NumericPanelControls::new(panel, secondary),
             tiles: ToolbarInteraction { brush_slider: BrushSliderState::new(), preview_serial: 0, extra_rev: 0 },
@@ -156,12 +154,10 @@ impl PanelModule for ToolbarPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        let (panel, tiles) = (self.panel, &mut self.tiles);
+        let tiles = &mut self.tiles;
         self.controls.dispatch(&mut self.sliders, None, event, |sliders, event| match event {
             PanelEvent::Pointer { event, part: Some(PanelPart::ToolbarTile { control, .. }), .. } if event.phase == PointerPhase::Down => {
-                let mut update = if control.slider().is_some() {
-                    Update::consumed().with_capture().with_long_press()
-                } else { Update::ignored() };
+                let mut update = if control.slider().is_some() { Update::consumed().with_capture() } else { Update::ignored() };
                 if tiles.brush_slider.dismiss_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
                 Some(update)
             }
@@ -172,10 +168,6 @@ impl PanelModule for ToolbarPanel {
                 if tiles.brush_slider.hide_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
                 Some(update)
             }
-            PanelEvent::SecondaryClick { event, part: Some(part), ctx, .. } => slider_context_menu(panel, ctx, part, ctk::overlay::pointer_anchor(event.pos)),
-            PanelEvent::LongPress { event, part: Some(part @ PanelPart::ToolbarTile { .. }), ctx, .. }
-                if !matches!(event.source, ctk::PointerSource::Mouse { .. }) => slider_context_menu(panel, ctx, part, ctk::overlay::pointer_anchor(event.pos)),
-            PanelEvent::ContextMenu { part, anchor, ctx, .. } => slider_context_menu(panel, ctx, part, *anchor),
             PanelEvent::Activate { part: PanelPart::ToolbarTile { tile_id, control }, .. } if control.slider().is_some() => {
                 tiles.brush_slider.open_preview(*tile_id);
                 tiles.preview_serial = tiles.preview_serial.wrapping_add(1);
@@ -259,26 +251,12 @@ impl ToolbarInteraction {
     }
 }
 
-fn slider_context_menu(panel: Panel, ctx: &PanelEventCtx<'_>, part: &PanelPart, anchor: Rect) -> Option<Update<AppIntent>> {
-    let (tile, control, node) = match part {
-        PanelPart::ToolbarTile { tile_id, control } if control.slider().is_some() =>
-            (*tile_id, *control, toolbar_tile_node_id(panel, *tile_id)),
-        PanelPart::Slider { id: id @ SliderId::ToolbarSize(tile), .. } => (*tile, ToolbarControl::BrushSizeSlider, slider_node_id(panel, id)),
-        PanelPart::Slider { id: id @ SliderId::ToolbarStrength(tile), .. } => (*tile, ToolbarControl::BrushStrengthSlider, slider_node_id(panel, id)),
-        _ => return None,
-    };
-    let snap = ctx.snapshot?;
-    snap.toolbar_tile(panel, tile, control)?;
-    let key = crate::popup::AppPopupKey::ToolbarSlider { workspace: snap.layout.workspace_id.clone(), panel, tile, control };
-    Some(Update::intent(crate::popup::MenuSource::Published(key).open(anchor, Some((ctx.panel_mount, Some(ctx.scoped_node(node)))))))
-}
-
 fn bind_toolbar_tile(ctx: &mut PanelContentContext<'_>, panel: Panel, rect: Rect, tile_id: u32, view: &TileView) {
     let node = ctx.scoped_node(toolbar_tile_node_id(panel, tile_id));
     let part = PanelPart::ToolbarTile { tile_id, control: view.choice.control };
     bind_button_target(ctx, rect, part, node, &view.choice.label, PanelButtonOptions {
         enabled: view.enabled || view.has_variants, selected: Some(view.choice.selected),
-        has_popup: view.menu, context_menu: view.choice.control.slider().is_some(), ..Default::default()
+        has_popup: view.menu, context_menu: true, ..Default::default()
     });
 }
 

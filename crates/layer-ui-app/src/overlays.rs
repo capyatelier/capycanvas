@@ -205,15 +205,7 @@ fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::Me
 }
 
 fn menu_style(theme: &layer_ui_kit::CapyTheme, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
-    use layer_ui::MenuTarget;
-    let presentation = match key {
-        Some(AppPopupKey::Application(_) | AppPopupKey::LayerBlend { .. } | AppPopupKey::WorkspaceSwitcher
-            | AppPopupKey::DrawingSelector | AppPopupKey::HeaderOverflow { .. }) => Some(MenuTarget::Button.presentation()),
-        Some(AppPopupKey::CanvasBarMenu { .. }) => Some(MenuTarget::CanvasBar.presentation()),
-        Some(AppPopupKey::ColorContext { target, .. }) => Some(target.presentation()),
-        Some(AppPopupKey::Bubble { id }) => Some(layer_ui::ContextTarget::Bubble { id: *id }.presentation()),
-        _ => None,
-    };
+    let presentation = key.and_then(AppPopupKey::menu_target).map(layer_ui::MenuTarget::presentation);
     theme.popup_menu_style(key.map(AppPopupKey::menu_class).unwrap_or_default(), presentation)
 }
 
@@ -302,13 +294,7 @@ fn menu_is_live(
     match key {
         AppPopupKey::Application(menu) => !snap.layout.workspace.zen_mode &&
             opener_live(&|p: &H| matches!(p, H::MenuButton(m) if m == menu)),
-        AppPopupKey::CollapsedColumn { workspace, column, panel } => {
-            let layout = &snap.layout.workspace.layout;
-            snap.layout.workspace_id == *workspace && !snap.layout.workspace.zen_mode && layout.is_collapsed(*column)
-                && panel.is_none_or(|p| layout.panel_group(p).and_then(|g| layout.collapsed_column_for_group(g)) == Some(*column))
-        }
-        AppPopupKey::ToolbarSlider { workspace, panel, tile, control } => snap.layout.workspace_id == *workspace
-            && !snap.layout.workspace.zen_mode && snap.toolbar_tile(*panel, *tile, *control).is_some(),
+        AppPopupKey::Context { workspace, target } => snap.layout.workspace_id == *workspace && snap.context_menu(*target).is_some(),
         AppPopupKey::WorkspaceSwitcher => snap.workspace_switcher_menu.is_some() &&
             opener_live(&|p: &H| matches!(p, H::WorkspaceCompact)),
         AppPopupKey::WorkspaceOptions => snap.workspace_switcher_options.is_some() &&
@@ -319,7 +305,6 @@ fn menu_is_live(
         AppPopupKey::ColorContext { context, .. } => snap.color_menu_context.is_some_and(|live| live.edit == *context)
             && same_document(),
         AppPopupKey::PanelContext(scope) => scope.is_live(snap),
-        AppPopupKey::Bubble { .. } => key.published_model(snap).is_some(),
         AppPopupKey::LayerContext { request, target } => {
             same_document()
                 && snap.document.document_file.epoch == target.document_epoch
@@ -337,7 +322,7 @@ fn menu_is_live(
                 && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
-        AppPopupKey::HeaderTool(id) => key.published_model(snap).is_some() && opener_live(&|p| matches!(p, H::Item { id: current, .. } if current == id)),
+        AppPopupKey::HeaderTool(id) => key.model(snap, None).is_some() && opener_live(&|p| matches!(p, H::Item { id: current, .. } if current == id)),
     }
 }
 

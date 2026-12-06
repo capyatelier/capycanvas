@@ -118,6 +118,7 @@ pub trait Component: Sized {
     fn directional_claim(_ctx: &Self::EventCtx<'_>, _target: &RoutedHit<Self::Target, Self::Key>, _rect: Rect,
         _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
+    fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
         contact_gestures::Policy::logical(1.)
     }
@@ -927,9 +928,12 @@ impl<C: Component> Components<C> {
                 }
             },
         );
-        if is_down && resp.long_press && resp.requests_capture() && event.gesture.is_none() && crate::allows_long_press(event.source)
+        if is_down && resp.requests_capture() && event.gesture.is_none() && crate::allows_long_press(event.source)
             && let Some(hit) = hit {
-            self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, C::gesture_policy(ctx)));
+            let context = C::holds_for_context(ctx, &hit.0.target);
+            if context || resp.long_press {
+                self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, C::gesture_policy(ctx), context));
+            }
         }
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
         let mut combined = Update::ignored();

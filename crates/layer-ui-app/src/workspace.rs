@@ -393,9 +393,7 @@ impl WorkspaceController {
                     {
                         return ui(col.expand_action());
                     }
-                    if matches!(part, P::CollapsedColumnBody { .. }) {
-                        return if ctk::allows_long_press(ev.source) { Update::consumed().with_capture().with_long_press() } else { Update::consumed() };
-                    }
+                    if matches!(part, P::CollapsedColumnBody { .. }) { return Update::consumed(); }
                     state.glass.mark_moving(GlassSurfaceId::CollapsedColumn(column));
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let Some(origin_bounds) = column_placement().map(|c| c.bounds) else { return Update::consumed() };
@@ -423,7 +421,8 @@ impl WorkspaceController {
                     Update::consumed().with_capture()
                 }
                 Some(P::DrawerBackdrop) => cust(CA::CloseExpanded),
-                Some(P::GroupBody { group, .. } | P::DrawerBody { id: crate::hit::DrawerId::Column { group, .. }, .. }) if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_))) => {
+                Some(P::GroupBody { group, .. } | P::DrawerBody { id: crate::hit::DrawerId::Column { group, .. }, .. })
+                    if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_) | ctk::GestureIntent::Hold)) => {
                     start_group_drag(state, group, DockItem::Group { group }).map_or_else(Update::consumed, |intent| Update::intent(intent).with_capture())
                 }
                 Some(P::GroupBody { .. } | P::DrawerBody { .. }) => Update::consumed(),

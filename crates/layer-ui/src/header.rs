@@ -814,7 +814,7 @@ impl UiSnapshot {
                 I::Clock | I::Battery | I::Space => ContextMenuItem::submenu(&label, Vec::new()),
                 I::Capy | I::Settings | I::Fullscreen => ContextMenuItem::command(label, entry.item.activation(*id)?),
                 I::Tool { .. } if view.is_some_and(|v| v.menu) =>
-                    ContextMenuItem::submenu(&label, self.header_menus.iter().find(|(key, _)| key == id)?.1.sections.clone()),
+                    ContextMenuItem::submenu(&label, self.context_menu(crate::ContextTarget::ToolVariants { anchor: crate::DrawerAnchor::Header { id: *id } })?.sections),
                 I::DocumentTitle => ContextMenuItem::submenu(&label, self.drawing_selector_menu.as_deref()?.sections.clone()),
                 I::Tool { .. } => {
                     let mut item = ContextMenuItem::command(label, entry.item.activation(*id)?);

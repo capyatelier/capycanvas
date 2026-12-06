@@ -29,6 +29,10 @@ impl GestureOffers {
     pub const SCROLL: Self = Self(Self::VERTICAL.0 | Self::SCROLL_VIEWPORT);
     pub const TAP_IN_SCROLL: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
     pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
+    fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
+        let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
+        C::gesture_offers(ctx, target, event, rect).map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
+    }
     fn yields_to_scroll(self, intent: Intent) -> bool {
         intent == Intent::Drag(Axis::Vertical) && self.0 & Self::PREFER_SCROLL != 0
     }
@@ -88,12 +92,12 @@ impl<C: Component> MountedContacts<C> {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
             winner: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false }
     }
-    pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy) -> Self {
+    pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy, context: bool) -> Self {
         let mut group = Self::new(event.source, policy);
         group.direct = true;
         let id = contact_id(event.source);
         group.recognizer.contact(id, Phase::Down, Some(event.pos), event.device_ns, policy, true);
-        group.add(event, vec![(hit, GestureOffers::HOLD)]);
+        group.add(event, vec![(hit, if context { GestureOffers::HOLD_DRAG } else { GestureOffers::HOLD })]);
         group
     }
     pub(super) fn held_for_drag(&self) -> bool { self.held }
@@ -115,7 +119,7 @@ impl<C: Component> MountedContacts<C> {
     fn path_at(ctx: &C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], event: &PointerEvent) -> OfferPath<C>
     where C::Target: Clone {
         hits.hit_path(event.pos, scrolls).map(|(hit, rect)| ((hit.clone(), rect),
-            C::gesture_offers(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE))).collect()
+            GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE))).collect()
     }
     fn add(&mut self, ev: PointerEvent, path: OfferPath<C>) {
         self.paths.push(path);
@@ -178,11 +182,13 @@ impl<C: Component> Components<C> {
                     ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
                 } else { ComponentInput::ContactGesture(&ev) };
                 let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
+                let handled = update.consumed || !update.ops.is_empty();
                 if g.direct {
-                    if !update.consumed && update.ops.is_empty() { return out; }
+                    if !handled { return out; }
                     out = self.cancel_capture_now(ctx, now_ns);
+                    g.direct = !g.hold_drag;
                 }
-                g.held = g.hold_drag && update.consumed;
+                g.held = g.hold_drag && handled;
                 out.0.merge(update);
             }
         }
@@ -204,7 +210,7 @@ impl<C: Component> Components<C> {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             };
             let directional = C::directional_claim(ctx, leaf, *rect, &event);
-            let ordinary = C::gesture_offers(ctx, &leaf.target, &event, *rect);
+            let ordinary = GestureOffers::offered::<C>(ctx, &leaf.target, &event, *rect);
             if directional.is_none() && ordinary.is_none() { return self.route_pointer_with_hit_tracked(ctx, event, current); }
             let mut path = MountedContacts::<C>::path_at(ctx, hits, scrolls, &event);
             if ordinary.is_none() && let Some(first) = path.first_mut() { first.1 = GestureOffers::TAP | GestureOffers::DRAG; }
@@ -285,6 +291,7 @@ impl<C: Component> Components<C> {
                     event.gesture = Some(*intent);
                     if let Some(mut down) = g.down.take() {
                         down.gesture = Some(*intent);
+                        if *intent == Intent::Hold { (down.now_ns, down.device_ns) = (event.now_ns, event.device_ns); }
                         let (begin, change) = self.route_pointer_with_hit_tracked(ctx, down, Some((hit.clone(),*rect)));
                         out.merge(if g.held { begin.with_menu_dismissal() } else { begin }); transition = change;
                     }

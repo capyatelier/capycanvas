@@ -703,6 +703,40 @@ impl Serialize for ContextMenuItem {
         fields.end()
     }
 }
+pub(crate) struct MenuScope<'a> {
+    pub header_editing: bool,
+    pub managed: bool,
+    pub settings: &'a Settings,
+    pub platform: Platform,
+    pub localization: &'a Localizer,
+}
+impl WorkspaceState {
+    pub(crate) fn context_menu(
+        &self, target: ContextTarget, scope: MenuScope<'_>,
+        session_menu: impl Fn(ContextTarget) -> Option<Result<ContextMenu, String>>,
+    ) -> Result<ContextMenu, String> {
+        let MenuScope { header_editing, managed, settings, platform, localization } = scope;
+        let mut menu = match session_menu(target) {
+            Some(menu) => menu,
+            None => match target {
+                ContextTarget::ZenMode => self.layout.header.capy_context_menu(self.zen_mode, localization),
+                ContextTarget::Header { id } => self.layout.header.projected_for(platform).context_menu_localized(id, header_editing, localization),
+                _ => self.layout.context_menu_localized_on(target, platform, localization),
+            },
+        }?;
+        let anchor = match target {
+            ContextTarget::Tile { panel, tile } => Some(DrawerAnchor::Tile { panel, tile }),
+            ContextTarget::Header { id: Some(id) } => Some(DrawerAnchor::Header { id }),
+            _ => None,
+        }.filter(|anchor| !header_editing && !self.layout.anchor_control(*anchor).is_some_and(ToolbarControl::opens_menu));
+        if let Some(Ok(variants)) = anchor.and_then(|anchor| session_menu(ContextTarget::ToolVariants { anchor })) {
+            menu.title = variants.title;
+            menu.sections.splice(0..0, variants.sections);
+        }
+        if managed { menu.bind_managed_workspace(target, &self.layout, localization); }
+        Ok(menu.with_shortcuts_localized(settings, platform, localization))
+    }
+}
 pub(crate) fn menu_keeps_open(action: &UiAction) -> bool {
     matches!(action, UiAction::Bubble { action: BubbleAction::Option { .. } | BubbleAction::ToggleSliders { .. } | BubbleAction::ToggleRingSetting { .. } }
         | UiAction::WorkspaceManager { command: crate::WorkspaceCommand::ShowInSwitcher { .. } }

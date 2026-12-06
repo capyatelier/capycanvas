@@ -45,7 +45,7 @@ fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderP
     use HeaderPart as P;
     let key = match part {
         P::MenuButton(menu) => AppPopupKey::Application(*menu),
-        P::Item { id, item: HeaderItem::Tool { .. } } if snap.header_menus.iter().any(|(key, _)| key == id) => AppPopupKey::HeaderTool(*id),
+        P::Item { id, item: HeaderItem::Tool { .. } } if snap.header_items.iter().any(|item| item.id == *id && item.menu) => AppPopupKey::HeaderTool(*id),
         P::WorkspaceCompact => AppPopupKey::WorkspaceSwitcher,
         P::WorkspaceOptions => AppPopupKey::WorkspaceOptions,
         P::DrawingTabCompact { .. } => AppPopupKey::DrawingSelector,

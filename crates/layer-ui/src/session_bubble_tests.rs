@@ -574,7 +574,7 @@ fn returning_a_wheel_retires_its_contact_before_layout_undo_reuses_the_id() {
         let published = snap.publish_session(&mut s, returned, 1);
         let history = s.context_menu(ContextTarget::ColorWheel).unwrap();
         assert!(history.sections[0][0].enabled);
-        assert_eq!(published.color_panel_menu(ContextTarget::ColorWheel).unwrap(), history);
+        assert_eq!(published.context_menu(ContextTarget::ColorWheel).unwrap(), history);
         invoke(&mut s,CommandId::UndoWorkspace);
         assert!(s.state.workspace.layout.bubbles.get(id).is_some());
         let color=RgbColor::new(RgbSpace::Srgb,[0.7,0.2,0.4,1.]).unwrap();
@@ -3270,8 +3270,7 @@ fn published_snapshots_carry_the_running_stroke_fade_and_each_bubble_menu() {
     let mut s = desk();
     let id = take_control(&mut s, ToolbarControl::Color, FAR);
     let mut snapshot = UiSnapshot::from_state(s.state(), UiChange::default(), 0).publish_session(&mut s, UiChange { regions: regions::ALL, ..Default::default() }, 0);
-    assert_eq!(snapshot.bubble_menus.iter().map(|(bubble, menu)| (*bubble, menu.clone())).collect::<Vec<_>>(),
-        [(id, s.context_menu(ContextTarget::Bubble { id }).unwrap())]);
+    assert_eq!(snapshot.context_menu(ContextTarget::Bubble { id }), Some(s.context_menu(ContextTarget::Bubble { id }).unwrap()));
     for (phase, faded) in [(PenPhase::Down, vec![id]), (PenPhase::Up, Vec::new())] {
         s.bubble_stroke(phase, FAR);
         let regions = s.take_bubble_changes();
