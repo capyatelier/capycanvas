@@ -240,7 +240,10 @@ impl NumericPanelControls {
         match field {
             ToolField::Text(label, role) => ctx.text(rect, label, role, TextAlign::Start),
             ToolField::Number(setting, style) => {
-                let tooltip = setting.tooltip_localized(&ctx.snapshot.settings.localization);
+                let tooltip = match style {
+                    ToolNumberStyle::Panel if !setting.details.description.is_empty() => setting.details.description.clone(),
+                    _ => setting.tooltip_localized(&ctx.snapshot.settings.localization),
+                };
                 let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label, tooltip: &tooltip,
                     numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), enabled: true });
                 return anchor.map(|rect| (setting.id, rect));

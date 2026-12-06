@@ -5479,6 +5479,8 @@ fn mounted_layer_controls_sliders_and_stats_rows_show_their_declared_tooltips() 
     assert_eq!(*hover(&mut h, center(eye)).text, *expected);
     assert_eq!(*hover(&mut h, center(opacity)).text, *loc.text(MessageId::RESOURCES_OPACITY));
     assert_eq!(hover(&mut h, stats_row), layer_ui_kit::components::tooltip::content(&rich));
+    let size_slider = rect_center(non_empty_bounds(h.tree().req("tool-setting-size-slider").1));
+    assert_eq!(*hover(&mut h, size_slider).text, *loc.text(MessageId::TOOL_SETTING_ABOUT_SIZE));
 }
 
 #[test]
