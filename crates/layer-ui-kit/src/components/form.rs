@@ -285,7 +285,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Switch(_) => m.f.switch_size[0],
             FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
                 .max(m.control * options.len() as f32),
-            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::ChoiceField, ctx.tone,
+            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::ChoiceField, ctx.tone, false,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::Action(label) => theme.button_natural_width(CapyButton::Raised, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),

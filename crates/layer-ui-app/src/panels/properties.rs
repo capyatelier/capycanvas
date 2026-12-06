@@ -91,7 +91,7 @@ impl PanelModule for PropertiesPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let props = &snapshot.document.layer_properties;
-        let Some(layout) = PropertyPanelLayout::compute(body, props, &m) else { return; };
+        let Some(layout) = PropertyPanelLayout::compute(body, props, ctx.theme) else { return; };
 
         ctx.with_scroll(layout.viewport, layout.content_height, |ctx, _| {
             let fb = snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_PROPERTIES);

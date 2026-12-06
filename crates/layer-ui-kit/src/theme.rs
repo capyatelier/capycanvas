@@ -800,9 +800,9 @@ impl CapyTheme {
         ProgressStyle { track_height: 4.0, track_fill, fill: c.accent }
     }
 
-    pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
+    pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, has_icon: bool, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
         let style = self.menu_button_style(class, tone, Interaction::default());
-        style.metrics.natural_width(false, label(style.text))
+        style.metrics.natural_width(has_icon, label(style.text))
     }
 
     pub fn button_natural_width(&self, class: CapyButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
@@ -1290,6 +1290,11 @@ impl MenuButtonCatalog for CapyTheme {
                 s.metrics.chevron_size = if class == CapyMenuButton::VerticalChoice { 0. } else { m.icon.md };
                 s.metrics.text_gap = m.spacing.sm;
                 if matches!(class, CapyMenuButton::ChoiceField | CapyMenuButton::ChoiceMenu) { s.metrics = m.choice_field_metrics(); }
+                if class == CapyMenuButton::Standard {
+                    s.metrics.icon_size = m.icon.md;
+                    s.metrics.icon_gap = m.spacing.sm;
+                    s.metrics.text_gap = m.spacing.md;
+                }
             }
             CapyMenuButton::PaletteSelector => {
                 s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);

@@ -153,15 +153,15 @@ impl<'a> PropertyPanelLayout<'a> {
         properties_content_height(props, m, rows)
     }
 
-    pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, m: &CapyMetrics) -> Option<Self> {
+    pub fn compute(viewport: Rect, props: &'a LayerPropertiesView, theme: &CapyTheme) -> Option<Self> {
+        let m = &theme.metrics;
         if viewport.width < prm::MIN_BODY_SIZE || viewport.height < prm::MIN_BODY_SIZE { return None; }
         let inset = Span::inset(m.spacing.panel_inset, prm::MIN_VIEWPORT_SIZE);
         let content = place(viewport, inset, inset);
         let title = Rect::new(content.x, content.y, content.width, m.typography.title.line_height);
         let type_y = title.max_y() + m.spacing.sm;
-        let width = if props.add_filter.is_some() {
-            (content.width * prm::ADD_FILTER_WIDTH_RATIO).clamp(prm::ADD_FILTER_MIN_WIDTH, prm::ADD_FILTER_MAX_WIDTH)
-        } else { 0. };
+        let width = props.add_filter.as_ref().map_or(0., |menu| theme.menu_button_natural_width(CapyMenuButton::Standard, ctk::SurfaceTone::Opaque, true,
+            |text| super::controls::measure_text_width_shared(&menu.title, text).ceil()).min(content.width));
         let layer_type = (!props.layer_type.is_empty()).then(|| Rect::new(content.x, type_y + m.spacing.pad_compact,
             (content.width - width - m.spacing.md).max(prm::LAYER_TYPE_MIN_WIDTH), m.typography.header.line_height));
         let add_filter = props.add_filter.as_ref().map(|_| Rect::new(content.max_x() - width, type_y, width, m.control_height));
@@ -2183,6 +2183,18 @@ mod tests {
         assert_eq!(log.kind.action(false, false), HistogramAction::Logarithmic { enabled: false });
         assert_eq!(shadow.kind.action(true, false), HistogramAction::Shadows { enabled: false });
         assert_eq!(highlight.key(), ctk::hash_key((4u8, 1usize)));
+    }
+
+    #[test]
+    fn add_filter_hugs_its_icon_label_and_chevron_like_gtk() {
+        let props = LayerPropertiesView {
+            add_filter: Some(layer_ui::ContextMenu { title: "Add Filter".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let theme = CapyTheme::default();
+        let label = super::super::controls::measure_text_width_shared("Add Filter", theme.metrics.typography.header).ceil();
+        let layout = PropertyPanelLayout::compute(Rect::new(1150., 316., 242., 207.), &props, &theme).unwrap();
+        assert_eq!(layout.add_filter.map(|r| (r.width, r.max_x())), Some((6. + 16. + 4. + label + 6. + 16. + 6., 1384.)));
     }
 
     #[test]
