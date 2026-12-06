@@ -11723,6 +11723,8 @@ fn canvas_size_alert_anchors_and_applies_the_pending_width_and_image_size_cancel
 
     session.dispatch(UiAction::Invoke { command: CommandId::ImageSize }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 6_000_000);
+    let unit = host.build_accessibility_tree().nodes.iter().find(|(node, _)| *node == dialog_node(D::Unit, T::Activate)).and_then(|(_, node)| node.bounds()).expect("unit chooser");
+    assert!(unit.width() >= 120.0, "Constrain proportions wraps under its check so the unit chooser keeps GTK's width, got {}", unit.width());
     click_dialog(&mut host, &mut session, dialog_node(D::Constrain, T::Activate), &mut snap, 7_000_000);
     assert!(!session.image_size_view().unwrap().constrain);
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 8_000_000);

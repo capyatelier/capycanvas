@@ -246,6 +246,11 @@ impl Metrics {
         if self.panel { (CapyCheckbox::Standard, self.panel_check) } else { (CapyCheckbox::Dialog, self.f.check_box[0]) }
     }
     fn check_gap(&self) -> f32 { if self.panel { self.gap } else { self.f.check_gap } }
+    fn check_pad(&self) -> f32 { if self.panel { 0.0 } else { self.f.check_pad } }
+    fn check_label_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, label: &str, cell: f32) -> f32 {
+        let width = (cell - self.check_pad() * 2.0 - self.check().1 - self.check_gap()).max(1.0);
+        ctx.measure_text(label, self.label, Some(width)).height.max(self.label.line_height)
+    }
     fn menu(&self) -> CapyMenuButton { if self.panel { CapyMenuButton::ChoiceField } else { CapyMenuButton::AlertChoice } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
     fn input(&self) -> CapyTextInput {
@@ -426,7 +431,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Swatches { chips, add, .. } => (chips.len() + usize::from(add.is_some())).div_ceil(m.chip_columns(width)) as f32 * (m.control + m.gap),
                 FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
                 FormBlock::Image { .. } => layer_ui::comparison_layout(width).height * 2.0,
-                FormBlock::Inline(rows) => rows.iter().map(|row| m.control_height(&row.control)).fold(m.label.line_height, f32::max),
+                FormBlock::Inline(rows) => self.inline_widths(ctx, theme, &m, rows, width).into_iter().zip(rows).map(|(cell, row)| match row.control {
+                    FormControl::Check(_) => m.check_label_height(ctx, row.label, cell) + m.check_pad() * 2.0,
+                    _ => m.control_height(&row.control),
+                }).fold(m.label.line_height, f32::max),
             };
             out.slots.push(FormSlot { area: Rect::new(x, y, w, height), card: open, separator, edges: [first, false], suffix: false });
             y += height;
@@ -677,21 +685,27 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     }
 
     fn paint_inline<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, rows: &[FormRow<'_, I>], area: Rect, binding: &mut FormBinding<'_, O, I>) {
-        let gap = m.group_gap;
-        let widths: Vec<Option<f32>> = rows.iter().map(|row| match row.control {
-            FormControl::Menu(_) => None,
-            FormControl::Check(_) => Some(m.check().1 + m.check_gap() + ctx.measure_text(row.label, m.label, None).width.ceil()),
-            _ => Some(self.control_width(ctx, theme, m, row, area.width)),
-        }).collect();
-        let fixed: f32 = widths.iter().flatten().sum::<f32>() + gap * rows.len().saturating_sub(1) as f32;
-        let fills = widths.iter().filter(|w| w.is_none()).count().max(1) as f32;
         let mut x = area.x;
-        for (row, width) in rows.iter().zip(widths) {
-            let width = width.unwrap_or(((area.width - fixed) / fills).max(0.0));
+        for (row, width) in rows.iter().zip(self.inline_widths(ctx, theme, m, rows, area.width)) {
             let cell = Rect::new(x, area.y, width, area.height);
-            x += width + gap;
+            x += width + m.group_gap;
             self.paint_control(ctx, theme, m, row, cell, cell, Radii::ZERO, binding);
         }
+    }
+
+    fn inline_widths(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, rows: &[FormRow<'_, I>], width: f32) -> Vec<f32> {
+        let widths: Vec<Option<f32>> = rows.iter().map(|row| match row.control {
+            FormControl::Menu(_) => None,
+            FormControl::Check(_) => {
+                let word = if m.panel { ctx.measure_text(row.label, m.label, None).width.ceil() }
+                    else { row.label.split_whitespace().map(|word| ctx.measure_text(word, m.label, None).width.ceil()).fold(0.0, f32::max) };
+                Some(m.check_pad() * 2.0 + m.check().1 + m.check_gap() + word)
+            }
+            _ => Some(self.control_width(ctx, theme, m, row, width)),
+        }).collect();
+        let fixed: f32 = widths.iter().flatten().sum::<f32>() + m.group_gap * rows.len().saturating_sub(1) as f32;
+        let fills = widths.iter().filter(|w| w.is_none()).count().max(1) as f32;
+        widths.into_iter().map(|w| w.unwrap_or(((width - fixed) / fills).max(0.0))).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -784,11 +798,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node.set_toggled(toggled(*on));
                     node
                 });
-                let (class, size) = m.check();
-                Checkbox { class, rect: Rect::new(control.x, control.y, size, control.height), checked: *on, label: None, state }.paint(ctx, theme);
-                let gap = m.check_gap();
-                let text = Rect::new(control.x + size + gap, control.y + ((control.height - m.label.line_height) * 0.5).round(), (control.width - size - gap).max(0.0), m.label.line_height);
-                ctx.declare(text).text(row.label, m.label, text_ink, TextAlign::Start).max_lines(Some(1)).finish();
+                let ((class, size), pad, gap) = (m.check(), m.check_pad(), m.check_gap());
+                Checkbox { class, rect: Rect::new(control.x + pad, control.y, size, control.height), checked: *on, label: None, state }.paint(ctx, theme);
+                let height = m.check_label_height(ctx, row.label, control.width);
+                let text = Rect::new(control.x + pad + size + gap, control.y + ((control.height - height) * 0.5).round(), (control.width - pad * 2.0 - size - gap).max(0.0), height);
+                ctx.declare(text).text(row.label, m.label, text_ink, TextAlign::Start).max_lines(None).finish();
             }
             FormControl::Menu(value) | FormControl::MenuBelow(value) => {
                 let shown = if matches!(row.control, FormControl::Menu(_)) { *value } else { "" };
