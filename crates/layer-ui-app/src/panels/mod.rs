@@ -581,7 +581,11 @@ impl PanelBody {
     }
 }
 
-struct PanelInstance { slot: PanelSlot, panel: Panel, is_primary: bool, show_indicator: bool, body: PanelBody }
+struct PanelInstance { slot: PanelSlot, panel: Panel, is_primary: bool, show_indicator: bool, body: PanelBody, order: u64 }
+
+fn instance_scroll_key(panel: Panel, mount: MountId, primary: bool) -> ScrollAreaKey {
+    if primary { scroll_keys::for_panel(panel) } else { ScrollAreaKey(hash_key((mount, panel))) }
+}
 
 #[derive(Clone, Copy)]
 struct BubbleScrollAnchor {
@@ -600,6 +604,7 @@ pub(crate) struct PanelRegistry {
     palette_name_owner: Option<MountId>,
     pub(crate) shared: PanelSharedData,
     bubble_scroll_anchor: Option<BubbleScrollAnchor>,
+    mounted: u64,
 }
 
 impl PanelRegistry {
@@ -724,14 +729,19 @@ impl PanelRegistry {
         self.pending_rename_mount = self.pending_rename_mount.filter(|m| self.instances.contains_key(m));
         let owner_unmounted = prev_owner != self.rename_owner;
         let mut new_mounts = Vec::new();
+        let mut created = Vec::new();
         for &key in keys {
             let ComponentKey::Panel(slot, panel) = key else { continue };
             let Some(mount) = mounts.get(&key) else { continue };
             if self.instances.contains_key(&mount) { continue; }
-            let is_primary = !matches!(slot, PanelSlot::Bubble(_)) && !self.instances.values().any(|i| i.panel == panel && i.is_primary);
-            let scroll_key = if is_primary { scroll_keys::for_panel(panel) }
-                else { ScrollAreaKey(hash_key((mount, panel))) };
-            let mut body = PanelBody::new(panel, scroll_key, (!is_primary).then_some(mount));
+            let docked = !matches!(slot, PanelSlot::Bubble(_));
+            let current = self.primary_mount(panel);
+            let handed = current.filter(|old| docked && !created.contains(old));
+            let inherited = handed.and_then(|old| self.rescope(old, false));
+            new_mounts.extend(handed);
+            let is_primary = docked && (current.is_none() || handed.is_some());
+            let mut body = PanelBody::new(panel, instance_scroll_key(panel, mount, is_primary), (!is_primary).then_some(mount));
+            if let (Some(offset), Some(scroll)) = (inherited, body.scroll_mut()) { scroll.sync_offset(offset, None); }
             if let PanelSlot::Bubble(id) = slot && panel == Panel::Layers
                 && let Some(anchor) = self.bubble_scroll_anchor.take().filter(|a| a.target.0 == id)
                 && let Some(snap) = snapshot
@@ -742,7 +752,16 @@ impl PanelRegistry {
             }
             new_mounts.push(mount);
             let show_indicator = self.mouse_input == Some(true) && body.scroll().is_some();
-            self.instances.insert(mount, PanelInstance { slot, panel, is_primary, show_indicator, body });
+            self.mounted += 1;
+            self.instances.insert(mount, PanelInstance { slot, panel, is_primary, show_indicator, body, order: self.mounted });
+            created.push(mount);
+        }
+        let orphaned: Vec<_> = self.instances.values().map(|i| i.panel).filter(|&panel| self.primary_mount(panel).is_none()).collect();
+        for panel in orphaned {
+            if self.primary_mount(panel).is_none() && let Some(mount) = self.newest_docked(panel) {
+                self.rescope(mount, true);
+                new_mounts.push(mount);
+            }
         }
         if let Some(snap) = snapshot {
             if rename_requested && (owner_unmounted || !had_layers) {
@@ -759,6 +778,24 @@ impl PanelRegistry {
     }
 
     pub(crate) fn contains(&self, panel: Panel) -> bool { self.instances.values().any(|i| i.panel == panel) }
+
+    fn primary_mount(&self, panel: Panel) -> Option<MountId> {
+        self.instances.iter().find_map(|(&m, i)| (i.panel == panel && i.is_primary).then_some(m))
+    }
+
+    fn newest_docked(&self, panel: Panel) -> Option<MountId> {
+        self.instances.iter().filter(|(_, i)| i.panel == panel && !matches!(i.slot, PanelSlot::Bubble(_)))
+            .max_by_key(|(_, i)| i.order).map(|(&m, _)| m)
+    }
+
+    fn rescope(&mut self, mount: MountId, primary: bool) -> Option<f32> {
+        let instance = self.instances.get_mut(&mount)?;
+        let offset = instance.body.scroll().map(ScrollView::offset_y);
+        instance.is_primary = primary;
+        instance.body = PanelBody::new(instance.panel, instance_scroll_key(instance.panel, mount, primary), (!primary).then_some(mount));
+        if let (Some(offset), Some(scroll)) = (offset, instance.body.scroll_mut()) { scroll.sync_offset(offset, None); }
+        offset
+    }
 
     pub(crate) fn paint_owners(&self, panel: Panel) -> Vec<ComponentKey> {
         self.instances.values().filter(|i| i.panel == panel).map(|i| match i.slot {

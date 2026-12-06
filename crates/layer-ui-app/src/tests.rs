@@ -8925,6 +8925,54 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
 }
 
+fn with_layers_header_drawer(snap: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
+    let mut s = (*snap).clone();
+    let mut cust = (*s.customization).clone();
+    cust.drawer = Some(layer_ui::ContentDrawer {
+        layer_properties: None,
+        tool_set: None,
+        sets_column: false,
+        anchor: layer_ui::DrawerAnchor::Header { id: s.layout.workspace.layout.header.entries().next().expect("header item").id },
+        dismissal: layer_ui::DrawerDismissal::OutsideContact,
+        tabs: None,
+        columns: vec![vec![Panel::Layers]],
+        compact: false,
+    });
+    s.customization = Arc::new(cust);
+    Arc::new(s)
+}
+
+#[test]
+fn a_panel_copy_mounted_while_another_is_drawn_takes_the_primary_ids_and_hands_them_back() {
+    let viewport = [1280.0_f32, 720.0_f32];
+    let mut session = test_session();
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Layers) {
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Layers });
+    }
+    let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let primary = |host: &mut WorkspaceHost, snap: Arc<UiSnapshot>, now: u64| {
+        host.update_snapshot(snap, now);
+        host.build_scene(viewport, 1.0, Some(true), now);
+        host.build_scene(viewport, 1.0, Some(true), now + 500_000_000);
+        let lists: Vec<_> = host.build_accessibility_tree().nodes.into_iter()
+            .filter_map(|(id, node)| (id == crate::a11y::LAYERS_LIST_NODE_ID).then(|| node.bounds()).flatten()).collect();
+        let layout = host.latest_layout();
+        let mut owners: Vec<_> = layout.hits.iter_entries().filter_map(|(rect, _, owner, hit)| match (owner, layout.parts.panel(*hit)) {
+            (crate::hit::ComponentKey::Panel(slot, Panel::Layers), Some((_, crate::panels::PanelPart::LayerRow { .. })))
+                if lists.iter().any(|list| list.contains(accesskit::Point::new(f64::from(rect.x + rect.width * 0.5), f64::from(rect.y + rect.height * 0.5)))) =>
+                Some(matches!(slot, crate::hit::PanelSlot::Drawer(_))),
+            _ => None,
+        }).collect();
+        owners.dedup();
+        (lists.len(), owners)
+    };
+    assert_eq!(primary(&mut host, Arc::clone(&base), 0), (1, vec![false]));
+    assert_eq!(primary(&mut host, with_layers_header_drawer(Arc::clone(&base)), 1_000_000_000), (1, vec![true]), "the drawer copy takes over");
+    assert_eq!(primary(&mut host, base, 2_000_000_000), (1, vec![false]), "the group copy takes it back");
+}
+
 #[test]
 fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     use accesskit::Role;
@@ -8936,23 +8984,7 @@ fn single_inline_rename_editor_when_layers_panel_visible_in_group_and_drawer() {
     }
     let layer_id = session.state().layers[0].id;
     let base_snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
-    let header_id = base_snap.layout.workspace.layout.header.entries().next().expect("header item").id;
-    let with_drawer = |snap: Arc<UiSnapshot>| -> Arc<UiSnapshot> {
-        let mut s = (*snap).clone();
-        let mut cust = (*s.customization).clone();
-        cust.drawer = Some(layer_ui::ContentDrawer {
-            layer_properties: None,
-            tool_set: None,
-            sets_column: false,
-            anchor: layer_ui::DrawerAnchor::Header { id: header_id },
-            dismissal: layer_ui::DrawerDismissal::OutsideContact,
-            tabs: None,
-            columns: vec![vec![Panel::Layers]],
-            compact: false,
-        });
-        s.customization = Arc::new(cust);
-        Arc::new(s)
-    };
+    let with_drawer = with_layers_header_drawer;
 
     let snap0 = with_drawer(Arc::clone(&base_snap));
     let mut host = WorkspaceHost::new();
