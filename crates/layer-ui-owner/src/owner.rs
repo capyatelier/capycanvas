@@ -5008,6 +5008,30 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_media_key_binds_to_a_shortcut_and_runs_it() {
+        use layer_ui::{CommandId, PreferenceAction};
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
+        session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() } }).unwrap();
+        dispatch_session_key(&mut session, &key(0x1008ff14), Platform::Gtk).expect("the play key reaches the session");
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
+        session.dispatch(UiAction::CloseSettings).unwrap();
+        assert!(session.state().settings.shortcuts[&CommandId::Undo.shortcut_id()].iter().any(|chord| chord.key == "mediaplaypause"));
+        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        assert!(session.command(CommandId::Undo).enabled && !session.command(CommandId::Redo).enabled);
+        for keysym in [0x1008ff14, 0x1008ff31] {
+            dispatch_session_key(&mut session, &key(keysym), Platform::Gtk).expect("play and pause reach the session");
+        }
+        assert!(session.command(CommandId::Redo).enabled, "a remote's play key undoes");
+        for keysym in [0x1008ff11, 0x1008ff12, 0x1008ff13, 0x1008ff16, 0x1008ff17] {
+            let Some(layer_ui::UiInput::Key { key, .. }) = key_press_to_ui_input(&key(keysym), true, Default::default()) else { panic!("{keysym:#x} is dropped") };
+            assert!(layer_ui::KeyChord::new(&key, Default::default()).validate().is_ok(), "{keysym:#x} -> {key}");
+        }
+    }
+
+    #[test]
     fn launch_reads_released_absent_or_oversized_settings_without_writing_them() {
         let released = include_bytes!("../../layer-ui/tests/compat/1.0.15/settings-complete.json").to_vec();
         let mut oversized = released.clone();
