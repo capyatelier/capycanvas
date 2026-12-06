@@ -388,6 +388,9 @@ fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_h
     let actions = phone.tap(center(layout.capy));
     phone.apply(actions);
     let opened = phone.now;
+    let tree = phone.host.build_accessibility_tree();
+    let children: std::collections::HashSet<_> = tree.nodes.iter().flat_map(|(_, node)| node.children().iter().copied()).collect();
+    assert!(tree.nodes.iter().all(|(id, _)| Some(*id) == tree.tree.as_ref().map(|t| t.root) || children.contains(id)), "every open menu node hangs off the tree");
     let first = phone.host.build_scene(phone.viewport, 1., Some(false), opened);
     assert!(first.animating, "the menu is still fading in on its first frames");
     assert!(menu_rect(&phone, M::Page).is_some() && menu_rect(&phone, M::Strip(0)).is_some(), "input never waits on the open motion");

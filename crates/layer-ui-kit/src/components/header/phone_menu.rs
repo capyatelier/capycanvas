@@ -1,4 +1,5 @@
 use super::*;
+use super::ids::DRAWING_WORKSPACE_ROOT_NODE_ID;
 use super::mounted::{ChromeControl, ChromeMount};
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node};
@@ -186,7 +187,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
     });
     });
     if out.declares_a11y() && !children.is_empty() {
-        out.a11y(None, PHONE_MENU_NODE_ID, || container_node(Role::Menu, "phone-menu", label, ak_rect(bounds), children));
+        out.a11y(Some(DRAWING_WORKSPACE_ROOT_NODE_ID), PHONE_MENU_NODE_ID, || container_node(Role::Menu, "phone-menu", label, ak_rect(bounds), children));
     }
     controls.parts
 }
