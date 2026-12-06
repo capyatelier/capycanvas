@@ -27,7 +27,8 @@ impl PresentTiming {
 /// Presentation feedback corrects startup/monitor phase shifts without input-thread locks.
 #[derive(Default)]
 pub struct FrameClock {
-    presentations: layer_render::PresentationRate,
+    presented_frames: layer_render::PresentationRate,
+    submitted_frames: layer_render::PresentationRate,
     phase_ns: AtomicU64,
     period_ns: AtomicU64,
     stroke_pacer: Mutex<StrokePacer>,
@@ -57,8 +58,11 @@ impl FrameClock {
     pub fn renders_on_arrival(&self) -> bool {
         self.present_timing() == PresentTiming::OnArrival
     }
-    pub fn presented_fps(&self, now_ns: u64) -> Option<f32> {
-        self.presentations.fps(now_ns)
+    pub fn frame_rate(&self, now_ns: u64) -> Option<layer_render::FrameRate> {
+        layer_render::FrameRate::measure(&self.presented_frames, &self.submitted_frames, now_ns)
+    }
+    pub fn submitted(&self, now_ns: u64) {
+        self.submitted_frames.observe(now_ns);
     }
     pub fn observe_draw_work(&self, elapsed_ns: u64) {
         let previous = self.draw_work_ns.load(Ordering::Relaxed);
@@ -100,6 +104,10 @@ impl FrameClock {
         }
     }
     pub fn presented(&self, time: u64, refresh: u64, stroke: Option<&StrokeFrame>) {
+        self.presented_frames.observe(time);
+        self.inferred_presentation(time, refresh, stroke);
+    }
+    pub fn inferred_presentation(&self, time: u64, refresh: u64, stroke: Option<&StrokeFrame>) {
         self.observe(time, refresh);
         let mut pacer = self.stroke_pacer.lock().unwrap();
         pacer.presented(time, refresh, stroke.map(|stroke| (stroke.target, stroke.ready_ns.load(Ordering::Acquire))));
@@ -110,7 +118,6 @@ impl FrameClock {
         self.stroke_pacer.lock().unwrap().discarded(stroke.target, stroke.ready_ns.load(Ordering::Acquire));
     }
     pub fn observe(&self, time: u64, period: u64) {
-        self.presentations.observe(time);
         let previous = self.phase_ns.load(Ordering::Relaxed);
         let old_period = self.period_ns.load(Ordering::Relaxed);
         let drift = if period > 0 {
@@ -212,6 +219,26 @@ impl FrameClock {
 #[cfg(test)]
 mod clock_tests {
     use super::*;
+    use layer_render::{FrameRate, FrameRateSource};
+    #[test]
+    fn frame_rate_counts_canvas_presents_not_display_targets() {
+        let clock = FrameClock::default();
+        let (second, period) = (1_000_000_000, 8_333_333);
+        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::SharedDemandRefresh));
+        for input in 1..=240 {
+            let now = second + input * second / 240;
+            if input % 60 == 0 { clock.observe_target(now + 2 * period, now + period, period); }
+            clock.submitted(now);
+        }
+        assert_eq!(clock.frame_rate(2 * second), Some(FrameRate { fps: 240., source: FrameRateSource::Submitted }));
+        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::Fifo));
+        for vblank in 1..=120 {
+            let now = 2 * second + vblank * period;
+            clock.observe_target(now + 2 * period, now + period, period);
+            clock.submitted(now);
+        }
+        assert_eq!(clock.frame_rate(3 * second), Some(FrameRate { fps: 120., source: FrameRateSource::Submitted }));
+    }
     #[test]
     fn a_learned_stroke_lead_lasts_through_idle_and_other_refresh_periods() {
         let clock = FrameClock::default();

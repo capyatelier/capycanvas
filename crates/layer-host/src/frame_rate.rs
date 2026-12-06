@@ -1,4 +1,4 @@
-use layer_render::{FrameRate, FrameRateSource, PresentationRate};
+use layer_render::{FrameRate, PresentationRate};
 use std::time::Instant;
 
 pub struct CanvasFrameRate {
@@ -24,14 +24,14 @@ impl CanvasFrameRate {
     }
     pub fn sample(&self) -> Option<FrameRate> { self.sample_at(self.now()) }
     fn sample_at(&self, now: u64) -> Option<FrameRate> {
-        self.presented.fps(now).map(|fps| FrameRate { fps, source: FrameRateSource::Presented })
-            .or_else(|| self.submitted.fps(now).map(|fps| FrameRate { fps, source: FrameRateSource::Submitted }))
+        FrameRate::measure(&self.presented, &self.submitted, now)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_render::FrameRateSource;
 
     #[test]
     fn actual_feedback_precedes_submissions_even_after_it_expires() {

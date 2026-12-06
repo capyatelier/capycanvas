@@ -244,7 +244,7 @@ impl CanvasSurface for Win32CanvasSurface {
             } else {
                 now_ns
             };
-            self.clock.presented(presented_ns, period_ns, Some(stroke));
+            self.clock.inferred_presentation(presented_ns, period_ns, Some(stroke));
             self.pending_feedback.pop_front();
         }
         Ok(())

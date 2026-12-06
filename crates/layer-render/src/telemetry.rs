@@ -48,6 +48,12 @@ pub struct FrameRate {
     pub fps: f32,
     pub source: FrameRateSource,
 }
+impl FrameRate {
+    pub fn measure(presented: &PresentationRate, submitted: &PresentationRate, now_ns: u64) -> Option<Self> {
+        presented.fps(now_ns).map(|fps| Self { fps, source: FrameRateSource::Presented })
+            .or_else(|| submitted.fps(now_ns).map(|fps| Self { fps, source: FrameRateSource::Submitted }))
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct TimingSamples {

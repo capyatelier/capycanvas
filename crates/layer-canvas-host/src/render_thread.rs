@@ -1794,8 +1794,7 @@ impl CanvasRenderer for RenderWorker {
             telemetry.memory = gpu.memory_snapshot().or(telemetry.memory);
             telemetry.memory_budget = gpu.budget_snapshot().or(telemetry.memory_budget);
         }
-        telemetry.frame_rate = self.clock.presented_fps((self.platform.monotonic_ns)())
-            .map(|fps| layer_render::FrameRate { fps, source: layer_render::FrameRateSource::Presented });
+        telemetry.frame_rate = self.clock.frame_rate((self.platform.monotonic_ns)());
         telemetry
     }
     fn request_thumbnail(
@@ -3575,7 +3574,6 @@ impl Worker {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 self.renderer.queue().present(surface_texture);
                 self.presented_view = Some(camera);
-                self.latency_trace.record_present((self.platform.monotonic_ns)());
                 if let Some(ready) = ready {
                     let now_ns = self.platform.monotonic_ns;
                     self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
@@ -3583,9 +3581,11 @@ impl Worker {
             }
             AcquiredCanvasTarget::Offscreen(_) => {
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
-                self.latency_trace.record_present((self.platform.monotonic_ns)());
             }
         }
+        let presented_ns = (self.platform.monotonic_ns)();
+        self.latency_trace.record_present(presented_ns);
+        self.clock.submitted(presented_ns);
         if (launch_commit || self.chrome.needs_parent_commit(moved))
             && self.presented_chrome.accepting.load(Ordering::Acquire)
         {
