@@ -372,7 +372,10 @@ struct WorkerLoop {
 }
 impl LoopBody for WorkerLoop {
     fn handle(&mut self) -> Handled {
-        let Some(mut run) = self.run.take() else { return Handled::Stop };
+        if self.run.is_some() { Handled::Changed } else { Handled::Stop }
+    }
+    fn render(&mut self) -> Option<u64> {
+        let mut run = self.run.take()?;
         self.wait.deadline_ns.set(None);
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run.as_mut().poll(&mut std::task::Context::from_waker(&self.waker))
@@ -380,7 +383,7 @@ impl LoopBody for WorkerLoop {
         let result = match polled {
             Ok(Poll::Pending) => {
                 self.run = Some(run);
-                return Handled::Changed;
+                return self.wait.deadline_ns.get();
             }
             Ok(Poll::Ready(result)) => result,
             Err(payload) => Err(payload
@@ -390,9 +393,9 @@ impl LoopBody for WorkerLoop {
                 .unwrap_or_else(|| "GPU worker panicked".into())),
         };
         if let Some(finish) = self.finish.take() { finish(result, run); }
-        Handled::Stop
+        self.waker.wake_by_ref();
+        ctk_loop::RUN_AGAIN
     }
-    fn render(&mut self) -> Option<u64> { self.wait.deadline_ns.get() }
 }
 impl Drop for WorkerLoop {
     fn drop(&mut self) { self.exited.store(true, Ordering::Release); }

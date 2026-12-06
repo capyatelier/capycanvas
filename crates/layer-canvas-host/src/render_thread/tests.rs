@@ -177,6 +177,29 @@ fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() 
 }
 
 #[test]
+fn the_canvas_body_polls_its_gpu_work_only_in_render_and_stops_once_it_finishes() {
+    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+    let (polls, finished) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
+    let (counted, waiting, done) = (polls.clone(), wait.clone(), finished.clone());
+    let mut body = WorkerLoop {
+        run: Some(Box::pin(async move { counted.set(1); waiting.until(Some(7)).await; counted.set(2); Ok(()) })),
+        waker: std::task::Waker::noop().clone(),
+        wait,
+        finish: Some(Box::new(move |result, _| done.set(result.is_ok()))),
+        exited: Arc::default(),
+    };
+    assert_eq!(body.handle(), ctk_loop::Handled::Changed);
+    assert_eq!(polls.get(), 0);
+    assert_eq!(body.render(), Some(7));
+    assert_eq!(body.handle(), ctk_loop::Handled::Changed);
+    assert_eq!(polls.get(), 1);
+    assert_eq!(body.render(), ctk_loop::RUN_AGAIN);
+    assert_eq!(polls.get(), 2);
+    assert!(finished.get());
+    assert_eq!(body.handle(), ctk_loop::Handled::Stop);
+}
+
+#[test]
 fn a_readback_wakes_its_waiter_when_the_worker_replies_or_drops_the_request() {
     let poll = |readback: &mut std::pin::Pin<Box<dyn Future<Output = Result<ReadbackImage, String>>>>, woken: &Arc<AtomicUsize>| {
         let waker = ctk_loop::task_waker(Arc::new(CountingWaker(woken.clone())));
