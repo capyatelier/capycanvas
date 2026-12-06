@@ -157,7 +157,6 @@ const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
 const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
 const CANVAS_BAR_CAPTION_LEADING: f32 = 12.0;
 const CANVAS_BAR_CAPTION_TRAILING: f32 = 8.0;
-const CANVAS_BAR_SEP_HEIGHT: f32 = 20.0;
 const NOTICE_PAD_X: f32 = 12.0;
 const NOTICE_PAD_Y: f32 = 8.0;
 const NOTICE_ACTION_GAP: f32 = 6.0;
@@ -1038,7 +1037,7 @@ pub fn paint_canvas_action_bar<T, O>(
         first = false;
         if item.separated {
             let separator = Rect::new(x - (CANVAS_BAR_GAP + layer_ui::TOOLBAR_DIVIDER_SIZE * 0.5) * scale,
-                bar_rect.y + (bar_rect.height - CANVAS_BAR_SEP_HEIGHT) * 0.5, scale, CANVAS_BAR_SEP_HEIGHT);
+                bar_rect.y + (bar_rect.height - layer_ui::DIVIDER_LENGTH) * 0.5, scale, layer_ui::DIVIDER_LENGTH);
             ctx.declare(separator).fill(c.border).finish();
         }
         let (left, right) = item.outer();
@@ -1673,7 +1672,7 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "flip-horizontal")));
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01 && r.height == layer_ui::DIVIDER_LENGTH)));
         assert!(notice_r.max_y() <= bar_rect.y - NoticePlacement::MARGIN + 1.0);
         assert!(err_r.max_y() <= notice_r.y - NoticePlacement::MARGIN + 1.0);
         assert!(!restart_r.is_empty());
