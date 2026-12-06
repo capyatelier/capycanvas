@@ -9,7 +9,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
     TileSize,
 };
-use layer_ui_kit::components::header::overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, mount_floating_panel};
+use layer_ui_kit::components::header::{ids::FLOATING_PANEL_NODE_ID, overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{Activation, DialogItem};
@@ -266,10 +266,8 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
         shows_scrollbar: frame.scrollbars.is_some(),
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
-        motion: ctk::DialogMotion {
-            transform: state.allocator.id_for(PropertyTarget::Surface(layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID)),
-            sheet: view.narrow || view.phone,
-        },
+        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FLOATING_PANEL_NODE_ID)), sheet: view.narrow || view.phone },
+        page: form.page(state.allocator.id_for(PropertyTarget::DialogPage(FLOATING_PANEL_NODE_ID))),
     };
     let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, &frame.theme, frame.viewport, &panel);
     if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, view) {

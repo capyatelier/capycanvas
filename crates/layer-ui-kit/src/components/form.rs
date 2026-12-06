@@ -5,9 +5,9 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KeyPress};
-use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, Interaction, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase, ReorderDrag, ReorderStep,
+use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, Interaction, ListMotion, ListRows, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase, ReorderDrag, ReorderStep,
     SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind, TextFieldView, ToggleSwitch, TypeStyle,
-    Update, dialog_key};
+    Update, dialog_key, hash_key};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
 
 use layer_ui::{NumericControl, NumericOperation};
@@ -136,6 +136,20 @@ pub enum FormBlock<'a, I> {
     Inline(Vec<FormRow<'a, I>>),
 }
 
+impl<I: Hash> FormBlock<'_, I> {
+    fn key(&self, index: usize) -> u64 {
+        let kind = std::mem::discriminant(self);
+        match self {
+            Self::Heading(text) | Self::Note(text) => hash_key((kind, text)),
+            Self::Row(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
+            Self::List { id, .. } | Self::Checks { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
+            | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } => hash_key((kind, id)),
+            Self::Inline(rows) => hash_key((kind, rows.first().map(|row| &row.id))),
+            Self::Comparison { .. } | Self::Image { .. } => hash_key((kind, index)),
+        }
+    }
+}
+
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
 
 pub struct FormBinding<'b, O, I> {
@@ -144,6 +158,7 @@ pub struct FormBinding<'b, O, I> {
     pub clip: Rect,
     pub bind: &'b mut dyn FnMut(FormPart<I>) -> (LocalHit, NodeId),
     pub thumb: &'b mut SliderThumb<'b, O, I>,
+    pub rows: Option<(u64, ListMotion)>,
 }
 
 pub type SliderThumb<'b, O, I> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, FormPart<I>, Rect, f32) -> TransformId + 'b;
@@ -404,13 +419,17 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             ]);
             ctx.declare(card).radius(radius).shape(ShapeKind::Circle).fill(c.card).finish();
         }
-        for (block, slot) in self.blocks.iter().zip(&layout.slots) {
+        let rows = binding.rows.map(|(list, motion)| {
+            ListRows::animate(ctx, list, self.blocks.iter().enumerate().map(|(index, block)| block.key(index)), 0..self.blocks.len(), motion, 0.0)
+        });
+        for (index, (block, slot)) in self.blocks.iter().zip(&layout.slots).enumerate() {
             let area = slot.area.translate(rect.x, rect.y);
             if area.intersect(visible).is_empty() { continue; }
             if slot.separator {
                 let card = layout.cards[slot.card.unwrap_or_default()];
                 ctx.declare(Rect::new(rect.x + card.x, area.y - 1.0, card.width, 1.0)).fill(c.card_shade).finish();
             }
+            let row = rows.as_ref().map(|rows| rows.row(index, area).reveal(ctx));
             match block {
                 FormBlock::Heading(text) => {
                     let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
@@ -599,8 +618,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         }
                     }
                 }
-                FormBlock::Picker { id, stage } => {
-                    let Some(picker) = ColorPanelStage::bare(area, stage.hdr_range.is_some()) else { continue };
+                FormBlock::Picker { id, stage } => if let Some(picker) = ColorPanelStage::bare(area, stage.hdr_range.is_some()) {
                     let ev = stage.hdr_range.map_or(0.0, |_| stage.colors.hdr_intensity());
                     picker.paint_picker(ctx, theme, stage.colors, stage.headroom, stage.rendition, ev, stage.hdr_range);
                     let surface = Rect::new(area.x, area.y, area.width, area.height - m.gap);
@@ -609,6 +627,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Image { texture, aspect } => paint_stage(ctx, theme, area, *texture, *aspect),
             }
+            if let Some(row) = row { row.end(ctx); }
         }
     }
 
@@ -1139,7 +1158,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             |id, phase, value| FormEvent::Slide(*id, phase, value))
     }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
-    pub fn page_direction(&self) -> std::cmp::Ordering { self.direction }
+    pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 

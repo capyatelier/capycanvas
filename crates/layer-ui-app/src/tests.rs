@@ -11339,7 +11339,7 @@ fn dialog_pages_slide_in_from_their_navigation_direction_and_switch_instantly_un
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     let opening = host.build_scene(viewport, 1.0, Some(true), 0);
-    let (dialog, page) = (PropertyTarget::Surface(PAGE_DIALOG_NODE_ID), PropertyTarget::DialogPage);
+    let (dialog, page) = (PropertyTarget::Surface(PAGE_DIALOG_NODE_ID), PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID));
     assert!(surface_motion(&host, &opening, &dialog).is_some());
     assert_eq!(surface_motion(&host, &opening, &page), None, "the first page enters with its dialog");
     let mut navigate = |host: &mut WorkspaceHost, action, t| {
@@ -11444,6 +11444,67 @@ fn canvas_notices_fade_and_rise_in_with_live_actions_then_settle_and_show_instan
     host.set_reduced_motion(true);
     let reduced = show(&mut host, 2, 20 * ms);
     assert_eq!(surface_motion(&host, &reduced, &notice), None);
+}
+
+#[test]
+fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings_and_fades_out_without_taking_input() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    use layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
+    let [fast, standard, emphasized] = [motion.fast, motion.standard, motion.emphasized].map(|d| d.as_nanos() as u64);
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let opened = host.build_scene(viewport, 1.0, Some(true), 0);
+    let panel = PropertyTarget::Surface(FLOATING_PANEL_NODE_ID);
+    assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
+    for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, emphasized);
+    assert_eq!(surface_motion_at(&mut host, emphasized, &panel), None);
+    let area = node_bounds(&host, FLOATING_PANEL_NODE_ID);
+
+    let view = session.state().brush_settings.clone().unwrap();
+    let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
+    click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 10 * ms);
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + fast / 2), area), "the sections cross-fade");
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + standard), area));
+
+    let view = session.state().brush_settings.clone().unwrap();
+    assert!(view.more.as_ref().is_some_and(|more| !more.open), "the section hides more settings");
+    let shown: Vec<_> = view.shown.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect();
+    click_dialog(&mut host, &mut session, node(B::More, T::Option(0)), &mut snap, 20 * ms);
+    let view = session.state().brush_settings.clone().unwrap();
+    let row = view.shown.iter().flat_map(|group| &group.rows).find(|row| !shown.contains(&row.setting.id))
+        .expect("More shows another row").clone();
+    let slot = node_bounds(&host, node(B::Setting(row.setting.id), T::Slider));
+    let label = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) if *run.text == *row.setting.label => Some(world_rect_of_cmd(&built.scene, run.rect, run.transform))
+            .filter(|rect| rect.y >= slot.y - rect.height && rect.y < slot.max_y()).map(|_| run.color[3]),
+        _ => None,
+    });
+    assert_eq!(label(&host.build_scene(viewport, 1.0, Some(true), 20 * ms)), Some(0.0), "the opened row fades in from nothing");
+    assert!(label(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + standard)).is_some_and(|alpha| alpha > 0.0));
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 30 * ms);
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + fast / 2), area));
+    let centre = [area.x + area.width * 0.5, area.y + area.height * 0.5];
+    assert!(host.hit_probe(&[centre])[0].as_deref().is_none_or(|hit| !hit.contains("BrushSettings")), "the closing panel never takes input");
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + fast), area));
+
+    host.set_reduced_motion(true);
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 40 * ms);
+    assert_eq!(surface_motion_at(&mut host, 40 * ms, &panel), None, "reduced motion opens at once");
 }
 
 #[test]

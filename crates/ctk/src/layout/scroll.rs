@@ -78,6 +78,20 @@ impl VirtualList {
     pub fn animate<T, O, K: Hash>(
         &self, ctx: &mut PaintCtx<'_, T, O>, list: impl Hash, keys: impl IntoIterator<Item = K>, visible: Range<usize>, motion: ListMotion,
     ) -> ListRows {
+        ListRows::animate(ctx, list, keys, visible, motion, self.stride)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowMotion { row: u64, offset: f32, reveal: f32, opacity: f32 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListRows { list: u64, start: usize, rows: Vec<RowMotion> }
+
+impl ListRows {
+    pub fn animate<T, O, K: Hash>(
+        ctx: &mut PaintCtx<'_, T, O>, list: impl Hash, keys: impl IntoIterator<Item = K>, visible: Range<usize>, motion: ListMotion, stride: f32,
+    ) -> Self {
         let list = hash_key(("list-rows", list));
         let keys: Vec<u64> = keys.into_iter().map(hash_key).collect();
         let previous: Option<HashMap<u64, usize>> = ctx.sync_list(list, &keys, motion.fade)
@@ -85,7 +99,7 @@ impl VirtualList {
         ctx.paint_list_exits(list);
         let rows = visible.clone().filter_map(|index| keys.get(index).map(|&key| (index, key))).map(|(index, row)| {
             let key = (list, row);
-            let moved = previous.as_ref().map(|previous| previous.get(&row).map(|&old| (old as f32 - index as f32) * self.stride));
+            let moved = previous.as_ref().map(|previous| previous.get(&row).map(|&old| (old as f32 - index as f32) * stride));
             let mut settle = |part: &str, rest: f32, restart: Option<(f32, Option<Transition>)>| {
                 let current = ctx.transition_value((key, part), rest, None);
                 restart.map_or(current, |(from, transition)| ctx.restart_value((key, part), from, rest, transition))
@@ -102,15 +116,7 @@ impl VirtualList {
         }).collect();
         ListRows { list, start: visible.start, rows }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct RowMotion { row: u64, offset: f32, reveal: f32, opacity: f32 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ListRows { list: u64, start: usize, rows: Vec<RowMotion> }
-
-impl ListRows {
     pub fn row(&self, index: usize, rect: Rect) -> ListRow {
         let motion = self.motion(index);
         ListRow { list: self.list, rect, motion: motion.unwrap_or(RowMotion { row: 0, offset: 0.0, reveal: 1.0, opacity: 1.0 }), recorded: motion.is_some() }
@@ -126,10 +132,15 @@ pub struct ListRow { list: u64, rect: Rect, motion: RowMotion, recorded: bool }
 
 impl ListRow {
     pub fn begin<T, O, K: Eq + Hash>(&self, ctx: &mut PaintCtx<'_, T, O>, pool: &StableTransformPool<K>, key: K) -> ListRowScope {
-        let (transform, clip, motion) = (ctx.transform, ctx.clip, self.motion);
-        if motion.offset != 0.0 {
-            ctx.transform = ctx.alloc_transform(pool, key, [0.0, motion.offset], [1.0, 1.0]);
+        let transform = ctx.transform;
+        if self.motion.offset != 0.0 {
+            ctx.transform = ctx.alloc_transform(pool, key, [0.0, self.motion.offset], [1.0, 1.0]);
         }
+        ListRowScope { transform, ..self.reveal(ctx) }
+    }
+
+    pub fn reveal<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>) -> ListRowScope {
+        let (transform, clip, motion) = (ctx.transform, ctx.clip, self.motion);
         if motion.reveal < 1.0 {
             ctx.clip = Some(ctx.push_clip(clip, Rect { height: self.rect.height * motion.reveal, ..self.rect }, Radii::ZERO, ctx.transform));
         }

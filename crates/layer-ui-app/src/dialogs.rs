@@ -15,7 +15,7 @@ use layer_ui_kit::components::form::{
     ColorStage, Form, FormBlock, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormSwatch, FormTarget, FormToggle, FormValue, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
-use layer_ui_kit::components::header::overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind};
+use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind}};
 
 use crate::property_nodes::PropertyTarget;
 
@@ -595,7 +595,7 @@ impl<'a> OpenDialog<'a> {
             title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
-            page: ctk::DialogPage { key: self.page_key(single_pane), direction: fields.page_direction(), transform: pool.id_for(PropertyTarget::DialogPage) },
+            page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
         }
     }
 

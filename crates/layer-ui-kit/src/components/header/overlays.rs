@@ -298,6 +298,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub shows_scrollbar: bool,
     pub pad: Option<FloatingPad>,
     pub motion: DialogMotion,
+    pub page: DialogPage,
 }
 
 pub struct FloatingPad {
@@ -339,12 +340,13 @@ struct PaneForms<'p, 'a, I, K> {
     stacked: bool,
     style: FormStyle,
     page: Option<DialogPage>,
+    rows: Option<ctk::ListMotion>,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false, style: page.style, page: Some(page.page) }
+            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false, style: page.style, page: Some(page.page), rows: None }
     }
 }
 
@@ -542,18 +544,19 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let (pool, slider_key) = (page.pool, page.slider_key);
     let mut thumb = |ctx: &mut PaintCtx<'_, LocalHit, O>, part: FormPart<I>, track: Rect, fill: f32|
         ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill);
+    let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
     if let (Some(side), Some(pane)) = (page.side, pane) {
-        side.paint(ctx, theme, pane, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb });
+        side.paint(ctx, theme, pane, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         shows_scrollbar: page.shows_scrollbar };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
         if let Some((side, height)) = leading {
             let top = Rect::new(rect.x, rect.y, rect.width, height);
-            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb });
+            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
         }
         let rest = Rect::new(rect.x, rect.y + lead, rect.width, (rect.height - lead).max(0.0));
-        page.form.paint(ctx, theme, rest, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb });
+        page.form.paint(ctx, theme, rest, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form") });
     });
     match page.page {
         Some(motion) => motion.paint(ctx, style, content, scrolled),
@@ -588,7 +591,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, side.title, [side.start.as_ref(), None], style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, bar.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb });
+            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }
     paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header), page.title, [page.start.as_ref(), page.end.as_ref()], style, theme);
     let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header).max(0.0));
@@ -596,7 +599,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         let margin = f.sheet_margin;
         let aside = Rect::new(body.x + margin, body.y + margin, (body.width * ASIDE_SHARE).clamp(ASIDE_WIDTH[0], ASIDE_WIDTH[1]), (body.height - margin * 2.0).max(0.0));
         side.form.paint(ctx, theme, aside, page.style,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb });
+            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
         body = Rect::new(aside.max_x(), body.y, (body.max_x() - aside.max_x()).max(0.0), body.height);
     }
     let (margin, width) = match page.style {
@@ -609,7 +612,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         shows_scrollbar: page.shows_scrollbar };
     page.page.paint(ctx, style, body, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
         page.form.paint(ctx, theme, column, page.style,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: body, bind: &mut |part| bind(controls, part), thumb: &mut thumb });
+            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: body, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }));
 }
 
@@ -639,7 +642,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let dialog = a11y::FLOATING_PANEL_NODE_ID;
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: None };
+        slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
     DialogSurface {
         class: CapyDialog::Floating, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
