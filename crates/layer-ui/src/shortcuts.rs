@@ -785,6 +785,9 @@ fn command_scope(command: CommandId) -> BindingScope {
     }
 }
 
+pub fn shortcut_definitions(platform: Platform) -> impl Iterator<Item = &'static ShortcutDefinition> {
+    definitions(platform).iter().map(|(definition, _)| definition)
+}
 pub(crate) fn definitions(platform: Platform) -> &'static [(ShortcutDefinition, ShortcutSection)] {
     static TABLES: [std::sync::OnceLock<Vec<(ShortcutDefinition, ShortcutSection)>>; Platform::ALL.len()] =
         [const { std::sync::OnceLock::new() }; Platform::ALL.len()];

@@ -127,7 +127,7 @@ fn accesskit_tree_covers_l1_widgets_and_actions() {
     let by_id: std::collections::HashMap<_, _> = tree.nodes.iter().cloned().collect();
 
     assert_eq!(by_id[&ROOT_NODE_ID].role(), Role::Window);
-    assert_eq!(by_id[&ROOT_NODE_ID].label(), Some("Untitled · Capy Canvas"));
+    assert_eq!(by_id[&ROOT_NODE_ID].label(), Some("Untitled — Capy Canvas"));
     assert_eq!(by_id[&ZEN_NODE_ID].role(), Role::Button);
     assert_eq!(by_id[&ZEN_NODE_ID].toggled(), Some(accesskit::Toggled::False));
     assert!(by_id.contains_key(&accesskit::NodeId(HEADER_MENU_BASE)));
@@ -452,7 +452,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
                 &mut nodes,
             )
             .await;
-            if nodes.iter().any(|n| n.name == "Untitled · Capy Canvas")
+            if nodes.iter().any(|n| n.name == "Untitled — Capy Canvas")
                 && nodes.iter().any(|n| n.name == "Zen mode")
                 && nodes.iter().any(|n| n.name == rename_label.as_ref())
                 && nodes.iter().any(|n| n.role == atspi::Role::Menu)

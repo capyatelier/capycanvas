@@ -235,6 +235,14 @@ impl OwnerFixture {
         self.platform.system_settings().publish(settings);
     }
 
+    pub(super) fn action_seq(&self) -> u64 {
+        self.body.app().rt.action_seq
+    }
+
+    pub(super) fn asked_to_show_drawings(&self) -> bool {
+        self.ui.try_iter().any(|message| matches!(message, UiMsg::App(CapyUiEvent::ShowDrawings, _)))
+    }
+
     pub(super) fn state(&self) -> &layer_ui::UiState {
         self.body.app().rt.session.state()
     }

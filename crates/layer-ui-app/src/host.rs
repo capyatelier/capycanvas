@@ -848,6 +848,14 @@ impl WorkspaceHost {
         self.state.apply_update(&mut self.components, upd, &mut win);
         self.merge_outcome(win, 0, out);
     }
+    pub fn open_drawing_selector(&mut self, input_ns: u64) -> bool {
+        let layout = &self.state.layout;
+        let anchor = layout.find_header_rect(|part| matches!(part, HeaderPart::DrawingTabCompact { .. }))
+            .or_else(|| layout.find_header_rect(|part| matches!(part, HeaderPart::DrawingTab { .. })))
+            .unwrap_or_else(|| Rect::new(layout.viewport[0] / 2.0, 0.0, 1.0, 1.0));
+        let mut out = WindowOutcome::default();
+        open_menu(&mut self.components, &mut self.state, MenuSource::Published(AppPopupKey::DrawingSelector), anchor, input_ns, None, &mut out)
+    }
     pub fn open_menu_popup(&mut self, menu: ApplicationMenu, anchor: Rect, input_ns: u64) -> bool {
         let mut out = WindowOutcome::default();
         open_menu(&mut self.components, &mut self.state, MenuSource::Published(AppPopupKey::Application(menu)), anchor, input_ns, None, &mut out)

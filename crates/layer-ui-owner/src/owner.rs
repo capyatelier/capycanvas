@@ -4,6 +4,8 @@ mod requests;
 mod fixture;
 #[cfg(test)]
 mod key_input;
+#[cfg(test)]
+mod shortcut_actions;
 pub use recovery::RecoveryReply;
 pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
@@ -1004,7 +1006,7 @@ fn service_window_requests<R: CanvasRenderer>(
     use layer_ui::HostRequestKind as K;
     let mut regions = 0;
     while let Some((id, kind)) = session.state().requests.iter().find(|request| matches!(request.kind,
-        K::SetFullscreen { .. } | K::AdjacentDrawing { .. } | K::SelectDrawing { .. } | K::NewWindow | K::SdrRendition | K::SoftProofSetup))
+        K::SetFullscreen { .. } | K::AdjacentDrawing { .. } | K::SelectDrawing { .. } | K::Drawings | K::NewWindow | K::SdrRendition | K::SoftProofSetup))
         .map(|request| (request.id, request.kind.clone()))
     {
         let mut error = None;
@@ -1013,6 +1015,7 @@ fn service_window_requests<R: CanvasRenderer>(
             K::AdjacentDrawing { forward } => if let Some(tab) = tabs.adjacent(forward) { owner.send(OwnerMsg::SelectDrawingTab(tab.to_string())) },
             K::SelectDrawing { id: tab, close: false } => owner.send(OwnerMsg::SelectDrawingTab(tab.to_string())),
             K::SelectDrawing { id: tab, close: true } => owner.send(OwnerMsg::CloseDrawingTab(tab.to_string())),
+            K::Drawings => owner.send(OwnerMsg::ShowDrawings),
             K::NewWindow => error = Some(layer_ui::DocumentHostError::NewWindowUnavailable.message(session.localization())),
             _ => regions |= layer_ui::proof_panel::reveal(session)?.regions,
         }
@@ -3573,6 +3576,7 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
+            OwnerMsg::ShowDrawings => { let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ShowDrawings, Delivery::BeforeRender)); }
             OwnerMsg::Blur => self.rt.apply_input(layer_ui::UiInput::Blur),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
@@ -4979,7 +4983,7 @@ mod tests {
     }
 
     #[test]
-    fn window_title_formats_clean_modified_and_empty_tabs() {
+    fn act17_window_title_uses_gtk_s_format_for_clean_modified_and_empty_tabs() {
         let tab = layer_ui::DocumentTab {
             id: "1".into(),
             title: "heavy-4k".into(),
@@ -4989,11 +4993,11 @@ mod tests {
         };
         assert_eq!(
             format_window_title(std::slice::from_ref(&tab), false, "Capy Canvas"),
-            "heavy-4k · Capy Canvas"
+            "heavy-4k — Capy Canvas"
         );
         assert_eq!(
             format_window_title(&[tab], true, "Capy Canvas"),
-            "• heavy-4k · Capy Canvas"
+            "• heavy-4k — Capy Canvas"
         );
         assert_eq!(format_window_title(&[], false, "Capy Canvas"), "Capy Canvas");
     }
@@ -6026,6 +6030,17 @@ mod tests {
         assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
         images.poll(&session);
         assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "each tile uploads once");
+    }
+
+    #[test]
+    fn act3_the_drawings_command_asks_the_ui_for_the_drawing_selector() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Drawings });
+        owner.turn();
+        owner.turn();
+        assert!(owner.session().state().requests.is_empty());
+        assert!(owner.asked_to_show_drawings());
     }
 
     #[test]

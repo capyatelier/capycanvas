@@ -5621,7 +5621,7 @@ fn windows_uia_tree_hierarchy_canvas_camera_and_automation_ids() {
     let root = tree.node(crate::a11y::ROOT_NODE_ID);
     assert_eq!(root.role(), accesskit::Role::Window);
     assert!(
-        root.label().is_some_and(|t| t.contains("Untitled") && t.ends_with(" · Capy Canvas")),
+        root.label().is_some_and(|t| t.contains("Untitled") && t.ends_with(" — Capy Canvas")),
         "unexpected root title: {:?}",
         root.label()
     );

@@ -165,6 +165,7 @@ pub enum OwnerMsg {
         input_ns: u64,
     },
     ReleaseKeys,
+    ShowDrawings,
     Blur,
     SelectDrawingTab(String),
     CloseDrawingTab(String),

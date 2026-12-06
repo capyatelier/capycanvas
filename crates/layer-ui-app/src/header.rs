@@ -1196,6 +1196,23 @@ mod tests {
     }
 
     #[test]
+    fn act3_the_drawings_command_opens_the_selector_beside_the_drawing_tabs() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let labels: Vec<_> = (1..=2).map(|id| layer_ui::DocumentTabLabel {
+            id, title: format!("Drawing {id}"), location: String::new(), uri: None, export_uri: None, modified: false,
+        }).collect();
+        snap.drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(
+            &labels, 1, &session.command(CommandId::NewDocument), session.localization(),
+        ).context_menu()));
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(snap), 0);
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1000);
+        assert!(host.open_drawing_selector(2000));
+        assert!(matches!(&host.active_menu_popup().unwrap().kind, ctk::PopupKind::Menu { menu: AppPopupKey::DrawingSelector, .. }));
+    }
+
+    #[test]
     fn compact_document_selector_selects_and_closes_the_stable_drawing_id() {
         let mut session = make_session();
         let mut snap = snapshot_of(&mut session);

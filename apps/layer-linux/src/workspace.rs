@@ -3151,14 +3151,9 @@ impl Workspace {
             self.layer_panel.refresh(&state);
             self.effects.refresh(self, &state);self.effects.refresh_histograms(self,&state);
             crate::paper_picker::refresh(self, &state);
-            if let Some(tab) = state.tabs.first() {
-                let modified = if state.document_file.modified {
-                    "• "
-                } else {
-                    ""
-                };
-                self.window
-                    .set_title(Some(&format!("{modified}{} — {}", tab.title, self.localization().language().app_name())));
+            if !state.tabs.is_empty() {
+                let title = layer_ui::format_window_title(&state.tabs, state.document_file.modified, self.localization().language().app_name());
+                self.window.set_title(Some(&title));
             }
         }
         if regions & regions::SETTINGS != 0 {

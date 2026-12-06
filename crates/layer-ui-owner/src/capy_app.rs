@@ -150,6 +150,7 @@ pub enum CapyUiEvent {
     FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
+    ShowDrawings,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -1156,6 +1157,10 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::SessionRecovery(prompt) => {
                         let changed = self.host.set_session_recovery(prompt);
                         AppDirty { rebuild: changed, a11y: changed }
+                    }
+                    CapyUiEvent::ShowDrawings => {
+                        let opened = self.host.open_drawing_selector(now_ns);
+                        AppDirty { rebuild: opened, a11y: opened }
                     }
                     CapyUiEvent::QueryTarget(target, reply) => {
                         let _ = reply.send(self.host.target_rect(target));

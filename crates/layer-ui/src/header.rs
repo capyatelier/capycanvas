@@ -792,8 +792,8 @@ pub fn format_window_title(
         .map(|t| t.title.as_str())
         .filter(|title| !title.is_empty());
     match tab_title {
-        Some(title) if modified => format!("• {title} · {app_name}"),
-        Some(title) => format!("{title} · {app_name}"),
+        Some(title) if modified => format!("• {title} — {app_name}"),
+        Some(title) => format!("{title} — {app_name}"),
         None => app_name.to_owned(),
     }
 }
