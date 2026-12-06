@@ -25,7 +25,7 @@ use layer_ui_kit::metrics::layers::*;
 use layer_ui_kit::components::panel_layout::LayerPanelLayout;
 
 use crate::a11y::{
-    LAYER_BLEND_NODE_ID, LAYER_DELETE_NODE_ID, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID, LAYER_RENAME_RUN_NODE_ID,
+    LAYER_BLEND_NODE_ID, LAYER_DELETE_NODE_ID, LAYER_NEW_NODE_ID, LAYER_RENAME_NODE_ID,
     LAYERS_LIST_NODE_ID, layer_row_node_id,
 };
 use crate::panels::{
@@ -753,7 +753,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         view.paint(paint, theme, loc, &interaction, thumb_tex, mask_tex, state.dragging_id == Some(layer.id), record));
 
     if idx < 512 && ctx.declares_a11y() && body_hit.is_some() {
-        let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn, rename_run: ctx.scoped_node(LAYER_RENAME_RUN_NODE_ID) };
+        let ids = LayerRowSemantics { platform: ctx.snapshot.settings.platform, list: list_node, row: row_node, rename: rn };
         let clip = ctx.visible_clip();
         let bindings = &mut *ctx.a11y_bindings;
         view.declare_accessibility(&mut ctx.paint, &ctx.snapshot.settings.localization, ids, clip, owner, |node, kind| {

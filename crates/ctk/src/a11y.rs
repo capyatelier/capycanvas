@@ -322,6 +322,8 @@ pub fn text_run_node(text: String, bounds: Rect) -> Node {
     run
 }
 
+pub fn text_run_id(input: NodeId) -> NodeId { keyed_node(input.0, "text-run") }
+
 pub fn keyed_node(base: u64, key: impl Hash) -> NodeId {
     let base = NonZeroU64::new(base).unwrap_or(NonZeroU64::MIN);
     WidgetId::keyed(WidgetId::from_raw(base), key).to_accesskit()

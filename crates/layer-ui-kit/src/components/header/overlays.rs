@@ -791,6 +791,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                     ctk::TextFieldView { class: CapyTextInput::Field, field, rect: field_rect, state, placeholder: None, invalid: false }.paint(ctx, theme);
                     if ctx.declares_a11y() {
                         ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", panel.title, field_rect, false));
+                        ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
                     }
                 }
                 None => {
@@ -992,7 +993,7 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         transform: (view.transforms)(a11y::COMMAND_BAR_NODE_ID),
         ids: SearchDialogIds {
             parent: a11y::DRAWING_WORKSPACE_ROOT_NODE_ID, dialog: a11y::COMMAND_BAR_NODE_ID,
-            input: a11y::COMMAND_SEARCH_NODE_ID, run: a11y::COMMAND_SEARCH_RUN_NODE_ID,
+            input: a11y::COMMAND_SEARCH_NODE_ID,
             close: a11y::COMMAND_SEARCH_CLOSE_NODE_ID, results: a11y::COMMAND_RESULTS_NODE_ID,
             dialog_author: "command-bar",
             input_author: "command-search", close_author: "command-search-close",

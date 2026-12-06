@@ -1217,6 +1217,7 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
+        ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
         let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
         let notice = notice_id(&next);
         if notice != self.state.snapshot.as_deref().and_then(notice_id) {

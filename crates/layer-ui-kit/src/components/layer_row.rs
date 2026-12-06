@@ -222,7 +222,7 @@ pub enum LayerA11yKind { Row, Control(LayerRowControl), RenameInput }
 
 #[derive(Clone, Copy)]
 pub struct LayerRowSemantics {
-    pub list: NodeId, pub row: NodeId, pub rename: NodeId, pub rename_run: NodeId, pub platform: layer_ui::Platform,
+    pub list: NodeId, pub row: NodeId, pub rename: NodeId, pub platform: layer_ui::Platform,
 }
 
 impl LayerRowSemantics {
@@ -319,12 +319,8 @@ impl<'a> LayerRowView<'a> {
             bind(ids.rename, LayerA11yKind::RenameInput);
             let label = loc.text(if layer.group { MessageId::RESOURCES_LAYER_MENU_RENAME_GROUP } else { MessageId::RESOURCES_LAYER_MENU_RENAME_LAYER });
             let bounds = visible(rect);
-            ctx.a11y_owned_scrolled(None, ids.rename_run, owner.clone(), rect, clip, || field.text_run(bounds));
-            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), rect, clip, || {
-                let mut input = field.accessibility(author("rename"), &label, bounds, false);
-                input.set_children(vec![ids.rename_run]);
-                input
-            });
+            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), rect, clip, || field.accessibility(author("rename"), &label, bounds, false));
+            ctx.a11y_owned_scrolled(Some(ids.rename), ctk::a11y::text_run_id(ids.rename), owner.clone(), rect, clip, || field.text_run(bounds));
             ctx.request_focus(FocusPriority::INLINE_EDIT, ids.rename);
         } else {
             for (tag, rect, label) in [("name", Some(self.title), layer.label.as_str()),

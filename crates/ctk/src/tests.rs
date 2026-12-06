@@ -2004,6 +2004,32 @@ fn t5_ctrl_insert_copies_shift_insert_pastes_and_shift_delete_cuts() {
 }
 
 #[test]
+fn a5_text_field_exposes_its_caret_selection_and_character_geometry() {
+    use crate::text_edit::{KEYSYM_END, KEYSYM_LEFT};
+    let node = accesskit::NodeId(7);
+    let run_id = crate::a11y::text_run_id(node);
+    let bounds = Rect::new(10., 0., 200., 28.);
+    let mut field = crate::TextField::default();
+    field.set_node(node);
+    field.place(Some(bounds));
+    field.open("Iñk mé", 13.0, 1.0);
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_LEFT, "", false, true));
+    let _ = field.key(&text_key(KEYSYM_LEFT, "", false, true));
+    let input = field.accessibility("field", "Name", bounds, false);
+    let at = |character_index| accesskit::TextPosition { node: run_id, character_index };
+    assert_eq!(input.text_selection(), Some(&accesskit::TextSelection { anchor: at(6), focus: at(4) }));
+    let run = field.text_run(bounds);
+    assert_eq!(run.role(), accesskit::Role::TextRun);
+    assert_eq!(run.character_lengths(), [1, 2, 1, 1, 1, 2]);
+    let (positions, widths) = (run.character_positions().unwrap(), run.character_widths().unwrap());
+    assert_eq!((positions.len(), widths.len()), (6, 6));
+    assert!(positions.windows(2).all(|pair| pair[1] > pair[0]), "{positions:?}");
+    assert!(widths.iter().all(|width| *width > 0.0), "{widths:?}");
+    assert!(widths[4] > widths[0], "m is wider than I: {widths:?}");
+}
+
+#[test]
 fn text_field_copies_cuts_and_pastes_through_clipboard_effects() {
     use crate::{ImeEvent, KeyModifiers, KeyPress};
     let node = accesskit::NodeId(7);

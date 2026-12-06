@@ -22,7 +22,6 @@ pub const DIVIDER_BASE: u64 = 15_000; pub const COLUMN_DRAWER_BASE: u64 = 18_000
 pub const COLUMN_ICON_BASE: u64 = 19_000; pub const PANEL_TAB_BASE: u64 = 20_000;
 pub const SLIDER_BASE: u64 = 30_000; pub const SLIDER_INPUT_BASE: u64 = 35_000;
 pub const LAYERS_LIST_NODE_ID: NodeId = NodeId(40_000); pub const LAYER_ROW_BASE: u64 = 40_100;
-pub const LAYER_RENAME_RUN_NODE_ID: NodeId = NodeId(49_998);
 pub const LAYER_RENAME_NODE_ID: NodeId = NodeId(49_999);
 pub const COLOR_WHEEL_NODE_ID: NodeId = NodeId(50_000); pub const HDR_ARC_NODE_ID: NodeId = NodeId(50_001);
 pub const CURVE_PLOT_BASE: u64 = 52_000; pub const TOOL_GROUP_BASE: u64 = 55_000;

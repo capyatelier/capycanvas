@@ -979,6 +979,7 @@ fn paint_field<O: Copy + Eq + Hash, I>(
     TextFieldView { class, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme);
     if ctx.declares_a11y() {
         ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, entry.invalid));
+        ctx.a11y_owned_scrolled(Some(node), ctk::a11y::text_run_id(node), binding.owner, input, binding.clip, || field.text_run(input));
     }
     state
 }

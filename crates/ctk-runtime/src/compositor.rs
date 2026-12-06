@@ -995,6 +995,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         if resident_fonts.is_ready() {
             let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
             ui_renderer.set_font_context(font_cx);
+            ui_renderer.set_text_locale(resident_fonts.locale());
             font_epoch = ep;
         }
         let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
@@ -1301,6 +1302,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         if cur_font_epoch != self.font_epoch && self.resident_fonts.is_ready() {
             let (font_cx, ep, _) = self.resident_fonts.snapshot_font_context();
             self.driver.renderer.set_font_context(font_cx);
+            self.driver.renderer.set_text_locale(self.resident_fonts.locale());
             self.font_epoch = ep;
             self.pending_damage.mark_full();
             self.dirty = true;

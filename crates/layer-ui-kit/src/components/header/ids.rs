@@ -17,7 +17,6 @@ pub const CANVAS_NOTICE_TEXT_NODE_ID: NodeId = NodeId(15);
 pub const CANVAS_STATUS_NODE_ID: NodeId = NodeId(16);
 pub const COMMAND_BAR_NODE_ID: NodeId = NodeId(17);
 pub const COMMAND_SEARCH_NODE_ID: NodeId = NodeId(18);
-pub const COMMAND_SEARCH_RUN_NODE_ID: NodeId = NodeId(19);
 pub const COMMAND_SEARCH_CLOSE_NODE_ID: NodeId = NodeId(20);
 pub const COMMAND_RESULTS_NODE_ID: NodeId = NodeId(21);
 pub const HEADER_MENU_BASE: u64 = 100;

@@ -2919,7 +2919,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 131_000_000);
     let tree = host.build_accessibility_tree();
     let rename = crate::a11y::LAYER_RENAME_NODE_ID;
-    let run = crate::a11y::LAYER_RENAME_RUN_NODE_ID;
+    let run = ctk::a11y::text_run_id(rename);
     let input = &tree.nodes.iter().find(|(id, _)| *id == rename).expect("rename input").1;
     let text = &tree.nodes.iter().find(|(id, _)| *id == run).expect("rename text run").1;
     let target = host.target_rect(TargetQuery::LayerRenameInput).expect("live rename hit");
@@ -11691,6 +11691,31 @@ fn dismissed_canvas_notices_fade_out_on_the_fast_tier_without_taking_input_and_v
     let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, undo, viewport, 20 * ms + fast / 2 + 2);
     assert!(!released.ui_actions().any(|a| matches!(a, UiAction::Notice { .. })), "the dismissed notice never takes input");
     assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + fast), area));
+}
+
+#[test]
+fn t1_custom_accent_swatch_takes_a_typed_hex_like_the_gtk_entry() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceAction, PreferenceId, PreferenceValue, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+    let edit = |text: &str| UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Accent, value: PreferenceValue::Text(text.into()) } };
+    session.dispatch(edit("#12ab56")).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let field = dialog_node(D::Preference(PreferenceId::Accent), T::Field);
+    let tree = host.build_accessibility_tree();
+    let node = &tree.nodes.iter().find(|(id, _)| *id == field).expect("custom accent entry").1;
+    assert_eq!((node.role(), node.value()), (accesskit::Role::TextInput, Some("#12ab56")));
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, field, None, 1_000_000);
+    let key = |keysym: u32, utf8: &str, ctrl| KeyPress { keysym, utf8: utf8.into(), modifiers: KeyModifiers { ctrl, ..Default::default() } };
+    let _ = host.key_event(&key(u32::from('a'), "", true), 2_000_000);
+    for c in "#3366cc".chars() { let _ = host.key_event(&key(u32::from(c), &c.to_string(), false), 3_000_000); }
+    let submitted = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN, "\r", false), 4_000_000);
+    assert!(submitted.ui_actions().any(|action| *action == edit("#3366cc")), "{:?}", submitted.ops);
 }
 
 #[test]

@@ -8,7 +8,7 @@ use ctk_scene::{
 use etagere::{AtlasAllocator, size2};
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontData, FontFamily, FontFamilyName, FontFeature,
-    FontFeatures, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight,
+    FontFeatures, FontWeight, GenericFamily, Language, Layout, LayoutContext, LineHeight,
     PositionedLayoutItem, StyleProperty,
 };
 use skrifa::bitmap::{BitmapData, BitmapStrikes, Origin as BitmapOrigin};
@@ -174,11 +174,16 @@ static TABULAR_NUMS_FEATURE: std::sync::LazyLock<[FontFeature; 1]> = std::sync::
 pub struct TextShaper {
     font_cx: FontContext,
     layout_cx: LayoutContext<()>,
+    locale: Option<Language>,
 }
 
 impl TextShaper {
     pub fn set_font_context(&mut self, font_cx: FontContext) {
         self.font_cx = font_cx;
+    }
+
+    pub fn set_locale(&mut self, locale: Option<Language>) {
+        self.locale = locale;
     }
 
     pub(crate) fn layout(
@@ -198,6 +203,7 @@ impl TextShaper {
 
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, scale, true);
         builder.push_default(StyleProperty::FontSize(style.font_size));
+        builder.push_default(StyleProperty::Locale(self.locale));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(style.font_weight)));
         style.family.with_fallbacks(
             FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
@@ -311,6 +317,11 @@ impl GlyphAtlas {
 
     pub fn set_font_context(&mut self, font_cx: FontContext) {
         self.shaper.set_font_context(font_cx);
+        self.layouts.clear();
+    }
+
+    pub fn set_text_locale(&mut self, locale: Option<Language>) {
+        self.shaper.set_locale(locale);
         self.layouts.clear();
     }
 

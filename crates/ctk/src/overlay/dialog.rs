@@ -484,7 +484,6 @@ pub struct SearchDialogIds<'a> {
     pub parent: NodeId,
     pub dialog: NodeId,
     pub input: NodeId,
-    pub run: NodeId,
     pub close: NodeId,
     pub results: NodeId,
     pub dialog_author: &'a str,
@@ -643,12 +642,8 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
             .finish();
         ctx.hit_unconditional(close_rect, self.close_hit);
         if !ctx.declares_a11y() { return; }
-        ctx.a11y(None, ids.run, || self.field.text_run(input_rect));
-        ctx.a11y(Some(ids.dialog), ids.input, || {
-            let mut node = self.field.accessibility(ids.input_author, self.input_label, input_rect, false);
-            node.set_children(vec![ids.run]);
-            node
-        });
+        ctx.a11y(Some(ids.dialog), ids.input, || self.field.accessibility(ids.input_author, self.input_label, input_rect, false));
+        ctx.a11y(Some(ids.input), crate::a11y::text_run_id(ids.input), || self.field.text_run(input_rect));
         ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
     }
 }
@@ -720,7 +715,7 @@ mod tests {
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {
-                parent: NodeId(1), dialog: NodeId(30), input: NodeId(31), run: NodeId(32),
+                parent: NodeId(1), dialog: NodeId(30), input: NodeId(31),
                 close: NodeId(33), results: NodeId(34),
                 dialog_author: "dlg", input_author: "inp", close_author: "cls",
                 results_author: "res", result_prefix: "row-",

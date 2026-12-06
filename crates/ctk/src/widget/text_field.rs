@@ -1,9 +1,9 @@
 use std::cell::Cell;
 
-use accesskit::{Action, Invalid, Node, NodeId, Role};
+use accesskit::{Action, Invalid, Node, NodeId, Role, TextPosition, TextSelection};
 use ctk_scene::{Radii, Rect, TextAlign};
 
-use crate::a11y::{labeled_node, text_run_node};
+use crate::a11y::{labeled_node, text_run_id, text_run_node};
 use crate::dispatch::{DoubleClickTracker, Effect, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -185,10 +185,24 @@ impl TextField {
         if invalid { node.set_invalid(Invalid::True); }
         node.add_action(Action::Focus);
         node.add_action(Action::SetValue);
+        if let (Some(editor), Some(run)) = (self.editor.as_ref(), self.node().map(text_run_id)) {
+            let (anchor, focus) = editor.selection_characters();
+            let at = |character_index| TextPosition { node: run, character_index };
+            node.set_text_selection(TextSelection { anchor: at(anchor), focus: at(focus) });
+        }
         node
     }
 
-    pub fn text_run(&self, bounds: Rect) -> Node { text_run_node(self.text().to_owned(), bounds) }
+    pub fn text_run(&self, bounds: Rect) -> Node {
+        let mut run = text_run_node(self.text().to_owned(), bounds);
+        if let Some(editor) = self.editor.as_ref() {
+            let lead = self.line_inset.get().map_or(0.0, |inset| inset.x);
+            let (positions, widths): (Vec<f32>, Vec<f32>) = editor.character_spans().into_iter().map(|(x, width)| (lead + x, width)).unzip();
+            run.set_character_positions(positions);
+            run.set_character_widths(widths);
+        }
+        run
+    }
 
     pub fn sync(&mut self) {
         let Some(editor) = self.editor.as_mut() else { return };

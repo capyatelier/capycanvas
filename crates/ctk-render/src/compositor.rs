@@ -733,6 +733,10 @@ impl UiRenderer {
         self.glyph_atlas.set_font_context(font_cx);
     }
 
+    pub fn set_text_locale(&mut self, locale: Option<parley::Language>) {
+        self.glyph_atlas.set_text_locale(locale);
+    }
+
     pub fn estimated_gpu_bytes(&self) -> u64 {
         let custom_bytes: u64 = self.custom_nodes.values().map(|n| n.estimated_gpu_bytes()).sum();
         self.glyph_atlas.estimated_bytes()

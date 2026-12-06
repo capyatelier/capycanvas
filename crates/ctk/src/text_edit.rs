@@ -217,6 +217,7 @@ impl InlineTextEditor {
                 FontFamilyName::Generic(GenericFamily::Emoji),
             ])),
         ));
+        editor.edit_styles().insert(StyleProperty::Locale(fonts.locale()));
         editor.set_text(initial_text);
         let (resident, font_epoch, _) = fonts.snapshot_font_context();
         let font_cx = if font_epoch == 0 { FontContext::new() } else { resident };
@@ -232,6 +233,7 @@ impl InlineTextEditor {
     pub(crate) fn sync_fonts(&mut self) -> bool {
         if self.fonts.epoch() == self.font_epoch { return false; }
         (self.font_cx, self.font_epoch, _) = self.fonts.snapshot_font_context();
+        self.editor.edit_styles().insert(StyleProperty::Locale(self.fonts.locale()));
         self.editor.set_width(None);
         self.refresh_fonts_for_text();
         true
@@ -507,6 +509,28 @@ impl InlineTextEditor {
             anchor_byte,
             composing: self.editor.is_composing(),
         }
+    }
+
+    pub fn character_spans(&self) -> Vec<(f32, f32)> {
+        let Some(layout) = self.editor.try_layout() else { return Vec::new() };
+        let text = self.raw_text();
+        let inv_scale = 1.0 / self.scale.max(0.5);
+        let scroll_x = self.scroll_x.get();
+        let x_at = |index: usize| {
+            let affinity = if index == text.len() { parley::layout::Affinity::Upstream } else { parley::layout::Affinity::Downstream };
+            parley::Cursor::from_byte_index(layout, index, affinity).geometry(layout, 0.0).x0 as f32 * inv_scale - scroll_x
+        };
+        text.char_indices().map(|(start, c)| {
+            let (a, b) = (x_at(start), x_at(start + c.len_utf8()));
+            (a.min(b), (b - a).abs())
+        }).collect()
+    }
+
+    pub fn selection_characters(&self) -> (usize, usize) {
+        let text = self.raw_text();
+        let selection = self.editor.raw_selection();
+        let chars = |index: usize| text[..floor_char_boundary(text, index)].chars().count();
+        (chars(selection.anchor().index()), chars(selection.focus().index()))
     }
 
     pub fn paint_geometry(&self, line: Rect) -> InlineEditorGeometry {

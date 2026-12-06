@@ -50,7 +50,11 @@ impl PanelTextInput {
         if let Some(world) = ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(node, CursorIcon::Text), None, |_, world| {
             (crate::targets::A11yBinding::PanelTextInput(self.key),
                 self.field.accessibility(format!("panel-input-{}", self.key), label, world, false))
-        }) { self.field.place(Some(world)); }
+        }) {
+            self.field.place(Some(world));
+            let bounds = world.intersect(ctx.visible_clip());
+            if ctx.declares_a11y() { ctx.declare_scrolled(Some(node), ctk::a11y::text_run_id(node), rect, || self.field.text_run(bounds)); }
+        }
         true
     }
 }

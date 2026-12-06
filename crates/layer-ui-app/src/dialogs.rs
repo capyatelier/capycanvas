@@ -201,6 +201,7 @@ impl<'a> OpenDialog<'a> {
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
+                        PreferenceKind::Swatches { custom, .. } if row.visible && custom_swatch_selected(&row.kind) => Some((DialogItem::Preference(row.id), FormValue::Text(custom))),
                         _ => None,
                     })).collect(),
             Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
@@ -508,6 +509,10 @@ impl<'a> OpenDialog<'a> {
                 TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
                 _ => None,
             };
+        }
+        if let (Self::Preferences(view), DialogItem::Preference(id), TextFieldEvent::Submitted(text) | TextFieldEvent::Blurred(text)) = (self, item, event)
+            && view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).any(|row| row.id == id && custom_swatch_selected(&row.kind)) {
+            return Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Text(text.clone()) }));
         }
         if let Self::PalettePrompt(view) = self {
             return match event {
@@ -1221,6 +1226,10 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
     }
 }
 
+fn custom_swatch_selected(kind: &PreferenceKind) -> bool {
+    matches!(kind, PreferenceKind::Swatches { swatches, selected, .. } if swatches.get(*selected as usize).is_some_and(|swatch| swatch.custom))
+}
+
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
     if let Some(form) = shortcuts::form(view, fields) { return form; }
     if !view.query.is_empty() {
@@ -1249,14 +1258,16 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry { selected: index == *selected as usize, ..entry(label) }).collect());
                     FormControl::Value("")
                 }
-                PreferenceKind::Swatches { swatches, selected, inline, .. } => {
+                PreferenceKind::Swatches { swatches, selected, inline, placeholder, .. } => {
                     let layout = if *inline { SwatchLayout::Inline } else { SwatchLayout::Below };
                     chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
                         swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None }, FormSwatch::hex),
                         label: &swatch.label, selected: index == *selected as usize, icon: swatch.icon.as_deref(),
                         ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)),
                     }).collect()));
-                    FormControl::Value("")
+                    if custom_swatch_selected(&pref.kind) {
+                        FormControl::Field { field: fields.field(id), placeholder, unit: "", steps: false }
+                    } else { FormControl::Value("") }
                 }
                 PreferenceKind::Number { .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: "", steps: true },
                 PreferenceKind::Info { value } => FormControl::Value(value),

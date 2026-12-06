@@ -12,7 +12,7 @@ use parley::fontique::{
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext, FontFamily, FontFamilyName, FontFeature,
-    FontFeatures, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight, StyleProperty,
+    FontFeatures, FontWeight, GenericFamily, Language, Layout, LayoutContext, LineHeight, StyleProperty,
 };
 
 static TABULAR_NUMS_FEATURE: LazyLock<[FontFeature; 1]> = LazyLock::new(|| {
@@ -42,7 +42,7 @@ pub struct FontPackage {
 enum FontRole {
     Generic(GenericFamily),
     Script(Script),
-    Fallback,
+    Fallback(Option<char>),
     Named,
     BundledSans(&'static str),
 }
@@ -53,7 +53,7 @@ impl FontPackage {
     }
 
     pub fn fallback(blobs: Vec<Blob<u8>>) -> Self {
-        Self { blobs, role: FontRole::Fallback }
+        Self { blobs, role: FontRole::Fallback(None) }
     }
 
     pub fn named(blobs: Vec<Blob<u8>>) -> Self {
@@ -194,10 +194,9 @@ impl FontSource for SystemFontSource {
         builder.push_default(StyleProperty::FontFamily(FontFamily::List(families[..].into())));
         let mut layout: Layout<()> = builder.build(sample);
         layout.break_all_lines(None);
-        let matched_blob = layout
-            .lines()
-            .flat_map(|line| line.runs())
-            .find(|run| run.clusters().flat_map(|c| c.glyphs()).any(|g| g.id != 0))
+        let inked = || layout.lines().flat_map(|line| line.runs())
+            .filter(|run| run.clusters().flat_map(|c| c.glyphs()).any(|g| g.id != 0));
+        let matched_blob = inked().find(|run| font_maps_char(run.font(), query.ch)).or_else(|| inked().next())
             .map(|run| run.font().data.clone())?;
         let family_info = {
             let mut probe = empty_resident_collection();
@@ -219,6 +218,11 @@ impl FontSource for SystemFontSource {
         };
         Some(if query.is_emoji { FontPackage::generic(GenericFamily::Emoji, blobs) } else { FontPackage::fallback(blobs) })
     }
+}
+
+fn font_maps_char(font: &parley::FontData, ch: char) -> bool {
+    use skrifa::MetadataProvider;
+    skrifa::FontRef::from_index(font.data.as_ref(), font.index).is_ok_and(|font| font.charmap().map(ch).is_some())
 }
 
 fn empty_resident_collection() -> Collection {
@@ -287,6 +291,7 @@ struct StoreState {
     script_fallbacks: HashMap<Script, Vec<FamilyId>>,
     requested_fallbacks: HashSet<FallbackQuery>,
     bundled_sans: Option<&'static str>,
+    locale: Option<Language>,
 }
 
 impl StoreState {
@@ -300,6 +305,7 @@ impl StoreState {
             script_fallbacks: HashMap::new(),
             requested_fallbacks: HashSet::new(),
             bundled_sans: None,
+            locale: None,
         }
     }
 
@@ -369,11 +375,34 @@ impl StoreState {
             (_, FontRole::Script(script)) if is_concrete_script(script) => self.script_fallbacks.entry(script).or_default(),
             _ => &mut self.fallback_families,
         };
-        let changed = push_unique(families, &family_ids) || registered_new;
+        let changed = match package.role {
+            FontRole::Fallback(Some(ch)) if primary.is_none() => self.place_fallback_ahead(&family_ids, ch) || registered_new,
+            _ => push_unique(families, &family_ids) || registered_new,
+        };
         if changed {
             self.rebuild_family_maps();
         }
         (changed, changed && primary.is_some())
+    }
+
+    fn place_fallback_ahead(&mut self, family_ids: &[FamilyId], ch: char) -> bool {
+        let before = self.fallback_families.clone();
+        let kept: Vec<FamilyId> = before.iter().copied().filter(|family| !family_ids.contains(family)).collect();
+        let at = kept.iter().position(|&family| !self.family_maps_char(family, ch)).unwrap_or(kept.len());
+        self.fallback_families = kept[..at].iter().chain(family_ids).chain(&kept[at..]).copied().collect();
+        self.fallback_families != before
+    }
+
+    fn family_maps_char(&mut self, family: FamilyId, ch: char) -> bool {
+        let mut cache = SourceCache::default();
+        let mut query = self.collection.query(&mut cache);
+        query.set_families([parley::fontique::QueryFamily::Id(family)]);
+        let mut maps = false;
+        query.matches_with(|font| {
+            maps = font.charmap().and_then(|charmap| charmap.map(ch)).is_some_and(|glyph| glyph != 0);
+            if maps { parley::fontique::QueryStatus::Stop } else { parley::fontique::QueryStatus::Continue }
+        });
+        maps
     }
 
     fn rebuild_family_maps(&mut self) {
@@ -499,9 +528,7 @@ fn resident_covers_query(
     layout
         .lines()
         .flat_map(|line| line.runs())
-        .flat_map(|run| run.clusters())
-        .flat_map(|cluster| cluster.glyphs())
-        .any(|g| g.id != 0)
+        .any(|run| run.clusters().flat_map(|cluster| cluster.glyphs()).any(|g| g.id != 0) && font_maps_char(run.font(), query.ch))
 }
 
 struct FontWorker {
@@ -518,8 +545,9 @@ impl FontWorker {
             }
             WorkerMsg::Fallback(query) => {
                 if !resident_covers_query(shared, &mut self.probe_layout_cx, query)
-                    && let Some(package) = self.source.load_fallback(query)
+                    && let Some(mut package) = self.source.load_fallback(query)
                 {
+                    if let FontRole::Fallback(target) = &mut package.role { *target = Some(query.ch); }
                     shared.publish_packages(vec![package], false, false);
                 }
             }
@@ -565,6 +593,20 @@ impl ResidentFontStore {
 
     pub fn epoch(&self) -> u64 {
         self.shared.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn locale(&self) -> Option<Language> { self.shared.state.lock().unwrap().locale }
+
+    pub fn set_locale(&self, tag: &str) -> bool {
+        let locale = Language::parse(tag).ok();
+        let epoch = {
+            let mut state = self.shared.state.lock().unwrap();
+            if state.locale == locale { return false; }
+            state.locale = locale;
+            self.shared.epoch.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.shared.notify_change(epoch);
+        true
     }
 
     pub fn primary_epoch(&self) -> u64 {
@@ -758,6 +800,7 @@ pub struct ParleyTextMeasurer {
     layout_cx: LayoutContext<()>,
     synced_epoch: u64,
     synced_primary_epoch: u64,
+    locale: Option<Language>,
     has_fonts: bool,
     saw_unresolved: bool,
     local_requested: HashSet<FallbackQuery>,
@@ -777,12 +820,13 @@ impl ParleyTextMeasurer {
     pub fn with_fonts(fonts: Arc<ResidentFontStore>) -> Self {
         let (font_cx, synced_epoch, synced_primary_epoch) = fonts.snapshot_font_context();
         Self {
+            locale: fonts.locale(),
+            has_fonts: fonts.has_fonts(),
             fonts,
             font_cx,
             layout_cx: LayoutContext::new(),
             synced_epoch,
             synced_primary_epoch,
-            has_fonts: synced_epoch > 0,
             saw_unresolved: false,
             local_requested: HashSet::new(),
         }
@@ -803,7 +847,8 @@ impl ParleyTextMeasurer {
             &mut self.synced_primary_epoch,
         );
         if outcome.changed {
-            self.has_fonts = outcome.epoch > 0;
+            self.has_fonts = self.fonts.has_fonts();
+            self.locale = self.fonts.locale();
         }
         outcome
     }
@@ -829,20 +874,23 @@ pub(crate) fn missing_glyphs(
                 if cluster.is_space_or_nbsp() || cluster.is_hard_line_break() {
                     continue;
                 }
-                if !cluster.glyphs().any(|g| g.id == 0) {
-                    continue;
-                }
-                unresolved = true;
-                let is_emoji = cluster.is_emoji();
                 let Some(slice) = text.get(cluster.text_range()) else {
                     continue;
                 };
+                let missing = cluster.glyphs().any(|g| g.id == 0);
+                let decomposed = !missing && cluster.glyphs().count() > slice.chars().count();
+                if !missing && !decomposed {
+                    continue;
+                }
+                unresolved |= missing;
+                let is_emoji = cluster.is_emoji();
                 for ch in slice.chars() {
-                    if !needs_glyph_fallback(ch) {
+                    if !needs_glyph_fallback(ch) || decomposed && font_maps_char(run.font(), ch) {
                         continue;
                     }
                     let query = FallbackQuery { ch, family, is_emoji };
                     if request(query) {
+                        unresolved = true;
                         requested += 1;
                         if requested >= MAX_MISSING_PER_MEASURE {
                             return true;
@@ -883,6 +931,7 @@ impl TextMeasurer for ParleyTextMeasurer {
         let generic = generic_family(req.style.family);
         let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, req.text, 1.0, true);
         builder.push_default(StyleProperty::FontSize(size));
+        builder.push_default(StyleProperty::Locale(self.locale));
         builder.push_default(StyleProperty::FontWeight(FontWeight::new(req.style.font_weight)));
         req.style.family.with_fallbacks(
             FontFamilyName::Generic(generic), FontFamilyName::Generic(GenericFamily::Emoji), FontFamilyName::named,
@@ -1466,6 +1515,56 @@ mod tests {
         assert_eq!(s3, Size::new(30.0, 15.0));
         assert_eq!(measurer.calls, 2);
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn t13_hangul_cjk_thai_and_vietnamese_shape_from_fonts_that_map_each_character_in_the_ui_locale() {
+        let glyphs = |text: &str| { let mut chars: Vec<_> = text.chars().map(|ch| (ch, 900)).collect(); chars.sort(); chars.dedup(); chars };
+        let decomposer_chars = "日本語简体中文\u{1112}\u{1161}\u{11AB}\u{1100}\u{116E}\u{11A8}\u{110B}\u{1165}e\u{0302}\u{0301}\u{0323}";
+        let decomposer = FontPackage::fallback(vec![build_synthetic_ttf("Decomposer", "Regular", 400, 500, &glyphs(decomposer_chars), &[])]);
+        let hangul = FontPackage::fallback(vec![build_synthetic_ttf("Hangul", "Regular", 400, 500, &glyphs("한국어"), &[])]);
+        let viet = FontPackage::fallback(vec![build_synthetic_ttf("Viet", "Regular", 400, 500, &glyphs("ếệ"), &[])]);
+        let thai = FontPackage::fallback(vec![build_synthetic_ttf("Thai", "Regular", 400, 500, &glyphs("ภาษไทย"), &[])]);
+        let mut fallback_glyphs = HashMap::new();
+        for (chars, package) in [(decomposer_chars, &decomposer), ("한국어", &hangul), ("ếệ", &viet), ("ภาษไทย", &thai)] {
+            for ch in chars.chars() { fallback_glyphs.insert(ch, package.clone()); }
+        }
+        let store = ResidentFontStore::with_source(GuardedFontSource {
+            ui_thread: std::thread::current().id(), ui_opens: Arc::default(), bg_initial_opens: Arc::default(),
+            bg_fallback_opens: Arc::default(), fallback_gate: None,
+            initial: vec![FontPackage::generic(GenericFamily::SansSerif, vec![build_synthetic_ttf("TestSans", "Regular", 400, 500, &glyphs("TingVte "), &[])])],
+            fallback_glyphs,
+        });
+        store.wait_until_ready();
+        let epoch = store.epoch();
+        assert!(store.set_locale("ko") && !store.set_locale("ko") && store.epoch() > epoch);
+        let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
+        assert_eq!(measurer.locale, Language::parse("ko").ok());
+        let settle = |measurer: &mut ParleyTextMeasurer, text: &str| for _ in 0..3 {
+            measurer.sync_fonts();
+            measurer.measure(text, 16.0, 400.0, None);
+            store.wait_idle();
+        };
+        settle(&mut measurer, "日本語 简体中文");
+        for text in ["한국어", "Tiếng Việt", "ภาษาไทย", "日本語", "简体中文"] {
+            settle(&mut measurer, text);
+            let (mut font_cx, _, _) = store.snapshot_font_context();
+            let mut layout_cx = LayoutContext::<()>::new();
+            let mut builder = layout_cx.ranged_builder(&mut font_cx, text, 1.0, true);
+            builder.push_default(StyleProperty::FontSize(16.0));
+            builder.push_default(StyleProperty::Locale(store.locale()));
+            builder.push_default(StyleProperty::FontFamily(FontFamily::List([FontFamilyName::Generic(GenericFamily::SansSerif)][..].into())));
+            let mut layout: Layout<()> = builder.build(text);
+            layout.break_all_lines(None);
+            for run in layout.lines().flat_map(|line| line.runs()) {
+                for cluster in run.clusters().filter(|cluster| !cluster.is_space_or_nbsp()) {
+                    let source = &text[cluster.text_range()];
+                    assert!(cluster.glyphs().all(|g| g.id != 0), "{text}: {source} has a missing glyph");
+                    assert!(source.chars().all(|ch| font_maps_char(run.font(), ch)), "{text}: {source} was decomposed into a font without it");
+                    assert_eq!(cluster.glyphs().count(), source.chars().count(), "{text}: {source} shapes to precomposed glyphs");
+                }
+            }
+        }
     }
 
     #[test]
