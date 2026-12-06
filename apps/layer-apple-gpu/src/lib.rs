@@ -67,18 +67,19 @@ mod host {
         }
     }
 
-    #[cfg(target_os = "ios")]
     fn pen_device_info(device: &content_input::InputDevice) -> Arc<layer_ui::PenDeviceInfo> {
+        let identity = &device.identity;
         Arc::new(layer_ui::PenDeviceInfo {
             id: device.id,
-            key: "apple:pencil".into(),
+            key: if cfg!(target_os = "ios") {
+                "apple:pencil".into()
+            } else {
+                crate::appkit_pen_key(identity.vendor, identity.hardware_id, identity.serial)
+            },
             label: String::new(),
             native_to_surface: layer_core::TiltAxes::aligned(device.tilt_frame),
         })
     }
-
-    #[cfg(target_os = "macos")]
-    use layer_ui_owner::headless_pen_device_info as pen_device_info;
 
     pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
         let app = GpuApp::launch_with_platform(
@@ -136,11 +137,28 @@ mod host {
 #[cfg(target_vendor = "apple")]
 pub use host::{APP_ID, DEFAULT_INITIAL_SIZE, launch_app, run};
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn appkit_pen_key(vendor: Option<u16>, unique: u64, serial: u64) -> String {
+    let vendor = vendor.unwrap_or_default();
+    match (unique, serial) {
+        (0, 0) => "appkit:pen".into(),
+        (0, serial) => format!("appkit:{vendor}:serial:{serial}"),
+        (unique, _) => format!("appkit:{vendor}:tool:{unique}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn values(plist: &str, key: &str) -> String {
         let after = plist.split_once(&format!("<key>{key}</key>")).map(|(_, rest)| rest).unwrap_or_default();
         after.split("<key>").next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn mob_4_macos_tablets_keep_the_shipped_per_pen_keys() {
+        assert_eq!(super::appkit_pen_key(Some(0x56a), 0x8_0000_1234, 77), "appkit:1386:tool:34359743028");
+        assert_eq!(super::appkit_pen_key(Some(0x56a), 0, 77), "appkit:1386:serial:77");
+        assert_eq!(super::appkit_pen_key(None, 0, 0), "appkit:pen");
     }
 
     #[test]

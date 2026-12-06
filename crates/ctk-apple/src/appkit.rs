@@ -16,12 +16,15 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, 
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::services::{DragSession, DropPhase};
 use crate::clock::uptime_ns;
+use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
+use crate::pencil::{PencilInput, PencilTouch};
+use content_input::{DeviceIdentity, PenPhase, ToolKind};
 use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest};
 use block2::RcBlock;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
     NSOpenPanel, NSSavePanel, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
-    NSEventModifierFlags, NSEventPhase, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSPointingDeviceType, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -38,6 +41,8 @@ pub(crate) struct ViewIvars {
     cursor_hidden: Cell<bool>,
     drag: RefCell<DragSession>,
     key_down: RefCell<Option<Retained<NSEvent>>>,
+    tablet: RefCell<PencilInput>,
+    gesture: RefCell<TrackpadGesture>,
 }
 
 define_class!(
@@ -97,12 +102,51 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.pointer_moved(event);
+            if !self.tablet_hover(event) {
+                self.pointer_moved(event);
+            }
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_moved(event);
+            if !self.tablet(event, PenPhase::Move) {
+                self.pointer_moved(event);
+            }
+        }
+
+        #[unsafe(method(tabletPoint:))]
+        fn tablet_point(&self, event: &NSEvent) {
+            self.tablet(event, PenPhase::Move);
+        }
+
+        #[unsafe(method(tabletProximity:))]
+        fn tablet_proximity(&self, event: &NSEvent) {
+            let eraser = event.pointingDeviceType() == NSPointingDeviceType::Eraser;
+            let mut tablet = self.ivars().tablet.borrow_mut();
+            tablet.set_tool(if eraser { ToolKind::Eraser } else { ToolKind::Pen });
+            if event.isEnteringProximity() {
+                tablet.identify(DeviceIdentity {
+                    vendor: u16::try_from(event.vendorID()).ok(),
+                    serial: event.pointingDeviceSerialNumber() as u64,
+                    hardware_id: event.uniqueID(),
+                    ..DeviceIdentity::default()
+                });
+            }
+            drop(tablet);
+            if !event.isEnteringProximity() {
+                let contact = self.ivars().tablet.borrow().contact();
+                with_state(|state| state.route(RouterInput::ContactLeave { contact, time_ns: seconds_to_ns(event.timestamp()) }));
+            }
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            self.gesture(event, GesturePart::Scale, (1. + event.magnification()) as f32, 0.);
+        }
+
+        #[unsafe(method(rotateWithEvent:))]
+        fn rotate_with_event(&self, event: &NSEvent) {
+            self.gesture(event, GesturePart::Rotate, 1., -event.rotation().to_radians());
         }
 
         #[unsafe(method(rightMouseDragged:))]
@@ -118,12 +162,16 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.ivars().last_press.replace(Some(event.retain()));
-            self.pointer_button(event, MouseButton::Primary, true);
+            if !self.tablet(event, PenPhase::Down) {
+                self.pointer_button(event, MouseButton::Primary, true);
+            }
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            self.pointer_button(event, MouseButton::Primary, false);
+            if !self.tablet(event, PenPhase::Up) {
+                self.pointer_button(event, MouseButton::Primary, false);
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
@@ -357,6 +405,8 @@ fn plain_text(string: &AnyObject) -> String {
     }
 }
 
+const TABLET_CONTACT: usize = 1;
+
 fn other_button(event: &NSEvent) -> MouseButton {
     if event.buttonNumber() == 2 { MouseButton::Middle } else { MouseButton::Other }
 }
@@ -417,6 +467,55 @@ impl CtkView {
             with_state(|state| state.route(RouterInput::Drop(input)));
         }
         if drag.accepts() { NSDragOperation::Copy } else { NSDragOperation::None }
+    }
+
+    fn tablet_touch(&self, event: &NSEvent) -> PencilTouch {
+        let [x, y] = self.location(event);
+        let tilt = event.tilt();
+        crate::pencil::tablet_touch([f64::from(x), f64::from(y)], event.pressure(), [tilt.x, tilt.y], f64::from(event.rotation()), seconds_to_ns(event.timestamp()))
+    }
+
+    fn tablet(&self, event: &NSEvent, phase: PenPhase) -> bool {
+        let drawing = self.ivars().tablet.borrow().drawing();
+        let pen = event.subtype() == NSEventSubtype::TabletPoint;
+        if !(drawing || (pen && phase == PenPhase::Down)) {
+            return false;
+        }
+        let Some(scale) = with_state(|state| f64::from(state.scale())) else { return true };
+        let touch = self.tablet_touch(event);
+        let mut tablet = self.ivars().tablet.borrow_mut();
+        tablet.touches(TABLET_CONTACT, phase, &[touch], &[], scale, uptime_ns(), |batch| {
+            with_state(|state| state.contact(batch));
+        });
+        true
+    }
+
+    fn tablet_hover(&self, event: &NSEvent) -> bool {
+        if event.subtype() != NSEventSubtype::TabletPoint {
+            return false;
+        }
+        let Some(scale) = with_state(|state| f64::from(state.scale())) else { return true };
+        let batch = self.ivars().tablet.borrow().hover(&self.tablet_touch(event), scale, uptime_ns());
+        if let Some(batch) = batch {
+            with_state(|state| state.contact(batch));
+        }
+        true
+    }
+
+    fn gesture(&self, event: &NSEvent, part: GesturePart, factor: f32, rotation_radians: f32) {
+        let phase = event.phase();
+        let stage = if phase.contains(NSEventPhase::Began) {
+            GestureStage::Began
+        } else if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+            GestureStage::Ended
+        } else {
+            GestureStage::Changed
+        };
+        let Some(scale_factor) = with_state(|state| state.scale()) else { return };
+        let step = GestureStep { part, stage, factor, rotation_radians, origin_logical: self.location(event), scale_factor };
+        if let Some(pinch) = self.ivars().gesture.borrow_mut().step(step) {
+            with_state(|state| state.route(pinch));
+        }
     }
 
     fn pointer_moved(&self, event: &NSEvent) {

@@ -2,6 +2,8 @@ use crate::clock::uptime_ns;
 use crate::pacing::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::fingers::FingerInput;
+use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
+use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::pacing::FALLBACK_PERIOD_NS;
@@ -11,7 +13,7 @@ use ctk_runtime::ime::ImeFocus;
 use std::ops::Range;
 use crate::vsync::{Vsync, VsyncTarget};
 use content_input::PenPhase;
-use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
+use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{FormFactor, ShellLaunchConfig};
@@ -19,7 +21,7 @@ use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{
@@ -33,7 +35,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
     UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
-    UIHoverGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
+    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
@@ -47,12 +49,16 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const SECONDARY_BUTTON: isize = 1 << 1;
+const SCROLL_TYPES_ALL: isize = 3;
 const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
 const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
     keyboard: Cell<f64>,
+    pointer_button: Cell<Option<MouseButton>>,
+    gesture: RefCell<TrackpadGesture>,
     fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
@@ -118,6 +124,54 @@ define_class!(
                     with_state(|state| state.contact(batch));
                 }
             }
+        }
+
+        #[unsafe(method(pointerHovered:))]
+        fn pointer_hovered(&self, recognizer: &UIHoverGestureRecognizer) {
+            let point = recognizer.locationInView(Some(self));
+            let time_ns = uptime_ns();
+            match recognizer.state() {
+                UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed => {
+                    with_state(|state| state.pointer_move([point.x as f32, point.y as f32], KeyModifiers::default(), time_ns));
+                }
+                UIGestureRecognizerState::Ended | UIGestureRecognizerState::Cancelled => {
+                    with_state(|state| state.pointer_leave(time_ns));
+                }
+                _ => {}
+            }
+        }
+
+        #[unsafe(method(trackpadPinched:))]
+        fn trackpad_pinched(&self, recognizer: &UIPinchGestureRecognizer) {
+            let factor = recognizer.scale() as f32;
+            recognizer.setScale(1.);
+            self.trackpad(recognizer, GesturePart::Scale, factor, 0.);
+        }
+
+        #[unsafe(method(trackpadRotated:))]
+        fn trackpad_rotated(&self, recognizer: &UIRotationGestureRecognizer) {
+            let rotation = recognizer.rotation() as f32;
+            recognizer.setRotation(0.);
+            self.trackpad(recognizer, GesturePart::Rotate, 1., rotation);
+        }
+
+        #[unsafe(method(trackpadScrolled:))]
+        fn trackpad_scrolled(&self, recognizer: &UIPanGestureRecognizer) {
+            let moved = recognizer.translationInView(Some(self));
+            recognizer.setTranslation_inView(CGPoint::new(0., 0.), Some(self));
+            let ended = !matches!(recognizer.state(), UIGestureRecognizerState::Began | UIGestureRecognizerState::Changed);
+            let motion = ScrollMotion {
+                source: ScrollSource::Touchpad,
+                delta: ScrollDelta::Pixels([-moved.x as f32, -moved.y as f32]),
+                phase: if ended { ScrollPhase::End } else { ScrollPhase::Update },
+            };
+            let point = recognizer.locationInView(Some(self));
+            with_state(|state| state.scroll([point.x as f32, point.y as f32], motion, KeyModifiers::default(), uptime_ns()));
+        }
+
+        #[unsafe(method(gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:))]
+        fn recognizes_simultaneously(&self, _recognizer: &UIGestureRecognizer, _other: &UIGestureRecognizer) -> bool {
+            true
         }
 
         #[unsafe(method(pencilHovered:))]
@@ -526,6 +580,7 @@ impl CtkView {
         let hover = unsafe { UIHoverGestureRecognizer::initWithTarget_action(UIHoverGestureRecognizer::alloc(mtm), Some(target), Some(sel!(pencilHovered:))) };
         hover.setAllowedTouchTypes(&NSArray::from_retained_slice(&[NSNumber::new_isize(UITouchType::Pencil.0)]));
         view.addGestureRecognizer(&hover);
+        view.add_pointer_recognizers(mtm, target);
         let drops = DropTarget::new(mtm);
         let interaction = UIDropInteraction::initWithDelegate(UIDropInteraction::alloc(mtm), ProtocolObject::from_ref(&*drops));
         view.addInteraction(ProtocolObject::from_ref(&*interaction));
@@ -606,11 +661,72 @@ impl CtkView {
         });
     }
 
+    fn add_pointer_recognizers(&self, mtm: MainThreadMarker, target: &AnyObject) {
+        let pointer = NSArray::from_retained_slice(&[NSNumber::new_isize(UITouchType::IndirectPointer.0)]);
+        let hover = unsafe { UIHoverGestureRecognizer::initWithTarget_action(UIHoverGestureRecognizer::alloc(mtm), Some(target), Some(sel!(pointerHovered:))) };
+        hover.setAllowedTouchTypes(&pointer);
+        self.addGestureRecognizer(&hover);
+        let recognizers: [(&AnyClass, Sel, &NSArray<NSNumber>); 3] = [
+            (UIPinchGestureRecognizer::class(), sel!(trackpadPinched:), &pointer),
+            (UIRotationGestureRecognizer::class(), sel!(trackpadRotated:), &pointer),
+            (UIPanGestureRecognizer::class(), sel!(trackpadScrolled:), &NSArray::new()),
+        ];
+        for (class, action, touch_types) in recognizers {
+            let recognizer: Retained<UIGestureRecognizer> = unsafe { msg_send![msg_send![class, alloc], initWithTarget: target, action: action] };
+            recognizer.setAllowedTouchTypes(touch_types);
+            recognizer.setCancelsTouchesInView(false);
+            let _: () = unsafe { msg_send![&*recognizer, setDelegate: target] };
+            if action == sel!(trackpadScrolled:) {
+                let _: () = unsafe { msg_send![&*recognizer, setAllowedScrollTypesMask: SCROLL_TYPES_ALL] };
+            }
+            self.addGestureRecognizer(&recognizer);
+        }
+    }
+
+    fn trackpad(&self, recognizer: &UIGestureRecognizer, part: GesturePart, factor: f32, rotation_radians: f32) {
+        let stage = match recognizer.state() {
+            UIGestureRecognizerState::Began => GestureStage::Began,
+            UIGestureRecognizerState::Changed => GestureStage::Changed,
+            _ => GestureStage::Ended,
+        };
+        let Some(scale_factor) = with_state(|state| state.scale()) else { return };
+        let point = recognizer.locationInView(Some(self));
+        let step = GestureStep { part, stage, factor, rotation_radians, origin_logical: [point.x as f32, point.y as f32], scale_factor };
+        if let Some(pinch) = self.ivars().gesture.borrow_mut().step(step) {
+            with_state(|state| state.route(pinch));
+        }
+    }
+
+    fn route_pointer(&self, touch: &UITouch, event: Option<&UIEvent>, phase: PointerPhase) {
+        let point = touch.locationInView(Some(self));
+        let position = [point.x as f32, point.y as f32];
+        let time_ns = seconds_to_ns(touch.timestamp());
+        let modifiers = event.map_or_else(KeyModifiers::default, |event| key_modifiers(unsafe { msg_send![event, modifierFlags] }));
+        let pressed = match phase {
+            PointerPhase::Down => {
+                let buttons: isize = event.map_or(0, |event| unsafe { msg_send![event, buttonMask] });
+                let button = if buttons & SECONDARY_BUTTON != 0 { MouseButton::Secondary } else { MouseButton::Primary };
+                self.ivars().pointer_button.set(Some(button));
+                Some((button, true))
+            }
+            PointerPhase::Move => None,
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => self.ivars().pointer_button.take().map(|button| (button, false)),
+        };
+        with_state(|state| match pressed {
+            Some((button, pressed)) => state.pointer_button(button, pressed, position, modifiers, time_ns),
+            None => state.pointer_move(position, modifiers, time_ns),
+        });
+    }
+
     fn route(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>, phase: PointerPhase) {
         let mut fingers = Vec::new();
         for touch in touches.iter() {
             if touch.r#type() == UITouchType::Pencil {
                 self.route_pencil(&touch, event, phase);
+                continue;
+            }
+            if touch.r#type() == UITouchType::IndirectPointer {
+                self.route_pointer(&touch, event, phase);
                 continue;
             }
             let coalesced = (phase == PointerPhase::Move)

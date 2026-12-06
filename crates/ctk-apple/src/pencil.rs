@@ -1,5 +1,5 @@
 use content_input::{
-    Axes, BatchKind, ContentBatch, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample,
+    Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
     SampleFlags, SampleRun, ToolKind,
 };
 use std::collections::HashMap;
@@ -15,8 +15,24 @@ pub(crate) const ROLL: u8 = 1 << 4;
 const PENCIL_DEVICE: u64 = 1;
 const PENDING_CAPACITY: usize = 4096;
 
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) fn pressure(force: f64, maximum: f64) -> f32 {
     if maximum > 0. { (force / maximum) as f32 } else { 1. }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn tablet_touch(location: [f64; 2], pressure: f32, tilt: [f64; 2], rotation_degrees: f64, time_ns: u64) -> PencilTouch {
+    let lean = 1.55;
+    let [x, y] = [tilt[0], -tilt[1]].map(|fraction| (fraction * std::f64::consts::FRAC_PI_2).clamp(-lean, lean).tan());
+    PencilTouch {
+        location,
+        pressure,
+        altitude: 1f64.atan2(x.hypot(y)),
+        azimuth: y.atan2(x),
+        roll: rotation_degrees.to_radians(),
+        time_ns,
+        ..PencilTouch::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,6 +151,7 @@ struct Contact {
 
 pub(crate) struct PencilInput {
     device: Arc<InputDevice>,
+    tool: ToolKind,
     contacts: HashMap<usize, Contact>,
     serials: u64,
     estimates: Estimates,
@@ -148,7 +165,7 @@ impl Default for PencilInput {
             DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0),
             0,
         );
-        Self { device: Arc::new(device), contacts: HashMap::new(), serials: 0, estimates: Estimates::default() }
+        Self { device: Arc::new(device), tool: ToolKind::Pen, contacts: HashMap::new(), serials: 0, estimates: Estimates::default() }
     }
 }
 
@@ -161,6 +178,19 @@ impl PencilInput {
         !self.contacts.is_empty()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn identify(&mut self, identity: DeviceIdentity) {
+        if self.device.identity != identity {
+            self.device = Arc::new(InputDevice { identity, ..InputDevice::clone(&self.device) });
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_tool(&mut self, tool: ToolKind) {
+        self.tool = tool;
+    }
+
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn align(&mut self, tilt_frame: [[f32; 2]; 2]) {
         if self.device.tilt_frame != tilt_frame {
             self.device = Arc::new(InputDevice { tilt_frame, ..InputDevice::clone(&self.device) });
@@ -168,7 +198,7 @@ impl PencilInput {
     }
 
     fn batch(&self, kind: BatchKind, flags: SampleFlags, received_ns: u64, samples: SampleRun) -> ContentBatch {
-        ContentBatch::new(Arc::clone(&self.device), self.device.id, ToolKind::Pen, kind, flags, received_ns, samples)
+        ContentBatch::new(Arc::clone(&self.device), self.device.id, self.tool, kind, flags, received_ns, samples)
     }
 
     fn correction(&self, pending: &Pending, received_ns: u64) -> ContentBatch {
@@ -219,6 +249,7 @@ impl PencilInput {
         self.contacts.insert(key, contact);
     }
 
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
     pub(crate) fn update(&mut self, touch: &PencilTouch, received_ns: u64) -> Option<ContentBatch> {
         let corrected = self.estimates.correct(touch.update?, touch)?;
         Some(self.correction(&corrected, received_ns))
@@ -234,6 +265,23 @@ impl PencilInput {
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_4;
+
+    #[test]
+    fn mob_4_appkit_tablet_pressure_tilt_and_rotation_become_pen_samples_toward_the_barrel() {
+        let mut tablet = PencilInput::default();
+        let touch = tablet_touch([10., 20.], 0.6, [0.5, 0.25], 30., 5);
+        let mut batches = Vec::new();
+        tablet.set_tool(ToolKind::Eraser);
+        tablet.touches(1, PenPhase::Down, &[touch], &[], 2., 9, |batch| batches.push(batch));
+        let sample = batches[0].last();
+        assert_eq!((batches[0].tool, sample.position, sample.pressure), (ToolKind::Eraser, [20., 40.], 0.6));
+        let expected = [0.5 * std::f32::consts::FRAC_PI_2, -0.25 * std::f32::consts::FRAC_PI_2];
+        assert!(sample.tilt.iter().zip(expected).all(|(tilt, expected)| (tilt - expected).abs() < 1e-5), "{:?}", sample.tilt);
+        assert!((sample.twist - 30f32.to_radians()).abs() < 1e-6);
+        let upright = tablet_touch([0., 0.], 1., [0., 0.], 0., 6).sample(1., PenPhase::Move);
+        assert!(upright.tilt.iter().all(|tilt| tilt.abs() < 1e-6), "{:?}", upright.tilt);
+        assert!(tablet_touch([0., 0.], 1., [1., -1.], 0., 7).sample(1., PenPhase::Move).tilt.iter().all(|tilt| tilt.is_finite()));
+    }
 
     fn touch(x: f64, time_ns: u64, update: Option<u64>, expecting: u8) -> PencilTouch {
         PencilTouch { location: [x, 20.], pressure: 0.25, altitude: FRAC_PI_4, time_ns, update, estimated: expecting, expecting, ..Default::default() }

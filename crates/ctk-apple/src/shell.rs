@@ -19,9 +19,7 @@ use ctk_runtime::platform::{
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
 };
-#[cfg(target_os = "ios")]
 use content_input::{ContentBatch, Sample, SampleRun};
-#[cfg(target_os = "ios")]
 use ctk_runtime::router::ContactInput;
 use ctk_runtime::state::{
     CanvasGeometryGate, CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
@@ -187,7 +185,6 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         ime: ImeComposer::default(),
         composed_keys: ComposedKeys::default(),
         mouse_press: None,
-        #[cfg(target_os = "macos")]
         mouse_buttons_down: 0,
     };
     SHELL.with(|cell| *cell.borrow_mut() = Some(state));
@@ -425,7 +422,6 @@ pub(crate) struct ShellState {
     ime: ImeComposer,
     composed_keys: ComposedKeys,
     mouse_press: Option<u64>,
-    #[cfg(target_os = "macos")]
     mouse_buttons_down: u8,
 }
 
@@ -609,7 +605,6 @@ impl ShellState {
 
 }
 
-#[cfg(target_os = "macos")]
 impl ShellState {
     fn route_popup_hover(&mut self, position: [f32; 2]) -> bool {
         if self.router.has_pointer_capture() {
@@ -620,6 +615,7 @@ impl ShellState {
         true
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn pointer_entered(&mut self) -> CursorIcon {
         self.pointer_inside = true;
         self.desired_cursor
@@ -698,10 +694,7 @@ impl ShellState {
         self.route(RouterInput::Scroll { surface, position_logical: Some(position), scale, motion, modifiers, time_ns });
     }
 
-}
 
-#[cfg(target_os = "ios")]
-impl ShellState {
     pub(crate) fn contact(&mut self, mut batch: ContentBatch) {
         let scale = self.scale();
         let [x, y] = batch.last().position;
@@ -716,7 +709,10 @@ impl ShellState {
         let surface = popup.map(|(surface, _)| surface);
         self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }));
     }
+}
 
+#[cfg(target_os = "ios")]
+impl ShellState {
     pub(crate) fn touches(&mut self, samples: Vec<(i32, ctk::PointerPhase, [f32; 2], u64)>) {
         let contacts = samples.into_iter().map(|(slot, phase, position, time_ns)| self.touch(slot, phase, position, time_ns)).collect();
         if let Some(frame) = RouterInput::touch_frame(self.scale(), contacts) {

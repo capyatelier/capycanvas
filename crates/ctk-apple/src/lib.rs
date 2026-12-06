@@ -15,9 +15,11 @@ mod native;
 mod pasteboard;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod fingers;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod gestures;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod insets;
-#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod pencil;
 #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
 mod pacing;
