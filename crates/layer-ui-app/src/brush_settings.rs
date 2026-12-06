@@ -26,13 +26,14 @@ const SCROLL: ScrollAreaKey = ScrollAreaKey(901);
 pub enum BrushItem {
     Grip, Name, Undo, Redo, Menu, Close, Type, Search, Sections, More,
     Setting(&'static str), Choice(&'static str), TipShape, TipImages, TipImport, Textures, TextureImport,
-    PenAmount(&'static str), PenAdd(PenInput), PenUnused,
+    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str),
 }
 
 #[derive(Default)]
 pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
     pub(crate) pad: Option<u64>,
+    dynamics: Option<&'static str>,
     measured: Option<([f32; 2], [f32; 2], bool)>,
     pad_size: Option<([f32; 2], f32)>,
     dragging: bool,
@@ -93,16 +94,38 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     form.settle_sliders();
 }
 
-fn setting_row<'a>(form: &FormHost<DialogItem>, row: &'a BrushSettingRow) -> FormBlock<'a, DialogItem> {
-    let id = item(BrushItem::Setting(row.setting.id));
-    let shown = row.in_tool_panel.unwrap_or(true);
+fn slider_row<'a>(form: &FormHost<DialogItem>, id: DialogItem, setting: &'a layer_ui::ToolSetting, reset: Option<&'a str>,
+    toggles: Vec<FormToggle<'a>>) -> FormBlock<'a, DialogItem> {
     FormBlock::Setting(FormSetting {
-        row: FormRow { id, label: &row.setting.label, description: "", enabled: true,
-            control: FormControl::Slider { numeric: &row.setting.numeric, value: form.slider_value(id, row.setting.value) } },
-        reset: row.changed.then_some(&*row.default_tooltip),
-        toggle: Some(FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
-            on: shown, enabled: row.in_tool_panel.is_some() }),
+        row: FormRow { id, label: &setting.label, description: "", enabled: true,
+            control: FormControl::Slider { numeric: &setting.numeric, value: form.slider_value(id, setting.value) } },
+        reset, toggles,
     })
+}
+
+fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<FormBlock<'a, DialogItem>> {
+    let details = &row.setting.details;
+    let expanded = host.dynamics == Some(row.setting.id);
+    let pen = (!details.dynamics.is_empty()).then(|| FormToggle {
+        icon: details.inputs.first().map_or("layer-pen-symbolic", |input| input.icon()), label: &details.pen_tooltip,
+        on: expanded || !details.inputs.is_empty(), enabled: true,
+    });
+    let shown = row.in_tool_panel.unwrap_or(true);
+    let eye = FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
+        on: shown, enabled: row.in_tool_panel.is_some() };
+    let mut blocks = vec![slider_row(&host.form, item(BrushItem::Setting(row.setting.id)), &row.setting, row.changed.then_some(&*row.default_tooltip),
+        pen.into_iter().chain([eye]).collect())];
+    if expanded {
+        blocks.extend(details.dynamics.iter().map(|dynamic| slider_row(&host.form, item(BrushItem::Dynamic(dynamic.setting.id)), &dynamic.setting, None, Vec::new())));
+    }
+    blocks
+}
+
+fn pen_toggle(view: &BrushSettingsView, part: FormPart<DialogItem>) -> Option<&'static str> {
+    match (part.item, part.target) {
+        (DialogItem::Brush(BrushItem::Setting(id)), FormTarget::Toggle(0)) => view.row(id).filter(|row| !row.setting.details.dynamics.is_empty()).map(|_| id),
+        _ => None,
+    }
 }
 
 fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>> {
@@ -114,7 +137,7 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
     Some(FormBlock::Setting(FormSetting {
         row: FormRow { id: item(BrushItem::Choice(id)), label: choice_label(&choice.option), description: "", control, enabled: true },
         reset: choice.changed.then_some(&*choice.default_tooltip),
-        toggle: None,
+        toggles: Vec::new(),
     }))
 }
 
@@ -132,17 +155,18 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
     Form { blocks }
 }
 
-fn body<'a>(view: &'a BrushSettingsView, form: &FormHost<DialogItem>) -> Form<'a, DialogItem> {
+fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, DialogItem> {
+    let form = &host.form;
     let mut blocks = Vec::new();
     for group in &view.shown {
         blocks.push(FormBlock::Heading(&group.label));
         let (head, tail) = group.rows.split_at((group.leading_rows as usize).min(group.rows.len()));
-        blocks.extend(head.iter().map(|row| setting_row(form, row)));
+        blocks.extend(head.iter().flat_map(|row| setting_rows(host, row)));
         if group.section == BrushSettingsSection::Tip && shows(view, BrushSettingsSection::Tip) && let Some(tip) = &view.tip_well {
             let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, icon: None, selected: option.selected }).collect();
             blocks.push(FormBlock::Setting(FormSetting {
                 row: FormRow { id: item(BrushItem::TipShape), label: &tip.shape_label, description: "", control: FormControl::Options(shapes), enabled: true },
-                reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggle: None,
+                reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
             }));
             if tip.shape != layer_ui::BrushTipShape::Round {
                 blocks.push(FormBlock::Tiles { id: item(BrushItem::TipImages), size: TileSize::Small, entries: tip.tiles.iter().map(|tile| FormEntry {
@@ -164,7 +188,7 @@ fn body<'a>(view: &'a BrushSettingsView, form: &FormHost<DialogItem>) -> Form<'a
         }
         let (toggles, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| matches!(choice.option, ToolOption::Checklist { .. }));
         blocks.extend(choices.into_iter().filter_map(choice_row));
-        blocks.extend(tail.iter().map(|row| setting_row(form, row)));
+        blocks.extend(tail.iter().flat_map(|row| setting_rows(host, row)));
         blocks.extend(toggles.into_iter().filter_map(choice_row));
         if group.section == BrushSettingsSection::Pen && view.query.is_empty() {
             blocks.push(FormBlock::Note(&view.pen.note));
@@ -176,7 +200,7 @@ fn body<'a>(view: &'a BrushSettingsView, form: &FormHost<DialogItem>) -> Form<'a
                         row: FormRow { id, label: &binding.label, description: "", enabled: true,
                             control: FormControl::Slider { numeric: &binding.amount.numeric, value: form.slider_value(id, binding.amount.value) } },
                         reset: None,
-                        toggle: Some(FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: true, enabled: true }),
+                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: true, enabled: true }],
                     }));
                 }
                 if !input.addable.is_empty() {
@@ -231,7 +255,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
         side: view.available.then(|| rail(view, form.field(item(BrushItem::Search)), &search)),
-        form: if view.available { body(view, form) } else { Form { blocks: Vec::new() } },
+        form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
     };
@@ -321,16 +345,19 @@ fn slider(view: &BrushSettingsView, brush_item: BrushItem) -> Option<(&layer_ui:
         BrushItem::Setting(id) => view.row(id).map(|row| (&row.setting.numeric, row.setting.value)),
         BrushItem::PenAmount(id) => view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)
             .map(|binding| (&binding.amount.numeric, binding.amount.value)),
+        BrushItem::Dynamic(id) => view.sections.iter().flat_map(|group| &group.rows).flat_map(|row| &row.setting.details.dynamics)
+            .find(|dynamic| dynamic.setting.id == id).map(|dynamic| (&dynamic.setting.numeric, dynamic.setting.value)),
         _ => None,
     }
 }
 
 fn setting_id(brush_item: BrushItem) -> Option<&'static str> {
-    match brush_item { BrushItem::Setting(id) | BrushItem::PenAmount(id) => Some(id), _ => None }
+    match brush_item { BrushItem::Setting(id) | BrushItem::PenAmount(id) | BrushItem::Dynamic(id) => Some(id), _ => None }
 }
 
-fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
-    let Some(view) = view(ctx.state().snapshot.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
+fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
+    let snap = ctx.state().snapshot.clone();
+    let Some(view) = view(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     update.flat_map(|event| match event {
         FormEvent::Slide(DialogItem::Brush(brush_item), _, value) =>
@@ -347,10 +374,16 @@ fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) ->
     })
 }
 
-fn part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
+fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
+    let node = OverlayPart::Form(part).node();
+    if let Some(id) = view(ctx.state().snapshot.as_deref()).and_then(|view| pen_toggle(view, part)) {
+        let dynamics = &mut ctx.state_mut().brush_settings.dynamics;
+        *dynamics = (*dynamics != Some(id)).then_some(id);
+        let update = Update::consumed().with_rebuild();
+        return match node { Some(node) => update.with_focus(node), None => update };
+    }
     let Some(snap) = ctx.state().snapshot.as_deref() else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
-    let node = OverlayPart::Form(part).node();
     let update = match activate(snap, view, part) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Sequence(actions)) => actions.into_iter().fold(Update::consumed(), |mut update, action| {
@@ -366,11 +399,12 @@ fn part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit
     match node { Some(node) => update.with_focus(node), None => update }
 }
 
-fn click(ctx: &CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIntent>> {
-    ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
-        OverlayPart::Form(form) if part.node() == Some(node) => Some(part_update(ctx, *form, *hit)),
+fn click(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIntent>> {
+    let (part, hit) = ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
+        OverlayPart::Form(form) if part.node() == Some(node) => Some((*form, *hit)),
         _ => None,
-    }).flatten())
+    }).flatten())?;
+    Some(part_update(ctx, part, hit))
 }
 
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {

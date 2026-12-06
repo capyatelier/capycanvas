@@ -42,7 +42,7 @@ pub enum FormControl<'a, I> {
 pub struct FormSetting<'a, I> {
     pub row: FormRow<'a, I>,
     pub reset: Option<&'a str>,
-    pub toggle: Option<FormToggle<'a>>,
+    pub toggles: Vec<FormToggle<'a>>,
 }
 
 pub struct FormField<'a, I> { pub item: I, pub field: Option<&'a TextField>, pub name: &'a str }
@@ -146,7 +146,7 @@ impl Metrics {
     fn control_height<I>(&self, control: &FormControl<'_, I>) -> f32 {
         match control { FormControl::Grid { columns, options } => self.grid(*columns, options.len())[1].max(self.control), _ => self.control }
     }
-    fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { if setting.toggle.is_some() { self.control + self.gap } else { 0.0 } }
+    fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
     fn tile_width(&self, width: f32, columns: usize) -> f32 { (width - self.gap * (columns as f32 - 1.0)) / columns as f32 }
     fn entry_height(&self, entry: &FormEntry<'_>) -> f32 {
@@ -256,9 +256,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Setting(setting) => {
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting), area.height);
                     self.paint_row(ctx, theme, &setting.row, setting.reset, row, binding);
-                    if let Some(toggle) = &setting.toggle {
-                        let r = Rect::new(area.max_x() - m.control, area.y + (area.height - m.control) * 0.5, m.control, m.control);
-                        paint_toggle(ctx, theme, binding, FormPart { item: setting.row.id, target: FormTarget::Toggle(0) }, toggle, r);
+                    for (index, toggle) in setting.toggles.iter().enumerate() {
+                        let x = row.max_x() + m.gap + index as f32 * (m.control + m.gap);
+                        let r = Rect::new(x, area.y + (area.height - m.control) * 0.5, m.control, m.control);
+                        paint_toggle(ctx, theme, binding, FormPart { item: setting.row.id, target: FormTarget::Toggle(index) }, toggle, r);
                     }
                 }
                 FormBlock::List { id, entries } | FormBlock::Checks { id, entries } => {

@@ -11214,6 +11214,18 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     click_dialog(&mut host, &mut session, node(B::Setting(id), T::Reset), &mut snap, 5_000_000);
     assert_eq!(session.state().brush_settings.as_ref().unwrap().row(id).unwrap().setting.value, row.setting.value, "the changed dot resets");
 
+    let dynamic_row = view.shown.iter().flat_map(|group| &group.rows).find(|row| !row.setting.details.dynamics.is_empty())
+        .expect("a row with pen dynamics").clone();
+    let dynamic = dynamic_row.setting.details.dynamics[0].setting.id;
+    click_dialog(&mut host, &mut session, node(B::Setting(dynamic_row.setting.id), T::Toggle(0)), &mut snap, 5_500_000);
+    let amount = node(B::Dynamic(dynamic), T::Slider);
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == amount).and_then(|(_, n)| n.bounds()).expect("the pen button opens the row's dynamics");
+    let at = [bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) * 0.5) as f32];
+    let pressed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 5_600_000).into_ui_actions().collect();
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 5_700_000);
+    assert!(pressed.iter().any(|a| matches!(a, UiAction::SetToolSetting { id, .. } if id == dynamic)), "{pressed:?}");
+
     let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 6_000_000);
     assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
