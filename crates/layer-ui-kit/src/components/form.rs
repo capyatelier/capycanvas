@@ -188,7 +188,7 @@ pub type SliderThumb<'b, O, I> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, FormP
 pub enum FormStyle { #[default] Preferences, Sheet, Compact, Panel }
 
 struct Metrics { control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
-    ink: Color, muted: Color, fg: Color, dim: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, f: FormMetrics }
+    ink: Color, muted: Color, fg: Color, dim: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, f: FormMetrics }
 
 impl Metrics {
     fn new(theme: &CapyTheme, style: FormStyle) -> Self {
@@ -211,7 +211,7 @@ impl Metrics {
         };
         Self { control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
-            ink: c.text, muted: c.secondary_text, fg, dim, off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, f: m.form }
+            ink: c.text, muted: c.secondary_text, fg, dim, off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, f: m.form }
     }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
         let columns = columns.max(1);
@@ -223,7 +223,7 @@ impl Metrics {
             FormControl::Grid { columns, options } => self.grid(*columns, options.len())[1].max(self.control),
             FormControl::Switch(_) if self.panel => self.control,
             FormControl::Switch(_) => self.f.switch_size[1],
-            FormControl::Check(_) => self.label.line_height,
+            FormControl::Check(_) => self.label.line_height.max(self.check().1),
             _ => self.f.field_height,
         }
     }
@@ -240,6 +240,10 @@ impl Metrics {
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
+    fn check(&self) -> (CapyCheckbox, f32) {
+        if self.panel { (CapyCheckbox::Standard, self.panel_check) } else { (CapyCheckbox::Dialog, self.f.check_box[0]) }
+    }
+    fn check_gap(&self) -> f32 { if self.panel { self.gap } else { self.f.check_gap } }
     fn menu(&self) -> CapyMenuButton { if self.panel { CapyMenuButton::ChoiceField } else { CapyMenuButton::AlertChoice } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
     fn input(&self) -> CapyTextInput {
@@ -313,7 +317,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Slider { .. } => f32::MAX,
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::MenuBelow(_) => theme.metrics.icon.md,
-            FormControl::Check(_) => theme.metrics.histogram_checkbox_size,
+            FormControl::Check(_) => m.check().1,
         };
         span.min(width * share)
     }
@@ -669,7 +673,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let gap = m.group_gap;
         let widths: Vec<Option<f32>> = rows.iter().map(|row| match row.control {
             FormControl::Menu(_) => None,
-            FormControl::Check(_) => Some(theme.metrics.histogram_checkbox_size + m.gap + ctx.measure_text(row.label, m.label, None).width.ceil()),
+            FormControl::Check(_) => Some(m.check().1 + m.check_gap() + ctx.measure_text(row.label, m.label, None).width.ceil()),
             _ => Some(self.control_width(ctx, theme, m, row, area.width)),
         }).collect();
         let fixed: f32 = widths.iter().flatten().sum::<f32>() + gap * rows.len().saturating_sub(1) as f32;
@@ -768,9 +772,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node.set_toggled(toggled(*on));
                     node
                 });
-                let size = theme.metrics.histogram_checkbox_size;
-                Checkbox { class: CapyCheckbox::Standard, rect: Rect::new(control.x, control.y, size, control.height), checked: *on, label: None, state }.paint(ctx, theme);
-                let text = Rect::new(control.x + size + m.gap, control.y + ((control.height - m.label.line_height) * 0.5).round(), (control.width - size - m.gap).max(0.0), m.label.line_height);
+                let (class, size) = m.check();
+                Checkbox { class, rect: Rect::new(control.x, control.y, size, control.height), checked: *on, label: None, state }.paint(ctx, theme);
+                let gap = m.check_gap();
+                let text = Rect::new(control.x + size + gap, control.y + ((control.height - m.label.line_height) * 0.5).round(), (control.width - size - gap).max(0.0), m.label.line_height);
                 ctx.declare(text).text(row.label, m.label, text_ink, TextAlign::Start).max_lines(Some(1)).finish();
             }
             FormControl::Menu(value) | FormControl::MenuBelow(value) => {

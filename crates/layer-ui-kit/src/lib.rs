@@ -396,6 +396,14 @@ mod tests {
     }
 
     #[test]
+    fn dialog_checks_are_adwaita_checks_and_panel_checks_stay_compact() {
+        let theme = CapyTheme::light_default();
+        let [dialog, panel] = [CapyCheckbox::Dialog, CapyCheckbox::Standard].map(|class| theme.checkbox_style(class, SurfaceTone::Opaque, Interaction::NONE));
+        assert_eq!((dialog.box_size, dialog.box_radius, dialog.check_size), (20.0, 6.0, 14.0));
+        assert_eq!((panel.box_size, panel.box_radius), (16.0, 4.0));
+    }
+
+    #[test]
     fn disabled_buttons_fade_as_a_whole_like_gtk() {
         let theme = CapyTheme::light_default();
         for class in [CapyButton::ResponseSuggested, CapyButton::Response, CapyButton::Raised, CapyButton::Standard] {

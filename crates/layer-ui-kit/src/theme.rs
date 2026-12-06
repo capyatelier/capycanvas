@@ -436,6 +436,8 @@ pub struct FormMetrics {
     pub alert_spacing: [ctk::AlertSpacing; 2],
     pub spin_pad: f32,
     pub entry_pad: f32,
+    pub check_box: [f32; 3],
+    pub check_gap: f32,
     pub spin_button: f32,
     pub swatch_size: [f32; 2],
     pub swatch_gap: f32,
@@ -486,6 +488,8 @@ impl FormMetrics {
         ],
         spin_pad: 7.0,
         entry_pad: 9.0,
+        check_box: [20.0, 6.0, 14.0],
+        check_gap: 4.0,
         spin_button: 32.0,
         swatch_size: [28.0, 32.0],
         swatch_gap: 10.0,
@@ -722,6 +726,7 @@ pub enum CapyCheckbox {
     #[default]
     Standard,
     Compact,
+    Dialog,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1255,6 +1260,9 @@ impl CheckboxCatalog for CapyTheme {
             s.box_size = m.histogram_checkbox_size;
             s.check_size = m.icon.sm;
             s.label_text = m.typography.caption;
+        }
+        if class == CapyCheckbox::Dialog {
+            [s.box_size, s.box_radius, s.check_size] = m.form.check_box;
         }
         s
     }
