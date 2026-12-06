@@ -607,6 +607,57 @@ fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
 }
 
 #[test]
+fn workspace_and_drawing_switches_cross_fade_the_chrome_into_a_layout_that_takes_input_at_once() {
+    let mut session = test_session();
+    let group = collapse_layers_column(&mut session);
+    let viewport = [1600.0, 1000.0];
+    let fast = layer_ui_kit::theme::CAPY_METRICS.motion.fast.as_nanos() as u64;
+    let manage = |session: &mut UiSession<DummyRenderer>, id: &str| session.configure_workspace_manager(layer_ui::ManagedWorkspace {
+        id: id.into(), name: id.into(), baseline: session.state().workspace.layout.clone(), choices: vec![], switcher: vec![],
+    }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let mut compositor = ctk::CompositorMotionState::new();
+    let unnamed = snap_from(&mut session, None, 1);
+    host.update_snapshot(unnamed.clone(), 0);
+    manage(&mut session, "collapsed");
+    let first = snap_from(&mut session, Some(&unnamed), 2);
+    host.update_snapshot(first.clone(), 1);
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 1).motion), "adopting the first workspace is not a switch");
+    assert!(host.target_rect(TargetQuery::Collapsed(Panel::Layers)).is_some());
+
+    manage(&mut session, "expanded");
+    session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: false } }).unwrap();
+    let switched = snap_from(&mut session, Some(&first), 3);
+    host.update_snapshot(switched.clone(), 10);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 10).motion), "a workspace switch cross-fades");
+    assert!(host.target_rect(TargetQuery::Collapsed(Panel::Layers)).is_none());
+    let tab = host.target_rect(TargetQuery::Tab(Panel::Layers)).expect("the new layout's layers tab");
+    assert!(host.secondary_click([tab.x + tab.width * 0.5, tab.y + tab.height * 0.5], 11).popup_changed,
+        "the first frame of the new layout takes input while the old chrome fades out");
+    compositor.begin_cross_fade(20);
+    assert!(compositor.cross_fade_opacity(20 + fast - 1).is_some());
+    assert_eq!(compositor.cross_fade_opacity(20 + fast), None, "the switch settles within the fast token");
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 30).motion), "a rebuild does not fade again");
+
+    let with_drawing = |active: &str| {
+        let mut snap = (*switched).clone();
+        Arc::make_mut(&mut snap.document).tabs = ["photo", "sketch"].map(|id| layer_ui::DocumentTab {
+            id: id.into(), title: id.into(), active: id == active, modified: false, location: String::new(), width: 1000, height: 1000,
+        }).into();
+        Arc::new(snap)
+    };
+    host.update_snapshot(with_drawing("photo"), 40);
+    host.update_snapshot(with_drawing("sketch"), 50);
+    assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 50).motion), "a drawing tab switch cross-fades");
+    host.update_snapshot(with_drawing("sketch"), 60);
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 60).motion));
+
+    host.set_reduced_motion(true);
+    host.update_snapshot(with_drawing("photo"), 70);
+    assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 70).motion), "reduced motion switches at once");
+}
+
+#[test]
 fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
     use layer_ui::{ContextTarget, MenuAnchor};
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
