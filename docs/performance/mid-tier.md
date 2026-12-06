@@ -1381,6 +1381,24 @@ Target: **90 completed updates/s** at the guaranteed size, on the 24 MP canvas.
 Simple brushes are guaranteed through **1536 px**; complex and very complex
 brushes retain their 1024 px and 512 px guarantees.
 
+### Watercolor contact groups at 512 px
+
+Matched CTK diagnostic on 2026-12-06, dense `4682e0e102` → sparse contact,
+at 90 Hz and Fit on the 24 MP tier photo. Each ten-second stroke used 2,001
+pen samples. GPU time is divided by committed dabs. The separate query-disabled
+runs count GPU completions that first show a larger painted prefix of the current
+stroke. The gap column gives the worst run’s p99. Both brushes still miss the
+90 updates/s target. Each diagnostic started on a fresh document. The qualification
+recipe also calls for a priming stroke followed by Undo.
+Three detailed and three query-disabled strokes were measured for each brush on each arm.
+[Device measurements](../../artifacts/watercolor-v91/prod/opt-phase2-device/draw-comparison.tsv)
+and [completion receipts](../../artifacts/watercolor-v91/prod/opt-phase2-device/completion-comparison.tsv).
+
+| Brush at 512 px | Contact GPU ms/dab | New stroke-prefix completions/s | Gap p99 ms |
+|---|---:|---:|---:|
+| Round Wash | 26.66 → 13.59 | 0.90 → 1.40 | 1,722 → 1,160 |
+| Wet-in-Wet Round | 27.25 → 13.68 | 0.90 → 1.33 | 1,778 → 1,142 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

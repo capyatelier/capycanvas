@@ -1700,56 +1700,109 @@ fn thin_keep_preserves_single_cell_line_and_gran_rgb_weights() {
 fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
     let h = Harness::new(true);
     let tiles = [[0, 0], [1, 0]];
-    let mut layer = h.layer(&tiles);
-    h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
+    let layer = h.layer(&tiles);
     let [slot_a, slot_b] = tiles.map(|t| layer.slot(t).unwrap());
     let mut list = DispatchList::new(&h.r.device, "Watercolor sentinel test", DISPATCH_SLOTS + 1, DISPATCH_SLOTS);
     assert_eq!(list.buffers.len(), 2);
     assert_eq!(list.bytes(), 2 * DISPATCH_BYTES as u64);
 
+    let texture = &layer.atlas.hold.texture;
+    let seed = 1f32.to_le_bytes().repeat((SLOT_CELLS * SLOT_CELLS) as usize);
+    let fill = |slot| h.r.queue.write_texture(slot_copy(texture, slot), &seed,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SLOT_CELLS * 4), rows_per_image: Some(SLOT_CELLS) }, SLOT_EXTENT);
+    let read = |slot| h.read_region(slot_copy(texture, slot), SLOT_EXTENT);
+    fill(slot_a);
+    fill(slot_b);
     let poison = vec![slot_b; DISPATCH_SLOTS];
     let mut sentinels: Vec<u32> = (0..DISPATCH_SLOTS as u32).map(|i| 0xBEEF_0000 + i).collect();
     sentinels.push(slot_a);
-    let (init, tip, gpu_dabs) = simple_brush_and_dabs(&[SimpleDab { center: [256., 128.], radii: [240.; 2], rotation: [1., 0.], hardness: 1., water: 1.5, absorbance: [0.8, 0.4, 0.2], pickup: 1., flow: 1. }]).unwrap();
-    let dabs_buf = layer.dab_packet(&gpu_dabs, &[slot_a, slot_b]).unwrap();
-    let meta = layer.dab_meta([0, 0, 0, 0]).unwrap();
-
+    let clear = |encoder: &mut CommandEncoder, list: &wgpu::Buffer, count| {
+        layer.dispatch(encoder, Entry::ClearHold, &[list.as_entire_binding(), layer.atlas.hold.resource()],
+            [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
+    };
     h.run_with_uploads(|encoder, uploads| {
-        layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
-        layer.write_inject_list(encoder, uploads, &[slot_a, slot_b]).unwrap();
-        layer.bin_dabs(encoder, &dabs_buf);
         uploads.write_mapped(&mut **encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
             |mapped| crate::vector::fill_words(mapped, 0, poison.iter().copied())).unwrap();
         list.write(&mut **encoder, uploads, &sentinels).unwrap();
         assert_eq!(list.counts, [DISPATCH_SLOTS as u32, 1]);
         let (last_buf, last_count) = list.chunks().last().unwrap();
         assert_eq!(last_count, 1);
-        let (current, spare) = (&layer.atlas.fields[layer.parity], &layer.atlas.fields[1 - layer.parity]);
-        layer.dispatch(encoder, Entry::Inject, &[
-            layer.slots.as_entire_binding(), last_buf.as_entire_binding(), layer.step_params.as_entire_binding(),
-            spare.state.resource(), spare.deposit.resource(), layer.atlas.link.resource(),
-            current.state.resource(), current.deposit.resource(), dabs_buf.as_entire_binding(),
-            layer.atlas.flux_b.resource(), layer.atlas.dry_cov.resource(), layer.atlas.hold.resource(),
-            layer.brush_record.as_entire_binding(), layer.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [SLOT_CELLS / 8, SLOT_CELLS / 8, last_count]);
+        clear(encoder, last_buf, last_count);
     });
-    assert!(h.tile_rgba(&layer, 0, [0, 0]).iter().any(|c| c[0] > 1.0), "final 4097th slot received the dab");
-    assert!(h.tile_rgba(&layer, 0, [1, 0]).iter().all(|c| c[0] == 0.), "poisoned tail entry after count=1 was never read");
+    assert!(read(slot_a).iter().all(|&byte| byte == 0), "final 4097th slot was cleared");
+    assert_eq!(read(slot_b), seed, "poisoned tail entry after count=1 was never read");
 
+    fill(slot_a);
     h.run_with_uploads(|encoder, uploads| {
         list.write(&mut **encoder, uploads, &[slot_b]).unwrap();
         assert_eq!(list.counts, [1]);
         let (first_buf, first_count) = list.chunks().next().unwrap();
-        let (current, spare) = (&layer.atlas.fields[layer.parity], &layer.atlas.fields[1 - layer.parity]);
-        layer.dispatch(encoder, Entry::Inject, &[
-            layer.slots.as_entire_binding(), first_buf.as_entire_binding(), layer.step_params.as_entire_binding(),
-            spare.state.resource(), spare.deposit.resource(), layer.atlas.link.resource(),
-            current.state.resource(), current.deposit.resource(), dabs_buf.as_entire_binding(),
-            layer.atlas.flux_b.resource(), layer.atlas.dry_cov.resource(), layer.atlas.hold.resource(),
-            layer.brush_record.as_entire_binding(), layer.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [SLOT_CELLS / 8, SLOT_CELLS / 8, first_count]);
+        clear(encoder, first_buf, first_count);
     });
-    assert!(h.tile_rgba(&layer, 0, [1, 0]).iter().any(|c| c[0] > 1.0), "shrunk prefix dispatch writes only slot_b without reading stale sentinels");
+    assert!(read(slot_b).iter().all(|&byte| byte == 0), "shrunk prefix dispatch clears slot_b");
+    assert_eq!(read(slot_a), seed, "shrunk prefix never reads the stale sentinel");
+}
+
+#[test]
+fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    let [a, b] = tiles.map(|tile| layer.slot(tile).unwrap());
+    let mut list = DispatchList::new(&h.r.device, "Watercolor contact list test", CONTACT_TILES + 1, CONTACT_TILES);
+    let groups: [_; 2] = std::array::from_fn(|_| h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: CONTACT_BYTES, mapped_at_creation: false,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
+    }));
+    let readback = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: CONTACT_BYTES, mapped_at_creation: false,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+    });
+    let (init, tip, dabs) = simple_brush_and_dabs(&[wash([256., 128.], 500.), wash([258., 2.], 1.), wash([1000., 1000.], 1.)]).unwrap();
+    let packet = layer.dab_packet(&dabs, &[a, b]).unwrap();
+    let slots: Vec<_> = std::iter::repeat_n(a, CONTACT_TILES).chain([b]).collect();
+    h.run_with_uploads(|encoder, uploads| {
+        layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+        let poison = vec![a; DISPATCH_SLOTS];
+        uploads.write_mapped(&mut **encoder, &list.buffers[1], 0, DISPATCH_BYTES as u64,
+            |mapped| crate::vector::fill_words(mapped, 0, poison.iter().copied())).unwrap();
+        list.write_chunks(encoder, uploads, &slots, CONTACT_TILES).unwrap();
+    });
+    assert_eq!(list.counts, [CONTACT_TILES as u32, 1]);
+    let select = |encoder: &mut CommandEncoder, chunk: usize, dab: u32| {
+        let meta = layer.dab_meta([0, 0, list.counts[chunk] << 2, dab]).unwrap();
+        layer.dispatch(encoder, Entry::SelectDabGroups, &[
+            layer.slots.as_entire_binding(), list.buffers[chunk].as_entire_binding(), packet.as_entire_binding(),
+            layer.brush_record.as_entire_binding(), meta.as_entire_binding(), groups[chunk].as_entire_binding(),
+        ], [1; 3]);
+    };
+    let read = |chunk: usize| {
+        h.run(|encoder| encoder.copy_buffer_to_buffer(&groups[chunk], 0, &readback, 0, CONTACT_BYTES));
+        let bytes = h.mapped(&readback);
+        readback.unmap();
+        bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>()
+    };
+    h.run(|encoder| { select(encoder, 0, 0); select(encoder, 1, 0); });
+    let keys = |words: &[u32], count: usize| {
+        assert_eq!(words[DISPATCH_SLOTS..], [1, 1, count as u32, 0]);
+        let mut keys = words[..count].to_vec();
+        keys.sort_unstable();
+        keys
+    };
+    let first: Vec<_> = (0..64u32).flat_map(|lane| std::iter::repeat_n(a << 6 | lane, CONTACT_TILES)).collect();
+    let tail: Vec<_> = (0..64u32).map(|lane| b << 6 | lane).collect();
+    assert_eq!(keys(&read(0), DISPATCH_SLOTS), first);
+    let old_tail = read(1);
+    assert_eq!(keys(&old_tail, INJECT_GROUPS_PER_TILE), tail);
+
+    h.run(|encoder| select(encoder, 1, 1));
+    let shrunk = read(1);
+    assert_eq!(keys(&shrunk, 1), [b << 6]);
+    assert_eq!(shrunk[1..DISPATCH_SLOTS], old_tail[1..DISPATCH_SLOTS]);
+    h.run(|encoder| select(encoder, 1, 2));
+    let empty = read(1);
+    assert!(keys(&empty, 0).is_empty());
+    assert_eq!(empty[..DISPATCH_SLOTS], shrunk[..DISPATCH_SLOTS]);
 }
 
 #[test]
@@ -6154,4 +6207,124 @@ fn absent_donor_anchor_does_not_sample_the_atlas_origin() {
     let values: Vec<[f32; 4]> = bytes.as_chunks::<16>().0.iter().map(|b| std::array::from_fn(|i| f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()))).collect();
     assert_eq!(values[2..], [[0.5, 1., 2., 3.]; 2]);
     assert_eq!(values[..2], [[0.; 4]; 2], "absent anchor inherited unrelated atlas texel");
+}
+
+#[test]
+fn contact_prefixes_match_after_slot_reuse_across_seams_and_selection() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1], [2, 1]];
+    let extent = [768, 512];
+    let replaced = [2, 0];
+    let selection = make_selection_buffer(&h, extent, |x, y| x != 67 && !(x < 48 && y > 61));
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 96.;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut contact = crate::tests::test_dab([200., 250.], [0.2, 0.3, 0.8, 1.], brush.flow);
+    contact.radii = [48.; 2];
+    contact.contact = [0.8, 0., 0., 0.];
+    contact.previous_contact = [1. / 240., 0.8, 0., 0.];
+    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let dabs: Vec<_> = [[200., 250.], [250., 254.], [260., 260.], [320., 268.], [510., 290.], [540., 300.]]
+        .into_iter().map(|[x, y]| {
+            contact.motion = [x - contact.center.x, y - contact.center.y];
+            contact.center.x = x;
+            contact.center.y = y;
+            record.advance(&contact, &style).unwrap().0
+        }).collect();
+    let setup = |selected, reuse| {
+        let mut initial = tiles;
+        if reuse { initial[4] = replaced; }
+        let mut layer = h.layer_in(&initial, extent);
+        if reuse {
+            let old = layer.slot(replaced).unwrap();
+            h.set_tile(&layer, replaced, |_| Cell { deposit: [0.1, 0.2, 0.3, 1.8], ..prewet(1.2, 0.7) });
+            let (_, _, mut prime) = simple_brush_and_dabs(&[wash([650., 120.], 96.)]).unwrap();
+            prime[0].speed = 1.;
+            prime[0].travel = 3.;
+            prime[0].sweep = [3., 0.];
+            h.run_with_uploads(|encoder, uploads| {
+                layer.open_brush(encoder, uploads, 0, &opening, tip).unwrap();
+                layer.inject_stroke(encoder, uploads, 0, &prime, true, true).unwrap();
+            });
+            layer.release(replaced);
+            h.add(&mut layer, &[tiles[4]]);
+            assert_eq!(layer.slot(tiles[4]), Some(old));
+        }
+        for tile in tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let water = 0.1 + ((x * 11 + y * 7) % 21) as f32 / 10.;
+                Cell {
+                    state: [water, (x % 17) as f32 / 13., (y % 11) as f32 / 17., 0.15],
+                    pops: [water / 6.; 4], deposit: [0.07, 0.13, 0.05, 1.8], word: u32::MAX,
+                }
+            });
+        }
+        if selected { layer.select(Some(&selection)); }
+        h.run_with_uploads(|encoder, uploads| layer.open_brush(encoder, uploads, 0, &opening, tip).unwrap());
+        layer
+    };
+    let capture = |layer: &WetLayer| {
+        let mut fields: Vec<Vec<u8>> = tiles.iter().flat_map(|&tile| {
+            let slot = layer.slot(tile).unwrap();
+            let textures = [layer.fields()[0], layer.fields()[1], layer.fields()[2], layer.fields()[3],
+                layer.dry_cov_texture(), &layer.atlas.hold.texture, &layer.atlas.link.texture];
+            textures.map(|texture| h.read_region(slot_copy(texture, slot), SLOT_EXTENT))
+        }).collect();
+        fields.push(read_brush_record(&h, layer, 0).into_iter().flat_map(f32::to_le_bytes).collect());
+        let flags = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: layer.tile_flags.size(), mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        });
+        h.run(|encoder| encoder.copy_buffer_to_buffer(&layer.tile_flags, 0, &flags, 0, flags.size()));
+        fields.push(h.mapped(&flags));
+        fields
+    };
+    let same = |a: Vec<Vec<u8>>, b: Vec<Vec<u8>>, label: &str| {
+        assert_eq!(a.len(), b.len());
+        for (field, (a, b)) in a.iter().zip(&b).enumerate() {
+            assert!(a == b, "{label}: field {field} differs at byte {:?}", a.iter().zip(b).position(|(a,b)| a != b));
+        }
+    };
+    for selected in [false, true] {
+        let mut singleton = setup(selected, true);
+        let mut fresh = setup(selected, false);
+        for (i, dab) in dabs.iter().enumerate() {
+            h.run_with_uploads(|encoder, uploads| singleton.inject_stroke(encoder, uploads, 0, std::slice::from_ref(dab), true, true).unwrap());
+            h.run_with_uploads(|encoder, uploads| fresh.inject_stroke(encoder, uploads, 0, std::slice::from_ref(dab), true, true).unwrap());
+            same(capture(&singleton), capture(&fresh), "reused slot and fresh slot");
+            let mut grouped = setup(selected, true);
+            h.run_with_uploads(|encoder, uploads| grouped.inject_stroke(encoder, uploads, 0, &dabs[..=i], true, true).unwrap());
+            same(capture(&singleton), capture(&grouped), &format!("selected {selected}, prefix {}", i + 1));
+            if i + 1 == dabs.len() {
+                h.steps(&mut singleton, 0..1, TRANSPORT);
+                h.steps(&mut grouped, 0..1, TRANSPORT);
+                same(capture(&singleton), capture(&grouped), "next paper tick");
+                for tile in tiles {
+                    assert!(bake_page(&h, &mut singleton, tile) == bake_page(&h, &mut grouped, tile), "baked tile {tile:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_ridge_contact_preserves_both_dry_parities_outside_its_ink() {
+    let h = Harness::new(true);
+    let tiles = [[0, 0], [1, 0]];
+    let mut layer = h.layer_in(&tiles, [512, 256]);
+    h.steps(&mut layer, 0..2, TRANSPORT);
+    let (init, tip, mut dabs) = simple_brush_and_dabs(&[wash([225., 128.], 24.)]).unwrap();
+    dabs[0].speed = 1.;
+    assert!(layer.touched(&dabs, 2.).contains(&layer.slot(tiles[1]).unwrap()));
+    h.run_with_uploads(|encoder, uploads| {
+        layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+        layer.inject_stroke(encoder, uploads, 0, &dabs, true, false).unwrap();
+    });
+    assert!(h.tile_rgba(&layer, 0, tiles[0]).iter().any(|s| s[0] > 0.));
+    assert!(h.tile_rgba(&layer, 0, tiles[1]).iter().all(|s| *s == [0.; 4]));
+    h.steps(&mut layer, 2..3, TRANSPORT);
+    assert!(h.tile_rgba(&layer, 0, tiles[1]).iter().all(|s| *s == [0.; 4]), "a dry tile keeps zero state when the lattice flips");
 }

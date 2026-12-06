@@ -1591,7 +1591,7 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let target = target(&layer);
     let contact = blue([128., 128.], 20.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
-    let dispatch_lists = 3 * super::DISPATCH_BYTES as u64;
+    let dispatch_lists = 3 * super::DISPATCH_BYTES as u64 + super::CONTACT_BYTES;
     let corrected = super::WetLayer::atlas_bytes(single, &[[0, 0]]) + super::wet::PAGE_BYTES;
     let old = corrected - dispatch_lists;
 
@@ -1614,8 +1614,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
         r.reserve_wet()
     };
 
-    assert!(!try_reserve(old), "the old one-tile limit without all three 16 KiB dispatch lists must be refused");
-    assert!(try_reserve(corrected), "the corrected one-tile limit including all three 16 KiB dispatch lists must be admitted");
+    assert!(!try_reserve(old), "one-tile admission must charge the tile and contact dispatch buffers");
+    assert!(try_reserve(corrected), "one-tile admission must fit at the exact charge");
 
     let mut tight = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let available = tight.raster_tiers.raster.limit().saturating_sub(tight.raster_tiers.raster.used());
@@ -1639,7 +1639,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     submit_ready(&mut tight, frame2).unwrap();
 
     let wet = tight.wet.target(target).unwrap();
-    assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes(), dispatch_lists);
+    assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes()
+        + wet.layer.contact_groups.iter().map(wgpu::Buffer::size).sum::<u64>(), dispatch_lists);
     assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(single, &[[0, 0]]));
     assert_eq!(wet.charge.bytes(), wet.layer.bytes());
     assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(single, &[[0, 0]]));
@@ -1654,7 +1655,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
     let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi) - super::WetLayer::atlas_bytes(single, &many_lo);
     assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + (carry_bytes(256) - carry_bytes(128))
-        + (2 + super::DISPATCH_SLOTS / super::MIN_INJECT_SLOTS) as u64 * super::DISPATCH_BYTES as u64);
+        + (2 + super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::DISPATCH_BYTES as u64
+        + (super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::CONTACT_BYTES);
 }
 
 #[test]

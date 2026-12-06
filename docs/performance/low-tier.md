@@ -2272,6 +2272,24 @@ the binary and source snapshot are under `artifacts/layer-modes/rebased-build/`.
 
 Target: **60 completed updates/s** at the guaranteed size, on the 12 MP canvas.
 
+### Watercolor contact groups at 512 px
+
+Matched CTK diagnostic on 2026-12-06, dense `4682e0e102` → sparse contact,
+at 60 Hz and Fit on the 12 MP tier photo. Each ten-second stroke used 2,001
+pen samples. GPU time is divided by committed dabs. The separate query-disabled
+runs count GPU completions that first show a larger painted prefix of the current
+stroke. The gap column gives the worst run’s p99. Both brushes still miss the
+60 updates/s target. Each diagnostic started on a fresh document. The qualification
+recipe also calls for a priming stroke followed by Undo.
+Three detailed and three query-disabled strokes were measured for each brush on each arm.
+[Device measurements](../../artifacts/watercolor-v91/prod/opt-phase2-device/draw-comparison.tsv)
+and [completion receipts](../../artifacts/watercolor-v91/prod/opt-phase2-device/completion-comparison.tsv).
+
+| Brush at 512 px | Contact GPU ms/dab | New stroke-prefix completions/s | Gap p99 ms |
+|---|---:|---:|---:|
+| Round Wash | 70.87 → 28.49 | 0.40 → 0.70 | 4,093 → 1,938 |
+| Wet-in-Wet Round | 70.06 → 28.59 | 0.43 → 0.70 | 4,270 → 1,910 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One
