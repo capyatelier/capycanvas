@@ -184,7 +184,7 @@ impl WorkspaceController {
         self.size_transitions.active().filter_map(|key| match key {
             DockMotionId::Group(id) => Some(GlassSurfaceId::Group(id)),
             DockMotionId::CollapsedColumn(id) => Some(GlassSurfaceId::CollapsedColumn(id)),
-            DockMotionId::Divider(_) => None,
+            DockMotionId::Divider(_) | DockMotionId::WorkArea | DockMotionId::Status => None,
         })
     }
     pub(crate) fn interpolate_layout(
@@ -1368,17 +1368,50 @@ mod tests {
     }
 
     #[test]
+    fn the_toolbar_and_canvas_follow_the_animated_column_edge() {
+        use ctk::{PointerEvent, PointerPhase as Phase, PointerSource};
+        let viewport = [1600., 1000.];
+        let ns = |ms: u64| 10_000_000 + ms * 1_000_000;
+        for start in [SwipeStart::ColumnBody, SwipeStart::RailBody] {
+            let Swipe { mut session, mut host, mut snapshot, from, travel, panel } = swipe_from(start, viewport);
+            let mut contact = vec![(Phase::Down, from, 0)];
+            contact.extend([0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1., 1.5, 2., 2.5].into_iter().enumerate()
+                .map(|(step, part)| (Phase::Move, [from[0] + travel * part, from[1]], step as u64 * 16 + 16)));
+            let frame = |host: &mut WorkspaceHost, ms: u64| {
+                host.build_scene(viewport, 1.5, Some(true), ns(ms));
+                let r = host.resolved_layout().unwrap();
+                let toolbar = r.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
+                let column = r.groups.iter().filter(|g| g.panels.contains(&panel)).map(|g| g.bounds.x).chain(r.collapsed.iter().map(|c| c.bounds.x)).fold(f32::INFINITY, f32::min);
+                let (toolbar, canvas) = (toolbar.x + toolbar.width, r.work_area.x + r.work_area.width);
+                assert!(toolbar <= column && column - toolbar <= layer_ui::WORKSPACE_SPACING + 0.01, "{start:?} at {ms} ms: toolbar edge {toolbar} against column {column}");
+                assert!((canvas - toolbar).abs() < 1., "{start:?} at {ms} ms: canvas edge {canvas} against toolbar {toolbar}");
+                column
+            };
+            let last = contact.last().unwrap().2;
+            for (step, (phase, point, ms)) in contact.into_iter().enumerate() {
+                let pen = PointerEvent::from_source(PointerSource::Pen { tool_id: 3 }, phase, point, viewport, ns(ms));
+                for action in host.dispatch_pointer(pen).into_ui_actions() { session.dispatch(action).unwrap(); }
+                snapshot = snap(&mut session, Some(&snapshot), step as u64 + 3);
+                host.update_snapshot(snapshot.clone(), ns(ms));
+                frame(&mut host, ms);
+            }
+            let frames = [16, 64, 400].map(|ms| frame(&mut host, last + ms));
+            assert_ne!(frames[0], frames[2], "{start:?}: the column was still moving");
+        }
+    }
+
+    #[test]
     fn a_held_swipe_animates_the_column_or_member_it_closes_or_opens() {
         use ctk::{PointerEvent, PointerPhase as Phase, PointerSource};
         let viewport = [1600., 1000.];
         let ns = |ms: u64| 10_000_000 + ms * 1_000_000;
         for (start, opening) in [(SwipeStart::ColumnBody, false), (SwipeStart::OpenMember, false), (SwipeStart::RailBody, true)] {
             let Swipe { mut session, mut host, mut snapshot, from, travel, panel } = swipe_from(start, viewport);
-            let presented = |host: &WorkspaceHost| {
+            let inner_edge = |host: &WorkspaceHost| {
                 let r = host.resolved_layout().unwrap();
-                let group = r.groups.iter().find(|g| g.panels.contains(&panel)).map(|g| g.bounds.width);
-                (group.is_some(), group.or_else(|| r.collapsed.iter().find(|c| c.groups.iter().any(|g| g.icons.iter().any(|i| i.panel == panel)))
-                    .map(|c| c.bounds.width)).unwrap())
+                r.groups.iter().filter(|g| g.panels.contains(&panel)).map(|g| g.bounds.x)
+                    .chain(r.collapsed.iter().filter(|c| c.groups.iter().any(|g| g.icons.iter().any(|i| i.panel == panel))).map(|c| c.bounds.x))
+                    .fold(f32::INFINITY, f32::min)
             };
             for (step, part) in [0., 0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.].into_iter().enumerate() {
                 let phase = if step == 0 { Phase::Down } else { Phase::Move };
@@ -1389,10 +1422,9 @@ mod tests {
                 host.build_scene(viewport, 1.5, Some(true), ns(step as u64 * 16));
             }
             assert!(host.has_pointer_capture(), "{start:?}: the contact is still held");
-            let frames = [0, 16, 64, 400].map(|ms| { host.build_scene(viewport, 1.5, Some(true), ns(112 + ms)); presented(&host) });
-            let widths = frames.map(|(_, width)| width);
-            assert!(frames.iter().all(|(shown, _)| *shown == opening), "{start:?}: committed before the frames {frames:?}");
-            assert!(widths.windows(2).all(|w| if opening { w[0] < w[1] } else { w[0] > w[1] }), "{start:?}: {widths:?}");
+            assert_eq!(session.layout(viewport).groups.iter().any(|g| g.panels.contains(&panel)), opening, "{start:?}: committed before the frames");
+            let edges = [0, 16, 64, 400].map(|ms| { host.build_scene(viewport, 1.5, Some(true), ns(112 + ms)); inner_edge(&host) });
+            assert!(edges.windows(2).all(|e| if opening { e[0] > e[1] } else { e[0] < e[1] }), "{start:?}: {edges:?}");
         }
     }
 

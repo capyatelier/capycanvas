@@ -102,7 +102,7 @@ impl MountedDockTabStrip {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DockMotionId { Group(u32), CollapsedColumn(u32), Divider(u32) }
+pub enum DockMotionId { Group(u32), CollapsedColumn(u32), Divider(u32), WorkArea, Status }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DockBounds(Bounds);
@@ -111,53 +111,63 @@ impl Lerp for DockBounds {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DockLayoutMotion(StyleTweens<DockMotionId, DockBounds>);
+pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds> }
 impl DockLayoutMotion {
-    pub fn is_active(&self) -> bool { !self.0.is_empty() }
-    pub fn contains(&self, id: DockMotionId) -> bool { self.0.contains_key(&id) }
-    pub fn active(&self) -> impl Iterator<Item=DockMotionId> + '_ { self.0.keys().copied() }
-    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn is_active(&self) -> bool { !self.tweens.is_empty() }
+    pub fn contains(&self, id: DockMotionId) -> bool { self.tweens.contains_key(&id) }
+    pub fn active(&self) -> impl Iterator<Item=DockMotionId> + '_ { self.tweens.keys().copied() }
+    pub fn clear(&mut self) { self.tweens.clear(); }
     pub fn interpolate(&mut self, previous: &ResolvedLayout, resolved: &mut ResolvedLayout,
         edge_for_group: impl Fn(u32) -> Option<Edge>, now_ns: u64, resize: Option<(u32, Bounds)>,
     ) {
         use DockMotionId as M;
-        let mut advance = |id, target: Bounds, start: Option<Bounds>| {
+        let rail = |layout: &ResolvedLayout, group: u32| layout.collapsed.iter().find(|c| c.groups.iter().any(|g| g.group == group)).map(|c| c.bounds);
+        let shown = |layout: &ResolvedLayout, group: u32| layout.groups.iter().any(|g| g.id == group);
+        let group_starts: Vec<_> = resolved.groups.iter().map(|group| {
+            let opened = rail(previous, group.id).filter(|_| !shown(previous, group.id) || rail(resolved, group.id).is_none());
+            opened.map(|from| Bounds { x: from.x, width: from.width, ..group.bounds }).or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from))
+        }).collect();
+        let rail_starts: Vec<_> = resolved.collapsed.iter().map(|column| {
+            let mut absorbed = previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id)
+                && !shown(resolved, g.id)).map(|g| bounds_to_rect(g.bounds)).peekable();
+            absorbed.peek().is_some().then(|| previous.collapsed.iter().find(|c| c.id == column.id)
+                .map(|c| bounds_to_rect(c.bounds)).into_iter().chain(absorbed).reduce(ctk_scene::Rect::union).map(rect_to_bounds)).flatten()
+        }).collect();
+        let started = group_starts.iter().zip(&resolved.groups).any(|(from, g)| from.is_some_and(|from| from != g.bounds))
+            || rail_starts.iter().zip(&resolved.collapsed).any(|(from, c)| from.is_some_and(|from| from != c.bounds));
+        let tweens = &mut self.tweens;
+        let mut advance = |id, target: Bounds, start: Option<Bounds>, before: Option<Bounds>| {
             let target = DockBounds(target);
-            match start.map(DockBounds).filter(|from| *from != target) {
-                Some(from) => self.0.start(id, from, target, DOCK_TRANSITION, now_ns, false),
-                None if self.0.contains_key(&id) => self.0.set_target(id, target, DOCK_TRANSITION, now_ns, false),
+            match start.or(before.filter(|_| started)).map(DockBounds).filter(|from| *from != target) {
+                Some(from) => tweens.start(id, from, target, DOCK_TRANSITION, now_ns, false),
+                None if tweens.contains_key(&id) => tweens.set_target(id, target, DOCK_TRANSITION, now_ns, false),
                 None => {}
             }
-            self.0.contains_key(&id).then(|| self.0.sample(&id, target, now_ns).0)
+            tweens.contains_key(&id).then(|| tweens.sample(&id, target, now_ns).0)
         };
-        let mut started = false;
-        for group in &mut resolved.groups {
-            let start = previous.collapsed.iter().find(|c| c.groups.iter().any(|g| g.group == group.id))
-                .filter(|_| !previous.groups.iter().any(|g| g.id == group.id) || !resolved.collapsed.iter().any(|c| c.groups.iter().any(|g| g.group == group.id)))
-                .map(|c| Bounds { x: c.bounds.x, width: c.bounds.width, ..group.bounds })
-                .or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from));
-            started |= start.is_some_and(|from| from != group.bounds);
-            if let Some(bounds) = advance(M::Group(group.id), group.bounds, start) { group.interpolate_from(bounds, 0.0); }
+        for (group, start) in resolved.groups.iter_mut().zip(group_starts) {
+            let before = previous.groups.iter().find(|g| g.id == group.id).map(|g| g.bounds);
+            if let Some(bounds) = advance(M::Group(group.id), group.bounds, start, before) { group.interpolate_from(bounds, 0.0); }
         }
-        for column in &mut resolved.collapsed {
-            let mut absorbed = previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id)
-                && !resolved.groups.iter().any(|shown| shown.id == g.id)).map(|g| bounds_to_rect(g.bounds)).peekable();
-            let start = absorbed.peek().is_some().then(|| previous.collapsed.iter().find(|c| c.id == column.id)
-                .map(|c| bounds_to_rect(c.bounds)).into_iter().chain(absorbed).reduce(ctk_scene::Rect::union).map(rect_to_bounds)).flatten();
-            started |= start.is_some_and(|from| from != column.bounds);
-            if let Some(bounds) = advance(M::CollapsedColumn(column.id), column.bounds, start) {
+        for (column, start) in resolved.collapsed.iter_mut().zip(rail_starts) {
+            let before = previous.collapsed.iter().find(|c| c.id == column.id).map(|c| c.bounds);
+            if let Some(bounds) = advance(M::CollapsedColumn(column.id), column.bounds, start, before) {
                 let edge = column.groups.first().and_then(|g| edge_for_group(g.group)).unwrap_or(Edge::Left);
                 column.interpolate_from(bounds, 0.0, edge);
             }
         }
         for divider in &mut resolved.dividers {
-            let start = previous.dividers.iter().find(|d| d.id == divider.id).map(|d| d.bounds).filter(|_| started);
-            if let Some(bounds) = advance(M::Divider(divider.id), divider.bounds, start) { divider.bounds = bounds; }
+            let before = previous.dividers.iter().find(|d| d.id == divider.id).map(|d| d.bounds);
+            if let Some(bounds) = advance(M::Divider(divider.id), divider.bounds, None, before) { divider.bounds = bounds; }
         }
-        self.0.step_retaining(now_ns, |id| match *id {
+        for (id, area, before) in [(M::WorkArea, &mut resolved.work_area, previous.work_area), (M::Status, &mut resolved.status, previous.status)] {
+            if let Some(bounds) = advance(id, *area, None, Some(before)) { *area = bounds; }
+        }
+        self.tweens.step_retaining(now_ns, |id| match *id {
             M::Group(id) => resolved.groups.iter().any(|g| g.id == id),
             M::CollapsedColumn(id) => resolved.collapsed.iter().any(|c| c.id == id),
             M::Divider(id) => resolved.dividers.iter().any(|d| d.id == id),
+            M::WorkArea | M::Status => true,
         });
     }
 }
