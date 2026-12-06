@@ -119,7 +119,7 @@ impl HostRequests {
             let project = edit.workflow.copy_project(false)?.clone();
             self.forget_color(&id);
             self.running.insert(id, CaptureControl::default());
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| Ok(Opened::Drawing((project, None, None))));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| Ok(Opened::Drawing(Box::new((project, None, None)))));
             return Ok(0);
         }
         let workflow = &edit.workflow;

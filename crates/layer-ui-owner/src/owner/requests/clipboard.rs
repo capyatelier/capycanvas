@@ -129,7 +129,7 @@ impl HostRequests {
                     DocumentRequest::Paste { mode: PasteMode::NewImage } => {
                         let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
                         self.load(OpenOrigin::Request(OpenBatch::single(id)),
-                            move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing((document, None, None))));
+                            move |_, _| layer_ui::clipboard_document(images, policy, &localization).map(|document| super::Opened::Drawing(Box::new((document, None, None)))));
                         return Ok(None);
                     }
                     DocumentRequest::Paste { .. } => session.paste_layer_sources(images, mode, &context)?,
@@ -154,7 +154,7 @@ impl HostRequests {
         };
         if mode == PasteMode::NewImage {
             let localization = session.localization().clone();
-            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing((document, None, None))));
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_, _| clip.document(&localization).map(|document| super::Opened::Drawing(Box::new((document, None, None)))));
             return Ok(None);
         }
         let color = session.engine().document().composition().color;

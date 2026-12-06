@@ -263,7 +263,7 @@ pub struct HostCompletion {
 type OpenedDrawing = (layer_core::Document, Option<DocumentLocation>, Option<DestinationFingerprint>);
 
 pub(super) enum Opened {
-    Drawing(OpenedDrawing),
+    Drawing(Box<OpenedDrawing>),
     Interpret(Box<layer_ui::ImportedDocument>, Option<DocumentLocation>),
     Package(layer_ui::PackageView, FileHandle),
 }
@@ -437,7 +437,7 @@ impl HostRequests {
                     let mut imported = *imported;
                     imported.interpret(profile)?;
                     let fingerprint = imported.destination_fingerprint(cancelled)?;
-                    Ok(Opened::Drawing((imported.project, location, fingerprint)))
+                    Ok(Opened::Drawing(Box::new((imported.project, location, fingerprint))))
                 });
                 Ok(0)
             }
@@ -935,7 +935,7 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
-        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing((drawing, None, None))));
+        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new((drawing, None, None)))));
         Ok(0)
     }
 
@@ -1276,7 +1276,7 @@ pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_read
             let location = imported.source.adoption_location(native_location(&file, localization).ok());
             if ask && imported.interpretation_required(policy).is_some() { return Ok(Opened::Interpret(Box::new(imported), location)); }
             let fingerprint = imported.destination_fingerprint(cancelled)?;
-            Ok(Opened::Drawing((imported.project, location, fingerprint)))
+            Ok(Opened::Drawing(Box::new((imported.project, location, fingerprint))))
         }
     }
 }

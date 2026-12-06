@@ -1848,10 +1848,8 @@ impl OwnerRuntime {
     }
 
     fn observe_workspace_regions(&mut self, regions: u32) {
-        if (regions & layer_workspace::OBSERVED_REGIONS) != 0 {
-            if let Some(controller) = self.workspaces.as_mut() {
-                controller.observe_regions(&mut self.session, regions, wall_now_ms());
-            }
+        if (regions & layer_workspace::OBSERVED_REGIONS) != 0 && let Some(controller) = self.workspaces.as_mut() {
+            controller.observe_regions(&mut self.session, regions, wall_now_ms());
         }
     }
 
@@ -3338,7 +3336,7 @@ impl OwnerLoopState {
                 let OpenedPath { result, origin } = *opened;
                 let cancelled = self.rt.requests.cancelled(&origin);
                 let result = match result {
-                    Ok(requests::Opened::Drawing(drawing)) => Ok(Some(drawing)),
+                    Ok(requests::Opened::Drawing(drawing)) => Ok(Some(*drawing)),
                     Ok(prompt) if !cancelled => {
                         match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt) {
                             Ok(Some(change)) => {
@@ -4976,8 +4974,9 @@ mod tests {
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
 
         assert!(read_open(FileHandle::local(png_path), None, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
-        let Ok(Opened::Drawing((opened, location, fingerprint))) =
+        let Ok(Opened::Drawing(drawing)) =
             read_open(FileHandle::local(capy_path), None, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
+        let (opened, location, fingerprint) = *drawing;
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
         assert!(fingerprint.is_some());
