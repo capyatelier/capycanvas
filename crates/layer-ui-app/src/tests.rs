@@ -4482,7 +4482,9 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         utf8: String::new(),
         modifiers: KeyModifiers { shift, ..Default::default() },
     }, time);
-    assert!(tab(&mut host, false, 1).consumed);
+    let first_control = host.focus_entries()[0].node;
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, first_control, None, 1);
+    assert!(tab(&mut host, false, 2).consumed);
     let opener = host.focused_a11y_node().expect("mounted keyboard opener");
 
     session.request_document_close().unwrap();
@@ -5489,6 +5491,7 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
 #[test]
 fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
     let mut h = A11yHarness::windows();
+    h.focus(h.host.focus_entries()[0].node);
     assert!(h.key(ctk::text_edit::KEYSYM_TAB, "", KeyModifiers::default()).consumed);
     let opener = h.host.focused_a11y_node().expect("keyboard opener");
     let open = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
