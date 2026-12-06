@@ -127,6 +127,16 @@ pub(super) fn activate(view: &WorkspaceView, part: FormPart<D>, single_pane: boo
     }
 }
 
+pub(super) fn reorderable(view: &WorkspaceView, item: D) -> bool {
+    item == D::WorkspaceRows && view.page == Some(ManagerPage::Workspaces) && view.prompt.is_none() && !view.switcher_busy
+}
+
+pub(super) fn reorder(view: &WorkspaceView, from: usize, to: usize) -> Option<UiAction> {
+    let id = view.rows.get(from)?.id.clone();
+    let before = view.rows.get(to).map(|row| row.id.clone());
+    reorderable(view, D::WorkspaceRows).then(|| input(WorkspaceInput::EditSwitcher { edit: layer_ui::SwitcherEdit::Move { id, before } }))
+}
+
 pub(super) fn commit(view: &WorkspaceView, item: D, event: &TextFieldEvent, fields: &FormHost<D>) -> Option<UiAction> {
     match (item, event) {
         (D::WorkspaceSearch, TextFieldEvent::Edited(query)) => Some(input(WorkspaceInput::Search { query: query.clone() })),
@@ -144,7 +154,7 @@ pub(super) fn page<'a>(
     let page = view.page.unwrap_or(ManagerPage::Workspaces);
     let intent = view.dialog.unwrap_or_else(|| page.dialog());
     if !page.toolbar() {
-        return (intent, &view.title, layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, None, list_form(view, page));
+        return (intent, &view.title, layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, None, list_form(view, page, fields));
     }
     let title = match &view.details { Some(details) if subpage(view, single_pane) => details.title.as_str(), _ => view.title.as_str() };
     let (side, main) = match (single_pane, subpage(view, single_pane)) {
@@ -160,7 +170,7 @@ fn notes(view: &WorkspaceView) -> impl Iterator<Item = FormBlock<'_, D>> {
         .into_iter().flatten().map(FormBlock::Note)
 }
 
-fn list_form(view: &WorkspaceView, page: ManagerPage) -> Form<'_, D> {
+fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &FormHost<D>) -> Form<'a, D> {
     let copy = &view.copy;
     let mut blocks: Vec<_> = notes(view).collect();
     let selected = |id: &String| view.selected.as_ref() == Some(id);
@@ -171,8 +181,8 @@ fn list_form(view: &WorkspaceView, page: ManagerPage) -> Form<'_, D> {
                 icon: if pin.selected { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" },
                 label: &pin.label, on: pin.selected, enabled: pin.enabled && !view.switcher_busy,
             }),
-            grip: None,
-        }).collect() });
+            grip: true,
+        }).collect(), drag: fields.ordered(D::WorkspaceRows) });
         blocks.push(row(D::NewWorkspace, "", FormControl::Action(&copy.new_workspace)));
         blocks.push(FormBlock::Row(FormRow { id: D::DeleteWorkspace, label: "", description: "", control: FormControl::Action(&copy.delete),
             enabled: selected_delete(view).is_some() }));
@@ -332,6 +342,28 @@ mod tests {
         assert!(dialog.host.close_menu_popup());
         let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
         assert_eq!(inputs(dialog.host.key_event(&escape, dialog.t + 10).into_ui_actions().collect()), [WorkspaceInput::Dismiss]);
+    }
+
+    #[test]
+    fn dragging_a_workspace_grip_moves_the_row_in_the_switcher_order() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut dialog = Mounted::new(manager(&loc));
+        let grip = dialog.rect(D::WorkspaceRows, FormTarget::Grip(0));
+        let last = dialog.rect(D::WorkspaceRows, FormTarget::Option(1));
+        let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+        let mut t = dialog.t;
+        let mut send = |dialog: &mut Mounted, phase, y: f32| {
+            t += 16_000_000;
+            let out = dialog.host.pointer_event(phase, PointerButton::Primary, [start[0], y], VIEWPORT, t);
+            let _ = dialog.host.build_scene(VIEWPORT, 1.0, Some(false), t);
+            inputs(out.into_ui_actions().collect())
+        };
+        assert!(send(&mut dialog, ContactPhase::Down, start[1]).is_empty());
+        for y in [start[1] + 12.0, last.y + last.height * 0.75, last.max_y() + 4.0] {
+            assert!(send(&mut dialog, ContactPhase::Move, y).is_empty(), "the order changes only on release");
+        }
+        assert_eq!(send(&mut dialog, ContactPhase::Up, last.max_y() + 4.0),
+            [WorkspaceInput::EditSwitcher { edit: SwitcherEdit::Move { id: "painter".into(), before: None } }]);
     }
 
     #[test]

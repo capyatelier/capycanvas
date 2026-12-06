@@ -83,6 +83,10 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
+        if layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::Form(
+            layer_ui_kit::components::form::FormPart { target: layer_ui_kit::components::form::FormTarget::Grip(_), .. }))) == Some(true) {
+            return Some(ctk::Pickup::Immediate.offers());
+        }
         if let Some(part) = layout.parts.header(*hit) {
             let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
             return (editing && matches!(part, header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_)))

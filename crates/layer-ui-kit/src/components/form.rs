@@ -5,7 +5,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KeyPress};
-use ctk::{Border, Button, Checkbox, DialogKey, DialogScroll, Interaction, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase,
+use ctk::{Border, Button, Checkbox, DialogKey, DialogScroll, Interaction, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase, ReorderDrag, ReorderStep,
     SegmentedControl, SegmentedItem, TextField, TextFieldEvent, TextFieldKind, TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
@@ -64,7 +64,10 @@ pub struct FormEntry<'a> {
 
 pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: bool, pub enabled: bool }
 
-pub struct FormOrdered<'a> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: Option<&'a str> }
+pub struct FormOrdered<'a> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileSize { Preview, Large, Medium, Small }
@@ -81,7 +84,7 @@ pub enum FormBlock<'a, I> {
     Row(FormRow<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
-    Ordered { id: I, rows: Vec<FormOrdered<'a>> },
+    Ordered { id: I, rows: Vec<FormOrdered<'a>>, drag: Option<OrderedDrag> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
 }
@@ -213,16 +216,20 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         paint_entry(ctx, theme, &m, entry, cell, state, if checks { Trailing::Check } else { Trailing::Reserve(0.0) });
                     }
                 }
-                FormBlock::Ordered { id, rows } => {
+                FormBlock::Ordered { id, rows, drag } => {
                     let mut top = area.y;
+                    let mut cells = Vec::with_capacity(rows.len());
+                    let mut states = Vec::with_capacity(rows.len());
                     for (index, row) in rows.iter().enumerate() {
                         let cell = Rect::new(area.x, top, area.width, m.entry_height(&row.entry));
                         top = cell.max_y();
+                        cells.push(cell);
                         let part = |target| FormPart { item: *id, target };
                         let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
-                        let slots = usize::from(row.toggle.is_some()) + usize::from(row.grip.is_some());
+                        let slots = usize::from(row.toggle.is_some()) + usize::from(row.grip);
                         paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve((m.control + m.gap) * slots as f32));
+                        states.push(state);
                         let mut right = cell.max_x() - m.pad;
                         let mut slot = || {
                             right -= m.control;
@@ -230,13 +237,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             right -= m.gap;
                             r
                         };
-                        if let Some(label) = row.grip {
+                        if row.grip {
                             let r = slot();
                             let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)));
-                            MountedControl { hit, spec: MountedFocus::Button.control(node, CursorIcon::Grab), shape: MountedHitShape::Rect }
+                            let cursor = ctk::CursorRole::Handle { lifted: drag.is_some() }.icon();
+                            MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
                                 .bind(ctx, binding.owner, r, binding.clip);
                             if ctx.declares_a11y() {
-                                ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", label, Some(r)));
+                                ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", row.entry.label, Some(r)));
                             }
                             let size = theme.metrics.icon.md;
                             ctx.declare(Rect::new(r.x + (r.width - size) * 0.5, r.y + (r.height - size) * 0.5, size, size))
@@ -251,6 +259,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             });
                             Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on)).paint(ctx, theme);
                         }
+                    }
+                    if let Some((drag, row, cell, state)) = drag.and_then(|drag| Some((drag, rows.get(drag.from)?, cells.get(drag.from)?, *states.get(drag.from)?))) {
+                        let edge = cells.get(drag.to).map_or(area.y + area.height, |cell| cell.y);
+                        ctk::DropIndicator { rect: Rect::new(area.x, edge - 1.0, area.width, 2.0) }.paint(ctx, theme);
+                        let ghost = cell.translate(drag.offset[0], drag.offset[1]);
+                        ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
+                            paint_entry(ctx, theme, &m, &row.entry, rect, state, Trailing::Reserve(0.0));
+                        });
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {
@@ -511,18 +527,26 @@ pub enum FormEvent<I> {
     Number(I, f64),
     Escape(Option<(I, String)>),
     Press(NodeId),
+    Reorder { item: I, from: usize, to: usize },
 }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
+
+struct FormDrag<I> { item: I, reorder: ReorderDrag<usize>, rows: Vec<Rect>, to: usize }
+
+impl<I> FormDrag<I> {
+    fn slot(&self, point: [f32; 2]) -> usize { self.rows.iter().filter(|row| row.y + row.height * 0.5 < point[1]).count() }
+}
 
 pub struct FormHost<I> {
     fields: HashMap<I, TextField>,
     numbers: Numbers<I>,
     scroll: DialogScroll,
+    drag: Option<FormDrag<I>>,
 }
 
 impl<I> Default for FormHost<I> {
-    fn default() -> Self { Self { fields: HashMap::new(), numbers: HashMap::new(), scroll: DialogScroll::default() } }
+    fn default() -> Self { Self { fields: HashMap::new(), numbers: HashMap::new(), scroll: DialogScroll::default(), drag: None } }
 }
 
 fn focused_in<I: Copy>(fields: &mut HashMap<I, TextField>, focused: Option<NodeId>) -> Option<(I, &mut TextField)> {
@@ -608,6 +632,35 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn set_text(&mut self, node: NodeId, text: &str) -> Option<Update<FormEvent<I>>> {
         focused_in(&mut self.fields, Some(node)).map(|(item, field)| events(&self.numbers, item, field.set_text(text)))
+    }
+
+    pub fn lift(&mut self, item: I, from: usize, rows: Vec<Rect>, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+        let grab = *rows.get(from)?;
+        self.drag = Some(FormDrag { item, reorder: ReorderDrag::pickup(from, event, grab), rows, to: from });
+        Some(Update::consumed().with_capture().with_rebuild())
+    }
+
+    pub fn drag(&mut self, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+        let drag = self.drag.as_mut()?;
+        let tracked = drag.reorder.track(event, || 0);
+        let step = tracked.intents_iter().next().copied();
+        let mut update = tracked.flat_map(|_| Update::consumed());
+        match step {
+            Some(ReorderStep::Moved(point)) => drag.to = drag.slot(point),
+            Some(ReorderStep::Dropped(point)) => {
+                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(point));
+                self.drag = None;
+                if to != from && to != from + 1 { update.push_intent(FormEvent::Reorder { item, from, to }); }
+            }
+            Some(ReorderStep::Cancelled) => self.drag = None,
+            None => {}
+        }
+        Some(update.with_consumed(true))
+    }
+
+    pub fn ordered(&self, item: I) -> Option<OrderedDrag> {
+        self.drag.as_ref().filter(|drag| drag.item == item)
+            .map(|drag| OrderedDrag { from: *drag.reorder.source(), to: drag.to, offset: drag.reorder.drag.delta() })
     }
 
     pub fn wheel(&mut self, delta: f32) -> Update<FormEvent<I>> {

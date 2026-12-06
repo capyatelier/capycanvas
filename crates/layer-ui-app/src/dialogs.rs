@@ -347,6 +347,14 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
+    pub(crate) fn reorderable(&self, item: DialogItem) -> bool {
+        matches!(self, Self::Workspace(view) if workspace::reorderable(view, item))
+    }
+
+    pub(crate) fn reorder(&self, from: usize, to: usize) -> Option<UiAction> {
+        match self { Self::Workspace(view) => workspace::reorder(view, from, to), _ => None }
+    }
+
     pub(crate) fn number(&self, item: DialogItem, value: f64) -> Option<UiAction> {
         match (self, item) {
             (Self::NewDrawing(_), DialogItem::Width) => Some(new_drawing(NewDrawingAction::Width { value })),

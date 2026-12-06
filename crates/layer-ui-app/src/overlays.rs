@@ -7,7 +7,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
-use layer_ui_kit::components::form::{FormEvent, FormPart};
+use layer_ui_kit::components::form::{FormEvent, FormPart, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
 use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
@@ -156,12 +156,30 @@ pub(crate) fn handle_popups_pointer(
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
     let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
     if selection.consumed { return selection; }
+    if let Some(drag) = ctx.state_mut().dialogs.drag(ev) { return form_update(ctx, drag); }
     let pressed = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
+    if let Some(lift) = pressed.and_then(|part| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
     let form = ctx.state_mut().dialogs.pointer(pressed, ev);
     let mut update = form_update(ctx, form);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
     update.merge(hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx, p, h))).unwrap_or_else(Update::ignored));
     update
+}
+
+fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent) -> Option<Update<FormEvent<DialogItem>>> {
+    let from = match part.target {
+        FormTarget::Grip(row) if ctk::Pickup::Immediate.lifts(ev) => row,
+        FormTarget::Option(row) if ctk::Pickup::Hold.lifts(ev) => row,
+        _ => return None,
+    };
+    if !ctx.state().snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| dialog.reorderable(part.item)) { return None; }
+    let mut rows: Vec<_> = ctx.hits().iter().filter_map(|(rect, hit)| ctx.parts().with_overlay(*hit, |p| match p {
+        OverlayPart::Form(FormPart { item, target: FormTarget::Option(row) }) if *item == part.item => Some((*row, *rect)),
+        _ => None,
+    }).flatten()).collect();
+    rows.sort_by_key(|(row, _)| *row);
+    rows.dedup_by_key(|(row, _)| *row);
+    ctx.state_mut().dialogs.lift(part.item, from, rows.into_iter().map(|(_, rect)| rect).collect(), ev)
 }
 
 pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
@@ -174,6 +192,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (_, None) => Update::consumed(),
         (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
+        (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
     })
 }
