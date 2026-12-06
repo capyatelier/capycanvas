@@ -17,7 +17,7 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction,
-    RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, dispatch_content_action,
+    RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, TouchInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface,
@@ -1775,6 +1775,7 @@ struct ShellState {
     pointer_clock: WaylandEventClock,
     scroll_frame: ScrollFrame,
     touch_clock: WaylandEventClock,
+    touch_frame: Vec<TouchInput>,
     keyboard_clock: WaylandEventClock,
     qh: QueueHandle<ShellState>,
     wl_compositor: WlCompositor,
@@ -2451,6 +2452,7 @@ fn run_shell(
         pointer_clock: Default::default(),
         scroll_frame: ScrollFrame::default(),
         touch_clock: Default::default(),
+        touch_frame: Vec::new(),
         keyboard_clock: Default::default(),
         content_sink: None,
         qh: qh.clone(),
@@ -3079,6 +3081,7 @@ impl Dispatch<WlSeat, ()> for ShellState {
             }
             if !caps.contains(wl_seat::Capability::Touch) && let Some(touch) = state.touch.take() {
                 state.touch_clock = Default::default();
+                state.touch_frame.clear();
                 state.serials.clear_all_touches();
                 state.route_input(RouterInput::TouchCancelAll { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
                 release_seat_device(touch, wl_touch::REQ_RELEASE_SINCE, WlTouch::release, conn);
@@ -3336,51 +3339,45 @@ impl Dispatch<WlTouch, ()> for ShellState {
                         press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                     }
                 }
-                state.route_input(
-                    RouterInput::Touch {
-                        slot: id,
-                        surface: popup_surface,
-                        phase: PointerPhase::Down,
-                        position_logical: Some(pos),
-                        scale,
-                        press_grant,
-                        time: InputTimestamp::new(event_ns, now),
-                    },
-                    conn,
-                );
+                state.touch_frame.push(TouchInput {
+                    slot: id,
+                    surface: popup_surface,
+                    phase: PointerPhase::Down,
+                    position_logical: Some(pos),
+                    press_grant,
+                    time: InputTimestamp::new(event_ns, now),
+                });
             }
             wl_touch::Event::Motion { time, id, x, y } => {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
-                state.route_input(
-                    RouterInput::Touch {
-                        slot: id,
-                        surface: None,
-                        phase: PointerPhase::Move,
-                        position_logical: Some([x as f32, y as f32]),
-                        scale,
-                        press_grant: None,
-                        time: InputTimestamp::new(event_ns, now),
-                    },
-                    conn,
-                );
+                state.touch_frame.push(TouchInput {
+                    slot: id,
+                    surface: None,
+                    phase: PointerPhase::Move,
+                    position_logical: Some([x as f32, y as f32]),
+                    press_grant: None,
+                    time: InputTimestamp::new(event_ns, now),
+                });
             }
             wl_touch::Event::Up { time, id, .. } => {
                 state.serials.clear_touch_down(id);
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
-                state.route_input(
-                    RouterInput::Touch {
-                        slot: id,
-                        surface: None,
-                        phase: PointerPhase::Up,
-                        position_logical: None,
-                        scale,
-                        press_grant: None,
-                        time: InputTimestamp::new(event_ns, now),
-                    },
-                    conn,
-                );
+                state.touch_frame.push(TouchInput {
+                    slot: id,
+                    surface: None,
+                    phase: PointerPhase::Up,
+                    position_logical: None,
+                    press_grant: None,
+                    time: InputTimestamp::new(event_ns, now),
+                });
+            }
+            wl_touch::Event::Frame => {
+                if let Some(frame) = RouterInput::touch_frame(scale, std::mem::take(&mut state.touch_frame)) {
+                    state.route_input(frame, conn);
+                }
             }
             wl_touch::Event::Cancel => {
+                state.touch_frame.clear();
                 state.serials.clear_all_touches();
                 state.route_input(
                     RouterInput::TouchCancelAll { scale, time: InputTimestamp::same(now) },

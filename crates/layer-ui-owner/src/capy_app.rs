@@ -658,20 +658,14 @@ impl ContentEventSink for CapyContentSink {
                     },
                 )));
             }
-            RoutedContentEvent::Touch {
-                route,
-                id,
-                phase,
-                position_physical,
-                time,
-            } => {
-                self.owner.send(OwnerMsg::Touch(crate::owner_state::CanvasTouch {
-                    route,
-                    id,
-                    phase: to_contact_phase(phase),
-                    position_physical,
-                    time,
-                }));
+            RoutedContentEvent::Touch(contacts) => {
+                self.owner.send(OwnerMsg::Touch(contacts.into_iter().map(|contact| crate::owner_state::CanvasTouch {
+                    route: contact.route,
+                    id: contact.id,
+                    phase: to_contact_phase(contact.phase),
+                    position_physical: contact.position_physical,
+                    time: contact.time,
+                }).collect()));
             }
             RoutedContentEvent::Pinch {
                 phase,
@@ -1479,7 +1473,7 @@ mod tests {
     fn layers_blend_end_to_end_mouse_pen_keyboard_a11y_undo_and_outside_press() {
         use ctk::{KeyModifiers, MouseButton};
         use ctk_runtime::platform::{AccessibilityPlatform, LoopWaker, ShellHandle};
-        use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput};
+        use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput, TouchInput};
         use ctk_runtime::state::{
             CompSender, Delivery, PopupOpenSpec, PopupSlot, PopupSurface, SharedState, ShellCmd,
             ShellUiSender, UiMsg,
@@ -1938,10 +1932,7 @@ mod tests {
         assert!(row_point(short.generation, &last_label).is_some());
         router.handle(wheel(-10_000.0), |_| {});
         sync_ui(&ui_tx);
-        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch {
-            slot: 7, surface: (phase == ctk::PointerPhase::Down).then_some(surface), phase,
-            position_logical: Some(pos), scale: 1.0, press_grant: None, time: InputTimestamp::same(time_ns),
-        };
+        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, surface: (phase == ctk::PointerPhase::Down).then_some(surface), phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(time_ns) }] };
         router.handle(touch(ctk::PointerPhase::Down, point, 340), |_| {});
         let outside = [point[0], -1000.0];
         router.handle(touch(ctk::PointerPhase::Move, outside, 350), |_| {});
@@ -2198,7 +2189,7 @@ mod tests {
     #[test]
     fn routed_two_finger_undo_uses_device_time_when_the_last_release_is_delayed() {
         use ctk::PointerPhase::{Down, Up};
-        use ctk_runtime::router::{ContentEventSink, InputRouter, InputTimestamp, RouterInput, dispatch_content_action};
+        use ctk_runtime::router::{ContentEventSink, InputRouter, InputTimestamp, RouterInput, TouchInput, dispatch_content_action};
         use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
 
         let viewport = [1600., 1000.];
@@ -2211,12 +2202,9 @@ mod tests {
         for (slot, phase, event_ms, receipt_ms) in [(0, Down, 1000, 1000), (1, Down, 1010, 1010),
             (0, Up, 1075, 1075), (1, Up, 1090, 1540)] {
             assert_eq!(session.state().layers.len(), initial);
-            router.handle(RouterInput::Touch { slot, surface: None, phase, scale: 1., press_grant: None,
-                position_logical: (phase == Down).then_some([750. + 100. * slot as f32, 500.]),
-                time: InputTimestamp::new(event_ms * 1_000_000, receipt_ms * 1_000_000),
-            }, |a| { dispatch_content_action(Some(&sink), a); });
-            let OwnerMsg::Touch(contact) = inbox.try_recv().unwrap() else { panic!("expected canvas contact") };
-            contact.apply(&mut session, viewport, 1.).unwrap();
+            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot, surface: None, phase, press_grant: None, position_logical: (phase == Down).then_some([750. + 100. * slot as f32, 500.]), time: InputTimestamp::new(event_ms * 1_000_000, receipt_ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
+            let OwnerMsg::Touch(contacts) = inbox.try_recv().unwrap() else { panic!("expected canvas contact") };
+            for contact in contacts { contact.apply(&mut session, viewport, 1.).unwrap(); }
         }
         assert_eq!(session.state().layers.len(), initial - 1, "the 90 ms chord undoes the last layer");
     }
@@ -2267,17 +2255,18 @@ mod tests {
 
     fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,
         viewport: [f32; 2], start: [f32; 2]) -> Vec<(crate::owner_state::CanvasTouch, layer_ui::InputReply)> {
-        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputTimestamp, RouterInput};
+        use ctk_runtime::router::{dispatch_content_action, ContentEventSink, InputTimestamp, RouterInput, TouchInput};
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
         let mut samples = Vec::new();
         for (phase, dx, ms) in [(ctk::PointerPhase::Down, 0., 1), (ctk::PointerPhase::Move, 48., 20), (ctk::PointerPhase::Up, 64., 180)] {
-            router.handle(RouterInput::Touch { slot: 0, surface: None, phase, position_logical: Some([start[0] + dx, start[1]]),
-                scale: 1., press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }, |a| { dispatch_content_action(Some(&sink), a); });
+            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot: 0, surface: None, phase, position_logical: Some([start[0] + dx, start[1]]), press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
             for message in inbox.try_iter() {
-                let OwnerMsg::Touch(contact) = message else { panic!("unexpected touch owner") };
-                let reply = contact.clone().apply(session, viewport, 1.).unwrap();
-                samples.push((contact, reply));
+                let OwnerMsg::Touch(contacts) = message else { panic!("unexpected touch owner") };
+                for contact in contacts {
+                    let reply = contact.clone().apply(session, viewport, 1.).unwrap();
+                    samples.push((contact, reply));
+                }
             }
         }
         samples

@@ -201,6 +201,7 @@ impl CtkView {
     }
 
     fn route(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>, phase: PointerPhase) {
+        let mut fingers = Vec::new();
         for touch in touches.iter() {
             if touch.r#type() == UITouchType::Pencil {
                 self.route_pencil(&touch, event, phase);
@@ -212,11 +213,13 @@ impl CtkView {
                 .flatten()
                 .filter(|samples| samples.count() > 0);
             let samples = coalesced.map_or_else(|| vec![touch.clone()], |samples| samples.to_vec());
-            for sample in samples {
+            fingers.extend(samples.into_iter().map(|sample| {
                 let point = sample.locationInView(Some(self));
-                let time_ns = seconds_to_ns(sample.timestamp());
-                with_state(|state| state.touch(slot, phase, [point.x as f32, point.y as f32], time_ns));
-            }
+                (slot, phase, [point.x as f32, point.y as f32], seconds_to_ns(sample.timestamp()))
+            }));
+        }
+        if !fingers.is_empty() {
+            with_state(|state| state.touches(fingers));
         }
     }
 }

@@ -651,8 +651,14 @@ impl ShellState {
         self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }));
     }
 
-    pub(crate) fn touch(&mut self, slot: i32, phase: ctk::PointerPhase, position: [f32; 2], time_ns: u64) {
-        let scale = self.scale();
+    pub(crate) fn touches(&mut self, samples: Vec<(i32, ctk::PointerPhase, [f32; 2], u64)>) {
+        let contacts = samples.into_iter().map(|(slot, phase, position, time_ns)| self.touch(slot, phase, position, time_ns)).collect();
+        if let Some(frame) = RouterInput::touch_frame(self.scale(), contacts) {
+            self.route(frame);
+        }
+    }
+
+    fn touch(&mut self, slot: i32, phase: ctk::PointerPhase, position: [f32; 2], time_ns: u64) -> ctk_runtime::router::TouchInput {
         let popup = if phase == ctk::PointerPhase::Down {
             self.popup_hit(position)
         } else {
@@ -663,14 +669,6 @@ impl ShellState {
         };
         let (surface, position) = popup.map_or((None, position), |(surface, local)| (Some(surface), local));
         let press_grant = (phase == ctk::PointerPhase::Down && surface.is_none()).then(|| self.issue_grant(u64::from(slot as u32) + 2).1);
-        self.route(RouterInput::Touch {
-            slot,
-            surface,
-            phase,
-            position_logical: Some(position),
-            scale,
-            press_grant,
-            time: InputTimestamp::new(time_ns, uptime_ns()),
-        });
+        ctk_runtime::router::TouchInput { slot, surface, phase, position_logical: Some(position), press_grant, time: InputTimestamp::new(time_ns, uptime_ns()) }
     }
 }

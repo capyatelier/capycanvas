@@ -18,7 +18,7 @@ use ctk_runtime::platform::{
     RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, TouchInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot,
@@ -1049,15 +1049,7 @@ impl ShellBridge {
                     }
                     None
                 };
-                self.route_input(RouterInput::Touch {
-                    slot,
-                    surface,
-                    phase: p,
-                    position_logical: Some(pos),
-                    scale,
-                    press_grant,
-                    time,
-                });
+                self.route_input(RouterInput::Touch { scale, contacts: vec![TouchInput { slot, surface, phase: p, position_logical: Some(pos), press_grant, time }] });
             }
             HeadlessEvent::Pen {
                 phase,

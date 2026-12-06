@@ -19,7 +19,7 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
-    ScrollSource,
+    ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
@@ -48,9 +48,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ToUnicode, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerDevice, GetPointerInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType,
-    POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_INFO, POINTER_PEN_INFO,
-    POINTER_TOUCH_INFO,
+    GetPointerDevice, GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfoHistory, GetPointerType,
+    POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
+    POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
@@ -167,6 +167,34 @@ const WM_APP_BIND_CONTENT: u32 = WM_APP + 3;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn message_touch_phase(msg: u32, flags: POINTER_FLAGS) -> Option<PointerPhase> {
+    if (flags & POINTER_FLAG_CANCELED).0 != 0 {
+        return Some(PointerPhase::Cancel);
+    }
+    match msg {
+        WM_POINTERDOWN => Some(PointerPhase::Down),
+        WM_POINTERUPDATE => Some(PointerPhase::Move),
+        WM_POINTERUP => Some(PointerPhase::Up),
+        WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE => Some(PointerPhase::Cancel),
+        _ => None,
+    }
+}
+
+fn frame_touch_phase(flags: POINTER_FLAGS) -> Option<PointerPhase> {
+    let set = |flag: POINTER_FLAGS| (flags & flag).0 != 0;
+    if set(POINTER_FLAG_CANCELED) {
+        Some(PointerPhase::Cancel)
+    } else if set(POINTER_FLAG_DOWN) {
+        Some(PointerPhase::Down)
+    } else if set(POINTER_FLAG_UP) {
+        Some(PointerPhase::Up)
+    } else if set(POINTER_FLAG_UPDATE) && set(POINTER_FLAG_INCONTACT) {
+        Some(PointerPhase::Move)
+    } else {
+        None
+    }
 }
 
 fn pointer_id_from_wparam(wparam: WPARAM) -> u32 {
@@ -902,6 +930,7 @@ struct ShellState {
     mouse_primary_grant_gen: Option<u64>,
     pointer_grant_gens: HashMap<u32, u64>,
     contact_move: Option<ContactMove>,
+    routed_touch_frame: Option<u32>,
 }
 
 enum MoveHandoff {
@@ -1540,30 +1569,44 @@ impl ShellState {
     }
 
     fn handle_touch_pointer(&mut self, msg: u32, pointer_id: u32) {
-        let mut touch = POINTER_TOUCH_INFO::default();
-        if unsafe { GetPointerTouchInfo(pointer_id, &mut touch) }.is_err() {
+        let mut count = 0;
+        if unsafe { GetPointerFrameTouchInfo(pointer_id, &mut count, None) }.is_err() || count == 0 {
             return;
         }
-        self.route_touch_pointer(msg, pointer_id, &touch.pointerInfo);
+        let mut frame = vec![POINTER_TOUCH_INFO::default(); count as usize];
+        if unsafe { GetPointerFrameTouchInfo(pointer_id, &mut count, Some(frame.as_mut_ptr())) }.is_err() {
+            return;
+        }
+        let infos: Vec<POINTER_INFO> = frame.iter().take(count as usize).map(|touch| touch.pointerInfo).collect();
+        self.route_touch_frame(msg, pointer_id, &infos);
     }
 
-    fn route_touch_pointer(&mut self, msg: u32, pointer_id: u32, info: &POINTER_INFO) {
-        let scale = self.scale.max(0.5) as f32;
+    fn route_touch_frame(&mut self, msg: u32, pointer_id: u32, infos: &[POINTER_INFO]) {
+        let Some(own) = infos.iter().find(|info| info.pointerId == pointer_id) else { return };
+        let framed = matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP);
+        if framed && self.routed_touch_frame == Some(own.frameId) {
+            return;
+        }
+        if framed {
+            self.routed_touch_frame = Some(own.frameId);
+        }
+        let moving = self.contact_move.map(|drag| drag.pointer_id);
+        let contacts = infos.iter()
+            .filter(|info| (framed || info.pointerId == pointer_id) && moving != Some(info.pointerId))
+            .filter_map(|info| {
+                let phase = if info.pointerId == pointer_id { message_touch_phase(msg, info.pointerFlags) } else { frame_touch_phase(info.pointerFlags) }?;
+                Some(self.touch_input(phase, info))
+            })
+            .collect();
+        if let Some(frame) = RouterInput::touch_frame(self.scale.max(0.5) as f32, contacts) {
+            self.route_input(frame);
+        }
+    }
+
+    fn touch_input(&mut self, phase: PointerPhase, info: &POINTER_INFO) -> TouchInput {
+        let pointer_id = info.pointerId;
         let pos_logical = self.client_point_logical(self.screen_to_client_phys(info.ptPixelLocation));
         let time = pointer_timestamp(info);
-        let canceled = (info.pointerFlags & POINTER_FLAG_CANCELED).0 != 0;
-        let phase = match msg {
-            WM_POINTERDOWN => PointerPhase::Down,
-            WM_POINTERUPDATE => PointerPhase::Move,
-            WM_POINTERUP => PointerPhase::Up,
-            WM_POINTERCAPTURECHANGED | WM_POINTERLEAVE => PointerPhase::Cancel,
-            _ => return,
-        };
-        let phase = if canceled {
-            PointerPhase::Cancel
-        } else {
-            phase
-        };
         let popup = if phase == PointerPhase::Down {
             self.popup_hit(pos_logical)
         } else {
@@ -1584,15 +1627,7 @@ impl ShellState {
             }
             None
         };
-        self.route_input(RouterInput::Touch {
-            slot: pointer_id as i32,
-            surface,
-            phase,
-            position_logical: routed_pos,
-            scale,
-            press_grant,
-            time,
-        });
+        TouchInput { slot: pointer_id as i32, surface, phase, position_logical: routed_pos, press_grant, time }
     }
 
     fn route_popup_hover(&mut self, pos: [f32; 2]) -> bool {
@@ -2270,6 +2305,7 @@ fn spawn_win32_shell_thread(
                     mouse_primary_grant_gen: None,
                     pointer_grant_gens: HashMap::new(),
                     contact_move: None,
+                    routed_touch_frame: None,
                 }));
 
                 unsafe {

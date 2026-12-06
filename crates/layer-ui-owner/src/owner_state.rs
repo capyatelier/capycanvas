@@ -90,7 +90,7 @@ pub enum OwnerMsg {
         info: Arc<PenDeviceInfo>,
     },
     PointerHover(Option<PenEvent>),
-    Touch(CanvasTouch),
+    Touch(Vec<CanvasTouch>),
     Pointer {
         id: u64,
         phase: ContactPhase,

@@ -1,5 +1,5 @@
 use super::*;
-use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
+use ctk_runtime::router::{InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput};
 use ctk_runtime::state::{CompMsg, CompSender, Delivery, ShellLayout, ShellUiSender};
 use ctk_runtime::ui::start_ui_loop;
 use layer_ui::{CustomizationAction, Panel, WorkspacePreset};
@@ -86,9 +86,8 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
         for &(_, wparam, _, pixel, ticks, received_ns, decoded) in contact.messages {
             let Some(phase) = decoded else { continue };
             let point = [pixel[0] as f32 / scale + origin[0], pixel[1] as f32 / scale + origin[1]];
-            router.handle(RouterInput::Touch { slot: (wparam & 0xffff) as i32, surface: None, phase, scale,
-                position_logical: Some(point), press_grant: None, time: InputTimestamp::new(ticks * 100, received_ns) },
-                |a| assert!(!matches!(a, RouterAction::ContentTouch { .. }), "mounted contact escaped to canvas: {a:?}"));
+            router.handle(RouterInput::Touch { scale, contacts: vec![TouchInput { slot: (wparam & 0xffff) as i32, surface: None, phase, position_logical: Some(point), press_grant: None, time: InputTimestamp::new(ticks * 100, received_ns) }] },
+                |a| assert!(!matches!(a, RouterAction::ContentTouch(_)), "mounted contact escaped to canvas: {a:?}"));
             present();
             let actions: Vec<_> = action_rx.try_iter().filter_map(|a| match a {
                 CapyAction(OwnerMsg::DispatchAsync { action, .. }) => Some(action),

@@ -208,7 +208,7 @@ unsafe extern "system" fn replay_touch(code: i32, w: WPARAM, l: LPARAM) -> LRESU
                         let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id,
                             pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags),
                             ptPixelLocation: point, PerformanceCount: ticks, ..Default::default() };
-                        state.route_touch_pointer(message, id, &info);
+                        state.route_touch_frame(message, id, &[info]);
                     }
                 }
             }
@@ -294,7 +294,7 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
             if state.contact_move.is_some_and(|drag| drag.pointer_id == id) {
                 state.follow_contact_move(message, &info)
             } else {
-                state.route_touch_pointer(message, id, &info);
+                state.route_touch_frame(message, id, &[info]);
                 PointerOutcome::Handled
             }
         };
@@ -383,4 +383,34 @@ fn the_default_window_fits_and_restore_moves_a_stale_normal_rect_onto_the_work_a
     unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
     assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
     assert_eq!(rect_edges(outer), work);
+}
+
+#[test]
+fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
+    struct Batches(mpsc::Sender<Vec<PointerPhase>>);
+    impl ContentEventSink for Batches {
+        fn on_content_event(&self, event: RoutedContentEvent) {
+            if let RoutedContentEvent::Touch(touches) = event {
+                let _ = self.0.send(touches.iter().map(|touch| touch.phase).collect());
+            }
+        }
+    }
+    const DOWN: u32 = 0x10000 | 0x6;
+    const MOVE: u32 = 0x20000 | 0x6;
+    let window = NativeWindow::new("ctk.test.touch-frame");
+    let (sent, batches) = mpsc::channel();
+    let [left, right] = [[300., 200.], [400., 200.]].map(|point| window.screen_point(point));
+    window.on_shell(move |cell, _| {
+        let mut state = cell.borrow_mut();
+        state.content_sink = Some(Arc::new(Batches(sent)));
+        let info = |id, frame, point: POINT, flags| POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: frame,
+            ptPixelLocation: point, pointerFlags: POINTER_FLAGS(flags), ..Default::default() };
+        state.route_touch_frame(WM_POINTERDOWN, 61, &[info(61, 1, left, DOWN)]);
+        state.route_touch_frame(WM_POINTERDOWN, 62, &[info(61, 2, left, MOVE), info(62, 2, right, DOWN)]);
+        let moved = [info(61, 3, POINT { x: left.x - 5, ..left }, MOVE), info(62, 3, POINT { x: right.x + 5, ..right }, MOVE)];
+        state.route_touch_frame(WM_POINTERUPDATE, 61, &moved);
+        state.route_touch_frame(WM_POINTERUPDATE, 62, &moved);
+    });
+    assert_eq!(batches.try_iter().collect::<Vec<_>>(),
+        [vec![PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Move]]);
 }

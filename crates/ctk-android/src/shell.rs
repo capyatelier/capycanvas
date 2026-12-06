@@ -10,7 +10,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput, TouchInput,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
@@ -367,24 +367,24 @@ impl ShellState {
         let modifiers = motion::modifiers(event.meta_state());
         for pointer in 0..event.pointer_count() {
             let Some(contact) = motion::contact(action, flags, pointer) else { continue };
-            let id = event.pointer_id(pointer);
-            let samples = event.samples(pointer, contact);
             match motion::tool(event.tool_type(pointer)) {
                 tool @ (Tool::Pen | Tool::Eraser) => {
                     let device = self.pen_device(event.device_id(), event.prediction_available);
-                    self.route_pen(&device, tool, contact, &samples, event.predicted, modifiers, event.receipt_ns);
-                }
-                Tool::Finger => {
-                    for sample in &samples {
-                        self.route_touch(id, contact, sample, event.receipt_ns);
-                    }
+                    self.route_pen(&device, tool, contact, &event.samples(pointer, contact), event.predicted, modifiers, event.receipt_ns);
                 }
                 Tool::Mouse => {
-                    if let Some(sample) = samples.last() {
+                    if let Some(sample) = event.samples(pointer, contact).last() {
                         self.route_mouse(contact, sample, modifiers);
                     }
                 }
+                Tool::Finger => {}
             }
+        }
+        let pointers = (0..event.pointer_count()).map(|pointer| (event.pointer_id(pointer), event.tool_type(pointer)));
+        let fingers = motion::finger_samples(action, flags, pointers, |pointer, contact| event.samples(pointer, contact));
+        let contacts = fingers.iter().map(|&(id, phase, sample)| self.touch_input(id, phase, &sample, event.receipt_ns)).collect();
+        if let Some(frame) = RouterInput::touch_frame(self.scale() as f32, contacts) {
+            self.route_input(frame);
         }
     }
 
@@ -458,14 +458,7 @@ impl ShellState {
         }
     }
 
-    fn route_touch(&mut self, pointer_id: i32, contact: Contact, sample: &Sample, receipt_ns: u64) {
-        let phase = match contact {
-            Contact::Down => PointerPhase::Down,
-            Contact::Move => PointerPhase::Move,
-            Contact::Up => PointerPhase::Up,
-            Contact::Cancel => PointerPhase::Cancel,
-            Contact::Hover | Contact::Leave => return,
-        };
+    fn touch_input(&mut self, pointer_id: i32, phase: PointerPhase, sample: &Sample, receipt_ns: u64) -> TouchInput {
         let position_logical = self.logical(sample.position);
         let popup = if phase == PointerPhase::Down {
             self.popup_hit(position_logical)
@@ -476,16 +469,7 @@ impl ShellState {
             })
         };
         let (surface, position) = popup.map_or((None, position_logical), |(surface, local)| (Some(surface), local));
-        let scale = self.scale() as f32;
-        self.route_input(RouterInput::Touch {
-            slot: pointer_id,
-            surface,
-            phase,
-            position_logical: Some(position),
-            scale,
-            press_grant: None,
-            time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns),
-        });
+        TouchInput { slot: pointer_id, surface, phase, position_logical: Some(position), press_grant: None, time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns) }
     }
 
     fn route_mouse(&mut self, contact: Contact, sample: &Sample, modifiers: KeyModifiers) {

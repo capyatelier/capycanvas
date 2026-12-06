@@ -3421,11 +3421,13 @@ impl ModelApp for OwnerLoopState {
         while let Some(msg) = input.next() {
             match msg {
                 OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, &mut pen_down_arrived, &mut immediate_expedite),
-                OwnerMsg::Touch(contact) => {
-                    if contact.phase == ContactPhase::Down {
-                        self.rt.focus_canvas_if_needed();
+                OwnerMsg::Touch(contacts) => {
+                    for contact in contacts {
+                        if contact.phase == ContactPhase::Down {
+                            self.rt.focus_canvas_if_needed();
+                        }
+                        self.rt.handle_touch(contact);
                     }
-                    self.rt.handle_touch(contact);
                 }
                 OwnerMsg::PointerHover(_) if matches!(input.peek(), Some(OwnerMsg::PointerHover(_))) => {}
                 msg => self.handle_other_msg(msg, inbox, &mut immediate_expedite),

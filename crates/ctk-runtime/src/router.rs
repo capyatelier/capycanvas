@@ -96,13 +96,7 @@ pub enum RoutedContentEvent {
         time_ns: u64,
     },
     PointerHover(Option<([f32; 2], u64)>),
-    Touch {
-        route: ContactRoute,
-        id: u64,
-        phase: PointerPhase,
-        position_physical: [f32; 2],
-        time: InputTimestamp,
-    },
+    Touch(Vec<ContentTouch>),
     Pinch {
         phase: GesturePhase,
         origin_physical: [f32; 2],
@@ -182,13 +176,8 @@ pub enum RouterInput {
         time_ns: u64,
     },
     Touch {
-        slot: i32,
-        surface: Option<PopupSurface>,
-        phase: PointerPhase,
-        position_logical: Option<[f32; 2]>,
         scale: f32,
-        press_grant: Option<PressGrant>,
-        time: InputTimestamp,
+        contacts: Vec<TouchInput>,
     },
     TouchCancelAll {
         scale: f32,
@@ -228,13 +217,7 @@ pub enum RouterAction {
         time_ns: u64,
     },
     ContentPointerHover(Option<([f32; 2], u64)>),
-    ContentTouch {
-        route: ContactRoute,
-        id: u64,
-        phase: PointerPhase,
-        position_physical: [f32; 2],
-        time: InputTimestamp,
-    },
+    ContentTouch(Vec<ContentTouch>),
     ContentPinch {
         phase: GesturePhase,
         origin_physical: [f32; 2],
@@ -248,6 +231,32 @@ pub enum RouterAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContactRoute { Direct, SingleGesture(u64) }
+
+#[derive(Debug, PartialEq)]
+pub struct TouchInput {
+    pub slot: i32,
+    pub surface: Option<PopupSurface>,
+    pub phase: PointerPhase,
+    pub position_logical: Option<[f32; 2]>,
+    pub press_grant: Option<PressGrant>,
+    pub time: InputTimestamp,
+}
+
+impl RouterInput {
+    pub fn touch_frame(scale: f32, mut contacts: Vec<TouchInput>) -> Option<Self> {
+        contacts.sort_by_key(|contact| contact.time.event_ns);
+        (!contacts.is_empty()).then_some(Self::Touch { scale, contacts })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContentTouch {
+    pub route: ContactRoute,
+    pub id: u64,
+    pub phase: PointerPhase,
+    pub position_physical: [f32; 2],
+    pub time: InputTimestamp,
+}
 
 const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::Primary };
 
@@ -551,14 +560,14 @@ impl InputRouter {
         press_grant: Option<PressGrant>,
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         time: InputTimestamp,
-        emit: &mut impl FnMut(RouterAction),
+        content: &mut Vec<ContentTouch>,
     ) {
         match target {
             CaptureTarget::Ui => self.deliver_ui_pointer(
                 phase, PointerSource::Touch { id }, position_logical, KeyModifiers::default(),
                 press_grant, presentation, time.event_ns,
             ),
-            CaptureTarget::Content => emit(RouterAction::ContentTouch {
+            CaptureTarget::Content => content.push(ContentTouch {
                 route: match self.content_touch_candidate {
                     Some((active, revision)) if active == id => ContactRoute::SingleGesture(revision),
                     _ => ContactRoute::Direct,
@@ -576,6 +585,101 @@ impl InputRouter {
                     gesture: PopupGesture::Touch { id, phase, pos: position_logical }, input_ns: time.event_ns });
             }
             CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal => {}
+        }
+    }
+
+    fn route_touch(&mut self, contact: TouchInput, scale: f32, content: &mut Vec<ContentTouch>, emit: &mut impl FnMut(RouterAction)) {
+        let TouchInput { slot, surface, phase, position_logical, press_grant, time } = contact;
+        match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
+            (PointerPhase::Down, Some(pos)) => {
+                self.withdraw_content_hover(emit);
+                self.shared.shell.remember_hover(None);
+                let contact_id = self.next_touch_id;
+                self.next_touch_id += 1;
+                self.content_touch_candidate = None;
+                if let Some(ps) = surface {
+                    let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
+                        else { CaptureTarget::PopupDismissal };
+                    if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, target)) {
+                        self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, content);
+                    }
+                    self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, content);
+                    return;
+                }
+                self.dismiss_nonmodal_outside(pos, time.event_ns);
+                if self.dismisses_menu_at(pos) {
+                    self.dismiss_popup(PopupSlot::Menu, emit);
+                    self.touch_contacts
+                        .insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal));
+                    return;
+                }
+                let single = self.touch_contacts.is_empty() && self.pointer_capture.is_none() && self.pen_captures.is_empty();
+                let (target, presentation) = match self.shared.ui.route_presented_scene_at(pos, |scene|
+                    scene.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos))) {
+                    Ok(receipt) => (CaptureTarget::Ui, Some(receipt)),
+                    Err(revision) => {
+                        self.content_touch_candidate = revision.map(|revision| (contact_id, revision));
+                        (CaptureTarget::Content, None)
+                    }
+                };
+                if let Some((stale_id, stale_pos, stale_target)) =
+                    self.touch_contacts.insert(slot, (contact_id, pos, target))
+                {
+                    self.deliver_touch(
+                        stale_target,
+                        stale_id,
+                        PointerPhase::Cancel,
+                        stale_pos,
+                        scale,
+                        None,
+                        None,
+                        time,
+                        content,
+                    );
+                }
+                self.deliver_touch(
+                    target,
+                    contact_id,
+                    PointerPhase::Down,
+                    pos,
+                    scale,
+                    press_grant,
+                    presentation,
+                    time,
+                    content,
+                );
+            }
+            (PointerPhase::Move, Some(pos)) => {
+                let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
+                else {
+                    return;
+                };
+                *stored_pos = pos;
+                let (id, target) = (*contact_id, *target);
+                self.deliver_touch(
+                    target,
+                    id,
+                    PointerPhase::Move,
+                    pos,
+                    scale,
+                    None,
+                    None,
+                    time,
+                    content,
+                );
+            }
+            (PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave, position) => {
+                let Some((contact_id, last_pos, target)) = self.touch_contacts.remove(&slot)
+                else {
+                    return;
+                };
+                let pos = position.unwrap_or(last_pos);
+                self.deliver_touch(
+                    target, contact_id, phase, pos, scale, None, None, time, content,
+                );
+                self.content_touch_candidate = None;
+            }
+            _ => {}
         }
     }
 
@@ -911,121 +1015,25 @@ impl InputRouter {
                     input_seq,
                 });
             }
-            RouterInput::Touch {
-                slot,
-                surface,
-                phase,
-                position_logical,
-                scale,
-                press_grant,
-                time,
-            } => match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
-                (PointerPhase::Down, Some(pos)) => {
-                    self.withdraw_content_hover(&mut emit);
-                    self.shared.shell.remember_hover(None);
-                    let contact_id = self.next_touch_id;
-                    self.next_touch_id += 1;
-                    self.content_touch_candidate = None;
-                    if let Some(ps) = surface {
-                        let target = if ps.slot == PopupSlot::Menu && self.matches_popup(ps) { CaptureTarget::Popup(ps) }
-                            else { CaptureTarget::PopupDismissal };
-                        if let Some((old_id, old_pos, old_target)) = self.touch_contacts.insert(slot, (contact_id, pos, target)) {
-                            self.deliver_touch(old_target, old_id, PointerPhase::Cancel, old_pos, scale, None, None, time, &mut emit);
-                        }
-                        self.deliver_touch(target, contact_id, phase, pos, scale, None, None, time, &mut emit);
-                        return;
-                    }
-                    self.dismiss_nonmodal_outside(pos, time.event_ns);
-                    if self.dismisses_menu_at(pos) {
-                        self.dismiss_popup(PopupSlot::Menu, &mut emit);
-                        self.touch_contacts
-                            .insert(slot, (contact_id, pos, CaptureTarget::PopupDismissal));
-                        return;
-                    }
-                    let single = self.touch_contacts.is_empty() && self.pointer_capture.is_none() && self.pen_captures.is_empty();
-                    let (target, presentation) = match self.shared.ui.route_presented_scene_at(pos, |scene|
-                        scene.content_gesture.as_ref().filter(|_| single).and_then(|region| region.content_revision(pos))) {
-                        Ok(receipt) => (CaptureTarget::Ui, Some(receipt)),
-                        Err(revision) => {
-                            self.content_touch_candidate = revision.map(|revision| (contact_id, revision));
-                            (CaptureTarget::Content, None)
-                        }
-                    };
-                    if let Some((stale_id, stale_pos, stale_target)) =
-                        self.touch_contacts.insert(slot, (contact_id, pos, target))
-                    {
-                        self.deliver_touch(
-                            stale_target,
-                            stale_id,
-                            PointerPhase::Cancel,
-                            stale_pos,
-                            scale,
-                            None,
-                            None,
-                            time,
-                            &mut emit,
-                        );
-                    }
-                    self.deliver_touch(
-                        target,
-                        contact_id,
-                        PointerPhase::Down,
-                        pos,
-                        scale,
-                        press_grant,
-                        presentation,
-                        time,
-                        &mut emit,
-                    );
+            RouterInput::Touch { scale, contacts } => {
+                let mut content = Vec::new();
+                for contact in contacts {
+                    self.route_touch(contact, scale, &mut content, &mut emit);
                 }
-                (PointerPhase::Move, Some(pos)) => {
-                    let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
-                    else {
-                        return;
-                    };
-                    *stored_pos = pos;
-                    let (id, target) = (*contact_id, *target);
-                    self.deliver_touch(
-                        target,
-                        id,
-                        PointerPhase::Move,
-                        pos,
-                        scale,
-                        None,
-                        None,
-                        time,
-                        &mut emit,
-                    );
+                if !content.is_empty() {
+                    emit(RouterAction::ContentTouch(content));
                 }
-                (PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave, position) => {
-                    let Some((contact_id, last_pos, target)) = self.touch_contacts.remove(&slot)
-                    else {
-                        return;
-                    };
-                    let pos = position.unwrap_or(last_pos);
-                    self.deliver_touch(
-                        target, contact_id, phase, pos, scale, None, None, time, &mut emit,
-                    );
-                    self.content_touch_candidate = None;
-                }
-                _ => {}
-            },
+            }
             RouterInput::TouchCancelAll { scale, time } => {
+                let mut content = Vec::new();
                 let drained: Vec<_> = self.touch_contacts.drain().collect();
                 for (_, (contact_id, pos, target)) in drained {
-                    self.deliver_touch(
-                        target,
-                        contact_id,
-                        PointerPhase::Cancel,
-                        pos,
-                        scale,
-                        None,
-                        None,
-                        time,
-                        &mut emit,
-                    );
+                    self.deliver_touch(target, contact_id, PointerPhase::Cancel, pos, scale, None, None, time, &mut content);
                 }
                 self.content_touch_candidate = None;
+                if !content.is_empty() {
+                    emit(RouterAction::ContentTouch(content));
+                }
             }
             RouterInput::Pinch {
                 phase,
@@ -1356,19 +1364,7 @@ pub fn dispatch_content_action(
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
         RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
-        RouterAction::ContentTouch {
-            route,
-            id,
-            phase,
-            position_physical,
-            time,
-        } => RoutedContentEvent::Touch {
-            route,
-            id,
-            phase,
-            position_physical,
-            time,
-        },
+        RouterAction::ContentTouch(contacts) => RoutedContentEvent::Touch(contacts),
         RouterAction::ContentPinch {
             phase,
             origin_physical,
@@ -1406,6 +1402,13 @@ mod tests {
     impl LoopWaker for NoopWaker {
         fn wake(&self) {}
         fn wait_until(&self, _deadline_ns: Option<u64>) {}
+    }
+
+    fn content(actions: &[RouterAction]) -> Vec<ContentTouch> {
+        actions.iter().flat_map(|action| match action {
+            RouterAction::ContentTouch(touches) => touches.clone(),
+            _ => Vec::new(),
+        }).collect()
     }
 
     struct RouterFixture {
@@ -1514,29 +1517,41 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_frame_orders_each_finger_sample_by_time_and_reaches_the_canvas_together() {
+        use PointerPhase::{Down, Move};
+        let mut f = RouterFixture::new();
+        let sample = |slot, phase, x, ms: u64| TouchInput { slot, surface: None, phase, position_logical: Some([x, 300.]),
+            press_grant: None, time: InputTimestamp::same(ms * 1_000_000) };
+        assert!(RouterInput::touch_frame(1., Vec::new()).is_none());
+        assert_eq!(f.send(RouterInput::touch_frame(1., vec![sample(0, Down, 400., 1), sample(1, Down, 600., 1)]).unwrap()).len(), 1);
+        let moved = f.send(RouterInput::touch_frame(1., vec![sample(0, Move, 395., 2), sample(0, Move, 390., 6),
+            sample(1, Move, 605., 4), sample(1, Move, 610., 8)]).unwrap());
+        let [RouterAction::ContentTouch(touches)] = moved.as_slice() else { panic!("expected one canvas batch: {moved:?}") };
+        assert_eq!(touches.iter().map(|touch| (touch.position_physical[0], touch.time.event_ns / 1_000_000)).collect::<Vec<_>>(),
+            [(395., 2), (605., 4), (390., 6), (610., 8)]);
+    }
+
+    #[test]
     fn unlocated_touch_cannot_claim_or_move_and_terminals_use_the_captured_point() {
         use PointerPhase::{Cancel, Down, Move, Up};
         for terminal in [Up, Cancel] {
             let mut f = RouterFixture::new();
-            let touch = |phase, position_logical| RouterInput::Touch {
-                slot: 4, phase, surface: None, position_logical, scale: 1.0,
-                press_grant: None, time: InputTimestamp::same(10),
-            };
+            let touch = |phase, position_logical| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 4, phase, surface: None, position_logical, press_grant: None, time: InputTimestamp::same(10) }] };
             for pos in [None, Some([f32::NAN, 40.])] {
                 assert!(f.send(touch(Down, pos)).is_empty());
                 assert!(f.ui_rx.try_recv().is_err());
             }
             let down = f.send(touch(Down, Some([400., 200.])));
-            let [RouterAction::ContentTouch { id, .. }] = down.as_slice() else { panic!("expected canvas contact") };
+            let [ContentTouch { id, .. }] = content(&down)[..] else { panic!("expected canvas contact") };
             let moved = [510., 180.];
-            assert!(matches!(f.send(touch(Move, Some(moved))).as_slice(),
-                [RouterAction::ContentTouch { position_physical, .. }] if *position_physical == moved));
+            assert!(matches!(content(&f.send(touch(Move, Some(moved)))).as_slice(),
+                [ContentTouch { position_physical, .. }] if *position_physical == moved));
             assert!(f.send(touch(Down, None)).is_empty());
             assert!(f.send(touch(Move, Some([moved[0], f32::INFINITY]))).is_empty());
             assert!(f.send(touch(Move, None)).is_empty());
-            assert!(matches!(f.send(touch(terminal, None)).as_slice(),
-                [RouterAction::ContentTouch { id: ended, phase, position_physical, .. }]
-                    if ended == id && *phase == terminal && *position_physical == moved));
+            assert!(matches!(content(&f.send(touch(terminal, None))).as_slice(),
+                [ContentTouch { id: ended, phase, position_physical, .. }]
+                    if *ended == id && *phase == terminal && *position_physical == moved));
             assert!(f.send(touch(terminal, None)).is_empty());
         }
     }
@@ -1549,11 +1564,7 @@ mod tests {
             let mut timestamps = Vec::new();
             for (slot, phase, device_ms, receipt_ms) in [(0, Down, 1000, 1000), (1, Down, 1010, 1010),
                 (0, Up, 1075, 1075), (1, Up, 1090, 1540)] {
-                let actions = f.send(RouterInput::Touch {
-                    slot, phase, surface: None, scale: 1.0, press_grant: None,
-                    position_logical: (phase == Down).then_some([x + 20.0 * slot as f32, 100.0]),
-                    time: InputTimestamp::new(device_ms * 1_000_000, receipt_ms * 1_000_000),
-                });
+                let actions = f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot, phase, surface: None, press_grant: None, position_logical: (phase == Down).then_some([x + 20.0 * slot as f32, 100.0]), time: InputTimestamp::new(device_ms * 1_000_000, receipt_ms * 1_000_000) }] });
                 let timestamp = if ui {
                     assert!(actions.is_empty());
                     let ShellUiMsg::Pointer { source: PointerSource::Touch { .. }, phase: received, input_ns, .. } = f.ui_rx.try_recv().unwrap()
@@ -1561,9 +1572,9 @@ mod tests {
                     assert_eq!(received, phase);
                     input_ns
                 } else {
-                    let [RouterAction::ContentTouch { phase: received, time, .. }] = actions.as_slice()
+                    let [ContentTouch { phase: received, time, .. }] = content(&actions)[..]
                         else { panic!("expected content touch") };
-                    assert_eq!(*received, phase);
+                    assert_eq!(received, phase);
                     assert_eq!(time.receipt_ns, receipt_ms * 1_000_000);
                     time.event_ns
                 };
@@ -1611,18 +1622,15 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
 
         publish(&mut f, 11);
-        let touch = |phase, position_logical, ns| RouterInput::Touch {
-            slot: 1, surface: None, phase, position_logical: Some(position_logical), scale: 1.0,
-            press_grant: None, time: InputTimestamp::same(ns),
-        };
-        assert!(matches!(f.send(touch(PointerPhase::Down, [500.0, 80.0], 30)).as_slice(),
-            [RouterAction::ContentTouch { phase: PointerPhase::Down, .. }]));
+        let touch = |phase, position_logical, ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 1, surface: None, phase, position_logical: Some(position_logical), press_grant: None, time: InputTimestamp::same(ns) }] };
+        assert!(matches!(content(&f.send(touch(PointerPhase::Down, [500.0, 80.0], 30))).as_slice(),
+            [ContentTouch { phase: PointerPhase::Down, .. }]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::TransientDismissed { generation: 11, input_ns: 30 }));
-        assert!(matches!(f.send(touch(PointerPhase::Move, [30.0, 80.0], 31)).as_slice(),
-            [RouterAction::ContentTouch { phase: PointerPhase::Move, .. }]));
-        assert!(matches!(f.send(touch(PointerPhase::Up, [30.0, 80.0], 32)).as_slice(),
-            [RouterAction::ContentTouch { phase: PointerPhase::Up, .. }]));
+        assert!(matches!(content(&f.send(touch(PointerPhase::Move, [30.0, 80.0], 31))).as_slice(),
+            [ContentTouch { phase: PointerPhase::Move, .. }]));
+        assert!(matches!(content(&f.send(touch(PointerPhase::Up, [30.0, 80.0], 32))).as_slice(),
+            [ContentTouch { phase: PointerPhase::Up, .. }]));
         assert!(f.ui_rx.try_recv().is_err());
 
         publish(&mut f, 12);
@@ -1737,11 +1745,10 @@ mod tests {
         let mut presented = (*f.shared.ui.presented_hits.load_full()).clone();
         presented.content_gesture = Some(Arc::new(Band));
         f.shared.ui.presented_hits.store(Arc::new(presented));
-        let touch = |slot, phase, x| RouterInput::Touch { slot, phase, surface: None, position_logical: Some([x, 200.]),
-            scale: 1., press_grant: None, time: InputTimestamp::same(1) };
+        let touch = |slot, phase, x| RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot, phase, surface: None, position_logical: Some([x, 200.]), press_grant: None, time: InputTimestamp::same(1) }] };
         use PointerPhase::{Down, Move, Up};
-        let is_candidate = |actions: Vec<RouterAction>| match actions.as_slice() {
-            [RouterAction::ContentTouch { route, .. }] => *route == ContactRoute::SingleGesture(42),
+        let is_candidate = |actions: Vec<RouterAction>| match content(&actions).as_slice() {
+            [ContentTouch { route, .. }] => *route == ContactRoute::SingleGesture(42),
             got => panic!("expected one content contact, got {got:?}"),
         };
         assert!(is_candidate(f.send(touch(0, Down, 316.))));
@@ -1942,15 +1949,7 @@ mod tests {
         ));
 
         assert!(
-            f.send(RouterInput::Touch {
-                slot: 0,
-                surface: None,
-                phase: PointerPhase::Down,
-                position_logical: Some([50.0, 50.0]),
-                scale: 1.0,
-                press_grant: Some(test_grant(51)),
-                time: InputTimestamp::same(100),
-            })
+            f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 0, surface: None, phase: PointerPhase::Down, position_logical: Some([50.0, 50.0]), press_grant: Some(test_grant(51)), time: InputTimestamp::same(100) }] })
             .is_empty()
         );
         let ui_touch_id = match f.ui_rx.try_recv().unwrap() {
@@ -1962,17 +1961,9 @@ mod tests {
             } if g.serial() == Some(51) => id,
             _ => panic!("expected touch pointer Down with grant"),
         };
-        let content_down = f.send(RouterInput::Touch {
-            slot: 1,
-            surface: None,
-            phase: PointerPhase::Down,
-            position_logical: Some([500.0, 500.0]),
-            scale: 1.5,
-            press_grant: None,
-            time: InputTimestamp::same(105),
-        });
-        let content_touch_id = match content_down.as_slice() {
-            [RouterAction::ContentTouch {
+        let content_down = f.send(RouterInput::Touch { scale: 1.5, contacts: vec![TouchInput { slot: 1, surface: None, phase: PointerPhase::Down, position_logical: Some([500.0, 500.0]), press_grant: None, time: InputTimestamp::same(105) }] });
+        let content_touch_id = match content(&content_down).as_slice() {
+            [ContentTouch {
                 id,
                 phase: PointerPhase::Down,
                 position_physical,
@@ -1985,15 +1976,7 @@ mod tests {
         };
 
         assert!(
-            f.send(RouterInput::Touch {
-                slot: 0,
-                surface: None,
-                phase: PointerPhase::Move,
-                position_logical: Some([600.0, 600.0]),
-                scale: 1.0,
-                press_grant: None,
-                time: InputTimestamp::same(110),
-            })
+            f.send(RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 0, surface: None, phase: PointerPhase::Move, position_logical: Some([600.0, 600.0]), press_grant: None, time: InputTimestamp::same(110) }] })
             .is_empty()
         );
         assert!(matches!(
@@ -2012,13 +1995,13 @@ mod tests {
         });
         assert_eq!(
             cancelled,
-            vec![RouterAction::ContentTouch {
+            vec![RouterAction::ContentTouch(vec![ContentTouch {
                 id: content_touch_id,
                 route: ContactRoute::Direct,
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time: InputTimestamp::same(120),
-            }]
+            }])]
         );
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),

@@ -52,6 +52,28 @@ pub(crate) fn contact(action: i32, flags: i32, pointer: usize) -> Option<Contact
     }
 }
 
+pub(crate) fn finger_samples(
+    action: i32,
+    flags: i32,
+    pointers: impl IntoIterator<Item = (i32, i32)>,
+    samples: impl Fn(usize, Contact) -> Vec<Sample>,
+) -> Vec<(i32, ctk::PointerPhase, Sample)> {
+    let mut fingers = Vec::new();
+    for (pointer, (id, tool_type)) in pointers.into_iter().enumerate() {
+        if tool(tool_type) != Tool::Finger { continue; }
+        let Some(contact) = contact(action, flags, pointer) else { continue };
+        let phase = match contact {
+            Contact::Down => ctk::PointerPhase::Down,
+            Contact::Move => ctk::PointerPhase::Move,
+            Contact::Up => ctk::PointerPhase::Up,
+            Contact::Cancel => ctk::PointerPhase::Cancel,
+            Contact::Hover | Contact::Leave => continue,
+        };
+        fingers.extend(samples(pointer, contact).into_iter().map(|sample| (id, phase, sample)));
+    }
+    fingers
+}
+
 pub(crate) fn tool(tool_type: i32) -> Tool {
     match tool_type {
         TOOL_TYPE_STYLUS => Tool::Pen,
@@ -197,6 +219,22 @@ mod event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_two_finger_motion_event_gives_one_frame_every_finger_sample_and_its_history() {
+        let at = |x: f32, ms: u64| Sample { position: [x, 300.], pressure: 1., tilt: [0.; 2], distance: 0., time_ns: ms * 1_000_000 };
+        let pointers = [(7, 1), (9, 1), (3, TOOL_TYPE_STYLUS)];
+        let fingers = finger_samples(ACTION_MOVE, 0, pointers, |pointer, contact| {
+            assert_eq!(contact, Contact::Move);
+            let x = 100. * pointer as f32;
+            vec![at(x, 4), at(x + 1., 8)]
+        });
+        assert_eq!(fingers.iter().map(|&(slot, phase, sample)| (slot, phase, sample.position[0], sample.time_ns / 1_000_000)).collect::<Vec<_>>(),
+            [(7, ctk::PointerPhase::Move, 0., 4), (7, ctk::PointerPhase::Move, 1., 8), (9, ctk::PointerPhase::Move, 100., 4), (9, ctk::PointerPhase::Move, 101., 8)]);
+        let pointer_down = ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT);
+        let down = finger_samples(pointer_down, 0, [(7, 1), (9, 1)], |pointer, _| vec![at(100. * pointer as f32, 12)]);
+        assert_eq!(down.iter().map(|&(slot, phase, _)| (slot, phase)).collect::<Vec<_>>(), [(9, ctk::PointerPhase::Down)]);
+    }
 
     #[test]
     fn android_actions_map_to_one_contact_per_pointer_and_tilt_leans_toward_the_barrel() {

@@ -121,10 +121,10 @@ struct Contacts(mpsc::Sender<PointerPhase>, mpsc::Sender<InputTimestamp>);
 impl ContentEventSink for Contacts {
     fn on_content_event(&self, event: RoutedContentEvent) {
         match event {
-            RoutedContentEvent::Touch { phase, time, .. } => {
-                self.1.send(time).unwrap();
-                self.0.send(phase).unwrap();
-            }
+            RoutedContentEvent::Touch(contacts) => for contact in contacts {
+                self.1.send(contact.time).unwrap();
+                self.0.send(contact.phase).unwrap();
+            },
             RoutedContentEvent::Pointer { phase, .. } => self.0.send(phase).unwrap(),
             _ => {}
         }
@@ -209,6 +209,40 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     })));
     ready.shell.send(ShellCmd::CloseWindow);
     shell.join().unwrap().unwrap();
+}
+
+struct TouchFrames(mpsc::Sender<Vec<(PointerPhase, [f32; 2])>>);
+impl ContentEventSink for TouchFrames {
+    fn on_content_event(&self, event: RoutedContentEvent) {
+        if let RoutedContentEvent::Touch(contacts) = event {
+            self.0.send(contacts.iter().map(|contact| (contact.phase, contact.position_physical)).collect()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn fingers_moving_in_one_touch_frame_reach_the_canvas_together() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(TouchFrames(frame_tx)));
+    while server.devices.contains(&0) { server.request(); }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let touch = server.devices[2];
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[1, ms, server.surface, 0, 200 << 8, 200 << 8]);
+    server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[2, ms, server.surface, 1, 300 << 8, 200 << 8]);
+    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    server.event(touch, wl_touch::EVT_MOTION_OPCODE, &[ms + 8, 0, 190 << 8, 200 << 8]);
+    server.roundtrip(3);
+    assert_eq!(frame_rx.try_iter().collect::<Vec<_>>(), [vec![(PointerPhase::Down, [200., 200.]), (PointerPhase::Down, [300., 200.])]],
+        "a finger update waits for the rest of its touch frame");
+    server.event(touch, wl_touch::EVT_MOTION_OPCODE, &[ms + 8, 1, 310 << 8, 200 << 8]);
+    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    server.roundtrip(4);
+    assert_eq!(frame_rx.try_iter().collect::<Vec<_>>(), [vec![(PointerPhase::Move, [190., 200.]), (PointerPhase::Move, [310., 200.])]]);
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
 }
 
 #[test]
