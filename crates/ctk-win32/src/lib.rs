@@ -1,6 +1,7 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 pub mod clock;
+mod ime;
 pub mod keys;
 pub mod protocol;
 mod transfer;

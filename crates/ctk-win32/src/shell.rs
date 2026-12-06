@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use ctk::{
-    DoubleClickPolicy, ImeCursorState, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
+    DoubleClickPolicy, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
     PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect};
+use ctk_runtime::ime::{ComposedKeys, ImeComposer, ImeEdit};
 use ctk_runtime::shell::ContentSinkSlot;
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
@@ -45,8 +46,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyboardState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
-    ToUnicode, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerDevice, GetPointerFrameTouchInfo, GetPointerInfo, GetPointerPenInfoHistory, GetPointerType,
@@ -59,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
@@ -83,6 +84,11 @@ use crate::clock::{
     WaitableTimerLoopWaker, Win32Clock, pointer_timestamp, qpc_count_to_ns, qpc_now_ns, thread_cpu_ms,
 };
 use crate::dcomp::{DCompTree, VisualRole};
+use crate::ime::{
+    CompositionMessage, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, ISC_SHOWUICOMPOSITIONWINDOW, WM_CHAR,
+    WM_DEADCHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_SYSCHAR,
+    WM_SYSDEADCHAR, end_composition, ime_allowed, ime_owns, translated_text,
+};
 use crate::keys::make_key_press;
 use crate::protocol::{
     ContactMove, FramelessInsets, SingleInstance, fit_to_work_area, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
@@ -113,6 +119,7 @@ struct CandidateForm {
 unsafe extern "system" {
     fn ImmAssociateContextEx(hwnd: *mut c_void, himc: *mut c_void, flags: u32) -> i32;
     fn ImmGetContext(hwnd: *mut c_void) -> *mut c_void;
+    fn ImmGetCompositionStringW(himc: *mut c_void, index: u32, buf: *mut c_void, len: u32) -> i32;
     fn ImmReleaseContext(hwnd: *mut c_void, himc: *mut c_void) -> i32;
     fn ImmSetCompositionWindow(himc: *mut c_void, form: *const CompositionForm) -> i32;
     fn ImmSetCandidateWindow(himc: *mut c_void, form: *const CandidateForm) -> i32;
@@ -218,19 +225,6 @@ fn current_modifiers() -> KeyModifiers {
         alt: down(VK_MENU.0 as i32),
         logo: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
     }
-}
-
-fn translate_vk_utf8(vk: u32, scan_code: u32) -> String {
-    let mut kb = [0u8; 256];
-    if unsafe { GetKeyboardState(&mut kb) }.is_err() {
-        return String::new();
-    }
-    let mut buf = [0u16; 8];
-    let len = unsafe { ToUnicode(vk, scan_code, Some(&kb), &mut buf, 0) };
-    if len <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..len as usize])
 }
 
 fn query_dwm_timing() -> Option<(u64, u64)> {
@@ -908,7 +902,8 @@ struct ShellState {
     cursor_device: ctk::CursorDevice,
     applied_cursor: Option<CursorIcon>,
     cached_modifiers: KeyModifiers,
-    ime_desired: ImeCursorState,
+    ime: ImeComposer,
+    composing_keys: ComposedKeys,
     ime_enabled_applied: Option<bool>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
@@ -1035,7 +1030,7 @@ impl ShellState {
     }
 
     fn apply_ime_state(&mut self) {
-        let enabled = self.ime_desired.enabled;
+        let enabled = ime_allowed(self.ime.enabled(), self.ime.state().purpose);
         if self.ime_enabled_applied != Some(enabled) {
             let flags = if enabled { IACE_DEFAULT } else { 0 };
             unsafe {
@@ -1051,7 +1046,7 @@ impl ShellState {
             return;
         }
         let rect = ime_cursor_rect_physical(
-            self.ime_desired.cursor_rect,
+            self.ime.state().cursor_rect,
             self.scale,
             self.shared.shell.layout.load().physical_extent(),
         );
@@ -1081,6 +1076,45 @@ impl ShellState {
 
     fn sync_content_sink(&mut self) {
         self.content.sync(&self.shared);
+    }
+
+    fn translated_chars(&self) -> Vec<(u32, u16)> {
+        let mut messages = Vec::new();
+        let mut msg = MSG::default();
+        for (first, last) in [(WM_CHAR, WM_DEADCHAR), (WM_SYSCHAR, WM_SYSDEADCHAR)] {
+            while unsafe { PeekMessageW(&mut msg, Some(self.hwnd), first, last, PM_REMOVE) }.as_bool() {
+                messages.push((msg.message, msg.wParam.0 as u16));
+            }
+        }
+        messages
+    }
+
+    fn composition_message(&self, flags: u32) -> CompositionMessage {
+        let himc = unsafe { ImmGetContext(self.hwnd.0) };
+        if himc.is_null() {
+            return CompositionMessage { flags, ..CompositionMessage::default() };
+        }
+        let read = |index: u32| {
+            let bytes = if flags & index == 0 { 0 } else { unsafe { ImmGetCompositionStringW(himc, index, std::ptr::null_mut(), 0) } };
+            let mut units = vec![0u16; bytes.max(0) as usize / 2];
+            let read = unsafe { ImmGetCompositionStringW(himc, index, units.as_mut_ptr().cast(), (units.len() * 2) as u32) };
+            units.truncate(read.max(0) as usize / 2);
+            units
+        };
+        let cursor = (flags & GCS_CURSORPOS != 0)
+            .then(|| unsafe { ImmGetCompositionStringW(himc, GCS_CURSORPOS, std::ptr::null_mut(), 0) })
+            .and_then(|at| usize::try_from(at).ok());
+        let message = CompositionMessage { flags, result: read(GCS_RESULTSTR), composition: read(GCS_COMPSTR), cursor };
+        unsafe { ImmReleaseContext(self.hwnd.0, himc) };
+        message
+    }
+
+    fn route_ime(&mut self, edits: Vec<ImeEdit>) {
+        for edit in edits {
+            if let Some(ime) = self.ime.edit(edit) {
+                self.route_input(RouterInput::Ime { ime, time_ns: qpc_now_ns() });
+            }
+        }
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
@@ -1360,7 +1394,7 @@ impl ShellState {
                 }
                 ShellCmd::SetImeState(ime) => {
                     let mut state = cell.borrow_mut();
-                    state.ime_desired = ime;
+                    state.ime.set_state(ime);
                     state.apply_ime_state();
                 }
                 ShellCmd::RequestClose => {
@@ -1759,11 +1793,18 @@ impl ShellState {
 
     fn handle_key(&mut self, wparam: WPARAM, lparam: LPARAM, pressed: bool) {
         let vk = (wparam.0 & 0xFFFF) as u16;
-        let scan_code = ((lparam.0 >> 16) & 0xFF) as u32;
+        let scan_code = ((lparam.0 >> 16) & 0x1FF) as u32;
         let extended = ((lparam.0 >> 24) & 1) != 0;
+        if pressed && ime_owns(vk) {
+            self.composing_keys.own(scan_code);
+            return;
+        }
+        if !pressed && !self.composing_keys.release_reaches_app(scan_code) {
+            return;
+        }
         let modifiers = self.refresh_modifiers();
         let key = if pressed {
-            let key = make_key_press(vk, extended, modifiers, translate_vk_utf8(u32::from(vk), scan_code));
+            let key = make_key_press(vk, extended, modifiers, translated_text(&self.translated_chars()));
             let phase = if lparam.0 & (1 << 30) != 0 { ctk::KeyPhase::Repeat } else { ctk::KeyPhase::Down(None) };
             ctk::KeyEvent::Press { key, phase }
         } else {
@@ -1936,7 +1977,7 @@ unsafe extern "system" fn wnd_proc(
             {
                 let mut state = cell.borrow_mut();
                 if serial == state.configure_serial { state.publish_layout(qpc_now_ns()); }
-                if state.ime_desired.enabled { state.apply_ime_state(); }
+                if state.ime.enabled() { state.apply_ime_state(); }
             }
             for batch in events { batch.raise(); }
             return LRESULT(0);
@@ -2081,6 +2122,28 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEHWHEEL => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.handle_mouse_wheel(true, wparam, lparam);
+            }
+            return LRESULT(0);
+        }
+        WM_IME_SETCONTEXT => {
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(lparam.0 & !ISC_SHOWUICOMPOSITIONWINDOW)) };
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.apply_ime_state();
+            }
+            return LRESULT(0);
+        }
+        WM_IME_COMPOSITION => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let edits = state.composition_message(lparam.0 as u32).edits();
+                state.route_ime(edits);
+            }
+            return LRESULT(0);
+        }
+        WM_IME_ENDCOMPOSITION => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.route_ime(vec![end_composition()]);
             }
             return LRESULT(0);
         }
@@ -2272,7 +2335,8 @@ fn spawn_win32_shell_thread(
                     cursor_device: ctk::CursorDevice::Pointer,
                     applied_cursor: None,
                     cached_modifiers: KeyModifiers::default(),
-                    ime_desired: ImeCursorState::default(),
+                    ime: ImeComposer::default(),
+                    composing_keys: ComposedKeys::default(),
                     ime_enabled_applied: None,
                     shared,
                     comp_tx,

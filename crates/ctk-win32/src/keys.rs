@@ -160,6 +160,8 @@ pub(crate) fn make_key_press(
     modifiers: KeyModifiers,
     utf8: String,
 ) -> KeyPress {
+    let altgr_text = modifiers.ctrl && modifiers.alt && !modifiers.logo && !utf8.is_empty() && !utf8.chars().any(char::is_control);
+    let modifiers = if altgr_text { KeyModifiers { ctrl: false, alt: false, ..modifiers } } else { modifiers };
     let keysym = vk_to_keysym(vk, extended, modifiers, &utf8);
     let filtered_utf8 = if modifiers.ctrl || modifiers.alt || modifiers.logo {
         String::new()
@@ -207,5 +209,14 @@ mod tests {
         assert!(kp.utf8.is_empty());
         let plain = make_key_press(b'A' as u16, false, none, "a".into());
         assert_eq!(plain.utf8, "a");
+    }
+
+    #[test]
+    fn ime_k_altgr_text_types_its_character_without_shortcut_modifiers() {
+        let altgr = KeyModifiers { ctrl: true, alt: true, ..Default::default() };
+        let euro = make_key_press(b'E' as u16, false, altgr, "€".into());
+        assert_eq!((euro.utf8.as_str(), euro.modifiers), ("€", KeyModifiers::default()));
+        let shortcut = make_key_press(b'Z' as u16, false, altgr, String::new());
+        assert_eq!((shortcut.utf8.as_str(), shortcut.modifiers), ("", altgr));
     }
 }
