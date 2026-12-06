@@ -552,6 +552,28 @@ mod tests {
     }
 
     #[test]
+    fn command_search_shows_shortcuts_the_selected_detail_and_an_empty_state() {
+        let mut session = make_session();
+        let texts = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, t: u64| {
+            host.update_snapshot(Arc::new(snapshot_of(session)), t);
+            host.build_scene([1400.0, 900.0], 1.0, Some(true), t).scene.display_list.commands.iter().filter_map(|c| match c {
+                DrawCmd::TextRun(run) => Some(run.text.to_string()), _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let mut host = WorkspaceHost::new();
+        session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+        session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "zoom in".into() } }).unwrap();
+        let search = session.state().command_search.clone().unwrap();
+        let shown = texts(&mut session, &mut host, 1_000);
+        let zoom = search.results.iter().find(|r| !r.shortcut.is_empty()).expect("a result with a shortcut");
+        assert!(shown.contains(&zoom.label) && shown.contains(&zoom.shortcut), "{shown:?}");
+        assert!(!search.detail.is_empty() && shown.contains(&search.detail), "the selected command's detail line is shown");
+        session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "qqqzzzxx".into() } }).unwrap();
+        let no_matches = session.localization().text(layer_ui::MessageId::NATIVE_SEARCH_NO_MATCHES).to_string();
+        assert!(texts(&mut session, &mut host, 2_000).contains(&no_matches));
+    }
+
+    #[test]
     fn notice_timeout_declines_only_the_same_published_notice_once() {
         let mut session = make_session();
         let mut snap = snapshot_of(&mut session);

@@ -6,7 +6,7 @@ use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogResponse, DialogScroll, DialogScrollArea,
-    DialogSlot, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, StableTransformPool, hash_key};
+    DialogSlot, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart};
 use crate::components::progress::Progress;
 use std::hash::Hash;
@@ -521,9 +521,9 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(viewport, view.area, false));
     let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
     let input_label = search.parameter.as_ref().map_or(default_in.as_ref(), |p| p.label.as_str());
-    let (title, close, results) = (
+    let (title, close, results, no_matches) = (
         loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
-        loc.text(MessageId::COMMANDS_COMMANDS),
+        loc.text(MessageId::COMMANDS_COMMANDS), loc.text(MessageId::NATIVE_SEARCH_NO_MATCHES),
     );
     SearchDialog {
         class: CapyDialog::Search, viewport,
@@ -532,7 +532,9 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
             inset: COMMAND_SEARCH_STYLE.inset as f32, gap: COMMAND_SEARCH_STYLE.gap as f32,
         },
         row_h: COMMAND_SEARCH_STYLE.row_height as f32,
-        field, dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
+        field, unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
+        detail: &search.detail, empty: no_matches.as_ref(),
+        dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
         results_label: results.as_ref(), selected: search.selected,
         show_results: search.parameter.is_none(), result_count: search.results.len(),
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard),
@@ -550,6 +552,9 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         let cmd = &search.results[index];
         let part = OverlayPart::CommandSearchResult(cmd.id.clone());
         let node = part.node().unwrap();
-        (cmd.label.as_str(), cmd.enabled, controls.hit(part), node)
+        SearchResult {
+            label: cmd.label.as_str(), shortcut: cmd.shortcut.as_str(), description: cmd.disabled_reason.as_deref().unwrap_or(&cmd.description),
+            checked: cmd.selected, enabled: cmd.enabled, hit: controls.hit(part), node,
+        }
     });
 }

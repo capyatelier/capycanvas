@@ -398,12 +398,25 @@ pub struct SearchDialogIds<'a> {
     pub result_prefix: &'a str,
 }
 
+pub struct SearchResult<S> {
+    pub label: S,
+    pub shortcut: S,
+    pub description: S,
+    pub checked: bool,
+    pub enabled: bool,
+    pub hit: LocalHit,
+    pub node: NodeId,
+}
+
 pub struct SearchDialog<'a, C, O> {
     pub class: C,
     pub viewport: [f32; 2],
     pub frame: DialogFrame,
     pub row_h: f32,
     pub field: &'a TextField,
+    pub unit: &'a str,
+    pub detail: &'a str,
+    pub empty: &'a str,
     pub dialog_title: &'a str,
     pub input_label: &'a str,
     pub close_label: &'a str,
@@ -421,17 +434,20 @@ pub struct SearchDialog<'a, C, O> {
 
 const SEARCH_BAR_HEIGHT: f32 = 32.0;
 const SEARCH_ROW_GAP: f32 = 2.0;
+const SEARCH_CHECK_SIZE: f32 = 16.0;
 
 impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
     pub fn paint<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
         self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
-        mut result_item: impl FnMut(usize) -> (S, bool, LocalHit, NodeId),
+        mut result_item: impl FnMut(usize) -> SearchResult<S>,
     ) {
         let rows = if self.show_results { self.result_count } else { 0 };
-        let rows_h = (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0);
-        let layout = self.frame.layout([SEARCH_BAR_HEIGHT, rows_h, 0.0]);
+        let empty = self.show_results && rows == 0 && !self.empty.is_empty();
+        let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0) };
+        let detail_h = if self.detail.is_empty() { 0.0 } else { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height };
+        let layout = self.frame.layout([SEARCH_BAR_HEIGHT, rows_h, detail_h]);
         let ids = &self.ids;
         let surface = DialogSurface {
             class: self.class, viewport: self.viewport, layout, role: Role::Dialog,
@@ -441,19 +457,38 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         };
         surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
             DialogSlot::Header => self.paint_bar(ctx, theme, style, rect),
+            DialogSlot::Body if empty => {
+                let line = style.body.line_height;
+                ctx.declare(Rect::new(rect.x, rect.y + (self.row_h - line) * 0.5, rect.width, line))
+                    .text(self.empty, style.body, style.row_disabled_color, TextAlign::Center).max_lines(Some(1)).finish();
+            }
             DialogSlot::Body => {
                 let declare = ctx.declares_a11y();
                 let mut result_ids = Vec::new();
                 let mut bounds = Rect::ZERO;
+                let line = style.row_text.line_height;
                 for idx in 0..rows {
-                    let (label, enabled, target, rid) = result_item(idx);
+                    let SearchResult { label, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
                     let row = Rect::new(rect.x, rect.y + idx as f32 * (self.row_h + SEARCH_ROW_GAP), rect.width, self.row_h);
                     if idx == self.selected {
                         ctx.declare(row).radius(8.0).fill(style.row_selected_fill).border(style.row_selected_border).finish();
                     }
                     let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
-                    let line = style.row_text.line_height;
-                    let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (row.width - 24.0).max(8.0), line);
+                    let mut right = row.max_x() - 12.0;
+                    if !shortcut.as_ref().is_empty() {
+                        let width = ctx.measure_text(shortcut.as_ref(), style.row_text, None).width.ceil();
+                        right -= width;
+                        ctx.declare(Rect::new(right, row.y + (row.height - line) * 0.5, width, line))
+                            .text(shortcut.as_ref(), style.row_text, style.row_disabled_color, TextAlign::End).max_lines(Some(1)).finish();
+                        right -= 12.0;
+                    }
+                    if checked {
+                        right -= SEARCH_CHECK_SIZE;
+                        ctx.declare(Rect::new(right, row.y + (row.height - SEARCH_CHECK_SIZE) * 0.5, SEARCH_CHECK_SIZE, SEARCH_CHECK_SIZE))
+                            .icon(style.check_icon, fg, Some(SEARCH_CHECK_SIZE)).finish();
+                        right -= 12.0;
+                    }
+                    let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (right - row.x - 12.0).max(8.0), line);
                     ctx.declare(text).text(label.as_ref(), style.row_text, fg, TextAlign::Start).max_lines(Some(1)).finish();
                     let visible = row.intersect(layout.body);
                     if visible.is_empty() { continue; }
@@ -461,6 +496,8 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                     if declare {
                         ctx.a11y(None, rid, || {
                             let mut node = labeled_node(Role::Button, format!("{}{idx}", ids.result_prefix), label.as_ref(), Some(visible));
+                            if !description.as_ref().is_empty() { node.set_description(description.as_ref()); }
+                            if checked { node.set_toggled(accesskit::Toggled::True); }
                             set_click_enabled(&mut node, enabled);
                             node
                         });
@@ -474,7 +511,11 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                     });
                 }
             }
-            DialogSlot::Footer => {}
+            DialogSlot::Footer => {
+                ctx.declare(Rect::new(rect.x + 12.0, rect.y, (rect.width - 24.0).max(0.0), rect.height))
+                    .text(self.detail, style.body, style.row_disabled_color, TextAlign::Start).text_truncate(ctk_scene::TextTruncate::Ellipsis)
+                    .max_lines(Some(1)).finish();
+            }
         });
     }
 
@@ -483,7 +524,13 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
     ) {
         let ids = &self.ids;
         let close_rect = Rect::new(rect.max_x() - SEARCH_BAR_HEIGHT, rect.y, SEARCH_BAR_HEIGHT, SEARCH_BAR_HEIGHT);
-        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - rect.x).max(80.0), SEARCH_BAR_HEIGHT);
+        let unit_width = if self.unit.is_empty() { 0.0 } else { ctx.measure_text(self.unit, style.body, None).width.ceil() + self.frame.gap };
+        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - unit_width - rect.x).max(80.0), SEARCH_BAR_HEIGHT);
+        if !self.unit.is_empty() {
+            let line = style.body.line_height;
+            ctx.declare(Rect::new(input_rect.max_x() + self.frame.gap, rect.y + (SEARCH_BAR_HEIGHT - line) * 0.5, unit_width - self.frame.gap, line))
+                .text(self.unit, style.body, style.row_disabled_color, TextAlign::Start).max_lines(Some(1)).finish();
+        }
         TextFieldView {
             class: <Th as TextInputCatalog>::Class::default(), field: self.field, rect: input_rect,
             state: Interaction::FOCUSED, placeholder: None, invalid: false,
@@ -561,7 +608,7 @@ mod tests {
         SearchDialog {
             class: DefaultDialogClass::Search, viewport,
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
-            row_h: 32.0, field: &search_field, dialog_title: "Search", input_label: "Query",
+            row_h: 32.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7,
             ids: SearchDialogIds {
@@ -571,7 +618,9 @@ mod tests {
                 results_author: "res", result_prefix: "row-",
             },
         }
-        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, hit(9), NodeId(300)));
+        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| SearchResult {
+            label: "Zoom In", shortcut: "Ctrl+=", description: "", checked: true, enabled: true, hit: hit(9), node: NodeId(300),
+        });
         let keys: Vec<u64> = search_out.hits.iter().map(|(_, h)| h.part_key).collect();
         assert_eq!(keys, [1, 2, 5, 6, 9]);
         let search = search_out.finish_owned(1, 7);

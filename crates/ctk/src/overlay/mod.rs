@@ -13,7 +13,7 @@ use crate::retained::SubtreeBuilder;
 
 pub use dialog::{
     AlertContent, AlertWidths, DialogAlign, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogKey,
-    DialogLayout, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
+    DialogLayout, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };
 pub use menu::MenuPopup;
