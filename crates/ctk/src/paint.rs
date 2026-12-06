@@ -19,7 +19,7 @@ use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
 use crate::mount::{MountId, MountRegistry};
 use crate::retained::{PaintPosition, PaintedSurface, SubtreeBuilder, SubtreeTransform};
-use crate::style::motion::TransitionResolver;
+use crate::style::motion::{RingShape, TransitionResolver};
 use crate::style::{
     Border, BoxShadow, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
     SurfaceTone, TypeStyle, with_shared_measurer,
@@ -28,8 +28,18 @@ use crate::tree::{StableTransformPool, hash_key};
 use crate::widget::scrollbar::Scrollbar;
 use crate::widget::slider::slider_thumb_offset;
 
+const COLOR_BITS: u8 = 0b11;
+const FOCUS_RING_BIT: u8 = 0b100;
+
 fn interactive_transition_bits(state: Interaction) -> u8 {
-    u8::from(state.is_hovered()) | (u8::from(state.is_pressed()) << 1)
+    u8::from(state.is_hovered()) | (u8::from(state.is_pressed()) << 1) | (u8::from(state.is_focus_visible()) << 2)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ControlSlot { key: u64, bits: u8, filled: bool, ring: Option<f32> }
+
+impl ControlSlot {
+    const fn new(key: u64, bits: u8) -> Self { Self { key, bits, filled: false, ring: None } }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +100,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     mounts: Option<&'a MountRegistry<O>>,
     transitions: Option<&'a (dyn TransitionResolver + 'a)>,
     now_ns: u64,
-    last_control_key: Option<(u64, u8)>,
+    last_control_key: Option<ControlSlot>,
     focus_scope: crate::FocusScopeId,
     entering: bool,
 }
@@ -246,7 +256,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         T: PartialEq + Hash,
     {
         let state = self.out.interaction_for(target, node);
-        self.last_control_key = Some((
+        self.last_control_key = Some(ControlSlot::new(
             hash_key((1u8, target, node.map(|n| n.0))),
             interactive_transition_bits(state),
         ));
@@ -261,7 +271,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         T: PartialEq + Hash,
     {
         let state = self.out.interaction_for_owned(owner, target, node);
-        self.last_control_key = Some((
+        self.last_control_key = Some(ControlSlot::new(
             hash_key((2u8, owner, target, node.map(|n| n.0))),
             interactive_transition_bits(state),
         ));
@@ -270,7 +280,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn interaction_for_node(&mut self, node: NodeId) -> Interaction {
         let state = self.out.interaction_for_node(node);
-        self.last_control_key = Some((
+        self.last_control_key = Some(ControlSlot::new(
             hash_key((3u8, node.0)),
             interactive_transition_bits(state),
         ));
@@ -278,28 +288,41 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn set_transition_key(&mut self, key: u64, state: Interaction) {
-        self.last_control_key = Some((key, interactive_transition_bits(state)));
+        self.last_control_key = Some(ControlSlot::new(key, interactive_transition_bits(state)));
     }
 
     pub fn transition_fill(&mut self, target: Color, transition: Option<Transition>) -> Color {
-        let entry = self.last_control_key.take();
-        let (Some(transitions), Some((key, bits))) = (self.transitions, entry) else {
+        let (Some(transitions), Some(slot)) = (self.transitions, self.last_control_key.filter(|slot| !slot.filled)) else {
             return target;
         };
         self.out.mark_used_interaction();
-        transitions.resolve(key, bits, target, transition, self.now_ns)
+        let visible = slot.bits & FOCUS_RING_BIT != 0;
+        let (ring, shape) = transitions.resolve_ring(slot.key, visible, transition, self.now_ns);
+        if let Some(shape) = shape.filter(|_| !visible && ring > 0.0) {
+            self.declare(shape.rect).radii(shape.radii).shape(shape.shape).focus_ring(Some(shape.faded(ring))).finish();
+        }
+        self.last_control_key = Some(ControlSlot { filled: true, ring: Some(ring), ..slot });
+        transitions.resolve(slot.key, slot.bits & COLOR_BITS, target, transition, self.now_ns)
+    }
+
+    fn take_ring(&mut self, ring: FocusRing, rect: Rect, radii: Radii, shape: ShapeKind) -> FocusRing {
+        let (Some(transitions), Some(slot)) = (self.transitions, self.last_control_key.as_mut()) else { return ring };
+        let Some(progress) = slot.ring.take() else { return ring };
+        let remembered = RingShape { ring, rect, radii, shape };
+        transitions.remember_ring(slot.key, remembered);
+        remembered.faded(progress)
     }
 
     pub fn transition_control_value(&mut self, part: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
-        let Some((key, _)) = self.last_control_key else { return target };
-        self.transition_value((key, part), target, transition)
+        let Some(slot) = self.last_control_key else { return target };
+        self.transition_value((slot.key, part), target, transition)
     }
 
     pub fn transition_value(&mut self, key: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
         self.resolve_value(key, None, target, transition)
     }
 
-    pub fn enter_value(&mut self, key: impl Hash, from: f32, target: f32, transition: Option<Transition>) -> f32 {
+    pub fn restart_value(&mut self, key: impl Hash, from: f32, target: f32, transition: Option<Transition>) -> f32 {
         self.resolve_value(key, Some(from), target, transition)
     }
 
@@ -393,6 +416,31 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub(crate) fn multiply_alpha_since(&mut self, start: usize, factor: f32) {
         if factor >= 1.0 { return; }
         for cmd in &mut self.out.list.commands[start..] { cmd.multiply_alpha(factor); }
+    }
+
+    pub(crate) fn sync_list(&mut self, list: u64, keys: &[u64], fade: Transition) -> Option<Vec<u64>> {
+        let transitions = self.transitions?;
+        self.out.mark_used_interaction();
+        transitions.sync_list(list, keys, fade, self.now_ns)
+    }
+
+    pub(crate) fn record_list_row(&mut self, list: u64, row: u64, start: usize) {
+        if let Some(transitions) = self.transitions {
+            transitions.record_list_row(list, row, Arc::from(&self.out.list.commands[start..]));
+        }
+    }
+
+    pub(crate) fn paint_list_exits(&mut self, list: u64) {
+        let Some(transitions) = self.transitions else { return };
+        for (commands, opacity) in transitions.list_exits(list, self.now_ns) {
+            for cmd in commands.iter() {
+                let mut cmd = cmd.clone();
+                let (transform, clip, effect) = cmd.properties_mut();
+                (*transform, *clip, *effect) = (self.transform, self.clip, self.effect);
+                cmd.multiply_alpha(opacity);
+                self.out.list.push(cmd);
+            }
+        }
     }
 
     fn paint_position(&self) -> PaintPosition {
@@ -991,7 +1039,9 @@ impl<T, O> Element<'_, '_, T, O> {
                 transform: tx, clip, effect,
             });
         }
-        if let Some(ring) = self.focus_ring && ring.width > 0.0 && ring.color.0[3] > 0.0 {
+        let focus_ring = self.focus_ring.map(|ring| self.ctx.take_ring(ring, world, self.radii, self.shape));
+        let list = &mut self.ctx.out.list;
+        if let Some(ring) = focus_ring && ring.width > 0.0 && ring.color.0[3] > 0.0 {
             list.push(DrawCmd::StrokeQuad {
                 rect: world, radii: self.radii, shape: self.shape,
                 color: ring.color.0, width: ring.width, offset: ring.offset,

@@ -7304,6 +7304,7 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         .expect("layers group");
 
     let mut host = WorkspaceHost::new();
+    host.set_reduced_motion(true);
     host.set_accessibility_active(false);
     host.update_snapshot(Arc::clone(&snap0), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
@@ -8251,6 +8252,7 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
     let _ = session.dispatch(UiAction::SelectPanelTab { group: layers_group, panel: Panel::Layers });
     let snap = snap_from(&mut session, None, 1);
     let mut host = WorkspaceHost::new();
+    host.set_reduced_motion(true);
     host.update_snapshot(snap, 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
@@ -10780,41 +10782,186 @@ fn mounted_control_hover_eases_on_the_fast_state_token_and_reduced_motion_is_ins
     }
 }
 
+struct LayerListChange {
+    host: WorkspaceHost,
+    list: ctk_scene::Rect,
+    labels: std::collections::HashMap<u64, String>,
+    scenes: [crate::host::BuiltScene; 4],
+    start_hits: std::collections::HashMap<u64, Option<ctk_scene::Rect>>,
+}
+
+impl LayerListChange {
+    const START: u64 = 2_000_000;
+
+    fn run(reduced: bool, setup: &[UiAction], change: impl FnOnce(&layer_ui::UiState) -> Vec<UiAction>) -> Self {
+        let viewport = [1600., 1000.];
+        let mut session = test_session();
+        for action in setup { session.dispatch(action.clone()).unwrap(); }
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+        host.build_scene(viewport, 1., Some(true), 0);
+        let list = host.target_rect(TargetQuery::LayersList).unwrap();
+        let mut labels: std::collections::HashMap<_, _> = session.state().layers.iter().map(|layer| (layer.id, layer.label.clone())).collect();
+        let before = host.build_scene(viewport, 1., Some(true), 1_000_000);
+        for action in change(session.state()) { session.dispatch(action).unwrap(); }
+        labels.extend(session.state().layers.iter().map(|layer| (layer.id, layer.label.clone())));
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), Self::START);
+        let start = host.build_scene(viewport, 1., Some(true), Self::START);
+        let start_hits = labels.keys().map(|&id| (id, host.target_rect(TargetQuery::LayerRow(id)))).collect();
+        let standard = layer_ui_kit::CAPY_METRICS.motion.standard.as_nanos() as u64;
+        let mid = host.build_scene(viewport, 1., Some(true), Self::START + standard / 2);
+        let end = host.build_scene(viewport, 1., Some(true), Self::START + standard);
+        Self { host, list, labels, scenes: [before, start, mid, end], start_hits }
+    }
+
+    fn label(&self, scene: usize, id: u64) -> Option<(f32, f32)> {
+        let built = &self.scenes[scene];
+        built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if *run.text == self.labels[&id] => Some(world_rect_of_cmd(&built.scene, run.rect, run.transform))
+                .filter(|rect| self.list.contains([rect.x, rect.y])).map(|rect| (rect.y, run.color[3])),
+            _ => None,
+        })
+    }
+
+    fn y(&self, scene: usize, id: u64) -> f32 { self.label(scene, id).unwrap().0 }
+
+    fn hits_are_final_from_the_first_frame(&self) {
+        for (id, hit) in &self.start_hits { assert_eq!(self.host.target_rect(TargetQuery::LayerRow(*id)), *hit, "layer {id} hit region"); }
+        assert!(!self.scenes[3].animating, "the list settles within the standard token");
+    }
+}
+
+const BEFORE: usize = 0;
+const START: usize = 1;
+const MID: usize = 2;
+const END: usize = 3;
+
 #[test]
 fn mounted_layer_insert_shifts_rows_and_reveals_the_new_row_while_hits_stay_put() {
+    for reduced in [false, true] {
+        let mut before = Vec::new();
+        let run = LayerListChange::run(reduced, &[], |state| {
+            before = state.layers.iter().map(|layer| layer.id).collect();
+            vec![UiAction::Invoke { command: CommandId::AddLayer }]
+        });
+        let (old, added) = (before[0], *run.labels.keys().find(|id| !before.contains(id)).unwrap());
+        run.hits_are_final_from_the_first_frame();
+        let (before, after) = (run.y(BEFORE, old), run.y(END, old));
+        assert!(after > before && run.label(END, added).unwrap().1 > 0.);
+        if reduced {
+            assert!(run.y(START, old) == after && run.label(START, added) == run.label(END, added) && !run.scenes[START].animating);
+        } else {
+            assert_eq!(run.y(START, old), before, "the shifted row starts where it was");
+            assert_eq!(run.label(START, added).unwrap().1, 0., "the inserted row fades in from nothing");
+            let moving = run.y(MID, old);
+            assert!(moving > before && moving < after && run.scenes[MID].animating, "{before} < {moving} < {after}");
+        }
+    }
+}
+
+#[test]
+fn mounted_layer_delete_fades_the_row_out_while_the_rows_below_close_the_gap() {
+    let add = UiAction::Invoke { command: CommandId::AddLayer };
+    for reduced in [false, true] {
+        let mut ids = Vec::new();
+        let run = LayerListChange::run(reduced, &[add.clone(), add.clone()], |state| {
+            ids = state.layers.iter().map(|layer| layer.id).collect();
+            vec![UiAction::Layer { action: LayerAction::Select { id: ids[0], mask: false } }, UiAction::Invoke { command: CommandId::DeleteLayer }]
+        });
+        let (removed, below) = (ids[0], ids[1]);
+        run.hits_are_final_from_the_first_frame();
+        assert_eq!(run.start_hits[&removed], None, "a removed row never takes input");
+        assert!(run.label(END, removed).is_none() && run.y(END, below) < run.y(BEFORE, below));
+        if reduced {
+            assert!(run.label(START, removed).is_none() && run.y(START, below) == run.y(END, below));
+        } else {
+            let (shown, fading) = (run.label(START, removed).unwrap(), run.label(MID, removed).unwrap());
+            assert_eq!(shown, run.label(BEFORE, removed).unwrap(), "the removed row keeps its last frame");
+            assert!(fading.0 == shown.0 && fading.1 > 0. && fading.1 < shown.1, "it fades out in place on the fast token: {fading:?}");
+            let closing = run.y(MID, below);
+            assert!(run.y(START, below) == run.y(BEFORE, below) && closing < run.y(BEFORE, below) && closing > run.y(END, below));
+        }
+    }
+}
+
+#[test]
+fn mounted_layer_reorder_slides_rows_from_their_old_places() {
+    let add = UiAction::Invoke { command: CommandId::AddLayer };
+    for reduced in [false, true] {
+        let mut ids = Vec::new();
+        let run = LayerListChange::run(reduced, &[add.clone(), add.clone()], |state| {
+            ids = state.layers.iter().map(|layer| layer.id).collect();
+            vec![UiAction::Layer { action: LayerAction::Select { id: ids[0], mask: false } }, UiAction::Invoke { command: CommandId::LowerLayer }]
+        });
+        let (lowered, raised) = (ids[0], ids[1]);
+        run.hits_are_final_from_the_first_frame();
+        assert!(run.y(END, lowered) == run.y(BEFORE, raised) && run.y(END, raised) == run.y(BEFORE, lowered), "the rows swap places");
+        for id in [lowered, raised] {
+            let (from, mid, to) = (run.y(BEFORE, id), run.y(MID, id), run.y(END, id));
+            if reduced {
+                assert_eq!(run.y(START, id), to);
+            } else {
+                assert_eq!(run.y(START, id), from, "layer {id} starts where it was");
+                assert!(mid > from.min(to) && mid < from.max(to), "layer {id} slides: {from} {mid} {to}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mounted_layer_connection_lines_follow_the_row_slide() {
+    let add = UiAction::Invoke { command: CommandId::AddLayer };
+    for reduced in [false, true] {
+        let mut session = test_session();
+        for _ in 0..2 { session.dispatch(add.clone()).unwrap(); }
+        let clipped = session.state().layers[1].id;
+        let setup = [add.clone(), add.clone(), UiAction::Layer { action: LayerAction::Clip { id: clipped, value: true } }];
+        let run = LayerListChange::run(reduced, &setup, |state| vec![
+            UiAction::Layer { action: LayerAction::Select { id: state.layers[0].id, mask: false } }, UiAction::Invoke { command: CommandId::DeleteLayer },
+        ]);
+        let line = |scene: usize| run.scenes[scene].scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, transform, .. } if rect.width == 2.0 && rect.height > 8.0 => {
+                Some(world_rect_of_cmd(&run.scenes[scene].scene, *rect, *transform)).filter(|r| run.list.contains([r.x, r.y])).map(|r| r.y)
+            }
+            _ => None,
+        }).expect("clip connection line");
+        let moved = |scene: usize| (line(scene) - line(BEFORE), run.y(scene, clipped) - run.y(BEFORE, clipped));
+        for scene in [START, MID, END] {
+            let (line_moved, row_moved) = moved(scene);
+            assert!((line_moved - row_moved).abs() < 0.01, "scene {scene}: the line moves with its rows ({line_moved} vs {row_moved})");
+        }
+        assert!(moved(END).0 < 0.);
+        if !reduced { assert!(moved(START).0 == 0. && moved(MID).0 < 0. && moved(MID).0 > moved(END).0); }
+    }
+}
+
+#[test]
+fn mounted_focus_rings_fade_in_and_out_on_the_control_state_token() {
     let viewport = [1600., 1000.];
-    let shift = layer_ui_kit::CAPY_METRICS.motion.list().shift.duration.as_nanos() as u64;
+    let fast = layer_ui_kit::CAPY_METRICS.motion.control_state().duration.as_nanos() as u64;
     for reduced in [false, true] {
         let mut session = test_session();
         let mut host = WorkspaceHost::new();
         host.set_reduced_motion(reduced);
         host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
         host.build_scene(viewport, 1., Some(true), 0);
-        let old = session.state().layers[0].clone();
-        let list = host.target_rect(TargetQuery::LayersList).unwrap();
-        let label = |built: &crate::host::BuiltScene, text: &str| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-            DrawCmd::TextRun(run) if &*run.text == text => Some(world_rect_of_cmd(&built.scene, run.rect, run.transform))
-                .filter(|rect| list.contains([rect.x, rect.y])).map(|rect| (rect.y, run.color[3])),
-            _ => None,
-        }).unwrap();
-        let before = label(&host.build_scene(viewport, 1., Some(true), 1_000_000), &old.label).0;
-        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
-        let added = session.state().layers.iter().find(|layer| layer.id != old.id).unwrap().label.clone();
-        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 2_000_000);
-        let start = host.build_scene(viewport, 1., Some(true), 2_000_000);
-        let hit = host.target_rect(TargetQuery::LayerRow(old.id)).unwrap();
-        let mid = host.build_scene(viewport, 1., Some(true), 2_000_000 + shift / 2);
-        let end = host.build_scene(viewport, 1., Some(true), 2_000_000 + shift);
-        let (after, shown) = (label(&end, &old.label).0, label(&end, &added).1);
-        assert!(after > before && shown > 0. && !end.animating, "the rows settle within the standard token");
-        assert_eq!(host.target_rect(TargetQuery::LayerRow(old.id)), Some(hit), "hit regions take the new layout at once");
+        let blend = host.target_rect(TargetQuery::LayerBlend).unwrap();
+        let ring = |host: &mut WorkspaceHost, t: u64| find_focus_ring_around(&host.build_scene(viewport, 1., Some(true), t).scene, blend);
+        host.set_focused_a11y_node_keyboard(Some(crate::a11y::LAYER_BLEND_NODE_ID));
+        assert_eq!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID), "focus moves at once");
+        let [appearing, growing, shown] = [10_000_000, 10_000_000 + fast / 2, 10_000_000 + fast].map(|t| ring(&mut host, t));
+        let full = shown.expect("a settled focus ring").1;
+        let _ = host.focus_canvas(200_000_000);
+        assert_ne!(host.focused_a11y_node(), Some(crate::a11y::LAYER_BLEND_NODE_ID), "blur moves at once");
+        let [leaving, shrinking, gone] = [200_000_000, 200_000_000 + fast / 2, 200_000_000 + fast].map(|t| ring(&mut host, t));
+        assert!(gone.is_none(), "the ring is gone within the token");
         if reduced {
-            assert!(label(&start, &old.label).0 == after && label(&start, &added).1 == shown && !start.animating);
+            assert!(appearing == shown && leaving.is_none() && growing == shown && shrinking.is_none());
         } else {
-            assert_eq!(label(&start, &old.label).0, before, "the shifted row starts where it was");
-            assert_eq!(label(&start, &added).1, 0., "the inserted row fades in from nothing");
-            let moving = label(&mid, &old.label).0;
-            assert!(moving > before && moving < after && mid.animating, "{before} < {moving} < {after}");
+            assert!(appearing.is_none() && leaving == shown, "rings start from their previous state");
+            let (grow, shrink) = (growing.unwrap().1, shrinking.unwrap().1);
+            assert!(grow > 0. && grow < full && shrink > 0. && shrink < full, "{grow} {shrink} {full}");
         }
     }
 }

@@ -1,9 +1,11 @@
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
 
 use ctk_scene::{ClipId, Radii, Rect, TransformId};
 
 use super::Size;
+use crate::anim::Transition;
 use crate::paint::PaintCtx;
 use crate::style::ListMotion;
 use crate::tree::{StableTransformPool, hash_key};
@@ -73,53 +75,75 @@ impl VirtualList {
 
     pub fn height(&self) -> f32 { self.total as f32 * self.stride }
 
-    pub fn animate<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, list: impl Hash, motion: ListMotion) -> ListRows {
-        let key = hash_key(("list-rows", list));
-        let total = self.total as f32;
-        let shown = ctx.transition_value((key, "len"), total, Some(motion.shift));
-        ListRows { key, motion: (shown != total).then_some(motion) }
+    pub fn animate<T, O, K: Hash>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, list: impl Hash, keys: impl IntoIterator<Item = K>, visible: Range<usize>, motion: ListMotion,
+    ) -> ListRows {
+        let list = hash_key(("list-rows", list));
+        let keys: Vec<u64> = keys.into_iter().map(hash_key).collect();
+        let previous: Option<HashMap<u64, usize>> = ctx.sync_list(list, &keys, motion.fade)
+            .map(|previous| previous.into_iter().enumerate().map(|(index, key)| (key, index)).collect());
+        ctx.paint_list_exits(list);
+        let rows = visible.clone().filter_map(|index| keys.get(index).map(|&key| (index, key))).map(|(index, row)| {
+            let key = (list, row);
+            let moved = previous.as_ref().map(|previous| previous.get(&row).map(|&old| (old as f32 - index as f32) * self.stride));
+            let mut settle = |part: &str, rest: f32, restart: Option<(f32, Option<Transition>)>| {
+                let current = ctx.transition_value((key, part), rest, None);
+                restart.map_or(current, |(from, transition)| ctx.restart_value((key, part), from, rest, transition))
+            };
+            let entering = matches!(moved, Some(None));
+            let reveal = settle("reveal", 1.0, entering.then_some((0.0, Some(motion.shift))));
+            let opacity = settle("opacity", 1.0, entering.then_some((0.0, Some(motion.fade))));
+            let current = ctx.transition_value((key, "offset"), 0.0, None);
+            let offset = match moved {
+                Some(Some(delta)) if delta != 0.0 => ctx.restart_value((key, "offset"), current + delta, 0.0, Some(motion.shift)),
+                _ => current,
+            };
+            RowMotion { row, offset, reveal, opacity }
+        }).collect();
+        ListRows { list, start: visible.start, rows }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ListRows { key: u64, motion: Option<ListMotion> }
+struct RowMotion { row: u64, offset: f32, reveal: f32, opacity: f32 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListRows { list: u64, start: usize, rows: Vec<RowMotion> }
 
 impl ListRows {
-    pub fn row<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, row: impl Hash, rect: Rect) -> ListRow {
-        let key = hash_key((self.key, row));
-        let (shift, fade) = (self.motion.map(|m| m.shift), self.motion.map(|m| m.fade));
-        let mut entering = |part: &str, transition| match transition {
-            Some(_) => ctx.enter_value((key, part), 0.0, 1.0, transition),
-            None => ctx.transition_value((key, part), 1.0, None),
-        };
-        let (reveal, opacity) = (entering("reveal", shift), entering("opacity", fade));
-        let offset = ctx.transition_value((key, "y"), rect.y, shift) - rect.y;
-        ListRow { rect, offset, reveal, opacity }
+    pub fn row(&self, index: usize, rect: Rect) -> ListRow {
+        let motion = self.motion(index);
+        ListRow { list: self.list, rect, motion: motion.unwrap_or(RowMotion { row: 0, offset: 0.0, reveal: 1.0, opacity: 1.0 }), recorded: motion.is_some() }
     }
+
+    pub fn offset(&self, index: usize) -> f32 { self.motion(index).map_or(0.0, |motion| motion.offset) }
+
+    fn motion(&self, index: usize) -> Option<RowMotion> { index.checked_sub(self.start).and_then(|slot| self.rows.get(slot)).copied() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ListRow { rect: Rect, offset: f32, reveal: f32, opacity: f32 }
+pub struct ListRow { list: u64, rect: Rect, motion: RowMotion, recorded: bool }
 
 impl ListRow {
     pub fn begin<T, O, K: Eq + Hash>(&self, ctx: &mut PaintCtx<'_, T, O>, pool: &StableTransformPool<K>, key: K) -> ListRowScope {
-        let (transform, clip) = (ctx.transform, ctx.clip);
-        if self.offset != 0.0 {
-            ctx.transform = ctx.alloc_transform(pool, key, [0.0, self.offset], [1.0, 1.0]);
+        let (transform, clip, motion) = (ctx.transform, ctx.clip, self.motion);
+        if motion.offset != 0.0 {
+            ctx.transform = ctx.alloc_transform(pool, key, [0.0, motion.offset], [1.0, 1.0]);
         }
-        if self.reveal < 1.0 {
-            ctx.clip = Some(ctx.push_clip(clip, Rect { height: self.rect.height * self.reveal, ..self.rect }, Radii::ZERO, ctx.transform));
+        if motion.reveal < 1.0 {
+            ctx.clip = Some(ctx.push_clip(clip, Rect { height: self.rect.height * motion.reveal, ..self.rect }, Radii::ZERO, ctx.transform));
         }
-        ListRowScope { transform, clip, start: ctx.command_count(), opacity: self.opacity }
+        ListRowScope { row: self.recorded.then_some((self.list, motion.row)), transform, clip, start: ctx.command_count(), opacity: motion.opacity }
     }
 }
 
 #[must_use]
-pub struct ListRowScope { transform: TransformId, clip: Option<ClipId>, start: usize, opacity: f32 }
+pub struct ListRowScope { row: Option<(u64, u64)>, transform: TransformId, clip: Option<ClipId>, start: usize, opacity: f32 }
 
 impl ListRowScope {
     pub fn end<T, O>(self, ctx: &mut PaintCtx<'_, T, O>) {
         (ctx.transform, ctx.clip) = (self.transform, self.clip);
         ctx.multiply_alpha_since(self.start, self.opacity);
+        if let Some((list, row)) = self.row { ctx.record_list_row(list, row, self.start); }
     }
 }

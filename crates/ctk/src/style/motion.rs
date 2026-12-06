@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
-use ctk_scene::Color;
+use ctk_scene::{Color, DrawCmd, Radii, Rect, ShapeKind};
 
 use crate::anim::Transition;
 use crate::style::{Border, FocusRing, Shadow, SurfaceMotion};
@@ -185,7 +186,25 @@ pub(crate) trait TransitionResolver {
     ) -> Color;
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
+    fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
+    fn remember_ring(&self, key: u64, ring: RingShape);
+    fn sync_list(&self, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>>;
+    fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>);
+    fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)>;
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RingShape { pub ring: FocusRing, pub rect: Rect, pub radii: Radii, pub shape: ShapeKind }
+
+impl RingShape {
+    pub(crate) fn faded(self, progress: f32) -> FocusRing {
+        let ring = self.ring;
+        FocusRing { color: ring.color.with_alpha(ring.color.0[3] * progress), width: ring.width * progress, offset: ring.offset + ring.width * (1.0 - progress) }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ListMemory { keys: Vec<u64>, painted: HashMap<u64, Arc<[DrawCmd]>>, exits: Vec<(Arc<[DrawCmd]>, TweenEntry<f32>)> }
 
 #[derive(Clone, Debug)]
 pub struct ControlTransitions<O> {
@@ -194,6 +213,8 @@ pub struct ControlTransitions<O> {
     values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
     surfaces: StyleTweens<u64, SurfaceFrame>,
+    rings: HashMap<u64, RingShape>,
+    lists: HashMap<u64, ListMemory>,
     painted: HashMap<u64, O>,
     previously_painted: HashSet<u64>,
     key_owners: HashMap<u64, O>,
@@ -211,6 +232,8 @@ impl<O> Default for ControlTransitions<O> {
             values: HashMap::new(),
             value_targets: HashMap::new(),
             surfaces: StyleTweens::new(),
+            rings: HashMap::new(),
+            lists: HashMap::new(),
             painted: HashMap::new(),
             previously_painted: HashSet::new(),
             key_owners: HashMap::new(),
@@ -224,7 +247,9 @@ impl<O> Default for ControlTransitions<O> {
 
 impl<O: Clone> ControlTransitions<O> {
     pub fn new() -> Self { Self::default() }
-    pub fn has_active(&self) -> bool { !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty() }
+    pub fn has_active(&self) -> bool {
+        !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty() || self.lists.values().any(|list| !list.exits.is_empty())
+    }
     pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() + self.surfaces.len() }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
 
@@ -235,6 +260,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.values.clear();
             self.surfaces.clear();
             self.active_owners.clear();
+            self.lists.values_mut().for_each(|list| list.exits.clear());
         }
     }
 
@@ -245,6 +271,8 @@ impl<O: Clone> ControlTransitions<O> {
             self.last_targets.clear();
             self.values.clear();
             self.value_targets.clear();
+            self.rings.clear();
+            self.lists.clear();
             self.key_owners.clear();
             self.active_owners.clear();
         }
@@ -284,6 +312,8 @@ impl<O: Clone> ControlTransitions<O> {
                 self.tweens.remove(key);
                 self.value_targets.remove(key);
                 self.values.remove(key);
+                self.rings.remove(key);
+                self.lists.remove(key);
                 self.active_owners.remove(key);
                 false
             }
@@ -297,17 +327,28 @@ impl<O: Clone> ControlTransitions<O> {
         for owner in self.active_owners.values() {
             bump_owner(owner);
         }
+        let mut exiting = false;
+        for list in self.lists.values_mut() {
+            list.exits.retain(|(_, tween)| !tween.done(now_ns));
+            exiting |= !list.exits.is_empty();
+        }
         self.values.retain(|_, motion| motion.state(now_ns).is_some());
-        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns);
-        self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key));
+        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | exiting;
+        let lists = &self.lists;
+        self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key)
+            || lists.get(key).is_some_and(|list| !list.exits.is_empty()));
         active
     }
 
     pub fn resolve_value_for(&mut self, owner: &O, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
         self.key_owners.insert(key, owner.clone());
-        let Some(previous) = self.value_targets.insert(key, target).or(initial) else { return target };
+        let stored = self.value_targets.insert(key, target);
+        let Some(previous) = initial.or(stored) else { return target };
         if previous != target {
-            let (from, velocity) = self.values.get(&key).and_then(|motion| motion.state(now_ns)).unwrap_or((previous, 0.0));
+            let (from, velocity) = match initial {
+                Some(_) => (previous, 0.0),
+                None => self.values.get(&key).and_then(|motion| motion.state(now_ns)).unwrap_or((previous, 0.0)),
+            };
             match transition.filter(|_| !self.reduced_motion) {
                 Some(transition) => { self.values.insert(key, ValueMotion { from, to: target, velocity, transition, start_ns: now_ns }); }
                 None => { self.values.remove(&key); }
@@ -316,6 +357,27 @@ impl<O: Clone> ControlTransitions<O> {
         let Some((value, _)) = self.values.get(&key).and_then(|motion| motion.state(now_ns)) else { return target };
         self.active_owners.insert(key, owner.clone());
         value
+    }
+
+    pub(crate) fn sync_list_for(&mut self, owner: &O, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
+        self.key_owners.insert(list, owner.clone());
+        let memory = match self.lists.entry(list) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(ListMemory { keys: keys.to_vec(), ..ListMemory::default() });
+                return None;
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        let painted = std::mem::take(&mut memory.painted);
+        if memory.keys == keys { return None; }
+        let previous = std::mem::replace(&mut memory.keys, keys.to_vec());
+        if !self.reduced_motion {
+            let kept: HashSet<u64> = keys.iter().copied().collect();
+            memory.exits.extend(painted.into_iter().filter(|(row, _)| !kept.contains(row))
+                .map(|(_, commands)| (commands, TweenEntry { from: 1.0, to: 0.0, transition: fade, start_ns: now_ns })));
+            if !memory.exits.is_empty() { self.active_owners.insert(list, owner.clone()); }
+        }
+        Some(previous)
     }
 
     pub fn resolve_for(
@@ -391,6 +453,42 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return SurfaceFrame::SETTLED };
         this.resolve_surface_for(&owner, crate::tree::hash_key((&owner, key)), motion, now_ns)
+    }
+
+    fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>) {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return (f32::from(u8::from(visible)), None) };
+        let key = crate::tree::hash_key((&owner, key));
+        let progress = this.resolve_value_for(&owner, crate::tree::hash_key((key, "ring")), None, f32::from(u8::from(visible)), transition, now_ns);
+        (progress, this.rings.get(&key).copied())
+    }
+
+    fn remember_ring(&self, key: u64, ring: RingShape) {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return };
+        let key = crate::tree::hash_key((&owner, key));
+        this.key_owners.insert(key, owner);
+        this.rings.insert(key, ring);
+    }
+
+    fn sync_list(&self, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
+        let mut this = self.borrow_mut();
+        let owner = this.current_owner.clone()?;
+        this.sync_list_for(&owner, crate::tree::hash_key((&owner, list)), keys, fade, now_ns)
+    }
+
+    fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>) {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return };
+        if this.reduced_motion { return; }
+        if let Some(memory) = this.lists.get_mut(&crate::tree::hash_key((&owner, list))) { memory.painted.insert(row, commands); }
+    }
+
+    fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)> {
+        let this = self.borrow();
+        let Some(owner) = this.current_owner.as_ref() else { return Vec::new() };
+        this.lists.get(&crate::tree::hash_key((owner, list))).map_or_else(Vec::new, |memory| memory.exits.iter()
+            .filter(|(_, tween)| !tween.done(now_ns)).map(|(commands, tween)| (commands.clone(), tween.sample(now_ns).0)).collect())
     }
 }
 

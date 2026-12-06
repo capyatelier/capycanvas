@@ -190,12 +190,13 @@ impl PalettesPanel {
                 layer_ui_kit::components::controls::TextRole::CaptionSecondary, ctk_scene::TextAlign::Center);
         }
         let rows = palette_choice_rows(choices.len(), &m);
-        let motion = rows.animate(&mut ctx.paint, ("palettes", self.search.text()), m.motion.list());
         ctx.with_scroll(list.viewport, rows.height(), |ctx, scope| {
-            for index in rows.rows(-scope.offset_y, list.viewport.height) {
+            let visible = rows.rows(-scope.offset_y, list.viewport.height);
+            let motion = rows.animate(&mut ctx.paint, ("palettes", self.search.text()), choices.iter().map(|choice| choice.id), visible.clone(), m.motion.list());
+            for index in visible {
                 let choice = choices[index];
                 let row = rows.row(list.content.width, index).translate(list.content.x, list.content.y);
-                let row_scope = motion.row(&mut ctx.paint, choice.id, row)
+                let row_scope = motion.row(index, row)
                     .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key(("palette", choice.id))));
                 let part = PanelPart::PaletteChoice(choice.id);
                 let node = ctx.button_node(&part.key()).unwrap();

@@ -571,15 +571,16 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
     }
     let mut rename_box = None;
     let document = snapshot.document.document_file.epoch;
-    let motion = list.animate(&mut ctx.paint, ("layers", document), m.motion.list());
     ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
         let rows = list.rows(-scope.offset_y, list_vp.height);
+        let row_keys = layers.iter().map(|layer| Some(layer.id)).chain(add_paper.map(|_| None));
+        let motion = list.animate(&mut ctx.paint, ("layers", document), row_keys, rows.clone(), m.motion.list());
         paint_layer_connections_mode(&mut ctx.paint, ctx.theme, list_vp, layers, &snapshot.document.layer_tools.connections,
-            rows.start.min(layers.len())..rows.end.min(layers.len()), compact);
+            rows.start.min(layers.len())..rows.end.min(layers.len()), compact, |index| motion.offset(index));
         for idx in rows {
             let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
             let row_key = layers.get(idx).map(|layer| layer.id);
-            let row_scope = motion.row(&mut ctx.paint, row_key, row_r)
+            let row_scope = motion.row(idx, row_r)
                 .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key((document, row_key))));
             if idx == layers.len() {
                 if let Some(ap) = add_paper {

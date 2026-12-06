@@ -422,12 +422,13 @@ pub fn paint_layer_connections<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect,
     layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>,
 ) {
-    paint_layer_connections_mode(ctx, theme, list, layers, connections, visible, false);
+    paint_layer_connections_mode(ctx, theme, list, layers, connections, visible, false, |_| 0.0);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_layer_connections_mode<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect,
-    layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>, compact: bool,
+    layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>, compact: bool, offset: impl Fn(usize) -> f32,
 ) {
     if connections.is_empty() || visible.is_empty() { return; }
     let m = &theme.metrics;
@@ -444,7 +445,7 @@ pub fn paint_layer_connections_mode<T, O>(
             LayerRelationKind::Effect => continue,
         };
         let (top, bottom) = layer_connection_span(kind, list.y, m.layer_row_height, a, b);
-        paint_layer_connection(ctx, theme, kind, column + layer_depth_indent(conn.depth), top, bottom);
+        paint_layer_connection(ctx, theme, kind, column + layer_depth_indent(conn.depth), top + offset(a), bottom + offset(b));
     }
 }
 
