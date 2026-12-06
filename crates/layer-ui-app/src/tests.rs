@@ -12920,3 +12920,25 @@ fn a_shortcut_after_escaping_a_header_menu_reaches_the_session() {
     assert!(reply.handled, "F11 reaches the session's shortcuts once the menu is closed");
     assert!(h.session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::SetFullscreen { fullscreen: true })));
 }
+
+#[test]
+fn bridged_dock_shadows_are_cut_only_beside_the_attached_rail_tiles() {
+    let viewport = [1440.0_f32, 900.0_f32];
+    let mut session = test_session();
+    let _ = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut layout = session.layout_resolve_input().resolve(viewport).with_panel_bridges();
+    layer_ui::PanelVectorCache::default().resolve(&mut layout, 1.0);
+    let anchors = layout.panel_bridges();
+    assert!(anchors.len() >= 2, "the default workspace attaches at least two rail tiles: {anchors:?}");
+    let shapes = layer_ui_kit::components::surface::PanelBridgeLayout::resolve(Some(&layout));
+    for &(column, _, ref bridge) in &anchors {
+        let cuts = shapes.column_cutouts(column);
+        let tile = layer_ui_kit::theme::bounds_to_rect(bridge.anchor);
+        assert!(cuts.iter().any(|c| c.rect.y == tile.y && c.rect.height == tile.height), "tile {tile:?} has its own cutout in {cuts:?}");
+        let between = anchors.iter().filter(|(c, _, b)| *c == column && b.anchor.y > bridge.anchor.y + bridge.anchor.height)
+            .map(|(_, _, b)| (bridge.anchor.y + bridge.anchor.height + b.anchor.y) * 0.5).fold(f32::INFINITY, f32::min);
+        if between.is_finite() {
+            assert!(!cuts.iter().any(|c| c.rect.y <= between && c.rect.max_y() >= between), "the gap at y {between} between attached tiles keeps its shadow");
+        }
+    }
+}

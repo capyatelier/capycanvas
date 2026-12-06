@@ -303,7 +303,7 @@ pub struct PanelBridgeGeometry {
     pub column: u32,
     pub bounds: Rect,
     group: u32,
-    source: Rect,
+    cuts: Vec<Rect>,
     origin: [f32; 2],
     path: std::sync::Arc<ctk_scene::display::PathMask>,
     mesh: std::sync::Arc<[ctk_scene::display::MaskTriangle]>,
@@ -316,6 +316,7 @@ impl PanelBridgeLayout {
     pub fn resolve(layout: Option<&ResolvedLayout>) -> Self {
         let Some(layout) = layout else { return Self::default(); };
         let mut shapes = Vec::new();
+        let anchors = layout.panel_bridges();
         for vector in &layout.vector_surfaces {
             let Some(group) = layout.groups.iter().find(|g| g.id == vector.group) else { continue };
             let Some(column) = layout.collapsed.iter().find(|c| c.id == vector.column) else { continue };
@@ -338,12 +339,19 @@ impl PanelBridgeLayout {
             let patch = Rect::new(origin[0]+lo[0], origin[1]+lo[1], hi[0]-lo[0], hi[1]-lo[1]);
             if patch.is_empty() { continue; }
             let rail = bounds_to_rect(column.bounds);
-            let source = Rect::new(rail.x, patch.y, rail.width, patch.height).intersect(rail);
+            let receiver = bounds_to_rect(group.bounds);
+            let (near, far) = if rail.x >= receiver.max_x() { (receiver.max_x(), rail.max_x()) } else { (rail.x, receiver.x) };
+            let cuts: Vec<Rect> = anchors.iter().filter(|(id, _, _)| *id == column.id)
+                .map(|(_, _, bridge)| bounds_to_rect(bridge.anchor))
+                .filter(|anchor| anchor.y < receiver.max_y() && anchor.max_y() > receiver.y)
+                .map(|anchor| Rect::from_min_max(near.min(far), anchor.y, near.max(far), anchor.max_y()))
+                .collect();
+            let cuts = if cuts.is_empty() { vec![patch.union(Rect::new(rail.x, patch.y, rail.width, patch.height).intersect(rail))] } else { cuts };
             let mesh = vector.triangles.iter().map(|t| ctk_scene::display::MaskTriangle {
                 points: std::array::from_fn(|i| t[i] as f32 / 1024.),
                 exterior: t[6] as u32,
             }).collect();
-            shapes.push(PanelBridgeGeometry { column: column.id, group: group.id, bounds: patch, source,
+            shapes.push(PanelBridgeGeometry { column: column.id, group: group.id, bounds: patch, cuts,
                 origin, path, mesh });
         }
         Self(shapes)
@@ -354,13 +362,13 @@ impl PanelBridgeLayout {
         bounds.filter(|rect| !rect.is_empty()).map(|rect| ShadowCutout { rect, radii: Radii::ZERO, shape: ShapeKind::Squircle }).collect()
     }
     pub fn group_cutouts(&self, group: u32) -> Vec<ShadowCutout> {
-        Self::cutouts(self.iter().filter(|g| g.group == group).map(|g| g.bounds.union(g.source)))
+        Self::cutouts(self.iter().filter(|g| g.group == group).flat_map(|g| g.cuts.iter().copied()))
     }
     pub fn column_bounds(&self, column: u32) -> Rect {
         self.iter().filter(|g| g.column == column).map(|g| g.bounds).fold(Rect::ZERO, Rect::union)
     }
     pub fn column_cutouts(&self, column: u32) -> Vec<ShadowCutout> {
-        Self::cutouts(self.iter().filter(|g| g.column == column).map(|g| g.bounds))
+        Self::cutouts(self.iter().filter(|g| g.column == column).flat_map(|g| g.cuts.iter().copied()))
     }
 }
 
