@@ -16,7 +16,7 @@ use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
 use crate::components::surface::GlassState;
-use crate::{CapyButton, CapyClass, CapyDialog, CapyTextInput, CapyTheme, UI_FONT_PX, bounds_to_rect, rect_to_bounds};
+use crate::{CapyButton, CapyClass, CapyDialog, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
@@ -620,7 +620,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         heading: widths.heading + padding,
         responses: widths.responses,
     };
-    let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / UI_FONT_PX, prefer_wide);
+    let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / layer_ui::UI_TEXT_PX, prefer_wide);
     content.stacked = alert.stacked;
     let child = !page.form.blocks.is_empty();
     let heights = |width: f32| {
@@ -935,7 +935,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         heading: widths.heading + padding,
         responses: widths.responses,
     };
-    let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / UI_FONT_PX, false);
+    let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / layer_ui::UI_TEXT_PX, false);
     content.stacked = alert.stacked;
     let frame = presented_frame(view.presentation, viewport, alert.width, spacing.inset, 0.0,
         |width| content.heights(out, &style, width, false));

@@ -7,7 +7,7 @@ use std::f64::consts::FRAC_PI_2;
 pub(crate) const KEEP_ROUND: &str = "capy-keep-round";
 const CORNER_SEGMENTS: u32 = 24;
 const MASK_PRUNE_THRESHOLD: usize = 512;
-pub const CORNER_FIT: f32 = 0.54;
+pub use layer_ui::CORNER_FIT;
 const SHADOW_SLICES: [(usize, usize); 8] = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)];
 
 pub fn append_round(snapshot: &gtk::Snapshot, round: gtk::Snapshot) {

@@ -5,7 +5,7 @@ window.background.capy-workspace.native-canvas-background { background: transpar
 /* Pen fallback for GTK's mouse-position tooltip query; match native Adwaita. */
 popover.pen-tooltip { padding:0; margin:0; }
 popover.pen-tooltip > contents { padding:6px 10px; border-radius:9px; background:rgba(0,0,6,.8); border:1px solid rgba(255,255,255,.1); color:white; box-shadow:none; }
-window.capy-workspace { --window-bg-color: var(--capy-bg); --window-fg-color: var(--capy-text); --headerbar-bg-color: var(--capy-panel); --headerbar-backdrop-color: var(--capy-panel); --view-bg-color: var(--capy-view); --popover-bg-color: var(--capy-panel); --panel-bg: var(--capy-panel); --tabbar-bg: var(--capy-tabbar); --input-bg: var(--capy-input); --sidebar-bg-color: var(--capy-sidebar); --sidebar-backdrop-color: var(--capy-sidebar-backdrop); --dialog-bg-color: var(--capy-settings); --corner-fit: .54; --surface-radius: calc(18px * var(--corner-fit)); --control-radius: calc(var(--panel-control-radius) * var(--corner-fit)); --tile-radius: 18px; --accent-bg-color: var(--capy-accent); --accent-fg-color: var(--capy-accent-foreground); --selection-bg: var(--capy-selection); --header-selection: var(--capy-header-selection); --header-selection-hover: var(--capy-header-selection-hover); --line-card-ring: var(--line-surround-card-ring); --line-card-shadow: var(--line-surround-card-shadow); --line-card-far-shadow: var(--line-surround-card-far-shadow); }
+window.capy-workspace { --window-bg-color: var(--capy-bg); --window-fg-color: var(--capy-text); --headerbar-bg-color: var(--capy-panel); --headerbar-backdrop-color: var(--capy-panel); --view-bg-color: var(--capy-view); --popover-bg-color: var(--capy-panel); --panel-bg: var(--capy-panel); --tabbar-bg: var(--capy-tabbar); --input-bg: var(--capy-input); --sidebar-bg-color: var(--capy-sidebar); --sidebar-backdrop-color: var(--capy-sidebar-backdrop); --dialog-bg-color: var(--capy-settings); --surface-radius: calc(18px * var(--corner-fit)); --control-radius: calc(var(--panel-control-radius) * var(--corner-fit)); --tile-radius: 18px; --accent-bg-color: var(--capy-accent); --accent-fg-color: var(--capy-accent-foreground); --selection-bg: var(--capy-selection); --header-selection: var(--capy-header-selection); --header-selection-hover: var(--capy-header-selection-hover); --line-card-ring: var(--line-surround-card-ring); --line-card-shadow: var(--line-surround-card-shadow); --line-card-far-shadow: var(--line-surround-card-far-shadow); }
 /* libadwaita's line colors, matched to the background each dialog sits on (theme.rs Lines). */
 window.capy-workspace dialog, .phone-dialog-page { --window-bg-color: var(--dialog-bg-color); --headerbar-bg-color: var(--dialog-bg-color); --headerbar-backdrop-color: var(--dialog-bg-color); }
 window.capy-workspace dialog sheet { --card-shade-color: var(--line-settings-card-shade); --line-card-ring: var(--line-settings-card-ring); --line-card-shadow: var(--line-settings-card-shadow); --line-card-far-shadow: var(--line-settings-card-far-shadow); --shade-color: var(--line-settings-shade); --border-opacity: var(--line-settings-border-opacity); --line-highlight: var(--line-settings-highlight); --sidebar-border-color: var(--line-sidebar-border); --sidebar-shade-color: var(--line-sidebar-shade); }
@@ -95,7 +95,7 @@ window, label, text { font-size: var(--ui-text-size); }
 list.workspace-manager-items { border-radius: 0; box-shadow: none; }
 .workspace-manager-items > row { border: 0; border-radius: 0; }
 .workspace-manager-items > row + row { box-shadow: inset 0 1px var(--card-shade-color); }
-.workspace-row-content { min-height: 56px; padding: 0 12px 0 calc(12px - var(--panel-field-padding)); }
+.workspace-row-content { min-height: var(--boxed-row-height); padding: 0 12px 0 calc(12px - var(--panel-field-padding)); }
 .workspace-name, .workspace-manager-row label.subtitle { padding: 0 var(--panel-field-padding); }
 .workspace-name-entry { min-width: 0; min-height: var(--panel-control-height); padding: 0 var(--panel-field-padding); border: 0; border-radius: var(--control-radius); background: var(--input-bg); box-shadow: none; }
 .workspace-manager-row label.subtitle { font-size: smaller; }
@@ -250,7 +250,7 @@ window.capy-workspace dialog .number-panel.number-control scale trough, .phone-d
 .number-panel .number-dial { margin: 4px 76px 4px 0; }
 .number-inline button.number-value, .number-inline entry.number-entry { padding: 0 3px; }
 .gradient-editor > box > button { min-width: var(--panel-control-height); padding: 4px; }
-.number-control.error entry { box-shadow: inset 0 0 0 1px #e55; }
+.number-control.error entry { box-shadow: inset 0 0 0 var(--field-error-width) var(--field-error-color); }
 .number-preference { padding: 12px 14px; }
 .image-preference { padding: 12px 14px; }
 .image-selector button { min-width: 48px; min-height: 48px; padding: 8px; border-radius: calc(32px * var(--corner-fit)); background: alpha(var(--window-fg-color), .04); }
@@ -261,7 +261,7 @@ window.capy-workspace dialog .number-panel.number-control scale trough, .phone-d
 .texture-tile .paper-preview { border-radius: calc(48px * var(--corner-fit)); background: alpha(var(--window-fg-color), .06); }
 .texture-grid flowboxchild:hover .texture-tile { background: alpha(currentColor, .10); }
 .texture-grid flowboxchild:selected .texture-tile { outline: 2px solid var(--accent-color); outline-offset: -2px; }
-.number-preference button.number-value, .number-preference entry.number-entry { min-height: 34px; padding: 0 9px; }
+.number-preference button.number-value, .number-preference entry.number-entry { min-height: var(--field-height); padding: 0 9px; }
 .number-preference .number-track { margin-top: 3px; }
 .number-preference scale trough { background: var(--capy-preference-trough); }
 .number-control spinbutton button { border: 0; box-shadow: none; }
@@ -494,7 +494,7 @@ button.flat.layer-properties-disclosure { padding: 0 var(--layer-edge-inset); fo
 .palette-panel button.palette-selector, .palette-panel button.palette-name { min-width: 0; min-height: var(--panel-control-height); padding: 0 6px; border-radius: var(--control-radius); font-weight: 400; }
 .palette-panel .palette-detail { font-size: .9em; margin-right: 6px; }
 .palette-panel .palette-entry { min-width: 0; min-height: var(--panel-control-height); padding: 0 6px; background: var(--input-bg); border: 0; border-radius: var(--control-radius); box-shadow: none; }
-.palette-panel .palette-entry.error { box-shadow: inset 0 0 0 1px #e55; }
+.palette-panel .palette-entry.error { box-shadow: inset 0 0 0 var(--field-error-width) var(--field-error-color); }
 .palette-panel button.palette-icon, .palette-panel menubutton.palette-icon > button { min-width: var(--panel-control-height); min-height: var(--panel-control-height); padding: 0; border-radius: var(--control-radius); }
 .palette-panel .palette-entry text { min-width: 0; padding: 0; }
 .palette-list { background: transparent; }
@@ -513,7 +513,7 @@ window.canvas-preview-dialog floating-sheet > dimming, window.canvas-preview-dia
 .edit-color-sheet-body { padding-bottom: 16px; }
 .picker-dialog entry, .picker-dialog button { transition: none; }
 .picker-dialog button { font-weight: 400; }
-.picker-dialog .choice-well { padding: 4px; background: alpha(var(--window-fg-color), .06); }
+.picker-dialog .choice-well { padding: var(--well-pad); background: color-mix(in srgb, var(--window-fg-color) var(--well-fill-opacity), transparent); }
 .picker-dialog .choice-well button { font-weight: 500; }
 .dialog-footer > button, .dialog-actions > button { min-height: 34px; padding: 0 16px; border-radius: var(--control-radius); font-weight: 500; }
 .dialog-actions > button.panel-icon-action { min-width: 34px; min-height: 34px; padding: 0; }
@@ -533,7 +533,7 @@ button.edit-color-more image { -gtk-icon-transform: rotate(180deg); }
 button.edit-color-more.open image { -gtk-icon-transform: none; }
 .picker-dialog button.palette-add { border: 0; border-radius: var(--control-radius); background: alpha(var(--window-fg-color), .06); padding: 0; min-width: 0; min-height: 0; margin: 3px; }
 .edit-color-sheet flowboxchild { padding: 0; }
-.edit-color-sheet entry { min-height: 34px; border: 0; border-radius: var(--control-radius); background: alpha(currentColor, .10); box-shadow: none; }
+.edit-color-sheet entry { min-height: var(--field-height); border: 0; border-radius: var(--control-radius); background: alpha(currentColor, .10); box-shadow: none; }
 .edit-color-strip { padding: 8px 12px; border-radius: var(--surface-radius); background: var(--dialog-bg-color); color: var(--dialog-fg-color); box-shadow: 0 2px 12px alpha(black, .25); font-weight: 400; font-feature-settings: "tnum"; }
 .edit-color-strip .edit-color-pair { border-radius: calc(8px * var(--corner-fit)); }
 .edit-color-strip-hex { font-weight: 500; }
@@ -547,10 +547,10 @@ button.new-drawing-preview { padding: 0; border-radius: calc(22px * var(--corner
 .new-drawing-small { font-size: .9em; }
 .new-drawing-caption { font-size: .82em; }
 .new-drawing-affix { font-size: .9em; opacity: .62; }
-.new-drawing-dialog entry, .new-drawing-field { min-height: 34px; border: 0; border-radius: var(--control-radius); background: alpha(var(--window-fg-color), .07); box-shadow: none; }
+.new-drawing-dialog entry, .new-drawing-field { min-height: var(--field-height); border: 0; border-radius: var(--control-radius); background: color-mix(in srgb, var(--window-fg-color) var(--field-fill-opacity), transparent); box-shadow: none; }
 .new-drawing-dialog entry { padding: 0 10px; }
 .new-drawing-field { padding-left: 10px; }
-.new-drawing-dialog .new-drawing-field button.number-value, .new-drawing-dialog .new-drawing-field entry.number-entry { min-height: 34px; padding: 0 10px 0 4px; border: 0; background: none; box-shadow: none; font-feature-settings: "tnum"; }
+.new-drawing-dialog .new-drawing-field button.number-value, .new-drawing-dialog .new-drawing-field entry.number-entry { min-height: var(--field-height); padding: 0 10px 0 4px; border: 0; background: none; box-shadow: none; font-feature-settings: "tnum"; }
 .new-drawing-field.new-drawing-combo { padding-left: 0; padding-right: 3px; }
 .new-drawing-dialog .new-drawing-combo button.number-value, .new-drawing-dialog .new-drawing-combo entry.number-entry { padding: 0 2px 0 10px; }
 .new-drawing-combo .new-drawing-affix { padding: 0 2px 0 3px; }
@@ -559,11 +559,11 @@ button.new-drawing-preview { padding: 0; border-radius: calc(22px * var(--corner
 button.new-drawing-link { min-width: 26px; min-height: 34px; padding: 0; border-radius: var(--control-radius); background: none; box-shadow: none; color: alpha(currentColor, .62); }
 button.new-drawing-link:checked { background: none; color: var(--accent-color); }
 button.new-drawing-link image { -gtk-icon-size: 12px; }
-.new-drawing-dialog dropdown > button { min-height: 34px; padding: 0 10px; border-radius: var(--control-radius); background: alpha(var(--window-fg-color), .07); box-shadow: none; font-weight: 700; }
+.new-drawing-dialog dropdown > button { min-height: var(--field-height); padding: 0 10px; border-radius: var(--control-radius); background: color-mix(in srgb, var(--window-fg-color) var(--field-fill-opacity), transparent); box-shadow: none; font-weight: 700; }
 .picker-dialog .choice-well.new-drawing-joined { padding: 3px; border-radius: calc(var(--control-radius) + 3px); }
 .choice-well.new-drawing-joined button { min-height: 28px; padding: 0 9px; border-radius: var(--control-radius); font-weight: 400; }
 .choice-well.new-drawing-icons button { min-width: 30px; padding: 0; }
-button.new-drawing-paper-tile { min-height: 36px; padding: 4px 12px 4px 4px; border-radius: var(--control-radius); background: alpha(var(--window-fg-color), .07); box-shadow: none; }
+button.new-drawing-paper-tile { min-height: 36px; padding: 4px 12px 4px 4px; border-radius: var(--control-radius); background: color-mix(in srgb, var(--window-fg-color) var(--field-fill-opacity), transparent); box-shadow: none; }
 button.new-drawing-paper-tile .paper-preview { border-radius: calc(var(--control-radius) - 1px); }
 image.new-drawing-up { -gtk-icon-transform: rotate(180deg); }
 button.new-drawing-pill { min-height: 28px; padding: 0 11px; border-radius: 99px; font-weight: 400; }

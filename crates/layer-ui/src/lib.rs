@@ -231,7 +231,8 @@ pub use layout::{
 pub use layout::{
     DropHint, COLUMN_MAX_WIDTH, BRUSH_SETS_MIN_WIDTH, LAYERS_MIN_WIDTH, LAYER_EDGE_INSET, PANEL_CONTENT_INSET,
     PANEL_CONTROL_SPACING, PANEL_GROUP_SPACING, PANEL_COMPOUND_SPACING, PanelKind, SURFACE_RADIUS, TAB_BAR_HEIGHT,
-    PanelControlMetrics, PANEL_CONTROL_METRICS,
+    PanelControlMetrics, PANEL_CONTROL_METRICS, CORNER_FIT, FieldMetrics, FIELD_METRICS, squircle_radius,
+    SegmentedMetrics, SEGMENTED_METRICS, BoxedListMetrics, BOXED_LIST_METRICS,
     TILE_GAP, TILE_SIZE, TOOLBAR_DIVIDER_SIZE, DIVIDER_LENGTH, TOOLBAR_DIVIDER_INSET,
     TOOL_PANEL_MIN_WIDTH, PANEL_MIN_WIDTH, TabHit, TileLayout, tile_layout, toolbar_content_height,
     toolbar_tile_layout,
@@ -278,6 +279,7 @@ pub const STATUS_HEIGHT: f32 = 28.0;
 pub const APP_NAME: &str = UiLanguage::English.app_name();
 /// Shared UI typography in points, including panels, menus and status text.
 pub const UI_TEXT_PT: u8 = 11;
+pub const UI_TEXT_PX: f32 = UI_TEXT_PT as f32 * 4. / 3.;
 
 use serde::{Deserialize, Serialize};
 

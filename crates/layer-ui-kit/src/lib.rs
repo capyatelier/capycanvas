@@ -15,7 +15,7 @@ pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass, CapyTextInput,
     CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, FormMetrics, CapySegmented, CapyToggle, CapySeparator, CapySlider, CapySurface,
-    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, ProgressStyle, UI_FONT_PX,
+    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, ProgressStyle,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
     platform_tag, rect_to_bounds, selected_if,
 };
@@ -432,15 +432,41 @@ mod tests {
     }
 
     #[test]
-    fn dialog_entries_are_borderless_pills_in_the_button_fills() {
+    fn dialog_entries_are_borderless_and_read_the_shared_field_tokens() {
+        let f = layer_ui::FIELD_METRICS;
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let entry = |class| theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
-            let button = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).fill;
-            for (input, raised) in [(CapyTextInput::Page, CapyButton::Raised), (CapyTextInput::Alert, CapyButton::AlertControl)] {
+            let page_button = theme.button_style(CapyButton::Raised, SurfaceTone::Opaque, Interaction::NONE).fill;
+            for (input, fill) in [(CapyTextInput::Page, page_button), (CapyTextInput::Alert, theme.dialog_field_fill())] {
                 let style = entry(input);
-                assert_eq!((style.fill, style.border, style.radius, style.pad_x), (button(raised), ctk::Border::NONE, 9.0, 9.0));
+                assert_eq!((style.fill, style.border, style.radius, style.pad_x, style.height),
+                    (fill, ctk::Border::NONE, layer_ui::squircle_radius(f.dialog_radius), 9.0, f.dialog_height));
             }
+            let text = theme.palette.text;
+            assert_eq!(theme.dialog_field_fill(), text.with_alpha(text.0[3] * f.fill_opacity));
         }
+    }
+
+    #[test]
+    fn focused_entries_ring_at_half_accent_without_an_accent_border() {
+        let f = layer_ui::FIELD_METRICS;
+        let theme = CapyTheme::light_default();
+        for class in [CapyTextInput::Field, CapyTextInput::Page, CapyTextInput::Alert] {
+            let rest = theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
+            let hover = theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::HOVER);
+            let focused = theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::FOCUSED);
+            let disabled = theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::DISABLED);
+            assert_eq!((rest.focus_ring, hover.fill, focused.border), (None, rest.fill, ctk::Border::NONE));
+            let ring = focused.focus_ring.unwrap();
+            assert_eq!((ring.color, ring.width, ring.offset), (theme.palette.standalone_accent.with_alpha(f.focus_ring_opacity), f.focus_ring_width, -f.focus_ring_width));
+            assert_eq!((focused.caret_width, focused.selection_fill), (f.caret_width, theme.palette.accent.with_alpha(f.selection_opacity)));
+            assert_eq!(disabled.fill.0[3], rest.fill.0[3] * f.disabled_opacity);
+            assert_eq!((rest.error_border.width, rest.error_border.color), (f.error_width, ctk_scene::Color::rgba(0xee as f32 / 255.0, 0x55 as f32 / 255.0, 0x55 as f32 / 255.0, 1.0)));
+        }
+        let field = theme.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
+        assert_eq!((field.radius, field.height), (theme.metrics.radius.control, layer_ui::PANEL_CONTROL_METRICS.control_height));
+        let search = theme.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Search, SurfaceTone::Opaque, Interaction::FOCUSED);
+        assert_eq!((search.height, search.icon.map(|icon| icon.1)), (f.dialog_height, Some(f.icon_size)));
     }
 
     #[test]

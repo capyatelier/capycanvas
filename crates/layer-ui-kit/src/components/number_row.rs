@@ -703,7 +703,7 @@ mod tests {
         SceneAssembly,
     };
     use ctk_scene::{DrawCmd, TransformTree};
-    use crate::theme::UI_FONT_PX;
+    use layer_ui::UI_TEXT_PX;
 
     struct PaintProbe<F>(Option<F>);
     impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintProbe<F> {
@@ -879,7 +879,7 @@ mod tests {
 
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [170.0, 20.0], [400.0, 400.0], 1);
         let u = ctrls.begin_field(
-            NumericFieldBegin { id: "size", rect, value: 24.0, font_size: UI_FONT_PX, scale: 1.0, policy: size_policy.clone() },
+            NumericFieldBegin { id: "size", rect, value: 24.0, font_size: UI_TEXT_PX, scale: 1.0, policy: size_policy.clone() },
             &down,
         );
         assert!(u.requests_capture());

@@ -81,7 +81,14 @@ use std::{cell::RefCell, rc::Rc};
 
 fn stylesheet() -> String {
     let paint = layer_ui::TOOLBAR_SLIDER_PAINT;
+    let field = layer_ui::FIELD_METRICS;
+    let [red, green, blue] = field.error_color;
     let mut css = format!(
+        "window {{ --corner-fit: {}; --field-height: {}px; --field-fill-opacity: {:.1}%; --field-error-width: {}px; --field-error-color: rgb({red} {green} {blue}); --well-pad: {}px; --well-fill-opacity: {:.1}%; --boxed-row-height: {}px; }}\n",
+        layer_ui::CORNER_FIT, field.dialog_height, field.fill_opacity * 100., field.error_width,
+        layer_ui::SEGMENTED_METRICS.well_pad, layer_ui::SEGMENTED_METRICS.well_fill_opacity * 100., layer_ui::BOXED_LIST_METRICS.row_height,
+    );
+    css.push_str(&format!(
         "window {{ --ui-text-size: {}pt; --command-inset: {}px; --command-gap: {}px; --command-radius: {}px; --panel-inset: {}px; --panel-control-spacing: {}px; --panel-group-spacing: {}px; --panel-compound-spacing: {}px; --panel-control-height: {}px; --panel-field-padding: {}px; --panel-control-radius: {}px; --tool-caption-opacity: {}; --layer-edge-inset: {}px; }}\n{}",
         layer_ui::UI_TEXT_PT,
         layer_ui::COMMAND_SEARCH_STYLE.inset,
@@ -97,7 +104,7 @@ fn stylesheet() -> String {
         layer_ui::TOOL_PREVIEW_METRICS.caption_opacity,
         layer_ui::LAYER_EDGE_INSET,
         include_str!("style.css")
-    );
+    ));
     for (name, value) in [("inset", paint.inset), ("cross", paint.cross), ("wide", paint.wide),
         ("thumb-length", paint.thumb[0]), ("thumb-cross", paint.thumb[1]), ("radius", paint.radius)] {
         css.push_str(&format!("window {{ --slider-{name}: {value}px; }}\n"));

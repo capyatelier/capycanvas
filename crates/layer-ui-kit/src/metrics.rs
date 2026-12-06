@@ -62,8 +62,6 @@ pub mod histogram {
     pub const MIN_DROPDOWN_WIDTH: f32 = 32.0;
 }
 
-pub const CORNER_FIT: f32 = 0.54;
-
 pub mod layers {
     use layer_ui::PANEL_CONTROL_METRICS;
 
@@ -82,7 +80,7 @@ pub mod layers {
     pub const SWIPE_ACTION_WIDTH: f32 = PANEL_CONTROL_METRICS.layer_swipe_action_width;
     pub const RENAME_BOX_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const RENAME_BOX_MIN_HEIGHT: f32 = 18.0;
-    pub const RENAME_FONT_SIZE: f32 = crate::theme::UI_FONT_PX;
+    pub const RENAME_FONT_SIZE: f32 = layer_ui::UI_TEXT_PX;
     pub const THUMB_TAP_ZONE_WIDTH: f32 = 44.0;
     pub const MEASURE_EXTRA_HEIGHT: f32 = 16.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;

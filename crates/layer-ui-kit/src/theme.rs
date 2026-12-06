@@ -25,12 +25,11 @@ pub struct ProgressStyle {
 }
 use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
-    Bounds, PANEL_CONTENT_INSET, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
+    BOXED_LIST_METRICS, Bounds, BoxedListMetrics, FIELD_METRICS, FieldMetrics, PANEL_CONTENT_INSET, SEGMENTED_METRICS, SegmentedMetrics, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
     SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, TOOLBAR_SLIDER_PAINT, Theme, ThemePalette,
-    UI_TEXT_PT,
+    UI_TEXT_PX, squircle_radius,
 };
 
-pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
 const ALERT_RADIUS: f32 = 18.0;
 const BODY_LINE_SCALE: f32 = 1.4;
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
@@ -153,6 +152,7 @@ pub struct CapyPalette {
     pub secondary_text: Color,
     pub accent: Color,
     pub accent_fg: Color,
+    pub standalone_accent: Color,
     pub relationship: Color,
     pub scrim: Color,
     pub destructive: Color,
@@ -201,9 +201,12 @@ const SWIPE_DESTRUCTIVE_FILL: Color = Color::rgba(192.0 / 255.0, 28.0 / 255.0, 4
 impl CapyPalette {
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {
         let accent = color_from_hex(palette.accent, 1.0);
-        let dlin = oklab::from_lab(palette.dialogs.destructive_oklab);
-        let [r, g, b] = [0, 1, 2].map(|i| RgbSpace::Srgb.encode(dlin[i].clamp(0.0, 1.0)) as f32);
-        let destructive = Color::rgba(r, g, b, 1.0);
+        let from_oklab = |lab| {
+            let linear = oklab::from_lab(lab);
+            let [r, g, b] = [0, 1, 2].map(|i| RgbSpace::Srgb.encode(linear[i].clamp(0.0, 1.0)) as f32);
+            Color::rgba(r, g, b, 1.0)
+        };
+        let destructive = from_oklab(palette.dialogs.destructive_oklab);
         let m = PANEL_CONTROL_METRICS;
         let panel_opaque = color_from_hex(palette.panel, 1.0);
         let view = color_from_hex(palette.view, 1.0);
@@ -238,6 +241,7 @@ impl CapyPalette {
             secondary_text,
             accent,
             accent_fg: color_from_hex(palette.accent_foreground, 1.0),
+            standalone_accent: from_oklab(palette.link_oklab),
             relationship,
             scrim: color_from_glass(palette.dialogs.scrim),
             destructive,
@@ -309,6 +313,7 @@ impl CapyPalette {
             secondary_text: c.secondary_text,
             accent: c.accent,
             accent_fg: c.accent_fg,
+            standalone_accent: c.accent,
             relationship: c.accent,
             scrim: c.scrim,
             destructive: c.destructive,
@@ -383,7 +388,7 @@ impl CapyPalette {
             self.thumb, self.surface, self.surface_strip, self.source_glass, self.open_tile_glass,
             self.surface_subtle, self.switcher_glass, self.switcher_selection_glass,
             self.selection, self.header_selection, self.header_selection_hover,
-            self.document_tab_glass, self.text, self.view_foreground, self.secondary_text, self.accent, self.accent_fg,
+            self.document_tab_glass, self.text, self.view_foreground, self.secondary_text, self.accent, self.accent_fg, self.standalone_accent,
             self.relationship, self.scrim, self.destructive, self.destructive_fill, self.error,
             self.control_fill, self.native_control_fill, self.alert_controls[0], self.alert_controls[1], self.alert_controls[2],
             self.control_hover, self.control_active, self.switch_track,
@@ -494,10 +499,10 @@ impl FormMetrics {
         suffix_gap: 8.0,
         switch_size: [46.0, 26.0],
         switch_knob: 20.0,
-        field_height: 34.0,
-        field_radius: 9.0,
+        field_height: FIELD_METRICS.dialog_height,
+        field_radius: FIELD_METRICS.dialog_radius,
         dim_opacity: 0.55,
-        disabled_opacity: 0.5,
+        disabled_opacity: FIELD_METRICS.disabled_opacity,
         sheet_margin: 18.0,
         sheet_gap: 12.0,
         response_height: 44.0,
@@ -528,7 +533,7 @@ impl FormMetrics {
         affix_pad: 10.0,
         toggle_width: 26.0,
         well_pad: 3.0,
-        field_fill: 0.07,
+        field_fill: FIELD_METRICS.fill_opacity,
         tile_thumb: 36.0,
         tile_pad: [4.0, 12.0],
         preview_radius: 22.0,
@@ -607,6 +612,9 @@ pub struct CapyMetrics {
     pub menu_radio_dot: f32,
     pub window_control_disc_padding: f32,
     pub form: FormMetrics,
+    pub field: FieldMetrics,
+    pub segmented: SegmentedMetrics,
+    pub boxed_list: BoxedListMetrics,
 }
 
 impl CapyMetrics {
@@ -620,13 +628,13 @@ impl CapyMetrics {
         let base = Tokens::dark();
         let m = PANEL_CONTROL_METRICS;
         let typography = TypographyTokens {
-            xs: TypeStyle { size: 11.0, line_height: 14.0, weight: 400.0 },
-            sm: TypeStyle { size: 12.0, line_height: 15.0, weight: 400.0 },
-            caption: TypeStyle { size: 13.2, line_height: 16.0, weight: 400.0 },
-            body: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 400.0 },
-            label: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 500.0 },
-            header: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 700.0 },
-            title: TypeStyle { size: UI_FONT_PX, line_height: 18.0, weight: 700.0 },
+            xs: TypeStyle { size: UI_TEXT_PX * 0.75, line_height: 14.0, weight: 400.0 },
+            sm: TypeStyle { size: UI_TEXT_PX * 9.0 / 11.0, line_height: 15.0, weight: 400.0 },
+            caption: TypeStyle { size: UI_TEXT_PX * 0.9, line_height: 16.0, weight: 400.0 },
+            body: TypeStyle { size: UI_TEXT_PX, line_height: 18.0, weight: 400.0 },
+            label: TypeStyle { size: UI_TEXT_PX, line_height: 18.0, weight: 500.0 },
+            header: TypeStyle { size: UI_TEXT_PX, line_height: 18.0, weight: 700.0 },
+            title: TypeStyle { size: UI_TEXT_PX, line_height: 18.0, weight: 700.0 },
         };
         let spacing = SpacingTokens {
             xs: m.compound_spacing,
@@ -703,11 +711,14 @@ impl CapyMetrics {
             bubble_layers_radius: 20.0,
             bubble_tag_radius: 9.0,
             status_radius: 12.0,
-            brush_thumb_radius: TOOLBAR_SLIDER_PAINT.radius / crate::metrics::CORNER_FIT,
+            brush_thumb_radius: squircle_radius(TOOLBAR_SLIDER_PAINT.radius),
             menu_radio_ring: 18.0,
             menu_radio_dot: 8.0,
             window_control_disc_padding: 4.0,
             form: FormMetrics::ADWAITA,
+            field: FIELD_METRICS,
+            segmented: SEGMENTED_METRICS,
+            boxed_list: BOXED_LIST_METRICS,
         }
     };
 
@@ -760,7 +771,7 @@ pub enum CapySlider {
 pub enum CapyToggle { #[default] Panel, Row }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapySegmented { #[default] Linked, Flat }
+pub enum CapySegmented { #[default] Linked, Flat, Well }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyCheckbox {
@@ -991,6 +1002,20 @@ impl CapyTheme {
     pub fn page_control_fill(&self) -> Color {
         let c = &self.palette;
         alpha_over(c.settings, c.control_fill.with_alpha(1.0), c.control_fill.0[3])
+    }
+
+    pub fn dialog_field_fill(&self) -> Color {
+        let text = self.palette.text;
+        text.with_alpha(text.0[3] * self.metrics.field.fill_opacity)
+    }
+
+    pub fn field_focus_ring(&self, state: Interaction) -> Option<FocusRing> {
+        let f = &self.metrics.field;
+        state.intersects(Interaction::FOCUSED | Interaction::SELECTED).then_some(FocusRing {
+            color: self.palette.standalone_accent.with_alpha(if self.high_contrast { 0.8 } else { f.focus_ring_opacity }),
+            width: f.focus_ring_width,
+            offset: -f.focus_ring_width,
+        })
     }
 
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
@@ -1321,6 +1346,20 @@ impl SegmentedCatalog for CapyTheme {
         s.gap = if class == CapySegmented::Flat { m.spacing.separator + 2.0 } else { m.spacing.xs };
         s.item_radius = m.radius.control;
         s.focus_ring = self.focus_ring(state);
+        if class == CapySegmented::Well {
+            let selected = state.contains(Interaction::SELECTED);
+            s.container_fill = c.text.with_alpha(c.text.0[3] * m.segmented.well_fill_opacity);
+            s.container_radius = m.radius.surface;
+            s.pad = m.segmented.well_pad;
+            s.gap = 0.0;
+            s.item_fill = if state.contains(Interaction::DISABLED) { Color::TRANSPARENT }
+                else if selected { self.state_tint(c.header_selection, state, 0.0, 0.08) }
+                else { self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16) };
+            s.text_color = c.view_foreground;
+            s.icon_color = c.view_foreground;
+            s.text = m.typography.label;
+            return s;
+        }
         if state.contains(Interaction::DISABLED) {
             s.item_fill = c.control_fill.with_alpha(0.25);
         } else if state.contains(Interaction::SELECTED) {
@@ -1409,42 +1448,41 @@ impl MenuButtonCatalog for CapyTheme {
 impl TextInputCatalog for CapyTheme {
     type Class = CapyTextInput;
 
-    fn text_input_style(&self, class: Self::Class, kind: TextFieldKind, tone: SurfaceTone, state: Interaction) -> TextInputStyle {
-        let mut s = self.ctk_base().text_input_style(DefaultClass, kind, tone, state);
-        if class == CapyTextInput::Spin {
-            s.fill = Color::TRANSPARENT;
-            s.border = Border::NONE;
-            s.focus_ring = None;
-            s.text = self.metrics.typography.body;
-            s.pad_x = self.metrics.form.spin_pad;
-            s.text_color = self.palette.view_foreground;
-            return s;
-        }
-        if matches!(class, CapyTextInput::Page | CapyTextInput::Alert) {
-            let fill = if class == CapyTextInput::Page { self.page_control_fill() } else { self.palette.alert_controls[0] };
-            s.fill = if state.contains(Interaction::DISABLED) { fill.with_alpha(fill.0[3] * 0.5) } else { fill };
-            s.border = Border::NONE;
-            s.radius = self.metrics.form.field_radius;
-            s.pad_x = self.metrics.form.entry_pad;
-            s.text = self.metrics.typography.body;
-            if class == CapyTextInput::Alert { s.text_color = self.palette.view_foreground; }
-            s.focus_ring = self.focus_ring(state);
-            s.icon = (kind == TextFieldKind::Search).then_some(("system-search-symbolic", self.metrics.icon.sm));
-            return s;
-        }
-        let focused = state.intersects(Interaction::FOCUSED | Interaction::SELECTED);
-        let bg = self.palette.text_input_fill;
-        s.fill = if state.contains(Interaction::DISABLED) {
-            bg.with_alpha(0.35)
-        } else if state.contains(Interaction::HOVER) && !focused {
-            alpha_over(bg, self.palette.text, 0.08)
-        } else {
-            bg
+    fn text_input_style(&self, class: Self::Class, kind: TextFieldKind, _: SurfaceTone, state: Interaction) -> TextInputStyle {
+        let (m, c, f) = (&self.metrics, &self.palette, &self.metrics.field);
+        let disabled = state.contains(Interaction::DISABLED);
+        let dim = |color: Color| if disabled { color.with_alpha(color.0[3] * f.disabled_opacity) } else { color };
+        let dialog = matches!(class, CapyTextInput::Page | CapyTextInput::Alert) || kind == TextFieldKind::Search;
+        let fill = match class {
+            CapyTextInput::Field => c.text_input_fill,
+            CapyTextInput::Page => self.page_control_fill(),
+            CapyTextInput::Alert => self.dialog_field_fill(),
+            CapyTextInput::Spin => Color::TRANSPARENT,
         };
-        s.focus_ring = self.focus_ring(state);
-        s.text = self.metrics.typography.body;
-        s.icon = (kind == TextFieldKind::Search).then_some(("system-search-symbolic", self.metrics.icon.sm));
-        s
+        let ink = if class == CapyTextInput::Field { c.text } else { c.view_foreground };
+        let [red, green, blue] = f.error_color.map(|channel| channel as f32 / 255.0);
+        TextInputStyle {
+            fill: dim(fill),
+            border: Border::NONE,
+            error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
+            radius: if dialog { squircle_radius(f.dialog_radius) } else { m.radius.control },
+            icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
+            text_color: dim(ink),
+            placeholder_color: dim(c.secondary_text),
+            selection_fill: c.accent.with_alpha(f.selection_opacity),
+            preedit_color: c.accent,
+            caret_color: ink,
+            caret_width: f.caret_width,
+            text: m.typography.body,
+            pad_x: match class {
+                CapyTextInput::Field => m.spacing.sm,
+                CapyTextInput::Spin => m.form.spin_pad,
+                CapyTextInput::Page | CapyTextInput::Alert => m.form.entry_pad,
+            },
+            height: if dialog { f.dialog_height } else { m.control_height },
+            focus_ring: (class != CapyTextInput::Spin).then(|| self.field_focus_ring(state)).flatten(),
+            transition: Some(m.motion.control_state()),
+        }
     }
 }
 

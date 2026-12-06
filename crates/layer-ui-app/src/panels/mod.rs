@@ -1149,7 +1149,7 @@ impl PanelPart {
                 let (id, numeric, base) = part.numeric_value_at(0)?;
                 let (value, policy, id) = (cur(id, base), NumericControlPolicy(numeric.clone()), id.clone());
                 match part {
-                    Self::NumericReadout { .. } => NumericTarget::Readout(NumericFieldBegin { id, rect, value, scale, font_size: layer_ui_kit::UI_FONT_PX, policy }),
+                    Self::NumericReadout { .. } => NumericTarget::Readout(NumericFieldBegin { id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy }),
                     Self::NumericDial { .. } => NumericTarget::Dial(NumericDialBegin { id, rect, value, policy }),
                     _ => NumericTarget::Slider { id, value, policy },
                 }

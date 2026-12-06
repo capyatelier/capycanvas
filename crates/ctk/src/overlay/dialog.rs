@@ -537,7 +537,6 @@ pub struct SearchDialog<'a, C, O> {
     pub ids: SearchDialogIds<'a>,
 }
 
-const SEARCH_BAR_HEIGHT: f32 = 32.0;
 const SEARCH_ROW_GAP: f32 = 2.0;
 const SEARCH_CHECK_SIZE: f32 = 16.0;
 
@@ -552,7 +551,8 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         let empty = self.show_results && rows == 0 && !self.empty.is_empty();
         let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0) };
         let detail_h = if self.detail.is_empty() { 0.0 } else { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height };
-        let layout = self.frame.layout([SEARCH_BAR_HEIGHT, rows_h, detail_h]);
+        let bar_h = theme.text_input_style(<Th as TextInputCatalog>::Class::default(), TextFieldKind::Search, ctx.tone, Interaction::FOCUSED).height;
+        let layout = self.frame.layout([bar_h, rows_h, detail_h]);
         let ids = &self.ids;
         let surface = DialogSurface {
             class: self.class, viewport: self.viewport, layout, role: Role::Dialog,
@@ -629,12 +629,12 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         &self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect,
     ) {
         let ids = &self.ids;
-        let close_rect = Rect::new(rect.max_x() - SEARCH_BAR_HEIGHT, rect.y, SEARCH_BAR_HEIGHT, SEARCH_BAR_HEIGHT);
+        let close_rect = Rect::new(rect.max_x() - rect.height, rect.y, rect.height, rect.height);
         let unit_width = if self.unit.is_empty() { 0.0 } else { ctx.measure_text(self.unit, style.body, None).width.ceil() + self.frame.gap };
-        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - unit_width - rect.x).max(80.0), SEARCH_BAR_HEIGHT);
+        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - unit_width - rect.x).max(80.0), rect.height);
         if !self.unit.is_empty() {
             let line = style.body.line_height;
-            ctx.declare(Rect::new(input_rect.max_x() + self.frame.gap, rect.y + (SEARCH_BAR_HEIGHT - line) * 0.5, unit_width - self.frame.gap, line))
+            ctx.declare(Rect::new(input_rect.max_x() + self.frame.gap, rect.y + (rect.height - line) * 0.5, unit_width - self.frame.gap, line))
                 .text(self.unit, style.body, style.row_disabled_color, TextAlign::Start).max_lines(Some(1)).finish();
         }
         TextFieldView {

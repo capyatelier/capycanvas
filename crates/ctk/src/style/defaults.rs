@@ -289,7 +289,7 @@ impl TextInputCatalog for DefaultTheme {
             radius: t.radius.input, text_color: self.fg(state.is_disabled()),
             placeholder_color: c.secondary_text, selection_fill: c.accent.with_alpha(0.32),
             preedit_color: c.accent, caret_color: c.text, caret_width: t.border.emphasis,
-            text: Self::regular(t.typography.label), pad_x: t.spacing.sm,
+            text: Self::regular(t.typography.label), pad_x: t.spacing.sm, height: 32.0,
             focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }

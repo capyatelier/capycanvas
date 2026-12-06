@@ -112,6 +112,57 @@ pub const PANEL_CONTROL_METRICS: PanelControlMetrics = PanelControlMetrics {
     drop_hint_body_alpha: 0.25,
     drop_hint_border: 2.,
 };
+
+pub const CORNER_FIT: f32 = 0.54;
+
+pub const fn squircle_radius(css_radius: f32) -> f32 {
+    css_radius / CORNER_FIT
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct FieldMetrics {
+    pub dialog_height: f32,
+    pub dialog_radius: f32,
+    pub fill_opacity: f32,
+    pub focus_ring_width: f32,
+    pub focus_ring_opacity: f32,
+    pub selection_opacity: f32,
+    pub caret_width: f32,
+    pub error_width: f32,
+    pub error_color: [u8; 3],
+    pub disabled_opacity: f32,
+    pub icon_size: f32,
+}
+
+pub const FIELD_METRICS: FieldMetrics = FieldMetrics {
+    dialog_height: 34.,
+    dialog_radius: 9.,
+    fill_opacity: 0.07,
+    focus_ring_width: 2.,
+    focus_ring_opacity: 0.5,
+    selection_opacity: 0.3,
+    caret_width: 1.,
+    error_width: 1.,
+    error_color: [0xee, 0x55, 0x55],
+    disabled_opacity: 0.5,
+    icon_size: 16.,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SegmentedMetrics {
+    pub well_pad: f32,
+    pub well_fill_opacity: f32,
+}
+
+pub const SEGMENTED_METRICS: SegmentedMetrics = SegmentedMetrics { well_pad: 4., well_fill_opacity: 0.06 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct BoxedListMetrics {
+    pub row_height: f32,
+    pub separator: f32,
+}
+
+pub const BOXED_LIST_METRICS: BoxedListMetrics = BoxedListMetrics { row_height: 56., separator: 1. };
 /// Three standard tiles, two gaps, and the tool list's two content insets.
 pub const TOOL_PANEL_MIN_WIDTH: f32 = 3.0 * TILE_SIZE + 2.0 * TILE_GAP + 2.0 * PANEL_CONTENT_INSET;
 /// Six standard tiles, five gaps, and two content insets.
