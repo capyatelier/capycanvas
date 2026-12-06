@@ -312,7 +312,7 @@ impl BrushWedgeSlider<'_> {
         let thumb_fill = if disabled {
             c.thumb.with_alpha(DISABLED_ALPHA)
         } else {
-            theme.state_tint(c.thumb, self.state, 0.08, 0.16)
+            theme.state_tint(c.thumb, self.state, 0.0, 0.16)
         };
         let thumb_border = Border::new(
             c.text.with_alpha(THUMB_BORDER_ALPHA * alpha_mul),
@@ -743,6 +743,15 @@ mod tests {
         assert_eq!([tw, th], [TOOLBAR_SLIDER_PAINT.thumb[1], TOOLBAR_SLIDER_PAINT.thumb[0]]);
         assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Squircle, .. }
             if [rect.width, rect.height] == [tw, th] && radii.clamped(tw, th) == Radii::uniform(th * 0.5))));
+        let (_, hovered) = capture([400.0, 400.0], |ctx| {
+            BrushWedgeSlider {
+                binding: ToolbarNumericBinding::BrushSize, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", title: "Size",
+                bookmarks: &marks, thumb_transform: TransformId::ROOT, state: Interaction::HOVER, cap_state: Interaction::default(),
+            }
+            .paint(ctx, &theme)
+        });
+        assert!(hovered.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, fill, .. } if [rect.width, rect.height] == [tw, th] && fill == theme.palette.thumb.0)),
+            "GTK's brush track thumb keeps its fill under the pointer");
 
         let (_, op_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
