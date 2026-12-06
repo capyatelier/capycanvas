@@ -59,15 +59,18 @@ fn modifier(view: &PreferencesView) -> Option<&ModifierKeyEditor> { view.modifie
 
 fn details(view: &PreferencesView) -> bool { shown(view) && view.keymap.details }
 
+fn modifier_capture(view: &PreferencesView) -> Option<&ShortcutCapture> { view.capture.as_ref().filter(|capture| shown(view) && capture.id == MODIFIER_CAPTURE) }
+
 pub(super) fn title(view: &PreferencesView) -> Option<&str> {
     picker(view).map(|picker| picker.title.as_str()).or_else(|| editor(view).map(|editor| editor.label.as_str()))
-        .or_else(|| details(view).then_some(view.keymap.title.as_str()))
+        .or_else(|| details(view).then_some(view.keymap.title.as_str())).or_else(|| modifier_capture(view).map(|capture| capture.label.as_str()))
 }
 
 pub(super) fn back(view: &PreferencesView) -> Option<PreferenceAction> {
     if picker(view).is_some() { Some(PreferenceAction::CloseActionPicker) }
     else if editor(view).is_some() { Some(PreferenceAction::CloseShortcutEditor) }
-    else if details(view) { Some(PreferenceAction::KeymapDetails { open: false }) } else { None }
+    else if details(view) { Some(PreferenceAction::KeymapDetails { open: false }) }
+    else if modifier_capture(view).is_some() { Some(PreferenceAction::CancelShortcut) } else { None }
 }
 
 pub(super) fn field_values(view: &PreferencesView) -> Option<(D, FormValue<'_>)> {
@@ -112,6 +115,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             [(&copy.import_menu, PreferenceAction::ChooseKeymapFile), (&copy.export_menu, PreferenceAction::ExportKeymap),
                 (&copy.differences, PreferenceAction::KeymapDetails { open: true }), (&copy.reset_all, PreferenceAction::ResetAllShortcuts)]
                 .into_iter().map(|(label, action)| ContextMenuItem::command(label.to_string(), preference(action))).collect()] })),
+        (D::ShortcutSheetClose, _) => back(view).map(|close| Activation::Action(preference(close))),
         (D::KeymapLink(index), _) => Some(Activation::Effect(ctk::Effect::OpenUri(view.keymap.links.get(usize::from(index))?.url.clone()))),
         (D::ShortcutKeymap, _) => Some(menu(&copy.keymap, view.keymap.presets.iter().map(|p| (p.id.clone(), p.title.clone())), &view.keymap.selected,
             |id| PreferenceAction::SelectKeymap { id })),
@@ -186,14 +190,35 @@ pub(super) fn search_key(item: D, key: &ctk::KeyPress, platform: Platform) -> Op
 }
 
 pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Option<Form<'a, D>> {
-    if let Some(picker) = picker(view) { return Some(picker_form(view, picker, fields)); }
     if let Some(editor) = pen(view) { return Some(pen_form(view, editor)); }
     if !shown(view) { return None; }
-    if details(view) { return Some(details_form(view)); }
     if let Some(editor) = modifier(view) { return Some(modifier_form(view, editor)); }
-    Some(match editor(view) {
-        Some(editor) => editor_form(view, editor),
-        None => page_form(view, fields),
+    Some(page_form(view, fields))
+}
+
+pub(super) fn sheet<'a>(
+    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+) -> Option<PageDialog<'a, D, PropertyTarget>> {
+    let (intent, form) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker, fields)) }
+        else if let Some(editor) = editor(view) { (editor.dialog, editor_form(view, editor)) }
+        else if details(view) { (view.keymap.dialog, details_form(view)) }
+        else {
+            let capture = modifier_capture(view)?;
+            let mut blocks = vec![FormBlock::Note(&view.shortcut_copy.press_hold_key)];
+            capture_blocks(view, capture, &mut blocks);
+            (view.dialog, Form { blocks })
+        };
+    let title = title(view)?;
+    let close = PageButton { item: FormPart { item: D::ShortcutSheetClose, target: FormTarget::Activate }, label: &view.close_label, icon: None,
+        kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };
+    let layer = page_dialog_node(1);
+    Some(PageDialog {
+        name: title, title, intent, natural: layer_ui::TOOL_PICKER_DIALOG_SIZE, presentation,
+        start: None, end: Some(close), footer: Default::default(), height: Default::default(), side: None,
+        form, style: FormStyle::Preferences,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        page: ctk::DialogPage { key: ctk::hash_key(("shortcut-sheet", title)), direction: std::cmp::Ordering::Equal,
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })
 }
 
@@ -229,10 +254,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
     } else if page.category.as_deref() == Some(MODIFIER_SECTION) {
         blocks.push(FormBlock::Note(&copy.hold_key_help));
         blocks.extend(modifier_list(view));
-        match view.capture.as_ref().filter(|capture| capture.id == MODIFIER_CAPTURE) {
-            Some(capture) => capture_blocks(view, capture, &mut blocks),
-            None => blocks.push(row(D::AddModifier, "", FormControl::Action(&copy.add_modifier))),
-        }
+        blocks.push(row(D::AddModifier, "", FormControl::Action(&copy.add_modifier)));
     } else if page.category.is_some() || page.filtering {
         if page.filtering && visible_modifiers(view).next().is_some() {
             blocks.extend(page.categories.iter().find(|c| c.id == MODIFIER_SECTION).map(|c| FormBlock::Heading(&c.label)));
@@ -447,8 +469,8 @@ mod tests {
         assert!(m.host.active_menu_popup().is_none());
         m.sync([preference(PreferenceAction::KeymapDetails { open: true })]);
         assert!(m.hit(D::KeymapDifferences, FormTarget::Option(0)).is_some(), "the keymap differences sheet lists its rows");
-        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
-        assert_eq!(back, [preference(PreferenceAction::KeymapDetails { open: false })]);
+        let back = m.click(D::ShortcutSheetClose, FormTarget::Activate);
+        assert_eq!(back, [preference(PreferenceAction::KeymapDetails { open: false })], "SE-1: keymap details is a sheet that closes itself");
         m.sync(back);
         let category = m.click(D::ShortcutCategories, FormTarget::Option(1));
         assert!(matches!(&category[..], [UiAction::Preferences { action: PreferenceAction::ShortcutCategory { id: Some(_) } }]));
@@ -474,7 +496,10 @@ mod tests {
         assert!(matches!(&confirm[..], [UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { .. } }]));
         m.sync(confirm);
         assert_eq!(bindings(&mut m), Some((id, before + 1)), "the recorded shortcut is saved");
-        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
+        let view = m.view();
+        assert!(form(&view, &FormHost::default()).is_some_and(|page| page.blocks.iter().any(|block| matches!(block, FormBlock::Setting(_)))),
+            "SE-1: the shortcut list stays under the editor sheet");
+        let back = m.click(D::ShortcutSheetClose, FormTarget::Activate);
         assert!(matches!(&back[..], [UiAction::Preferences { action: PreferenceAction::CloseShortcutEditor }]));
     }
 
@@ -554,7 +579,7 @@ mod tests {
         assert!(matches!(&pick[..], [UiAction::Preferences { action: PreferenceAction::OpenPenButtonPicker { trigger: t, .. } }] if *t == trigger));
         m.sync(pick);
         assert!(m.view().shortcut_page.picker.is_some(), "the pen button picker opens on the Input page");
-        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
+        let back = m.click(D::ShortcutSheetClose, FormTarget::Activate);
         assert_eq!(back, [preference(PreferenceAction::CloseActionPicker)]);
     }
 
@@ -593,6 +618,12 @@ mod tests {
         assert_eq!(add, [preference(PreferenceAction::AddModifierKey)]);
         m.sync(add);
         assert!(m.hit(D::CancelCapture, FormTarget::Activate).is_some(), "the recorder shows");
+        let view = m.view();
+        let capture = view.capture.as_ref().unwrap();
+        assert_eq!(title(&view), Some(capture.label.as_str()), "SE-10: the modifier capture is its own sheet titled by the key");
+        assert!(!form(&view, &FormHost::default()).unwrap().blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::CaptureShortcut, .. }))),
+            "the recorder is not inline on the modifier page");
+        assert_eq!(m.click(D::ShortcutSheetClose, FormTarget::Activate), [preference(PreferenceAction::CancelShortcut)]);
     }
 
     #[test]
@@ -672,8 +703,8 @@ mod tests {
         let add = m.click(D::AddModifier, FormTarget::Activate);
         m.sync(add);
         assert!(m.view().capture.is_some());
-        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
-        m.sync(back);
+        let back = m.view().navigation.back.clone().expect("the category page goes back");
+        m.sync([preference(back)]);
         assert!(m.view().capture.is_none(), "keys no longer go to a hidden recorder");
     }
 
@@ -721,6 +752,8 @@ mod tests {
         assert!(matches!(form.blocks.get(1), Some(FormBlock::Caption { id: D::ResetShortcut, .. })), "Reset sits beside the caption as GTK's header icon");
         assert!(!form.blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::ResetShortcut, .. }))));
         assert_eq!(m.click(D::ResetShortcut, FormTarget::Reset), [preference(PreferenceAction::ResetShortcut { id: id.clone() })]);
+        assert_eq!(super::super::OpenDialog::Preferences(&m.view()).escape(false, None), Some(preference(PreferenceAction::CloseShortcutEditor)),
+            "SE-1: Escape closes the editor sheet before Preferences");
         let begin = m.click(D::AddShortcut, FormTarget::Activate);
         m.sync(begin);
         let view = m.view();

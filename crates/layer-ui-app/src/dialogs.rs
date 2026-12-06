@@ -41,7 +41,7 @@ pub enum DialogItem {
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifier(u16),
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
-    KeymapLink(u8), ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
+    KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -167,8 +167,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => 2,
                 Some(_) => 1,
             },
-            Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
-                view.page_requested).subpage) + u8::from(shortcuts::back(view).is_some()),
+            Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
@@ -279,7 +278,8 @@ impl<'a> OpenDialog<'a> {
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
         };
         let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
-        let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
+        let sheet = matches!(self, Self::Preferences(view) if shortcuts::back(view).is_some());
+        let escape = layer_ui::dialog_escape(self.subpage(single_pane) || sheet, search.is_some(), search.is_some_and(|text| !text.is_empty()));
         match (self, escape) {
             (Self::NewDrawing(_), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
             (Self::NewDrawing(_), _) => Some(new_drawing(NewDrawingAction::Back)),
@@ -652,11 +652,10 @@ impl<'a> OpenDialog<'a> {
                 let navigation = Form { blocks: search.into_iter().chain([pages]).collect() };
                 let subpage = self.subpage(single_pane);
                 let page_title = view.pages.iter().find(|page| page.id == view.page).map_or(view.title.as_str(), |page| page.title.as_str());
-                let title = match shortcuts::title(view) {
-                    Some(title) => title,
-                    None if subpage => view.navigation.title.as_deref().unwrap_or(page_title),
-                    None if single_pane => &view.title,
-                    None => page_title,
+                let title = match () {
+                    _ if subpage => view.navigation.title.as_deref().unwrap_or(page_title),
+                    _ if single_pane => &view.title,
+                    _ => page_title,
                 };
                 let (side, form) = if single_pane && !subpage {
                     (None, navigation)
@@ -779,7 +778,8 @@ impl<'a> OpenDialog<'a> {
         let prompt = match self {
             Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar),
             Self::Export(export) => export_preset_prompt(export, fields, presentation, pool, shows_scrollbar),
-            Self::Preferences(view) => shortcuts::import_prompt(view, fields, presentation, pool, shows_scrollbar),
+            Self::Preferences(view) => shortcuts::sheet(view, fields, presentation, pool, shows_scrollbar)
+                .or_else(|| shortcuts::import_prompt(view, fields, presentation, pool, shows_scrollbar)),
             _ => None,
         };
         self.page(fields, labels, presentation, pool, shows_scrollbar).into_iter().chain(prompt).collect()
