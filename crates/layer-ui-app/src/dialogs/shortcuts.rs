@@ -443,7 +443,7 @@ mod tests {
 
     #[test]
     fn a_category_press_released_after_moving_away_activates_nothing() {
-        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
+        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0, viewport: [1400.0, 900.0] };
         m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
         let row = m.hit(D::ShortcutCategories, FormTarget::Option(1)).unwrap();
         let center = [row.x + row.width * 0.5, row.y + row.height * 0.5];
