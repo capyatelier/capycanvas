@@ -183,6 +183,13 @@ mod tests {
         view.subtools = (1..=80).map(make_brush).collect();
         let mounted = ToolSetMounted::new(Rect::new(10., 20., 242., 180.), Panel::Brushes,
             view.presentation(Panel::Brushes, false), &layer_ui_kit::CAPY_METRICS, |_, _| 80.);
+        assert_eq!(mounted.viewport, Some(Rect::new(10., 20., 242., 180.)), "the list scrolls under the whole body like GTK's scrolled window");
+        let mut top = Vec::new();
+        mounted.visit(0., false, &layer_ui_kit::CAPY_METRICS, |part| {
+            if let ToolSetPart::Choice(choice) = part && !choice.group() && choice.visible { top.push(choice.rect.unwrap()); }
+        });
+        assert_eq!([top[0].x, top[0].width], [18., 226.]);
+        assert!(top.iter().any(|r| r.max_y() > 192. && r.y < 200.), "a row peeks into the bottom padding");
         let mut rows = Vec::new();
         mounted.visit(400., true, &layer_ui_kit::CAPY_METRICS, |part| {
             if let ToolSetPart::Choice(choice) = part && !choice.group() {

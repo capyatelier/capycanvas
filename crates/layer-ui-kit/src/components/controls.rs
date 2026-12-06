@@ -979,6 +979,7 @@ impl ToolSetLayout {
 pub struct ToolSetMounted<'a> {
     pres: ToolSetPresentation<'a>,
     pub viewport: Option<Rect>,
+    content: Rect,
     layout: Option<ToolSetLayout>,
     pub exposes: bool,
 }
@@ -1026,14 +1027,15 @@ impl ToolSetChoice<'_> {
 }
 impl<'a> ToolSetMounted<'a> {
     pub fn new(body: Rect, panel: Panel, pres: ToolSetPresentation<'a>, m: &CapyMetrics, measure: impl FnMut(&str, TypeStyle) -> f32) -> Self {
-        let viewport = (body.width >= bm::MIN_BODY_SIZE && body.height >= bm::MIN_BODY_SIZE).then(|| {
-            let inset = Span::inset(m.spacing.panel_inset, bm::MIN_VIEWPORT_SIZE);
-            place(body, inset, inset)
-        });
-        let layout = viewport.map(|r| ToolSetLayout::compute(&pres, r.width, Some(r.height), m, measure));
-        Self { pres, viewport, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
+        let viewport = (body.width >= bm::MIN_BODY_SIZE && body.height >= bm::MIN_BODY_SIZE).then_some(body);
+        let inset = Span::inset(m.spacing.panel_inset, bm::MIN_VIEWPORT_SIZE);
+        let content = place(body, inset, inset);
+        let layout = viewport.map(|_| ToolSetLayout::compute(&pres, content.width, Some(content.height), m, measure));
+        Self { pres, viewport, content, layout, exposes: matches!(panel, Panel::Brushes | Panel::Tools) }
     }
-    pub fn content_height(&self) -> f32 { self.layout.as_ref().map_or(0., ToolSetLayout::content_height) }
+    pub fn content_height(&self) -> f32 {
+        self.layout.as_ref().zip(self.viewport).map_or(0., |(l, vp)| l.content_height() + vp.height - self.content.height)
+    }
     pub fn list_node(&self, loc: &Localizer) -> accesskit::Node {
         ctk::a11y::labeled_node(accesskit::Role::List, "", loc.text(layer_ui::MessageId::WORKSPACE_PANEL_BRUSHES).as_ref(), self.viewport)
     }
@@ -1044,16 +1046,17 @@ impl<'a> ToolSetMounted<'a> {
             let list = geometry.map(|(l, _)| ctk::VirtualList::new(l.sub_count, l.sub_stride, l.sub_row_h));
             let visible = geometry.map_or(0..0, |(l, vp)| if group {
                 0..if l.col_widths.is_empty() { 0 } else { items.len() }
-            } else { list.unwrap().rows(l.groups_h - scroll_y, vp.height) });
-            if !group && let Some((l, vp)) = geometry && l.has_divider {
-                visit(ToolSetPart::Divider(l.divider_rect(vp, m)));
+            } else { list.unwrap().rows(l.groups_h + self.content.y - vp.y - scroll_y, vp.height) });
+            if !group && let Some((l, _)) = geometry && l.has_divider {
+                visit(ToolSetPart::Divider(l.divider_rect(self.content, m)));
             }
             let limit = if group { 128 } else { 512 };
             let count = if self.exposes && declares { items.len().min(limit) } else { 0 };
             for index in (0..count).chain(visible.start.max(count)..visible.end) {
-                let rect = geometry.and_then(|(l, vp)| if group {
-                    (!l.col_widths.is_empty()).then(|| l.group_cell_rect(vp, index))
-                } else { Some(list.unwrap().row(vp.width, index).translate(vp.x, vp.y + l.groups_h)) });
+                let content = self.content;
+                let rect = geometry.and_then(|(l, _)| if group {
+                    (!l.col_widths.is_empty()).then(|| l.group_cell_rect(content, index))
+                } else { Some(list.unwrap().row(content.width, index).translate(content.x, content.y + l.groups_h)) });
                 let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.y - scroll_y, r.height, self.viewport.unwrap()));
                 if !paint && index >= count { continue; }
                 visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
