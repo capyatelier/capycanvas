@@ -1084,9 +1084,9 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Device { Mouse, Touch, Pen }
     #[derive(Clone, Copy, Debug)]
-    enum Gesture { Tap, Hold, Nudge, Drag, DragOut, EdgeOut, Secondary, Pair(Spot) }
+    enum Gesture { Tap, DoubleTap, Hold, Nudge, Drag, DragOut, EdgeOut, Secondary, Pair(Spot) }
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Outcome { Taps, Picks, Moves, LiftsByRim, Resizes, Menu, PalettesMenu, Steps(i32), Nothing, Other }
+    enum Outcome { Taps, Picks, Adjusts, Resets, Moves, LiftsByRim, Resizes, Menu, PalettesMenu, Steps(i32), Nothing, Other }
     type Spot = fn([f32; 2], &layer_ui::BubbleView, &WorkspaceHost) -> [f32; 2];
     type Row = (Device, Gesture, Spot, Outcome);
     const VIEW: [f32; 2] = [1600., 1000.];
@@ -1136,6 +1136,10 @@ mod tests {
         };
         match gesture {
             Gesture::Secondary => actions.extend(host.secondary_click(at, now).into_ui_actions()),
+            Gesture::DoubleTap => for start in [now, now + 150_000_000] {
+                actions.extend(send(&mut host, 1, ContactPhase::Down, at, start));
+                actions.extend(send(&mut host, 1, ContactPhase::Up, at, start + 40_000_000));
+            },
             Gesture::Hold => {
                 actions.extend(send(&mut host, 1, ContactPhase::Down, at, now));
                 let due = host.next_timer_ns().expect("a resting contact arms the hold");
@@ -1189,6 +1193,12 @@ mod tests {
         }
         if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
         if tap && still && wheel.is_empty() { return Outcome::Taps; }
+        let ring: Vec<_> = actions.iter().filter_map(|a| match a {
+            UiAction::Bubble { action: BubbleAction::Ring { id: r, phase, .. } } if *r == id => Some(*phase), _ => None,
+        }).collect();
+        let reset = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::ResetRing { id: r, .. } } if *r == id));
+        if reset && still && !tap { return Outcome::Resets; }
+        if ended(&ring) && ring.contains(&ContactPhase::Move) && still && !tap { return Outcome::Adjusts; }
         if picked && wheel.last() == Some(&ContactPhase::Up) && still { return Outcome::Picks; }
         if menu.is_none() && !actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })) { return Outcome::Nothing; }
         Outcome::Other
@@ -1247,6 +1257,9 @@ mod tests {
         let grab = |_: &mut UiSession<StubRenderer>| BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
         let mut rows = face_rows(FACE, Outcome::Taps);
         rows.push((Device::Touch, Gesture::Pair(RING), FACE, Outcome::Moves));
+        for device in [Device::Mouse, Device::Touch, Device::Pen] {
+            rows.extend([(device, Gesture::Drag, RING, Outcome::Adjusts), (device, Gesture::DoubleTap, RING, Outcome::Resets)]);
+        }
         check_rows(grab, layer_ui::BubbleKind::Brush, &rows);
     }
 
@@ -1261,6 +1274,9 @@ mod tests {
         let control = ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush };
         let mut rows = face_rows(FACE, Outcome::Taps);
         rows.push((Device::Touch, Gesture::Pair(RING), FACE, Outcome::Moves));
+        for device in [Device::Mouse, Device::Touch, Device::Pen] {
+            rows.extend([(device, Gesture::Drag, RING, Outcome::Adjusts), (device, Gesture::DoubleTap, RING, Outcome::Resets)]);
+        }
         check_rows(control_grab(control), layer_ui::BubbleKind::Dial, &rows);
     }
 
@@ -1303,7 +1319,7 @@ mod tests {
         for device in [Mouse, Touch, Pen] {
             rows.extend([
                 (device, Tap, wheel, Outcome::Picks), (device, Nudge, wheel, Outcome::Picks), (device, Drag, wheel, Outcome::Picks),
-                (device, DragOut, wheel, Outcome::LiftsByRim), (device, Drag, plate, Outcome::Moves),
+                (device, DragOut, wheel, Outcome::LiftsByRim), (device, Drag, plate, Outcome::Moves), (device, Tap, plate, Outcome::Taps),
             ]);
             if device != Mouse { rows.push((device, Hold, wheel, Outcome::Menu)); }
         }
