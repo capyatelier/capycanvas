@@ -2515,6 +2515,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-web-gpu"
+version = "1.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "ctk-runtime",
+ "ctk-web",
+ "js-sys",
+ "layer-canvas-host",
+ "layer-color",
+ "layer-core",
+ "layer-engine",
+ "layer-host",
+ "layer-render-wgpu",
+ "layer-ui",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "layer-web-link"
 version = "1.1.0"
 dependencies = [

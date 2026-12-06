@@ -1,0 +1,153 @@
+use layer_canvas_host::display_color::ViewColor;
+use layer_canvas_host::frame_clock::FrameClock;
+use layer_canvas_host::pacing::FrameFeedback;
+use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
+use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use layer_color::screen::ScreenColor;
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub fn platform() -> CanvasPlatform {
+    CanvasPlatform {
+        instance_descriptor: || {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = wgpu::Backends::BROWSER_WEBGPU;
+            descriptor
+        },
+        hdr_color_space: (wgpu::SurfaceColorSpaces::EXTENDED_SRGB, wgpu::SurfaceColorSpace::ExtendedSrgb),
+        presentation_refusal: |_| None,
+        configure_surface: |config, caps| {
+            config.alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                caps.alpha_modes[0]
+            };
+            config.present_mode = wgpu::PresentMode::Fifo;
+        },
+        swap_chain_addresses: |_| Vec::new(),
+        monotonic_ns: ctk_web::now_ns,
+        thread_cpu_ms: || 0.,
+        frames_in_flight: 2,
+        release_after_gpu: false,
+        ink: InkPresentation::Retained,
+    }
+}
+
+pub struct WebCanvasParent {
+    canvas: web_sys::HtmlCanvasElement,
+}
+
+impl WebCanvasParent {
+    pub fn new(canvas: web_sys::HtmlCanvasElement) -> Self {
+        Self { canvas }
+    }
+}
+
+impl CanvasParent for WebCanvasParent {
+    fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+        static NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+        let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+        self.canvas.set_attribute("data-raw-handle", &handle.to_string()).map_err(|error| format!("{error:?}"))?;
+        Ok(Box::new(WebCanvasSurface {
+            handle,
+            clock,
+            last_geometry: None,
+            initial_commit_requested: false.into(),
+            initial_applied: false,
+            pending_launch: RefCell::default(),
+        }))
+    }
+}
+
+struct WebCanvasSurface {
+    handle: u32,
+    clock: Arc<FrameClock>,
+    last_geometry: Option<Geometry>,
+    initial_commit_requested: std::cell::Cell<bool>,
+    initial_applied: bool,
+    pending_launch: RefCell<Vec<Arc<LaunchCompletion>>>,
+}
+
+impl CanvasSurface for WebCanvasSurface {
+    fn compositor_gpu(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn target(&self) -> wgpu::SurfaceTargetUnsafe {
+        wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Web(wgpu::rwh::WebDisplayHandle::new())),
+            raw_window_handle: wgpu::rwh::RawWindowHandle::Web(wgpu::rwh::WebWindowHandle::new(self.handle)),
+        }
+    }
+
+    fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
+        Ok(None)
+    }
+
+    fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    fn describe_sdr(&mut self) -> Result<ViewColor, String> {
+        Ok(ViewColor::Srgb)
+    }
+
+    fn dispatch(&mut self) -> Result<(), String> {
+        if self.initial_commit_requested.take() {
+            self.initial_applied = true;
+        }
+        for completion in self.pending_launch.take() {
+            completion.parent_committed();
+        }
+        Ok(())
+    }
+
+    fn take_initial_commit(&mut self) -> bool {
+        std::mem::take(&mut self.initial_applied)
+    }
+
+    fn synchronize(&mut self, _synchronized: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn screen_color(&self) -> (u64, ScreenColor) {
+        (1, ScreenColor::Unreported)
+    }
+
+    fn feedback_pending(&self) -> bool {
+        false
+    }
+
+    fn watching_display(&self) -> bool {
+        false
+    }
+
+    fn observe_draw_work(&self, elapsed_ns: u64) {
+        self.clock.observe_draw_work(elapsed_ns);
+    }
+
+    fn set_clock(&mut self, clock: Arc<FrameClock>) {
+        self.clock = clock;
+    }
+
+    fn has_viewport(&self) -> bool {
+        false
+    }
+
+    fn geometry(&mut self, geometry: Geometry) -> bool {
+        self.last_geometry.replace(geometry) != Some(geometry)
+    }
+
+    fn initial_commit(&self) {
+        self.initial_commit_requested.set(true);
+    }
+
+    fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
+        self.pending_launch.borrow_mut().push(completion);
+    }
+
+    fn feedback(&mut self, _id: u64, _frame: FrameFeedback) {}
+
+    fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: OutputScale) {}
+}

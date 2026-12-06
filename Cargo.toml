@@ -34,6 +34,7 @@ members = [
     "apps/layer-linux-gpu",
     "apps/layer-web",
     "apps/layer-web/link",
+    "apps/layer-web-gpu",
     "apps/layer-android/native",
     "apps/layer-android/native/link",
     "apps/layer-android-gpu",
