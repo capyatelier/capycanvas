@@ -1,0 +1,279 @@
+use ctk_runtime::services::{AppData, DataKinds, FileChooserMode, FileChooserRequest, SystemSettings};
+
+const CUSTOM_TYPES_ALSO_OFFERED_AS: &str = "application/octet-stream";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ChooserIntent {
+    pub(crate) save: bool,
+    pub(crate) multiple: bool,
+    pub(crate) name: String,
+    pub(crate) mime_types: Vec<&'static str>,
+    pub(crate) initial_uri: Option<String>,
+}
+
+pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
+    let extensions = request.filters.iter().flat_map(|filter| filter.extensions.iter().copied());
+    let mut mime_types = Vec::new();
+    for mime in extensions.map(mime_type) {
+        let offered: &[&'static str] = if mime.starts_with("application/vnd.") { &[mime, CUSTOM_TYPES_ALSO_OFFERED_AS] } else { &[mime] };
+        for mime in offered {
+            if !mime_types.contains(mime) { mime_types.push(*mime); }
+        }
+    }
+    let (save, multiple, name) = match &request.mode {
+        FileChooserMode::Open { multiple } => (false, *multiple, String::new()),
+        FileChooserMode::Save { name } => (true, false, name.clone()),
+    };
+    if save { mime_types.truncate(1); }
+    if mime_types.is_empty() { mime_types.push(if save { CUSTOM_TYPES_ALSO_OFFERED_AS } else { "*/*" }); }
+    let initial_uri = request.folder.as_ref().map(|folder| folder.uri()).filter(|uri| uri.starts_with("content://")).map(str::to_owned);
+    ChooserIntent { save, multiple, name, mime_types, initial_uri }
+}
+
+pub(crate) fn mime_type(extension: &str) -> &'static str {
+    match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "tif" | "tiff" => "image/tiff",
+        "heic" | "heif" => "image/heif",
+        "avif" => "image/avif",
+        "jxl" => "image/jxl",
+        "psd" => "image/vnd.adobe.photoshop",
+        "ora" => "image/openraster",
+        "icc" | "icm" => "application/vnd.iccprofile",
+        "json" => "application/json",
+        "txt" => "text/plain",
+        _ => CUSTOM_TYPES_ALSO_OFFERED_AS,
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClipEntry {
+    pub(crate) mime: String,
+    pub(crate) text: Option<String>,
+    pub(crate) uri: Option<String>,
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClipContents {
+    pub(crate) app: Option<(String, Vec<u8>)>,
+    pub(crate) entries: Vec<ClipEntry>,
+}
+
+pub(crate) const CLIP_FIELDS: usize = 4;
+
+pub(crate) fn clip_contents(fields: &[Option<String>]) -> ClipContents {
+    let [app_type, app_hex, items @ ..] = fields else { return ClipContents::default() };
+    let app = app_type.clone().filter(|kind| !kind.is_empty()).zip(app_hex.as_deref().and_then(from_hex));
+    let entries = items.as_chunks::<CLIP_FIELDS>().0.iter().map(|[mime, text, uri, name]| ClipEntry {
+        mime: mime.clone().unwrap_or_default(),
+        text: text.clone(),
+        uri: uri.clone(),
+        name: name.clone().unwrap_or_default(),
+    }).collect();
+    ClipContents { app, entries }
+}
+
+pub(crate) fn clip_kinds<S: AsRef<str>>(mime_types: &[S], app: bool) -> DataKinds {
+    mime_types.iter().map(|mime| mime_kind(mime.as_ref())).fold(if app { DataKinds::APP } else { DataKinds::empty() }, |kinds, kind| kinds | kind)
+}
+
+fn mime_kind(mime: &str) -> DataKinds {
+    match mime {
+        "image/png" => DataKinds::PNG,
+        mime if mime.starts_with("text/") && mime != "text/uri-list" => DataKinds::TEXT,
+        _ => DataKinds::FILES,
+    }
+}
+
+pub(crate) struct ClipPlan {
+    pub(crate) text: Option<String>,
+    pub(crate) png_uri: Option<String>,
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) app: Option<AppData>,
+}
+
+pub(crate) fn plan_clip_read(contents: ClipContents, accept: DataKinds, known_app: Option<&'static str>) -> ClipPlan {
+    let mut plan = ClipPlan { text: None, png_uri: None, files: Vec::new(), app: None };
+    plan.app = contents.app.and_then(|(kind, bytes)| known_app.filter(|known| *known == kind).map(|media_type| AppData { media_type, bytes: bytes.into() }))
+        .filter(|_| accept.contains(DataKinds::APP));
+    for entry in contents.entries {
+        let kind = mime_kind(&entry.mime);
+        match (entry.text, entry.uri) {
+            (Some(text), None) if accept.contains(DataKinds::TEXT) => { plan.text.get_or_insert(text); }
+            (_, Some(uri)) if kind == DataKinds::PNG && accept.contains(DataKinds::PNG) && plan.png_uri.is_none() => plan.png_uri = Some(uri),
+            (_, Some(uri)) if accept.contains(DataKinds::FILES) && kind != DataKinds::TEXT => plan.files.push((uri, entry.name)),
+            _ => {}
+        }
+    }
+    plan
+}
+
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    text.len().is_multiple_of(2).then_some(())?;
+    (0..text.len()).step_by(2).map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok()).collect()
+}
+
+pub(crate) fn with_languages(current: &SystemSettings, languages: Vec<String>) -> SystemSettings {
+    SystemSettings { languages, ..current.clone() }
+}
+
+#[cfg(target_os = "android")]
+pub(crate) use platform::AndroidServices;
+
+#[cfg(target_os = "android")]
+mod platform {
+    use crate::host::Host;
+    use ctk_runtime::services::{
+        ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
+        ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
+    };
+    use std::io::Read;
+    use std::sync::Mutex;
+
+    pub(crate) struct AndroidServices {
+        host: &'static Host,
+        app: Mutex<Option<&'static str>>,
+        settings: SystemSettingsSource,
+    }
+
+    impl AndroidServices {
+        pub(crate) fn new(host: &'static Host) -> Self {
+            let settings = SystemSettingsSource::new(SystemSettings { languages: host.languages(), ..SystemSettings::default() });
+            Self { host, app: Mutex::default(), settings }
+        }
+
+        pub(crate) fn locales_changed(&self) {
+            self.settings.publish(super::with_languages(&self.settings.current(), self.host.languages()));
+        }
+
+        fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
+    }
+
+    fn read_payload(host: &'static Host, accept: DataKinds, known_app: Option<&'static str>) -> Result<Option<DataPayload>, ServiceError> {
+        let plan = super::plan_clip_read(host.clipboard_contents(), accept, known_app);
+        let png = match plan.png_uri {
+            Some(uri) => {
+                let mut bytes = Vec::new();
+                host.open_content(&uri, "r").and_then(|mut file| file.read_to_end(&mut bytes)).map_err(|error| ServiceError::Failed(error.to_string()))?;
+                Some(bytes.into())
+            }
+            None => None,
+        };
+        let files = plan.files.into_iter().map(|(uri, name)| crate::host::content_file(uri, name)).collect();
+        Ok(DataPayload { text: plan.text, png, files, app: plan.app }.accepted(accept))
+    }
+
+    impl PlatformServices for AndroidServices {
+        fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+            self.host.choose_files(super::chooser_intent(&request), done);
+            Pending::done()
+        }
+
+        fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
+            match source {
+                ClipboardSource::Clipboard => {
+                    let (app, mime_types) = self.host.clipboard_types();
+                    super::clip_kinds(&mime_types, app.is_some_and(|app| Some(app.as_str()) == self.app_type()))
+                }
+                ClipboardSource::Primary => DataKinds::empty(),
+            }
+        }
+
+        fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+            let (host, known_app) = (self.host, self.app_type());
+            match source {
+                ClipboardSource::Clipboard => complete_on_worker(done, move || read_payload(host, accept, known_app)),
+                ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+            }
+            Pending::done()
+        }
+
+        fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+            if let Some(app) = &payload.app { *self.app.lock().unwrap() = Some(app.media_type); }
+            let host = self.host;
+            match source {
+                ClipboardSource::Clipboard => complete_on_worker(done, move || host.write_clipboard(&payload).map_err(ServiceError::Failed)),
+                ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+            }
+        }
+
+        fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk_runtime::services::{FileFilter, FileHandle};
+    use std::sync::Arc;
+
+    fn request(mode: FileChooserMode, extensions: Vec<&'static str>, folder: Option<FileHandle>) -> FileChooserRequest {
+        FileChooserRequest { mode, title: Arc::from("Open"), accept_label: Arc::from("Open"),
+            filters: vec![FileFilter { name: Arc::from("Drawings"), extensions }], folder }
+    }
+
+    #[test]
+    fn mob_1_a_chooser_request_becomes_a_storage_access_intent() {
+        let open = chooser_intent(&request(FileChooserMode::Open { multiple: true }, vec!["capy", "png", "JPG", "jpeg", "icc"], None));
+        assert_eq!(open, ChooserIntent { save: false, multiple: true, name: String::new(),
+            mime_types: vec!["application/octet-stream", "image/png", "image/jpeg", "application/vnd.iccprofile"], initial_uri: None });
+        let folder = FileHandle::new(TestFile("content://com.android.externalstorage.documents/tree/primary%3APictures"));
+        let save = chooser_intent(&request(FileChooserMode::Save { name: "Sketch.png".into() }, vec!["png"], Some(folder)));
+        assert_eq!(save, ChooserIntent { save: true, multiple: false, name: "Sketch.png".into(), mime_types: vec!["image/png"],
+            initial_uri: Some("content://com.android.externalstorage.documents/tree/primary%3APictures".into()) });
+        let remembered = chooser_intent(&request(FileChooserMode::Open { multiple: false }, vec![], Some(FileHandle::local("/sdcard/Pictures"))));
+        assert_eq!((remembered.mime_types, remembered.initial_uri), (vec!["*/*"], None), "a file path is not a storage access location");
+        assert_eq!(chooser_intent(&request(FileChooserMode::Save { name: "a.capystrokes".into() }, vec!["capystrokes"], None)).mime_types,
+            ["application/octet-stream"]);
+    }
+
+    #[test]
+    fn mob_1_clipboard_fields_become_the_accepted_payload_and_only_this_app_s_payload_is_trusted() {
+        let field = |text: &str| Some(text.to_owned());
+        let fields = [field("application/x-capy-clip"), field(&to_hex(b"nonce-7")),
+            field("image/png"), None, field("content://art.capycanvas.gpu.ctkclipboard/7.png"), field("7.png"),
+            field("text/plain"), field("caption"), None, None,
+            field("image/jpeg"), None, field("content://media/external/images/9"), field("photo.jpg")];
+        let contents = clip_contents(&fields);
+        assert_eq!(contents.app, Some(("application/x-capy-clip".into(), b"nonce-7".to_vec())));
+        let all = DataKinds::APP | DataKinds::PNG | DataKinds::FILES | DataKinds::TEXT;
+        let plan = plan_clip_read(clip_contents(&fields), all, Some("application/x-capy-clip"));
+        assert_eq!(plan.app.map(|app| (app.media_type, app.bytes.to_vec())), Some(("application/x-capy-clip", b"nonce-7".to_vec())));
+        assert_eq!(plan.png_uri.as_deref(), Some("content://art.capycanvas.gpu.ctkclipboard/7.png"));
+        assert_eq!(plan.text.as_deref(), Some("caption"));
+        assert_eq!(plan.files, [("content://media/external/images/9".to_owned(), "photo.jpg".to_owned())]);
+        let foreign = plan_clip_read(clip_contents(&fields), all, None);
+        assert!(foreign.app.is_none(), "another app's payload type is never trusted");
+        let pictures = plan_clip_read(clip_contents(&fields), DataKinds::FILES, Some("application/x-capy-clip"));
+        assert_eq!((pictures.png_uri, pictures.text, pictures.files.len()), (None, None, 2), "a PNG is a file when PNG is not accepted");
+        assert_eq!(clip_kinds(&["text/plain", "image/png"], true), DataKinds::APP | DataKinds::TEXT | DataKinds::PNG);
+        assert_eq!(clip_kinds(&["text/uri-list"], false), DataKinds::FILES);
+        assert!(clip_contents(&[field("x"), field("zz")]).app.is_none());
+    }
+
+    #[test]
+    fn a_20_a_locale_change_replaces_only_the_languages() {
+        let current = SystemSettings { dark: Some(true), languages: vec!["en-US".into()], ..SystemSettings::default() };
+        let next = with_languages(&current, crate::locale_tags("ja-JP,en-US"));
+        assert_eq!(next, SystemSettings { dark: Some(true), languages: vec!["ja-JP".into(), "en-US".into()], ..SystemSettings::default() });
+    }
+
+    struct TestFile(&'static str);
+
+    impl ctk_runtime::services::PlatformFile for TestFile {
+        fn name(&self) -> &str { "" }
+        fn uri(&self) -> &str { self.0 }
+        fn local_path(&self) -> Option<&std::path::Path> { None }
+        fn read(&self) -> std::io::Result<Box<dyn ctk_runtime::services::ReadSeek>> { Err(std::io::ErrorKind::Unsupported.into()) }
+        fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { Err(std::io::ErrorKind::Unsupported.into()) }
+    }
+}

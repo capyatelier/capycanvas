@@ -1,10 +1,17 @@
 package art.capycanvas.ctk
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.view.InputDevice
@@ -33,6 +40,11 @@ import android.widget.FrameLayout
 object CtkShell : SurfaceHolder.Callback {
     private val layerNames = arrayOf("ctk-canvas", "ctk-ui", "ctk-menu", "ctk-tooltip")
     private const val SHOWN_LAYERS = 2
+    private const val CHOOSER_REQUEST = 0x4300
+    private const val CHOOSER_IDS = 256
+    private const val APP_TYPE = "ctk.app.type"
+    private const val APP_DATA = "ctk.app.data"
+    private const val URI_GRANTS = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
     @Volatile private var layers: Array<SurfaceControl>? = null
     private var host: SurfaceView? = null
@@ -198,16 +210,9 @@ object CtkShell : SurfaceHolder.Callback {
             val clip = event.clipData ?: return false
             val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
             val (x, y) = event.x to event.y
-            Thread({
-                val names = uris.map { uri -> displayName(activity, uri) }
-                nativeDropped(x, y, Array(uris.size) { uris[it].toString() }, names.toTypedArray())
-            }, "ctk-drop-read").start()
+            background("ctk-drop-read") { nativeDropped(x, y, uriStrings(uris), displayNames(activity, uris)) }
             return true
         }
-
-        private fun displayName(context: Context, uri: Uri): String = runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
-        }.getOrNull() ?: uri.lastPathSegment.orEmpty()
 
         private fun predictorFor(event: MotionEvent): MotionPredictor? {
             if (Build.VERSION.SDK_INT < 34 || !event.isFromSource(InputDevice.SOURCE_STYLUS)) return null
@@ -325,6 +330,102 @@ object CtkShell : SurfaceHolder.Callback {
         -1
     }
 
+    fun openIntent(activity: Activity, intent: Intent?) {
+        val uris = when (intent?.action) {
+            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty()
+            else -> emptyList()
+        }.filter { it.scheme == ContentResolver.SCHEME_CONTENT }
+        if (uris.isEmpty()) return
+        val grant = if (intent!!.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0) intent.flags and URI_GRANTS else 0
+        background("ctk-open-read") {
+            if (grant != 0) uris.forEach { runCatching { activity.contentResolver.takePersistableUriPermission(it, grant) } }
+            nativeOpened(uriStrings(uris), displayNames(activity, uris))
+        }
+    }
+
+    fun activityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        val id = requestCode - CHOOSER_REQUEST
+        if (id !in 0 until CHOOSER_IDS) return false
+        val uris = data?.takeIf { resultCode == Activity.RESULT_OK }?.let { result ->
+            result.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } } ?: listOfNotNull(result.data)
+        }
+        val grant = (data?.flags ?: 0) and URI_GRANTS
+        background("ctk-chooser-read") {
+            if (uris == null) return@background nativeChosen(id, null, null)
+            uris.forEach { runCatching { activity.contentResolver.takePersistableUriPermission(it, grant) } }
+            nativeChosen(id, uriStrings(uris), displayNames(activity, uris))
+        }
+        return true
+    }
+
+    fun configurationChanged() = nativeLocalesChanged()
+
+    @JvmStatic
+    fun chooseFiles(id: Int, save: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
+        val intent = Intent(if (save) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (save || mimeTypes.size == 1) mimeTypes.first() else "*/*"
+            if (save) putExtra(Intent.EXTRA_TITLE, name)
+            else {
+                if (mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, multiple)
+            }
+            initialUri?.let { putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(it)) }
+        }
+        activity.runOnUiThread {
+            try { activity.startActivityForResult(intent, CHOOSER_REQUEST + id) }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
+        }
+    }
+
+    private fun clipboard(): ClipboardManager? = activity?.getSystemService(ClipboardManager::class.java)
+
+    @JvmStatic
+    fun clipboardTypes(): Array<String> {
+        val description = clipboard()?.primaryClipDescription ?: return emptyArray()
+        return arrayOf(description.extras?.getString(APP_TYPE).orEmpty()) + Array(description.mimeTypeCount) { description.getMimeType(it) }
+    }
+
+    @JvmStatic
+    fun clipboardRead(): Array<String?> {
+        val activity = activity ?: return emptyArray()
+        val clip = clipboard()?.primaryClip ?: return emptyArray()
+        val extras = clip.description.extras
+        val fields = arrayListOf(extras?.getString(APP_TYPE), extras?.getString(APP_DATA))
+        for (index in 0 until clip.itemCount) {
+            val item = clip.getItemAt(index)
+            val uri = item.uri
+            if (uri == null) fields += listOf("text/plain", item.coerceToText(activity)?.toString(), null, null)
+            else fields += listOf(activity.contentResolver.getType(uri) ?: "application/octet-stream", null, uri.toString(), displayName(activity, uri))
+        }
+        return fields.toTypedArray()
+    }
+
+    @JvmStatic
+    fun clipboardWrite(text: String?, png: ByteArray?, appType: String?, appData: String?): Boolean = try {
+        val activity = activity!!
+        val label = activity.applicationInfo.loadLabel(activity.packageManager)
+        val clip = if (png != null) ClipData.newUri(activity.contentResolver, label, CtkClipboardProvider.publish(activity, png))
+            else ClipData.newPlainText(label, text!!)
+        if (appType != null) clip.description.extras = PersistableBundle().apply { putString(APP_TYPE, appType); putString(APP_DATA, appData) }
+        clipboard()!!.setPrimaryClip(clip)
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun background(name: String, body: () -> Unit) = Thread(body, name).start()
+
+    private fun uriStrings(uris: List<Uri>) = Array(uris.size) { uris[it].toString() }
+
+    private fun displayNames(context: Context, uris: List<Uri>) = Array(uris.size) { displayName(context, uris[it]) }
+
+    private fun displayName(context: Context, uri: Uri): String = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+    }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+
     @JvmStatic
     fun raiseAccessibilityEvents() {
         host?.let { view -> view.post { nativeAccessibilityRaise(view) } }
@@ -347,4 +448,7 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeIme(kind: Int, text: String, before: Int, after: Int)
     @JvmStatic private external fun nativeKey(keyCode: Int, unicode: Int, metaState: Int, down: Boolean, repeatCount: Int): Boolean
+    @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?)
+    @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
+    @JvmStatic private external fun nativeLocalesChanged()
 }

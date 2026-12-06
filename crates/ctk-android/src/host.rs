@@ -2,13 +2,16 @@ use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
 use crate::motion::MotionEvent;
-use ctk_runtime::services::{DragSession, DropPhase, FileHandle, PlatformFile, ReadSeek};
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
+use crate::services::{ChooserIntent, ClipContents};
+use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
+use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue, JValueOwned};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint};
 use jni::{JNIEnv, JavaVM};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
+use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
@@ -62,6 +65,7 @@ pub(crate) enum ShellEvent {
     Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
     Ime(ctk_runtime::ime::ImeEdit),
     Key(ctk::KeyEvent),
+    Locales,
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -76,15 +80,34 @@ struct Inbox {
     wake: Option<Arc<dyn Wake>>,
 }
 
+#[derive(Default)]
+struct Choices {
+    next: i32,
+    pending: HashMap<i32, Completion<FileChoice>>,
+}
+
 pub(crate) struct Host {
     vm: JavaVM,
     shell: GlobalRef,
     windows: [Arc<NativeWindow>; 4],
     inbox: Mutex<Inbox>,
     accessibility: Mutex<Weak<Mutex<AccessibilityState>>>,
+    choices: Mutex<Choices>,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+static OPENED: (Mutex<Vec<FileHandle>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+pub fn wait_opened_files(timeout: Duration) -> Vec<FileHandle> {
+    let (opened, arrived) = &OPENED;
+    let opened = opened.lock().unwrap();
+    let (mut opened, _) = arrived.wait_timeout_while(opened, timeout, |opened| opened.is_empty()).unwrap();
+    std::mem::take(&mut *opened)
+}
+
+pub(crate) fn content_file(uri: String, name: String) -> FileHandle {
+    FileHandle::new(ContentFile { uri, name })
+}
 
 pub(crate) fn host() -> Result<&'static Host, String> {
     HOST.get().ok_or_else(|| "The Android shell has no surfaces yet".into())
@@ -152,7 +175,7 @@ impl Host {
         self.post(ShellEvent::Drop { drag, phase: DropPhase::Drop, physical, files: Some(files) });
     }
 
-    fn open_content(&self, uri: &str, mode: &str) -> std::io::Result<std::fs::File> {
+    pub(crate) fn open_content(&self, uri: &str, mode: &str) -> std::io::Result<std::fs::File> {
         let failed = |error: jni::errors::Error| std::io::Error::other(error.to_string());
         let mut env = self.vm.attach_current_thread_permanently().map_err(failed)?;
         let (uri, mode) = (env.new_string(uri).map_err(failed)?, env.new_string(mode).map_err(failed)?);
@@ -180,19 +203,11 @@ impl Host {
     }
 
     pub(crate) fn languages(&self) -> Vec<String> {
-        let Ok(mut env) = self.vm.attach_current_thread_permanently() else { return Vec::new() };
-        let tags = env.call_static_method("android/os/LocaleList", "getDefault", "()Landroid/os/LocaleList;", &[])
-            .and_then(|list| list.l())
-            .and_then(|list| env.call_method(&list, "toLanguageTags", "()Ljava/lang/String;", &[]))
-            .and_then(|tags| tags.l())
-            .and_then(|tags| env.get_string(&JString::from(tags)).map(String::from));
-        match tags {
-            Ok(tags) => crate::locale_tags(&tags),
-            Err(_) => {
-                let _ = env.exception_clear();
-                Vec::new()
-            }
-        }
+        self.with_env(|env| {
+            let list = env.call_static_method("android/os/LocaleList", "getDefault", "()Landroid/os/LocaleList;", &[])?.l()?;
+            let tags = env.call_method(&list, "toLanguageTags", "()Ljava/lang/String;", &[])?.l()?;
+            env.get_string(&JString::from(tags)).map(|tags| crate::locale_tags(&String::from(tags)))
+        }).unwrap_or_default()
     }
 
     pub(crate) fn set_text_input(&self, editor: &EditorState) {
@@ -229,14 +244,114 @@ impl Host {
         self.call_static("finish", "()V", &[]);
     }
 
-    fn call_static(&self, name: &str, signature: &str, args: &[JValue]) {
-        let Ok(mut env) = self.vm.attach_current_thread_permanently() else { return };
+    pub(crate) fn choose_files(&self, intent: ChooserIntent, done: Completion<FileChoice>) {
+        let id = {
+            let mut choices = self.choices.lock().unwrap();
+            choices.next = choices.next.wrapping_add(1) & 0xff;
+            let id = choices.next;
+            choices.pending.insert(id, done);
+            id
+        };
+        let started = self.with_env(|env| {
+            let name = env.new_string(&intent.name)?;
+            let mime_types = string_array(env, intent.mime_types.iter().copied())?;
+            let initial = match &intent.initial_uri {
+                Some(uri) => JObject::from(env.new_string(uri)?),
+                None => JObject::null(),
+            };
+            self.call(env, "chooseFiles", "(IZZLjava/lang/String;[Ljava/lang/String;Ljava/lang/String;)V", &[
+                JValue::Int(id), JValue::Bool(intent.save.into()), JValue::Bool(intent.multiple.into()),
+                JValue::Object(&name), JValue::Object(&mime_types), JValue::Object(&initial),
+            ]).map(drop)
+        });
+        if started.is_none() {
+            self.chosen(id, Err(ServiceError::Failed("Android could not open the file picker".into())));
+        }
+    }
+
+    fn chosen(&self, id: i32, choice: Result<FileChoice, ServiceError>) {
+        let done = self.choices.lock().unwrap().pending.remove(&id);
+        if let Some(done) = done {
+            done(choice);
+        }
+    }
+
+    pub(crate) fn clipboard_types(&self) -> (Option<String>, Vec<String>) {
+        let fields = self.with_env(|env| {
+            let fields = self.call(env, "clipboardTypes", "()[Ljava/lang/String;", &[])?.l()?;
+            Ok(nullable_strings(env, &JObjectArray::from(fields)))
+        }).unwrap_or_default();
+        let mut fields = fields.into_iter();
+        (fields.next().flatten().filter(|app| !app.is_empty()), fields.flatten().collect())
+    }
+
+    pub(crate) fn clipboard_contents(&self) -> ClipContents {
+        let fields = self.with_env(|env| {
+            let fields = self.call(env, "clipboardRead", "()[Ljava/lang/String;", &[])?.l()?;
+            Ok(nullable_strings(env, &JObjectArray::from(fields)))
+        }).unwrap_or_default();
+        crate::services::clip_contents(&fields)
+    }
+
+    pub(crate) fn write_clipboard(&self, payload: &DataPayload) -> Result<(), String> {
+        let written = self.with_env(|env| {
+            let text = optional_string(env, payload.text.as_deref())?;
+            let png = match &payload.png {
+                Some(png) => JObject::from(env.byte_array_from_slice(png)?),
+                None => JObject::null(),
+            };
+            let app_type = optional_string(env, payload.app.as_ref().map(|app| app.media_type))?;
+            let app_hex = optional_string(env, payload.app.as_ref().map(|app| crate::services::to_hex(&app.bytes)).as_deref())?;
+            self.call(env, "clipboardWrite", "(Ljava/lang/String;[BLjava/lang/String;Ljava/lang/String;)Z", &[
+                JValue::Object(&text), JValue::Object(&png), JValue::Object(&app_type), JValue::Object(&app_hex),
+            ])?.z()
+        });
+        match written {
+            Some(true) => Ok(()),
+            _ => Err("Android did not accept the copy".into()),
+        }
+    }
+
+    fn call<'local>(&self, env: &mut JNIEnv<'local>, name: &str, signature: &str, args: &[JValue]) -> jni::errors::Result<JValueOwned<'local>> {
         let class: &JClass = self.shell.as_obj().into();
-        if env.call_static_method(class, name, signature, args).is_err() {
+        env.call_static_method(class, name, signature, args)
+    }
+
+    fn with_env<T>(&self, body: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> Option<T> {
+        let mut env = self.vm.attach_current_thread_permanently().ok()?;
+        let result = env.with_local_frame(16, |env| body(env));
+        if result.is_err() {
             let _ = env.exception_describe();
             let _ = env.exception_clear();
         }
+        result.ok()
     }
+
+    fn call_static(&self, name: &str, signature: &str, args: &[JValue]) {
+        self.with_env(|env| self.call(env, name, signature, args).map(drop));
+    }
+}
+
+fn string_array<'local>(env: &mut JNIEnv<'local>, items: impl ExactSizeIterator<Item = &'static str>) -> jni::errors::Result<JObjectArray<'local>> {
+    let array = env.new_object_array(items.len() as jint, "java/lang/String", JObject::null())?;
+    for (index, item) in items.enumerate() {
+        let item = env.new_string(item)?;
+        env.set_object_array_element(&array, index as jint, item)?;
+    }
+    Ok(array)
+}
+
+fn optional_string<'local>(env: &mut JNIEnv<'local>, text: Option<&str>) -> jni::errors::Result<JObject<'local>> {
+    text.map_or(Ok(JObject::null()), |text| env.new_string(text).map(JObject::from))
+}
+
+fn nullable_strings(env: &mut JNIEnv, array: &JObjectArray) -> Vec<Option<String>> {
+    if array.is_null() { return Vec::new(); }
+    let length = env.get_array_length(array).unwrap_or(0);
+    (0..length).map(|index| {
+        let item = env.get_object_array_element(array, index).ok().filter(|item| !item.is_null())?;
+        env.get_string(&JString::from(item)).ok().map(String::from)
+    }).collect()
 }
 
 fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(), String> {
@@ -253,6 +368,7 @@ fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(
         windows: windows.try_into().map_err(|_| "Android provided the wrong number of layers")?,
         inbox: Mutex::default(),
         accessibility: Mutex::default(),
+        choices: Mutex::default(),
     };
     HOST.set(host).map_err(|_| "The Android shell is already attached".into())
 }
@@ -342,11 +458,11 @@ impl PlatformFile for ContentFile {
 }
 
 fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {
-    let length = env.get_array_length(array).unwrap_or(0);
-    (0..length).filter_map(|index| {
-        let item = JString::from(env.get_object_array_element(array, index).ok()?);
-        env.get_string(&item).ok().map(String::from)
-    }).collect()
+    nullable_strings(env, array).into_iter().flatten().collect()
+}
+
+fn content_files(env: &mut JNIEnv, uris: &JObjectArray, names: &JObjectArray) -> Vec<FileHandle> {
+    strings(env, uris).into_iter().zip(strings(env, names)).map(|(uri, name)| content_file(uri, name)).collect()
 }
 
 #[unsafe(no_mangle)]
@@ -375,9 +491,46 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDropped<'local>(
 ) {
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
-        let files = strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names))
-            .map(|(uri, name)| FileHandle::new(ContentFile { uri, name })).collect();
+        let files = content_files(&mut env, &uris, &names);
         host.dropped([x, y], files);
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeChosen<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    id: jint,
+    uris: JObjectArray<'local>,
+    names: JObjectArray<'local>,
+) {
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let choice = if uris.is_null() { FileChoice::Cancelled } else { FileChoice::Selected(content_files(&mut env, &uris, &names)) };
+        host.chosen(id, Ok(choice));
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    uris: JObjectArray<'local>,
+    names: JObjectArray<'local>,
+) {
+    crate::jni_entry((), || {
+        let files = content_files(&mut env, &uris, &names);
+        let (opened, arrived) = &OPENED;
+        opened.lock().unwrap().extend(files);
+        arrived.notify_all();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLocalesChanged(_: JNIEnv, _: JClass) {
+    crate::jni_entry((), || {
+        if let Some(host) = HOST.get() {
+            host.post(ShellEvent::Locales);
+        }
     })
 }
 

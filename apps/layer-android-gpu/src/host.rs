@@ -76,8 +76,11 @@ fn run(roots: StorageRoots) {
     );
     match launched {
         Ok(app) => {
+            if let Err(error) = app.wait_configured(Duration::from_secs(30)) {
+                eprintln!("{error}");
+            }
             while app.is_open() {
-                std::thread::sleep(Duration::from_millis(100));
+                app.open_files(ctk_android::wait_opened_files(Duration::from_millis(100)));
             }
             app.close();
         }

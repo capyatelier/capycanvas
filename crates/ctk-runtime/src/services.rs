@@ -117,6 +117,10 @@ impl FileHandle {
     pub fn local(path: impl Into<PathBuf>) -> Self { Self::new(LocalFile::new(path.into())) }
 }
 
+impl From<PathBuf> for FileHandle {
+    fn from(path: PathBuf) -> Self { Self::local(path) }
+}
+
 impl Deref for FileHandle {
     type Target = dyn PlatformFile;
     fn deref(&self) -> &Self::Target { &*self.0 }

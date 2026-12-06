@@ -5,6 +5,7 @@ use ctk_runtime::ime::ImeComposer;
 use crate::looper::{FrameClock, FrameRequests, Looper};
 use crate::pacing::FrameTimeline;
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
+use crate::services::AndroidServices;
 use content_input::PenPhase;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::thread_cpu_ms;
@@ -196,6 +197,7 @@ struct ShellState {
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
     mouse_down: bool,
     ime: ImeComposer,
+    services: Arc<AndroidServices>,
 }
 
 impl ShellState {
@@ -377,6 +379,7 @@ impl ShellState {
                     let input = drag.input(phase, self.logical(physical), files, ctk_runtime::linux::monotonic_ns());
                     self.route_input(RouterInput::Drop(input));
                 }
+                ShellEvent::Locales => self.services.locales_changed(),
             }
         }
     }
@@ -554,6 +557,7 @@ fn spawn_shell_thread(
             let stopped = Arc::new(AtomicBool::new(false));
             let canvas = host.window(Layer::Canvas);
             let buffer_quarter_turns = Arc::new(AtomicU32::new(view.buffer_quarter_turns));
+            let services = Arc::new(AndroidServices::new(host));
             let ready = ShellReady {
                 embedded: AndroidEmbeddedSurface {
                     surface_lease: Arc::clone(&canvas) as Arc<dyn std::any::Any + Send + Sync>,
@@ -563,7 +567,7 @@ fn spawn_shell_thread(
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
-                services: Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(host.languages())),
+                services: Arc::clone(&services) as Arc<dyn ctk_runtime::services::PlatformServices>,
                 initial_scale: f64::from(view.density).max(0.5),
                 form_factor: FormFactor::from_smallest_display_width(view.smallest_display_dp),
             };
@@ -584,6 +588,7 @@ fn spawn_shell_thread(
                 pens: HashMap::new(),
                 mouse_down: false,
                 ime: ImeComposer::default(),
+                services,
             };
             state.apply_view(view, ctk_runtime::linux::monotonic_ns());
             if ready_tx.send(Ok(ready)).is_err() {

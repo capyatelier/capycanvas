@@ -5,6 +5,7 @@ mod drag;
 mod ime;
 mod motion;
 mod pacing;
+mod services;
 
 #[cfg(target_os = "android")]
 mod host;
@@ -14,7 +15,7 @@ mod looper;
 mod shell;
 
 #[cfg(target_os = "android")]
-pub use host::NativeWindow;
+pub use host::{NativeWindow, wait_opened_files};
 #[cfg(target_os = "android")]
 pub use pacing::FrameTimeline;
 #[cfg(target_os = "android")]

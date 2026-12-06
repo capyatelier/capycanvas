@@ -233,9 +233,9 @@ impl GpuApp {
             .map_err(|_| "capy-owner stopped during open_photo".to_string())?
     }
 
-    pub fn open_files(&self, paths: Vec<PathBuf>) {
-        if !paths.is_empty() {
-            self.owner.send(OwnerMsg::OpenFiles(paths.into_iter().map(ctk_runtime::services::FileHandle::local).collect()));
+    pub fn open_files<F: Into<ctk_runtime::services::FileHandle>>(&self, files: Vec<F>) {
+        if !files.is_empty() {
+            self.owner.send(OwnerMsg::OpenFiles(files.into_iter().map(Into::into).collect()));
         }
     }
 
