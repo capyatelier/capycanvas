@@ -160,6 +160,7 @@ impl TileSize {
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
     Note(&'a str),
+    Error(&'a str),
     Row(FormRow<'a, I>),
     Setting(FormSetting<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
@@ -181,7 +182,7 @@ impl<I: Hash> FormBlock<'_, I> {
     fn key(&self, index: usize) -> u64 {
         let kind = std::mem::discriminant(self);
         match self {
-            Self::Heading(text) | Self::Note(text) => hash_key((kind, text)),
+            Self::Heading(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
             Self::Row(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
@@ -451,7 +452,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             y += match block {
                 _ if index == 0 || after_heading => 0.0,
                 _ if !m.boxed => m.group_gap,
-                FormBlock::Note(_) => m.note_gap,
+                FormBlock::Note(_) | FormBlock::Error(_) => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
                 _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. }) => m.group_gap,
                 _ => 0.0,
@@ -492,8 +493,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Heading("") => 0.0,
                 FormBlock::Heading(_) if !m.boxed => m.heading.line_height + m.f.group_header_gap,
                 FormBlock::Heading(_) => m.f.group_header + m.f.group_header_gap,
-                FormBlock::Note(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
-                FormBlock::Note(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
+                FormBlock::Note(text) | FormBlock::Error(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
+                FormBlock::Note(text) | FormBlock::Error(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, width),
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, width - m.trailing(setting)),
                 FormBlock::Chips { entries, .. } => m.chips(ctx, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
@@ -638,6 +639,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Note(text) => {
                     ctx.declare(area).text(*text, m.subtitle, m.muted, TextAlign::Start).max_lines(None).finish();
+                }
+                FormBlock::Error(text) => {
+                    ctx.declare(area).text(*text, m.subtitle, c.error, TextAlign::Start).max_lines(None).finish();
                 }
                 FormBlock::Inline { cells, spacing } => self.paint_inline(ctx, theme, &m, cells, *spacing, area, binding),
                 FormBlock::Panes { lead, main, minimum } => {

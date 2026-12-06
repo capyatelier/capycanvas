@@ -279,7 +279,7 @@ pub struct PageButton<'a, I> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaneKind { Sidebar, Aside }
+pub enum PaneKind { Sidebar }
 
 pub struct PageSidebar<'a, I> {
     pub kind: PaneKind,
@@ -297,11 +297,15 @@ impl<I> Default for PageFooter<'_, I> {
     fn default() -> Self { Self { lead: Form { blocks: Vec::new() }, buttons: Vec::new() } }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageHeight { #[default] Natural, Content }
+
 pub struct PageDialog<'a, I, K> {
     pub name: &'a str,
     pub title: &'a str,
     pub intent: layer_ui::DialogIntent,
     pub natural: [f32; 2],
+    pub height: PageHeight,
     pub presentation: DialogPresentation,
     pub start: Option<PageButton<'a, I>>,
     pub end: Option<PageButton<'a, I>>,
@@ -517,8 +521,8 @@ fn page_title_style(theme: &CapyTheme) -> TypeStyle { theme.metrics.typography.t
 
 fn page_natural<O, I: Copy + Eq + Hash, K>(ctx: &PaintCtx<'_, LocalHit, O>, page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> [f32; 2] {
     let chrome = PageChrome::of(page, theme);
+    if page.height == PageHeight::Natural { return page.natural; }
     let footer = chrome.footer(ctx, page, theme, page.natural[0]);
-    if footer == 0.0 || page.intent.frame == layer_ui::DialogFrame::Plain { return page.natural; }
     let [top, side, bottom] = chrome.pad;
     let content = page.form.height(ctx, theme, (page.natural[0] - side * 2.0).max(0.0), page.style);
     [page.natural[0], (chrome.header + top + chrome.title + content + bottom + footer).min(page.natural[1])]
@@ -739,14 +743,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
         buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
     }
-    let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
-    if let Some(side) = page.side.as_ref().filter(|side| side.kind == PaneKind::Aside) {
-        let margin = f.sheet_margin;
-        let aside = Rect::new(body.x + margin, body.y + margin, (body.width * ASIDE_SHARE).clamp(ASIDE_WIDTH[0], ASIDE_WIDTH[1]), (body.height - margin * 2.0).max(0.0));
-        side.form.paint(ctx, theme, aside, page.style,
-            &mut FormBinding { owner, parent: dialog, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
-        body = Rect::new(aside.max_x(), body.y, (body.max_x() - aside.max_x()).max(0.0), body.height);
-    }
+    let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
     let [top, side, bottom] = chrome.pad;
     let width = match page.style {
         FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
@@ -767,8 +764,6 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     }));
 }
 
-const ASIDE_SHARE: f32 = 0.32;
-const ASIDE_WIDTH: [f32; 2] = [120.0, 220.0];
 
 pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>,

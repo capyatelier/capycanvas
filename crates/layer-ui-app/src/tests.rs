@@ -11930,6 +11930,30 @@ fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_re
 }
 
 #[test]
+fn ce_1_color_editor_puts_its_wheel_pane_beside_one_line_value_rows_and_its_responses_in_the_footer() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let at = |item, target| node_bounds(&host, dialog_node(item, target));
+    let (wheel, hex) = (at(D::ColorWheel, T::Surface), at(D::ColorHex, T::Field));
+    assert!(wheel.max_x() < hex.x, "the wheel pane {wheel:?} sits left of the values {hex:?}");
+    let middle = |r: ctk_scene::Rect| r.y + r.height * 0.5;
+    assert!((middle(at(D::ColorForm(0), T::Activate)) - middle(at(D::ColorValue(0, 0), T::Field))).abs() < 1.0, "format menu and values share a line");
+    let (swatches, cancel, apply) = (at(D::ColorSwatches, T::Option(0)), at(D::Header(DialogHeaderAction::Cancel), T::Activate), at(D::Header(DialogHeaderAction::Primary), T::Activate));
+    assert!((middle(swatches) - middle(cancel)).abs() < 1.0 && (middle(cancel) - middle(apply)).abs() < 1.0 && swatches.max_x() < cancel.x && cancel.max_x() < apply.x,
+        "the footer holds the swatches button, then Cancel and Use color");
+    assert!(cancel.y > wheel.max_y(), "responses sit in the footer, not a header bar");
+}
+
+#[test]
 fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_opened_for() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};

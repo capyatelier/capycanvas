@@ -51,7 +51,7 @@ pub(super) fn prompt<'a>(
     let layer = page_dialog_node(1);
     Some(PageDialog {
         name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
-        start: header.start.map(button), end: header.end.map(button), footer: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
+        start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
@@ -206,8 +206,8 @@ pub(super) fn page<'a>(
 }
 
 fn notes(view: &WorkspaceView) -> impl Iterator<Item = FormBlock<'_, D>> {
-    [Some(view.intro.as_str()).filter(|intro| !intro.is_empty()), view.error.as_deref().or(view.switcher_error.as_deref())]
-        .into_iter().flatten().map(FormBlock::Note)
+    Some(view.intro.as_str()).filter(|intro| !intro.is_empty()).map(FormBlock::Note).into_iter()
+        .chain(view.error.as_deref().or(view.switcher_error.as_deref()).map(FormBlock::Error))
 }
 
 fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHost<D>) -> Form<'a, D> {
@@ -283,7 +283,7 @@ fn prompt_form<'a>(view: &'a WorkspaceView, fields: &'a FormHost<D>) -> Form<'a,
         blocks.push(row(D::PromptChoice, prompt.choice_label.as_deref().unwrap_or(""), FormControl::Menu(current)));
     }
     let invalid = prompt.name.is_some() && fields.field(D::PromptName).is_some_and(|name| !workspace_name_valid(name.value().trim()));
-    blocks.extend(view.error.as_deref().or(invalid.then_some(copy.name_invalid.as_str())).map(FormBlock::Note));
+    blocks.extend(view.error.as_deref().or(invalid.then_some(copy.name_invalid.as_str())).map(FormBlock::Error));
     Form { blocks }
 }
 

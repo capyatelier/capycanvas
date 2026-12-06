@@ -692,7 +692,7 @@ impl ColorEditor {
         });
         let [a, b, c] = rows;
         Ok(ColorEditorView {
-            dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Action)),
+            dialog: crate::DialogIntent::plain_editor(Some(crate::DialogPrimary::Action)),
             route: self.route,
             panel,
             shapes: SHAPE_CHOICES.map(|(shape, label, name)| ColorShapeChoice { shape, label, name: localizer.text(name), selected: self.picker.shape == shape }),

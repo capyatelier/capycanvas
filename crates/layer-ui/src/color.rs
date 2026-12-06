@@ -52,6 +52,15 @@ pub enum ColorShape {
     Square,
     Triangle,
 }
+impl ColorShape {
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::Circle => "layer-color-circle-symbolic",
+            Self::Square => "layer-color-square-symbolic",
+            Self::Triangle => "layer-color-triangle-symbolic",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorReadout {

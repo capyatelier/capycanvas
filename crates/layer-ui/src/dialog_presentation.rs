@@ -193,6 +193,7 @@ pub fn color_editor_layout(width: f32, minimum: [f32; 2]) -> ColorEditorLayout {
 pub struct NewDrawingLayout { pub single_pane: bool, pub preview: [i32; 2], pub fit: [i32; 2] }
 pub const NEW_DRAWING_PANES: [f32; 2] = [232., 320.];
 pub const NEW_DRAWING_COLOR_SPANS: [u8; 3] = [4, 5, 4];
+pub const COLOR_EDITOR_PANES: [f32; 2] = [232., 320.];
 pub fn new_drawing_layout(width: f32) -> NewDrawingLayout {
     let single_pane = !dialog_panes_fit(width, NEW_DRAWING_PANES, 24.);
     NewDrawingLayout { single_pane, preview: [232, if single_pane { 140 } else { 250 }],

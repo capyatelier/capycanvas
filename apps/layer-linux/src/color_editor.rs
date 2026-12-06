@@ -14,10 +14,10 @@ use std::{
     sync::Arc,
 };
 
-const SHAPES: [(ColorShape, &str, &str, &str); 3] = [
-    (ColorShape::Circle, "circle", "layer-color-circle-symbolic", "OKLCH"),
-    (ColorShape::Square, "square", "layer-color-square-symbolic", "HSB"),
-    (ColorShape::Triangle, "triangle", "layer-color-triangle-symbolic", "HLS"),
+const SHAPES: [(ColorShape, &str, &str); 3] = [
+    (ColorShape::Circle, "circle", "OKLCH"),
+    (ColorShape::Square, "square", "HSB"),
+    (ColorShape::Triangle, "triangle", "HLS"),
 ];
 
 const RECENT_TILE: i32 = 28;
@@ -237,7 +237,8 @@ impl ColorForm {
         shapes.set_halign(gtk::Align::Center);
         shapes.add_css_class("choice-well");
         shapes.set_widget_name("edit-color-shapes");
-        let shape_toggles: Vec<gtk::ToggleButton> = SHAPES.iter().map(|(_, name, icon, label)| {
+        let shape_toggles: Vec<gtk::ToggleButton> = SHAPES.iter().map(|(shape, name, label)| {
+            let icon = shape.icon();
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             content.set_halign(gtk::Align::Center);
             content.append(&crate::icons::image(icon));

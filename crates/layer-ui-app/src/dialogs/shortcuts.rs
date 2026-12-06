@@ -253,7 +253,7 @@ fn editor_form<'a>(view: &'a PreferencesView, editor: &'a ShortcutEditor) -> For
         Some(capture) => capture_blocks(view, capture, &mut blocks),
         None => {
             if editor.can_add { blocks.push(row(D::AddShortcut, "", FormControl::Action(&copy.add_shortcut))); }
-            blocks.extend(view.error.as_deref().map(FormBlock::Note));
+            blocks.extend(view.error.as_deref().map(FormBlock::Error));
         }
     }
     if editor.modified { blocks.push(row(D::ResetShortcut, "", FormControl::Action(&copy.reset_default))); }

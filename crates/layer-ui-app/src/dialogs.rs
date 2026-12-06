@@ -13,11 +13,11 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    Caption, CellSpacing, ColorStage, Form, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
+    Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
     FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, PreviewSize, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
-use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageSidebar, PaneKind}};
+use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageHeight, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
@@ -631,9 +631,8 @@ impl<'a> OpenDialog<'a> {
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
-                let (side, form) = color_editor_form(view, display, fields, single_pane);
-                let side = side.map(|form| PageSidebar { kind: PaneKind::Aside, title: "", start: None, form });
-                (view.editor.dialog, &*view.copy.edit, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
+                let title = if view.sheet.is_some() && view.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.copy.edit };
+                (view.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields))
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
@@ -652,7 +651,7 @@ impl<'a> OpenDialog<'a> {
                     control: FormControl::Field { field: fields.field(DialogItem::PaletteName), placeholder: &view.name_label, unit: "", steps: false }, enabled: true }))
                     .into_iter().collect();
                 blocks.extend((!view.message.is_empty()).then(|| FormBlock::Note(&view.message)));
-                blocks.extend(view.error.as_deref().map(FormBlock::Note));
+                blocks.extend(view.error.as_deref().map(FormBlock::Error));
                 (view.dialog, &*view.title, [0.0; 2], None, Form { blocks })
             }
         };
@@ -673,7 +672,7 @@ impl<'a> OpenDialog<'a> {
         };
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
-            Self::NewDrawing(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::NewDrawing(_) | Self::ColorEditor(..) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let (start, end) = match self {
@@ -687,6 +686,7 @@ impl<'a> OpenDialog<'a> {
             Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)),
                 PageFooter { lead: Form { blocks: Vec::new() }, buttons: [start, end].into_iter().flatten().collect() }),
             Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
+            Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
             _ => (start, end, PageFooter::default()),
         };
         let name: &str = match self {
@@ -695,8 +695,13 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view) => &view.copy.title,
             _ => title,
         };
+        let height = match self {
+            Self::ColorEditor(..) => PageHeight::Content,
+            Self::Workspace(_) if !footer.buttons.is_empty() => PageHeight::Content,
+            _ => PageHeight::Natural,
+        };
         Some(PageDialog {
-            name, title, intent, natural, presentation, start, end, footer, side, form, style,
+            name, title, intent, natural, height, presentation, start, end, footer, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
@@ -827,7 +832,7 @@ fn source_form(view: &SourceDialogView) -> Form<'_, DialogItem> {
     Form { blocks: [Some(FormBlock::Note(&view.body)), current, profile, view.explanation.as_deref().map(FormBlock::Note),
         Some(FormBlock::Comparison { labels: [&view.labels[0], &view.labels[1]], textures: view.ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))),
             aspect: width as f32 / height.max(1) as f32 }),
-        view.error.as_deref().map(FormBlock::Note)].into_iter().flatten().collect() }
+        view.error.as_deref().map(FormBlock::Error)].into_iter().flatten().collect() }
 }
 
 fn saved_profile(action: SavedProfileAction) -> UiAction { UiAction::SavedProfile { action } }
@@ -868,7 +873,7 @@ fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<D
     }).collect(), drag: None });
     Form { blocks: [Some(FormBlock::Note(&view.help)), search, rows, view.empty.as_deref().map(FormBlock::Note),
         Some(FormBlock::Row(FormRow { id: DialogItem::ProfileAdd, label: "", description: "", control: FormControl::Action(&view.add), enabled: !view.busy })),
-        view.error.as_deref().map(FormBlock::Note)].into_iter().flatten().collect() }
+        view.error.as_deref().map(FormBlock::Error)].into_iter().flatten().collect() }
 }
 
 fn color_change(view: &ColorChangeDialogView, action: ColorChangeDialogAction) -> UiAction { UiAction::ColorChangeDialog { id: view.id, action } }
@@ -958,7 +963,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 shown(view.show_color, described(D::ExportPage(1), &view.color_title, &view.color_subtitle, FormControl::Next)),
                 Some(described(D::ExportPage(2), &copy.preset, preset, FormControl::Next)),
                 shown(view.show_clip, described(D::ExportClip, &copy.clip_hdr, &copy.clip_help, FormControl::Switch(view.clip))),
-                note(view.error.as_deref()),
+                view.error.as_deref().filter(|error| !error.is_empty()).map(FormBlock::Error),
             ])
         }
         ExportDialogPage::Size => {
@@ -1047,54 +1052,60 @@ fn color_commit(view: &ColorEditorDialogView, item: DialogItem, event: &TextFiel
     })
 }
 
-fn color_editor_form<'a>(
-    view: &'a ColorEditorDialogView, (headroom, rendition): (f32, SdrRendition), fields: &'a FormHost<DialogItem>, single_pane: bool,
-) -> (Option<Form<'a, DialogItem>>, Form<'a, DialogItem>) {
+fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition): (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
     use DialogItem as D;
     let (editor, copy) = (&view.editor, &view.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
     let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None };
-    let bare = |id, control| FormBlock::Row(FormRow { id, label: "", description: "", control, enabled: true });
     if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
-        let mut blocks = vec![bare(D::ColorSearch, field(D::ColorSearch, &copy.swatch_search))];
+        let mut blocks = vec![cells(vec![cell(D::ColorSearch, &copy.swatch_search, field(D::ColorSearch, &copy.swatch_search), Caption::Hidden, 1.0)])];
         blocks.extend(sheet.empty.as_deref().map(FormBlock::Note));
         for (index, section) in sheet.sections.iter().enumerate() {
-            blocks.push(FormBlock::Row(FormRow { id: D::ColorSheet(index), label: &section.title, description: "", control: FormControl::Value(&section.count), enabled: true }));
+            blocks.push(cells(vec![cell(D::ColorSheet(index), &section.title, FormControl::Status { text: &section.count, problem: false }, Caption::Before, 1.0)]));
             blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(), layout: SwatchLayout::Grid,
                 add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current), editor: None });
         }
-        return (None, Form { blocks });
+        return Form { blocks };
     }
     let pair = |label, color| FormEntry { swatch: Some(FormSwatch::rgb(color, None)), ..entry(label) };
-    let mut stage = vec![
+    let lead = Form { blocks: vec![
         FormBlock::Picker { id: D::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
-        bare(D::ColorShapes, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, icon: None, selected: shape.selected }).collect())),
-        FormBlock::Tiles { id: D::ColorPair, size: TileSize::Small, entries: vec![pair(&copy.current, editor.current_value), pair(&copy.new, editor.value)] },
-    ];
+        cells(vec![cell(D::ColorShapes, &copy.wheel, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, icon: None,
+            selected: shape.selected }).collect()), Caption::Hidden, 1.0)]),
+    ] };
     let invalid = |field| view.invalid == Some(field);
     let input = |item, name, invalid| FormField { item, field: fields.field(item), name, invalid };
-    let copy_icon = Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
-    let mut values = vec![FormBlock::Row(FormRow { id: D::ColorHex, label: &copy.hex, description: editor.hex_note.as_ref().map_or("", |note| &note.text),
-        control: FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex))], copy_icon), enabled: true })];
+    let copy_icon = || Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
+    let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
+    let mut values = vec![
+        FormBlock::Tiles { id: D::ColorPair, size: TileSize::Small, entries: vec![pair(&copy.current, editor.current_value), pair(&copy.new, editor.value)] },
+        cells(vec![
+            cell(D::ColorHex, note, FormControl::Status { text: note, problem: false }, Caption::Hidden, 0.0),
+            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex))], copy_icon()), Caption::Hidden, 1.0),
+        ]),
+    ];
     for (row, shown) in editor.rows.iter().enumerate() {
-        values.push(FormBlock::Row(FormRow { id: D::ColorForm(row), label: shown.space.unwrap_or(""), description: "", control: FormControl::Menu(&shown.label), enabled: true }));
-        values.push(bare(D::ColorValues(row), FormControl::Fields(shown.values.iter().enumerate()
-            .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }))).collect(),
-            Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy }))));
+        values.push(cells(vec![
+            cell(D::ColorForm(row), &shown.label, FormControl::Menu(&shown.label), Caption::Hidden, 0.0),
+            cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Status { text: shown.space.unwrap_or(""), problem: false }, Caption::Hidden, 0.0),
+            cell(D::ColorValues(row), &shown.label, FormControl::Fields(shown.values.iter().enumerate()
+                .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }))).collect(), copy_icon()), Caption::Hidden, 1.0),
+        ]));
     }
-    values.extend(editor.intensity.as_ref().map(|value| FormBlock::Row(FormRow { id: D::ColorIntensity, label: &value.name, description: "",
-        control: FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity))], None), enabled: true })));
-    values.extend(view.error.as_deref().map(FormBlock::Note));
+    values.extend(editor.intensity.as_ref().map(|value| cells(vec![cell(D::ColorIntensity, &value.name,
+        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity))], None), Caption::Before, 1.0)])));
+    values.extend(view.error.as_deref().map(|error| cells(vec![cell(D::ColorHex, error, FormControl::Status { text: error, problem: true }, Caption::Hidden, 1.0)])));
     if !view.recent.is_empty() {
         values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid, editor: None });
     }
-    values.push(bare(D::ColorSwatches, FormControl::Action(&copy.all_swatches)));
-    if single_pane {
-        stage.extend(values);
-        (None, Form { blocks: stage })
-    } else {
-        (Some(Form { blocks: stage }), Form { blocks: values })
-    }
+    Form { blocks: vec![FormBlock::Panes { lead, main: Form { blocks: values }, minimum: layer_ui::COLOR_EDITOR_PANES }] }
+}
+
+fn color_editor_footer(view: &ColorEditorDialogView) -> PageFooter<'_, DialogItem> {
+    let shown = view.sheet.is_none() || view.editor.route != ColorEditorRoute::Swatches;
+    let toggle = FormAction { label: &view.copy.all_swatches, icon: "layer-pan-up-symbolic", text: false, enabled: true };
+    PageFooter { lead: Form { blocks: shown.then(|| cells(vec![cell(DialogItem::ColorRecent, "", FormControl::Value(""), Caption::Hidden, 1.0),
+        cell(DialogItem::ColorSwatches, &view.copy.all_swatches, FormControl::Actions(vec![toggle]), Caption::Hidden, 0.0)])).into_iter().collect() }, buttons: Vec::new() }
 }
 
 fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
@@ -1107,7 +1118,7 @@ fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogIte
         ..entry(&choice.label)
     }).collect() });
     blocks.push(FormBlock::Note(&view.selected_label));
-    blocks.extend(view.error.as_deref().map(FormBlock::Note));
+    blocks.extend(view.error.as_deref().map(FormBlock::Error));
     Form { blocks }
 }
 
