@@ -431,6 +431,7 @@ pub struct FormMetrics {
     pub response_radius_pad: [f32; 2],
     pub alert_spacing: [ctk::AlertSpacing; 2],
     pub spin_pad: f32,
+    pub entry_pad: f32,
     pub spin_button: f32,
     pub swatch_size: [f32; 2],
     pub swatch_gap: f32,
@@ -480,6 +481,7 @@ impl FormMetrics {
             ctk::AlertSpacing { inset: 18.0, top: 24.0, heading_body: 6.0, before_child: [18.0, 14.0], before_responses: 18.0 },
         ],
         spin_pad: 7.0,
+        entry_pad: 9.0,
         spin_button: 32.0,
         swatch_size: [28.0, 32.0],
         swatch_gap: 10.0,
@@ -669,7 +671,7 @@ pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
 pub struct CapyClass;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum CapyTextInput { #[default] Field, Spin }
+pub enum CapyTextInput { #[default] Field, Page, Alert, Spin }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyButton {
@@ -1351,6 +1353,17 @@ impl TextInputCatalog for CapyTheme {
             s.focus_ring = None;
             s.text = self.metrics.typography.body;
             s.pad_x = self.metrics.form.spin_pad;
+            return s;
+        }
+        if matches!(class, CapyTextInput::Page | CapyTextInput::Alert) {
+            let fill = if class == CapyTextInput::Page { self.page_control_fill() } else { self.palette.native_control_fill };
+            s.fill = if state.contains(Interaction::DISABLED) { fill.with_alpha(fill.0[3] * 0.5) } else { fill };
+            s.border = Border::NONE;
+            s.radius = self.metrics.form.field_radius;
+            s.pad_x = self.metrics.form.entry_pad;
+            s.text = self.metrics.typography.body;
+            s.focus_ring = self.focus_ring(state);
+            s.icon = (kind == TextFieldKind::Search).then_some(("system-search-symbolic", self.metrics.icon.sm));
             return s;
         }
         let focused = state.intersects(Interaction::FOCUSED | Interaction::SELECTED);

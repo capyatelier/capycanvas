@@ -241,6 +241,9 @@ impl Metrics {
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
+    fn input(&self) -> CapyTextInput {
+        if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else { CapyTextInput::Alert }
+    }
     fn spin_width(&self, text: f32) -> f32 { text + self.f.spin_pad * 2.0 + self.f.spin_button * 2.0 }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
@@ -522,7 +525,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             Some(editor) => {
                                 paint_entry(ctx, theme, &m, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve));
                                 let input = Rect::new(cell.x + m.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - m.pad * 2.0 - reserve).max(m.control), m.control);
-                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid }, FieldSlot { placeholder: "", rect: input, enabled: true, class: CapyTextInput::Field });
+                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid }, FieldSlot { placeholder: "", rect: input, enabled: true, class: m.input() });
                             }
                             None => paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve(reserve)),
                         }
@@ -650,7 +653,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let width = (row.width - m.gap) * 0.5;
                         for (index, field) in fields.iter().enumerate() {
                             let input = Rect::new(row.x + index as f32 * (width + m.gap), row.max_y() + m.gap, width, m.control);
-                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name, invalid: field.invalid }, FieldSlot { placeholder: field.name, rect: input, enabled: !curve.disabled, class: CapyTextInput::Field });
+                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name, invalid: field.invalid }, FieldSlot { placeholder: field.name, rect: input, enabled: !curve.disabled, class: m.input() });
                         }
                     }
                 }
@@ -833,7 +836,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let step = if *steps { m.f.field_height + m.gap } else { 0.0 };
                 let unit_width = if unit.is_empty() { 0.0 } else { ctx.measure_text(unit, m.label, None).width.ceil() + m.gap };
                 let input = Rect::new(control.x, control.y, (control.width - step * 2.0 - unit_width).max(m.control), control.height);
-                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, FieldSlot { placeholder, rect: input, enabled: row.enabled, class: CapyTextInput::Field });
+                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, FieldSlot { placeholder, rect: input, enabled: row.enabled, class: m.input() });
                 if !unit.is_empty() {
                     let r = Rect::new(input.max_x() + m.gap, control.y + (control.height - m.label.line_height) * 0.5, unit_width - m.gap, m.label.line_height);
                     ctx.declare(r).text(*unit, m.label, m.dim, TextAlign::Start).max_lines(Some(1)).finish();
@@ -854,7 +857,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let input = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
                     let entry = FormField { item: entry.item, field: entry.field, name: entry.name, invalid: entry.invalid };
                     let name = entry.name;
-                    paint_field(ctx, theme, binding, entry, FieldSlot { placeholder: name, rect: input, enabled: row.enabled, class: CapyTextInput::Field });
+                    paint_field(ctx, theme, binding, entry, FieldSlot { placeholder: name, rect: input, enabled: row.enabled, class: m.input() });
                 }
                 if let Some(icon) = icon {
                     let button = Rect::new(control.max_x() - m.control, control.y, m.control, m.control);

@@ -388,6 +388,18 @@ mod tests {
     }
 
     #[test]
+    fn dialog_entries_are_borderless_pills_in_the_button_fills() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let entry = |class| theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
+            let button = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).fill;
+            for (input, raised) in [(CapyTextInput::Page, CapyButton::Raised), (CapyTextInput::Alert, CapyButton::AlertControl)] {
+                let style = entry(input);
+                assert_eq!((style.fill, style.border, style.radius, style.pad_x), (button(raised), ctk::Border::NONE, 9.0, 9.0));
+            }
+        }
+    }
+
+    #[test]
     fn page_dialog_buttons_use_the_control_fill_and_alert_buttons_the_native_fill() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let fill = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).fill;
