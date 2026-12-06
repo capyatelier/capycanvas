@@ -1368,24 +1368,38 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_and_canvas_follow_the_animated_column_edge() {
+    fn the_toolbar_and_canvas_follow_the_animated_column_and_a_rail_stays_put_while_its_member_opens() {
         use ctk::{PointerEvent, PointerPhase as Phase, PointerSource};
         let viewport = [1600., 1000.];
         let ns = |ms: u64| 10_000_000 + ms * 1_000_000;
-        for start in [SwipeStart::ColumnBody, SwipeStart::RailBody] {
+        for start in [SwipeStart::ColumnBody, SwipeStart::RailBody, SwipeStart::OpenMember] {
             let Swipe { mut session, mut host, mut snapshot, from, travel, panel } = swipe_from(start, viewport);
+            let rail_x = host.resolved_layout().unwrap().collapsed.first().map(|c| c.bounds.x);
             let mut contact = vec![(Phase::Down, from, 0)];
-            contact.extend([0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1., 1.5, 2., 2.5].into_iter().enumerate()
-                .map(|(step, part)| (Phase::Move, [from[0] + travel * part, from[1]], step as u64 * 16 + 16)));
+            if let SwipeStart::OpenMember = start {
+                let icon = host.target_rect(TargetQuery::Collapsed(panel)).unwrap();
+                session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer {
+                    group: session.state().workspace.layout.panel_group(panel).unwrap(), panel } }).unwrap();
+                snapshot = snap(&mut session, Some(&snapshot), 2);
+                host.update_snapshot(snapshot.clone(), ns(0));
+                host.build_scene(viewport, 1.5, Some(true), ns(0));
+                host.build_scene(viewport, 1.5, Some(true), ns(400));
+                let center = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
+                contact = vec![(Phase::Down, center, 500), (Phase::Up, center, 520)];
+            } else {
+                contact.extend([0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1., 1.5, 2., 2.5].into_iter().enumerate()
+                    .map(|(step, part)| (Phase::Move, [from[0] + travel * part, from[1]], step as u64 * 16 + 16)));
+            }
             let frame = |host: &mut WorkspaceHost, ms: u64| {
                 host.build_scene(viewport, 1.5, Some(true), ns(ms));
                 let r = host.resolved_layout().unwrap();
                 let toolbar = r.groups.iter().find(|g| g.panels.contains(&Panel::Commands)).unwrap().bounds;
-                let column = r.groups.iter().filter(|g| g.panels.contains(&panel)).map(|g| g.bounds.x).chain(r.collapsed.iter().map(|c| c.bounds.x)).fold(f32::INFINITY, f32::min);
+                let member = r.groups.iter().find(|g| g.panels.contains(&panel)).map(|g| g.bounds);
+                let column = member.map(|b| b.x).into_iter().chain(r.collapsed.iter().map(|c| c.bounds.x)).fold(f32::INFINITY, f32::min);
                 let (toolbar, canvas) = (toolbar.x + toolbar.width, r.work_area.x + r.work_area.width);
                 assert!(toolbar <= column && column - toolbar <= layer_ui::WORKSPACE_SPACING + 0.01, "{start:?} at {ms} ms: toolbar edge {toolbar} against column {column}");
                 assert!((canvas - toolbar).abs() < 1., "{start:?} at {ms} ms: canvas edge {canvas} against toolbar {toolbar}");
-                column
+                (column, member, r.collapsed.first().map(|c| c.bounds.x))
             };
             let last = contact.last().unwrap().2;
             for (step, (phase, point, ms)) in contact.into_iter().enumerate() {
@@ -1396,7 +1410,13 @@ mod tests {
                 frame(&mut host, ms);
             }
             let frames = [16, 64, 400].map(|ms| frame(&mut host, last + ms));
-            assert_ne!(frames[0], frames[2], "{start:?}: the column was still moving");
+            assert_ne!(frames[0].0, frames[2].0, "{start:?}: the column was still moving");
+            if let SwipeStart::OpenMember = start {
+                let members = frames.map(|(_, member, rail)| (member.unwrap(), rail));
+                assert!(members.iter().all(|(member, rail)| *rail == rail_x && (member.x + member.width + layer_ui::WORKSPACE_SPACING - rail_x.unwrap()).abs() < 0.01),
+                    "the rail stays put and the member grows out beside it: {members:?}");
+                assert!(members[0].0.width < members[1].0.width && members[1].0.width < members[2].0.width);
+            }
         }
     }
 

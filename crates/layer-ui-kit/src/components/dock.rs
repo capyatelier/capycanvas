@@ -110,6 +110,11 @@ impl Lerp for DockBounds {
     fn lerp(self, other: Self, t: f32) -> Self { Self(other.0.interpolate_from(self.0, t)) }
 }
 
+fn beside_rail(bounds: Bounds, rail: Bounds) -> Bounds {
+    let x = if bounds.x < rail.x { bounds.x + bounds.width } else { bounds.x };
+    Bounds { x, width: 0., ..bounds }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds> }
 impl DockLayoutMotion {
@@ -125,7 +130,10 @@ impl DockLayoutMotion {
         let shown = |layout: &ResolvedLayout, group: u32| layout.groups.iter().any(|g| g.id == group);
         let group_starts: Vec<_> = resolved.groups.iter().map(|group| {
             let opened = rail(previous, group.id).filter(|_| !shown(previous, group.id) || rail(resolved, group.id).is_none());
-            opened.map(|from| Bounds { x: from.x, width: from.width, ..group.bounds }).or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from))
+            opened.map(|from| match rail(resolved, group.id) {
+                Some(beside) => beside_rail(group.bounds, beside),
+                None => Bounds { x: from.x, width: from.width, ..group.bounds },
+            }).or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from))
         }).collect();
         let rail_starts: Vec<_> = resolved.collapsed.iter().map(|column| {
             let mut absorbed = previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id)
