@@ -1737,11 +1737,10 @@ fn stroke_ellipse_stays_inside_fitted_photo_and_clear_of_chrome_at_1x_and_2x() {
             regions: layer_ui::regions::ALL,
             ..Default::default()
         };
-        let snap = Arc::new(
-            layer_ui::UiSnapshot::from_state(dummy_session.state(), init_change, 0)
-                .publish_session(&mut dummy_session, init_change, 0),
-        );
-        host.update_snapshot(snap, 0);
+        let mut snap = layer_ui::UiSnapshot::from_state(dummy_session.state(), init_change, 0)
+            .publish_session(&mut dummy_session, init_change, 0);
+        snap.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(snap), 0);
         let live_scene = host.build_scene(logical, scale as f32, Some(true), 0).scene;
         let inv = camera.input_transform().surface_to_document;
         for i in 0..=200 {
