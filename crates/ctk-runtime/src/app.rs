@@ -13,7 +13,7 @@ use crate::ui::{CtkApp, start_ui_loop};
 use ctk_scene::CursorIcon;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub struct CtkAppHost<App: CtkApp> {
     pub shared: Arc<SharedState<App::Snapshot>>,
@@ -206,7 +206,7 @@ impl<App: CtkApp> CtkAppHost<App> {
     }
 
     pub fn ui_presents(&self) -> u64 {
-        self.shared.telemetry.ui_presents.load(Ordering::Acquire)
+        self.shared.telemetry.ui_presents.get()
     }
 
     pub fn sync_compositor(&self, timeout: std::time::Duration) -> bool {
@@ -233,14 +233,11 @@ impl<App: CtkApp> CtkAppHost<App> {
     }
 
     pub fn wait_configured(&self, timeout: Duration) -> Result<(), String> {
-        let deadline = Instant::now() + timeout;
-        while !self.layout().configured || self.ui_presents() == 0 {
-            if Instant::now() >= deadline {
-                return Err("Timed out waiting for initial window presentation".into());
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        if self.shared.telemetry.ui_presents.wait_first(timeout) && self.layout().configured {
+            Ok(())
+        } else {
+            Err("Timed out waiting for initial window presentation".into())
         }
-        Ok(())
     }
 
     pub fn teardown(&mut self) -> Teardown {

@@ -528,7 +528,7 @@ pub struct SharedTelemetry {
     pub(crate) observed_pointer: Mutex<Option<[f32; 2]>>,
     pub(crate) next_feedback_seq: AtomicU64,
     pub(crate) swapchain_reconfigures: AtomicU64,
-    pub(crate) ui_presents: AtomicU64,
+    pub(crate) ui_presents: PresentCount,
     pub(crate) built_scene_seq: AtomicU64,
     pub(crate) settled_scene_seq: AtomicU64,
     pub(crate) host_textures: Mutex<Option<Arc<dyn crate::platform::HostTextureSource>>>,
@@ -537,6 +537,27 @@ pub struct SharedTelemetry {
     pub tooltip_popup_mapped: AtomicBool,
     pub ui_parked: AtomicBool,
     pub closed: WindowClosed,
+}
+
+#[derive(Default)]
+pub struct PresentCount {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl PresentCount {
+    pub(crate) fn record(&self) {
+        *self.count.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    pub fn get(&self) -> u64 {
+        *self.count.lock().unwrap()
+    }
+
+    pub fn wait_first(&self, timeout: std::time::Duration) -> bool {
+        *self.changed.wait_timeout_while(self.count.lock().unwrap(), timeout, |count| *count == 0).unwrap().0 > 0
+    }
 }
 
 #[derive(Default)]
@@ -573,7 +594,7 @@ impl Default for SharedTelemetry {
             observed_pointer: Mutex::new(None),
             next_feedback_seq: AtomicU64::new(1),
             swapchain_reconfigures: AtomicU64::new(0),
-            ui_presents: AtomicU64::new(0),
+            ui_presents: PresentCount::default(),
             built_scene_seq: AtomicU64::new(0),
             settled_scene_seq: AtomicU64::new(0),
             host_textures: Mutex::new(None),
@@ -1706,5 +1727,24 @@ mod window_closed_tests {
         assert!(waiter.join().unwrap(), "the waiter wakes to a closed window");
         closed.wait();
         assert!(closed.is_closed(), "a closed window stays closed");
+    }
+}
+
+#[cfg(test)]
+mod present_count_tests {
+    use super::PresentCount;
+    use std::sync::Arc;
+
+    #[test]
+    fn p8_4_waiting_for_the_first_present_wakes_on_the_present_and_times_out_without_one() {
+        let presents = Arc::new(PresentCount::default());
+        assert!(!presents.wait_first(std::time::Duration::ZERO), "no present yet");
+        let waiter = std::thread::spawn({
+            let presents = Arc::clone(&presents);
+            move || presents.wait_first(std::time::Duration::from_secs(30))
+        });
+        presents.record();
+        assert!(waiter.join().unwrap(), "the first present wakes the waiter");
+        assert_eq!(presents.get(), 1);
     }
 }

@@ -1713,7 +1713,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.dirty = true;
             self.pending_damage.mark_full();
         }
-        self.shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
+        self.shared.telemetry.ui_presents.record();
         RUN_AGAIN
     }
 }

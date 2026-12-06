@@ -8,7 +8,8 @@ const BINDING_CRATES: &[&str] = &["layer-ui-kit", "layer-ui-app", "layer-ui-owne
 const POLICY_CRATES: &[&str] = &["layer-ui", "layer-host"];
 const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/ctk-loop/src/lib.rs", 1, "the loop waker's own deadline wait"),
-    ("crates/ctk-runtime/src/app.rs", 3, "P8-4: wait_configured polls and the compositor barrier deadline"),
+    ("crates/ctk-runtime/src/app.rs", 1, "the compositor barrier deadline"),
+    ("crates/ctk-runtime/src/state.rs", 1, "the caller's deadline for the first present"),
     ("crates/ctk-win32/src/shell.rs", 2, "the vblank stand-in when DwmFlush fails"),
     ("crates/ctk/src/style/mod.rs", 3, "motion tokens"),
     ("crates/layer-ui-kit/src/components/bubble.rs", 2, "bubble fade motion"),
