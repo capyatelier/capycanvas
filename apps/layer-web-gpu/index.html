@@ -10,8 +10,9 @@
 @media (prefers-color-scheme: light) { :root { --launch-background: #b8b8b8; --launch-mark: #2e2e32; --launch-notice: #666666; } }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); }
 #capy { width: 100vw; height: 100dvh; }
-#launch { position: fixed; inset: 0; z-index: 1; display: grid; place-content: center; background: var(--launch-background); }
-#launch-mark { width: var(--launch-mark-size); height: var(--launch-mark-size); color: var(--launch-mark); }
+#launch { position: fixed; inset: 0; z-index: 1; background: var(--launch-background); }
+#launch-mark { position: absolute; left: calc((100vw - var(--launch-mark-size)) / 2); top: calc((100dvh - var(--launch-mark-size)) / 2); width: var(--launch-mark-size); height: var(--launch-mark-size); color: var(--launch-mark); }
+@supports (left: round(1.5px, 1px)) { #launch-mark { left: round(calc((100vw - var(--launch-mark-size)) / 2), 1px); top: round(calc((100dvh - var(--launch-mark-size)) / 2), 1px); } }
 #launch-notice { position: absolute; left: 0; right: 0; top: calc(50% + var(--launch-mark-size) * 0.4232 + 18px); margin: 0; padding: 0 20px; color: var(--launch-notice); font: 14.67px/1.4 "Adwaita Sans", system-ui, sans-serif; text-align: center; }
 </style>
 </head>

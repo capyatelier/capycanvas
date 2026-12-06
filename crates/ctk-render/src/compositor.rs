@@ -784,6 +784,17 @@ impl UiRenderer {
 
     pub fn register_icons(&mut self, icons: Arc<dyn IconSet>) {
         self.icon_atlas.register(icons);
+        self.sync_large_icons(None);
+    }
+
+    fn sync_large_icons(&mut self, device: Option<&wgpu::Device>) {
+        for id in self.icon_atlas.take_released() {
+            self.external_textures.remove(&id);
+        }
+        let Some(device) = device else { return };
+        for (id, view) in self.icon_atlas.take_created() {
+            self.register_texture(device, id, &view);
+        }
     }
 
     pub fn prewarm_pipelines(&mut self, device: &wgpu::Device) -> PrewarmQueue {
@@ -2664,9 +2675,12 @@ impl UiRenderer {
                         continue;
                     }
                     let icon_px = px_bounds.width.max(px_bounds.height).round().max(1.0) as u32;
-                    let Some((entry, inked)) = self.icon_atlas.get_or_rasterize(queue, *icon, icon_px, *tint) else {
+                    let Some((entry, inked)) = self.icon_atlas.get_or_rasterize(device, queue, *icon, icon_px, *tint) else {
                         continue;
                     };
+                    if entry.texture_id != 0 {
+                        self.sync_large_icons(Some(device));
+                    }
                     let tint = if inked { &[1.0, 1.0, 1.0, tint[3]] } else { tint };
                     let mut uv = entry.uv;
                     let Some((clip_rect, clip_radii)) = resolved_clip.atlas(*rotation, &mut px_bounds, &mut uv) else { continue };
@@ -2681,7 +2695,7 @@ impl UiRenderer {
                         clip_rect,
                         clip_radii,
                     });
-                    self.push_batch(PipelineKind::Image, 0, start, 1, px_rect);
+                    self.push_batch(PipelineKind::Image, entry.texture_id, start, 1, px_rect);
                 }
 
                 DrawCmd::Image {

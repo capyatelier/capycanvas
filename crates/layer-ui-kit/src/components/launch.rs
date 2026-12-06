@@ -113,3 +113,81 @@ impl LaunchTimeline {
         })
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use std::sync::Arc;
+
+    use ctk::{Component, Components, SceneAssembly};
+    use ctk_scene::{SceneTransaction, Size, TransformTree};
+    use resvg::{tiny_skia, usvg};
+
+    use super::*;
+    use crate::color_shaders::gpu_tests::render_scene;
+
+    const VIEWPORT: [f32; 2] = [800.0, 640.0];
+
+    struct Cover(LaunchMark);
+
+    impl Component for Cover {
+        type Key = u8;
+        type BuildCtx<'a> = CapyTheme;
+        type EventCtx<'a> = ();
+        type Target = ();
+        type Msg = ();
+        fn key(&self) -> u8 { 0 }
+
+        fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, (), u8>) {
+            let cover = LaunchCover::<()> { mark: Some(self.0), caption: "", caption_opacity: 0.0, input: None };
+            cover.paint(ctx, inputs.current_frame(), VIEWPORT);
+        }
+    }
+
+    fn render_cover(theme: &CapyTheme, mark: LaunchMark, scale: f32) -> (Vec<u8>, [u32; 2], Rect) {
+        let mut components = Components::new();
+        components.push(Cover(mark));
+        let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, 0.0);
+        components.build_scene(theme, VIEWPORT, scale, &mut assembly.splice_target());
+        let extent = VIEWPORT.map(|side| (side * scale) as u32);
+        let mut tx = SceneTransaction::empty(Size::new(VIEWPORT[0], VIEWPORT[1]), scale);
+        *Arc::make_mut(&mut tx.display_list) = assembly.list;
+        let layout = LaunchCover::<()> { mark: Some(mark), caption: "", caption_opacity: 0.0, input: None }.layout(theme, VIEWPORT);
+        (render_scene(extent, &tx, None), extent, layout.mark)
+    }
+
+    fn reference_coverage(icon: &str, size_px: u32) -> tiny_skia::Pixmap {
+        let svg = crate::capy_icons().svg(icon).unwrap().replace("currentColor", "#ffffff");
+        let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).unwrap();
+        let scale = size_px as f32 / tree.size().width().max(tree.size().height());
+        let mut pixmap = tiny_skia::Pixmap::new(size_px, size_px).unwrap();
+        resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+        pixmap
+    }
+
+    #[test]
+    fn launch_mark_is_rasterized_at_the_device_size() {
+        let theme = CapyTheme::dark_default();
+        let (ink, ground) = (theme.palette.text.0, theme.palette.surround.0);
+        let axis = [0, 1, 2].map(|k| (ink[k] - ground[k]) * 255.0);
+        let axis_len = axis.iter().map(|v| v * v).sum::<f32>();
+        for scale in [1.0_f32, 2.0, 3.0] {
+            let icon = layer_ui::ZenIcon::LookingUp.launch_mark();
+            let (pixels, extent, rect) = render_cover(&theme, icon, scale);
+            let size_px = (rect.width * scale).round() as u32;
+            assert_eq!(size_px, (252.0 * scale) as u32);
+            let reference = reference_coverage(icon.icon, size_px);
+            let (left, top) = ((rect.x * scale) as u32, (rect.y * scale) as u32);
+            let ground_px: [f32; 3] = std::array::from_fn(|k| ground[k] * 255.0);
+            let mut worst = 0.0_f32;
+            for y in 0..size_px {
+                for x in 0..size_px {
+                    let at = (((top + y) * extent[0] + left + x) * 4) as usize;
+                    let along = (0..3).map(|k| (f32::from(pixels[at + k]) - ground_px[k]) * axis[k]).sum::<f32>() / axis_len;
+                    let expected = f32::from(reference.pixel(x, y).unwrap().alpha()) / 255.0;
+                    worst = worst.max((along - expected).abs());
+                }
+            }
+            assert!(worst < 0.02, "the mark drifts {worst:.3} from a {size_px} px raster at {scale}x");
+        }
+    }
+}

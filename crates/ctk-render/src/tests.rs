@@ -3448,10 +3448,38 @@ fn uc3_icon_atlas_keeps_room_for_this_frame_after_animated_sizes_fill_it() {
     let (chevron, page) = (ctk_scene::IconId::from_static("chevron-down"), ctk_scene::IconId::from_static("page"));
     for size in 24..=200 {
         atlas.begin_frame();
-        assert!(atlas.get_or_rasterize(&queue, chevron, size, [1.0; 4]).is_some(), "a dialog opening at {size} px");
+        assert!(atlas.get_or_rasterize(&device, &queue, chevron, size, [1.0; 4]).is_some(), "a dialog opening at {size} px");
     }
     atlas.begin_frame();
     for size in [32, 48, 96] {
-        assert!(atlas.get_or_rasterize(&queue, page, size, [1.0; 4]).is_some(), "the settled dialog's {size} px icon draws nothing");
+        assert!(atlas.get_or_rasterize(&device, &queue, page, size, [1.0; 4]).is_some(), "the settled dialog's {size} px icon draws nothing");
     }
+}
+
+#[test]
+fn large_icons_get_their_own_texture_and_release_it_when_a_newer_size_replaces_it() {
+    struct Dot;
+    impl crate::IconSet for Dot {
+        fn svg(&self, _: &str) -> Option<&'static str> {
+            Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle fill="currentColor" cx="8" cy="8" r="6"/></svg>"#)
+        }
+    }
+    let (device, queue) = headless_device();
+    let mut atlas = crate::icons::IconAtlas::new(&device);
+    atlas.register(Arc::new(Dot));
+    let dot = ctk_scene::IconId::from_static("dot");
+    atlas.begin_frame();
+    let (small, _) = atlas.get_or_rasterize(&device, &queue, dot, 256, [1.0; 4]).unwrap();
+    let (first, _) = atlas.get_or_rasterize(&device, &queue, dot, 756, [1.0; 4]).unwrap();
+    assert_eq!(small.texture_id, 0);
+    assert_ne!(first.texture_id, 0);
+    assert_eq!(atlas.take_created().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [first.texture_id]);
+    assert_eq!(atlas.get_or_rasterize(&device, &queue, dot, 756, [1.0; 4]).unwrap().0, first);
+    assert!(atlas.take_created().is_empty() && atlas.take_released().is_empty());
+    atlas.begin_frame();
+    let (second, _) = atlas.get_or_rasterize(&device, &queue, dot, 504, [1.0; 4]).unwrap();
+    assert_ne!(second.texture_id, first.texture_id);
+    assert_eq!(atlas.take_released(), [first.texture_id]);
+    atlas.register(Arc::new(Dot));
+    assert_eq!(atlas.take_released(), [second.texture_id]);
 }

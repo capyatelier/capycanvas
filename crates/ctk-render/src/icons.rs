@@ -8,6 +8,9 @@ use resvg::usvg;
 
 const ICON_ATLAS_SIZE: u32 = 1024;
 const ICON_PADDING: u32 = 1;
+const ATLAS_ICON_MAX_PX: u32 = 256;
+const LARGE_ICON_MAX_PX: u32 = 2048;
+const LARGE_ICON_TEXTURE_BASE: u64 = 1 << 62;
 
 const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
     (
@@ -44,8 +47,7 @@ fn window_control_svg(name: &str) -> Option<&'static str> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct IconEntry {
     pub(crate) uv: [f32; 4],
-    width: u32,
-    height: u32,
+    pub(crate) texture_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -58,6 +60,11 @@ struct IconKey {
 struct Slot {
     entry: IconEntry,
     alloc: AllocId,
+    used: u64,
+}
+
+struct LargeSlot {
+    entry: IconEntry,
     used: u64,
 }
 
@@ -76,8 +83,24 @@ pub(crate) struct IconAtlas {
     allocator: AtlasAllocator,
     icons: Option<Arc<dyn IconSet>>,
     entries: HashMap<IconKey, Slot>,
+    large: HashMap<IconKey, LargeSlot>,
+    created: Vec<(u64, wgpu::TextureView)>,
+    released: Vec<u64>,
+    next_large: u64,
     raster_count: u64,
     frame: u64,
+}
+
+fn rasterize(svg: &str, size_px: u32, ink: Option<[u8; 3]>) -> Option<tiny_skia::Pixmap> {
+    let tree = usvg::Tree::from_str(&tinted_svg(svg, ink), &usvg::Options::default()).ok()?;
+    let tree_size = tree.size();
+    let max_dim = tree_size.width().max(tree_size.height()).max(1e-3);
+    let scale = size_px as f32 / max_dim;
+    let dx = (size_px as f32 - tree_size.width() * scale) * 0.5;
+    let dy = (size_px as f32 - tree_size.height() * scale) * 0.5;
+    let mut pixmap = tiny_skia::Pixmap::new(size_px, size_px)?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy), &mut pixmap.as_mut());
+    Some(pixmap)
 }
 
 impl IconAtlas {
@@ -103,6 +126,10 @@ impl IconAtlas {
             allocator: AtlasAllocator::new(size2(ICON_ATLAS_SIZE as i32, ICON_ATLAS_SIZE as i32)),
             icons: None,
             entries: HashMap::new(),
+            large: HashMap::new(),
+            created: Vec::new(),
+            released: Vec::new(),
+            next_large: 0,
             raster_count: 0,
             frame: 0,
         }
@@ -112,6 +139,48 @@ impl IconAtlas {
         self.icons = Some(icons);
         self.entries.clear();
         self.allocator.clear();
+        self.created.clear();
+        self.released.extend(self.large.drain().map(|(_, slot)| slot.entry.texture_id));
+    }
+
+    pub(crate) fn take_created(&mut self) -> Vec<(u64, wgpu::TextureView)> {
+        std::mem::take(&mut self.created)
+    }
+
+    pub(crate) fn take_released(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.released)
+    }
+
+    fn insert_large(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, key: IconKey, pixmap: &tiny_skia::Pixmap) -> IconEntry {
+        let stale: Vec<IconKey> = self.large.iter().filter(|(_, slot)| slot.used < self.frame).map(|(&key, _)| key).collect();
+        for key in stale {
+            if let Some(slot) = self.large.remove(&key) {
+                self.released.push(slot.entry.texture_id);
+            }
+        }
+        let extent = wgpu::Extent3d { width: key.size_px, height: key.size_px, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui large icon"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            pixmap.data(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(key.size_px * 4), rows_per_image: Some(key.size_px) },
+            extent,
+        );
+        let entry = IconEntry { uv: [0.0, 0.0, 1.0, 1.0], texture_id: LARGE_ICON_TEXTURE_BASE + self.next_large };
+        self.next_large += 1;
+        self.created.push((entry.texture_id, texture.create_view(&wgpu::TextureViewDescriptor::default())));
+        self.large.insert(key, LargeSlot { entry, used: self.frame });
+        self.raster_count = self.raster_count.saturating_add(1);
+        entry
     }
 
     pub(crate) fn begin_frame(&mut self) {
@@ -139,12 +208,13 @@ impl IconAtlas {
 
     pub(crate) fn get_or_rasterize(
         &mut self,
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
         icon: IconId,
         size_px: u32,
         tint: [f32; 4],
     ) -> Option<(IconEntry, bool)> {
-        let size_px = size_px.clamp(1, 256);
+        let size_px = size_px.clamp(1, LARGE_ICON_MAX_PX);
         let svg_src = self.icons.as_ref().map_or_else(|| window_control_svg(icon.as_str()), |icons| icons.resolve(icon))?;
         let ink = has_own_colors(svg_src).then(|| [0, 1, 2].map(|i| (tint[i].clamp(0.0, 1.0) * 255.0).round() as u8));
         let key = IconKey { icon, size_px, ink };
@@ -152,18 +222,14 @@ impl IconAtlas {
             slot.used = self.frame;
             return Some((slot.entry, ink.is_some()));
         }
-        let normalized = tinted_svg(svg_src, ink);
-        let options = usvg::Options::default();
-        let tree = usvg::Tree::from_str(&normalized, &options).ok()?;
-        let tree_size = tree.size();
-        let max_dim = tree_size.width().max(tree_size.height()).max(1e-3);
-        let scale = size_px as f32 / max_dim;
-        let dx = (size_px as f32 - tree_size.width() * scale) * 0.5;
-        let dy = (size_px as f32 - tree_size.height() * scale) * 0.5;
-
-        let mut pixmap = tiny_skia::Pixmap::new(size_px, size_px)?;
-        let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
-        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        if let Some(slot) = self.large.get_mut(&key) {
+            slot.used = self.frame;
+            return Some((slot.entry, ink.is_some()));
+        }
+        let pixmap = rasterize(svg_src, size_px, ink)?;
+        if size_px > ATLAS_ICON_MAX_PX {
+            return Some((self.insert_large(device, queue, key, &pixmap), ink.is_some()));
+        }
 
         let alloc_w = size_px + ICON_PADDING * 2;
         let alloc_h = size_px + ICON_PADDING * 2;
@@ -212,8 +278,7 @@ impl IconAtlas {
                 (x + size_px) as f32 * inv,
                 (y + size_px) as f32 * inv,
             ],
-            width: size_px,
-            height: size_px,
+            texture_id: 0,
         };
         self.entries.insert(key, Slot { entry, alloc: alloc.id, used: self.frame });
         self.raster_count = self.raster_count.saturating_add(1);
