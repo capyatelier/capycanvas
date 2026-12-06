@@ -256,6 +256,7 @@ impl DocumentRequest {
         match self {
             Self::Open => (localization.text(MessageId::DOCUMENTS_OPEN_PHOTOS_FILTER),
                 std::iter::once("capy").chain(layer_color::photo::extensions()).collect()),
+            Self::Place => (localization.text(MessageId::DOCUMENTS_DELIVERY_IMAGES), layer_color::photo::extensions().collect()),
             _ => {
                 let (name, extension) = self.filter(localization);
                 (name, vec![extension])

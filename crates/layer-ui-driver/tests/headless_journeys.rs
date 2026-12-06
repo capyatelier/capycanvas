@@ -1576,6 +1576,31 @@ fn keymap_exports_to_the_chosen_file_and_imports_it_into_the_shared_preview() {
 }
 
 #[test]
+fn place_image_asks_for_several_images_and_places_each_chosen_one() {
+    use ctk_runtime::services::{FileChoice, FileChooserMode};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("place-image");
+    let photos = ["First photo.png", "Second photo.png"].map(|name| directory.join(name));
+    for photo in &photos { std::fs::write(photo, include_bytes!("../../layer-render-wgpu/src/fixtures/fill-pencil-references.png")).unwrap(); }
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
+    let layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
+    let app = headless.app();
+    chooser.answer(FileChoice::Selected(photos.iter().map(FileHandle::local).collect()));
+    app.dispatch(UiAction::Invoke { command: CommandId::ImportImage }).unwrap();
+    assert!(wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.document.layers.len() == layers + 2
+            && s.host.requests.is_empty() && s.progress.is_none() && s.host.host_error.is_none())
+    }), "both chosen images are placed as layers");
+    let request = &chooser.chooser_requests()[0];
+    assert_eq!(request.mode, FileChooserMode::Open { multiple: true });
+    assert!(request.filters[0].extensions.contains(&"png") && !request.filters[0].extensions.contains(&"capy"));
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(

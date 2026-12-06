@@ -577,7 +577,7 @@ fn property_row((title, detail): &(String, String)) -> FormBlock<'_, DialogItem>
 }
 
 fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogItem> {
-    let sources = (!view.sources.is_empty()).then(|| FormBlock::Heading(&*view.source_images));
+    let sources = (!view.sources.is_empty()).then(|| FormBlock::Heading(&view.source_images));
     Form { blocks: view.rows.iter().map(property_row).chain(sources).chain(view.sources.iter().map(property_row))
         .chain([row(DialogItem::PropertiesAppearance, "", FormControl::Action(&view.proof))]).collect() }
 }

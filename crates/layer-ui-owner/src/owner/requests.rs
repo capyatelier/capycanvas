@@ -101,7 +101,7 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooser
     FileChooserRequest {
         mode: match request {
             DocumentRequest::Save { name, .. } => FileChooserMode::Save { name: name.clone() },
-            _ => FileChooserMode::Open { multiple: matches!(request, DocumentRequest::Open) },
+            _ => FileChooserMode::Open { multiple: matches!(request, DocumentRequest::Open | DocumentRequest::Place) },
         },
         title: request.title(localization),
         accept_label: request.accept_label(localization),
@@ -505,8 +505,7 @@ impl HostRequests {
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
                     Some((files, center)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center) })),
-                    None if matches!(request, DocumentRequest::Open) => self.choose(id, document_chooser(request, session)),
-                    None => continue,
+                    None => self.choose(id, document_chooser(request, session)),
                 },
                 HostRequestKind::Document { request: DocumentRequest::New } => {
                     new.push(id);
@@ -666,6 +665,14 @@ impl HostRequests {
                     Err(error) => session.complete_document_request(id.request, Err(error)),
                 },
                 None => session.complete_document_request(id.request, Ok(false)),
+            },
+            ResultKind::Picked(Ok(FileChoice::Selected(files))) if placing && !cancelled => match session.image_placement_context(None, None) {
+                Ok(context) => {
+                    self.running.insert(id, job);
+                    self.import_images(id, files.into_iter().map(clipboard::ImageSource::File).collect(), session, context);
+                    return Ok(None);
+                }
+                Err(error) => session.complete_document_request(id.request, Err(error)),
             },
             ResultKind::Dropped(files, center) if placing && !cancelled => match session.image_placement_context(center, None) {
                 Ok(context) => {
