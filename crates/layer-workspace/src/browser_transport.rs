@@ -36,6 +36,21 @@ impl WorkspaceStore for BrowserStore {
         .map_err(Into::into)
     }
 }
+const OWNER_KEY: &str = "capy.workspace.owner";
+
+pub fn browser_owner() -> Owner {
+    let window = web_sys::window();
+    let session = window.as_ref().and_then(|window| window.session_storage().ok().flatten());
+    let navigation = window.as_ref().and_then(web_sys::Window::performance).map(|performance| performance.get_entries_by_type("navigation").get(0));
+    let reloaded = navigation.and_then(|entry| js_sys::Reflect::get(&entry, &"type".into()).ok()).and_then(|kind| kind.as_string()).is_some_and(|kind| kind == "reload");
+    let saved = session.as_ref().and_then(|session| session.get_item(OWNER_KEY).ok().flatten());
+    let owner = Owner::reloaded(reloaded, saved.as_deref());
+    if let (Some(session), Ok(saved)) = (&session, serde_json::to_string(&owner)) {
+        let _ = session.set_item(OWNER_KEY, &saved);
+    }
+    owner
+}
+
 fn store_error(value: JsValue) -> StoreError {
     web_sys::console::info_1(&value);
     let text = value.as_string().unwrap_or_else(|| format!("{value:?}"));

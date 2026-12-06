@@ -2534,6 +2534,8 @@ dependencies = [
  "layer-host",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-ui-owner",
+ "layer-workspace",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

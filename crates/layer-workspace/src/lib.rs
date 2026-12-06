@@ -49,7 +49,7 @@ pub type HostStore = StoreWorker;
 #[cfg(target_arch = "wasm32")]
 mod browser_transport;
 #[cfg(target_arch = "wasm32")]
-pub use browser_transport::{BrowserStore, workspace_database};
+pub use browser_transport::{BrowserStore, browser_owner, workspace_database};
 #[cfg(target_arch = "wasm32")]
 pub type HostStore = BrowserStore;
 

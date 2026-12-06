@@ -5,26 +5,30 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ctk-loop = { path = "../../crates/ctk-loop" }
+ctk-runtime = { path = "../../crates/ctk-runtime" }
 ctk-web = { path = "../../crates/ctk-web" }
+js-sys = "0.3"
 layer-canvas-host = { path = "../../crates/layer-canvas-host" }
 layer-color = { path = "../../crates/layer-color" }
 layer-core = { path = "../../crates/layer-core" }
+layer-host = { path = "../../crates/layer-host" }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
+layer-ui = { path = "../../crates/layer-ui" }
+layer-ui-owner = { path = "../../crates/layer-ui-owner" }
+layer-workspace = { path = "../../crates/layer-workspace" }
+wasm-bindgen = "0.2.128"
+wasm-bindgen-futures = "0.4.78"
 wgpu.workspace = true
-web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement"] }
+web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement", "Window"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 console_error_panic_hook = "0.1"
-ctk-runtime = { path = "../../crates/ctk-runtime" }
-js-sys = "0.3"
 layer-engine = { path = "../../crates/layer-engine" }
-layer-host = { path = "../../crates/layer-host" }
-layer-ui = { path = "../../crates/layer-ui" }
-wasm-bindgen = "0.2.128"
-wasm-bindgen-futures = "0.4.78"
-web-sys = { version = "0.3", features = ["Window"] }
 
 [[example]]
 name = "canvas_smoke"

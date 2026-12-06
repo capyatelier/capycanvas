@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Capy Canvas</title>
+<style>html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; } #capy { width: 100vw; height: 100dvh; }</style>
+</head>
+<body>
+<div id="capy"></div>
+<script type="module">
+import init, {start} from "./pkg/layer_web_gpu.js";
+import {createWorkspaceClient} from "./workspace-store.js";
+const workspaces = createWorkspaceClient(new URL("./workspace-worker.js", import.meta.url), {preload: true});
+await init();
+await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
+</script>
+</body>
+</html>

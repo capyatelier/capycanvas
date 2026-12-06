@@ -39,7 +39,7 @@ use layer_ui::{
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
     TouchPolicy, UiAction, UiChange, UiInput, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
 };
-use layer_workspace::{HostStore, Owner as WorkspaceOwner, WorkspaceController, WorkspaceInput};
+use layer_workspace::{HostStore, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 #[cfg(test)]
@@ -2857,7 +2857,7 @@ impl OwnerRuntime {
                 let due = signals.clone();
                 let ws_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || due.workspace_due());
                 WorkspaceController::new_owned_localized(
-                    store, platform, WorkspaceOwner::fresh(), wall_now_ms(),
+                    store, platform, init.services.workspace_owner(), wall_now_ms(),
                     localization.clone(), ws_wake,
                 )
             });
@@ -4469,7 +4469,7 @@ mod tests {
         let mut controller = WorkspaceController::new_owned_localized(
             store,
             Platform::Gtk,
-            WorkspaceOwner::fresh(),
+            layer_workspace::Owner::fresh(),
             wall_now_ms(),
             localization,
             wake,

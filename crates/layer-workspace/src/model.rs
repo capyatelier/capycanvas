@@ -715,6 +715,10 @@ impl Owner {
             epoch: new_id(),
         }
     }
+
+    pub fn reloaded(reload: bool, saved: Option<&str>) -> Self {
+        saved.filter(|_| reload).and_then(|saved| serde_json::from_str(saved).ok()).unwrap_or_else(Self::fresh)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claim {

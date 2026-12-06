@@ -66,6 +66,18 @@ Where to look in [`apps/layer-web`](../../apps/layer-web):
 | `legacy-restart-store.js` | Read-only import of released IndexedDB recovery. |
 | `src/` | The `layer-web` crate that the JavaScript calls. |
 
+### GPU UI app
+
+`./apps/layer-web-gpu/run.sh` builds the ctk app into `apps/layer-web-gpu/site`
+and serves it at `http://127.0.0.1:4174` (`LAYER_WEB_GPU_PORT`,
+`LAYER_WEB_GPU_SITE`). The page calls `start` with its glue URL so Workers can
+instantiate the same module: byte jobs run on `ctk-web` worker lanes, and
+workspaces use `apps/layer-web`'s `workspace-store.js` on `workspace-worker.js`.
+`node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
+Chromium and checks that a worker encoded its tiles;
+`node crates/ctk-web/smoke/teardown.mjs` checks that closing a ctk web app
+detaches its canvases and listeners before teardown finishes.
+
 ### Changing the host
 
 - **Preserve shared paint values.** Send straight RGBA glass channels directly

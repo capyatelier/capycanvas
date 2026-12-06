@@ -285,6 +285,9 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspace_store(&self) -> Option<layer_workspace::HostStore>;
+    fn workspace_owner(&self) -> layer_workspace::Owner {
+        layer_workspace::Owner::fresh()
+    }
     fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {

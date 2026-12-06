@@ -485,3 +485,14 @@ fn browser_records_that_cannot_be_read_leave_the_rest_of_the_store_readable() {
     let StoreResponse::List(items) = db.execute(StoreRequest::List, 2).unwrap() else { panic!() };
     assert_eq!(items.iter().map(|item| &item.id).collect::<Vec<_>>(), [&good.id]);
 }
+
+#[test]
+fn a_reloaded_document_keeps_its_saved_owner_and_other_documents_start_fresh() {
+    let saved = Owner::fresh();
+    let text = serde_json::to_string(&saved).unwrap();
+    assert_eq!(Owner::reloaded(true, Some(&text)), saved);
+    assert_ne!(Owner::reloaded(false, Some(&text)), saved);
+    assert_ne!(Owner::reloaded(true, None), saved);
+    let unreadable = Owner::reloaded(true, Some(r#"{"id":"kept"}"#));
+    assert_ne!(unreadable.id, "kept");
+}

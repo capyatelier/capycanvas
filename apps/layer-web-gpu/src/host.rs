@@ -1,0 +1,84 @@
+use crate::canvas::{WebCanvasParent, install_raster_workers, platform};
+use ctk_loop::LoopHost;
+use ctk_runtime::router::InputDevice;
+use ctk_web::{FrameLoopHost, WebEmbedded, WebPlatform};
+use layer_ui::PenDeviceInfo;
+use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, HostStore, SettingsStore};
+use std::sync::Arc;
+use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
+
+const APP_ID: &str = "art.capycanvas.web";
+const ROOT_ID: &str = "capy";
+
+struct WebHostServices {
+    workspaces: JsValue,
+}
+
+impl WebHostServices {
+    fn client_method(&self, name: &str) -> Option<js_sys::Function> {
+        js_sys::Reflect::get(&self.workspaces, &name.into()).ok()?.dyn_into().ok()
+    }
+}
+
+impl HostServices for WebHostServices {
+    fn platform(&self) -> layer_ui::Platform {
+        layer_ui::Platform::Web
+    }
+
+    fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
+        platform()
+    }
+
+    fn workspace_store(&self) -> Option<HostStore> {
+        self.client_method("execute").map(HostStore::new)
+    }
+
+    fn workspace_owner(&self) -> layer_workspace::Owner {
+        let owner = layer_workspace::browser_owner();
+        if let Some(hold) = self.client_method("holdOwner") {
+            let _ = hold.call1(&self.workspaces, &owner.id.as_str().into());
+        }
+        owner
+    }
+
+    fn settings_store(&self) -> Result<Option<SettingsStore>, String> {
+        Ok(Some(SettingsStore::browser()))
+    }
+}
+
+fn pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
+    Arc::new(PenDeviceInfo { id: device.id, key: "web:pen".into(), label: "Pen".into(), native_to_surface: layer_core::TiltAxes::default() })
+}
+
+fn window_size() -> [u32; 2] {
+    web_sys::window().map_or([1280, 800], |window| {
+        let dimension = |value: Result<JsValue, JsValue>| value.ok().and_then(|value| value.as_f64()).unwrap_or(800.0) as u32;
+        [dimension(window.inner_width()), dimension(window.inner_height())]
+    })
+}
+
+#[wasm_bindgen]
+pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
+    ctk_web::report_panics();
+    ctk_web::set_glue_url(&glue);
+    let services = WebHostServices { workspaces };
+    if let Some(initialize) = services.client_method("initialize") {
+        initialize.call1(&services.workspaces, &wasm_bindgen::module())?;
+    }
+    let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let instance = layer_host::gpu::process_instance((platform().instance_descriptor)());
+    let gpu = layer_host::gpu::process_gpu_headless(&instance, &localizer, wgpu::PowerPreference::HighPerformance).await?;
+    install_raster_workers(&gpu.factory, FrameLoopHost.worker_lane("capy-raster-encode")?);
+    let app = GpuApp::launch_with_platform(APP_ID, window_size(), Arc::new(services), Box::new(WebPlatform::new(ROOT_ID)), |embedded: WebEmbedded| {
+        let canvas = embedded.content_canvas().ok_or("The web shell has no canvas layer")?;
+        Ok(CanvasHostInit {
+            parent: Arc::new(WebCanvasParent::new(canvas)),
+            surface_lease: Arc::new(()),
+            screen: None,
+            pen_info_fn: Arc::new(pen_device_info),
+        })
+    })?;
+    std::mem::forget(app);
+    Ok(())
+}
