@@ -11453,7 +11453,7 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     use crate::property_nodes::PropertyTarget;
     use layer_ui::BrushSettingsAction;
     use layer_ui_kit::components::form::FormTarget as T;
-    use layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID;
+    let floating = layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node();
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
     let [fast, standard, emphasized] = [motion.fast, motion.standard, motion.emphasized].map(|d| d.as_nanos() as u64);
@@ -11465,12 +11465,12 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     let opened = host.build_scene(viewport, 1.0, Some(true), 0);
-    let panel = PropertyTarget::Surface(FLOATING_PANEL_NODE_ID);
+    let panel = PropertyTarget::Surface(floating);
     assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, emphasized);
     assert_eq!(surface_motion_at(&mut host, emphasized, &panel), None);
-    let area = node_bounds(&host, FLOATING_PANEL_NODE_ID);
+    let area = node_bounds(&host, floating);
 
     let view = session.state().brush_settings.clone().unwrap();
     let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
@@ -11844,7 +11844,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
 
     let before = session.state().brush_settings.as_ref().unwrap().bounds;
-    let grip = node_center(&mut host, layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID);
+    let grip = node_center(&mut host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
     let grip = [grip[0], before.y + 12.0];
     let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip, viewport, 7_000_000).into_ui_actions().collect();
     drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_100_000).into_ui_actions());

@@ -280,7 +280,7 @@ pub struct PageDialog<'a, I, K> {
 }
 
 pub struct FloatingPanel<'a, I, K> {
-    pub dialog: NodeId,
+    pub id: a11y::FloatingPanelId,
     pub bounds: Rect,
     pub narrow: bool,
     pub modal: bool,
@@ -659,7 +659,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
         (part.node().expect("form parts have nodes"), controls.hit(part))
     });
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
-    let dialog = panel.dialog;
+    let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };

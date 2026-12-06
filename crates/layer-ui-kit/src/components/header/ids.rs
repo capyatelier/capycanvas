@@ -38,8 +38,31 @@ pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
 pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
 pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
 pub const TOOLBAR_PROMPT_DIALOG_NODE_ID: NodeId = NodeId(80_103);
-pub const FLOATING_PANEL_NODE_ID: NodeId = NodeId(80_500);
-pub const CALIBRATION_PANEL_NODE_ID: NodeId = NodeId(80_501);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatingPanelId {
+    BrushSettings,
+    Calibration,
+}
+
+impl FloatingPanelId {
+    pub const fn node(self) -> NodeId { NodeId(80_500 + self as u64) }
+}
 
 pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
 pub fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }
+
+#[cfg(test)]
+mod floating_panel_tests {
+    use super::*;
+
+    #[test]
+    fn floating_panels_have_distinct_dialog_nodes_apart_from_other_dialogs() {
+        const ALL: [FloatingPanelId; 2] = [FloatingPanelId::BrushSettings, FloatingPanelId::Calibration];
+        let fixed = [PAGE_DIALOG_NODE_ID, PROGRESS_DIALOG_NODE_ID, TOOLBAR_PROMPT_DIALOG_NODE_ID, WORKSPACE_CLOSE_DIALOG_NODE_ID];
+        for (index, panel) in ALL.into_iter().enumerate() {
+            assert!(!fixed.contains(&panel.node()));
+            assert!(ALL[index + 1..].iter().all(|other| other.node() != panel.node()));
+        }
+    }
+}

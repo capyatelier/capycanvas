@@ -7,7 +7,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_contact};
 use layer_ui_kit::components::form::{Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, FormRow, FormTarget};
-use layer_ui_kit::components::header::{ids::CALIBRATION_PANEL_NODE_ID, overlays::{FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::DialogItem;
@@ -105,9 +105,9 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let Some(calibration) = Calibration::of(frame.snapshot) else { return };
     let panel = calibration.panel();
     let floating = FloatingPanel {
-        dialog: CALIBRATION_PANEL_NODE_ID,
-        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(CALIBRATION_PANEL_NODE_ID)), sheet: false },
-        page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(CALIBRATION_PANEL_NODE_ID))),
+        id: FloatingPanelId::Calibration,
+        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), sheet: false },
+        page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
         bounds: layer_ui_kit::bounds_to_rect(panel.bounds), narrow: false, modal: panel.dialog.modal,
         eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, name: None, rename: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
