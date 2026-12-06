@@ -16,7 +16,7 @@ use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
     CanvasHostInit, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,6 +127,7 @@ impl CanvasParent for HeadlessCanvasParent {
             initial_applied: false,
             pending_launch: Mutex::new(VecDeque::new()),
             pending_feedback: VecDeque::new(),
+            presenting: HashMap::new(),
             presented: Vec::new(),
             camera_feedback: Vec::new(),
             seen_vblank_epoch: self.shared.driver.vblank_epoch(),
@@ -147,6 +148,7 @@ struct HeadlessCanvasSurface {
     initial_applied: bool,
     pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
     pending_feedback: VecDeque<PendingCanvasFeedback>,
+    presenting: HashMap<u64, PendingCanvasFeedback>,
     presented: Vec<[u64; 4]>,
     camera_feedback: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>,
     seen_vblank_epoch: u64,
@@ -163,16 +165,12 @@ impl HeadlessCanvasSurface {
         }
     }
 
-    fn complete_feedback(&mut self) {
+    fn complete_feedback(&mut self, entry: PendingCanvasFeedback, present_ns: u64) {
         let period = self.shared.driver.clock().period_ns();
-        let present_ns = self.shared.driver.clock().now_ns();
-        while let Some(entry) = self.pending_feedback.pop_front() {
-            self.frame_clock.observe(present_ns, period);
-            self.presented.push([entry.id, present_ns, period, 1]);
-            if let Some((matrix, rev, chrome_rev, queued)) = entry.camera {
-                self.camera_feedback
-                    .push((entry.id, matrix, rev, chrome_rev, queued));
-            }
+        self.frame_clock.observe(present_ns, period);
+        self.presented.push([entry.id, present_ns, period, 1]);
+        if let Some((matrix, rev, chrome_rev, queued)) = entry.camera {
+            self.camera_feedback.push((entry.id, matrix, rev, chrome_rev, queued));
         }
     }
 }
@@ -186,8 +184,14 @@ impl CanvasSurface for HeadlessCanvasSurface {
         *self.shared.last_extent.lock().unwrap() = extent;
         self.shared.presents.fetch_add(1, Ordering::AcqRel);
         self.complete_commit();
-        if self.shared.driver.mode() == PresentationMode::Auto {
-            self.complete_feedback();
+        let auto = self.shared.driver.mode() == PresentationMode::Auto;
+        let now = self.shared.driver.clock().now_ns();
+        while let Some(entry) = self.pending_feedback.pop_front() {
+            if auto {
+                self.complete_feedback(entry, now);
+            } else {
+                self.presenting.insert(self.shared.driver.request_canvas_feedback(), entry);
+            }
         }
     }
 
@@ -216,7 +220,12 @@ impl CanvasSurface for HeadlessCanvasSurface {
         if epoch != self.seen_vblank_epoch {
             self.seen_vblank_epoch = epoch;
             self.complete_commit();
-            self.complete_feedback();
+        }
+        let mut presented = self.shared.driver.take_canvas_presented(|token| self.presenting.contains_key(&token));
+        presented.sort_unstable_by_key(|&(token, _)| token);
+        for (token, present_ns) in presented {
+            let entry = self.presenting.remove(&token).expect("owned canvas feedback");
+            self.complete_feedback(entry, present_ns);
         }
         Ok(())
     }
@@ -242,7 +251,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
     }
 
     fn feedback_pending(&self) -> bool {
-        !self.pending_feedback.is_empty()
+        !self.pending_feedback.is_empty() || !self.presenting.is_empty()
     }
 
     fn watching_display(&self) -> bool {

@@ -174,6 +174,12 @@ pub(crate) struct PresentationCompletion {
     pub(crate) fire_frame_callback: bool,
 }
 
+#[derive(Default)]
+struct CanvasFeedback {
+    pending: Vec<u64>,
+    presented: Vec<(u64, u64)>,
+}
+
 struct PresentationDriverInner {
     clock: Arc<SyntheticClock>,
     mode: AtomicU8,
@@ -181,6 +187,8 @@ struct PresentationDriverInner {
     vblank_epoch: AtomicU64,
     pending_main_feedback: Mutex<VecDeque<u64>>,
     pending_popup_feedback: Mutex<VecDeque<(PopupSlot, u64)>>,
+    canvas_feedback: Mutex<CanvasFeedback>,
+    canvas_tokens: AtomicU64,
     main_frame_callback_pending: AtomicBool,
     main_presents: AtomicU64,
     popup_presents: AtomicU64,
@@ -211,6 +219,8 @@ impl HeadlessPresentationDriver {
                 vblank_epoch: AtomicU64::new(0),
                 pending_main_feedback: Mutex::new(VecDeque::new()),
                 pending_popup_feedback: Mutex::new(VecDeque::new()),
+                canvas_feedback: Mutex::default(),
+                canvas_tokens: AtomicU64::new(0),
                 main_frame_callback_pending: AtomicBool::new(false),
                 main_presents: AtomicU64::new(0),
                 popup_presents: AtomicU64::new(0),
@@ -359,7 +369,25 @@ impl HeadlessPresentationDriver {
         self.vblank_at(self.inner.clock.advance_to(target_ns))
     }
 
+    pub fn request_canvas_feedback(&self) -> u64 {
+        let token = self.inner.canvas_tokens.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner.canvas_feedback.lock().unwrap().pending.push(token);
+        token
+    }
+
+    pub fn take_canvas_presented(&self, owned: impl Fn(u64) -> bool) -> Vec<(u64, u64)> {
+        let mut canvas = self.inner.canvas_feedback.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut canvas.presented).into_iter().partition(|&(token, _)| owned(token));
+        canvas.presented = kept;
+        taken
+    }
+
     fn vblank_at(&self, presented_ns: u64) -> PresentationCompletion {
+        {
+            let mut canvas = self.inner.canvas_feedback.lock().unwrap();
+            let CanvasFeedback { pending, presented } = &mut *canvas;
+            presented.extend(pending.drain(..).map(|token| (token, presented_ns)));
+        }
         self.inner.vblank_epoch.fetch_add(1, Ordering::AcqRel);
         let main_feedback_seqs = self
             .inner
