@@ -1246,6 +1246,11 @@ impl WorkspaceHost {
         out
     }
 
+    fn popup_open(&self) -> bool {
+        self.state.popups.top_menu().is_some() || self.state.workspace.zoom.is_open()
+            || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
+    }
+
     fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
         layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
         let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
@@ -1261,7 +1266,7 @@ impl WorkspaceHost {
             .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
             .or_else(|| crate::phone::menu_outline(&self.state, snapshot, layout));
         let facts = layer_ui::ChromeFacts {
-            popup_open: self.state.popups.top_menu().is_some(),
+            popup_open: self.popup_open(),
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
             contact_tab, ..Default::default()
         };
@@ -1274,7 +1279,7 @@ impl WorkspaceHost {
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
-        let popup_open = self.state.popups.top_menu().is_some();
+        let popup_open = self.popup_open();
         if std::mem::replace(&mut self.reported_popup_open, popup_open) != popup_open
             && let Some(refresh) = self.chrome_event(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport) {
             out.ops.push(AppOutputOp::Action(refresh));

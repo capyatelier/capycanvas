@@ -531,3 +531,43 @@ fn compact_desktop_windows_present_small_toolbar_tiles_and_keep_every_control_in
         assert!(host.target_rect(crate::TargetQuery::MainMenu).is_some() || overflow, "{viewport:?}: the title bar reaches its main menu directly or through its overflow");
     }
 }
+
+#[test]
+fn presses_inside_open_phone_transients_keep_them_open() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    fn rect_center(r: ctk_scene::Rect) -> [f32; 2] { [r.x + r.width * 0.5, r.y + r.height * 0.5] }
+    fn tile(phone: &Phone, control: layer_ui::ToolbarControl) -> [f32; 2] {
+        let index = phone.session.state().workspace.layout.phone.clone().unwrap().iter().position(|t| t.control == control).unwrap();
+        center(phone.layout().tools[index])
+    }
+    let drawer = |phone: &Phone| phone.session.state().customization.drawer.is_some();
+    let popover = |phone: &mut Phone| { phone.now += 1_000_000; phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene.hit_regions.1.is_some() };
+    type Case = (&'static str, fn(&mut Phone) -> Option<[f32; 2]>, fn(&Phone) -> bool);
+    let cases: [Case; 4] = [
+        ("Capy's menu", |p| { let a = p.tap(center(p.layout().capy)); p.apply(a); menu_rect(p, M::Row([0, 0])).map(rect_center) },
+            |p| p.session.state().phone.menu && !p.session.state().phone.menu_navigation.is_root()),
+        ("the tool settings drawer", |p| { let a = p.tap(center(p.layout().settings)); p.apply(a); p.host.target_rect(crate::TargetQuery::Drawer).map(rect_center) },
+            |p| p.session.state().customization.drawer.is_some()),
+        ("a tile's panel drawer", |p| { let a = p.tap(tile(p, layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers })); p.apply(a); p.host.target_rect(crate::TargetQuery::Drawer).map(rect_center) },
+            |p| p.session.state().customization.drawer.is_some()),
+        ("a drawer with its pen dynamics popover open", |p| {
+            p.host.set_accessibility_active(true);
+            let a = p.tap(center(p.layout().settings)); p.apply(a);
+            p.now += 1_000_000_000;
+            p.host.build_scene(p.viewport, 1., Some(false), p.now);
+            let tree = p.host.build_accessibility_tree();
+            let opener = tree.nodes.iter().find(|(_, n)| n.label() == Some("Pen dynamics"))?.1.bounds()?;
+            let a = p.tap([(opener.x0 + opener.x1) as f32 * 0.5, (opener.y0 + opener.y1) as f32 * 0.5]); p.apply(a);
+            Some(center(p.layout().strength))
+        }, |p| p.session.state().customization.drawer.is_some()),
+    ];
+    for (name, open, still_open) in cases {
+        let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+        let at = open(&mut phone).unwrap_or_else(|| panic!("{name} opens"));
+        let dynamics = name.contains("pen dynamics");
+        if dynamics { assert!(drawer(&phone) && popover(&mut phone), "{name}: the popover opens over its drawer"); }
+        let actions = phone.tap(at);
+        phone.apply(actions);
+        assert!(still_open(&phone), "{name} stays open after the press");
+    }
+}
