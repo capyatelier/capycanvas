@@ -2171,6 +2171,7 @@ impl LaunchFrame {
         self.submitted = true;
         Some(request.completion.clone())
     }
+    fn waiting(&self) -> bool { self.requested.is_some() && !self.submitted }
     fn take_presented(&mut self) -> Option<LaunchRequest> {
         if !self.submitted || !self.requested.as_ref()?.completion.ready() { return None; }
         self.submitted = false;
@@ -3768,7 +3769,7 @@ impl Worker {
         if let Some(timing) = timing {
             timing.end(&self.renderer);
         }
-        self.pending_present = false;
+        self.pending_present = self.launch_frame.waiting() && self.last_view.is_some();
         self.geometry_changed = false;
         self.renderer.after_present();
         Ok(())
