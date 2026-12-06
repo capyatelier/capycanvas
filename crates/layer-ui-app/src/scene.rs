@@ -83,6 +83,11 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
+        if let Some(part) = layout.parts.header(*hit) {
+            let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
+            return (editing && matches!(part, header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_)))
+                .then(|| ctk::Pickup::Immediate.offers());
+        }
         if let Some(part) = layout.parts.workspace(*hit) {
             return match part {
                 W::CollapsedColumnIcon { .. } => Some(G::TAP | G::HOLD_DRAG),
@@ -597,10 +602,11 @@ pub(crate) fn build_scene_inner(
                 old.layout.workspace.layout.header_presentation == model.header_presentation
         });
         let already_reported = same_source && previous.header_geometry.as_ref().is_some_and(|last| Arc::ptr_eq(last, header));
-        if !already_reported && (header.size.height() != model.header_presentation.height ||
+        let header_height = header.size.height() + header::header_editor_height(snap, viewport[0], &theme.metrics);
+        if !already_reported && (header_height != model.header_presentation.height ||
             !header.measured_items(&model.header).eq(model.header_presentation.items.iter().copied())) {
             actions.push(layer_ui::UiAction::MeasureHeader {
-                height: header.size.height(), items: header.measured_items(&model.header).collect(),
+                height: header_height, items: header.measured_items(&model.header).collect(),
             });
         }
     }

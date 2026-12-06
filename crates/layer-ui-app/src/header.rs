@@ -3,8 +3,9 @@ use ctk::{Components, Interaction, LocalHit, MouseButton, PointerEvent, PointerP
     PressGrant, Update, WindowCommand, WindowOutcome, button_pointer_update};
 use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
-use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
+use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderAction, HeaderDragSource, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 use layer_ui_kit::components::header::{HeaderModel, DocumentTabDragState, DocumentTabDragStep, DocumentTabDropOutcome};
+use layer_ui_kit::components::header::editor::{HeaderEditDrag, HeaderEditStart};
 use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintBounds, HeaderPaintFrame, part_node};
 pub use layer_ui_kit::components::header::mounted::{HeaderPart, menu_node_id, window_control_probes};
 use layer_ui_kit::components::surface::GlassState;
@@ -33,6 +34,11 @@ pub(crate) fn resolve_header_geometry_with_order(
 ) -> HeaderGeometry {
     header_model(&snap.layout, &snap.settings, &snap.document.tabs, snap.customization.header_editing,
         snap.workspace_switcher_options.is_some()).resolve(width, chrome, metrics, status, order)
+}
+
+pub(crate) fn header_editor_height(snap: &UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
+    header_model(&snap.layout, &snap.settings, &snap.document.tabs, snap.customization.header_editing, false)
+        .editor_layout(width, metrics).map_or(0.0, |editor| editor.height())
 }
 
 pub(crate) fn resolve_header_geometry(snap: &UiSnapshot, width: f32) -> HeaderGeometry {
@@ -66,10 +72,21 @@ fn control_enabled(s: &HostState, p: &HeaderPart) -> bool {
         _ => true,
     }
 }
+fn editor_action(snap: &UiSnapshot, p: &HeaderPart) -> Option<HeaderAction> {
+    Some(match p {
+        HeaderPart::EditorSize(size) => HeaderAction::SetSize { size: *size },
+        HeaderPart::EditorCanvasInfo => HeaderAction::CanvasInfo { visible: !snap.layout.workspace.layout.canvas_info.visible },
+        HeaderPart::EditorCancel => HeaderAction::Cancel,
+        HeaderPart::EditorDone => HeaderAction::Edit { editing: false },
+        _ => return None,
+    })
+}
 fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor: Rect) -> Option<AppIntent> {
     let s = ctx.state();
     use HeaderPart as P;
     let snap = s.snapshot.as_deref()?;
+    if snap.customization.header_editing && matches!(p, P::Item { .. } | P::EditorChip(_)) { return None; }
+    if let Some(action) = editor_action(snap, p) { return Some(AppIntent::from(action.action())); }
     if !control_enabled(s, p) { return None; }
     let opener = Some((hit.mount, Some(part_node(p))));
     if let Some(menu) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
@@ -109,6 +126,7 @@ fn header_tool_state(
 }
 
 enum HeaderPress {
+    Edit(Box<HeaderEditDrag>),
     Tab(Box<DocumentTabDragState>, Option<PressGrant>),
     MiddleClose(String),
     Zen([f32; 2], Option<PressGrant>),
@@ -128,9 +146,18 @@ impl HeaderComponent {
         }
     }
     pub(crate) fn has_active_slide(&self) -> bool { self.slide_active }
-    pub(crate) fn has_tab_drag(&self) -> bool { self.tab_drag().is_some() }
+    fn edit_drag(&self) -> Option<&HeaderEditDrag> {
+        match self.press.as_ref() {
+            Some(HeaderPress::Edit(drag)) => Some(drag),
+            _ => None,
+        }
+    }
+    pub(crate) fn has_tab_drag(&self) -> bool { self.tab_drag().is_some() || self.edit_drag().is_some() }
 
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        if self.edit_drag().is_some_and(|drag| drag.is_acknowledged(inputs.read(|ctx| ctx.frame().snapshot.map_or(0, |s| s.acked_action_seq)))) {
+            self.press = None;
+        }
         (self.painted, self.slide_active) = self.paint(inputs, out);
     }
 
@@ -160,6 +187,8 @@ impl HeaderComponent {
         } else { None };
         let content = layout.as_deref().zip(settings.as_deref()).zip(geometry.as_ref()).map(|((layout, settings), geometry)| HeaderContent {
             drag: drag.map(|d| (d, now_ns)),
+            edit_drag: self.edit_drag(),
+            canvas_info: layout.workspace.layout.canvas_info.visible,
             model: header_model(layout, settings, &tabs,
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.customization.header_editing)),
                 inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| s.workspace_switcher_options.is_some()))),
@@ -185,6 +214,7 @@ impl HeaderComponent {
         use HeaderPart as P;
         let part = hit.and_then(|h| ctx.parts().header(h));
         let (down, hovered) = (event.phase == PointerPhase::Down, interaction.contains(Interaction::HOVER));
+        if let Some(u) = self.handle_edit_drag(ctx, part.as_ref(), event, hit_rect) { return u; }
         if let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
         if let (Some(p), Some(hit)) = (part.as_ref(), hit)
             && !matches!(p, P::WindowControl(_) | P::DragRegion)
@@ -203,6 +233,39 @@ impl HeaderComponent {
         ctx.state_mut().window_chrome
             .handle_pointer(is_drag, control, event, interaction)
             .unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
+    }
+
+    fn handle_edit_drag(
+        &mut self, ctx: &mut CapyEventCtx<'_>, part: Option<&HeaderPart>, event: &PointerEvent, grab: Rect,
+    ) -> Option<Update<AppIntent>> {
+        if ctk::Pickup::Immediate.lifts(event) {
+            let source = match part? {
+                HeaderPart::Item { id, .. } => HeaderDragSource::Item(*id),
+                HeaderPart::EditorChip(source) => *source,
+                _ => return None,
+            };
+            let s = ctx.state();
+            let snap = s.snapshot.as_deref().filter(|snap| snap.customization.header_editing)?;
+            let model = header_model(&snap.layout, &snap.settings, &snap.document.tabs, true, snap.workspace_switcher_options.is_some());
+            let theme = s.frame_theme(None);
+            let drag = HeaderEditDrag::begin(HeaderEditStart {
+                model: &model, geometry: ctx.layout().header_geometry.as_deref()?, width: event.viewport[0],
+                chrome: s.window_chrome.chrome(), metrics: &theme.metrics, status: Some(&s.system_status), order: s.window_control_order,
+            }, source, event, grab)?;
+            self.press = Some(HeaderPress::Edit(Box::new(drag)));
+            ctx.state_mut().shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
+            return Some(Update::consumed().with_capture().with_rebuild());
+        }
+        let Some(HeaderPress::Edit(drag)) = self.press.as_mut().filter(|_| event.phase != PointerPhase::Down) else { return None };
+        if drag.is_dropped() { return None; }
+        let current = ctx.state().snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing && drag.is_current(
+            &header_model(&snap.layout, &snap.settings, &snap.document.tabs, true, snap.workspace_switcher_options.is_some())));
+        if !current {
+            self.press = None;
+            return Some(Update::consumed().with_release().with_rebuild());
+        }
+        let state = ctx.state_mut();
+        Some(drag.track(event, || state.shell.next_action_seq()).map(|action| AppIntent::from(action.action())))
     }
 
     fn handle_press(
@@ -236,6 +299,7 @@ impl HeaderComponent {
                         grant.take()
                     }
                     HeaderPress::MiddleClose(_) => return Some(Update::consumed()),
+                    HeaderPress::Edit(_) => return None,
                 };
                 self.press = None;
                 Some(grant.map_or_else(|| Update::consumed().with_release(),
@@ -244,6 +308,7 @@ impl HeaderComponent {
             PointerPhase::Up => {
                 let press = self.press.take()?;
                 let intent = match press {
+                    HeaderPress::Edit(drag) => { self.press = Some(HeaderPress::Edit(drag)); return None }
                     HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::Session(SessionCommand::CloseDrawingTab(id))),
                     HeaderPress::Zen(..) => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
                     HeaderPress::Tab(drag, _) => {
@@ -419,6 +484,96 @@ mod tests {
         let _ = host.dispatch_pointer(down);
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 12.0, start[1]], [1400.0, 800.0], 20_000));
         assert!(out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))));
+    }
+
+    #[test]
+    fn holding_a_placed_item_while_editing_opens_its_menu_and_dragging_on_lifts_it() {
+        use crate::tests::OutcomeActions;
+        use layer_ui::{ContactPhase, HeaderAction};
+        let vp = [1400.0, 800.0];
+        let mut session = make_session();
+        session.dispatch(HeaderAction::Edit { editing: true }.action()).unwrap();
+        let mut host = crate::host::WorkspaceHost::new();
+        let mut snap = Arc::new(snapshot_of(&mut session));
+        host.update_snapshot(Arc::clone(&snap), 0);
+        for action in host.build_scene(vp, 1.0, Some(true), 1_000).actions {
+            let change = session.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, change, 1));
+        }
+        host.update_snapshot(Arc::clone(&snap), 2_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000);
+        let item = host.latest_layout().hits.iter().find_map(|(r, h)| matches!(host.latest_layout().parts.header(*h), Some(HeaderPart::Item { .. })).then_some(*r))
+            .expect("a placed title-bar item");
+        let start = [item.x + item.width * 0.5, item.y + item.height * 0.5];
+        let bar = host.latest_layout().header_geometry.as_ref().unwrap().zones[1];
+        let target = [bar.x + bar.width * 0.5, bar.y + bar.height * 0.5];
+        assert!(host.touch_event(3, ContactPhase::Down, start, vp, 10_000_000).consumed);
+        let due = host.next_timer_ns().expect("a resting finger arms the item menu");
+        assert!(host.tick_timers(due).popup_changed);
+        assert!(host.active_menu_popup().is_some(), "holding an item opens its menu");
+        let mut actions: Vec<_> = host.touch_event(3, ContactPhase::Move, target, vp, due + 1_000_000).into_ui_actions().collect();
+        assert!(host.active_menu_popup().is_none(), "dragging after the hold closes the menu");
+        actions.extend(host.touch_event(3, ContactPhase::Up, target, vp, due + 2_000_000).into_ui_actions());
+        assert!(matches!(actions.as_slice(), [UiAction::Customize { action: layer_ui::CustomizationAction::Header {
+            action: HeaderAction::Move { zone: HeaderZone::Center, .. } } }]), "and the item drops where the contact ends: {actions:?}");
+    }
+
+    #[test]
+    fn dragging_a_bank_component_into_the_title_bar_adds_it_once_and_done_persists_it() {
+        use crate::tests::OutcomeActions;
+        use layer_ui::{HeaderAction, HeaderDragSource};
+        let vp = [1400.0, 800.0];
+        let mut session = make_session();
+        session.dispatch(HeaderAction::Edit { editing: true }.action()).unwrap();
+        let mut host = crate::host::WorkspaceHost::new();
+        let mut snap = Arc::new(snapshot_of(&mut session));
+        host.update_snapshot(Arc::clone(&snap), 0);
+        let built = host.build_scene(vp, 1.0, Some(true), 1_000);
+        assert!(built.actions.iter().any(|a| matches!(a, UiAction::MeasureHeader { height, .. } if *height > snap.layout.workspace.layout.header_presentation.height)),
+            "the workspace starts below the component bank");
+        for action in built.actions {
+            let change = session.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, change, 1));
+        }
+        host.update_snapshot(Arc::clone(&snap), 2_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 2_000);
+        let find = |host: &crate::host::WorkspaceHost, part: HeaderPart| host.latest_layout().hits.iter()
+            .find_map(|(r, h)| (host.latest_layout().parts.header(*h) == Some(part.clone())).then_some(*r)).unwrap();
+        let item = host.latest_layout().hits.iter().find_map(|(_, h)| match host.latest_layout().parts.header(*h) {
+            Some(HeaderPart::EditorChip(HeaderDragSource::Component(item))) if item.singleton() => Some(item), _ => None,
+        }).expect("an unplaced singleton component in the bank");
+        let placed = |layout: &layer_ui::HeaderLayout| layout.entries().filter(|e| e.item == item).count();
+        assert_eq!(placed(&session.durable_workspace().layout.header), 0);
+        let chip = find(&host, HeaderPart::EditorChip(HeaderDragSource::Component(item)));
+        let bar = host.latest_layout().header_geometry.as_ref().unwrap().zones[1];
+        let start = [chip.x + chip.width * 0.5, chip.y + chip.height * 0.5];
+        let target = [bar.x + bar.width * 0.5, bar.y + bar.height * 0.5];
+        let mouse = |phase, pos, t| PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, t);
+        let mut actions: Vec<_> = host.dispatch_pointer(mouse(PointerPhase::Down, start, 10_000)).into_ui_actions().collect();
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, [start[0], start[1] - 30.0], 20_000)).into_ui_actions());
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, target, 30_000)).into_ui_actions());
+        let ghost = host.build_scene(vp, 1.0, Some(true), 30_000).scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+            DrawCmd::QuadSdf { rect, border_width, .. } if *border_width == 2.0 && rect.width == chip.width
+                && (rect.x - (chip.x + target[0] - start[0])).abs() < 0.5));
+        assert!(ghost, "the lifted component follows the contact");
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Up, target, 40_000)).into_ui_actions());
+        assert!(matches!(actions.as_slice(), [UiAction::Customize { action: layer_ui::CustomizationAction::Header {
+            action: HeaderAction::Add { zone: HeaderZone::Center, item: added, .. } } }] if *added == item), "{actions:?}");
+        for action in actions {
+            let change = session.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut session, change, 4));
+        }
+        assert_eq!(placed(&session.state().workspace.layout.header), 1);
+        host.update_snapshot(Arc::clone(&snap), 50_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 50_000);
+        assert!(host.latest_layout().hits.iter().all(|(_, h)| host.latest_layout().parts.header(*h)
+            != Some(HeaderPart::EditorChip(HeaderDragSource::Component(item)))), "a placed singleton leaves the bank");
+        let done = find(&host, HeaderPart::EditorDone);
+        let center = [done.x + done.width * 0.5, done.y + done.height * 0.5];
+        host.dispatch_pointer(mouse(PointerPhase::Down, center, 60_000));
+        for action in host.dispatch_pointer(mouse(PointerPhase::Up, center, 70_000)).into_ui_actions() { session.dispatch(action).unwrap(); }
+        assert!(!session.state().customization.header_editing);
+        assert_eq!(placed(&session.durable_workspace().layout.header), 1);
     }
 
     const SKETCH_VIEWPORT: [f32; 2] = [1440., 900.];

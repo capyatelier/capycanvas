@@ -1,8 +1,8 @@
-use ctk_scene::{Radii, Rect};
+use ctk_scene::{Radii, Rect, ShapeKind};
 
 use crate::component::GestureOffers;
 use crate::dispatch::{OptimisticDrag, PointerEvent, PointerPhase, PointerSource};
-use crate::paint::PaintCtx;
+use crate::paint::{OverlayScope, PaintCtx};
 use crate::style::{Border, ReorderCatalog};
 use crate::update::Update;
 
@@ -25,7 +25,7 @@ impl Pickup {
 
     pub fn lifts(self, event: &PointerEvent) -> bool {
         event.phase == PointerPhase::Down && match self {
-            Self::Immediate => matches!(event.gesture, Some(contact_gestures::Intent::Drag(_))),
+            Self::Immediate => matches!(event.gesture, Some(contact_gestures::Intent::Drag(_) | contact_gestures::Intent::Hold)),
             Self::Hold => event.gesture == Some(contact_gestures::Intent::Hold),
         }
     }
@@ -90,20 +90,32 @@ impl<S> ReorderDrag<S> {
 
 pub struct PickupGhost { pub rect: Rect, pub removing: bool }
 
+pub struct GhostScope { overlay: OverlayScope, rect: Rect, shape: ShapeKind, radii: Radii, border: Border }
+
 impl PickupGhost {
-    pub fn paint<T, O, Th: ReorderCatalog>(
-        self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect),
-    ) {
+    pub fn begin<T, O, Th: ReorderCatalog>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) -> GhostScope {
         let style = theme.reorder_style(ctx.tone);
         let radii = Radii::uniform(self.rect.width.min(self.rect.height) * 0.5 * style.corner_fit);
         let overlay = ctx.begin_overlay();
-        ctx.with_interactive(false, |ctx| {
-            ctx.declare(self.rect).shape(style.shape).radii(radii).fill(style.ghost_fill).shadow(style.ghost_shadow).finish();
-            content(ctx, self.rect);
-            let color = if self.removing { style.remove } else { style.accent };
-            ctx.declare(self.rect).shape(style.shape).radii(radii).border(Border::new(color, style.ghost_border)).finish();
-        });
-        ctx.end_overlay(overlay);
+        ctx.declare(self.rect).shape(style.shape).radii(radii).fill(style.ghost_fill).shadow(style.ghost_shadow).finish();
+        let border = Border::new(if self.removing { style.remove } else { style.accent }, style.ghost_border);
+        GhostScope { overlay, rect: self.rect, shape: style.shape, radii, border }
+    }
+
+    pub fn paint<T, O, Th: ReorderCatalog>(
+        self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect),
+    ) {
+        let rect = self.rect;
+        let scope = self.begin(ctx, theme);
+        content(ctx, rect);
+        scope.end(ctx);
+    }
+}
+
+impl GhostScope {
+    pub fn end<T, O>(self, ctx: &mut PaintCtx<'_, T, O>) {
+        ctx.declare(self.rect).shape(self.shape).radii(self.radii).border(self.border).finish();
+        ctx.end_overlay(self.overlay);
     }
 }
 

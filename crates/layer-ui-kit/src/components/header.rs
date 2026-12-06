@@ -1,3 +1,4 @@
+pub mod editor;
 pub mod ids;
 pub mod mounted;
 pub mod overlays;
@@ -60,6 +61,17 @@ impl HeaderModel<'_> {
     pub fn resolve(&self, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
         status: Option<&SystemStatus>, order: WindowControlOrder,
     ) -> HeaderGeometry {
+        let (projected, item_metrics, insets) = self.measured(chrome, m, status, order);
+        projected.resolve_documents(viewport_width, insets, &item_metrics, self.editing, self.tabs.len().max(1))
+    }
+
+    pub fn editor_layout(&self, viewport_width: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
+        let projected = self.header.projected_for(self.platform);
+        self.editing.then(|| editor::HeaderEditorLayout::resolve(&projected, self.platform, self.loc, m, viewport_width, projected.size.height()))
+    }
+
+    pub fn measured(&self, chrome: WindowChromeState, m: &CapyMetrics, status: Option<&SystemStatus>, order: WindowControlOrder,
+    ) -> (layer_ui::HeaderLayout, Vec<HeaderMetric>, [f32; 2]) {
         use HeaderItem as I;
         let projected = self.header.projected_for(self.platform);
         let (size, loc) = (projected.size, self.loc);
@@ -87,8 +99,7 @@ impl HeaderModel<'_> {
         }).collect();
         let native = window_control_metrics(size).insets_for(chrome, order);
         let safe_area = [chrome.insets.safe_area.left, chrome.insets.safe_area.right];
-        let insets = std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i]));
-        projected.resolve_documents(viewport_width, insets, &item_metrics, editing, docs)
+        (projected, item_metrics, std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i])))
     }
 }
 
@@ -1352,7 +1363,7 @@ mod tests {
         let mut receipt = None;
         let cmds = capture_cmds(frame.viewport, |out| {
             let mount = out.mount_id(&1).unwrap();
-            let content = mounted::HeaderContent { geometry, model, drag: None, tools: &[], color_pair: None, active_workspace,
+            let content = mounted::HeaderContent { geometry, model, drag: None, edit_drag: None, canvas_info: true, tools: &[], color_pair: None, active_workspace,
                 workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
                 zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
             receipt = mounted::mount_header(out, 1, mount, frame, Some(content), glass()).1.workspace_switcher;

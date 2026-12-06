@@ -63,7 +63,7 @@ pub use host::{
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
     Flex, Grid, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
-    place, resize_rect_by_edges, strip_natural_width, visible_rows,
+    place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
     AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState,
@@ -86,7 +86,7 @@ pub use pointer::{
     CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
-pub use reorder::{DropIndicator, Pickup, PickupGhost, ReorderDrag, ReorderStep};
+pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, ReorderDrag, ReorderStep};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,

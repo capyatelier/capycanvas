@@ -248,6 +248,19 @@ where I: IntoIterator<Item = f32>, I::IntoIter: Clone {
     }
 }
 
+pub fn wrap(origin: [f32; 2], width: f32, gap: [f32; 2], sizes: impl IntoIterator<Item = Size>) -> (Vec<Rect>, f32) {
+    let ([mut x, mut y], mut line, mut rects) = (origin, 0.0_f32, Vec::new());
+    for size in sizes {
+        if x > origin[0] && x + size.width > origin[0] + width {
+            (x, y, line) = (origin[0], y + line + gap[1], 0.0);
+        }
+        rects.push(Rect::new(x, y, size.width, size.height));
+        x += size.width + gap[0];
+        line = line.max(size.height);
+    }
+    (rects, y + line - origin[1])
+}
+
 pub fn resize_rect_by_edges(start: Rect, delta: [f32; 2], min: [f32; 2], edges: [bool; 4]) -> Rect {
     let mut r = start;
     if edges[0] {
