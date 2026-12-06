@@ -1,4 +1,5 @@
 use crate::drag;
+use crate::ime::EditorState;
 use crate::motion::MotionEvent;
 use ctk_runtime::services::{DragSession, DropPhase, FileHandle, PlatformFile, ReadSeek};
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
@@ -58,6 +59,8 @@ pub(crate) enum ShellEvent {
     View,
     Motion(MotionEvent),
     Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
+    Ime(ctk_runtime::ime::ImeEdit),
+    Key(ctk::KeyEvent),
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -188,6 +191,24 @@ impl Host {
                 Vec::new()
             }
         }
+    }
+
+    pub(crate) fn set_text_input(&self, editor: &EditorState) {
+        let Ok(env) = self.vm.attach_current_thread_permanently() else { return };
+        let Ok(text) = env.new_string(&editor.text) else {
+            let _ = env.exception_clear();
+            return;
+        };
+        self.call_static("setTextInput", "(ZIILjava/lang/String;IIII)V", &[
+            JValue::Bool(editor.enabled.into()),
+            JValue::Int(editor.input_type),
+            JValue::Int(editor.ime_options),
+            JValue::Object(&text),
+            JValue::Int(editor.selection[0]),
+            JValue::Int(editor.selection[1]),
+            JValue::Int(editor.composing[0]),
+            JValue::Int(editor.composing[1]),
+        ]);
     }
 
     pub(crate) fn finish(&self) {
@@ -342,5 +363,45 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDropped<'local>(
         let files = strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names))
             .map(|(uri, name)| FileHandle::new(ContentFile { uri, name })).collect();
         host.dropped([x, y], files);
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeIme<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    kind: jint,
+    text: JString<'local>,
+    before: jint,
+    after: jint,
+) {
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let text = env.get_string(&text).map(String::from).unwrap_or_default();
+        if let Some(edit) = crate::ime::connection_edit(kind, text, before, after) {
+            host.post(ShellEvent::Ime(edit));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeKey(
+    _: JNIEnv,
+    _: JClass,
+    key_code: jint,
+    unicode: jint,
+    meta: jint,
+    down: jboolean,
+    repeat: jint,
+) -> jboolean {
+    crate::jni_entry(0, || {
+        let Some(host) = HOST.get() else { return 0 };
+        match crate::ime::key_event(key_code, unicode as u32, meta, down != 0, repeat) {
+            Some(key) => {
+                host.post(ShellEvent::Key(key));
+                1
+            }
+            None => 0,
+        }
     })
 }

@@ -1,4 +1,6 @@
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
+use crate::ime::EditorState;
+use ctk_runtime::ime::ImeComposer;
 use crate::looper::{FrameClock, FrameRequests, Looper};
 use crate::pacing::FrameTimeline;
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
@@ -156,6 +158,7 @@ struct ShellState {
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
     mouse_down: bool,
+    ime: ImeComposer,
 }
 
 impl ShellState {
@@ -310,8 +313,11 @@ impl ShellState {
                 | ShellCmd::StartMove(_)
                 | ShellCmd::ShowWindowMenu(_)
                 | ShellCmd::SetLogicalSize(_)
-                | ShellCmd::SetTitle(_)
-                | ShellCmd::SetImeState(_) => {}
+                | ShellCmd::SetTitle(_) => {}
+                ShellCmd::SetImeState(state) => {
+                    self.ime.set_state(state);
+                    self.host.set_text_input(&EditorState::of(&self.ime));
+                }
             }
         }
     }
@@ -324,6 +330,12 @@ impl ShellState {
                     self.apply_view(view, ctk_runtime::linux::monotonic_ns());
                 }
                 ShellEvent::Motion(event) => self.route_motion(&event),
+                ShellEvent::Ime(edit) => {
+                    if let Some(ime) = self.ime.edit(edit) {
+                        self.route_input(RouterInput::Ime { ime, time_ns: ctk_runtime::linux::monotonic_ns() });
+                    }
+                }
+                ShellEvent::Key(key) => self.route_input(RouterInput::Key { key, time_ns: ctk_runtime::linux::monotonic_ns() }),
                 ShellEvent::Drop { drag, phase, physical, files } => {
                     let input = drag.input(phase, self.logical(physical), files, ctk_runtime::linux::monotonic_ns());
                     self.route_input(RouterInput::Drop(input));
@@ -534,6 +546,7 @@ fn spawn_shell_thread(
                 tooltip: None,
                 pens: HashMap::new(),
                 mouse_down: false,
+                ime: ImeComposer::default(),
             };
             state.apply_view(view, ctk_runtime::linux::monotonic_ns());
             if ready_tx.send(Ok(ready)).is_err() {

@@ -7,16 +7,23 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionPredictor
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 
 object CtkShell : SurfaceHolder.Callback {
@@ -29,6 +36,52 @@ object CtkShell : SurfaceHolder.Callback {
     private var onFirstSurface: (() -> Unit)? = null
     private var surfaceSize = intArrayOf(0, 0)
     private var transformListening = false
+    @Volatile private var textInput = TextInput(false, 0, 0, "", 0, 0, -1, -1)
+
+    private class TextInput(
+        val enabled: Boolean, val inputType: Int, val imeOptions: Int, val text: String,
+        val selStart: Int, val selEnd: Int, val composeStart: Int, val composeEnd: Int,
+    )
+
+    private class TextConnection(view: View) : BaseInputConnection(view, false) {
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            nativeIme(0, text?.toString().orEmpty(), 0, 0)
+            return true
+        }
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            nativeIme(1, text?.toString().orEmpty(), 0, 0)
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            nativeIme(2, "", 0, 0)
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            nativeIme(3, "", beforeLength, afterLength)
+            return true
+        }
+
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+            val input = textInput
+            val end = input.selStart.coerceIn(0, input.text.length)
+            return input.text.substring((end - n).coerceAtLeast(0), end)
+        }
+
+        override fun getTextAfterCursor(n: Int, flags: Int): CharSequence {
+            val input = textInput
+            val start = input.selEnd.coerceIn(0, input.text.length)
+            return input.text.substring(start, (start + n).coerceAtMost(input.text.length))
+        }
+
+        override fun getSelectedText(flags: Int): CharSequence? {
+            val input = textInput
+            val start = input.selStart.coerceIn(0, input.text.length)
+            return input.text.substring(start, input.selEnd.coerceIn(start, input.text.length)).ifEmpty { null }
+        }
+    }
 
     fun attach(activity: Activity, onFirstSurface: () -> Unit) {
         this.activity = activity
@@ -48,6 +101,7 @@ object CtkShell : SurfaceHolder.Callback {
                 WindowInsets.CONSUMED
             }
         })
+        view.requestFocus()
         activity.window.apply {
             setDecorFitsSystemWindows(false)
             attributes = attributes.apply {
@@ -63,6 +117,40 @@ object CtkShell : SurfaceHolder.Callback {
     private class InputView(context: Context) : SurfaceView(context) {
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
+        private var accent = 0
+
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        override fun onCheckIsTextEditor(): Boolean = textInput.enabled
+
+        override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+            val input = textInput
+            if (!input.enabled) return null
+            outAttrs.inputType = input.inputType
+            outAttrs.imeOptions = input.imeOptions
+            outAttrs.initialSelStart = input.selStart
+            outAttrs.initialSelEnd = input.selEnd
+            return TextConnection(this)
+        }
+
+        override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean = key(event, true) || super.onKeyDown(keyCode, event)
+
+        override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean = key(event, false) || super.onKeyUp(keyCode, event)
+
+        private fun key(event: KeyEvent, down: Boolean): Boolean {
+            val base = event.getUnicodeChar(event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_META_MASK).inv())
+            if (base and KeyCharacterMap.COMBINING_ACCENT != 0) {
+                if (down) accent = base and KeyCharacterMap.COMBINING_ACCENT_MASK
+                return true
+            }
+            val composed = if (down && accent != 0 && base != 0) KeyCharacterMap.getDeadChar(accent, base) else 0
+            if (down && base != 0) accent = 0
+            val unicode = if (composed != 0) composed else base
+            return nativeKey(event.keyCode, unicode, event.metaState, down, event.repeatCount)
+        }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
@@ -192,6 +280,27 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic
+    fun setTextInput(
+        enabled: Boolean, inputType: Int, imeOptions: Int, text: String,
+        selStart: Int, selEnd: Int, composeStart: Int, composeEnd: Int,
+    ) {
+        val view = host ?: return
+        view.post {
+            val previous = textInput
+            textInput = TextInput(enabled, inputType, imeOptions, text, selStart, selEnd, composeStart, composeEnd)
+            val methods = view.context.getSystemService(InputMethodManager::class.java) ?: return@post
+            when {
+                enabled != previous.enabled || inputType != previous.inputType || imeOptions != previous.imeOptions -> {
+                    if (enabled) view.requestFocus()
+                    methods.restartInput(view)
+                    if (enabled) methods.showSoftInput(view, 0) else methods.hideSoftInputFromWindow(view.windowToken, 0)
+                }
+                enabled -> methods.updateSelection(view, selStart, selEnd, composeStart, composeEnd)
+            }
+        }
+    }
+
+    @JvmStatic
     fun openContent(uri: String, mode: String): Int = try {
         activity?.contentResolver?.openFileDescriptor(Uri.parse(uri), mode)?.detachFd() ?: -1
     } catch (_: Exception) {
@@ -208,4 +317,6 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
     @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
+    @JvmStatic private external fun nativeIme(kind: Int, text: String, before: Int, after: Int)
+    @JvmStatic private external fun nativeKey(keyCode: Int, unicode: Int, metaState: Int, down: Boolean, repeatCount: Int): Boolean
 }
