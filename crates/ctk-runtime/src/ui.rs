@@ -1,5 +1,5 @@
 use crate::state::{PopupGesture, PopupSurface};
-use crate::model::{Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
+use crate::model::{Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopSlot, ShellHandle, ShellJoin};
 use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
@@ -1240,7 +1240,9 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         next
     }
 
-    fn shutdown(&mut self, _: &mut Inbox<Self::Msg>) {}
+    fn shutdown(&mut self, _: &mut Inbox<Self::Msg>) -> Closing {
+        ControlFlow::Break(())
+    }
 }
 
 #[cfg(test)]

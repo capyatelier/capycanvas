@@ -6,8 +6,8 @@ use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
-    CondvarWaker, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker, RuntimeClock,
-    ShellJoin, StdMonotonicClock, ThreadLoopHost, WakerFactory,
+    CondvarWaker, ExitNotice, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
+    RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, ThreadLoopHost, WakerFactory,
 };
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 

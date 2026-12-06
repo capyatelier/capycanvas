@@ -1,4 +1,4 @@
-use std::{cell::{Cell, RefCell}, collections::HashMap, future::Future, pin::Pin, rc::Rc, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, task::{Context, Poll, Waker}};
+use std::{cell::{Cell, RefCell}, collections::HashMap, future::Future, pin::Pin, rc::Rc, sync::atomic::{AtomicU64, Ordering}, task::{Context, Poll, Waker}};
 
 #[derive(Clone, Default)]
 pub struct Retirement(Rc<Completion>);
@@ -90,20 +90,10 @@ pub fn reap_with<T: Send + 'static, P: 'static>(
         drop(parent);
         finished.complete();
     });
-    let pending = Arc::new(Mutex::new(Some((thread, resources, finish_local))));
-    let worker = pending.clone();
-    let spawned = std::thread::Builder::new().name("capy-retire".into()).spawn(move || {
-        if let Some((thread, resources, finish_local)) = worker.lock().unwrap().take() {
-            thread.join();
-            drop(resources);
-            schedule_local(finish_local);
-        }
-    });
-    if spawned.is_err() && let Some((thread, resources, finish_local)) = pending.lock().unwrap().take() {
-        thread.join();
+    thread.on_exit(Box::new(move || {
         drop(resources);
-        finish_local();
-    }
+        schedule_local(finish_local);
+    }));
     completion
 }
 

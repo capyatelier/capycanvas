@@ -18,9 +18,9 @@ use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
 use ctk_runtime::model::{
-    Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
+    Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, ShellHandle, ShellJoin};
+use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, ShellHandle, ShellJoin, StartGate};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
@@ -46,7 +46,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn wall_now_ms() -> u64 {
     SystemTime::now()
@@ -55,6 +55,7 @@ fn wall_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+const CANVAS_RETIREMENT_LIMIT_NS: u64 = 10_000_000_000;
 const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::COLOR_PREVIEW
     | layer_ui::regions::PRESSURE_CALIBRATION
     | layer_ui::regions::TILT_CALIBRATION
@@ -397,6 +398,7 @@ pub fn start_owner_loop(
                 last_workspace_tick: web_time::Instant::now(),
                 next_stats_sample_ns: 0,
                 tick: TickFlags::default(),
+                closing_until: None,
                 _exit: exit,
             }, inbox)) as Box<dyn LoopBody>),
             Err(err) => {
@@ -1025,11 +1027,10 @@ fn configure_incoming_session(
 
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
-    inbox: &mut Inbox<OwnerMsg>,
-    gate: &ctk_runtime::state::CanvasGeometryGate,
+    geometry: &ctk_runtime::state::CanvasGeometryGate,
     comp_tx: &CompSender,
-) -> Option<CanvasTransition> {
-    gate.register_owner(0);
+) -> (Option<CanvasTransition>, StartGate) {
+    geometry.register_owner(0);
     let _ = comp_tx.send(CompMsg::CanvasReady);
     let transition = session
         .engine()
@@ -1043,20 +1044,10 @@ fn retire_session_for_switch(
     } else {
         session.renderer_mut().stop()
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !retirement.is_complete() {
-        while let Some(msg) = inbox.try_recv() {
-            match msg {
-                OwnerMsg::LocalWork(work) => work(),
-                other => inbox.carry(other),
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    transition
+    let start = StartGate::closed();
+    let retired = start.clone();
+    retirement.on_complete(move || retired.open());
+    (transition, start)
 }
 
 struct WorkerSpawnEnv<'a> {
@@ -1076,10 +1067,10 @@ impl WorkerSpawnEnv<'_> {
     fn spawn(
         &self,
         color: layer_core::color::DocumentColor,
-        transition: Option<CanvasTransition>,
+        (transition, start): (Option<CanvasTransition>, StartGate),
     ) -> Result<RenderWorker, String> {
         let renderer = RenderWorker::new_with_host(
-            self.loop_host.as_ref(),
+            start.host(self.loop_host.clone()).as_ref(),
             CONTENT_STAGE,
             self.services.canvas_platform(),
             self.parent.clone(),
@@ -1642,14 +1633,10 @@ impl OwnerRuntime {
         );
     }
 
-    fn close_drawing_tab(
-        &mut self,
-        target_id: &str,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> Result<(), String> {
+    fn close_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
         let close_open = self.close_state == WindowCloseState::Open;
         let geom = self.geometry();
-        let gate = self.shared.canvas_geometry.clone();
+        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -1672,8 +1659,8 @@ impl OwnerRuntime {
                     session,
                     tid,
                     |active, color| {
-                        let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
-                        env.spawn(color, transition)
+                        let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                        env.spawn(color, retired)
                     },
                     |incoming, prev| configure_incoming_session(incoming, prev, geom),
                 )
@@ -1686,7 +1673,7 @@ impl OwnerRuntime {
         }
         self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
-        self.service_document_close(inbox);
+        self.service_document_close();
         Ok(())
     }
 
@@ -1810,7 +1797,6 @@ impl OwnerRuntime {
         action: layer_ui::UiAction,
         seq: u64,
         accepted_ns: u64,
-        inbox: &mut Inbox<OwnerMsg>,
     ) {
         self.action_seq = self.action_seq.max(seq);
         if let UiAction::PrintProof { document_epoch, drawing, edit } = action {
@@ -1875,7 +1861,7 @@ impl OwnerRuntime {
                 self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 if self.session.state().document_file.close_ready || self.has_queued_requests() {
                     self.flush_batch_snapshot();
-                    self.service_document_close(inbox);
+                    self.service_document_close();
                     self.drain_queued_requests();
                 }
             }
@@ -2009,17 +1995,14 @@ impl OwnerRuntime {
 
     fn has_queued_requests(&self) -> bool { self.window_close_queued || !self.queued_opens.is_empty() }
 
-    fn service_document_close(
-        &mut self,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) {
+    fn service_document_close(&mut self) {
         if self.close_state != WindowCloseState::Open
             || !self.session.state().document_file.close_ready
         {
             return;
         }
         if self.drawing_tabs.order().len() > 1 {
-            if let Err(error) = self.close_active_tab(inbox) {
+            if let Err(error) = self.close_active_tab() {
                 self.session.reset_document_close();
                 self.report_tab_switch_failure(error);
             }
@@ -2031,7 +2014,7 @@ impl OwnerRuntime {
         }
         match layer_ui::startup_drawing(self.screen, &self.localization) {
             Ok(doc) => {
-                if let Err(error) = self.adopt_project(doc, None, true, inbox) {
+                if let Err(error) = self.adopt_project(doc, None, true) {
                     self.session.reset_document_close();
                     self.surface_host_error(error);
                 }
@@ -2047,12 +2030,11 @@ impl OwnerRuntime {
         &mut self,
         id: u32,
         decision: layer_ui::CloseDecision,
-        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<(), String> {
         let change = self.session.respond_document_close(id, decision)?;
         self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
-        self.service_document_close(inbox);
+        self.service_document_close();
         self.drain_queued_requests();
         Ok(())
     }
@@ -2350,11 +2332,7 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn handle_key(
-        &mut self,
-        key: &ctk::KeyPress,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> bool {
+    fn handle_key(&mut self, key: &ctk::KeyPress) -> bool {
         let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, self.services.platform()) else {
             return false;
         };
@@ -2388,23 +2366,20 @@ impl OwnerRuntime {
         self.observe_workspace_regions(change.regions);
         self.publish_snapshot(change, SnapshotSource::Action);
         if self.session.state().document_file.close_ready || self.has_queued_requests() {
-            self.service_document_close(inbox);
+            self.service_document_close();
             self.drain_queued_requests();
         }
         change.needs_present() || (change.regions & layer_ui::regions::CAMERA) != 0
     }
 
-    fn retire_for_switch(
-        &mut self,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> Option<CanvasTransition> {
-        retire_session_for_switch(&mut self.session, inbox, &self.shared.canvas_geometry, &self.comp_tx)
+    fn retire_for_switch(&mut self) -> (Option<CanvasTransition>, StartGate) {
+        retire_session_for_switch(&mut self.session, &self.shared.canvas_geometry, &self.comp_tx)
     }
 
     fn spawn_worker_for_color(
         &mut self,
         color: layer_core::color::DocumentColor,
-        transition: Option<CanvasTransition>,
+        retired: (Option<CanvasTransition>, StartGate),
     ) -> Result<RenderWorker, String> {
         WorkerSpawnEnv {
             loop_host: &self.loop_host,
@@ -2418,7 +2393,7 @@ impl OwnerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             all_stats: &self.all_stats,
         }
-        .spawn(color, transition)
+        .spawn(color, retired)
     }
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
@@ -2477,12 +2452,11 @@ impl OwnerRuntime {
         project: layer_core::Document,
         location: Option<DocumentLocation>,
         startup_drawing: bool,
-        inbox: &mut Inbox<OwnerMsg>,
     ) -> Result<[u32; 2], String> {
         let canvas_size = project.composition().size;
         let color = project.composition().color;
-        let transition = self.retire_for_switch(inbox);
-        let renderer = self.spawn_worker_for_color(color, transition)?;
+        let retired = self.retire_for_switch();
+        let renderer = self.spawn_worker_for_color(color, retired)?;
 
         let mut session = UiSession::from_project_localized(
             renderer,
@@ -2506,13 +2480,9 @@ impl OwnerRuntime {
         Ok(canvas_size)
     }
 
-    fn select_drawing_tab(
-        &mut self,
-        target_id: &str,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> Result<(), String> {
+    fn select_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
         let geom = self.geometry();
-        let gate = self.shared.canvas_geometry.clone();
+        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -2529,8 +2499,8 @@ impl OwnerRuntime {
             &mut self.session,
             target_id,
             |active, color| {
-                let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
-                env.spawn(color, transition)
+                let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
         )?;
@@ -2540,12 +2510,9 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn close_active_tab(
-        &mut self,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> Result<(), String> {
+    fn close_active_tab(&mut self) -> Result<(), String> {
         let geom = self.geometry();
-        let gate = self.shared.canvas_geometry.clone();
+        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -2561,8 +2528,8 @@ impl OwnerRuntime {
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
-                let transition = retire_session_for_switch(active, inbox, &gate, env.comp_tx);
-                env.spawn(color, transition)
+                let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
         )?;
@@ -2572,10 +2539,10 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn restart_canvas(&mut self, inbox: &mut Inbox<OwnerMsg>) -> Result<(), String> {
+    fn restart_canvas(&mut self) -> Result<(), String> {
         let color = self.session.engine().document().composition().color;
-        let transition = self.retire_for_switch(inbox);
-        let renderer = self.spawn_worker_for_color(color, transition)?;
+        let retired = self.retire_for_switch();
+        let renderer = self.spawn_worker_for_color(color, retired)?;
         self.session.replace_renderer(renderer)?;
         self.session.renderer_mut().finish_startup_catalog()?;
         self.session.renderer_mut().geometry = Some(self.geometry());
@@ -3002,6 +2969,7 @@ struct OwnerLoopState {
     last_workspace_tick: web_time::Instant,
     next_stats_sample_ns: u64,
     tick: TickFlags,
+    closing_until: Option<u64>,
     _exit: OwnerExit,
 }
 
@@ -3114,12 +3082,7 @@ impl OwnerLoopState {
         self.rt.update_cursor();
     }
 
-    fn handle_other_msg(
-        &mut self,
-        msg: OwnerMsg,
-        inbox: &mut Inbox<OwnerMsg>,
-        immediate_expedite: &mut bool,
-    ) {
+    fn handle_other_msg(&mut self, msg: OwnerMsg, immediate_expedite: &mut bool) {
         match msg {
             #[cfg(any(test, feature = "test-support"))]
             OwnerMsg::CaptureCanvas(reply) => {
@@ -3268,7 +3231,7 @@ impl OwnerLoopState {
                             self.rt.tick_workspaces();
                         }
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
-                        self.rt.service_document_close(inbox);
+                        self.rt.service_document_close();
                         self.rt.drain_queued_requests();
                         Ok(())
                     }
@@ -3280,7 +3243,7 @@ impl OwnerLoopState {
                 let _ = reply.send(res);
             }
             OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                self.rt.handle_dispatch_async(action, seq, accepted_ns, inbox);
+                self.rt.handle_dispatch_async(action, seq, accepted_ns);
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -3290,7 +3253,7 @@ impl OwnerLoopState {
                     Ok(Some(change)) => {
                         self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
-                        self.rt.service_document_close(inbox);
+                        self.rt.service_document_close();
                     }
                     Ok(None) => self.rt.publish_progress(),
                     Err(error) => self.rt.surface_host_error(error),
@@ -3437,7 +3400,7 @@ impl OwnerLoopState {
                     if !admitted {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
-                    let size = self.rt.adopt_project(project, location.clone(), false, inbox)?;
+                    let size = self.rt.adopt_project(project, location.clone(), false)?;
                     if let Some(name) = origin.drawing_name() { self.rt.session.name_new_drawing(name); }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
@@ -3462,7 +3425,7 @@ impl OwnerLoopState {
                 *immediate_expedite = true;
             }
             OwnerMsg::RespondDocumentClose { id, decision, reply } => {
-                let res = self.rt.respond_document_close(id, decision, inbox);
+                let res = self.rt.respond_document_close(id, decision);
                 if let Some(reply) = reply {
                     let _ = reply.send(res);
                 }
@@ -3476,19 +3439,19 @@ impl OwnerLoopState {
                 self.rt.requests.cancel(job);
             }
             OwnerMsg::Key { key, input_ns: _ } => {
-                if self.rt.handle_key(&key, inbox) {
+                if self.rt.handle_key(&key) {
                     *immediate_expedite = true;
                 }
             }
             OwnerMsg::SelectDrawingTab(tab_id) => {
-                if let Err(err) = self.rt.select_drawing_tab(&tab_id, inbox) {
+                if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
                 } else {
                     *immediate_expedite = true;
                 }
             }
             OwnerMsg::CloseDrawingTab(tab_id) => {
-                if let Err(err) = self.rt.close_drawing_tab(&tab_id, inbox) {
+                if let Err(err) = self.rt.close_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
                 } else {
                     *immediate_expedite = true;
@@ -3515,7 +3478,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::WindowHidden => self.rt.session.renderer_mut().release_presentations(),
             OwnerMsg::RestartCanvas => {
-                if let Err(err) = self.rt.restart_canvas(inbox) {
+                if let Err(err) = self.rt.restart_canvas() {
                     self.rt.surface_host_error(err);
                 }
                 *immediate_expedite = true;
@@ -3528,7 +3491,7 @@ impl OwnerLoopState {
             }
             #[cfg(any(test, feature = "test-support"))]
             OwnerMsg::OpenProject(project, reply) => {
-                let res = self.rt.adopt_project(*project, None, false, inbox);
+                let res = self.rt.adopt_project(*project, None, false);
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
@@ -3550,7 +3513,7 @@ impl OwnerLoopState {
         for msg in coalesce(post_batch) {
             match msg {
                 OwnerMsg::DispatchAsync { action, seq, accepted_ns } => {
-                    self.rt.handle_dispatch_async(action, seq, accepted_ns, inbox);
+                    self.rt.handle_dispatch_async(action, seq, accepted_ns);
                 }
                 OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                     self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
@@ -3570,7 +3533,7 @@ impl OwnerLoopState {
 impl ModelApp for OwnerLoopState {
     type Msg = OwnerMsg;
 
-    fn handle(&mut self, batch: Batch<OwnerMsg>, inbox: &mut Inbox<OwnerMsg>) -> ControlFlow<()> {
+    fn handle(&mut self, batch: Batch<OwnerMsg>, _: &mut Inbox<OwnerMsg>) -> ControlFlow<()> {
         let mut immediate_expedite = false;
         let was_active_stroke = self.rt.session.engine().has_active_stroke();
         let mut pen_down_arrived = false;
@@ -3589,11 +3552,11 @@ impl ModelApp for OwnerLoopState {
                     }
                 }
                 OwnerMsg::PointerHover(_) if matches!(input.peek(), Some(OwnerMsg::PointerHover(_))) => {}
-                msg => self.handle_other_msg(msg, inbox, &mut immediate_expedite),
+                msg => self.handle_other_msg(msg, &mut immediate_expedite),
             }
         }
         for msg in batch.queued {
-            self.handle_other_msg(msg, inbox, &mut immediate_expedite);
+            self.handle_other_msg(msg, &mut immediate_expedite);
         }
         self.tick = TickFlags {
             immediate_expedite,
@@ -3774,26 +3737,26 @@ impl ModelApp for OwnerLoopState {
         next
     }
 
-    fn shutdown(&mut self, inbox: &mut Inbox<OwnerMsg>) {
-        if let Some(ws) = self.rt.workspaces.as_mut() {
-            ws.stop();
+    fn shutdown(&mut self, inbox: &mut Inbox<OwnerMsg>) -> Closing {
+        let now_ns = self.rt.now_ns();
+        let deadline_ns = *self.closing_until.get_or_insert_with(|| {
+            if let Some(ws) = self.rt.workspaces.as_mut() {
+                ws.stop();
+            }
+            now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
+        });
+        while let Some(msg) = inbox.try_recv() {
+            if let OwnerMsg::LocalWork(work) = msg {
+                work();
+            }
         }
-        let retirement = self.rt.session.renderer_mut().stop();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !retirement.is_complete() {
-            while let Some(msg) = inbox.try_recv() {
-                if let OwnerMsg::LocalWork(work) = msg {
-                    work();
-                }
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if !self.rt.session.renderer_mut().stop().is_complete() && now_ns < deadline_ns {
+            return ControlFlow::Continue(Some(deadline_ns));
         }
         if let Some(trace) = self.rt.latency_trace.as_ref() {
             self.rt.services.on_latency_trace(trace);
         }
+        ControlFlow::Break(())
     }
 }
 
@@ -4140,6 +4103,7 @@ fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: 
 mod tests {
     use super::*;
     use layer_ui::UiLanguage;
+    use std::time::Instant;
     use super::requests::{Opened, read_open};
     use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;

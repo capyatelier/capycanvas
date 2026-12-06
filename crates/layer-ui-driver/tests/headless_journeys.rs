@@ -1512,6 +1512,11 @@ fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() 
     assert!(settled(&|s| s.host.requests.is_empty() && s.document.new_drawing.is_none() && s.document.tabs.len() == 2
         && s.document.tabs.iter().any(|tab| tab.active && (tab.width, tab.height) == (640, 480))
         && s.document.document_file.unsaved_name.as_deref() == Some("Harbor")), "Create adopts a new named drawing and completes the request");
+    let first = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.tabs.iter().find(|tab| !tab.active).unwrap().id.clone();
+    let presents = headless.canvas().presents();
+    app.owner.send(layer_ui_owner::OwnerMsg::SelectDrawingTab(first.clone()));
+    assert!(settled(&|s| s.document.tabs.iter().any(|tab| tab.active && tab.id == first) && s.document.document_file.unsaved_name.is_none()
+        && headless.canvas().presents() > presents), "switching back starts the first drawing's canvas once the Harbor canvas retires");
     headless.close();
 }
 

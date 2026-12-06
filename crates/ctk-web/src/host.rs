@@ -1,5 +1,5 @@
 use crate::clock::{WebClock, now_ns};
-use ctk_loop::{FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin};
+use ctk_loop::{ExitNotice, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -73,7 +73,7 @@ impl LoopHost for FrameLoopHost {
         let (id, waker) = SCHEDULER.with(|scheduler| scheduler.register(stage));
         Ok(LoopSlot::new(waker, move |start| {
             SCHEDULER.with(|scheduler| scheduler.start(id, start));
-            Ok(Box::new(Detached) as Box<dyn ShellJoin>)
+            Ok(Box::new(ScheduledJoin(id)) as Box<dyn ShellJoin>)
         }))
     }
 
@@ -113,6 +113,16 @@ pub(crate) struct Detached;
 
 impl ShellJoin for Detached {
     fn join(self: Box<Self>) {}
+}
+
+struct ScheduledJoin(u64);
+
+impl ShellJoin for ScheduledJoin {
+    fn join(self: Box<Self>) {}
+
+    fn on_exit(self: Box<Self>, done: ExitNotice) {
+        SCHEDULER.with(|scheduler| scheduler.on_exit(self.0, done));
+    }
 }
 
 pub(crate) fn set_shell_hooks(before_frame: FrameHook, after_turn: TurnHook) {

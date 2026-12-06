@@ -146,8 +146,17 @@ pub fn channel<T>(waker: Arc<dyn LoopWaker>) -> (ChannelSender<T>, mpsc::Receive
     (ChannelSender::new(tx, waker), rx)
 }
 
+pub type ExitNotice = Box<dyn FnOnce() + Send>;
+
 pub trait ShellJoin: Send + 'static {
     fn join(self: Box<Self>);
+
+    fn on_exit(self: Box<Self>, done: ExitNotice) {
+        run_detached("ctk-exit", move || {
+            self.join();
+            done();
+        });
+    }
 }
 
 impl ShellJoin for JoinHandle<()> {
@@ -232,6 +241,88 @@ pub trait LoopHost: Send + Sync + 'static {
     fn clock(&self) -> Arc<dyn RuntimeClock>;
     fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
     fn job_lane(&self, name: &str) -> Result<JobLane, String>;
+}
+
+type GateWaiters = Option<Vec<Arc<dyn LoopWaker>>>;
+
+#[derive(Clone)]
+pub struct StartGate(Arc<Mutex<GateWaiters>>);
+
+impl StartGate {
+    pub fn closed() -> Self {
+        Self(Arc::new(Mutex::new(Some(Vec::new()))))
+    }
+
+    pub fn open(&self) {
+        let wakers = self.0.lock().unwrap().take();
+        for waker in wakers.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+
+    pub fn host(&self, host: Arc<dyn LoopHost>) -> Arc<dyn LoopHost> {
+        Arc::new(GatedHost { host, gate: self.clone() })
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.lock().unwrap().is_none()
+    }
+
+    fn watch(&self, waker: &Arc<dyn LoopWaker>) -> bool {
+        let mut waiting = self.0.lock().unwrap();
+        if let Some(wakers) = waiting.as_mut() {
+            wakers.push(waker.clone());
+        }
+        waiting.is_some()
+    }
+}
+
+struct GatedHost {
+    host: Arc<dyn LoopHost>,
+    gate: StartGate,
+}
+
+impl LoopHost for GatedHost {
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        self.host.clock()
+    }
+
+    fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String> {
+        let slot = self.host.register(stage, name)?;
+        if !self.gate.watch(&slot.waker) {
+            return Ok(slot);
+        }
+        let gate = self.gate.clone();
+        Ok(LoopSlot::new(slot.waker.clone(), move |start| {
+            slot.start(Box::new(move || Some(Box::new(GatedBody { gate, start: Some(start), body: None }) as Box<dyn LoopBody>)))
+        }))
+    }
+
+    fn job_lane(&self, name: &str) -> Result<JobLane, String> {
+        self.host.job_lane(name)
+    }
+}
+
+struct GatedBody {
+    gate: StartGate,
+    start: Option<LoopStart>,
+    body: Option<Box<dyn LoopBody>>,
+}
+
+impl LoopBody for GatedBody {
+    fn handle(&mut self) -> Handled {
+        if self.body.is_none() {
+            if !self.gate.is_open() {
+                return Handled::Idle;
+            }
+            self.body = self.start.take().and_then(|start| start());
+        }
+        self.body.as_mut().map_or(Handled::Stop, |body| body.handle())
+    }
+
+    fn render(&mut self) -> Option<u64> {
+        self.body.as_mut().and_then(|body| body.render())
+    }
 }
 
 struct ThreadLane(Mutex<mpsc::Sender<Job>>);
@@ -377,5 +468,31 @@ mod tests {
         tx.send(0).unwrap();
         join.join();
         assert!(renders.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_gated_loop_builds_its_body_only_once_the_gate_opens_and_reports_when_it_exits() {
+        let gate = StartGate::closed();
+        let slot = gate.host(Arc::new(ThreadLoopHost::default())).register(LoopStage(0), "gated").unwrap();
+        let (tx, inbox) = channel(slot.waker.clone());
+        let (seen, renders) = mpsc::channel();
+        let (built_tx, built) = mpsc::channel();
+        let join = slot
+            .start(Box::new(move || {
+                built_tx.send(()).unwrap();
+                Some(Box::new(Counter { inbox, seen, renders: 0 }) as Box<dyn LoopBody>)
+            }))
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        tx.send(7).unwrap();
+        assert!(built.recv_timeout(Duration::from_millis(50)).is_err());
+        gate.open();
+        built.recv_timeout(wait).unwrap();
+        assert_eq!(renders.recv_timeout(wait).unwrap().1, 1);
+        let (exited_tx, exited) = mpsc::channel();
+        join.on_exit(Box::new(move || exited_tx.send(()).unwrap()));
+        assert!(exited.recv_timeout(Duration::from_millis(50)).is_err());
+        tx.send(0).unwrap();
+        exited.recv_timeout(wait).unwrap();
     }
 }

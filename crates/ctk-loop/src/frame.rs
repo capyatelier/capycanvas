@@ -1,4 +1,4 @@
-use crate::{Handled, LoopBody, LoopStage, LoopStart, LoopWaker};
+use crate::{ExitNotice, Handled, LoopBody, LoopStage, LoopStart, LoopWaker};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,9 +26,17 @@ struct Entry {
     deadline_ns: Option<u64>,
     handles: u8,
     renders: u8,
+    exits: Vec<ExitNotice>,
 }
 
 impl Entry {
+    fn end(self, body: Option<Box<dyn LoopBody>>) {
+        drop(body);
+        for exit in self.exits {
+            exit();
+        }
+    }
+
     fn handleable(&self) -> bool {
         self.body.is_some() && self.handles < HANDLES_PER_TURN && self.woken.load(Ordering::Acquire)
     }
@@ -90,6 +98,7 @@ impl FrameScheduler {
             deadline_ns: None,
             handles: 0,
             renders: 0,
+            exits: Vec::new(),
         });
         (id, Arc::new(ScheduledWaker { woken, request: self.request.clone() }))
     }
@@ -97,6 +106,18 @@ impl FrameScheduler {
     pub fn start(&self, id: u64, start: LoopStart) {
         self.starts.borrow_mut().push_back((id, start));
         (self.request)();
+    }
+
+    pub fn on_exit(&self, id: u64, done: ExitNotice) {
+        let mut entries = self.entries.borrow_mut();
+        let mut added = self.added.borrow_mut();
+        match entries.iter_mut().chain(added.iter_mut()).find(|entry| entry.id == id) {
+            Some(entry) => entry.exits.push(done),
+            None => {
+                drop((entries, added));
+                done();
+            }
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -163,7 +184,7 @@ impl FrameScheduler {
         };
         if matches!(outcome, Outcome::Handled(Handled::Stop)) {
             let ended = self.entries.borrow_mut().remove(index);
-            drop((ended, body));
+            ended.end(Some(body));
             return;
         }
         let mut entries = self.entries.borrow_mut();
@@ -189,7 +210,9 @@ impl FrameScheduler {
                     entries[index].dirty = true;
                 }
                 (Some(index), None) => {
-                    entries.remove(index);
+                    let ended = entries.remove(index);
+                    drop(entries);
+                    ended.end(None);
                 }
                 (None, body) => {
                     drop(entries);
@@ -398,7 +421,7 @@ mod tests {
     }
 
     #[test]
-    fn a_deadline_renders_once_due_run_again_waits_for_the_next_frame_and_a_stopped_body_leaves() {
+    fn a_deadline_renders_once_due_run_again_waits_for_the_next_frame_and_a_stopped_body_leaves_with_its_exit_notices() {
         let world = World::new();
         let (id, waker) = world.scheduler.register(LoopStage(0));
         let log = world.log.clone();
@@ -413,10 +436,22 @@ mod tests {
         assert_eq!(world.scheduler.frame(60), None);
         assert_eq!(world.take(), ["ticker.render", "ticker.render"]);
 
+        let exits = Arc::new(AtomicUsize::new(0));
+        let notice = |exits: &Arc<AtomicUsize>| {
+            let exits = exits.clone();
+            Box::new(move || {
+                exits.fetch_add(1, Ordering::Relaxed);
+            }) as ExitNotice
+        };
+        world.scheduler.on_exit(id, notice(&exits));
         waker.wake();
         assert!(world.scheduler.deliver());
+        assert_eq!(exits.load(Ordering::Relaxed), 0);
         waker.wake();
         assert!(!world.scheduler.deliver());
+        assert_eq!(exits.load(Ordering::Relaxed), 1);
+        world.scheduler.on_exit(id, notice(&exits));
+        assert_eq!(exits.load(Ordering::Relaxed), 2);
         assert_eq!(world.take(), ["ticker.handle", "ticker.handle"]);
         waker.wake();
         assert!(!world.scheduler.has_pending());

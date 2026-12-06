@@ -190,17 +190,20 @@ pub trait ModelApp {
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand;
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<Self::Msg>);
     fn next_wake(&mut self, period_ns: u64) -> NextWake;
-    fn shutdown(&mut self, inbox: &mut Inbox<Self::Msg>);
+    fn shutdown(&mut self, inbox: &mut Inbox<Self::Msg>) -> Closing;
 }
+
+pub type Closing = ControlFlow<(), Option<u64>>;
 
 pub struct ModelLoop<A: ModelApp> {
     app: A,
     inbox: Inbox<A::Msg>,
+    closing: Option<Option<u64>>,
 }
 
 impl<A: ModelApp> ModelLoop<A> {
     pub fn new(app: A, inbox: Inbox<A::Msg>) -> Self {
-        Self { app, inbox }
+        Self { app, inbox, closing: None }
     }
 
     pub fn app(&self) -> &A {
@@ -210,23 +213,29 @@ impl<A: ModelApp> ModelLoop<A> {
 
 impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {
     fn handle(&mut self) -> Handled {
-        let flow = match self.inbox.next_batch() {
-            Some(batch) => self.app.handle(batch, &mut self.inbox),
-            None => ControlFlow::Break(()),
-        };
-        match flow {
-            ControlFlow::Continue(()) => {
+        if self.closing.is_none() {
+            let flow = match self.inbox.next_batch() {
+                Some(batch) => self.app.handle(batch, &mut self.inbox),
+                None => ControlFlow::Break(()),
+            };
+            if flow.is_continue() {
                 self.app.after_messages();
-                Handled::Changed
+                return Handled::Changed;
             }
-            ControlFlow::Break(()) => {
-                self.app.shutdown(&mut self.inbox);
-                Handled::Stop
+        }
+        match self.app.shutdown(&mut self.inbox) {
+            ControlFlow::Continue(deadline_ns) => {
+                self.closing = Some(deadline_ns);
+                Handled::Idle
             }
+            ControlFlow::Break(()) => Handled::Stop,
         }
     }
 
     fn render(&mut self) -> Option<u64> {
+        if let Some(deadline_ns) = self.closing {
+            return deadline_ns;
+        }
         let now_ns = self.app.now_ns();
         let period_ns = self.app.period_ns();
         let demand = self.app.demand(now_ns, period_ns);
@@ -397,7 +406,7 @@ mod tests {
         now_ns: u64,
         handled: Vec<Vec<Toy>>,
         demands: Vec<Demand>,
-        shut_down: bool,
+        shutdowns: usize,
     }
 
     impl ModelApp for ToyApp {
@@ -456,13 +465,14 @@ mod tests {
             next
         }
 
-        fn shutdown(&mut self, _inbox: &mut Inbox<Toy>) {
-            self.shut_down = true;
+        fn shutdown(&mut self, _inbox: &mut Inbox<Toy>) -> Closing {
+            self.shutdowns += 1;
+            if self.shutdowns == 1 { ControlFlow::Continue(Some(20_000)) } else { ControlFlow::Break(()) }
         }
     }
 
     #[test]
-    fn run_handles_input_first_coalesces_carries_waits_without_spinning_and_shuts_down() {
+    fn run_handles_input_first_coalesces_carries_waits_without_spinning_and_closes_over_later_turns() {
         let (tx, rx) = mpsc::channel();
         let waker = Arc::new(ScriptWaker {
             tx: Mutex::new(tx),
@@ -499,9 +509,9 @@ mod tests {
         assert_eq!(app.demands, vec![Demand::Wait, Demand::Work, Demand::Work]);
         assert_eq!(
             *waker.waits.lock().unwrap(),
-            vec![None, Some(10_000), Some(11_000)]
+            vec![None, Some(10_000), Some(11_000), Some(20_000)]
         );
-        assert!(app.shut_down);
+        assert_eq!(app.shutdowns, 2);
     }
 
     #[test]
@@ -524,6 +534,6 @@ mod tests {
             vec![vec![Toy::Click(1), Toy::Stop, Toy::Click(3)]]
         );
         assert!(app.demands.is_empty());
-        assert!(app.shut_down);
+        assert_eq!(app.shutdowns, 2);
     }
 }
