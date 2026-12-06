@@ -1549,6 +1549,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         });
         Ok(change)
     }
+    pub fn save_pending(&self) -> bool {
+        self.view.ready && !self.suspended && (self.manager.dirty() || self.manager.saving())
+    }
     pub fn tick<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) -> UiChange {
         self.manager.clock.set(now);
         self.refresh_notice(session);

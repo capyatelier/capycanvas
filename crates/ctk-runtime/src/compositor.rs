@@ -1241,6 +1241,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 target.publish_shown(&self.shared.telemetry);
                 self.platform.popup_closed(slot, generation);
             }
+            CompMsg::Barrier(reply) => { let _ = reply.send(()); }
             CompMsg::Lifecycle(_) | CompMsg::Shutdown => {}
         }
     }

@@ -1061,6 +1061,7 @@ pub enum CompMsg {
         slot: PopupSlot,
         generation: u64,
     },
+    Barrier(mpsc::Sender<()>),
     Shutdown,
 }
 

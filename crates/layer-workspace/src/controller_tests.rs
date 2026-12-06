@@ -1577,6 +1577,21 @@ fn switcher_edits_preserve_pending_preview_and_workspace_contents() {
 }
 
 #[test]
+fn a_layout_change_keeps_a_save_pending_until_its_debounced_save_lands() {
+    let mut f = Fixture::new();
+    assert!(!f.controller.save_pending());
+    f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));
+    assert!(f.controller.save_pending(), "a changed layout waits for its debounced save");
+    let (release, gate) = async_channel::bounded(1);
+    *f.backend.commit_gate.borrow_mut() = Some(gate);
+    f.save();
+    assert!(f.controller.save_pending(), "a save still being written is pending");
+    release.try_send(()).unwrap();
+    f.pump();
+    assert!(!f.controller.save_pending());
+}
+
+#[test]
 fn switcher_edit_during_autosave_is_acknowledged_without_interrupting_the_save() {
     let mut f = Fixture::new();
     f.action(serde_json::json!({"type":"move_panel","panel":"layers","viewport":[1200,900],"target":{"kind":"float","position":[480,220]}}));

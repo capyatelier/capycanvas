@@ -203,6 +203,11 @@ impl<App: CtkApp> CtkAppHost<App> {
         self.shared.telemetry.ui_presents.load(Ordering::Acquire)
     }
 
+    pub fn sync_compositor(&self, timeout: std::time::Duration) -> bool {
+        let (reply, done) = mpsc::channel();
+        self.comp_tx.send(CompMsg::Barrier(reply)).is_ok() && done.recv_timeout(timeout).is_ok()
+    }
+
     pub fn ui_settled(&self) -> bool {
         let telemetry = &self.shared.telemetry;
         let built = telemetry.built_scene_seq.load(Ordering::Acquire);

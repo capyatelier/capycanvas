@@ -355,6 +355,10 @@ impl GpuApp {
         self.host.ui_settled()
     }
 
+    pub fn sync_compositor(&self) -> bool {
+        self.host.sync_compositor(Duration::from_secs(5))
+    }
+
     pub fn blocks_canvas(&self, pos: [f32; 2]) -> bool {
         self.host.hits_ui(pos)
     }

@@ -123,8 +123,13 @@ pub fn wait_owner_idle(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQ
         if let Some(error) = &query.host_error {
             return Err(error.clone());
         }
-        if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && !query.navigator_resize_pending && settled(&query) {
-            return Ok(query);
+        let idle = |query: &OwnerQuery| query.frames_idle && !query.pending_document_edits && !query.workspace_busy
+            && !query.workspace_save_pending && !query.ui_snapshot_deferred && !query.thumbnails_pending
+            && !query.navigator_resize_pending && settled(query);
+        if idle(&query) && app.sync_compositor() {
+            app.sync_ui();
+            let flushed = app.query_owner()?;
+            if idle(&flushed) { return Ok(flushed); }
         }
         if Instant::now() >= deadline {
             return Err(timed_out.into());
