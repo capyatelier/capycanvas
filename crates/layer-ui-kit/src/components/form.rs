@@ -390,7 +390,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let span = m.swatch_row(chips.len(), m.f.swatch_size[0]);
                 let room = width - m.f.row_pad[0] * 2.0 - ctx.measure_text(row.label, m.label, None).width.ceil() - m.f.row_spacing;
                 if span <= room {
-                    let area = Rect::new(width - m.f.row_pad[0] - span, previous.area.y, span, previous.area.height);
+                    let glass = chips.first().is_some_and(|chip| chip.swatch.glass.is_some());
+                    let height = m.f.swatch_rows[usize::from(glass)];
+                    if let Some(row) = out.slots.last_mut() { y += height - row.area.height; row.area.height = height; }
+                    let area = Rect::new(width - m.f.row_pad[0] - span, previous.area.y, span, height);
                     out.slots.push(FormSlot { area, card: open, separator: false, edges: [false, false], suffix: true });
                     continue;
                 }
@@ -1497,9 +1500,10 @@ mod tests {
             (swatches, FormStyle::Preferences, 567.0)], Vec::new()));
         comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
         let [layout, sheet, compact, chips] = comps.get(&0).map(|probe| probe.1.clone()).and_then(|layouts| layouts.try_into().ok()).expect("probe built");
-        assert_eq!((chips.slots[1].suffix, chips.slots[1].area), (true, Rect::new(567.0 - 14.0 - 142.0, 0.0, 142.0, 54.0)));
-        assert_eq!((chips.slots[3].suffix, chips.slots[3].area.y, chips.slots[3].area.height), (false, 109.0, 40.0));
-        assert_eq!(chips.cards, [Rect::new(0.0, 0.0, 567.0, 149.0)]);
+        assert_eq!((chips.slots[1].suffix, chips.slots[1].area), (true, Rect::new(567.0 - 14.0 - 142.0, 0.0, 142.0, 59.0)), "colour swatch rows are GTK's 59 px");
+        assert_eq!(chips.slots[0].area.height, 59.0);
+        assert_eq!((chips.slots[3].suffix, chips.slots[3].area.y, chips.slots[3].area.height), (false, 114.0, 40.0));
+        assert_eq!(chips.cards, [Rect::new(0.0, 0.0, 567.0, 154.0)]);
         assert!(compact.cards.is_empty());
         assert_eq!(compact.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect::<Vec<_>>()[..2], [[0.0, 26.0], [38.0, 34.0]]);
         let alert = theme.dialog_style(crate::CapyDialog::Alert, ctk::SurfaceTone::Opaque, Interaction::NONE);
