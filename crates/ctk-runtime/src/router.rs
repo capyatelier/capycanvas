@@ -69,9 +69,12 @@ impl ScrollMotion {
         Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Update }
     }
 
-    pub fn ui_delta_logical(self) -> [f32; 2] {
+    pub fn ui_delta_logical(self, page_height: Option<f32>) -> [f32; 2] {
         match self.delta {
-            ScrollDelta::Value120(value) => value.map(|v| v as f32 / 120.0 * Self::UI_DETENT_PX),
+            ScrollDelta::Value120([x, y]) => {
+                let step = page_height.filter(|page| *page > 0.0).map_or(Self::UI_DETENT_PX, |page| page.powf(2.0 / 3.0));
+                [x as f32 / 120.0 * Self::UI_DETENT_PX, y as f32 / 120.0 * step]
+            }
             ScrollDelta::Pixels(delta) => delta,
         }
     }
@@ -961,7 +964,7 @@ impl InputRouter {
                 time_ns,
             } => {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
-                let delta_logical = motion.ui_delta_logical();
+                let delta_logical = motion.ui_delta_logical(None);
                 if let Some(surface) = surface {
                     if self.matches_popup(surface) && surface.slot == PopupSlot::Menu && delta_logical[1].is_finite() && delta_logical[1] != 0.0 {
                         self.note_ui_input(time_ns);
@@ -989,6 +992,7 @@ impl InputRouter {
                 let scene_seq = presentation.scene_seq;
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
+                let delta_logical = motion.ui_delta_logical(self.shared.ui.direct_scrolls.lock().unwrap().page_at(scene_seq, pos));
                 if delta_logical[1].abs() > 1e-4 {
                     let direct = self
                         .shared
@@ -2191,6 +2195,18 @@ mod tests {
         };
         assert_eq!(seq2, ui_seq2);
         assert!(f.comp_rx.try_recv().is_err() && f.ui_rx.try_recv().is_err());
+
+        f.send(RouterInput::Scroll {
+            surface: None, position_logical: Some([120.0, 200.0]), scale: 1.0,
+            motion: ScrollMotion::wheel([0, 120]), modifiers: KeyModifiers::default(), time_ns: 60,
+        });
+        let _ = f.comp_rx.try_recv();
+        let detent = match f.comp_rx.try_recv().unwrap() {
+            CompMsg::ScrollTo { offset_y, .. } => offset_y - 35.0,
+            _ => panic!("expected scroll node update"),
+        };
+        assert!((detent - 900f32.powf(2.0 / 3.0)).abs() < 1e-3, "a wheel detent scrolls page^(2/3) like GTK, got {detent}");
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Scroll { delta_logical, .. } if (delta_logical[1] - detent).abs() < 1e-3));
     }
 
     #[test]

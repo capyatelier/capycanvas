@@ -572,6 +572,14 @@ impl DirectScrollState {
         }
     }
 
+    pub(crate) fn page_at(&self, scene_seq: u64, pos: [f32; 2]) -> Option<f32> {
+        if self.scene_seq == 0 || self.scene_seq != scene_seq {
+            return None;
+        }
+        let idx = select_scrollable_index(&self.targets, pos, |t| t.viewport_rect, |t| t.max_scroll_y)?;
+        Some(self.targets[idx].viewport_rect.height)
+    }
+
     pub(crate) fn apply_axis(
         &mut self,
         scene_seq: u64,
