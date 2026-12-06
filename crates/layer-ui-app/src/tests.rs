@@ -14122,7 +14122,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         move |host| panel_rect(host, |p| matches!(p, PP::ScrollArea { key: k, .. } if *k == key))
     }
     fn edge_reach(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
-        host.target_rect(TargetQuery::RightColumnEdge).map(|r| ctk_scene::Rect::new(r.x - 12.0, r.y + 40.0, 12.0, r.height - 80.0))
+        host.target_rect(TargetQuery::RightColumnEdge).map(|r| ctk_scene::Rect::new(r.x - 12.0, r.y + 60.0, 12.0, r.height - 100.0))
     }
     let canvas = |host: &WorkspaceHost| host.latest_layout().resolved.as_ref().map(|r| {
         let w = r.work_area;
@@ -14184,8 +14184,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse, Finger, Pen], Drag([-60.0, 0.0]), Box::new(|s| s.acted("Divider") || s.acted("Resize") || s.acted("Width"))),
         ("6.1 column edge double press resets its width", "workspace.rs:4597", Workspace, Box::new(query(TargetQuery::RightColumnEdge)),
             vec![Mouse, Finger, Pen], DoubleTap, Box::new(|s| !s.actions.is_empty())),
-        ("6.1 column edge reach a tile into the canvas drags the edge by finger", "edge_grab.rs:147", Workspace, Box::new(edge_reach),
-            vec![Finger], Drag([-60.0, 0.0]), Box::new(|s| s.acted("Divider") || s.acted("Resize") || s.acted("Width"))),
+        ("6.1 column edge reach a tile into the canvas is left to the canvas, whose shared edge contact drags the edge (owner capy_app.rs edge reach test)", "edge_contacts.rs:44", Workspace, Box::new(edge_reach),
+            vec![Finger], Drag([-60.0, 0.0]), Box::new(|s| !s.down_consumed && s.actions.is_empty())),
         ("6.2 header empty region drag moves the window", "workspace.rs:4464", Workspace, Box::new(query(TargetQuery::HeaderDrag)),
             vec![Mouse, Finger, Pen], Drag([80.0, 0.0]), Box::new(|s| s.window_move)),
         ("6.2 header item activates on release", "workspace_header.rs:237", Workspace, Box::new(settings_item),
@@ -14263,7 +14263,9 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             resolved.edge_grab_at(*at, kind, layer_ui::EdgeContact::Free).is_some()
         });
         for device in devices {
-            let failed: Vec<(&str, ClaimSeen)> = points.iter().filter(|(_, at)| !mouse_scrollbar(device, at) && !edge_reach(device, at)).filter_map(|(name, at)| {
+            let probed: Vec<&(String, [f32; 2])> = points.iter().filter(|(_, at)| !mouse_scrollbar(device, at) && !edge_reach(device, at)).collect();
+            if probed.len() < 3 { failures.push(format!("{row} ({oracle}) by {device:?}: only {} points left to probe", probed.len())); }
+            let failed: Vec<(&str, ClaimSeen)> = probed.into_iter().filter_map(|(name, at)| {
                 let seen = rig.run(*scene, *device, *gesture, *at);
                 (!expect(&seen)).then_some((name.as_str(), seen))
             }).collect();
