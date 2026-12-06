@@ -175,7 +175,9 @@ pub(crate) fn handle_popups_pointer(
         let (numeric, value) = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.slider(part.item)?;
         Some((part, rect, numeric.clone(), value))
     });
-    let slide = ctx.state_mut().dialogs.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev);
+    let state = ctx.state_mut();
+    let (dialogs, shell) = (&mut state.dialogs, &mut state.shell);
+    let slide = dialogs.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
     if let Some(slide) = slide { return form_update(ctx, slide); }
     let form = ctx.state_mut().dialogs.pointer(pressed, ev);
     let mut update = form_update(ctx, form);

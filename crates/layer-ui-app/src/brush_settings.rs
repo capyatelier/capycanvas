@@ -91,7 +91,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     let page = view(snap).map_or(0, |view| ctk::hash_key(("brush-settings", view.preset, std::mem::discriminant(&view.section), view.query.is_empty())));
     let form = &mut state.brush_settings.form;
     form.sync(page, values, focused, font_size);
-    form.settle_sliders();
+    form.acknowledge(snap.map_or(0, |snap| snap.acked_action_seq));
 }
 
 fn slider_row<'a>(form: &FormHost<DialogItem>, id: DialogItem, setting: &'a layer_ui::ToolSetting, reset: Option<&'a str>,
@@ -483,7 +483,9 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         let (numeric, value) = slider(view(ctx.state().snapshot.as_deref())?, brush_item)?;
         Some((part, rect, numeric.clone(), value))
     });
-    let slide = ctx.state_mut().brush_settings.form.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev);
+    let state = ctx.state_mut();
+    let (form, shell) = (&mut state.brush_settings.form, &mut state.shell);
+    let slide = form.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev, || shell.next_action_seq());
     if let Some(slide) = slide { return form_update(ctx, slide); }
     let pressed_rect = track.as_ref().map(|(part, rect, ..)| (*part, *rect)).or_else(|| pressed.zip(hit).and_then(|(part, hit)|
         Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == hit).then_some(*rect))?))));

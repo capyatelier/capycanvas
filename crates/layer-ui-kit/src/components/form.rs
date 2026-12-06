@@ -825,15 +825,14 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
     pub fn slider_value(&self, id: I, value: f32) -> f32 { self.sliders.optimistic_value(&id).unwrap_or(value) }
 
-    pub fn settle_sliders(&mut self) {
-        if !self.sliders.is_dragging() { self.sliders.discard_optimistic_where(|_| true); }
-    }
+    pub fn acknowledge(&mut self, acked_action_seq: u64) -> bool { self.sliders.reconcile(acked_action_seq) }
 
-    pub fn slide(&mut self, pressed: Option<(FormPart<I>, Rect, &NumericControl, f32)>, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+    pub fn slide(&mut self, pressed: Option<(FormPart<I>, Rect, &NumericControl, f32)>, event: &PointerEvent, release_seq: impl FnOnce() -> u64)
+        -> Option<Update<FormEvent<I>>> {
         let hit = pressed.filter(|(part, ..)| part.target == FormTarget::Slider)
             .map(|(part, track, meta, value)| (part.item, track, meta.clone(), value));
         let hit = hit.as_ref().map(|(id, track, meta, value)| SliderHit { id, track: *track, vertical: false, value: *value, meta });
-        self.sliders.handle_pointer(event, hit, || 0,
+        self.sliders.handle_pointer(event, hit, release_seq,
             |numeric, current, fraction| numeric.resolve_position(f64::from(current), fraction) as f32,
             |id, phase, value| FormEvent::Slide(*id, phase, value))
     }
@@ -962,5 +961,24 @@ mod tests {
         assert!(host.key(Some(width), &shortcut(0x76)).effects_iter().eq([&Effect::ReadClipboardText(width)]));
         let _ = host.ime(Some(width), &ImeEvent { commit: Some("800".into()), ..ImeEvent::default() });
         assert!(host.blur(width).intents_iter().eq([&FormEvent::Number(1, 800.)]));
+    }
+
+    #[test]
+    fn a_released_slider_keeps_its_value_until_the_owner_acknowledges_the_edit() {
+        let control = NumericControl::percent();
+        let mut host = FormHost::<u8>::default();
+        let track = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let part = FormPart { item: 7, target: FormTarget::Slider };
+        let event = |phase, x| PointerEvent::mouse(ctk::MouseButton::Primary, phase, [x, 10.0], [200.0, 200.0], 1);
+        let _ = host.slide(Some((part, track, &control, 0.1)), &event(PointerPhase::Down, 10.0), || 40);
+        let _ = host.slide(None, &event(PointerPhase::Move, 75.0), || 40);
+        let released = host.slide(None, &event(PointerPhase::Up, 75.0), || 41).expect("the drag ends");
+        let dragged = match released.intents_iter().next() { Some(FormEvent::Slide(7, PointerPhase::Up, value)) => *value, other => panic!("{other:?}") };
+        assert!((dragged - 0.75).abs() < 0.01);
+
+        assert!(!host.acknowledge(40), "a snapshot from before the release does not move the slider back");
+        assert_eq!(host.slider_value(7, 0.1), dragged);
+        assert!(host.acknowledge(41));
+        assert_eq!(host.slider_value(7, 0.5), 0.5, "once acknowledged the published value wins");
     }
 }
