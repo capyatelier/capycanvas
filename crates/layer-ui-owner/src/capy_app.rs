@@ -2961,6 +2961,55 @@ mod tests {
     }
 
     #[test]
+    fn resizing_the_open_right_column_at_a_fractional_scale_requests_canvas_chrome_only_when_it_settles() {
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let (mut session, snap) = make_test_session_and_snap();
+        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let chrome = Arc::new(CapyChrome::default());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
+        let (vp, scale) = ([1129., 706.], 1.7);
+        let change = session.set_viewport(vp, [1920, 1200]).unwrap();
+        let mut snap = Arc::new(snap.publish_session(&mut session, change, 0));
+        app.notify(AppEvent::Snapshot { snapshot: snap.clone(), now_ns: 1 });
+        app.build_scene(vp, scale, 1);
+        let bridged = |chrome: &CapyChrome| !chrome.latest().pixels.as_ref().unwrap().backdrops.triangles.is_empty();
+        assert!(bridged(&chrome), "the open right column joins its rail with still glass");
+        let layout = app.host.resolved_layout().unwrap();
+        let edge = layout.work_area.x + layout.work_area.width;
+        let divider = layout.dividers.iter().filter(|d| d.band)
+            .min_by(|a, b| (a.bounds.x - edge).abs().total_cmp(&(b.bounds.x - edge).abs())).unwrap().bounds;
+        let start = [divider.x + divider.width * 0.5, divider.y + divider.height * 0.5];
+        let mut drag = |phase, step: u64| {
+            let t = (step + 1) * 8_000_000;
+            let outcome = app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+                pos: [start[0] - 7.3 * step as f32, start[1]], viewport: vp, modifiers: Default::default(), press_grant: None,
+                presentation: None, input_ns: t, now_ns: t });
+            for op in outcome.ops {
+                let OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, seq, .. })) = op else { continue };
+                let change = session.dispatch(action).unwrap();
+                snap = Arc::new(snap.publish_session(&mut session, change, seq));
+                app.notify(AppEvent::Snapshot { snapshot: snap.clone(), now_ns: t });
+            }
+            app.build_scene(vp, scale, t);
+            app.build_scene(vp, scale, t + 4_000_000);
+            app.host.resolved_layout().unwrap().work_area.width
+        };
+        let mut width = drag(PointerPhase::Down, 0);
+        for step in 1..3 { width = drag(PointerPhase::Move, step); }
+        rx.try_iter().for_each(drop);
+        let revision = chrome.latest().revision;
+        for step in 3..12 {
+            let resized = drag(PointerPhase::Move, step);
+            assert!(resized < width, "the column follows the contact (step {step})");
+            width = resized;
+            assert!(chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
+                "resizing the column must not wait on a canvas frame (step {step})");
+        }
+        drag(PointerPhase::Up, 12);
+        assert!(chrome.latest().revision > revision && bridged(&chrome), "the settled column hands its still glass back to the canvas");
+    }
+
+    #[test]
     fn real_workspace_scene_publishes_the_exact_theme_and_scale_epoch() {
         let (_session, mut snap) = make_test_session_and_snap();
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));

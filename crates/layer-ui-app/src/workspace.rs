@@ -547,10 +547,11 @@ pub(crate) fn build_bridges(inputs: &mut crate::scene::BuildInputs<'_, '_>, out:
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let effect = inputs.read(|ctx| ctx.frame().zen_effect);
     let bridges = inputs.read(|ctx| {
-        let glass = &ctx.state().glass;
-        ctx.frame().bridges.iter().map(|bridge| {
+        let (glass, bridges) = (&ctx.state().glass, ctx.frame().bridges);
+        bridges.iter().map(|bridge| {
             let surface = GlassSurfaceId::CollapsedColumn(bridge.column);
-            (bridge.clone(), GlassState::new(glass.mode_for(surface), glass.include_in_embedded_backdrops(surface)))
+            let (mode, backdrop) = glass.surface_state_at(surface, bridges.column_bounds(bridge.column), false);
+            (bridge.clone(), GlassState::new(mode, backdrop))
         }).collect::<Vec<_>>()
     });
     let mut bounds = Rect::ZERO;
@@ -1540,39 +1541,6 @@ mod tests {
                 assert_eq!(body, color(&session.layout(vp)), "{phase:?} owner");
             }
         }
-    }
-
-    #[test]
-    fn resizing_a_column_keeps_the_canvas_still_regions_so_no_canvas_frame_is_needed() {
-        let vp = [1600., 1000.];
-        let mut session = make_session();
-        adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
-        session.set_viewport(vp, [1600, 1000]).unwrap();
-        let initial = snap(&mut session, None, 1);
-        let measurements = crate::measure_panel_batch(&initial, vp, 1., false, 1);
-        session.dispatch(UiAction::MeasurePanels { measurements }).unwrap();
-        let mut host = WorkspaceHost::new();
-        host.update_snapshot(snap(&mut session, Some(&initial), 2), 0);
-        host.build_scene(vp, 1., Some(false), 0);
-        let layout = host.resolved_layout().unwrap();
-        let edge = layout.work_area.x + layout.work_area.width;
-        let divider = layout.dividers.iter().filter(|d| d.band)
-            .min_by(|a, b| (a.bounds.x - edge).abs().total_cmp(&(b.bounds.x - edge).abs())).unwrap().bounds;
-        let start = [divider.x + divider.width * 0.5, divider.y + divider.height * 0.5];
-        let mut still = Vec::new();
-        for (index, phase) in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Move, ContactPhase::Move, ContactPhase::Move].into_iter().enumerate() {
-            let time = (index as u64 + 1) * 10_000_000;
-            let update = host.pointer_event(phase, PointerButton::Primary, [start[0] - 30. * index as f32, start[1]], vp, time);
-            for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
-            host.update_snapshot(snap(&mut session, None, index as u64 + 3), time);
-            still.push((host.build_scene(vp, 1., Some(false), time + 1).still_backdrops, host.resolved_layout().unwrap().work_area.width));
-            if index > 0 {
-                let held = host.build_scene(vp, 1., Some(false), time + 5_000_000).still_backdrops;
-                assert_eq!(held, still.last().unwrap().0, "a frame between resize steps must not hand the moving glass back to the canvas");
-            }
-        }
-        assert!(still.windows(2).all(|pair| pair[1].1 < pair[0].1), "the column edge follows the contact");
-        assert!(still[1..].windows(2).all(|pair| pair[0].0 == pair[1].0), "glass moved by the resize must own its blur instead of re-blurring canvas regions");
     }
 
     #[test]

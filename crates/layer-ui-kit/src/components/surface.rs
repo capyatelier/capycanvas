@@ -363,8 +363,11 @@ impl PanelBridgeLayout {
     pub fn group_cutout(&self, group: u32) -> Option<ShadowCutout> {
         Self::cutout(self.iter().filter(|g| g.group == group).map(|g| g.bounds.union(g.source)))
     }
+    pub fn column_bounds(&self, column: u32) -> Rect {
+        self.iter().filter(|g| g.column == column).map(|g| g.bounds).fold(Rect::ZERO, Rect::union)
+    }
     pub fn column_cutout(&self, column: u32) -> Option<ShadowCutout> {
-        Self::cutout(self.iter().filter(|g| g.column == column).map(|g| g.bounds))
+        Self::cutout(std::iter::once(self.column_bounds(column)))
     }
 }
 
