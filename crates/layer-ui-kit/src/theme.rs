@@ -603,6 +603,7 @@ pub enum CapyDialog {
     #[default]
     Modal,
     Search,
+    Sheet,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1328,6 +1329,7 @@ impl DialogCatalog for CapyTheme {
         s.surface_fill = self.palette.popup_surface;
         s.surface_border = self.std_border(self.palette.popover_border);
         if class == CapyDialog::Search { s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32; }
+        if class == CapyDialog::Sheet { s.scrim = Color::TRANSPARENT; }
         s
     }
 }

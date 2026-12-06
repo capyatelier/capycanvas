@@ -3,7 +3,7 @@ use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
-    ColorLibraryAction, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    ColorLibraryAction, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -29,7 +29,7 @@ pub enum DialogItem {
     PaperTiles, Relief, Transparent, PaperColors, AddPaperColor,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
     ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
-    Relative, Anchor, Constrain, Resample,
+    Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
     ExportProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
@@ -70,6 +70,8 @@ pub(crate) enum OpenDialog<'a> {
     Properties(&'a DocumentPropertiesPublished),
     Workspace(&'a WorkspaceView),
     ColorEditor(&'a ColorEditorDialogView, (f32, SdrRendition)),
+    Refine(&'a SelectionRefineView),
+    Separation(&'a FrequencySeparationView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -93,6 +95,8 @@ fn canvas_size(action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { ac
 fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { action } }
 fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEditor { action } }
 fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
+fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
+fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
 
 pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true, marked: false } }
 
@@ -110,6 +114,8 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.export_dialog.as_deref().map(Self::Export))
             .or_else(|| snap.document_properties.as_deref().map(Self::Properties))
             .or_else(|| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace))
+            .or_else(|| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine))
+            .or_else(|| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
@@ -117,7 +123,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view) => view.drawer.is_some(),
             Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
                 view.page_requested).subpage,
-            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
+            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
             Self::Properties(_) => false,
             Self::Workspace(view) => workspace::subpage(view, single_pane),
@@ -139,6 +145,8 @@ impl<'a> OpenDialog<'a> {
             Self::Properties(properties) => ctk::hash_key(("document-properties", properties.id)),
             Self::Workspace(view) => workspace::page_key(view, single_pane),
             Self::ColorEditor(..) => ctk::hash_key(("color-editor", self.subpage(single_pane))),
+            Self::Refine(_) => ctk::hash_key("selection-refine"),
+            Self::Separation(_) => ctk::hash_key("frequency-separation"),
         }
     }
 
@@ -194,6 +202,7 @@ impl<'a> OpenDialog<'a> {
                 .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
                     .map(move |(index, value)| (DialogItem::ColorValue(row, index), FormValue::Text(&value.edit)))))
                 .chain(view.editor.intensity.iter().map(|value| (DialogItem::ColorIntensity, FormValue::Text(&value.edit)))).collect(),
+            Self::Refine(_) | Self::Separation(_) => Vec::new(),
         }
     }
 
@@ -202,7 +211,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
-            Self::CanvasSize(_) | Self::ImageSize(_) => None,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => None,
             Self::Export(_) | Self::Properties(_) => None,
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
@@ -216,7 +225,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
             (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
-            (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Workspace(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
+            (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Workspace(_) | Self::Refine(_) | Self::Separation(_), _) =>
+                self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
                 single_pane),
             (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
@@ -263,6 +273,10 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorEditor(..), DialogHeaderAction::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogHeaderAction::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
             (Self::ColorEditor(..), _) => Some(color_dialog(ColorEditorDialogAction::Apply)),
+            (Self::Refine(_), DialogHeaderAction::Primary) => Some(refine(SelectionAction::ApplyResize)),
+            (Self::Refine(_), _) => Some(refine(SelectionAction::CancelResize)),
+            (Self::Separation(_), DialogHeaderAction::Primary) => Some(separation(FrequencySeparationAction::Apply)),
+            (Self::Separation(_), _) => Some(separation(FrequencySeparationAction::Cancel)),
         }
     }
 
@@ -438,12 +452,14 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), DialogItem::ExportWidth) => Some(export_action(export, ExportDialogAction::Bound { axis: 0, value: value as u32 })),
             (Self::Export(export), DialogItem::ExportHeight) => Some(export_action(export, ExportDialogAction::Bound { axis: 1, value: value as u32 })),
             (Self::Export(export), DialogItem::ExportPpi) => Some(export_action(export, ExportDialogAction::Ppi { value: value as u32 })),
+            (Self::Refine(_), DialogItem::Radius) => Some(refine(SelectionAction::ResizeRadius { radius: value as f32 })),
+            (Self::Separation(_), DialogItem::Radius) => Some(separation(FrequencySeparationAction::Radius { radius: value as f32 })),
             _ => None,
         }
     }
 
     pub(crate) fn page(
-        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str), presentation: DialogPresentation,
+        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>,
     ) -> PageDialog<'a, DialogItem, PropertyTarget> {
         let single_pane = presentation.single_pane();
@@ -486,6 +502,8 @@ impl<'a> OpenDialog<'a> {
                 let (side, form) = color_editor_form(view, display, fields, single_pane);
                 (view.editor.dialog, &**title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
             }
+            Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
+            Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -498,12 +516,20 @@ impl<'a> OpenDialog<'a> {
             PageButton { item, label, icon: None, back: action == DialogHeaderAction::Back, class, enabled }
         };
         PageDialog {
-            title, frame: intent.frame, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
+            title, intent, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
         }
     }
 
-    fn header_label(&self, action: DialogHeaderAction, (back, cancel): (&'a str, &'a str)) -> (&'a str, bool, CapyButton) {
+    pub(crate) fn slider(&self, item: DialogItem) -> Option<(&'a NumericControl, f32)> {
+        match (*self, item) {
+            (Self::Refine(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
+            (Self::Separation(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
+            _ => None,
+        }
+    }
+
+    fn header_label(&self, action: DialogHeaderAction, (back, cancel, apply): (&'a str, &'a str, &'a str)) -> (&'a str, bool, CapyButton) {
         match (*self, action) {
             (_, DialogHeaderAction::Back) => (back, true, CapyButton::Standard),
             (Self::NewDrawing(view), DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
@@ -535,6 +561,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
+            (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Accent),
+            (Self::Refine(_) | Self::Separation(_), _) => (cancel, true, CapyButton::Standard),
         }
     }
 }
@@ -752,6 +780,10 @@ fn toolbar_manager_form(view: &ToolbarManagerView) -> Form<'_, DialogItem> {
         FormBlock::Row(FormRow { id: DialogItem::DeleteToolbar, label: "", description: "", control: FormControl::Action(&view.delete_label),
             enabled: view.delete_action.is_some() }),
     ] }
+}
+
+fn preview_form<'a>(fields: &FormHost<DialogItem>, label: &'a str, numeric: &'a NumericControl, radius: f32) -> Form<'a, DialogItem> {
+    Form { blocks: vec![row(DialogItem::Radius, label, FormControl::Slider { numeric, value: fields.slider_value(DialogItem::Radius, radius) })] }
 }
 
 fn number_row<'a>(fields: &'a FormHost<DialogItem>, id: DialogItem, label: &'a str) -> FormBlock<'a, DialogItem> {

@@ -145,9 +145,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let ctx = inputs.current_frame();
     let (frame, state) = (ctx.frame(), ctx.state());
     let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
-    let (back, cancel) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL));
+    let (back, cancel, apply) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
+        loc.text(layer_ui::MessageId::COMMON_APPLY));
     let dialog = frame.snapshot.and_then(OpenDialog::of);
-    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, (&back, &cancel), editor, &state.allocator));
+    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator));
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
     let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, page, progress };
@@ -170,6 +171,12 @@ pub(crate) fn handle_popups_pointer(
         Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == h).then_some(*rect))?))
     });
     if let Some(lift) = pressed.and_then(|(part, _)| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
+    let track = pressed.and_then(|(part, rect)| {
+        let (numeric, value) = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.slider(part.item)?;
+        Some((part, rect, numeric.clone(), value))
+    });
+    let slide = ctx.state_mut().dialogs.slide(track.as_ref().map(|(part, rect, numeric, value)| (*part, *rect, numeric, *value)), ev);
+    if let Some(slide) = slide { return form_update(ctx, slide); }
     let form = ctx.state_mut().dialogs.pointer(pressed, ev);
     let mut update = form_update(ctx, form);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
@@ -206,7 +213,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
         (FormEvent::Contact { item, phase, point, start, rect }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
-        (FormEvent::Slide(..), Some(_)) => Update::consumed(),
+        (FormEvent::Slide(item, _, value), Some(dialog)) => action(dialog.number(item, f64::from(value))),
     })
 }
 

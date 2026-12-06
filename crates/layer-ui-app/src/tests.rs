@@ -11245,3 +11245,45 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     click_dialog(&mut host, &mut session, node(B::Close, T::Activate), &mut snap, 11_000_000);
     assert!(session.state().brush_settings.is_none());
 }
+
+#[test]
+fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, FrequencySeparationAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    let layers = session.state().layers.len();
+    session.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let radius = |session: &UiSession<DummyRenderer>| session.state().layer_tools.frequency_separation.as_ref().map(|view| view.radius);
+    let before = radius(&session).expect("the sheet opens");
+
+    let tree = host.build_accessibility_tree();
+    let slider = dialog_node(D::Radius, T::Slider);
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("radius slider");
+    let card = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).and_then(|(_, n)| n.bounds()).unwrap();
+    assert!(card.y1 > f64::from(viewport[1]) * 0.75, "the sheet sits at the bottom so the canvas preview stays visible");
+    let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_000_000).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_100_000).into_ui_actions());
+    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::FrequencySeparation { action: FrequencySeparationAction::Radius { .. } })), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_000_000);
+    assert!(radius(&session).unwrap() > before, "dragging previews a larger radius");
+
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 3_000_000);
+    publish_dialog(&mut host, &mut session, escaped, &mut snap, 4_000_000);
+    assert!(radius(&session).is_none());
+    assert_eq!(session.state().layers.len(), layers, "Cancel leaves the drawing as it was");
+
+    session.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 6_000_000);
+    assert!(radius(&session).is_none());
+    assert!(session.state().layers.len() > layers, "Apply inserts the separated layers");
+}

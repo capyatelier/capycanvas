@@ -235,7 +235,7 @@ pub struct PageButton<'a, I> {
 
 pub struct PageDialog<'a, I, K> {
     pub title: &'a str,
-    pub frame: layer_ui::DialogFrame,
+    pub intent: layer_ui::DialogIntent,
     pub natural: [f32; 2],
     pub presentation: DialogPresentation,
     pub start: Option<PageButton<'a, I>>,
@@ -364,7 +364,10 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme,
 ) {
-    if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.frame, page.presentation) {
+    if page.intent.role == layer_ui::DialogRole::CanvasPanel {
+        return paint_alert_page(out, controls, page, viewport, theme, false);
+    }
+    if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.intent.frame, page.presentation) {
         return paint_alert_page(out, controls, page, viewport, theme, prefer_wide);
     }
     let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
@@ -395,7 +398,9 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme, prefer_wide: bool,
 ) {
-    let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
+    let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
+    let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Modal };
+    let style = theme.dialog_style(class, out.tone, Interaction::NONE);
     let responses: Vec<_> = page.start.iter().chain(&page.end).map(|button| {
         let part = OverlayPart::Form(button.item);
         DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
@@ -416,11 +421,13 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         let [heading, _, footer] = content.heights(out, &style, width);
         [heading, page.form.height(out, theme, width), footer]
     };
-    let frame = presented_frame(DialogPresentation::Floating, viewport, alert.width, padding * 0.5, style.gap, heights);
+    let presentation = if sheet { page.presentation } else { DialogPresentation::Floating };
+    let mut frame = presented_frame(presentation, viewport, alert.width, padding * 0.5, style.gap, heights);
+    if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
     let initial = responses.last().map_or(a11y::PAGE_DIALOG_NODE_ID, |response| response.node);
     DialogSurface {
-        class: CapyDialog::Modal, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: "",
+        class, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog: a11y::PAGE_DIALOG_NODE_ID, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {

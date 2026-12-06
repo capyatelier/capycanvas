@@ -44,6 +44,7 @@ pub fn dialog_key(key: &KeyPress) -> DialogKey {
 pub enum DialogAlign {
     Center,
     Top,
+    Bottom,
     Fill,
 }
 
@@ -81,6 +82,7 @@ impl DialogFrame {
         let y = match self.align {
             DialogAlign::Center => self.area.y + ((self.area.height - height) * 0.5).max(0.0),
             DialogAlign::Top | DialogAlign::Fill => self.area.y,
+            DialogAlign::Bottom => (self.area.max_y() - height - self.inset).max(self.area.y),
         }
         .round();
         let mut top = y + self.inset;
