@@ -4,7 +4,7 @@ use crate::capy_app::{
 };
 use crate::owner::OwnerSender;
 use crate::owner_state::{BrushPixelsReady, OwnerMsg};
-use crate::pixel_work::{PixelWorker, premultiply_rgba8};
+use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
 use ctk_runtime::state::{CompMsg, TextureKey, TexturePoolSpec};
 use layer_render::CanvasRenderer;
 use layer_ui::{BrushStamp, SWATCH_FRAME, Theme, UiSession};
@@ -34,7 +34,7 @@ fn bundled_rgba(id: u32) -> Option<Vec<u8>> {
 }
 
 pub(crate) struct BrushTextureUploads {
-    worker: PixelWorker,
+    worker: SerialWorker,
     owner: OwnerSender,
     next_ticket: u64,
     swatches: HashMap<u32, u64>,
@@ -45,7 +45,7 @@ pub(crate) struct BrushTextureUploads {
 }
 
 impl BrushTextureUploads {
-    pub fn new(worker: PixelWorker, owner: OwnerSender) -> Self {
+    pub fn new(worker: SerialWorker, owner: OwnerSender) -> Self {
         Self {
             worker, owner, next_ticket: 0, swatches: HashMap::new(),
             preview_token: None, preview_inflight: None, preview_expected: None, preview_waiting: None,
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn bundled_brush_uploads_match_every_shipped_theme_image_pixel_for_pixel() {
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
-        let mut uploads = BrushTextureUploads::new(PixelWorker::new().unwrap(), owner);
+        let mut uploads = BrushTextureUploads::new(SerialWorker::new("capy-pixels").unwrap(), owner);
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/brush-previews");
         for id in layer_ui::brush_ids() {
             uploads.queue_bundled_swatch(id, None);
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn preview_worker_keeps_only_latest_geometry_and_discards_cancelled_receipts() {
-        let worker = PixelWorker::new().unwrap();
+        let worker = SerialWorker::new("capy-pixels").unwrap();
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(worker, owner);
         uploads.set_preview_token(Some(1));

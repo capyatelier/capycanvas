@@ -5,7 +5,7 @@ use layer_core::color::ProofRecipe;
 use layer_render::CanvasRenderer;
 use layer_ui::{ColorFeatureError, UiChange, UiSession, proof_panel::{PrintProofEdit, PrintProofRevision, PrintProofSettings, PrintProofView}, proof_workflow::{ProofPreparation, ProofView}};
 
-use crate::{OwnerMsg, OwnerSender, pixel_work::PixelWorker};
+use crate::{OwnerMsg, OwnerSender, worker::SerialWorker};
 
 struct Job {
     owner: u64,
@@ -14,7 +14,7 @@ struct Job {
 }
 
 pub(crate) struct ProofWork {
-    worker: PixelWorker,
+    worker: SerialWorker,
     sender: OwnerSender,
     owner: Option<u64>,
     epoch: u64,
@@ -31,7 +31,7 @@ pub(crate) struct ProofWork {
 }
 
 impl ProofWork {
-    pub(crate) fn new(worker: PixelWorker, sender: OwnerSender) -> Self {
+    pub(crate) fn new(worker: SerialWorker, sender: OwnerSender) -> Self {
         Self { worker, sender, owner: None, epoch: 0, saved: None, draft: Default::default(), view: Default::default(),
             active: None, queued: None, serial: 0, uploaded: None, upload_serial: 0, revision: 0, error: None }
     }

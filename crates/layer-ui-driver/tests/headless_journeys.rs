@@ -1244,6 +1244,33 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
 }
 
 #[test]
+fn save_command_publishes_the_edit_before_clearing_modified() {
+    let directory = unique_workspaces_dir("save-command");
+    let path = directory.join("drawing.capy");
+    let fixture = include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy");
+    std::fs::write(&path, fixture).unwrap();
+    let headless = HeadlessApp::launch_default().unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    app.open_photo(path.clone()).unwrap();
+    let original_layers = headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len();
+    app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let changed = headless.wait_idle(Duration::from_secs(10)).unwrap();
+    assert_eq!(changed.layer_labels.len(), original_layers + 1);
+    app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|snapshot| {
+            !snapshot.document.document_file.modified && !snapshot.document.document_file.busy
+        })
+    }));
+    app.open_photo(path).unwrap();
+    assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len(), original_layers + 1);
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(

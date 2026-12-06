@@ -285,8 +285,8 @@ pub trait HostServices: Send + Sync + 'static {
     fn workspaces_dir(&self) -> Option<PathBuf>;
     fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
-    fn load_saved_settings(&self) -> Option<String> {
-        None
+    fn settings_path(&self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
     }
     fn wants_launch_probe(&self) -> bool {
         false
@@ -3136,7 +3136,7 @@ mod tests {
         let sink = CapyActionSink::new(owner.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.clone(), Arc::new(CapyChrome::default()));
         let mut upload = crate::waveform::WaveformUpload::new(owner);
-        let worker = crate::pixel_work::PixelWorker::new().unwrap();
+        let worker = crate::worker::SerialWorker::new("capy-pixels").unwrap();
         let mut show = |snapshot: &UiSnapshot| {
             let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snapshot.clone()), now_ns: 0 });
             for action in app.build_scene([1400., 900.], 1., 0).actions {

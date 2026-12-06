@@ -1,6 +1,6 @@
 use crate::capy_app::{CapyUiEvent, CapyUiMsg, filter_preview_key, filter_preview_pool};
 use crate::owner::OwnerSender;
-use crate::pixel_work::{PixelWorker, premultiply_rgba8};
+use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
 use crate::owner_state::{DecodedFilterPreview, FilterPreviewDemand, OwnerMsg};
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_canvas_host::display_color::ViewColor;
@@ -37,7 +37,7 @@ fn split_atlas(atlas: FilterPreviewImage, space: RgbSpace) -> Vec<DecodedFilterP
 
 pub(crate) struct FilterPreviewUpload {
     owner: OwnerSender,
-    worker: PixelWorker,
+    worker: SerialWorker,
     demand: FilterPreviewDemand,
     key: Option<String>,
     revision: u64,
@@ -52,7 +52,7 @@ pub(crate) struct FilterPreviewUpload {
 }
 
 impl FilterPreviewUpload {
-    pub fn new(owner: OwnerSender, worker: PixelWorker) -> Self {
+    pub fn new(owner: OwnerSender, worker: SerialWorker) -> Self {
         Self {
             owner, worker, demand: FilterPreviewDemand::default(), key: None, revision: 0,
             retained: Vec::new(), bundled_pending: HashSet::new(),

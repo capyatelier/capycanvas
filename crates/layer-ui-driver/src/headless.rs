@@ -308,6 +308,12 @@ struct HeadlessHostServices {
 }
 
 impl HostServices for HeadlessHostServices {
+    fn init_process(&self) {
+        if layer_core::temp_files::directory().is_err() {
+            layer_core::temp_files::set_directory(std::env::temp_dir()).expect("headless temporary storage");
+        }
+    }
+
     fn choose_save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> { Ok(None) }
 
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {

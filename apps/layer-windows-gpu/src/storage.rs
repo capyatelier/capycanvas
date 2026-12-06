@@ -1,25 +1,12 @@
 use layer_host::StorageRoots;
 use layer_windows_common::storage::Storage;
-use layer_ui::Settings;
 use layer_ui_owner::LaunchProbeInfo;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const DEFAULT_FOLDER: &str = "CapyCanvas-Gpu-Dev";
-
-pub fn load_saved_settings_from(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take((Settings::MAX_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > Settings::MAX_FILE_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
 
 pub fn latency_trace_enabled() -> bool {
     std::env::var("CAPY_LATENCY_TRACE").ok().is_some_and(|value| {
@@ -121,32 +108,6 @@ pub fn roots() -> Result<&'static StorageRoots, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_ui::{LanguagePreference, Theme, UiLanguage};
-
-    #[test]
-    fn load_saved_settings_reads_theme_and_language_without_modifying_file() {
-        let base = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!("win-gpu-settings-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let settings_path = dir.join("settings.json");
-        let raw = r#"{"language":{"Explicit":"en"},"theme":"dark"}"#;
-        fs::write(&settings_path, raw).unwrap();
-
-        let loaded = load_saved_settings_from(&settings_path).unwrap();
-        let restored = Settings::restore(&loaded);
-        assert_eq!(restored.theme, Some(Theme::Dark));
-        assert_eq!(
-            restored.language,
-            LanguagePreference::Explicit(UiLanguage::English)
-        );
-        assert_eq!(fs::read_to_string(&settings_path).unwrap(), raw);
-        assert!(load_saved_settings_from(&dir.join("missing.json")).is_none());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn probe_json_matches_windows_bench_contract() {

@@ -90,9 +90,41 @@ impl StorageRoots {
     }
 }
 
+pub fn read_saved_settings(path: &Path) -> Option<String> {
+    let bytes = layer_core::package::session_store::read_bounded(path, layer_ui::Settings::MAX_FILE_BYTES as u64).ok()?;
+    String::from_utf8(bytes).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_ui::{LanguagePreference, Settings, Theme, UiLanguage};
+    use std::fs;
+
+    #[test]
+    fn load_saved_settings_reads_theme_and_language_without_modifying_file() {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("capy-settings-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let raw = r#"{"language":{"Explicit":"en"},"theme":"dark"}"#;
+        fs::write(&settings_path, raw).unwrap();
+
+        let loaded = read_saved_settings(&settings_path).unwrap();
+        let restored = Settings::restore(&loaded);
+        assert_eq!(restored.theme, Some(Theme::Dark));
+        assert_eq!(
+            restored.language,
+            LanguagePreference::Explicit(UiLanguage::English)
+        );
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), raw);
+        assert!(read_saved_settings(&dir.join("missing.json")).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn one_private_folder_separates_every_kind_of_file() {

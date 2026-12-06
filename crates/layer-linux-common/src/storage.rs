@@ -29,19 +29,18 @@ fn xdg_roots(env: impl Fn(&str) -> Option<OsString>) -> Result<StorageRoots, Str
     })
 }
 
-pub fn roots() -> Option<&'static StorageRoots> {
-    static ROOTS: std::sync::OnceLock<Option<StorageRoots>> = std::sync::OnceLock::new();
-    ROOTS
-        .get_or_init(|| {
-            if cfg!(any(test, feature = "test-support")) && std::env::var_os(layer_host::storage::STORAGE_OVERRIDE).is_none() {
-                let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
-                return None;
-            }
-            StorageRoots::resolve(|| xdg_roots(|key| std::env::var_os(key)))
+pub fn roots() -> Option<&'static StorageRoots> { installation_roots().ok().flatten() }
+
+pub fn installation_roots() -> Result<Option<&'static StorageRoots>, String> {
+    static ROOTS: std::sync::OnceLock<Result<Option<StorageRoots>, String>> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        if cfg!(any(test, feature = "test-support")) && std::env::var_os(layer_host::storage::STORAGE_OVERRIDE).is_none() {
+            layer_core::temp_files::set_directory(std::env::temp_dir())?;
+            return Ok(None);
+        }
+        StorageRoots::resolve(|| xdg_roots(|key| std::env::var_os(key))).map(Some)
             .inspect_err(|error| eprintln!("{error}; nothing will be saved"))
-            .ok()
-        })
-        .as_ref()
+    }).as_ref().map(Option::as_ref).map_err(Clone::clone)
 }
 
 /// Test builds use workspaces and sessions only when the test created their folders.

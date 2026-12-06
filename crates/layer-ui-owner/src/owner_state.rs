@@ -71,6 +71,7 @@ impl CanvasTouch {
 }
 
 pub enum OwnerMsg {
+    HostCompleted(crate::owner::HostCompletion),
     SystemStatus(layer_ui_kit::components::header::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
     Pen {
@@ -122,6 +123,7 @@ pub enum OwnerMsg {
     WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },
     WorkspaceTick,
     SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),
+    OpenedPath(Box<crate::owner::OpenedPath>),
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),

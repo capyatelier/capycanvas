@@ -94,6 +94,10 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::canvas::platform()
     }
 
+    fn settings_path(&self) -> Result<Option<PathBuf>, String> {
+        layer_linux_common::storage::installation_roots().map(|roots| roots.map(|r| r.settings()))
+    }
+
     fn workspaces_dir(&self) -> Option<PathBuf> {
         layer_linux_common::storage::workspaces().map(Path::to_path_buf)
     }

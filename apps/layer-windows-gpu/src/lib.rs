@@ -93,9 +93,8 @@ mod host {
             storage::roots().ok().map(|roots| roots.workspaces())
         }
 
-        fn load_saved_settings(&self) -> Option<String> {
-            let roots = storage::roots().ok()?;
-            storage::load_saved_settings_from(&roots.settings())
+        fn settings_path(&self) -> Result<Option<PathBuf>, String> {
+            storage::roots().map(|roots| Some(roots.settings()))
         }
 
         fn wants_launch_probe(&self) -> bool {

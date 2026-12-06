@@ -1,3 +1,7 @@
+mod requests;
+pub use requests::{HostCompletion, OpenedPath};
+use requests::HostRequests;
+
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
@@ -7,7 +11,7 @@ use crate::capy_app::{
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
 use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads};
 use crate::filter_previews::FilterPreviewUpload;
-use crate::pixel_work::PixelWorker;
+use crate::worker::SerialWorker;
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
@@ -37,6 +41,7 @@ use layer_ui::{
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -461,7 +466,7 @@ impl ThumbnailUploadQueue {
         Some(entry)
     }
 
-    fn prepare(&self, worker: &PixelWorker, image: layer_render::ReadbackImage, space: layer_core::color::RgbSpace) {
+    fn prepare(&self, worker: &SerialWorker, image: layer_render::ReadbackImage, space: layer_core::color::RgbSpace) {
         let request = image.request_id;
         if self.pending.contains_key(&request) {
             let owner = self.owner.clone();
@@ -571,7 +576,8 @@ struct OwnerRuntime {
     brush_preview: BrushPreviewUpload,
     brush_textures: BrushTextureUploads,
     filter_previews: FilterPreviewUpload,
-    pixel_work: PixelWorker,
+    requests: HostRequests,
+    pixel_work: SerialWorker,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
     recording: crate::stroke_recording::RecordingWork,
@@ -745,6 +751,9 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
         configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
     ) -> Result<bool, String> {
+        if active.state().document_file.busy {
+            return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(active.localization()).to_string());
+        }
         let Some(target) = parse_tab_id(target_id) else {
             return Ok(false);
         };
@@ -917,87 +926,6 @@ fn has_pending_document_request_in<R: CanvasRenderer>(session: &UiSession<R>) ->
         .requests
         .iter()
         .any(|req| matches!(req.kind, layer_ui::HostRequestKind::Document { .. }))
-}
-
-fn write_project_save_for<R: CanvasRenderer>(
-    session: &mut UiSession<R>,
-    save_id: u32,
-    location: &DocumentLocation,
-    path: &Path,
-    localization: &Localizer,
-    prepare: impl FnOnce(
-        &R,
-        &mut layer_core::ArtworkCapture,
-        &AtomicBool,
-    ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
-) -> Result<layer_ui::DestinationFingerprint, String> {
-    let expectation = session
-        .save_destination_expectation()
-        .filter(|expected| expected.location == *location);
-    let mut project = session.capture_project_save(save_id, location.clone())?;
-    let destination_changed =
-        layer_ui::DocumentDeliveryMessage::DestinationChanged.message(localization);
-    let cancelled = AtomicBool::new(false);
-    let preview = prepare(session.engine().backend(), &mut project, &cancelled)?;
-    let package =
-        layer_core::package::codec::PreparedPackage::prepare(&project, preview, &cancelled)?;
-    let mut fingerprint = None;
-    atomic_write_checked(
-        path,
-        |file| {
-            let mut writer = layer_ui::FingerprintWriter::new(file);
-            package.write(&mut writer, &cancelled)?;
-            fingerprint = Some(writer.finish());
-            Ok(())
-        },
-        || {
-            if let Some(expected) = &expectation {
-                let observed = layer_ui::DestinationFingerprint::observe_path(
-                    path,
-                    expected.fingerprint.as_ref(),
-                );
-                if !expected.matches(observed.as_ref()) {
-                    return Err(destination_changed.to_string());
-                }
-            }
-            Ok(())
-        },
-    )?;
-    fingerprint.ok_or_else(|| "Missing saved package fingerprint".to_owned())
-}
-
-fn service_pending_closing_save_for<R: CanvasRenderer>(
-    session: &mut UiSession<R>,
-    localization: &Localizer,
-    prepare: impl FnOnce(
-        &R,
-        &mut layer_core::ArtworkCapture,
-        &AtomicBool,
-    ) -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
-) -> Option<UiChange> {
-    let pending_save = session.state().requests.iter().find_map(|req| match &req.kind {
-        layer_ui::HostRequestKind::Document {
-            request: layer_ui::DocumentRequest::Save { location, .. },
-        } => Some((req.id, location.clone())),
-        _ => None,
-    });
-    let (save_id, location) = pending_save?;
-    let Some(loc) = location else {
-        return session.complete_document_request(save_id, Ok(false)).ok();
-    };
-    let raw_path = loc.uri.strip_prefix("file://").unwrap_or(&loc.uri);
-    if raw_path.is_empty() {
-        return session.complete_document_request(save_id, Ok(false)).ok();
-    }
-    let path = PathBuf::from(raw_path);
-    match write_project_save_for(session, save_id, &loc, &path, localization, prepare) {
-        Ok(fingerprint) => {
-            let change = session.complete_document_request(save_id, Ok(true)).ok()?;
-            let _ = session.record_destination_fingerprint(&loc, fingerprint);
-            Some(change)
-        }
-        Err(error) => session.complete_document_request(save_id, Err(error)).ok(),
-    }
 }
 
 fn close_drawing_tab_with<R: CanvasRenderer>(
@@ -1339,20 +1267,21 @@ impl OwnerRuntime {
         }
     }
 
+    fn dispatch_host_requests(&mut self, change: &mut UiChange) {
+        if change.regions & layer_ui::regions::HOST == 0 { return; }
+        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref(), &self.services) {
+            Ok(regions) => {
+                change.regions |= regions;
+                change.revision = self.session.state().revision;
+            }
+            Err(error) => self.session.set_host_error(Some(error)),
+        }
+    }
+
     fn publish_snapshot(&mut self, mut change: UiChange, source: SnapshotSource) {
         let force_notify_ui = matches!(source, SnapshotSource::Action);
         if force_notify_ui { self.update_cursor(); }
-        if change.regions & layer_ui::regions::HOST != 0 {
-            match service_fullscreen_requests(&mut self.session, self.shell.as_ref()) {
-                Ok(regions) => {
-                    if regions != 0 {
-                        change.regions |= regions;
-                        change.revision = self.session.state().revision;
-                    }
-                }
-                Err(error) => self.session.set_host_error(Some(error)),
-            }
-        }
+        self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
             self.pending_regions |= change.regions;
             return;
@@ -1746,6 +1675,7 @@ impl OwnerRuntime {
         );
         match self.session.dispatch(action) {
             Ok(mut change) => {
+                self.dispatch_host_requests(&mut change);
                 self.pending_regions |= change.regions;
                 if change.needs_present() {
                     self.needs_present = true;
@@ -1867,7 +1797,7 @@ impl OwnerRuntime {
         if self.close_state != WindowCloseState::Open {
             return;
         }
-        if self.has_pending_document_request() {
+        if self.has_pending_document_request() || self.requests.busy() {
             self.window_close_queued = true;
             return;
         }
@@ -1887,7 +1817,7 @@ impl OwnerRuntime {
     fn drain_queued_window_close(&mut self) {
         if self.window_close_queued
             && self.close_state == WindowCloseState::Open
-            && !self.has_pending_document_request()
+            && !self.has_pending_document_request() && !self.requests.busy()
         {
             self.window_close_queued = false;
             self.request_window_close();
@@ -1928,23 +1858,6 @@ impl OwnerRuntime {
         }
     }
 
-    fn service_pending_closing_save(&mut self) {
-        let change = service_pending_closing_save_for(
-            &mut self.session,
-            &self.localization,
-            |backend, project, cancelled| {
-                let context = backend.capture_context()?;
-                let preview_gpu = backend.snapshot_gpu().ok();
-                context.install(project)?;
-                Ok(preview_gpu.and_then(|gpu| gpu.package_preview(project, cancelled)))
-            },
-        );
-        if let Some(change) = change {
-            self.action_seq += 1;
-            self.publish_snapshot(change, SnapshotSource::Action);
-        }
-    }
-
     fn respond_document_close(
         &mut self,
         id: u32,
@@ -1954,9 +1867,6 @@ impl OwnerRuntime {
         let change = self.session.respond_document_close(id, decision)?;
         self.action_seq += 1;
         self.publish_snapshot(change, SnapshotSource::Action);
-        if matches!(decision, layer_ui::CloseDecision::Save) {
-            self.service_pending_closing_save();
-        }
         self.service_document_close(inbox);
         self.drain_queued_window_close();
         Ok(())
@@ -2272,26 +2182,6 @@ impl OwnerRuntime {
         self.publish_snapshot(changed, SnapshotSource::CanvasFrame { external_regions });
         self.flush_deferred_ui_snapshot();
         Ok(())
-    }
-
-    fn open_path(
-        &mut self,
-        path: &Path,
-        inbox: &mut Inbox<OwnerMsg>,
-    ) -> Result<[u32; 2], String> {
-        let policy = self.session.state().settings.photo_open;
-        let (project, location, fingerprint) = if is_capy_package(path) {
-            open_capy_package(path, policy, &self.localization)?
-        } else {
-            let (project, location) =
-                self.services.import_photo(path, policy, &self.localization)?;
-            (project, location, None)
-        };
-        let size = self.adopt_project(project, location.clone(), false, inbox)?;
-        if let (Some(loc), Some(fp)) = (&location, fingerprint) {
-            let _ = self.session.record_destination_fingerprint(loc, fp);
-        }
-        Ok(size)
     }
 
     fn handle_key(
@@ -2708,7 +2598,7 @@ impl OwnerRuntime {
         comp_tx: CompSender,
     ) -> Result<Self, String> {
         let platform = init.services.platform();
-        let saved_settings = init.services.load_saved_settings();
+        let saved_settings = init.services.settings_path().ok().flatten().and_then(|path| layer_host::storage::read_saved_settings(&path));
         let localization = match saved_settings.as_deref() {
             Some(saved) => layer_ui::launch_localization(saved, &[]),
             None => Localizer::shared(UiLanguage::English),
@@ -2788,7 +2678,7 @@ impl OwnerRuntime {
         let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
-        let pixel_work = PixelWorker::new()?;
+        let pixel_work = SerialWorker::new("capy-pixels")?;
         let mut rt = Self {
             parent: init.parent,
             surface_lease: init.surface_lease,
@@ -2838,6 +2728,7 @@ impl OwnerRuntime {
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
+            requests: HostRequests::new(owner_tx.clone())?,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone()),
@@ -3120,6 +3011,18 @@ impl OwnerLoopState {
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
             }
+            OwnerMsg::HostCompleted(completion) => {
+                match self.rt.requests.complete(&mut self.rt.drawing_tabs, &mut self.rt.session, completion) {
+                    Ok(Some(change)) => {
+                        self.rt.action_seq += 1;
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                        self.rt.service_document_close(inbox);
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.rt.surface_host_error(error),
+                }
+                self.rt.drain_queued_window_close();
+            }
             OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
@@ -3196,8 +3099,27 @@ impl OwnerLoopState {
                 self.last_workspace_tick = Instant::now();
             }
             OwnerMsg::OpenPath(path, reply) => {
-                let res = self.rt.open_path(&path, inbox);
-                let _ = reply.send(res);
+                if self.rt.close_state == WindowCloseState::Open && !self.rt.window_close_queued {
+                    self.rt.requests.open_path(path, self.rt.session.state().settings.photo_open,
+                        self.rt.localization.clone(), self.rt.services.clone(), reply);
+                } else {
+                    let _ = reply.send(Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string()));
+                }
+            }
+            OwnerMsg::OpenedPath(opened) => {
+                self.rt.requests.open_finished();
+                let result = opened.result.and_then(|(project, location, fingerprint)| {
+                    if self.rt.session.state().document_file.busy {
+                        return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
+                    }
+                    let size = self.rt.adopt_project(project, location.clone(), false, inbox)?;
+                    if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
+                        self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
+                    }
+                    Ok(size)
+                });
+                let _ = opened.reply.send(result);
+                self.rt.drain_queued_window_close();
                 *immediate_expedite = true;
             }
             OwnerMsg::Query(reply) => self.rt.reply_query(reply),
@@ -3880,116 +3802,10 @@ pub fn clear_frame_pace(
     *timer_is_frame_pace = false;
 }
 
-#[cfg(unix)]
-fn atomic_write_checked(
-    path: &Path,
-    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
-    ready: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    layer_core::atomic_write_checked(path, write, ready)
-}
-
-#[cfg(not(unix))]
-fn atomic_write_checked(
-    path: &Path,
-    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
-    ready: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    use std::io::{BufWriter, Write};
-    use std::sync::atomic::AtomicU64;
-
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().ok_or("Choose a destination folder")?;
-    let (temp_path, file) = loop {
-        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".capy-save-{}-{serial}", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => break (candidate, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Cannot save drawing: {e}")),
-        }
-    };
-    struct Cleanup(PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-    let cleanup = Cleanup(temp_path);
-    let mut writer = BufWriter::new(file);
-    write(&mut writer)?;
-    writer
-        .flush()
-        .and_then(|()| writer.get_ref().sync_all())
-        .map_err(|e| format!("Cannot finish saving: {e}"))?;
-    drop(writer);
-    ready()?;
-    std::fs::rename(&cleanup.0, path).map_err(|e| format!("Cannot replace drawing: {e}"))?;
-    Ok(())
-}
-
-pub(crate) fn is_capy_package(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let mut header = [0u8; 4];
-    use std::io::Read;
-    file.read_exact(&mut header).is_ok() && &header == b"PK\x03\x04"
-}
-
-pub(crate) fn open_capy_package(
-    path: &Path,
-    policy: layer_ui::PhotoOpenPolicy,
-    localization: &Localizer,
-) -> Result<
-    (
-        layer_core::Document,
-        Option<DocumentLocation>,
-        Option<layer_ui::DestinationFingerprint>,
-    ),
-    String,
-> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Drawing.capy".into());
-    let cancelled = AtomicBool::new(false);
-    let outcome = layer_ui::read_import_with_decoder(
-        file,
-        layer_ui::ImportIntent::Open,
-        policy,
-        layer_ui::photo_name(&file_name, localization),
-        Default::default(),
-        layer_ui::photo_decode_limits(),
-        &cancelled,
-        |_, _, _| Err("Unexpected photo decode for package".into()),
-    )?;
-    let imported = match outcome {
-        layer_ui::ImportOutcome::Editable(imported) => imported,
-        layer_ui::ImportOutcome::Package(_) => {
-            return Err("Unsupported preserved package".into());
-        }
-    };
-    let fingerprint = imported.destination_fingerprint(&cancelled)?;
-    let uri = if cfg!(target_os = "windows") {
-        path.to_string_lossy().into_owned()
-    } else {
-        format!("file://{}", path.display())
-    };
-    let location = imported
-        .source
-        .adoption_location(Some(DocumentLocation { uri, name: file_name }));
-    Ok((imported.project, location, fingerprint))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::requests::{is_capy_package, open_capy_package};
     use layer_ui::Platform;
 
     #[test]
@@ -4116,7 +3932,7 @@ mod tests {
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (sender, rx) = owner_channel(Arc::new(NoopWaker));
-        let mut work = crate::proof_work::ProofWork::new(PixelWorker::new().unwrap(), sender);
+        let mut work = crate::proof_work::ProofWork::new(SerialWorker::new("capy-pixels").unwrap(), sender);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
@@ -5450,7 +5266,7 @@ mod tests {
         assert!(queue.deferred.is_empty());
 
         let space = layer_core::color::RgbSpace::DisplayP3;
-        let worker = PixelWorker::new().unwrap();
+        let worker = SerialWorker::new("capy-pixels").unwrap();
         queue.prepare(&worker, layer_render::ReadbackImage {
             request_id: req1, width: 1, height: 2, stride: 8,
             bytes: vec![200, 150, 50, 87, 255, 0, 255, 255, 123, 66, 40, 0],
@@ -5683,7 +5499,7 @@ mod tests {
         let (b1, b2) = (duplicate(), duplicate());
         assert!(b1 >= layer_ui::OWN_BRUSH_FIRST && b1 != b2);
 
-        let worker = PixelWorker::new().unwrap();
+        let worker = SerialWorker::new("capy-pixels").unwrap();
         let (pixel_owner, rx) = owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(worker.clone(), pixel_owner);
         let next_upload = |uploads: &mut BrushTextureUploads| {
@@ -5839,7 +5655,7 @@ mod tests {
         session.frame(1_000_000, 1_000_000).unwrap();
         assert!(session.filter_previews_idle());
         let (decode_owner, decoded_rx) = owner_channel(Arc::new(NoopWaker));
-        let mut filters = FilterPreviewUpload::new(decode_owner, PixelWorker::new().unwrap());
+        let mut filters = FilterPreviewUpload::new(decode_owner, SerialWorker::new("capy-pixels").unwrap());
         let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
             .expect("default catalog includes a bundled preview").id.clone();
         let (ui_tx, _ui_rx) = mpsc::channel();
@@ -6057,6 +5873,22 @@ mod tests {
             close_drawing_tab_with(tabs, session, tid, true, select_dummy).unwrap()
         };
 
+        let save_requested = |session: &mut UiSession<DummyRenderer>| {
+            let (id, location) = session.state().requests.iter().find_map(|req| match &req.kind {
+                layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { location, .. } } => Some((req.id, location.clone())),
+                _ => None,
+            }).unwrap();
+            if let Some(location) = location {
+                let expected = session.save_destination_expectation().unwrap();
+                assert_eq!(expected.location, location);
+                let destination = requests::SaveDestination::existing(expected);
+                let result = requests::CapturedSave::new(session, id, destination)
+                    .and_then(|save| save.write(|_, _| Ok(None)));
+                requests::finish_save(session, id, result).unwrap();
+            } else {
+                session.complete_document_request(id, Ok(false)).unwrap();
+            }
+        };
         let (switched, _) = request_close(&mut store, &mut active, "1").expect("close started");
         assert!(switched);
         assert_eq!(store.selected(), 1);
@@ -6072,7 +5904,7 @@ mod tests {
         assert!(switched);
         let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
         let _ = active.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
-        let _ = service_pending_closing_save_for(&mut active, &localization, |_, _, _| Ok(None));
+        save_requested(&mut active);
         assert!(!active.state().document_file.close_ready);
         assert_eq!(store.order(), &[2, 1]);
 
@@ -6086,7 +5918,7 @@ mod tests {
         assert!(switched);
         let (confirm_id, _) = layer_ui::pending_close_confirm(&active.state().requests).unwrap();
         let _ = active.respond_document_close(confirm_id, CloseDecision::Save).unwrap();
-        let _ = service_pending_closing_save_for(&mut active, &localization, |_, _, _| Ok(None));
+        save_requested(&mut active);
         assert!(active.state().document_file.close_ready);
         assert!(valid_path.is_file());
         let saved_change = UiChange { revision: active.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };

@@ -5,6 +5,7 @@ pub mod owner_state;
 mod filter_previews;
 mod waveform;
 mod pixel_work;
+mod worker;
 mod proof_work;
 mod stroke_recording;
 mod brush_textures;
