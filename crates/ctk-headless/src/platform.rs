@@ -735,7 +735,7 @@ impl ShellBridge {
     fn close_window(&mut self) {
         self.close_all_popups(false);
         self.window.closed = true;
-        self.shared.telemetry.closed.store(true, Ordering::Release);
+        self.shared.telemetry.closed.close();
     }
 
     fn close_popup(&mut self, slot: PopupSlot, notify_ui: bool) {

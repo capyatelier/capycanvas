@@ -5,6 +5,7 @@ use crate::capy_app::{
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 use crate::owner_state::{OwnerMsg, OwnerQuery};
 use ctk_runtime::app::CtkAppHost;
+use ctk_runtime::services::FileHandle;
 use ctk_runtime::platform::{MODEL_STAGE, RuntimePlatform, ShellJoin, ShellLaunchConfig, Teardown};
 use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -233,10 +234,16 @@ impl GpuApp {
             .map_err(|_| "capy-owner stopped during open_photo".to_string())?
     }
 
-    pub fn open_files<F: Into<ctk_runtime::services::FileHandle>>(&self, files: Vec<F>) {
-        if !files.is_empty() {
-            self.owner.send(OwnerMsg::OpenFiles(files.into_iter().map(Into::into).collect()));
+    pub fn open_files<F: Into<FileHandle>>(&self, files: Vec<F>) {
+        send_open_files(&self.owner, files);
+    }
+
+    pub fn run_until_closed(self, opens: Option<&ForwardedOpens>) {
+        if let Some(opens) = opens {
+            opens.bind(&self.owner);
         }
+        self.host.wait_closed();
+        self.close();
     }
 
     pub fn query_owner(&self) -> Result<OwnerQuery, String> {
@@ -387,6 +394,37 @@ impl GpuApp {
     }
 }
 
+#[derive(Default)]
+struct ForwardedState {
+    owner: Option<OwnerSender>,
+    waiting: Vec<FileHandle>,
+}
+
+#[derive(Clone, Default)]
+pub struct ForwardedOpens(Arc<Mutex<ForwardedState>>);
+
+impl ForwardedOpens {
+    pub fn open<F: Into<FileHandle>>(&self, files: Vec<F>) {
+        let mut state = self.0.lock().unwrap();
+        match &state.owner {
+            Some(owner) => send_open_files(owner, files),
+            None => state.waiting.extend(files.into_iter().map(Into::into)),
+        }
+    }
+
+    fn bind(&self, owner: &OwnerSender) {
+        let mut state = self.0.lock().unwrap();
+        send_open_files(owner, std::mem::take(&mut state.waiting));
+        state.owner = Some(owner.clone());
+    }
+}
+
+fn send_open_files<F: Into<FileHandle>>(owner: &OwnerSender, files: Vec<F>) {
+    if !files.is_empty() {
+        owner.send(OwnerMsg::OpenFiles(files.into_iter().map(Into::into).collect()));
+    }
+}
+
 impl Drop for GpuApp {
     fn drop(&mut self) {
         self.shutdown_inner();
@@ -395,6 +433,26 @@ impl Drop for GpuApp {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn l10_opens_forwarded_before_the_app_runs_reach_the_owner_in_order_then_go_straight_through() {
+        struct NoWake;
+        impl ctk_runtime::platform::LoopWaker for NoWake { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let (owner, received) = crate::owner::owner_channel(std::sync::Arc::new(NoWake));
+        let opens = super::ForwardedOpens::default();
+        opens.open(vec![std::path::PathBuf::from("a.capy")]);
+        opens.open(Vec::<super::FileHandle>::new());
+        opens.open(vec![std::path::PathBuf::from("b.png")]);
+        assert!(received.try_recv().is_err(), "nothing reaches an owner that is not bound yet");
+        opens.bind(&owner);
+        opens.open(vec![std::path::PathBuf::from("c.capy")]);
+        let opened: Vec<_> = received.try_iter().map(|message| match message {
+            crate::owner_state::OwnerMsg::OpenFiles(files) => files,
+            _ => panic!("only opens are forwarded"),
+        }).collect();
+        let local = ctk_runtime::services::FileHandle::local;
+        assert_eq!(opened, [vec![local("a.capy"), local("b.png")], vec![local("c.capy")]]);
+    }
+
     #[test]
     fn launch_args_collect_paths_and_the_window_size() {
         let parse = |args: &[&str]| super::launch_args(args.iter().copied());

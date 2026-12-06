@@ -2018,7 +2018,7 @@ impl ShellState {
     fn close_window(&mut self, conn: &Connection) {
         self.close_all_popups(conn, false);
         self.running = false;
-        self.shared.telemetry.closed.store(true, Ordering::Release);
+        self.shared.telemetry.closed.close();
         self.loop_signal.stop();
     }
 
@@ -2667,7 +2667,7 @@ fn run_shell(
         };
     }
     if failure.is_some() {
-        state.shared.telemetry.closed.store(true, Ordering::Release);
+        state.shared.telemetry.closed.close();
     }
 
     state.close_all_popups(&conn, false);

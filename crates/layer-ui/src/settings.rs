@@ -34,6 +34,9 @@ impl Platform {
     pub fn pen_buttons(self) -> bool {
         matches!(self, Self::Gtk | Self::Web | Self::Windows | Self::Android | Self::Mac)
     }
+    pub fn touch_primary(self) -> bool {
+        matches!(self, Self::Ios | Self::Android)
+    }
     pub fn system_accent(self) -> bool {
         matches!(self, Self::Gtk | Self::Android | Self::Windows | Self::Mac)
     }

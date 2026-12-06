@@ -26,7 +26,7 @@ impl Kept {
 pub(crate) fn keep(source: &Path) -> std::io::Result<FileHandle> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = source.file_name().ok_or_else(|| std::io::Error::other("The dropped item has no file name"))?;
-    let folder = std::env::temp_dir().join(format!("capy-drop-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let folder = std::env::temp_dir().join(format!("ctk-drop-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&folder)?;
     let kept = folder.join(name);
     std::fs::copy(source, &kept)?;

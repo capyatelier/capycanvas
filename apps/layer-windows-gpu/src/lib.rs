@@ -18,7 +18,7 @@ mod host {
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::Arc;
     use std::time::Duration;
 
     pub const APP_ID: &str = "art.capycanvas.gpu.win";
@@ -174,23 +174,13 @@ mod host {
         };
         let Some(_claim) = claim_or_forward(&instance, &cli_paths)? else { return Ok(()) };
 
-        let (open_tx, open_rx) = mpsc::channel::<Vec<PathBuf>>();
-        let open_handler = Arc::new(move |paths| {
-            let _ = open_tx.send(paths);
-        });
+        let opens = layer_ui_owner::ForwardedOpens::default();
+        let forward = opens.clone();
+        let open_handler = Arc::new(move |paths| forward.open(paths));
         let app = launch_app_with_options(APP_ID, launch.window_size.unwrap_or(DEFAULT_INITIAL_SIZE), instance, open_handler)?;
         let _ = app.wait_configured(Duration::from_secs(10));
         app.open_files(cli_paths);
-
-        while app.is_open() {
-            match open_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(paths) => app.open_files(paths),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-
-        app.close();
+        app.run_until_closed(Some(&opens));
         Ok(())
     }
 }

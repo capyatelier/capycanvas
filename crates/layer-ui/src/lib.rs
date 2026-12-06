@@ -1513,6 +1513,7 @@ pub struct LayerState {
     pub group: bool,
     pub object: bool,
     pub can_drop_below: bool,
+    pub bottom_paper: bool,
     pub drag_from_handle: bool,
     pub drag_from_body: &'static [PointerKind],
     pub depth: u32,

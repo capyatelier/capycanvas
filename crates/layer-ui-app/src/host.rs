@@ -179,10 +179,8 @@ impl HostState {
     pub(crate) fn file_drop_row(&self, snapshot: &UiSnapshot) -> Option<layer_ui::LayerDropHint> {
         let hint = self.file_drop.current().filter(|hint| hint.accepted)?;
         let layer_ui::FileDropTarget::Layer { id, fraction } = hint.target else { return None };
-        let layers = &snapshot.document.layers;
-        let row = layers.iter().find(|layer| layer.id == id)?;
-        let bottom_paper = row.paper.is_some() && layers.last().is_some_and(|last| last.id == id);
-        Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, bottom_paper, fraction), effect_owner: None })
+        let row = snapshot.document.layers.iter().find(|layer| layer.id == id)?;
+        Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
@@ -194,8 +192,8 @@ impl HostState {
 
     fn with_platform(platform: Platform, header_mount: MountId) -> Self {
         let probes = window_control_probes(header_mount);
-        let mut shell = WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes);
-        if matches!(platform, Platform::Ios | Platform::Android) { shell.observe_input_device(PointerSource::Touch { id: 0 }); }
+        let shell = WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes);
+        let shell = if platform.touch_primary() { shell.with_primary_input(ctk::PrimaryInput::Touch) } else { shell };
         Self {
             shell,
             parts_builder: crate::targets::ScenePartBuilder::default(),

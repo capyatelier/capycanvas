@@ -6,10 +6,7 @@ const SHELLS: &[&str] = &["ctk-wayland", "ctk-win32", "ctk-android", "ctk-apple"
 const SHARED_LEAF_CRATES: &[&str] = &["content-input", "contact-gestures", "ctk-loop"];
 const BINDING_CRATES: &[&str] = &["layer-ui-kit", "layer-ui-app", "layer-ui-owner", "layer-ui-driver"];
 const POLICY_CRATES: &[&str] = &["layer-ui", "layer-host"];
-const OPEN_AUDIT_FINDINGS: &[(&str, &str)] = &[
-    ("finding 14, L-14: the Android shell names Capy file types", "crates/ctk-android/src/drag.rs"),
-    ("finding 14, L-14: the Apple shell names its drop folder after Capy", "crates/ctk-apple/src/drop.rs"),
-];
+const OPEN_AUDIT_FINDINGS: &[(&str, &str)] = &[];
 
 struct Package {
     name: String,

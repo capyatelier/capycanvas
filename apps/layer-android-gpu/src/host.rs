@@ -8,9 +8,9 @@ use layer_host::StorageRoots;
 use layer_ui::PenDeviceInfo;
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices};
 use std::path::PathBuf;
+use std::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 const APP_ID: &str = layer_host::StorageIdentity::ANDROID.chosen(cfg!(feature = "release-identity"));
 const INITIAL_LOGICAL_SIZE: [u32; 2] = [1280, 800];
@@ -79,10 +79,11 @@ fn run(roots: StorageRoots) {
             if let Err(error) = app.wait_configured(Duration::from_secs(30)) {
                 eprintln!("{error}");
             }
-            while app.is_open() {
-                app.open_files(ctk_android::wait_opened_files(Duration::from_millis(100)));
-            }
-            app.close();
+            let opens = layer_ui_owner::ForwardedOpens::default();
+            let forward = opens.clone();
+            ctk_android::forward_opened_files(Some(Box::new(move |files| forward.open(files))));
+            app.run_until_closed(Some(&opens));
+            ctk_android::forward_opened_files(None);
         }
         Err(error) => eprintln!("Capy Canvas GPU launch failed: {error}"),
     }

@@ -10,8 +10,7 @@ use jni::{JNIEnv, JavaVM};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
@@ -100,13 +99,16 @@ pub(crate) struct Host {
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
-static OPENED: (Mutex<Vec<FileHandle>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+pub type OpenedFilesSink = Box<dyn Fn(Vec<FileHandle>) + Send + Sync>;
+static OPENED: Mutex<(Vec<FileHandle>, Option<OpenedFilesSink>)> = Mutex::new((Vec::new(), None));
 
-pub fn wait_opened_files(timeout: Duration) -> Vec<FileHandle> {
-    let (opened, arrived) = &OPENED;
-    let opened = opened.lock().unwrap();
-    let (mut opened, _) = arrived.wait_timeout_while(opened, timeout, |opened| opened.is_empty()).unwrap();
-    std::mem::take(&mut *opened)
+pub fn forward_opened_files(sink: Option<OpenedFilesSink>) {
+    let mut opened = OPENED.lock().unwrap();
+    if let Some(sink) = &sink {
+        let waiting = std::mem::take(&mut opened.0);
+        if !waiting.is_empty() { sink(waiting); }
+    }
+    opened.1 = sink;
 }
 
 pub(crate) fn content_file(uri: String, name: String) -> FileHandle {
@@ -530,9 +532,11 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
 ) {
     crate::jni_entry((), || {
         let files = content_files(&mut env, &uris, &names);
-        let (opened, arrived) = &OPENED;
-        opened.lock().unwrap().extend(files);
-        arrived.notify_all();
+        let mut opened = OPENED.lock().unwrap();
+        match &opened.1 {
+            Some(sink) => sink(files),
+            None => opened.0.extend(files),
+        }
     })
 }
 

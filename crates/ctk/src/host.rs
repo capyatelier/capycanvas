@@ -165,7 +165,15 @@ fn control_index(button: WindowControlButton) -> usize {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryInput { Mouse, Touch }
+
 impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
+    pub fn with_primary_input(mut self, input: PrimaryInput) -> Self {
+        self.mouse_input = Some(input == PrimaryInput::Mouse);
+        self
+    }
+
     pub fn new(header_key: O, popup_key: O, window_controls: [T; 3]) -> Self
     where
         G: Copy + Eq + Hash,

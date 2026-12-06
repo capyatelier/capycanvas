@@ -924,7 +924,7 @@ mod tests {
             mask_selected: false, content_selected: false, selection_icon: "layer-selection-symbolic",
             load_selection_tooltip: "", editing: false, drawing: false, has_mask: false, mask_enabled: false,
             mask_linked: false, alpha_locked: false, locked: false, relationship: None, right_swipe: None,
-            pass_through: false, reference: false, group: true, object: false, can_drop_below: true,
+            pass_through: false, reference: false, group: true, object: false, can_drop_below: true, bottom_paper: false,
             drag_from_handle: true, drag_from_body: &[], depth: 0, collapsed: false, blend: 0,
             blend_label: String::new(), paint_revision: 0, mask_revision: 0, mask_id: None, fill_color: None, paper: None,
         }

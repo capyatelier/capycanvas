@@ -339,7 +339,7 @@ impl ShellState {
                     self.content.request_close(&self.shared);
                 }
                 ShellCmd::CloseWindow => {
-                    self.shared.telemetry.closed.store(true, Ordering::Release);
+                    self.shared.telemetry.closed.close();
                     self.stopped.store(true, Ordering::Release);
                     self.host.finish();
                 }

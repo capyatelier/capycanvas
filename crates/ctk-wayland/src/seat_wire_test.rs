@@ -583,7 +583,7 @@ fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
         assert!(std::time::Instant::now() < deadline, "the shell kept dispatching a dead connection");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(shell.shell.shared.telemetry.closed.load(Ordering::Acquire), "the app sees its window closed");
+    assert!(shell.shell.shared.telemetry.closed.is_closed(), "the app sees its window closed");
     let ended = shell.shell.shell.join().unwrap();
     assert!(ended.as_ref().is_err_and(|error| error.contains("Protocol error 4")), "{ended:?}");
 }

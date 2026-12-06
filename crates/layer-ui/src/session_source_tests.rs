@@ -194,6 +194,21 @@ fn image_batch_placement_creates_ordered_sibling_layers_in_one_atomic_edit() {
 }
 
 #[test]
+fn l12_every_layer_row_drop_hint_matches_the_session_image_drop_rule() {
+    use layer_core::authored::*;
+    let doc = Document::new(PortableId::random(), 200, 150, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let paper = doc.scene().order()[1];
+    let session = UiSession::new(Recorder { tiled_sources: true, ..Default::default() }, doc, [800, 600], Platform::Gtk).unwrap();
+    assert!(session.state.layers.iter().any(|row| row.bottom_paper && row.id == occurrence_token(paper)), "the paper row carries the session's bottom-paper rule");
+    for row in &session.state.layers {
+        for fraction in [0.1, 0.5, 0.9] {
+            assert_eq!(session.image_layer_drop_hint(row.id, fraction), Some(crate::image_drop_position(row.group, row.bottom_paper, fraction)),
+                "row {} at {fraction}: a hover hint from the row is where the drop lands", row.id);
+        }
+    }
+}
+
+#[test]
 fn photo_drop_destination_respects_groups_locks_clipping_and_parent_offsets() {
     use crate::{ImageLayerDestination, LayerDropPosition};
     use layer_core::authored::*;

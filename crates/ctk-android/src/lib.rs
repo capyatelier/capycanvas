@@ -19,7 +19,7 @@ mod shell;
 
 pub use display::{DisplayColor, current_display_color};
 #[cfg(target_os = "android")]
-pub use host::{NativeWindow, wait_opened_files};
+pub use host::{NativeWindow, OpenedFilesSink, forward_opened_files};
 #[cfg(target_os = "android")]
 pub use pacing::FrameTimeline;
 #[cfg(target_os = "android")]

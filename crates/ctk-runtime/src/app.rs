@@ -123,7 +123,11 @@ impl<App: CtkApp> CtkAppHost<App> {
     }
 
     pub fn is_open(&self) -> bool {
-        !self.shared.telemetry.closed.load(Ordering::Acquire)
+        !self.shared.telemetry.closed.is_closed()
+    }
+
+    pub fn wait_closed(&self) {
+        self.shared.telemetry.closed.wait();
     }
 
     pub fn maximize(&self) {

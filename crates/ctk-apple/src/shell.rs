@@ -31,7 +31,6 @@ use dispatch2::DispatchQueue;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
 pub struct AppleEmbeddedSurface {
@@ -270,7 +269,7 @@ pub(crate) fn request_close() {
 
 fn close_window() {
     let Some(state) = SHELL.with(|cell| cell.try_borrow_mut().ok()?.take()) else { return };
-    state.shared.telemetry.closed.store(true, Ordering::Release);
+    state.shared.telemetry.closed.close();
     state.vsync.stop();
     let native = Rc::clone(&state.native);
     drop(state);

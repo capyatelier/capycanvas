@@ -2188,11 +2188,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DESTROY => {
             if let Ok(state) = cell.try_borrow() {
                 state.hwnd_atomic.store(0, Ordering::Release);
-                state
-                    .shared
-                    .telemetry
-                    .closed
-                    .store(true, Ordering::Release);
+                state.shared.telemetry.closed.close();
             }
             unsafe { PostQuitMessage(0) };
             return LRESULT(0);

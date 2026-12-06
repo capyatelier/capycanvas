@@ -13,7 +13,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GesturePhase {
@@ -536,7 +536,28 @@ pub struct SharedTelemetry {
     pub menu_popup_mapped: AtomicBool,
     pub tooltip_popup_mapped: AtomicBool,
     pub ui_parked: AtomicBool,
-    pub closed: AtomicBool,
+    pub closed: WindowClosed,
+}
+
+#[derive(Default)]
+pub struct WindowClosed {
+    closed: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl WindowClosed {
+    pub fn close(&self) {
+        *self.closed.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.lock().unwrap()
+    }
+
+    pub fn wait(&self) {
+        drop(self.changed.wait_while(self.closed.lock().unwrap(), |closed| !*closed).unwrap());
+    }
 }
 
 impl Default for SharedTelemetry {
@@ -560,7 +581,7 @@ impl Default for SharedTelemetry {
             menu_popup_mapped: AtomicBool::new(false),
             tooltip_popup_mapped: AtomicBool::new(false),
             ui_parked: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
+            closed: WindowClosed::default(),
         }
     }
 }
@@ -1665,5 +1686,25 @@ mod tests {
 
         layout.fullscreen = false;
         assert_eq!(layout.outer_corner_radius(), 15.0);
+    }
+}
+
+#[cfg(test)]
+mod window_closed_tests {
+    use super::WindowClosed;
+    use std::sync::Arc;
+
+    #[test]
+    fn l10_a_wait_for_the_window_returns_once_any_thread_closes_it_and_stays_closed() {
+        let closed = Arc::new(WindowClosed::default());
+        assert!(!closed.is_closed());
+        let waiter = std::thread::spawn({
+            let closed = Arc::clone(&closed);
+            move || { closed.wait(); closed.is_closed() }
+        });
+        closed.close();
+        assert!(waiter.join().unwrap(), "the waiter wakes to a closed window");
+        closed.wait();
+        assert!(closed.is_closed(), "a closed window stays closed");
     }
 }

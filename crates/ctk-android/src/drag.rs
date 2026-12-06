@@ -7,8 +7,6 @@ const ACTION_DRAG_ENDED: i32 = 4;
 const ACTION_DRAG_ENTERED: i32 = 5;
 const ACTION_DRAG_EXITED: i32 = 6;
 
-const FILE_TYPES: [&str; 4] = ["image/", "application/octet-stream", "application/vnd.capycanvas", "text/uri-list"];
-
 pub(crate) fn phase(action: i32) -> Option<DropPhase> {
     match action {
         ACTION_DRAG_ENTERED => Some(DropPhase::Enter),
@@ -20,7 +18,7 @@ pub(crate) fn phase(action: i32) -> Option<DropPhase> {
 }
 
 pub(crate) fn started<S: AsRef<str>>(mime_types: &[S]) -> DragSession {
-    let files = mime_types.iter().any(|offered| FILE_TYPES.iter().any(|file| offered.as_ref().starts_with(file)));
+    let files = mime_types.iter().map(AsRef::as_ref).any(|offered| offered == "text/uri-list" || !offered.starts_with("text/"));
     DragSession::new(if files { DataKinds::FILES } else { DataKinds::empty() })
 }
 
@@ -44,6 +42,15 @@ mod tests {
         let file = FileHandle::local("/sdcard/Pictures/photo.png");
         let dropped = drag.input(DropPhase::Drop, [1., 2.], Some(vec![file.clone()]), 9);
         assert_eq!(dropped.payload.map(|payload| payload.files), Some(vec![file]));
-        assert!(started(&["application/vnd.capycanvas"]).accepts());
+    }
+
+    #[test]
+    fn l14_a_drag_offers_files_by_mime_family_and_the_app_verdict_decides_which() {
+        for files in [&["application/vnd.example"][..], &["image/heic"], &["application/octet-stream"], &["text/plain", "text/uri-list"]] {
+            assert!(started(files).wanted(), "{files:?} offers files");
+        }
+        for text in [&["text/plain"][..], &["text/html", "text/vnd.android.intent"], &[]] {
+            assert!(!started(text).wanted(), "{text:?} offers no files");
+        }
     }
 }
