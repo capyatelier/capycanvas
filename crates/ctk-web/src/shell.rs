@@ -210,7 +210,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             }),
         );
         #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
-        let services = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(crate::languages::browser_languages()));
+        let services = Arc::new(crate::services::WebServices::new(crate::languages::browser_languages()));
         Ok((
             ShellReady {
                 embedded: WebEmbedded,
@@ -294,9 +294,11 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     on(document, "keyup", |shell, event| shell.key(event, false));
     on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
     on(&window, "blur", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false)));
-    on(document, "visibilitychange", |shell, _| shell.visibility());
-    on(document, "freeze", |shell, _| shell.lifecycle(Lifecycle::Suspended));
-    on(document, "resume", |shell, _| shell.visibility());
+    let pages: [(&web_sys::EventTarget, &'static str); 5] =
+        [(document, "visibilitychange"), (document, "freeze"), (document, "resume"), (&window, "pagehide"), (&window, "pageshow")];
+    for (target, name) in pages {
+        on(target, name, |shell, event| shell.page_lifecycle(&event.type_()));
+    }
     listeners
 }
 
@@ -361,11 +363,11 @@ impl WebShell {
         self.input.link.publish_layout(layout, self.serial, false, now_ns());
     }
 
-    fn visibility(&mut self) {
+    fn page_lifecycle(&mut self, event: &str) {
         let visible = web_sys::window()
             .and_then(|window| window.document())
             .is_none_or(|document| document.visibility_state() == web_sys::VisibilityState::Visible);
-        self.lifecycle(if visible { Lifecycle::Active } else { Lifecycle::Hidden });
+        self.lifecycle(crate::formats::page_lifecycle(event, visible));
     }
 
     fn lifecycle(&mut self, state: Lifecycle) {

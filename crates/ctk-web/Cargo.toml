@@ -31,9 +31,13 @@ web-sys = { version = "0.3", features = [
     "Event",
     "ErrorEvent",
     "EventTarget",
+    "File",
+    "FileList",
     "FocusOptions",
+    "HtmlAnchorElement",
     "HtmlCanvasElement",
     "HtmlElement",
+    "HtmlInputElement",
     "HtmlTextAreaElement",
     "InputEvent",
     "KeyboardEvent",
@@ -64,4 +68,8 @@ crate-type = ["cdylib"]
 
 [[example]]
 name = "teardown"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "services"
 crate-type = ["cdylib"]

@@ -9,4 +9,4 @@ if [[ "$profile" == dev || "$profile" == test ]]; then directory=debug; fi
 mkdir -p "$site"
 "${LAYER_WASM_BINDGEN:-wasm-bindgen}" --target web --no-typescript --out-dir "$site/pkg" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/$directory/layer_web_gpu.wasm"
-cp apps/layer-web-gpu/index.html apps/layer-web-gpu/workspace-worker.js apps/layer-web/workspace-store.js "$site/"
+cp apps/layer-web-gpu/index.html apps/layer-web-gpu/manifest.webmanifest apps/layer-web-gpu/workspace-worker.js apps/layer-web/workspace-store.js "$site/"

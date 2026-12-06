@@ -3,7 +3,7 @@ use ctk_loop::LoopHost;
 use ctk_runtime::router::InputDevice;
 use ctk_web::{FrameLoopHost, WebEmbedded, WebPlatform};
 use layer_ui::PenDeviceInfo;
-use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, HostStore, SettingsStore};
+use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices, HostStore, OwnerMsg, SettingsStore};
 use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -79,6 +79,8 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
             pen_info_fn: Arc::new(pen_device_info),
         })
     })?;
+    let owner = app.owner.clone();
+    ctk_web::on_launch_files(move |files| owner.send(OwnerMsg::OpenFiles(files)));
     std::mem::forget(app);
     Ok(())
 }

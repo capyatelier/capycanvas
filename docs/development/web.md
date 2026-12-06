@@ -76,7 +76,9 @@ workspaces use `apps/layer-web`'s `workspace-store.js` on `workspace-worker.js`.
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
 `node crates/ctk-web/smoke/teardown.mjs` checks that closing a ctk web app
-detaches its canvases and listeners before teardown finishes.
+detaches its canvases and listeners before teardown finishes;
+`node crates/ctk-web/smoke/services.mjs` checks the browser file, clipboard and
+launch-queue services.
 
 ### Changing the host
 
