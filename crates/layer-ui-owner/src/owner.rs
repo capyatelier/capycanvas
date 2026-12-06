@@ -1219,7 +1219,7 @@ impl OwnerRuntime {
         if self.waiting_for_worker {
             return Demand::Wait;
         }
-        let demand = model_demand(self.session.frame_demand(), now_ns);
+        let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
         if self.needs_present
             || self.session.holding_input()
             || self
@@ -3903,14 +3903,11 @@ fn post_frame_needs_present(
             ))
 }
 
-fn model_demand(demand: layer_render::FrameDemand, now_ns: u64) -> Demand {
+fn model_demand(demand: layer_render::FrameDemand, deadline_ns: impl FnOnce(web_time::Instant) -> u64) -> Demand {
     match demand {
         layer_render::FrameDemand::Animate => Demand::Animate,
         layer_render::FrameDemand::Work => Demand::Work,
-        layer_render::FrameDemand::WaitUntil(deadline) => {
-            let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-            Demand::WaitUntil(now_ns.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
-        }
+        layer_render::FrameDemand::WaitUntil(deadline) => Demand::WaitUntil(deadline_ns(deadline)),
         layer_render::FrameDemand::Wait => Demand::Wait,
     }
 }

@@ -693,3 +693,16 @@ fn finger_contacts_held_for_a_switch_replay_as_they_route_live() {
     }
     assert!(failures.is_empty(), "held finger input replays differently from live routing: {failures:?}");
 }
+
+#[test]
+fn a_held_finger_wakes_at_its_clock_deadline_however_far_the_clock_ran_without_frames() {
+    let mut s = finger_session();
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
+    finger_frames(&mut s, 12);
+    let due = 1_010_000_000 + u64::from(s.touch_policy().tap_ms) * 1_000_000;
+    let layer_render::FrameDemand::WaitUntil(deadline) = s.ui_demand() else { panic!("a held finger waits for its hold deadline") };
+    for now_ns in [1_015_000_000, due, due + 1_000_000_000] {
+        assert_eq!(s.clock_deadline_ns(deadline, now_ns), due);
+    }
+}

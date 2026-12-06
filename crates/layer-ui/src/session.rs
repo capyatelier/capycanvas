@@ -5378,6 +5378,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             _ => FrameDemand::Work,
         }
     }
+    pub fn clock_deadline_ns(&self, deadline: web_time::Instant, now_ns: u64) -> u64 {
+        let (anchor_ns, anchor) = self.frame_clock.unwrap_or_else(|| (now_ns, web_time::Instant::now()));
+        let nanos = |duration: std::time::Duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64;
+        anchor_ns.saturating_add(nanos(deadline.saturating_duration_since(anchor))).saturating_sub(nanos(anchor.saturating_duration_since(deadline)))
+    }
     pub fn set_window_hidden(&mut self, hidden: bool) { self.window_hidden = hidden; }
     fn ui_work_pending(&self) -> bool {
         self.input_ui_pending() || self.effect_analyses.busy() || (self.histogram.demand && !self.histogram.settled) || (self.tonal_histogram.demand && !self.tonal_histogram.settled)
