@@ -1,8 +1,8 @@
 use crate::session_stores::{CapturePreparation, SessionStores, StoreResult, WindowLease};
 use layer_core::{ProjectLimits, authored::PortableId};
-use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory,
+use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory, holds_checkpoint,
     import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
-use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest,
+use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest,
     SessionReadError, SessionRecovery, SessionRestore, SessionStamp};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::{Duration, UNIX_EPOCH}};
 
@@ -16,6 +16,16 @@ impl SessionLayout {
     pub const WINDOWS: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
     pub const APPLE: Self = Self { manifest: "window.json", lock: ".lock", per_window: true };
     pub const ANDROID: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
+
+    pub fn released(platform: layer_ui::Platform) -> Option<Self> {
+        match platform {
+            layer_ui::Platform::Gtk => Some(Self::GTK),
+            layer_ui::Platform::Windows => Some(Self::WINDOWS),
+            layer_ui::Platform::Mac | layer_ui::Platform::Ios => Some(Self::APPLE),
+            layer_ui::Platform::Android => Some(Self::ANDROID),
+            layer_ui::Platform::Web => None,
+        }
+    }
 
     pub fn manifest_path(self, packed: &Path, key: &str) -> PathBuf {
         if self.per_window { packed.join(key).join(self.manifest) } else { packed.join(format!("{key}{}", self.manifest)) }
@@ -65,6 +75,8 @@ pub trait SessionStorage {
     fn key<'a>(&self, lease: &'a Self::Lease) -> &'a str;
     fn location(&self, key: &str) -> PathBuf;
     fn skipped_at_import(&self) -> Vec<Notice>;
+    fn set_aside_lists(&self) -> Vec<Notice>;
+    fn discard_set_aside(&self, list: &Path) -> Result<(), String>;
     fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String>;
     fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError>;
     fn stores(&self, lease: &Self::Lease) -> Result<SessionStores, String>;
@@ -121,40 +133,47 @@ impl Deletion {
 
 impl<O> NativeWindow<O> {
     fn admit_deletion(&self) -> Result<Deletion, String> {
-        let NativeRoot { packed, registry, layout } = &*self.root;
         let gate = self.root.shared_gate()?;
+        let roots = self.root.saved_names(&self.key, &self.stores, &self.manifest, true)?;
+        Ok(Deletion { _gate: gate, roots })
+    }
+}
+
+impl NativeRoot {
+    fn saved_names(&self, window: &str, stores: &Path, manifest: &Path, set_aside_refuses: bool) -> Result<BTreeSet<String>, String> {
+        let NativeRoot { packed, registry, layout } = self;
         let unknown = |path: &Path, cause: &str| format!("Drawings that {} may name are kept: {cause}", path.display());
         let unconfirmed = unconfirmed_lists();
         let mut roots = unconfirmed.iter()
-            .filter(|((root, key), _)| root == registry && (!layout.per_window || key == &self.key))
+            .filter(|((root, key), _)| root == registry && (!layout.per_window || key == window))
             .flat_map(|(_, named)| named.iter().cloned()).collect::<BTreeSet<_>>();
         let mut lists = Vec::new();
-        let folders = if layout.per_window { vec![self.stores.as_path()] } else { packed.parent().into_iter().chain([packed.as_path()]).collect() };
+        let folders = if layout.per_window { vec![stores] } else { packed.parent().into_iter().chain([packed.as_path()]).collect() };
         for folder in folders {
             for entry in std::fs::read_dir(folder).map_err(|error| unknown(folder, &error.to_string()))? {
                 let entry = entry.map_err(|error| unknown(folder, &error.to_string()))?;
                 let (path, name) = (entry.path(), entry.file_name());
                 let label = name.to_string_lossy();
-                if folder == packed.as_path() && label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
+                if set_aside_refuses && folder == packed.as_path() && label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
                 if layout.per_window || Path::new(&name).extension() != Some(OsStr::new("json")) || label.starts_with(SET_ASIDE) { continue; }
                 if !entry.file_type().map_err(|error| unknown(&path, &error.to_string()))?.is_file() { return Err(unknown(&path, "the list is not a file")); }
                 lists.push(path);
             }
         }
         if layout.per_window {
-            for entry in std::fs::read_dir(&self.stores).map_err(|error| unknown(&self.stores, &error.to_string()))? {
-                let path = entry.map_err(|error| unknown(&self.stores, &error.to_string()))?.path();
+            for entry in std::fs::read_dir(stores).map_err(|error| unknown(stores, &error.to_string()))? {
+                let path = entry.map_err(|error| unknown(stores, &error.to_string()))?.path();
                 let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                if label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
+                if set_aside_refuses && label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
             }
-            if listed_file(&self.manifest).map_err(|error| unknown(&self.manifest, &error))? { lists.push(self.manifest.clone()); }
+            if listed_file(manifest).map_err(|error| unknown(manifest, &error))? { lists.push(manifest.to_path_buf()); }
         }
         for list in lists {
             let saved = SessionManifest::read(&list).map_err(|error| unknown(&list, &error.to_string()))?;
             roots.extend(saved.into_iter().flat_map(|saved| saved.drawings).map(|drawing| drawing.key));
         }
         drop(unconfirmed);
-        Ok(Deletion { _gate: gate, roots })
+        Ok(roots)
     }
 }
 
@@ -178,7 +197,7 @@ impl NativeSessionStorage<OwnerLock> {
     }
 }
 
-impl<O> NativeSessionStorage<O> {
+impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
     pub fn with_claim(sessions: &Path, layout: SessionLayout, claim: Claim<O>) -> Result<Self, String> {
         let (packed, skipped) = import_session_directories_waiting(sessions, layout.manifest, layout.lock, |path| claim(path))?;
         create_directory(&packed)?;
@@ -205,8 +224,45 @@ impl<O> NativeSessionStorage<O> {
     }
 
     fn quarantine(&self, window: &NativeWindow<O>, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
-        if !self.root.layout.per_window { return set_aside_listed(&window.manifest); }
-        set_aside_window(&window.stores, &window.manifest, self.root.packed.parent().ok_or("Saved sessions have no folder")?, keep)
+        let kept = if self.root.layout.per_window {
+            set_aside_window(&window.stores, &window.manifest, self.root.packed.parent().ok_or("Saved sessions have no folder")?, keep)?
+        } else {
+            set_aside_listed(&window.manifest)?
+        };
+        self.rebuild_set_aside().ok();
+        Ok(kept)
+    }
+
+    fn rebuild_set_aside(&self) -> Result<(), String> {
+        let NativeRoot { packed, layout, .. } = &*self.root;
+        if !layout.per_window {
+            if self.set_aside_lists().is_empty() { return Ok(()); }
+            let named = self.root.saved_names("", packed, packed, false)?;
+            return self.offer(checkpoints(packed)?.into_iter().filter(|drawing| !named.contains(drawing)).collect(), None);
+        }
+        for folder in set_aside_folders(packed.parent().ok_or("Saved sessions have no folder")?, layout) {
+            self.offer(checkpoints(&folder)?, Some(&folder))?;
+        }
+        Ok(())
+    }
+
+    fn offer(&self, drawings: Vec<String>, from: Option<&Path>) -> Result<(), String> {
+        for keys in drawings.chunks(MAX_SESSION_DRAWINGS) {
+            let lease = self.create(&PortableId::random().to_string())?;
+            let window = &lease.0;
+            let drawings = keys.iter().zip(1..).map(|(key, id)| SessionDrawing { id, key: key.clone() }).collect::<Vec<_>>();
+            let mut list = SessionManifest::default().reconcile(drawings, 1, false)?;
+            list.blocked = list.drawings.iter().map(|drawing| drawing.id).collect();
+            list.publish_checked(&window.manifest).map_err(|failure| failure.error)?;
+            let Some(folder) = from else { continue };
+            for drawing in list.drawings.clone() {
+                if std::fs::rename(folder.join(&drawing.key), window.stores.join(&drawing.key)).is_err() { list = list.remove(drawing.id)?; }
+            }
+            sync_directory(folder)?;
+            sync_directory(&window.stores)?;
+            list.publish_checked(&window.manifest).map_err(|failure| failure.error)?;
+        }
+        Ok(())
     }
 
     fn publish_with(&self, lease: &NativeLease<O>, manifest: &SessionManifest, replace: impl FnOnce(&SessionManifest, &Path) -> Result<(), AtomicReplaceError>) -> Result<(), AtomicReplaceError> {
@@ -254,11 +310,29 @@ fn set_aside_window(window: &Path, list: &Path, outside: &Path, keep: &BTreeSet<
     Ok(kept)
 }
 
+fn checkpoints(folder: &Path) -> Result<Vec<String>, String> {
+    let mut drawings = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let Some(key) = path.file_name().and_then(OsStr::to_str) else { continue };
+        if !key.starts_with(SET_ASIDE) && check_store_key(key).is_ok() && holds_checkpoint(&path)? { drawings.push(key.to_owned()); }
+    }
+    drawings.sort();
+    Ok(drawings)
+}
+
+fn set_aside_folders(folder: &Path, layout: &SessionLayout) -> Vec<PathBuf> {
+    std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
+        .filter(|path| path.is_dir() && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE))
+            && (layout.per_window || path.extension() == Some(OsStr::new("json"))))
+        .collect()
+}
+
 fn set_aside_listed(list: &Path) -> Result<PathBuf, String> {
     let parent = list.parent().ok_or("A saved window list has no folder")?;
     let folder = parent.join(format!("{SET_ASIDE}{}.json", PortableId::random()));
     create_directory(&folder)?;
-    let kept = folder.join(list.file_name().ok_or("A saved window list has no name")?);
+    let kept = folder.join(format!("{SET_ASIDE}{}", list.file_name().and_then(OsStr::to_str).ok_or("A saved window list has no name")?));
     std::fs::rename(list, &kept).map_err(|e| e.to_string())?;
     sync_directory(&folder)?;
     sync_directory(parent)?;
@@ -269,7 +343,11 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
     type Lease = NativeLease<O>;
     type Scan = NativeScan;
 
-    fn scan(&self) -> Result<NativeScan, String> { Ok(NativeScan { root: self.root.clone(), _gate: self.root.shared_gate()? }) }
+    fn scan(&self) -> Result<NativeScan, String> {
+        let scan = NativeScan { root: self.root.clone(), _gate: self.root.shared_gate()? };
+        self.rebuild_set_aside().ok();
+        Ok(scan)
+    }
 
     fn windows(&self, scan: &NativeScan) -> Result<Vec<String>, String> {
         self.scanned(scan)?;
@@ -306,6 +384,35 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 
     fn skipped_at_import(&self) -> Vec<Notice> {
         self.skipped.iter().map(|(path, error)| Notice { path: path.clone(), error: error.clone() }).collect()
+    }
+
+    fn set_aside_lists(&self) -> Vec<Notice> {
+        let NativeRoot { packed, layout, .. } = &*self.root;
+        let Some(folder) = (if layout.per_window { packed.parent() } else { Some(packed.as_path()) }) else { return Vec::new() };
+        let named = |path: &Path| path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE) && !name.ends_with(".lock"));
+        let released = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| !layout.per_window && named(path) && path.is_file());
+        let mut lists = set_aside_folders(folder, layout).into_iter()
+            .flat_map(|aside| std::fs::read_dir(aside).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|path| named(path) && path.is_file()))
+            .chain(released)
+            .map(|path| Notice { error: SessionManifest::read(&path).err().map(|error| error.to_string()).unwrap_or_default(), path })
+            .collect::<Vec<_>>();
+        lists.sort_by(|a, b| a.path.cmp(&b.path));
+        lists
+    }
+
+    fn discard_set_aside(&self, list: &Path) -> Result<(), String> {
+        let _gate = self.root.shared_gate()?;
+        if !self.set_aside_lists().iter().any(|notice| notice.path == list) { return Err(format!("{} is not a set-aside list", list.display())); }
+        self.rebuild_set_aside().ok();
+        let folder = list.parent().ok_or("A set-aside list has no folder")?;
+        std::fs::remove_file(list).map_err(|e| e.to_string())?;
+        if !folder.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE)) { return sync_directory(folder); }
+        for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if path.is_dir() && !holds_checkpoint(&path)? { std::fs::remove_dir_all(&path).map_err(|e| e.to_string())?; }
+        }
+        if std::fs::read_dir(folder).map_err(|e| e.to_string())?.next().is_none() { std::fs::remove_dir(folder).map_err(|e| e.to_string())?; }
+        sync_directory(folder.parent().ok_or("A set-aside folder has no parent")?)
     }
 
     fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String> {
@@ -375,7 +482,9 @@ impl<S: SessionStorage> RecoveryWindow<S> {
     }
 
     fn start(storage: S, placeholder: Option<u64>, opening: &mut Opening) -> Result<Self, String> {
-        let (lease, saved) = Self::claim(&storage, opening)?;
+        let claimed = Self::claim(&storage, opening);
+        opening.set_aside = storage.set_aside_lists();
+        let (lease, saved) = claimed?;
         let causes = saved.drawings.iter().filter_map(|drawing| match storage.restore_cause(&lease, &drawing.key) {
             Ok(Some(cause)) | Err(cause) => Some((drawing.key.clone(), cause)),
             Ok(None) => None,
@@ -389,23 +498,28 @@ impl<S: SessionStorage> RecoveryWindow<S> {
     }
 
     fn claim(storage: &S, opening: &mut Opening) -> Result<(S::Lease, SessionManifest), String> {
-        let scan = storage.scan()?;
-        let (mut claimed, mut spare) = (None, None);
-        for key in storage.windows(&scan)? {
-            let read = storage.claim(&scan, &key).and_then(|lease| lease.map(|lease| storage.read_claimed(&lease).map(|saved| (lease, saved))).transpose());
-            let (lease, saved) = match read {
-                Ok(Some(window)) => window,
-                Ok(None) => continue,
-                Err(error) => { opening.unreadable.push(Notice { path: storage.location(&key), error }); continue; }
-            };
-            match saved {
-                ClaimedManifest::SetAside { error, preserved } => opening.set_aside.push(Notice { path: preserved, error }),
-                ClaimedManifest::Ready(saved) if !saved.drawings.is_empty() => {
-                    if claimed.is_none() { claimed = Some((lease, saved)); } else { opening.others += 1; }
+        let (mut claimed, mut spare, mut seen) = (None, None, BTreeSet::new());
+        loop {
+            let scan = storage.scan()?;
+            let mut set_aside = false;
+            for key in storage.windows(&scan)? {
+                if !seen.insert(key.clone()) { continue; }
+                let read = storage.claim(&scan, &key).and_then(|lease| lease.map(|lease| storage.read_claimed(&lease).map(|saved| (lease, saved))).transpose());
+                let (lease, saved) = match read {
+                    Ok(Some(window)) => window,
+                    Ok(None) => continue,
+                    Err(error) => { opening.unreadable.push(Notice { path: storage.location(&key), error }); continue; }
+                };
+                match saved {
+                    ClaimedManifest::SetAside { .. } => set_aside = true,
+                    ClaimedManifest::Ready(saved) if !saved.drawings.is_empty() => {
+                        if claimed.is_none() { claimed = Some((lease, saved)); } else { opening.others += 1; }
+                    }
+                    ClaimedManifest::Ready(saved) => { spare.get_or_insert((lease, saved)); }
+                    ClaimedManifest::Missing => { spare.get_or_insert((lease, SessionManifest::default())); }
                 }
-                ClaimedManifest::Ready(saved) => { spare.get_or_insert((lease, saved)); }
-                ClaimedManifest::Missing => { spare.get_or_insert((lease, SessionManifest::default())); }
             }
+            if claimed.is_some() || !set_aside { break; }
         }
         match claimed.or(spare) {
             Some(window) => Ok(window),
@@ -418,6 +532,7 @@ impl<S: SessionStorage> RecoveryWindow<S> {
     pub fn stores(&self) -> &SessionStores { &self.stores }
     pub fn next(&self, live: &[&str]) -> RecoveryStep { self.recovery.next(live) }
     pub fn take_warnings(&mut self) -> Vec<String> { std::mem::take(&mut self.warnings) }
+    pub fn discard_set_aside(&self, list: &Path) -> Result<(), String> { self.storage.discard_set_aside(list) }
 
     fn member(&self, key: &str) -> bool { self.recovery.manifest().drawings.iter().any(|drawing| drawing.key == key) }
 

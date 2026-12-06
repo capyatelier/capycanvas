@@ -311,6 +311,13 @@ async fn collect_unreferenced_store(path: &Path) -> Result<bool, String> {
     let Some((owner, writer)) = claim_store(&path)? else { return Ok(false) };
     SessionStore::collect_unreferenced_claim(path, owner, writer).await
 }
+pub fn holds_checkpoint(path: &Path) -> Result<bool, String> {
+    if !metadata_optional(path)?.is_some_and(|metadata| metadata.is_dir()) || retired_store(path)? || metadata_optional(&path.join(".retiring"))?.is_some() { return Ok(false); }
+    for head in ["head.0", "head.1", "head.json"] {
+        if metadata_optional(&path.join(head))?.is_some() { return Ok(true); }
+    }
+    Ok(false)
+}
 pub(super) fn retired_store(path: &Path) -> Result<bool, String> {
     Ok(metadata_optional(&path.join(".retired"))?.is_some())
 }

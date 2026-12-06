@@ -88,6 +88,8 @@ impl SessionStorage for Scripted {
     fn key<'a>(&self, lease: &'a Self::Lease) -> &'a str { self.inner.key(lease) }
     fn location(&self, key: &str) -> PathBuf { self.inner.location(key) }
     fn skipped_at_import(&self) -> Vec<Notice> { self.inner.skipped_at_import() }
+    fn set_aside_lists(&self) -> Vec<Notice> { self.inner.set_aside_lists() }
+    fn discard_set_aside(&self, list: &Path) -> Result<(), String> { self.inner.discard_set_aside(list) }
     fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String> { self.inner.read_claimed(lease) }
     fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError> {
         let unflushed = || AtomicReplaceError { published: true, error: "The saved list was replaced but not flushed".into() };
@@ -290,6 +292,12 @@ fn a_set_aside_window_is_reported_and_its_drawings_outlive_restarts() {
         }
         released_restart(&sessions, layout);
         assert!(has_head(&kept), "{layout:?} the released host keeps them too");
+        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?} still reports the set-aside list on a later start") };
+        window.discard_set_aside(&set_aside.path).unwrap();
+        drop(window);
+        let (_window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert!(opening.set_aside.is_empty(), "{layout:?} a discarded list is gone");
         std::fs::remove_dir_all(sessions).unwrap();
     }
 }
@@ -899,7 +907,7 @@ type Sequence = fn(&Path) -> Vec<PathBuf>;
 
 #[test]
 fn no_recorded_sequence_deletes_a_drawing_a_saved_list_may_name() {
-    let sequences: [(&str, Sequence); 15] = [
+    let sequences: [(&str, Sequence); 16] = [
         ("another window's and a shared drawing are closed or discarded", foreign_close_and_discard),
         ("handles retire, mark or replace the guard on listed drawings", handles_retire_mark_or_replace_the_guard),
         ("lists set aside at startup meet released collectors", set_aside_lists_then_released_restarts),
@@ -915,6 +923,7 @@ fn no_recorded_sequence_deletes_a_drawing_a_saved_list_may_name() {
         ("a capture under a foreign key behind a rival lease", a_capture_under_a_foreign_key_behind_a_rival_lease),
         ("a capture under an orphan key in its own window", a_capture_under_an_orphan_key_in_its_own_window),
         ("a host key handed to a leased window's stores", a_host_key_binds_no_store_in_a_leased_window),
+        ("complete drawings behind an unreadable list, then Discard", complete_stores_behind_a_corrupt_list_then_discard),
     ];
     for (name, sequence) in sequences {
         let sessions = scratch("invariant");
@@ -1047,4 +1056,123 @@ fn a_capture_under_an_orphan_key_in_its_own_window(sessions: &Path) -> Vec<PathB
     assert_eq!(heads_of(&orphan), original, "the unlisted drawing keeps its checkpoint");
     drop(window);
     vec![orphan]
+}
+
+fn torn(store: &Path) {
+    copy_tree(&compat("1.1.0").join("drawing-a"), store);
+    opened(store);
+    std::fs::remove_file(store.join("head.1")).unwrap();
+}
+
+fn offered<S: SessionStorage>(window: &RecoveryWindow<S>) -> Vec<String> {
+    match window.next(&[]) {
+        RecoveryStep::Choose(choices) => choices.into_iter().map(|(drawing, _)| drawing.key).collect(),
+        other => panic!("the drawings are offered, not {other:?}"),
+    }
+}
+
+fn complete_stores_behind_a_corrupt_list_then_discard(sessions: &Path) -> Vec<PathBuf> {
+    let drawing = compat("1.1.0").join("drawing-a");
+    let mut protected = Vec::new();
+    for (index, layout) in LAYOUTS.into_iter().enumerate() {
+        let root = sessions.join(index.to_string());
+        place(&root, layout, "broken", b"{not json", &[("one", &drawing), ("two", &drawing)]);
+        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&root, layout).unwrap(), None).unwrap();
+        let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?} reports the unreadable list") };
+        window.discard_set_aside(&set_aside.path).unwrap();
+        assert_eq!(offered(&window), ["one", "two"], "{layout:?}");
+        let stores = layout.stores_path(&root.join("packed"), window.key());
+        protected.extend([stores.join("one"), stores.join("two")]);
+        drop(window);
+        released_restart(&root, layout);
+    }
+    protected
+}
+
+#[test]
+fn an_unreadable_list_offers_its_drawings_and_discard_removes_only_the_list_and_torn_stores() {
+    let drawing = compat("1.1.0").join("drawing-a");
+    for layout in LAYOUTS {
+        let sessions = scratch("rebuild");
+        let packed = sessions.join("packed");
+        place(&sessions, layout, "broken", b"{not json", &[("one", &drawing), ("two", &drawing)]);
+        let window_stores = layout.stores_path(&packed, "broken");
+        torn(&window_stores.join("torn"));
+        copy_tree(&drawing, &window_stores.join("leaving"));
+        retiring(&window_stores.join("leaving"));
+        copy_tree(&drawing, &window_stores.join("not.a.key"));
+        let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_eq!(offered(&window), ["one", "two"], "{layout:?} every complete drawing is offered");
+        let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?} reports the unreadable list") };
+        let aside = set_aside.path.parent().unwrap().to_path_buf();
+        window.discard_set_aside(&set_aside.path).unwrap();
+        assert!(!set_aside.path.exists(), "{layout:?}");
+        if layout.per_window {
+            assert!(!aside.join("torn").exists() && !aside.join("leaving").exists(), "{layout:?} Discard removes torn and retiring drawings");
+            assert!(has_head(&aside.join("not.a.key")), "{layout:?} Discard keeps a complete drawing it could not offer");
+        }
+        window.choose("one", RestoreChoice::Later).unwrap();
+        window.choose("two", RestoreChoice::Later).unwrap();
+        let stores = layout.stores_path(&packed, window.key());
+        drop(window);
+        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert!(opening.set_aside.is_empty(), "{layout:?}");
+        assert_eq!(offered(&window), ["one", "two"], "{layout:?} drawings left for later are offered again");
+        assert!(has_head(&stores.join("one")) && has_head(&stores.join("two")), "{layout:?}");
+        if !layout.per_window {
+            assert!(["torn", "leaving"].iter().all(|store| window_stores.join(store).join(".retired").exists()), "collection resumes once the list is discarded");
+        }
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_list_set_aside_by_released_gtk_offers_only_unlisted_drawings_until_discarded() {
+    let sessions = scratch("released-aside");
+    let packed = sessions.join("packed");
+    listed_store(&sessions, SessionLayout::GTK, "other", &[(7, "foreign")]);
+    std::fs::remove_file(packed.join("foreign").join(".retiring")).unwrap();
+    std::fs::write(packed.join("preserved-released"), b"{not json").unwrap();
+    copy_tree(&compat("1.1.0").join("drawing-a"), &packed.join("lost"));
+    torn(&packed.join("torn"));
+    let rival = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    let held = rival.claim(&rival.scan().unwrap(), "other").unwrap().unwrap();
+    let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    assert_eq!(offered(&window), ["lost"], "a drawing another list names is never offered here");
+    let [set_aside] = &opening.set_aside[..] else { panic!("the released set-aside list is reported") };
+    assert_eq!(set_aside.path, packed.join("preserved-released"));
+    assert!(!packed.join("torn").join(".retired").exists(), "collection waits while the list is set aside");
+    window.discard_set_aside(&set_aside.path).unwrap();
+    drop((window, held));
+    let (_window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    assert!(opening.set_aside.is_empty());
+    assert!(packed.join("torn").join(".retired").exists(), "collection resumes");
+    assert!(has_head(&packed.join("lost")) && has_head(&packed.join("foreign")));
+    drop(_window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_list_found_unreadable_while_publishing_offers_the_drawings_it_no_longer_names() {
+    let drawing = compat("1.1.0").join("drawing-a");
+    for layout in [SessionLayout::GTK, SessionLayout::WINDOWS] {
+        let sessions = scratch("publish-aside");
+        let both = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "kept".into() }, SessionDrawing { id: 2, key: "named".into() }], 1, false).unwrap();
+        place(&sessions, layout, "window", &serde_json::to_vec(&both).unwrap(), &[("kept", &drawing), ("named", &drawing)]);
+        let storage = NativeSessionStorage::open(&sessions, layout).unwrap();
+        let lease = storage.claim(&storage.scan().unwrap(), "window").unwrap().unwrap();
+        std::fs::write(layout.manifest_path(storage.packed(), "window"), b"{not json").unwrap();
+        let named = SessionManifest::default().reconcile(vec![SessionDrawing { id: 2, key: "named".into() }], 2, false).unwrap();
+        assert!(storage.publish(&lease, &named).is_err(), "{layout:?}");
+        storage.publish(&lease, &named).unwrap();
+        let scan = storage.scan().unwrap();
+        let offers = storage.windows(&scan).unwrap().into_iter().filter(|key| key != "window")
+            .map(|key| SessionManifest::read(&layout.manifest_path(storage.packed(), &key)).unwrap().unwrap()).collect::<Vec<_>>();
+        let [offer] = &offers[..] else { panic!("{layout:?} one offer list, not {offers:?}") };
+        assert_eq!(offer.drawings, [SessionDrawing { id: 1, key: "kept".into() }], "{layout:?}");
+        assert_eq!(offer.blocked, [1], "{layout:?} the drawing waits for the person's choice");
+        drop((scan, lease, storage));
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
 }
