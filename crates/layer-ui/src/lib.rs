@@ -188,7 +188,7 @@ mod workspace_manager_ui;
 mod workspace_manager_view;
 pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
-pub use workspace_manager_view::{FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
+pub use workspace_manager_view::{WORKSPACE_TOOLBAR_PANES, FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
     ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};
 mod stats;
 mod readout;

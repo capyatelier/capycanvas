@@ -5,14 +5,14 @@ use layer_ui::{
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue,
+    Caption, Form, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue,
 };
 use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
 
-use layer_ui_kit::components::header::overlays::{PageSidebar, PaneKind};
+use layer_ui_kit::components::header::overlays::PageSidebar;
 
 use super::{Activation, DialogItem as D, entry, row};
 
@@ -197,12 +197,13 @@ pub(super) fn page<'a>(
         return Some((intent, &view.title, layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, None, list_form(view, page, fields)));
     }
     let title = match &view.details { Some(details) if subpage(view, single_pane) => details.title.as_str(), _ => view.title.as_str() };
-    let (side, main) = match (single_pane, subpage(view, single_pane)) {
-        (true, true) => (None, details_form(view)),
-        (true, false) => (None, toolbar_list_form(view, page, fields)),
-        (false, _) => (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: None, form: toolbar_list_form(view, page, fields) }), details_form(view)),
+    let main = match (single_pane, subpage(view, single_pane)) {
+        (true, true) => details_form(view),
+        (true, false) => Form { blocks: toolbar_heading(view, page).chain(toolbar_list_form(view, page, fields).blocks).collect() },
+        (false, _) => Form { blocks: toolbar_heading(view, page).chain([FormBlock::Panes { lead: toolbar_list_form(view, page, fields), main: details_form(view),
+            minimum: layer_ui::WORKSPACE_TOOLBAR_PANES }]).collect() },
     };
-    Some((intent, title, layer_ui::WORKSPACE_TOOLBARS_DIALOG_SIZE, side, main))
+    Some((intent, title, layer_ui::WORKSPACE_TOOLBARS_DIALOG_SIZE, None, main))
 }
 
 fn notes(view: &WorkspaceView) -> impl Iterator<Item = FormBlock<'_, D>> {
@@ -240,14 +241,19 @@ fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHos
     Form { blocks }
 }
 
+fn toolbar_heading(view: &WorkspaceView, page: ManagerPage) -> impl Iterator<Item = FormBlock<'_, D>> {
+    let tabs = ManagerCopy::TOOLBAR_PAGES.iter().zip(&view.copy.pages)
+        .map(|(tab, label)| FormEntry { selected: *tab == page, ..entry(label) }).collect();
+    std::iter::once(FormBlock::Chips { id: D::WorkspaceTabs, entries: tabs }).chain(notes(view))
+}
+
 fn toolbar_list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHost<D>) -> Form<'a, D> {
     let copy = &view.copy;
-    let tabs = ManagerCopy::TOOLBAR_PAGES.iter().zip(&copy.pages)
-        .map(|(tab, label)| FormOption { label, icon: None, selected: *tab == page }).collect();
-    let mut blocks = vec![row(D::WorkspaceTabs, "", FormControl::Options(tabs))];
-    blocks.extend(notes(view));
-    blocks.push(row(D::WorkspaceSearch, "", FormControl::Field { field: fields.field(D::WorkspaceSearch), placeholder: "", unit: "", steps: false }));
-    if page == ManagerPage::ThisWorkspace { blocks.push(row(D::NewToolbar, "", FormControl::Action(&copy.new_toolbar))); }
+    let mut blocks = vec![super::cells(vec![super::cell(D::WorkspaceSearch, &copy.search,
+        FormControl::Field { field: fields.field(D::WorkspaceSearch), placeholder: &copy.search, unit: "", steps: false }, Caption::Hidden, 1.0)])];
+    if page == ManagerPage::ThisWorkspace {
+        blocks.push(super::cells(vec![super::cell(D::NewToolbar, &copy.new_toolbar, FormControl::Action(&copy.new_toolbar), Caption::Hidden, 1.0)]));
+    }
     blocks.push(if view.rows.is_empty() { FormBlock::Note(&copy.no_items) } else {
         FormBlock::List { id: D::WorkspaceRows, entries: view.rows.iter().map(|item| FormEntry {
             detail: &item.subtitle, selected: view.selected.as_ref() == Some(&item.id), ..entry(&item.title)
@@ -390,6 +396,21 @@ mod tests {
         assert!(dialog.host.close_menu_popup());
         let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
         assert_eq!(inputs(dialog.host.key_event(&escape, dialog.t + 10).into_ui_actions().collect()), [WorkspaceInput::Dismiss]);
+    }
+
+    #[test]
+    fn tm_1_toolbar_pages_put_tabs_above_a_plain_list_pane_beside_the_details() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut view = manager(&loc);
+        view.page = Some(ManagerPage::ThisWorkspace);
+        view.dialog = Some(ManagerPage::ThisWorkspace.dialog());
+        let dialog = Mounted::new(view);
+        let (tabs, search, new, row) = (dialog.rect(D::WorkspaceTabs, FormTarget::Option(1)), dialog.rect(D::WorkspaceSearch, FormTarget::Field),
+            dialog.rect(D::NewToolbar, FormTarget::Activate), dialog.rect(D::WorkspaceRows, FormTarget::Option(0)));
+        assert!(tabs.max_y() <= search.y && search.max_y() <= new.y && new.max_y() <= row.y, "tabs, then search, New Toolbar and the list");
+        assert!((new.width - search.width).abs() < 1.0, "New Toolbar spans the list column like the search");
+        assert!(search.max_x() < VIEWPORT[0] * 0.5, "the list column sits beside the details, not in a filled sidebar with its own header");
+        assert!(dialog.hit(D::Header(DialogHeaderAction::Close), FormTarget::Activate).is_some());
     }
 
     #[test]

@@ -230,6 +230,8 @@ pub struct WorkspaceView {
     pub switcher_revision: u64,
     pub copy: ManagerCopy,
 }
+pub const WORKSPACE_TOOLBAR_PANES: [f32; 2] = [280., crate::PANEL_MIN_WIDTH];
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ManagerCopy {
     pub new_workspace: String,
@@ -241,6 +243,7 @@ pub struct ManagerCopy {
     pub cancel: String,
     pub close: String,
     pub no_items: String,
+    pub search: String,
     pub name_invalid: String,
     pub pages: [String; 2],
 }
@@ -258,6 +261,7 @@ impl ManagerCopy {
             cancel: text(MessageId::COMMON_CANCEL),
             close: text(MessageId::COMMON_CLOSE),
             no_items: text(MessageId::NATIVE_HEADER_NO_ITEMS),
+            search: text(MessageId::COLOR_FEATURES_PROFILE_SEARCH),
             name_invalid: text(MessageId::WORKSPACE_REFUSAL_ENTER_A_NAME_OF_1_100_CHARACTERS_WITHOUT_LEADING_OR_TRAILING_SPACES),
             pages: Self::TOOLBAR_PAGES.map(|page| page.label(localization)),
         }

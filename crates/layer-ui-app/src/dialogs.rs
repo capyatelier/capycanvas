@@ -1184,11 +1184,11 @@ fn current<T: PartialEq>(choices: &[layer_ui::NewDrawingChoice<T>], value: T) ->
     choices.iter().find(|choice| choice.value == value).map_or("", |choice| choice.label.as_ref())
 }
 
-fn cell<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>, caption: Caption, grow: f32) -> FormCell<'a, DialogItem> {
+pub(super) fn cell<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>, caption: Caption, grow: f32) -> FormCell<'a, DialogItem> {
     FormCell { row: FormRow { id, label, description: "", control, enabled: true }, caption, grow, attached: false }
 }
 
-fn cells(cells: Vec<FormCell<'_, DialogItem>>) -> FormBlock<'_, DialogItem> { FormBlock::Inline { cells, spacing: CellSpacing::Tight } }
+pub(super) fn cells(cells: Vec<FormCell<'_, DialogItem>>) -> FormBlock<'_, DialogItem> { FormBlock::Inline { cells, spacing: CellSpacing::Tight } }
 
 fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
     use DialogItem as D;
