@@ -26,14 +26,17 @@ const SCROLL: ScrollAreaKey = ScrollAreaKey(901);
 pub enum BrushItem {
     Grip, Name, Undo, Redo, Menu, Close, Type, Search, Sections, More,
     Setting(&'static str), Choice(&'static str), TipShape, TipImages, TipImport, Textures, TextureImport,
-    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str),
+    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover,
 }
+
+const PEN_POPOVER: &str = "brush-settings-pen-popover";
 
 #[derive(Default)]
 pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
     pub(crate) pad: Option<u64>,
-    dynamics: Option<&'static str>,
+    dynamics: ctk::Popover<&'static str>,
+    dynamics_anchor: Rect,
     measured: Option<([f32; 2], [f32; 2], bool)>,
     pad_size: Option<([f32; 2], f32)>,
     dragging: bool,
@@ -105,7 +108,7 @@ fn slider_row<'a>(form: &FormHost<DialogItem>, id: DialogItem, setting: &'a laye
 
 fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<FormBlock<'a, DialogItem>> {
     let details = &row.setting.details;
-    let expanded = host.dynamics == Some(row.setting.id);
+    let expanded = host.dynamics.open_key() == Some(row.setting.id);
     let pen = (!details.dynamics.is_empty()).then(|| FormToggle {
         icon: details.inputs.first().map_or("layer-pen-symbolic", |input| input.icon()), label: &details.pen_tooltip,
         on: expanded || !details.inputs.is_empty(), enabled: true,
@@ -113,12 +116,8 @@ fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<F
     let shown = row.in_tool_panel.unwrap_or(true);
     let eye = FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
         on: shown, enabled: row.in_tool_panel.is_some() };
-    let mut blocks = vec![slider_row(&host.form, item(BrushItem::Setting(row.setting.id)), &row.setting, row.changed.then_some(&*row.default_tooltip),
-        pen.into_iter().chain([eye]).collect())];
-    if expanded {
-        blocks.extend(details.dynamics.iter().map(|dynamic| slider_row(&host.form, item(BrushItem::Dynamic(dynamic.setting.id)), &dynamic.setting, None, Vec::new())));
-    }
-    blocks
+    vec![slider_row(&host.form, item(BrushItem::Setting(row.setting.id)), &row.setting, row.changed.then_some(&*row.default_tooltip),
+        pen.into_iter().chain([eye]).collect())]
 }
 
 fn pen_toggle(view: &BrushSettingsView, part: FormPart<DialogItem>) -> Option<&'static str> {
@@ -267,7 +266,10 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
     };
-    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, &frame.theme, frame.viewport, &panel);
+    let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, &frame.theme, frame.viewport, &panel);
+    if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, view) {
+        out.set_base_rect(panel.bounds.union(popover), false);
+    }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
@@ -423,8 +425,10 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
 fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
     let node = OverlayPart::Form(part).node();
     if let Some(id) = view(ctx.state().snapshot.as_deref()).and_then(|view| pen_toggle(view, part)) {
-        let dynamics = &mut ctx.state_mut().brush_settings.dynamics;
-        *dynamics = (*dynamics != Some(id)).then_some(id);
+        let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
+        let host = &mut ctx.state_mut().brush_settings;
+        host.dynamics_anchor = anchor;
+        host.dynamics.toggle(id);
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
@@ -534,7 +538,62 @@ pub(crate) fn focus_lost(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) ->
 }
 
 pub(crate) fn wheel(ctx: &mut CapyEventCtx<'_>, delta: f32) -> Update<AppIntent> {
-    ctx.state_mut().brush_settings.form.wheel(delta).flat_map(|_| Update::consumed())
+    let host = &mut ctx.state_mut().brush_settings;
+    let closed = host.dynamics.close();
+    let update = host.form.wheel(delta).flat_map(|_| Update::consumed());
+    if closed { update.with_rebuild() } else { update }
+}
+
+pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
+    state.brush_settings.dynamics.dismiss(PEN_POPOVER, generation)
+}
+
+fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
+    view: &BrushSettingsView) -> Option<Rect> {
+    use layer_ui_kit::components::number_row::{PenDynamicsPopover, paint_inline_slider};
+    let state = frame.state();
+    let host = &state.brush_settings;
+    let row = view.row(host.dynamics.open_key()?)?;
+    let theme = &frame.frame().theme;
+    let title = view_text(frame, layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)?;
+    let scope = out.begin_overlay();
+    let popup = PenDynamicsPopover::paint(out, theme, host.dynamics_anchor, Rect::from_size(frame.frame().viewport), &title, &row.setting);
+    let mut register = |out: &mut crate::retained::CapyPaintCtx<'_>, brush_item, target| {
+        let overlay = OverlayPart::Form(part(brush_item, target));
+        let node = overlay.node();
+        let hit = parts.register_hit(mount, overlay.part_key(), overlay);
+        (hit, node, out.interaction_for_owned(&ComponentKey::BrushSettings, &hit, node))
+    };
+    let (surface, ..) = register(out, BrushItem::PenPopover, FormTarget::Activate);
+    popup.outline.input_rects(|rect| { out.hit_unconditional(rect, surface); });
+    for (index, dynamic) in row.setting.details.dynamics.iter().enumerate() {
+        let rect = popup.row(index);
+        if rect.is_empty() { continue; }
+        let id = item(BrushItem::Dynamic(dynamic.setting.id));
+        let (hit, node, interaction) = register(out, BrushItem::Dynamic(dynamic.setting.id), FormTarget::Slider);
+        let value = host.form.slider_value(id, dynamic.setting.value);
+        let thumb = PropertyTarget::FormSlider(ctk::hash_key(part(BrushItem::Dynamic(dynamic.setting.id), FormTarget::Slider)));
+        let layout = paint_inline_slider(out, theme, rect, &dynamic.setting.numeric, value, interaction,
+            |ctx, track, fill| ctx.slider_thumb(&state.allocator, thumb, track, false, fill));
+        out.hit_unconditional(layout.hit_rect, hit);
+        if let Some(node) = node {
+            out.a11y_owned(Some(layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID), node, ComponentKey::BrushSettings, || {
+                let mut declared = ctk::a11y::labeled_node(accesskit::Role::Slider, "", &*dynamic.setting.label, Some(layout.hit_rect));
+                declared.set_numeric_value(f64::from(value));
+                declared.set_min_numeric_value(dynamic.setting.numeric.min);
+                declared.set_max_numeric_value(dynamic.setting.numeric.max);
+                declared
+            });
+        }
+    }
+    let generation = host.dynamics.generation(PEN_POPOVER);
+    out.end_surface_overlay(scope, generation);
+    out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline });
+    Some(popup.outline.rect)
+}
+
+fn view_text(frame: &CapyCtx<'_>, message: layer_ui::MessageId) -> Option<std::sync::Arc<str>> {
+    Some(frame.frame().snapshot?.settings.localization.text(message))
 }
 
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {

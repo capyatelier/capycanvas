@@ -577,7 +577,8 @@ impl WorkspaceHost {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
     pub fn dismiss_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
-        let mut changed = self.state.panels.dismiss_transient(generation) | self.state.workspace.zoom.dismiss(generation);
+        let mut changed = self.state.panels.dismiss_transient(generation) | self.state.workspace.zoom.dismiss(generation)
+            | crate::brush_settings::dismiss(&mut self.state, generation);
         let mut out = UiEventOutcome::default();
         if let Some(snapshot) = self.state.snapshot.as_deref()
             && let Some(receipt) = crate::panels::layers::opacity_receipt(snapshot)

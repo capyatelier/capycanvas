@@ -11317,6 +11317,10 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let pressed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 5_600_000).into_ui_actions().collect();
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 5_700_000);
     assert!(pressed.iter().any(|a| matches!(a, UiAction::SetToolSetting { id, .. } if id == dynamic)), "{pressed:?}");
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 5_800_000);
+    assert!(!escaped.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "Escape closes the pop-up first");
+    let _ = host.build_scene(viewport, 1.0, Some(true), 5_900_000);
+    assert!(!host.build_accessibility_tree().nodes.iter().any(|(n, _)| *n == amount), "the pen pop-up closes on Escape");
 
     let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 6_000_000);
