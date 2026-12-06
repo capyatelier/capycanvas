@@ -84,6 +84,7 @@ use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::{
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::foreign::zv2::client::{zxdg_exported_v2::{self, ZxdgExportedV2}, zxdg_exporter_v2::ZxdgExporterV2};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1::{self, ZxdgOutputV1}};
 use wayland_protocols::xdg::shell::client::xdg_popup::{self, XdgPopup};
 use wayland_protocols::xdg::shell::client::xdg_positioner::{
     Anchor, ConstraintAdjustment, Gravity, XdgPositioner,
@@ -1889,6 +1890,7 @@ struct ShellState {
     has_fractional_scale: bool,
     refresh_hz: f64,
     output_extent: Option<[u32; 2]>,
+    output_logical: Option<[u32; 2]>,
     output_width_mm: i32,
     running: bool,
     pending_close_request: bool,
@@ -2437,7 +2439,7 @@ fn run_shell(
         .bind(&qh, 5..=9, ())
         .or_else(|_| globals.bind(&qh, 1..=4, ()))
         .ok();
-    let _outputs: Vec<WlOutput> = globals.contents().with_list(|list| {
+    let outputs: Vec<WlOutput> = globals.contents().with_list(|list| {
         list.iter()
             .filter(|g| g.interface == "wl_output")
             .map(|g| {
@@ -2447,6 +2449,9 @@ fn run_shell(
             })
             .collect()
     });
+    let _logical_outputs: Vec<ZxdgOutputV1> = globals.bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ()).ok()
+        .map(|manager| outputs.iter().map(|output| manager.get_xdg_output(output, &qh, ())).collect())
+        .unwrap_or_default();
 
     let _color_manager = globals.bind::<color_feedback::ColorManager, _, _>(&qh, 1..=3, ()).ok();
     let mut event_queue = event_queue;
@@ -2606,6 +2611,7 @@ fn run_shell(
         has_fractional_scale: false,
         refresh_hz: 60.0,
         output_extent: None,
+        output_logical: None,
         output_width_mm: 0,
         running: true,
         pending_close_request: false,
@@ -2621,6 +2627,9 @@ fn run_shell(
     });
     let initial_scale = state.scale;
 
+    if state.output_logical.is_some_and(|area| initial_size[0] >= area[0] && initial_size[1] >= area[1]) {
+        state.xdg_toplevel.set_maximized();
+    }
     state.surface.commit();
     let _ = conn.flush();
 
@@ -2715,6 +2724,15 @@ delegate_noop!(ShellState: ignore WlShmPool);
 delegate_noop!(ShellState: ignore WlBuffer);
 delegate_noop!(ShellState: ignore WpViewporter);
 delegate_noop!(ShellState: ignore ZxdgExporterV2);
+delegate_noop!(ShellState: ignore ZxdgOutputManagerV1);
+
+impl Dispatch<ZxdgOutputV1, ()> for ShellState {
+    fn event(state: &mut Self, _: &ZxdgOutputV1, event: zxdg_output_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let zxdg_output_v1::Event::LogicalSize { width, height } = event && width > 0 && height > 0 && state.output_logical.is_none() {
+            state.output_logical = Some([width as u32, height as u32]);
+        }
+    }
+}
 
 impl Dispatch<ZxdgExportedV2, ()> for ShellState {
     fn event(state: &mut Self, _: &ZxdgExportedV2, event: zxdg_exported_v2::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {

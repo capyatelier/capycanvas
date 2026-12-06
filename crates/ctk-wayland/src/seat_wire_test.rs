@@ -1,10 +1,12 @@
 use super::*;
 use std::{io::Read, os::unix::net::UnixStream, time::Duration};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_display};
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;
 
 const GLOBALS: [&str; 3] = ["wl_compositor", "xdg_wm_base", "wl_seat"];
 const VERSIONS: [u32; 3] = [6, 6, 9];
 const TABLET_GLOBAL: u32 = 9;
+const OUTPUT_GLOBALS: [(u32, &str, u32); 2] = [(10, "wl_output", 4), (11, "zxdg_output_manager_v1", 3)];
 
 struct SeatServer {
     socket: UnixStream,
@@ -12,6 +14,8 @@ struct SeatServer {
     globals: [u32; 4],
     color_version: Option<u32>,
     tablet_manager: Option<u32>,
+    output: Option<[u32; 2]>,
+    xdg_output_manager: u32,
     surface: u32,
     devices: [u32; 3],
     created: Vec<u32>,
@@ -21,7 +25,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -35,7 +39,8 @@ impl SeatServer {
     fn announce_globals(&mut self) {
         let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
         let tablet = self.tablet_manager.map(|_| (TABLET_GLOBAL, "zwp_tablet_manager_v2", 1));
-        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet) {
+        let outputs = self.output.map(|_| OUTPUT_GLOBALS).into_iter().flatten();
+        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(outputs) {
             let mut args = vec![name];
             args.extend(Self::string(interface));
             args.push(version);
@@ -69,6 +74,10 @@ impl SeatServer {
             }
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == TABLET_GLOBAL {
             self.tablet_manager = args.last().copied();
+        } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && OUTPUT_GLOBALS.iter().any(|global| global.0 == args[0]) {
+            if args[0] == OUTPUT_GLOBALS[1].0 { self.xdg_output_manager = *args.last().unwrap(); }
+        } else if object == self.xdg_output_manager && opcode == zxdg_output_manager_v1::REQ_GET_XDG_OUTPUT_OPCODE {
+            self.event(args[0], zxdg_output_v1::EVT_LOGICAL_SIZE_OPCODE, &self.output.unwrap());
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE {
             let global = args[0] as usize - 1;
             self.globals[global] = *args.last().unwrap();
@@ -345,6 +354,44 @@ fn a_tooltip_closed_by_an_opening_menu_takes_its_role_again_only_after_the_compo
     assert_eq!(popups.role(), popups.surface(PopupSlot::Menu), "the menu's own slot is clear, so it maps at once");
     popups.reopen_waits_for_the_compositor(PopupSlot::Tooltip, 5, 6);
     popups.close();
+}
+
+#[test]
+fn a_window_that_fills_the_monitor_asks_to_be_maximized_before_its_first_commit() {
+    use wayland_client::protocol::wl_surface;
+    for (output, maximized) in [([600, 500], true), ([1440, 900], false)] {
+        let (client, socket) = UnixStream::pair().unwrap();
+        let mut server = SeatServer::new(socket);
+        server.output = Some(output);
+        let (contact_tx, _) = mpsc::channel();
+        let (time_tx, _) = mpsc::channel();
+        let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(contact_tx, time_tx)));
+        let (mut top, mut order) = (0, Vec::new());
+        let xdg = loop {
+            let (object, opcode, args) = server.request();
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+        };
+        loop {
+            let (object, opcode, args) = server.request();
+            match (object, opcode) {
+                (object, xdg_surface::REQ_GET_TOPLEVEL_OPCODE) if object == xdg => { top = args[0]; order.push("role"); }
+                (object, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE) if object == top => order.push("maximize"),
+                (object, wl_surface::REQ_ATTACH_OPCODE) if object == server.surface => order.push("buffer"),
+                (object, wl_surface::REQ_COMMIT_OPCODE) if object == server.surface => { order.push("commit"); break; }
+                _ => {}
+            }
+        }
+        assert_eq!(order, if maximized { vec!["role", "maximize", "commit"] } else { vec!["role", "commit"] }, "{output:?}");
+        let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let states: &[u32] = if maximized { &[4, xdg_toplevel::State::Maximized as u32] } else { &[0] };
+        server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[[600, 500].as_slice(), states].concat());
+        server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[7]);
+        server.roundtrip(8);
+        let configure = shell.comp_rx.try_iter().find_map(|msg| match msg { CompMsg::Configure(configure) => Some(configure), _ => None }).unwrap();
+        assert_eq!((configure.serial, configure.chrome.maximized), (7, maximized), "the first buffer acks the configure that carries the state");
+        ready.shell.send(ShellCmd::CloseWindow);
+        shell.shell.join().unwrap().unwrap();
+    }
 }
 
 #[test]
