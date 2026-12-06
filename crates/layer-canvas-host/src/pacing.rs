@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(StrokeTarget::for_frame(&clock, phase, None, true), None);
         assert_eq!(StrokeTarget::for_frame(&clock, phase, start, false), None);
 
-        clock.set_immediate(true);
+        clock.set_present_timing(crate::frame_clock::PresentTiming::Immediate);
         assert_eq!(StrokeTarget::for_frame(&clock, phase, start, true), None);
         assert_eq!(StrokeTarget::for_frame(&clock, clock.presentation(phase), Some(phase), true), None);
 

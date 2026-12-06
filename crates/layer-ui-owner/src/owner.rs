@@ -1092,6 +1092,7 @@ impl OwnerRuntime {
             navigating,
             navigation_input_ns: self.navigation_input_ns,
             stroke_pacing: self.stroke_pacing(),
+            fresh_input: self.session.engine().has_pending_input(),
         }
     }
 
@@ -3665,6 +3666,7 @@ struct PaceContext {
     navigating: bool,
     navigation_input_ns: u64,
     stroke_pacing: bool,
+    fresh_input: bool,
 }
 
 #[derive(Default)]
@@ -3703,7 +3705,7 @@ impl FramePaceState {
         }
         match demand {
             Demand::Animate | Demand::Work => {
-                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) {
+                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) || (ctx.fresh_input && clock.renders_on_arrival()) {
                     return true;
                 }
                 if self.next_deadline_ns == 0 {
@@ -4804,11 +4806,11 @@ mod tests {
 
         let (period, phase) = (8_000_000, 10_000_000_000);
         let ctx = |now_ns, stroke_pacing| PaceContext {
-            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing,
+            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing, fresh_input: false,
         };
         let clock = FrameClock::default();
         clock.observe(phase, period);
-        clock.set_immediate(true);
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Immediate);
 
         let now = phase + 2_000_000;
         let after = now + 500_000;
@@ -4833,10 +4835,33 @@ mod tests {
     }
 
     #[test]
+    fn a_front_buffer_renders_each_fresh_input_without_waiting_for_the_next_deadline() {
+        let (period, phase) = (11_111_111, 10_000_000_000);
+        let ctx = |now_ns, fresh_input| PaceContext {
+            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true, fresh_input,
+        };
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::OnArrival);
+        let now = phase + 2_000_000;
+        let mut pace = FramePaceState::default();
+        let mut expedite = false;
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite));
+        assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(now + 500_000, false), now, false));
+        assert_eq!(pace.next_deadline_ns, now + 500_000 + period);
+        assert!(!pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, false), false, &mut expedite));
+        assert!(pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, true), false, &mut expedite));
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Vsync);
+        let mut paced = FramePaceState::default();
+        paced.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite);
+        assert!(!paced.should_render(&clock, Demand::Animate, ctx(now + 100_000, true), false, &mut expedite));
+    }
+
+    #[test]
     fn vsync_pacing_arms_aligned_deadlines_on_the_same_path() {
         let (period, phase) = (8_000_000, 10_000_000_000);
         let ctx = |now_ns| PaceContext {
-            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true,
+            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true, fresh_input: true,
         };
         let clock = FrameClock::default();
         clock.observe(phase, period);
@@ -5151,7 +5176,7 @@ mod tests {
         let (period, phase) = (8_000_000, 10_000_000_000);
         let clock = FrameClock::default();
         clock.observe(phase, period);
-        clock.set_immediate(true);
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Immediate);
         let now = phase + 2_000_000;
         let ctx = PaceContext {
             now_ns: now + 500_000,
@@ -5159,6 +5184,7 @@ mod tests {
             navigating: false,
             navigation_input_ns: 0,
             stroke_pacing: false,
+            fresh_input: false,
         };
 
         let follow_up = post_frame_needs_present(&canvas_wake, FrameDemand::Wait, false);

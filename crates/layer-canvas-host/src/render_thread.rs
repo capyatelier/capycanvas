@@ -1,7 +1,7 @@
 //! Bounded frame handoff and canvas GPU/WSI owner. No GTK calls on the worker.
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
-    frame_clock::FrameClock,
+    frame_clock::{FrameClock, PresentTiming},
     pacing::{StrokeFrame, StrokeTarget},
     platform::{CanvasPlatform, InkPresentation},
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
@@ -2930,7 +2930,7 @@ impl Worker {
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
-        clock.set_immediate(config.present_mode == wgpu::PresentMode::Immediate);
+        clock.set_present_timing(PresentTiming::for_present_mode(config.present_mode));
         Ok(Self {
             clock,
             transition: None,
@@ -3342,7 +3342,7 @@ impl Worker {
             });
         }
         self.clock
-            .set_immediate(self.config.present_mode == wgpu::PresentMode::Immediate);
+            .set_present_timing(PresentTiming::for_present_mode(self.config.present_mode));
         self.surface_configured = true;
         self.presenter.set_target_retention(TargetRetention::for_surface(&self.config));
     }

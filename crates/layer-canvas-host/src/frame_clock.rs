@@ -1,8 +1,27 @@
 use crate::pacing::{StrokeFrame, StrokePacer};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PresentTiming {
+    #[default]
+    Vsync,
+    Immediate,
+    OnArrival,
+}
+
+impl PresentTiming {
+    pub fn for_present_mode(mode: wgpu::PresentMode) -> Self {
+        match mode {
+            wgpu::PresentMode::Immediate => Self::Immediate,
+            wgpu::PresentMode::SharedDemandRefresh => Self::OnArrival,
+            _ => Self::Vsync,
+        }
+    }
+}
 
 /// The compositor's display phase, not the frequency of GTK scene updates.
 /// Presentation feedback corrects startup/monitor phase shifts without input-thread locks.
@@ -15,17 +34,27 @@ pub struct FrameClock {
     stroke_lead: AtomicU64,
     draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
-    immediate: AtomicBool,
+    timing: AtomicU8,
 }
 impl FrameClock {
     pub fn set_dedicated_owner(&self, dedicated: bool) {
         self.dedicated_owner.store(dedicated, Ordering::Relaxed);
     }
-    pub fn set_immediate(&self, immediate: bool) {
-        self.immediate.store(immediate, Ordering::Release);
+    pub fn set_present_timing(&self, timing: PresentTiming) {
+        self.timing.store(timing as u8, Ordering::Release);
+    }
+    fn present_timing(&self) -> PresentTiming {
+        match self.timing.load(Ordering::Acquire) {
+            1 => PresentTiming::Immediate,
+            2 => PresentTiming::OnArrival,
+            _ => PresentTiming::Vsync,
+        }
     }
     pub fn immediate(&self) -> bool {
-        self.immediate.load(Ordering::Acquire)
+        self.present_timing() != PresentTiming::Vsync
+    }
+    pub fn renders_on_arrival(&self) -> bool {
+        self.present_timing() == PresentTiming::OnArrival
     }
     pub fn presented_fps(&self, now_ns: u64) -> Option<f32> {
         self.presentations.fps(now_ns)
@@ -163,10 +192,10 @@ impl FrameClock {
         })
     }
     pub fn presentation(&self, now: u64) -> u64 {
-        if self.immediate() {
-            now
-        } else {
-            self.next_presentation(now).unwrap_or_else(|| now + self.period())
+        match self.present_timing() {
+            PresentTiming::Immediate => now,
+            PresentTiming::OnArrival => now + self.period(),
+            PresentTiming::Vsync => self.next_presentation(now).unwrap_or_else(|| now + self.period()),
         }
     }
 }
@@ -298,7 +327,7 @@ mod clock_tests {
     fn immediate_clock_presents_now_and_restores_vsync_when_cleared() {
         let clock = FrameClock::default();
         assert!(!clock.immediate());
-        clock.set_immediate(true);
+        clock.set_present_timing(PresentTiming::Immediate);
         assert!(clock.immediate());
         assert_eq!(clock.presentation(50_000_000), 50_000_000);
 
@@ -307,8 +336,20 @@ mod clock_tests {
         clock.observe(phase, period);
         assert_eq!(clock.presentation(phase + 2_000_000), phase + 2_000_000);
 
-        clock.set_immediate(false);
+        clock.set_present_timing(PresentTiming::Vsync);
         assert!(!clock.immediate());
         assert_eq!(clock.presentation(phase + 2_000_000), phase + period);
+    }
+    #[test]
+    fn a_front_buffer_renders_on_arrival_and_predicts_one_refresh_ahead() {
+        let clock = FrameClock::default();
+        let period = 11_111_111;
+        clock.observe(100_000_000, period);
+        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::SharedDemandRefresh));
+        assert!(clock.immediate());
+        assert_eq!(clock.presentation(105_000_000), 105_000_000 + period);
+        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::Fifo));
+        assert!(!clock.immediate());
+        assert_eq!(clock.presentation(105_000_000), 100_000_000 + period);
     }
 }
