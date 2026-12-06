@@ -1,7 +1,11 @@
 mod frame;
+#[cfg(not(target_arch = "wasm32"))]
+mod stepped;
 mod worker;
 
 pub use frame::{FrameKind, FrameRequests, FrameScheduler, TurnRequest};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stepped::SteppedLoopHost;
 pub use worker::{WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerRunner, lane_workers};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};

@@ -16,6 +16,7 @@ pub struct HeadlessWindowConfig {
     pub(crate) presentation_mode: PresentationMode,
     pub(crate) surface_format: wgpu::TextureFormat,
     pub(crate) form_factor: ctk_runtime::platform::FormFactor,
+    pub(crate) stepped: bool,
 }
 
 impl Default for HeadlessWindowConfig {
@@ -30,6 +31,7 @@ impl Default for HeadlessWindowConfig {
             presentation_mode: PresentationMode::Auto,
             surface_format: wgpu::TextureFormat::Bgra8Unorm,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,
+            stepped: false,
         }
     }
 }
@@ -62,6 +64,11 @@ impl HeadlessWindowConfig {
 
     pub fn with_presentation_mode(mut self, mode: PresentationMode) -> Self {
         self.presentation_mode = mode;
+        self
+    }
+
+    pub fn with_stepped_loops(mut self) -> Self {
+        self.stepped = true;
         self
     }
 

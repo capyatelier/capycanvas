@@ -147,7 +147,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
 
 #[test]
 fn launch_initial_scene_and_offscreen_pixel_readback() {
-    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]))
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]).with_stepped_loops())
         .expect("launch headless app");
     let query = headless
         .wait_ready(Duration::from_secs(30))
@@ -625,7 +625,8 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
 fn maximize_without_input_reaches_quiet() {
     let app = HeadlessApp::launch(HeadlessAppConfig::default()
         .with_initial_size([1100, 760])
-        .with_maximized_size([1440, 900])).unwrap();
+        .with_maximized_size([1440, 900])
+        .with_stepped_loops()).unwrap();
     layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app(), &|elapsed| { app.advance_ms(elapsed.as_millis() as u64); });
     app.close();
 }
@@ -720,7 +721,8 @@ fn scripted_window_resize_and_maximize_journey() {
     let headless = HeadlessApp::launch(
         HeadlessAppConfig::default()
             .with_initial_size([1100, 760])
-            .with_maximized_size([1600, 1000]),
+            .with_maximized_size([1600, 1000])
+            .with_stepped_loops(),
     )
     .expect("launch headless app");
     headless
@@ -2865,7 +2867,7 @@ fn refresh(headless: &HeadlessApp, vblank: u64) -> (u64, layer_ui_owner::owner_s
 fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_per_refresh() {
     use ctk_headless::InputPhase;
     let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(120.0)
-        .with_presentation_mode(PresentationMode::Manual);
+        .with_presentation_mode(PresentationMode::Manual).with_stepped_loops();
     let headless = HeadlessApp::launch(config).expect("launch");
     let ready = headless.wait_ready(Duration::from_secs(30)).expect("ready");
     let area = ready.work_area_logical;
@@ -2896,8 +2898,10 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     for _ in 0..3 {
         vblank = refresh(&headless, vblank).0;
     }
-    assert!(wait_until(Duration::from_secs(30), || stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize),
-        "canvas feedback never arrived");
+    assert!(wait_until(Duration::from_secs(30), || {
+        headless.controller().advance_to_next_deadline();
+        stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize
+    }), "canvas feedback never arrived");
     let (views, chromes): (Vec<[f32; 6]>, Vec<u64>) = {
         let stats = stats.lock().unwrap();
         (stats.camera_views.iter().map(|view| view.1).collect(), stats.camera_publications.iter().map(|publication| publication.1).collect())

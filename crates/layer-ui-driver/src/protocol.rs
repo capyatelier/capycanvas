@@ -116,6 +116,11 @@ pub trait InputDriver {
 }
 
 pub fn wait_owner_idle(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
+    wait_owner_idle_stepping(app, timeout, settled, timed_out, &|| {})
+}
+
+pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str,
+    step: &dyn Fn()) -> Result<OwnerQuery, String> {
     let deadline = Instant::now() + timeout;
     app.sync_ui();
     loop {
@@ -134,6 +139,7 @@ pub fn wait_owner_idle(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQ
         if Instant::now() >= deadline {
             return Err(timed_out.into());
         }
+        step();
         std::thread::sleep(Duration::from_millis(2));
     }
 }

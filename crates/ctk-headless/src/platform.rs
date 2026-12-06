@@ -15,7 +15,7 @@ use ctk::{
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, LoopWaker, PopupAck,
-    RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
+    RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, SteppedLoopHost, ThreadLoopHost,
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, TouchInput, dispatch_content_action,
@@ -367,12 +367,24 @@ pub struct HeadlessShellController {
     telemetry: Arc<SharedTelemetry>,
     comp_tx: CompSender,
     wakers: Arc<Mutex<Vec<Weak<HeadlessLoopWaker>>>>,
+    stepped: Option<Arc<SteppedLoopHost>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
 }
 
 impl HeadlessShellController {
+    pub fn step_idle(&self) -> bool {
+        self.driver.mode() == PresentationMode::Auto && self.advance_to_next_deadline()
+    }
+
+    pub fn advance_to_next_deadline(&self) -> bool {
+        let Some(deadline) = self.stepped.as_ref().and_then(|stepped| stepped.settle()) else { return false };
+        self.clock.advance_to(deadline);
+        self.wake_wakers();
+        true
+    }
+
     pub fn clock(&self) -> &Arc<SyntheticClock> {
         &self.clock
     }
@@ -416,6 +428,9 @@ impl HeadlessShellController {
         for waker in self.wakers.lock().unwrap().iter().filter_map(Weak::upgrade) {
             waker.wake();
         }
+        if let Some(stepped) = &self.stepped {
+            stepped.wake_all();
+        }
     }
 
     pub fn tick_vblank(&self) -> u64 {
@@ -439,6 +454,7 @@ pub struct HeadlessRuntimePlatform {
     clock: Arc<SyntheticClock>,
     driver: HeadlessPresentationDriver,
     wakers: Arc<Mutex<Vec<Weak<HeadlessLoopWaker>>>>,
+    stepped: Option<Arc<SteppedLoopHost>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
@@ -460,6 +476,7 @@ impl HeadlessRuntimePlatform {
             window.surface_format,
         );
         let wakers = Arc::new(Mutex::new(Vec::new()));
+        let stepped = window.stepped.then(|| Arc::new(SteppedLoopHost::new(clock.clone()).expect("start the stepped loop thread")));
         let a11y = HeadlessAccessibilityHandle::default();
         let ime_state = Arc::new(Mutex::new(HeadlessImeState::default()));
         let cursor = Arc::new(Mutex::new(CursorIcon::Default));
@@ -470,6 +487,7 @@ impl HeadlessRuntimePlatform {
                 clock,
                 driver,
                 wakers,
+                stepped,
                 a11y,
                 ime_state,
                 cursor,
@@ -485,6 +503,9 @@ impl HeadlessRuntimePlatform {
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
     fn loop_host(&self) -> Arc<dyn LoopHost> {
+        if let Some(stepped) = &self.stepped {
+            return stepped.clone();
+        }
         let (clock, driver, wakers) = (self.clock.clone(), self.driver.clone(), self.wakers.clone());
         Arc::new(ThreadLoopHost::new(self.clock.clone(), Arc::new(move || {
             let waker = Arc::new(HeadlessLoopWaker::new(clock.clone(), driver.clone()));
@@ -529,6 +550,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
             telemetry: shared.telemetry.clone(),
             comp_tx: comp_tx.clone(),
             wakers: self.wakers.clone(),
+            stepped: self.stepped.clone(),
             a11y: self.a11y.clone(),
             ime_state: self.ime_state.clone(),
             cursor: self.cursor.clone(),

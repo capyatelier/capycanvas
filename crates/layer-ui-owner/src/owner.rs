@@ -4203,6 +4203,25 @@ mod tests {
     use layer_ui::Platform;
 
     #[test]
+    fn test_3_core_document_commands_apply_undo_and_redo_through_the_owner_and_settle() {
+        use layer_ui::CommandId;
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let layers = |owner: &super::fixture::OwnerFixture| owner.session().state().layers.len();
+        let initial = layers(&owner);
+        for (command, expected) in [(CommandId::AddLayer, initial + 1), (CommandId::AddLayer, initial + 2), (CommandId::Undo, initial + 1),
+            (CommandId::Undo, initial), (CommandId::Redo, initial + 1)] {
+            owner.dispatch(UiAction::Invoke { command });
+            owner.settle(64);
+            assert_eq!(layers(&owner), expected, "{command:?}");
+            assert_eq!(owner.host_error(), None, "{command:?}");
+        }
+    }
+
+    #[test]
     fn launch_readiness_that_arrives_while_the_owner_is_idle_asks_for_the_frame_that_requests_the_launch() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();

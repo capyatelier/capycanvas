@@ -192,6 +192,10 @@ impl OwnerFixture {
         self.body.app().rt.session.localization().language()
     }
 
+    pub(super) fn session(&self) -> &UiSession<RenderWorker> {
+        &self.body.app().rt.session
+    }
+
     pub(super) fn host_requests_busy(&self) -> bool {
         self.body.app().rt.requests.busy()
     }

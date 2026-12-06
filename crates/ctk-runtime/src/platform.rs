@@ -10,6 +10,8 @@ pub use ctk_loop::{
     CondvarWaker, ExitNotice, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
     MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, Teardown, ThreadLoopHost, WakerFactory,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use ctk_loop::SteppedLoopHost;
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
 pub const MODEL_STAGE: LoopStage = LoopStage(100);

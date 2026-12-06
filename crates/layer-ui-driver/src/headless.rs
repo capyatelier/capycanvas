@@ -77,6 +77,11 @@ impl HeadlessAppConfig {
         self
     }
 
+    pub fn with_stepped_loops(mut self) -> Self {
+        self.window = self.window.with_stepped_loops();
+        self
+    }
+
     pub fn with_presentation_mode(mut self, mode: PresentationMode) -> Self {
         self.window = self.window.with_presentation_mode(mode);
         self
@@ -387,6 +392,14 @@ pub struct HeadlessController {
 impl HeadlessController {
     pub fn clock(&self) -> &Arc<SyntheticClock> {
         self.shell.clock()
+    }
+
+    pub fn step_idle(&self) -> bool {
+        self.shell.step_idle()
+    }
+
+    pub fn advance_to_next_deadline(&self) -> bool {
+        self.shell.advance_to_next_deadline()
     }
 
     pub fn presentation(&self) -> &HeadlessPresentationDriver {
@@ -850,6 +863,7 @@ impl HeadlessApp {
             if start.elapsed() >= READY_HANG_GUARD {
                 return Err("Timed out waiting for headless app ready".into());
             }
+            self.controller.step_idle();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -866,6 +880,7 @@ impl HeadlessApp {
                     "Timed out waiting for UI present > {after_count} (stuck at {count})"
                 ));
             }
+            self.controller.step_idle();
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -906,7 +921,9 @@ impl HeadlessApp {
 
     fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
         self.controller.sync_shell();
-        crate::protocol::wait_owner_idle(&self.app, timeout, settled, timed_out)
+        crate::protocol::wait_owner_idle_stepping(&self.app, timeout, settled, timed_out, &|| {
+            self.controller.step_idle();
+        })
     }
 
     pub fn readback_main_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
