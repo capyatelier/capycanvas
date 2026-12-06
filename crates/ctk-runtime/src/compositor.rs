@@ -1871,6 +1871,45 @@ mod tests {
         fn flush(&self) {}
     }
 
+    struct ParentCommitFlushPlatform(Arc<crate::state::CanvasGeometryGate>);
+
+    impl CompositorPlatform for ParentCommitFlushPlatform {
+        fn create_main_surface(&self, _: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn create_popup_surface(&self, _: &wgpu::Instance, _: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn ack_main_configure(&self, _: u32, _: [u32; 2]) {}
+        fn request_main_frame_callback(&self) {}
+        fn request_main_presentation_feedback(&self, _: u64) -> bool {
+            false
+        }
+        fn set_popup_viewport(&self, _: PopupSlot, _: (f64, f64, f64, f64), _: (i32, i32)) {}
+        fn request_popup_presentation_feedback(&self, _: PopupSlot, _: u64) -> bool {
+            false
+        }
+        fn commit_main_only(&self) {}
+        fn flush(&self) {
+            self.0.commit_parent_only(|| {});
+        }
+    }
+
+    #[test]
+    fn default_present_hooks_never_reenter_the_parent_commit_held_by_the_present() {
+        let gate = Arc::new(crate::state::CanvasGeometryGate::default());
+        let platform = ParentCommitFlushPlatform(gate.clone());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let presented = gate.commit_frame(crate::state::CanvasEpoch::default(), || {
+                platform.flush_before_main_present();
+                platform.flush_main_commit();
+            });
+            let _ = done.send(presented);
+        });
+        assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
     fn sample_meta(newest_input_ns: u64, frame_end_ns: u64) -> PendingFrameMeta {
         PendingFrameMeta {
             frame_start_ns: frame_end_ns - 1_000_000,

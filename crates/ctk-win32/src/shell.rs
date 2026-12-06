@@ -610,8 +610,6 @@ impl CompositorPlatform for Win32CompositorPlatform {
 
     fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
 
-    fn flush_before_main_present(&self) {}
-
     fn request_main_frame_callback(&self) {
         self.vblank.request_frame_callback();
     }

@@ -1696,6 +1696,14 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         let _ = self.conn.flush();
     }
 
+    fn flush_before_main_present(&self) {
+        self.flush();
+    }
+
+    fn flush_main_commit(&self) {
+        self.flush();
+    }
+
     fn flush(&self) {
         let _ = self.conn.flush();
     }
