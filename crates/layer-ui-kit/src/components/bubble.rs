@@ -424,7 +424,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let thumb = square_at([0.0; 2], LAYER_THUMBNAIL * scale);
         let thumb_radii = Radii::uniform(LAYER_THUMBNAIL_RADIUS * scale);
         let tile = ctx.declare(thumb).shape(shape).radii(thumb_radii).fill(Color::WHITE.with_alpha(alpha))
-            .border(Border::new(Color::rgba(0.5, 0.5, 0.5, 0.28 * alpha), 1.0));
+            .border(Border::new(theme.palette.thumbnail_ring.with_alpha(theme.palette.thumbnail_ring.0[3] * alpha), 1.0));
         match textures.layer {
             Some(texture) => { tile.image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE.with_alpha(alpha)).finish(); }
             None => { tile.finish(); }
