@@ -20,7 +20,7 @@ struct NativeWindow {
     ready: ShellReady<Win32EmbeddedSurface>,
     shared: Arc<RuntimeCore>,
     ui: mpsc::Receiver<ShellUiMsg>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<Box<dyn ctk_runtime::platform::ShellJoin>>,
 }
 
 impl NativeWindow {
@@ -71,7 +71,7 @@ impl NativeWindow {
 impl Drop for NativeWindow {
     fn drop(&mut self) {
         self.ready.shell.send(ShellCmd::CloseWindow);
-        self.thread.take().unwrap().join().unwrap();
+        self.thread.take().unwrap().join();
     }
 }
 
