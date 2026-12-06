@@ -907,7 +907,7 @@ type Sequence = fn(&Path) -> Vec<PathBuf>;
 
 #[test]
 fn no_recorded_sequence_deletes_a_drawing_a_saved_list_may_name() {
-    let sequences: [(&str, Sequence); 16] = [
+    let sequences: [(&str, Sequence); 17] = [
         ("another window's and a shared drawing are closed or discarded", foreign_close_and_discard),
         ("handles retire, mark or replace the guard on listed drawings", handles_retire_mark_or_replace_the_guard),
         ("lists set aside at startup meet released collectors", set_aside_lists_then_released_restarts),
@@ -924,6 +924,7 @@ fn no_recorded_sequence_deletes_a_drawing_a_saved_list_may_name() {
         ("a capture under an orphan key in its own window", a_capture_under_an_orphan_key_in_its_own_window),
         ("a host key handed to a leased window's stores", a_host_key_binds_no_store_in_a_leased_window),
         ("complete drawings behind an unreadable list, then Discard", complete_stores_behind_a_corrupt_list_then_discard),
+        ("a list released Apple set aside inside the window it kept", rec_1_a_list_released_apple_set_aside_inside_the_window_it_kept),
     ];
     for (name, sequence) in sequences {
         let sessions = scratch("invariant");
@@ -1043,6 +1044,32 @@ fn a_host_key_binds_no_store_in_a_leased_window(sessions: &Path) -> Vec<PathBuf>
     assert!(window.stores().adopt(7, "foreign").is_err(), "adopt never takes a host key");
     assert!(window.stores().bindings().is_empty());
     protected
+}
+
+fn rec_1_a_list_released_apple_set_aside_inside_the_window_it_kept(sessions: &Path) -> Vec<PathBuf> {
+    let drawing = compat("1.1.0").join("drawing-a");
+    let list = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "kept".into() }], 1, false).unwrap();
+    place(sessions, SessionLayout::APPLE, "scene", &serde_json::to_vec(&list).unwrap(), &[("kept", &drawing), ("lost", &drawing)]);
+    let folder = SessionLayout::APPLE.stores_path(&sessions.join("packed"), "scene");
+    std::fs::write(folder.join("preserved-old"), b"{not json").unwrap();
+    opened(&folder.join("kept"));
+    torn(&folder.join("torn"));
+    let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(sessions, SessionLayout::APPLE).unwrap(), None).unwrap();
+    assert_eq!(window.key(), "scene");
+    let [set_aside] = &opening.set_aside[..] else { panic!("the released list is reported, not {:?}", opening.set_aside) };
+    assert_eq!(std::fs::read(&set_aside.path).unwrap(), b"{not json");
+    window.close("kept").unwrap();
+    assert!(folder.join("kept").join(".retired").exists(), "the window's own cleanup resumes");
+    drop(window);
+    let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(sessions, SessionLayout::APPLE).unwrap(), None).unwrap();
+    assert_eq!(offered(&window), ["lost"], "the drawing the old list named is offered");
+    let [set_aside] = &opening.set_aside[..] else { panic!("the released list is still reported") };
+    window.discard_set_aside(&set_aside.path).unwrap();
+    assert!(!set_aside.path.parent().unwrap().exists(), "Discard removes the list and the torn drawing");
+    let lost = SessionLayout::APPLE.stores_path(&sessions.join("packed"), window.key()).join("lost");
+    drop(window);
+    released_restart(sessions, SessionLayout::APPLE);
+    vec![lost]
 }
 
 fn a_capture_under_an_orphan_key_in_its_own_window(sessions: &Path) -> Vec<PathBuf> {
@@ -1175,4 +1202,13 @@ fn a_list_found_unreadable_while_publishing_offers_the_drawings_it_no_longer_nam
         drop((scan, lease, storage));
         std::fs::remove_dir_all(sessions).unwrap();
     }
+}
+
+#[test]
+fn rec_1_released_apple_offers_the_drawings_behind_a_list_it_set_aside_in_its_window() {
+    let sessions = scratch("rec-1");
+    for store in rec_1_a_list_released_apple_set_aside_inside_the_window_it_kept(&sessions) {
+        assert!(has_head(&store), "{} lost its drawing", store.display());
+    }
+    std::fs::remove_dir_all(sessions).unwrap();
 }

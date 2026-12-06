@@ -31,6 +31,8 @@ pub use preparation::PreparationWake;
 pub mod scene;
 pub mod delivery;
 pub mod export_presets;
+pub mod identity;
+pub use identity::StorageIdentity;
 pub use export_presets::ExportPresetStore;
 pub mod saved_settings;
 pub use saved_settings::SettingsStore;

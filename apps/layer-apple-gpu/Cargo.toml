@@ -5,6 +5,9 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+release-identity = []
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 content-input = { path = "../../crates/content-input" }
 layer-core = { path = "../../crates/layer-core" }

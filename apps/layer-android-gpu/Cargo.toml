@@ -5,6 +5,9 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+release-identity = []
+
 [lib]
 crate-type = ["cdylib", "rlib"]
 

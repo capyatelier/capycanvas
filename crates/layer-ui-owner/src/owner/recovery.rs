@@ -151,7 +151,7 @@ impl OwnerRuntime {
         stores.bindings().into_iter().find(|(bound, _)| *bound == id).map(|(_, store)| store.key().to_owned())
     }
 
-    fn recovery_live_keys(&self) -> Vec<String> {
+    pub(super) fn recovery_live_keys(&self) -> Vec<String> {
         self.drawing_tabs.order().iter().filter_map(|&id| self.recovery_key(id)).collect()
     }
 

@@ -202,6 +202,16 @@ impl<O: Send + Sync + 'static> NativeSessionStorage<O> {
         Ok(kept)
     }
 
+    fn take_released_set_aside(&self, window: &NativeWindow<O>, saved: Option<&SessionManifest>) -> Result<(), String> {
+        let outside = self.root.packed.parent().ok_or("Saved sessions have no folder")?;
+        let lists = std::fs::read_dir(&window.stores).map_err(|e| e.to_string())?.flatten().map(|entry| entry.path())
+            .filter(|path| path.is_file() && path.file_name().and_then(OsStr::to_str).is_some_and(|name| name.starts_with(SET_ASIDE) && !name.ends_with(".lock")))
+            .collect::<Vec<_>>();
+        for list in &lists { set_aside_window(&window.stores, list, outside, &named(saved))?; }
+        if !lists.is_empty() { self.rebuild_set_aside()?; }
+        Ok(())
+    }
+
     fn rebuild_set_aside(&self) -> Result<(), String> {
         let NativeRoot { packed, layout, .. } = &*self.root;
         if !layout.per_window {
@@ -388,7 +398,10 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         let window = self.owns(lease)?;
         if !listed_file(&window.manifest)? { return Ok(ClaimedManifest::Missing); }
         match SessionManifest::read(&window.manifest) {
-            Ok(saved) => Ok(saved.map_or(ClaimedManifest::Missing, ClaimedManifest::Ready)),
+            Ok(saved) => {
+                if self.root.layout.per_window { self.take_released_set_aside(window, saved.as_ref()).ok(); }
+                Ok(saved.map_or(ClaimedManifest::Missing, ClaimedManifest::Ready))
+            }
             Err(SessionReadError::Invalid(error)) => Ok(ClaimedManifest::SetAside { error, preserved: self.quarantine(window, &BTreeSet::new())? }),
             Err(error) => Err(format!("{}: {error}", window.manifest.display())),
         }

@@ -7117,4 +7117,61 @@ mod tests {
         drop(owner);
         let _ = std::fs::remove_dir_all(&directory);
     }
+
+    #[test]
+    fn rec_3_the_owner_reads_each_shipped_apps_released_settings_workspaces_and_recovery_copies() {
+        use layer_host::recovery::SessionLayout;
+        use layer_ui_kit::components::header::overlays::RecoveryOffer;
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let drawing = crates.join("layer-ui/tests/compat/1.1.0");
+        for release in ["1.0.15", "1.1.0"] {
+            let saved = crates.join("layer-workspace/tests/compat").join(release);
+            let settings = std::fs::read_to_string(saved.join("settings.json")).unwrap();
+            let editing: serde_json::Value = serde_json::from_slice(&std::fs::read(
+                crates.join("layer-workspace/tests/compat/expected").join(release).join("editing.json.expected.json")).unwrap()).unwrap();
+            for platform in [Platform::Gtk, Platform::Windows, Platform::Mac, Platform::Ios, Platform::Android] {
+                let directory = std::env::temp_dir().join(format!("capy-rec-3-{}", layer_core::PortableId::random()));
+                let roots = layer_host::StorageRoots::within(&directory);
+                for folder in [roots.config.clone(), roots.workspaces()] { std::fs::create_dir_all(folder).unwrap(); }
+                std::fs::write(roots.settings(), &settings).unwrap();
+                std::fs::copy(saved.join("workspaces.sqlite3"), roots.workspaces().join("workspaces.sqlite3")).unwrap();
+                let layout = SessionLayout::released(platform).unwrap();
+                let packed = roots.sessions().join("packed");
+                std::fs::create_dir_all(layout.stores_path(&packed, "released")).unwrap();
+                std::fs::copy(drawing.join("session.json"), layout.manifest_path(&packed, "released")).unwrap();
+                let store = layout.stores_path(&packed, "released").join("drawing-a");
+                for entry in walkdir(&drawing.join("drawing-a")) {
+                    let target = store.join(entry.strip_prefix(drawing.join("drawing-a")).unwrap());
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::copy(&entry, target).unwrap();
+                }
+                let mut owner = super::fixture::OwnerFixture::released(platform, roots.clone());
+                let mut prompts = Vec::new();
+                let offered = |prompts: &[Shown]| prompts.iter().flatten().any(|prompt| matches!(prompt.offer, RecoveryOffer::Drawing { .. }));
+                let ready = |owner: &super::fixture::OwnerFixture, prompts: &[Shown]| owner.runtime().workspaces.as_ref().is_some_and(|workspaces| workspaces.view.ready)
+                    && (owner.runtime().recovery_live_keys() == ["drawing-a"] || offered(prompts));
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while !ready(&owner, &prompts) && std::time::Instant::now() < deadline {
+                    pump(&mut owner, &mut prompts);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let context = format!("{release} {platform:?}");
+                assert!(ready(&owner, &prompts), "{context}: the workspace opens and the released recovery copy is found");
+                let runtime = owner.runtime();
+                let workspaces = runtime.workspaces.as_ref().unwrap();
+                assert!(workspaces.view.error.is_none() && !workspaces.manager.in_memory(), "{context}");
+                assert_eq!(serde_json::to_value(workspaces.manager.editing()).unwrap(), editing, "{context}: palettes, brushes and tools");
+                assert_eq!(serde_json::to_value(&runtime.session.state().settings).unwrap(),
+                    serde_json::to_value(layer_ui::Settings::restore_localized(&settings, runtime.session.localization())).unwrap(), "{context}: settings");
+                drop(owner);
+                let _ = std::fs::remove_dir_all(&directory);
+            }
+        }
+    }
+
+    fn walkdir(directory: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(directory).unwrap().flatten().flat_map(|entry| {
+            if entry.file_type().unwrap().is_dir() { walkdir(&entry.path()) } else { vec![entry.path()] }
+        }).collect()
+    }
 }

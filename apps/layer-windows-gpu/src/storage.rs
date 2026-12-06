@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-pub const DEFAULT_FOLDER: &str = "CapyCanvas-Gpu-Dev";
+pub const DEFAULT_FOLDER: &str = layer_host::StorageIdentity::WINDOWS.chosen(cfg!(feature = "release-identity"));
 
 pub fn latency_trace_enabled() -> bool {
     std::env::var("CAPY_LATENCY_TRACE").ok().is_some_and(|value| {

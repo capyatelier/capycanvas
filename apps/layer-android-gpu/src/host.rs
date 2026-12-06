@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const APP_ID: &str = "art.capycanvas.gpu";
+const APP_ID: &str = layer_host::StorageIdentity::ANDROID.chosen(cfg!(feature = "release-identity"));
 const INITIAL_LOGICAL_SIZE: [u32; 2] = [1280, 800];
 
 static RUNNING: AtomicBool = AtomicBool::new(false);

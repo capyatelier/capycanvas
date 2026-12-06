@@ -50,9 +50,13 @@ impl StorageGate {
     }
 }
 
-struct FixtureServices(Option<layer_host::StorageRoots>, Arc<StorageGate>);
+struct FixtureServices(Option<layer_host::StorageRoots>, Arc<StorageGate>, Option<layer_ui::Platform>);
 
 impl HostServices for FixtureServices {
+    fn platform(&self) -> layer_ui::Platform {
+        self.2.unwrap_or(layer_ui::Platform::Gtk)
+    }
+
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
         self.1.pass();
         Ok(self.0.clone())
@@ -63,7 +67,8 @@ impl HostServices for FixtureServices {
     }
 
     fn workspace_store(&self) -> Option<layer_workspace::HostStore> {
-        None
+        self.1.pass();
+        self.2.and(self.0.as_ref()).and_then(|roots| layer_workspace::HostStore::shared(&roots.workspaces()).ok())
     }
 
     fn settings_store(&self) -> Result<Option<layer_host::SettingsStore>, String> {
@@ -93,6 +98,14 @@ impl OwnerFixture {
     }
 
     pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>) -> Self {
+        Self::start(initial_logical, storage, languages, None)
+    }
+
+    pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
+        Self::start([1200, 800], Some(storage), Vec::new(), Some(platform))
+    }
+
+    fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>, platform: Option<layer_ui::Platform>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -111,7 +124,7 @@ impl OwnerFixture {
         let signals = Arc::new(OwnerSignals { waker: waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
         let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
-        let services = FixtureServices(storage, Arc::clone(&gate));
+        let services = FixtureServices(storage, Arc::clone(&gate), platform);
         let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
@@ -186,6 +199,10 @@ impl OwnerFixture {
             assert!(std::time::Instant::now() < deadline, "host requests never finished");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    pub(super) fn runtime(&self) -> &OwnerRuntime {
+        &self.body.app().rt
     }
 
     pub(super) fn host_error(&self) -> Option<String> {

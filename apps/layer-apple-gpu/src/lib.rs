@@ -14,7 +14,7 @@ mod host {
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
-    pub const APP_ID: &str = "art.capycanvas.ctkbringup";
+    pub const APP_ID: &str = layer_host::StorageIdentity::APPLE.chosen(cfg!(feature = "release-identity"));
     pub const DEFAULT_INITIAL_SIZE: [u32; 2] = [1280, 860];
 
     fn storage() -> Result<&'static StorageRoots, String> {
