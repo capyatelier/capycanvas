@@ -60,7 +60,7 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     let well = Rect::new(row.x + (row.width - width) * 0.5, row.y + (row.height - height) * 0.5, width, height);
     header_pill(out, theme, CapySurface::HeaderWorkspaces, well, Radii::uniform(height * 0.5), glass);
     let active_idx = switcher.choices.iter().position(|choice| choice.selected == Some(true));
-    let spec = WorkspaceSwitcherSpec { rect: well, compact: false, choices: &choices, active_idx, ready: true, fallback_title: &switcher.label, has_options: true };
+    let spec = WorkspaceSwitcherSpec { rect: well, compact: false, choices: &choices, active_idx, ready: true, fallback_title: &switcher.label, has_options: true, inherited_ink: Some(style.text_color) };
     paint_workspace_switcher(out, theme, &spec, |out, target, rect| {
         let (part, node) = match target {
             WorkspaceSwitcherTarget::Choice(index) => (PhoneMenuPart::SwitcherChoice(index), ctk::a11y::toggle_button(format!("phone-menu-switch-{index}"), choices[index].name.as_str(), rect, active_idx == Some(index), true)),

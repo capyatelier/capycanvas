@@ -333,7 +333,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let ready = content.workspace_ready;
                 paint_workspace_switcher(out, theme, &WorkspaceSwitcherSpec {
                     rect, compact: geom.compact.contains(&id), choices: sw,
-                    active_idx, ready, fallback_title: fallback.as_ref(), has_options: model.has_options,
+                    active_idx, ready, fallback_title: fallback.as_ref(), has_options: model.has_options, inherited_ink: None,
                 }, |out, target, pr| {
                     let idx = match target {
                         WorkspaceSwitcherTarget::Choice(idx) => idx,

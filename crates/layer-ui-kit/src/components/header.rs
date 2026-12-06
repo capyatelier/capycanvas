@@ -288,6 +288,7 @@ pub struct WorkspaceSwitcherSpec<'a> {
     pub ready: bool,
     pub fallback_title: &'a str,
     pub has_options: bool,
+    pub inherited_ink: Option<Color>,
 }
 
 pub fn paint_workspace_switcher<T, O>(
@@ -377,7 +378,7 @@ pub fn paint_workspace_switcher<T, O>(
             text_w,
             th,
         ))
-        .text(spec.choices[idx].name.as_str(), m.typography.label, style.text_color, TextAlign::Center)
+        .text(spec.choices[idx].name.as_str(), m.typography.label, spec.inherited_ink.filter(|_| !selected).unwrap_or(style.text_color), TextAlign::Center)
         .text_truncate(TextTruncate::Ellipsis)
         .max_lines(Some(1))
         .finish();
