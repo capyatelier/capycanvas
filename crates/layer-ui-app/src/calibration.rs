@@ -5,7 +5,7 @@ use layer_ui::{
     ContactPhase, CurveEditorAction, CurveEditorTarget, PressureCalibrationAction, PressureCalibrationView, TiltCalibrationAction, TiltCalibrationView,
     UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_contact};
+use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::form::{Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, FormRow, FormTarget};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
@@ -29,6 +29,7 @@ pub(crate) struct CalibrationHost {
     measured: Option<(bool, [f32; 2], [f32; 2])>,
     natural: std::cell::Cell<Option<f32>>,
     dragging: bool,
+    points: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -172,12 +173,21 @@ fn contact_phase(phase: PointerPhase) -> ContactPhase {
 fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
     let snap = ctx.state().snapshot.clone();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
+    let editor = &calibration.panel().editor;
+    let curve = |action| AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action });
     update.flat_map(|event| match event {
-        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), phase, point, rect, .. } => {
-            let controls = &calibration.panel().editor.controls;
-            let action = curve_contact(rect, controls.inset, controls.epoch, contact_phase(phase), point);
-            Update::intent(AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action }))
+        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), point, rect, secondary, double, .. } if secondary || double => {
+            let points = double.then_some(ctx.state().calibration.points);
+            Update::intent(curve(curve_remove(rect, editor.controls.inset, editor.controls.epoch, point, points)))
         }
+        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), phase, point, rect, .. } => {
+            if phase == PointerPhase::Down { ctx.state_mut().calibration.points = editor.points.len(); }
+            Update::intent(curve(curve_contact(rect, editor.controls.inset, editor.controls.epoch, contact_phase(phase), point)))
+        }
+        FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), key } => match curve_key(editor.controls.epoch, &key) {
+            Some(actions) => Update::intents(actions.map(curve)),
+            None => Update::consumed(),
+        },
         FormEvent::Escape(_) => Update::intent(AppIntent::from(calibration.action(PressureCalibrationAction::Cancel))),
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         _ => Update::consumed(),
@@ -225,9 +235,10 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
-    if ctk::dialog_key(key) == ctk::DialogKey::Swallow { return Update::ignored(); }
     let focused = ctx.focused();
-    let form = ctx.state_mut().calibration.form.key(focused, None, key);
+    let surface = (focused.is_some() && focused == OverlayPart::Form(part(CalibrationItem::Curve, FormTarget::Surface)).node()).then_some(item(CalibrationItem::Curve));
+    if surface.is_none() && ctk::dialog_key(key) == ctk::DialogKey::Swallow { return Update::ignored(); }
+    let form = ctx.state_mut().calibration.form.key(focused, surface, key);
     form_update(ctx, form)
 }
 

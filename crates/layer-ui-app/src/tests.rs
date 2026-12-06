@@ -12511,6 +12511,28 @@ fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_ap
     assert!(drag.iter().any(|a| matches!(a, UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action: CurveEditorAction::Contact { .. } })), "{drag:?}");
     for action in drag { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
+    let points = |snap: &UiSnapshot| snap.pressure_calibration.as_ref().as_ref().unwrap().editor.points.len();
+    let added = points(&snap);
+
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, node(C::Curve, T::Surface), None, 5_100_000);
+    let nudged: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_UP, "", 5_200_000).into_ui_actions().collect();
+    assert!(matches!(nudged.as_slice(), [UiAction::CurveEditor { action: CurveEditorAction::Key { pressed: true, .. }, .. },
+        UiAction::CurveEditor { action: CurveEditorAction::Key { pressed: false, .. }, .. }]), "arrow keys move the selected point: {nudged:?}");
+    for action in nudged { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_300_000);
+    let editor = &snap.pressure_calibration.as_ref().as_ref().unwrap().editor;
+    let inset = editor.controls.inset;
+    let point = editor.points.iter()
+        .map(|p| [plot.x0 as f32 + inset + p[0] * (plot.width() as f32 - inset * 2.0), plot.y0 as f32 + inset + (1.0 - p[1]) * (plot.height() as f32 - inset * 2.0)])
+        .min_by(|a, b| (a[0] - at[0]).hypot(a[1] - at[1] + 20.0).total_cmp(&(b[0] - at[0]).hypot(b[1] - at[1] + 20.0))).unwrap();
+    for (index, t) in [5_400_000, 5_500_000].into_iter().enumerate() {
+        let mut clicked: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, viewport, t).into_ui_actions().collect();
+        clicked.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1).into_ui_actions());
+        assert_eq!(clicked.iter().any(|a| matches!(a, UiAction::CurveEditor { action: CurveEditorAction::RemoveAt { .. }, .. })), index == 1, "{clicked:?}");
+        for action in clicked { session.dispatch(action).unwrap(); }
+        publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t + 2);
+    }
+    assert_eq!(points(&snap), added - 1, "a double click removes the point");
 
     click_dialog(&mut host, &mut session, node(C::Apply, T::Activate), &mut snap, 6_000_000);
     assert!(session.state().pressure_calibration.is_none());
