@@ -205,6 +205,7 @@ fn paint_tile_surface<T, O>(
     state: Interaction,
     drawer_source: Option<layer_ui::DrawerSource>,
 ) {
+    let state = if state.is_selected() { state.with(Interaction::HOVER | Interaction::PRESSED, false) } else { state };
     if let Some(source) = drawer_source {
         let fill = if state.is_selected() {
             ctk::ButtonCatalog::button_style(theme, CapyButton::Tile, ctx.tone, state).fill
@@ -1750,6 +1751,19 @@ mod tests {
 
     fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         capture_at_scale(size, 1.0, f)
+    }
+
+    #[test]
+    fn selected_tool_tiles_keep_the_selection_fill_under_hover_and_press_like_gtk() {
+        let theme = CapyTheme::default();
+        let rect = Rect::new(6., 48., 36., 36.);
+        let fill = |state| capture([100., 100.], |ctx| paint_tile_surface(ctx, &theme, rect, 18., state, None)).1.iter()
+            .find_map(|c| match c { DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None });
+        let selected = fill(Interaction::SELECTED);
+        assert_eq!(selected, Some(theme.palette.selection.0));
+        assert_eq!(fill(Interaction::SELECTED | Interaction::HOVER), selected);
+        assert_eq!(fill(Interaction::SELECTED | Interaction::HOVER | Interaction::PRESSED), selected);
+        assert!(fill(Interaction::HOVER) != fill(Interaction::NONE) && fill(Interaction::HOVER) != fill(Interaction::HOVER | Interaction::PRESSED));
     }
 
     #[test]
