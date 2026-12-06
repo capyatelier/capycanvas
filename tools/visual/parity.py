@@ -333,6 +333,12 @@ for spec in (
     journey_state("chrome", "ctx-group-grip", "layers-grip", "context", verify="popup:", cleanup="escape", cursor="default", popup=True),
     journey_state("chrome", "ctx-color-wheel", "color-wheel", "context", setup="click:tab:Color", verify="popup:", cleanup="escape", cursor="default", popup=True),
     journey_state("chrome", "canvas-bar-more-menu", "button:More", "menu", setup="click:tool-lasso|key:select-all", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("phone", "phone-rest", "button:Main Menu", "view", cursor="none"),
+    journey_state("phone", "phone-hover-tool", "button:Eraser", "hover"),
+    journey_state("phone", "phone-capy-menu", "button:Main Menu", "menu", cleanup="escape"),
+    journey_state("phone", "phone-tool-drawer", "button:Tool panel", "click", cleanup="escape"),
+    journey_state("phone", "phone-layers-drawer", "button:Layers panel", "click", cleanup="escape"),
+    journey_state("phone", "phone-press-tool", "button:Eraser", "press"),
 ):
     STATE_SPECS[spec.name] = spec
 
@@ -351,7 +357,7 @@ for slug, tab, marker in (
     STATE_SPECS[spec.name] = spec
 
 STATE_GROUPS = {"layers": tuple(DEFAULT_STATES) + ("hovered-layer-row", "pressed-layer-row")}
-for group in ("p3", "p4", "p5", "p6", "dialogs", "forms", "chrome"):
+for group in ("p3", "p4", "p5", "p6", "dialogs", "forms", "chrome", "phone"):
     STATE_GROUPS[group] = tuple(spec.name for spec in STATE_SPECS.values() if spec.group == group)
 
 

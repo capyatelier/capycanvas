@@ -724,14 +724,14 @@ fn native_parity_capture() {
         if let Ok(Some(status)) = child.try_wait() {
             panic!("layer-linux exited early before exposing Layers blend selector: {status}");
         }
-        if query_a11y(&a11y_helper, &bus_addr, pid, "layer-blend", "1.0").is_some() {
+        if ["layer-blend", "button:Main Menu"].iter().any(|kind| query_a11y(&a11y_helper, &bus_addr, pid, kind, "1.0").is_some()) {
             break;
         }
         std::thread::sleep(Duration::from_millis(200));
     }
     assert!(
-        query_a11y(&a11y_helper, &bus_addr, pid, "layer-blend", "2.0").is_some(),
-        "GTK workspace did not expose Layers blend selector within 60s"
+        ["layer-blend", "button:Main Menu"].iter().any(|kind| query_a11y(&a11y_helper, &bus_addr, pid, kind, "2.0").is_some()),
+        "GTK workspace did not expose Layers blend selector or the phone bars within 60s"
     );
     input.perform(json!([{"wait_ms": 200}]));
 

@@ -364,19 +364,20 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
 
     InputDriver::ready(&input);
     InputDriver::perform(&mut input, &[DriverInput::WaitMs { ms: 200 }]);
+    let phone = app.shared.model.snapshot.load_full().as_ref().as_ref().is_some_and(|snapshot| snapshot.phone_bar.is_some());
 
     if fixture != "none" && !fixture.is_empty() {
         app.open_photo(PathBuf::from(&fixture))
             .expect("open fixture photo");
         wait_owner_quiet(&app, Duration::from_secs(60), Duration::from_millis(150))
             .expect("wait photo quiet");
-        if resize.is_none() { let _ = app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }); }
+        if resize.is_none() && !phone { let _ = app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }); }
         quiet(&app);
         let _ = app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas });
         quiet(&app);
     }
 
-    if resize.is_none() { let _ = app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }); }
+    if resize.is_none() && !phone { let _ = app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }); }
     quiet(&app);
     let brush_preset = app
         .query_owner()
@@ -384,7 +385,7 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
         .map_or_else(|| "unknown".to_string(), |q| brush_preset_label(q.active_brush_preset));
 
     let matrix = std::env::var("CAPY_PARITY_STATES").is_ok_and(|raw| raw.split(',').any(drawing_state));
-    if !matrix { assert!(show_panel(&app, Panel::Layers), "Layers panel not visible"); }
+    if !matrix && !phone { assert!(show_panel(&app, Panel::Layers), "Layers panel not visible"); }
     let scale = std::env::var("CAPY_PARITY_SCALE").map_or(1.0, |s| s.parse().expect("expected monitor scale"));
     let ctx = CaptureContext {
         size,

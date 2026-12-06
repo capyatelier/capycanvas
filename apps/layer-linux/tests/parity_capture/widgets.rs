@@ -38,7 +38,24 @@ pub(super) fn capture(details: bool) -> Option<Value> {
     for drawer in walk.drawers {
         drawer.publish(&mut inventory);
     }
+    if inventory["workspace_id"].is_null() {
+        inventory["workspace_id"] = json!(active_workspace_switch(window.upcast_ref()));
+    }
     Some(inventory)
+}
+
+fn active_workspace_switch(widget: &gtk::Widget) -> Option<String> {
+    if let Some(suffix) = widget.widget_name().strip_prefix("workspace-switch-")
+        && widget.downcast_ref::<gtk::ToggleButton>().is_some_and(gtk::ToggleButton::is_active)
+    {
+        return Some(format!("builtin:workspace:{suffix}"));
+    }
+    let mut child = widget.first_child();
+    while let Some(node) = child {
+        if let Some(id) = active_workspace_switch(&node) { return Some(id); }
+        child = node.next_sibling();
+    }
+    None
 }
 
 fn painted_bounds(widget: &gtk::Widget) -> Option<gtk::graphene::Rect> {
