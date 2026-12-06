@@ -228,14 +228,14 @@ mod clock_tests {
     fn frame_rate_counts_canvas_presents_not_display_targets() {
         let clock = FrameClock::default();
         let (second, period) = (1_000_000_000, 8_333_333);
-        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::SharedDemandRefresh));
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::SharedDemandRefresh, InkPresentation::FrontBuffer));
         for input in 1..=240 {
             let now = second + input * second / 240;
             if input % 60 == 0 { clock.observe_target(now + 2 * period, now + period, period); }
             clock.submitted(now);
         }
         assert_eq!(clock.frame_rate(2 * second), Some(FrameRate { fps: 240., source: FrameRateSource::Submitted }));
-        clock.set_present_timing(PresentTiming::for_present_mode(wgpu::PresentMode::Fifo));
+        clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::Retained));
         for vblank in 1..=120 {
             let now = 2 * second + vblank * period;
             clock.observe_target(now + 2 * period, now + period, period);
