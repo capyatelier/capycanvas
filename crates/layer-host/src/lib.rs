@@ -34,6 +34,8 @@ pub mod export_presets;
 pub use export_presets::ExportPresetStore;
 pub mod saved_settings;
 pub use saved_settings::SettingsStore;
+#[cfg(not(target_arch="wasm32"))]
+pub mod session_recovery;
 pub mod session_stores;
 pub mod storage;
 #[cfg(not(target_arch="wasm32"))]

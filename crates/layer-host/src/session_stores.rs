@@ -99,7 +99,24 @@ struct Drawing {
 }
 struct State {drawings:BTreeMap<String,Drawing>,aliases:BTreeMap<u64,String>,next_compaction:u64}
 struct Inner {
-    assets:layer_ui::AssetStore,resolver:std::sync::OnceLock<layer_ui::AssetResolver>,root:PathBuf,opener:Arc<dyn StoreOpener>,clock:fn()->u64,activity:CompactionActivity,state:Mutex<State>,execute:StoreExecutor,wake:Mutex<Arc<dyn Fn()+Send+Sync>>,pressure:Mutex<Option<(layer_ui::StoragePressure,u64)>>,trims:Mutex<TrimRequests>,
+    assets:layer_ui::AssetStore,resolver:std::sync::OnceLock<layer_ui::AssetResolver>,root:PathBuf,opener:Arc<LeasedOpener>,clock:fn()->u64,activity:CompactionActivity,state:Mutex<State>,execute:StoreExecutor,wake:Mutex<Arc<dyn Fn()+Send+Sync>>,pressure:Mutex<Option<(layer_ui::StoragePressure,u64)>>,trims:Mutex<TrimRequests>,
+}
+pub trait WindowLease:Send+Sync {
+    fn admit_retirement(&self,drawing:&str)->Result<Box<dyn Send>,String>;
+}
+struct LeasedOpener {opener:Arc<dyn StoreOpener>,lease:std::sync::OnceLock<Arc<dyn WindowLease>>}
+impl StoreOpener for LeasedOpener {
+    fn storage_facts<'a>(&'a self,path:&'a std::path::Path)->layer_core::package::store_io::FileFuture<'a,layer_core::package::storage_budget::StorageFacts> {self.opener.storage_facts(path)}
+    fn open<'a>(&'a self,path:&'a std::path::Path,retirement:bool)->layer_core::package::store_io::FileFuture<'a,Option<layer_core::package::session_store::SessionStore>> {
+        Box::pin(async move {
+            let mut store=self.opener.open(path,retirement).await?;
+            if let (Some(store),Some(lease))=(store.as_mut(),self.lease.get()) {
+                let (lease,drawing)=(lease.clone(),path.file_name().and_then(|name|name.to_str()).ok_or("Invalid drawing store path")?.to_owned());
+                store.guard_retirement(Arc::new(move||lease.admit_retirement(&drawing)));
+            }
+            Ok(store)
+        })
+    }
 }
 #[derive(Clone)]
 pub struct SessionStores(Arc<Inner>);
@@ -111,9 +128,12 @@ impl SessionStores {
         Self::with_opener(root,Arc::new(layer_core::package::session_store::NativeStoreOpener),execute,wake,native_now_ms,CompactionActivity::default())
     }
     pub fn with_opener(root:PathBuf,opener:Arc<dyn StoreOpener>,execute:StoreExecutor,wake:Arc<dyn Fn()+Send+Sync>,clock:fn()->u64,activity:CompactionActivity)->Self {
-        let stores=Self(Arc::new(Inner {assets:Default::default(),resolver:Default::default(),root,opener,clock,activity,state:Mutex::new(State {drawings:BTreeMap::new(),aliases:BTreeMap::new(),next_compaction:0}),execute,wake:Mutex::new(wake),pressure:Mutex::new(None),trims:Mutex::new(TrimRequests::default())}));
+        let stores=Self(Arc::new(Inner {assets:Default::default(),resolver:Default::default(),root,opener:Arc::new(LeasedOpener {opener,lease:Default::default()}),clock,activity,state:Mutex::new(State {drawings:BTreeMap::new(),aliases:BTreeMap::new(),next_compaction:0}),execute,wake:Mutex::new(wake),pressure:Mutex::new(None),trims:Mutex::new(TrimRequests::default())}));
         stores.0.resolver.set(stores.create_asset_resolver()).unwrap_or_else(|_|unreachable!());
         stores.0.assets.attach(stores.asset_resolver()).expect("new store registration");stores
+    }
+    pub fn holding(self,lease:Arc<dyn WindowLease>)->Result<Self,String> {
+        self.0.opener.lease.set(lease).map_err(|_|"Drawing storage already holds a window lease")?;Ok(self)
     }
     pub fn set_wake(&self,wake:Arc<dyn Fn()+Send+Sync>) {*self.0.wake.lock().unwrap()=wake;}
     fn wake(&self) {let wake=self.0.wake.lock().unwrap().clone();wake();}
@@ -271,6 +291,7 @@ impl SessionStores {
     pub fn retire_bound(&self,binding:&DrawingStore)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Retire)}
     pub fn adopt_binding(&self,id:u64,binding:DrawingStore)->Result<(),String> {
         if binding.path().parent()!=Some(self.0.root.as_path()) {return Err("Drawing store belongs to another session root".into());}
+        if self.0.opener.lease.get().is_some() && !std::ptr::addr_eq(Arc::as_ptr(binding.opener()),Arc::as_ptr(&self.0.opener)) {return Err("Drawing store was opened outside this window's session".into());}
         let mut state=self.0.state.lock().unwrap();let key=binding.key().to_owned();
         if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
         state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));

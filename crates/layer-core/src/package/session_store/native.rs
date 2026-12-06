@@ -82,78 +82,137 @@ pub(super) fn relocate_session<Owner>(source: &Path, destination: &Path, _owner:
     sync_directory(target)?;
     sync_directory(parent)
 }
-pub fn import_session_directories(root: &Path, manifest: &str, lock: &str) -> Result<PathBuf, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum SessionImportError { Busy, Failed(String) }
+impl From<String> for SessionImportError {
+    fn from(error: String) -> Self { Self::Failed(error) }
+}
+impl From<&str> for SessionImportError {
+    fn from(error: &str) -> Self { Self::Failed(error.into()) }
+}
+impl std::fmt::Display for SessionImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self { Self::Busy => f.write_str("Session cleanup is already running"), Self::Failed(error) => f.write_str(error) }
+    }
+}
+impl From<SessionImportError> for String {
+    fn from(error: SessionImportError) -> Self { error.to_string() }
+}
+pub type SkippedSessions = Vec<(PathBuf, String)>;
+fn first_skipped((packed, skipped): (PathBuf, SkippedSessions)) -> Result<PathBuf, SessionImportError> {
+    match skipped.into_iter().next() {
+        Some((source, error)) => Err(SessionImportError::Failed(format!("{}: {error}", source.display()))),
+        None => Ok(packed),
+    }
+}
+pub fn import_session_directories(root: &Path, manifest: &str, lock: &str) -> Result<PathBuf, SessionImportError> {
     import_session_directories_with_owner(root, manifest, lock, OwnerLock::claim)
 }
-pub fn import_session_directories_with_owner<Owner>(root: &Path, manifest: &str, lock: &str, claim: impl FnMut(&Path) -> Result<Option<Owner>, String>) -> Result<PathBuf, String> {
-    import_with_owner_using(root, manifest, lock, claim, |_| Ok(()))
+pub fn import_session_directories_with_owner<Owner>(root: &Path, manifest: &str, lock: &str, claim: impl FnMut(&Path) -> Result<Option<Owner>, String>) -> Result<PathBuf, SessionImportError> {
+    first_skipped(import_with_owner_using(root, manifest, lock, claim, false, |_| Ok(()))?)
+}
+pub fn import_session_directories_waiting<Owner>(root: &Path, manifest: &str, lock: &str, claim: impl FnMut(&Path) -> Result<Option<Owner>, String>) -> Result<(PathBuf, SkippedSessions), String> {
+    import_with_owner_using(root, manifest, lock, claim, true, |_| Ok(())).map_err(String::from)
 }
 #[cfg(test)]
 pub(super) fn import_sessions_using(root: &Path, manifest: &str, lock: &str, boundary: impl FnMut(&str) -> Result<(), String>) -> Result<PathBuf, String> {
-    import_with_owner_using(root, manifest, lock, OwnerLock::claim, boundary)
+    first_skipped(import_with_owner_using(root, manifest, lock, OwnerLock::claim, false, boundary)?).map_err(String::from)
 }
-pub(super) fn import_with_owner_using<Owner>(root: &Path, manifest: &str, lock: &str, mut claim: impl FnMut(&Path) -> Result<Option<Owner>, String>, mut boundary: impl FnMut(&str) -> Result<(), String>) -> Result<PathBuf, String> {
+enum Move { Window(String), Interrupted(String) }
+impl From<String> for Move {
+    fn from(error: String) -> Self { Self::Window(error) }
+}
+impl From<&str> for Move {
+    fn from(error: &str) -> Self { Self::Window(error.into()) }
+}
+fn cleanup_gate(path: &Path, wait: bool) -> Result<OwnerLock, SessionImportError> {
+    loop {
+        if let Some(gate) = OwnerLock::claim(path)? { return Ok(gate); }
+        if !wait { return Err(SessionImportError::Busy); }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+pub(super) fn import_with_owner_using<Owner>(root: &Path, manifest: &str, lock: &str, mut claim: impl FnMut(&Path) -> Result<Option<Owner>, String>, wait: bool, mut boundary: impl FnMut(&str) -> Result<(), String>) -> Result<(PathBuf, SkippedSessions), SessionImportError> {
     if !matches!((manifest, lock), ("session.json", "owner.lock") | ("window.json", ".lock") | (".json", ".lock")) {
         return Err("Invalid native session layout".into());
     }
     let packed = packed_sessions(root)?;
     if manifest == ".json" {
-        let Some(_source_gate) = OwnerLock::claim(&root.join(".gc.lock"))? else { return Err("Session cleanup is already running".into()); };
-        let Some(_packed_gate) = OwnerLock::claim(&packed.join(".gc.lock"))? else { return Err("Session cleanup is already running".into()); };
-        relocate_flat_sessions(root, &packed, &mut boundary)?;
-        return Ok(packed);
+        let _source_gate = cleanup_gate(&root.join(".gc.lock"), wait)?;
+        let _packed_gate = cleanup_gate(&packed.join(".gc.lock"), wait)?;
+        let skipped = relocate_flat_sessions(root, &packed, &mut boundary)?;
+        return Ok((packed, skipped));
     }
+    let mut skipped = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let source = entry.path();
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir()
-            || !metadata_optional(&source.join(manifest))?.is_some_and(|metadata| metadata.is_file()) { continue; }
-        let Some(owner) = claim(&source.join(lock))? else { continue; };
-        relocate_session(&source, &unused(packed.join(entry.file_name()), "")?, owner)?;
+        let source = entry.map_err(|e| e.to_string())?.path();
+        let mut relocate = || -> Result<(), String> {
+            if !metadata_optional(&source)?.is_some_and(|metadata| metadata.is_dir())
+                || !metadata_optional(&source.join(manifest))?.is_some_and(|metadata| metadata.is_file()) { return Ok(()); }
+            let Some(owner) = claim(&source.join(lock))? else { return Ok(()); };
+            relocate_session(&source, &unused(packed.join(source.file_name().ok_or("Invalid session source directory")?), "")?, owner)
+        };
+        if let Err(error) = relocate() { skipped.push((source, error)); }
     }
-    Ok(packed)
+    Ok((packed, skipped))
 }
-pub(super) fn relocate_flat_sessions(root: &Path, packed: &Path, boundary: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+pub(super) fn relocate_flat_sessions(root: &Path, packed: &Path, boundary: &mut impl FnMut(&str) -> Result<(), String>) -> Result<SkippedSessions, String> {
+    let mut skipped = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?; let source = entry.path();
-        if source.extension().is_none_or(|extension| extension != "json") || !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
-        let Some(_owner) = OwnerLock::claim(&source.with_extension("lock"))? else { continue; };
-        let destination = unused(packed.join(entry.file_name()), ".json")?;
-        let value = super::super::parse_json(&read_bounded(&source, 1024 * 1024)?, 1024 * 1024).unwrap_or_default();
-        let drawings = value["drawings"].as_array().filter(|drawings| drawings.len() <= 1024).cloned().unwrap_or_default();
-        let mut keys = BTreeSet::new(); let mut moves = Vec::new(); let mut kept = Vec::new(); let mut owners = Vec::new(); let mut busy = false;
-        for key in drawings.iter().filter_map(|drawing| drawing["key"].as_str()).filter(|key| check_store_key(key).is_ok()) {
-            if !keys.insert(key) { continue; }
-            let from = root.join(key); let to = packed.join(key);
-            let original = metadata_optional(&from)?; let moved = metadata_optional(&to)?;
-            if original.as_ref().is_some_and(|metadata| !metadata.is_dir()) || moved.as_ref().is_some_and(|metadata| !metadata.is_dir()) { continue; }
-            if original.is_some() && moved.is_some() && metadata_optional(&from.join("head.json"))?.is_some() { kept.push(from.clone()); }
-            for path in [original.as_ref().map(|_| &from), moved.as_ref().map(|_| &to)].into_iter().flatten() {
-                let Some(owner) = OwnerLock::claim(&path.join(".lock"))? else { busy = true; break; };
-                owners.push(owner);
-            }
-            if busy { break; }
-            if original.is_some() && moved.is_none() { moves.push((from, to)); }
+        let source = entry.map_err(|e| e.to_string())?.path();
+        match relocate_flat_window(root, packed, &source, boundary) {
+            Ok(()) => {}
+            Err(Move::Window(error)) => skipped.push((source, error)),
+            Err(Move::Interrupted(error)) => return Err(error),
         }
-        if busy { continue; }
-        #[cfg(windows)] drop(owners);
-        for from in kept { preserve(&from)?; }
-        for (from, to) in moves { relocate_session(&from, &to, ())?; boundary("store")?; }
-        relocate_entry(&source, &destination)?; boundary("manifest")?;
-        relocate_entry(&source.with_extension("lock"), &destination.with_extension("lock"))?; boundary("lock")?;
     }
     for entry in fs::read_dir(packed).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?; let destination = entry.path();
-        if destination.extension().is_none_or(|extension| extension != "json") || !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
-        let source = root.join(entry.file_name()); let lock = source.with_extension("lock");
-        if metadata_optional(&source)?.is_some() || metadata_optional(&lock)?.is_none() { continue; }
-        let Some(_owner) = OwnerLock::claim(&lock)? else { continue; };
-        let target = destination.with_extension("lock");
-        let _target = if metadata_optional(&target)?.is_some() { OwnerLock::claim(&target)? } else { None };
-        if metadata_optional(&target)?.is_some() && _target.is_none() { continue; }
-        relocate_entry(&lock, &target)?; boundary("lock")?;
+        let destination = entry.map_err(|e| e.to_string())?.path();
+        match relocate_flat_lock(root, &destination, boundary) {
+            Ok(()) => {}
+            Err(Move::Window(error)) => skipped.push((destination, error)),
+            Err(Move::Interrupted(error)) => return Err(error),
+        }
     }
-    Ok(())
+    Ok(skipped)
+}
+fn relocate_flat_window(root: &Path, packed: &Path, source: &Path, boundary: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), Move> {
+    if source.extension().is_none_or(|extension| extension != "json") || !metadata_optional(source)?.is_some_and(|metadata| metadata.is_file()) { return Ok(()); }
+    let Some(_owner) = OwnerLock::claim(&source.with_extension("lock"))? else { return Ok(()); };
+    let destination = unused(packed.join(source.file_name().ok_or("Invalid session source")?), ".json")?;
+    let value = super::super::parse_json(&read_bounded(source, 1024 * 1024)?, 1024 * 1024).unwrap_or_default();
+    let drawings = value["drawings"].as_array().filter(|drawings| drawings.len() <= 1024).cloned().unwrap_or_default();
+    let mut keys = BTreeSet::new(); let mut moves = Vec::new(); let mut kept = Vec::new(); let mut owners = Vec::new(); let mut busy = false;
+    for key in drawings.iter().filter_map(|drawing| drawing["key"].as_str()).filter(|key| check_store_key(key).is_ok()) {
+        if !keys.insert(key) { continue; }
+        let from = root.join(key); let to = packed.join(key);
+        let original = metadata_optional(&from)?; let moved = metadata_optional(&to)?;
+        if original.as_ref().is_some_and(|metadata| !metadata.is_dir()) || moved.as_ref().is_some_and(|metadata| !metadata.is_dir()) { continue; }
+        if original.is_some() && moved.is_some() && metadata_optional(&from.join("head.json"))?.is_some() { kept.push(from.clone()); }
+        for path in [original.as_ref().map(|_| &from), moved.as_ref().map(|_| &to)].into_iter().flatten() {
+            let Some(owner) = OwnerLock::claim(&path.join(".lock"))? else { busy = true; break; };
+            owners.push(owner);
+        }
+        if busy { break; }
+        if original.is_some() && moved.is_none() { moves.push((from, to)); }
+    }
+    if busy { return Ok(()); }
+    #[cfg(windows)] drop(owners);
+    for from in kept { preserve(&from)?; }
+    for (from, to) in moves { relocate_session(&from, &to, ())?; boundary("store").map_err(Move::Interrupted)?; }
+    relocate_entry(source, &destination)?; boundary("manifest").map_err(Move::Interrupted)?;
+    relocate_entry(&source.with_extension("lock"), &destination.with_extension("lock"))?; boundary("lock").map_err(Move::Interrupted)
+}
+fn relocate_flat_lock(root: &Path, destination: &Path, boundary: &mut impl FnMut(&str) -> Result<(), String>) -> Result<(), Move> {
+    if destination.extension().is_none_or(|extension| extension != "json") || !metadata_optional(destination)?.is_some_and(|metadata| metadata.is_file()) { return Ok(()); }
+    let source = root.join(destination.file_name().ok_or("Invalid session destination")?); let lock = source.with_extension("lock");
+    if metadata_optional(&source)?.is_some() || metadata_optional(&lock)?.is_none() { return Ok(()); }
+    let Some(_owner) = OwnerLock::claim(&lock)? else { return Ok(()); };
+    let target = destination.with_extension("lock");
+    let _target = if metadata_optional(&target)?.is_some() { OwnerLock::claim(&target)? } else { None };
+    if metadata_optional(&target)?.is_some() && _target.is_none() { return Ok(()); }
+    relocate_entry(&lock, &target)?;
+    boundary("lock").map_err(Move::Interrupted)
 }
 fn unused(path: PathBuf, extension: &str) -> Result<PathBuf, String> {
     if metadata_optional(&path)?.is_none() { return Ok(path); }

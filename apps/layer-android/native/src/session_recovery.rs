@@ -166,7 +166,7 @@ pub extern "system" fn Java_art_capycanvas_Native_sessionImport(mut env: JNIEnv,
         });
         let release = failure.borrow_mut().take();
         if let Some(error) = release { return Err(error); }
-        result.map(|path| path.to_string_lossy().into_owned())
+        result.map(|path| path.to_string_lossy().into_owned()).map_err(String::from)
     })();
     crate::android::string(&mut env, result)
     })

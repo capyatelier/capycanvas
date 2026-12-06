@@ -241,6 +241,7 @@ impl DrawingStore {
     }
     pub fn key(&self)->&str {&self.0.key}
     pub fn path(&self)->&Path {&self.0.path}
+    pub fn opener(&self)->&Arc<dyn StoreOpener> {&self.0.opener}
     pub async fn with_store<T>(&self,work:impl AsyncFnOnce(&mut SessionStore)->Result<T,String>)->Result<T,String> {
         let mut writer=WriterLease::take(&self.0.writer).await?;
         if writer.store.is_none() {
@@ -291,7 +292,9 @@ pub struct SessionStore {
     compaction_refusal:Option<super::storage_budget::StorageRefusal>,
     compaction_fallback:Option<Head>,
     storage_scope:Option<String>,
+    retirement:Option<RetirementGuard>,
 }
+pub type RetirementGuard=Arc<dyn Fn()->Result<Box<dyn Send>,String>+Send+Sync>;
 #[derive(Clone,Default)]
 struct GenerationRoots {resources:BTreeSet<PortableId>,packs:BTreeSet<PortableId>,identities:BTreeSet<PortableId>}
 struct StoreRoots {
@@ -326,7 +329,7 @@ fn claim_store_with(path:&Path,claim:impl FnOnce()->Result<Option<TransportClaim
 impl SessionStore {
     fn for_retirement(path:PathBuf,owner:Arc<StoreOwner>,writer:Arc<()>)->Self {
         Self {path,_owner:owner,_writer:writer,head:None,sequence:0,loaded:None,index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,
-            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None}
+            programs:BTreeMap::new(),reads:ReadCache::process(),generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None,retirement:None}
     }
     pub async fn retirement_transport(path:PathBuf,transport:Arc<dyn super::store_io::FileTransport>,lease:Arc<dyn Send+Sync>)->Result<Option<Self>,String> {
         let (owner,writer)=claim_store_with(&path,||Ok(Some((transport,lease))))?.ok_or("Recovery drawing is already open")?;
@@ -358,7 +361,7 @@ impl SessionStore {
             None=>(io::read_optional(&*owner.io,"head.json",1024).await?.map(|bytes|parse_head(&bytes)).transpose()?,0),
         };
         let mut store=Self {path,_owner:owner,_writer:writer,head,sequence,loaded:None,
-            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None};
+            index:BTreeMap::new(),by_owner:BTreeMap::new(),append:None,programs:BTreeMap::new(),reads,generation_roots:BTreeMap::new(),published_capture:None,compaction:None,compaction_refusal:None,compaction_fallback:None,storage_scope:None,retirement:None};
         if let Ok(facts)=store._owner.io.storage_facts().await {
             store.storage_scope=Some(facts.scope.clone());super::storage_budget::StorageBudget::process().publish(facts);
         }
@@ -740,7 +743,9 @@ impl SessionStore {
         resources.verify_pending().await?;Ok(session)
     }
 
+    pub fn guard_retirement(&mut self,guard:RetirementGuard) {self.retirement=Some(guard);}
     pub async fn retire(&mut self)->Result<(),String> {
+        let _admitted=self.retirement.as_ref().map(|guard|guard()).transpose()?;
         self.validate_layout().await?;
         if !io::marker(&*self._owner.io,".retired").await? {io::create(&*self._owner.io,".retired",b"",&AtomicBool::new(false)).await?;}
         for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}

@@ -103,7 +103,7 @@ fn reply(reply: Result<StoreReply, String>) -> Result<StoreResult, String> { rep
 fn start(root: &Path, layout: Layout) -> Start {
     let mut start = Start::default();
     let (manifest_name, lock_name) = layout.names();
-    let packed = match import_session_directories(root, manifest_name, lock_name) { Ok(packed) => packed, Err(error) => { start.errors.push(error); return start; } };
+    let packed = match import_session_directories(root, manifest_name, lock_name) { Ok(packed) => packed, Err(error) => { start.errors.push(error.into()); return start; } };
     for (path, lock, directory) in layout.windows(&packed) {
         let Some(_lease) = OwnerLock::claim(&lock).unwrap() else { continue };
         let saved = match SessionManifest::read_claimed(&path) {
