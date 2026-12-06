@@ -29,5 +29,5 @@ pub use owner_state::{
 #[cfg(test)]
 pub(crate) fn test_job_lane() -> ctk_runtime::platform::JobLane {
     use ctk_runtime::platform::LoopHost;
-    ctk_runtime::platform::ThreadLoopHost.job_lane("capy-pixels").unwrap()
+    ctk_runtime::platform::ThreadLoopHost::default().job_lane("capy-pixels").unwrap()
 }

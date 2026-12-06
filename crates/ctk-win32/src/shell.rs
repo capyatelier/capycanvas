@@ -14,8 +14,8 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
-    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
+    AccessibilityFactory, CompositorPlatform, LoopHost, LoopWaker, PopupAck, RuntimePlatform,
+    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
@@ -449,16 +449,12 @@ impl Win32RuntimePlatform {
 }
 
 impl RuntimePlatform<Win32EmbeddedSurface> for Win32RuntimePlatform {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(Win32Clock)
-    }
-
     fn thread_cpu_ms(&self) -> f64 {
         thread_cpu_ms()
     }
 
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        Ok(Arc::new(WaitableTimerLoopWaker::new()?))
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        Arc::new(ThreadLoopHost::new(Arc::new(Win32Clock), Arc::new(|| Ok(Arc::new(WaitableTimerLoopWaker::new()?) as Arc<dyn LoopWaker>))))
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {

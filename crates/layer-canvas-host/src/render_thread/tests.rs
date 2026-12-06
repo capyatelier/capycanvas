@@ -77,7 +77,7 @@ fn diagnostics_retains_the_last_published_timings_while_the_worker_replaces_them
 }
 
 pub(super) fn test_waker() -> Arc<dyn LoopWaker> {
-    ctk_loop::ThreadLoopHost.waker(Arc::new(crate::platform::test_now_ns as fn() -> u64))
+    Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::test_now_ns as fn() -> u64)))
 }
 fn channels(color: layer_core::color::DocumentColor) -> (RenderWorker, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
     RenderWorker::channels(CanvasPlatform::test(), color, Arc::new(NoopWake), test_waker())
@@ -151,7 +151,7 @@ fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() 
     assert_eq!(FrameDemand::Wait.sooner(FrameDemand::Wait), FrameDemand::Wait);
     assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
     assert_eq!(FrameDemand::WaitUntil(soon).sooner(FrameDemand::Work), FrameDemand::Work);
-    let wait = WorkerWait::new(crate::platform::test_now_ns);
+    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
     let report = FrameReport::default();
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<u8, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
@@ -1802,7 +1802,7 @@ fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
     worker.report.settled.store(true, Ordering::Release);
     worker.send(Command::Wake).unwrap();
     assert!(!worker.frames_idle(), "a command the worker has not handled keeps it busy");
-    let wait = WorkerWait::new(crate::platform::test_now_ns);
+    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
     let receive = |demand| {
         let receive = std::pin::pin!(wait.receive(&commands, demand, &worker.report));
         match std::future::Future::poll(receive, &mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -1962,7 +1962,8 @@ impl QuietWorker {
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let present_ms = Arc::new(AtomicU64::new(0));
         let mut worker = RenderWorker::new_with_host(
-            &ctk_loop::ThreadLoopHost,
+            &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
+            ctk_loop::LoopStage(0),
             platform,
             QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0),
             None,

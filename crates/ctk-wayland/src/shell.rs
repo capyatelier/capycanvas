@@ -1,6 +1,6 @@
 use crate::a11y::AccessibilityBridge;
 use crate::clock::WaylandEventClock;
-use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, monotonic_ns, thread_cpu_ms};
+use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use crate::tablet::{TabletRegistry, TabletSurface};
 use calloop::channel::Event as ChannelEvent;
 use calloop::{EventLoop, LoopHandle, LoopSignal};
@@ -12,7 +12,7 @@ use ctk::{
 use ctk_scene::CursorIcon;
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
+    AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
@@ -1784,16 +1784,12 @@ pub struct WaylandEmbeddedSurface {
 pub struct WaylandRuntimePlatform;
 
 impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(MonotonicClock)
-    }
-
     fn thread_cpu_ms(&self) -> f64 {
         thread_cpu_ms()
     }
 
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        Ok(Arc::new(EventFdLoopWaker::new()?))
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        ctk_runtime::linux::loop_host()
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {
@@ -4048,6 +4044,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ctk_runtime::platform::LoopWaker;
 
     #[test]
     fn tablet_seat_accepts_every_object_a_pad_tablet_creates() {

@@ -1,4 +1,4 @@
-use crate::platform::{LoopBody, LoopWaker};
+use crate::platform::{Handled, LoopBody, LoopWaker};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -209,16 +209,21 @@ impl<A: ModelApp> ModelLoop<A> {
 }
 
 impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {
-    fn handle(&mut self) -> ControlFlow<()> {
+    fn handle(&mut self) -> Handled {
         let flow = match self.inbox.next_batch() {
             Some(batch) => self.app.handle(batch, &mut self.inbox),
             None => ControlFlow::Break(()),
         };
         match flow {
-            ControlFlow::Continue(()) => self.app.after_messages(),
-            ControlFlow::Break(()) => self.app.shutdown(&mut self.inbox),
+            ControlFlow::Continue(()) => {
+                self.app.after_messages();
+                Handled::Changed
+            }
+            ControlFlow::Break(()) => {
+                self.app.shutdown(&mut self.inbox);
+                Handled::Stop
+            }
         }
-        flow
     }
 
     fn render(&mut self) -> Option<u64> {

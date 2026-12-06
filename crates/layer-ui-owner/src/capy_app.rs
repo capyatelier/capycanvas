@@ -271,9 +271,11 @@ pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 pub type CapyUiSender = ctk_runtime::state::UiSender<UiSnapshot, CapyUiEvent>;
 
 #[cfg(test)]
-pub(crate) fn test_ui_channel() -> (CapyUiSender, mpsc::Receiver<CapyUiMsg>) {
-    use ctk_runtime::platform::{CondvarWaker, StdMonotonicClock};
-    ctk_runtime::state::channel(Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock))))
+pub(crate) fn test_ui_channel() -> (ctk_runtime::platform::LoopSlot, CapyUiSender, mpsc::Receiver<CapyUiMsg>) {
+    use ctk_runtime::platform::{LoopHost, ThreadLoopHost, UI_STAGE};
+    let slot = ThreadLoopHost::default().register(UI_STAGE, "ctk-ui").unwrap();
+    let (tx, rx) = ctk_runtime::state::channel(slot.waker.clone());
+    (slot, tx, rx)
 }
 
 pub trait HostServices: Send + Sync + 'static {
@@ -1652,7 +1654,7 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
@@ -1660,7 +1662,7 @@ mod tests {
         let non_canvas = Arc::new(AtomicBool::new(false));
         let chrome = Arc::new(CapyChrome::default());
         let app = CapyCtkApp::new(non_canvas, owner, chrome);
-        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
+        let ui_handle = start_ui_loop(ui_slot, 
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2334,11 +2336,11 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
+        let ui_handle = start_ui_loop(ui_slot, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2587,13 +2589,13 @@ mod tests {
             size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]), configured: true,
             ..Default::default()
         }));
-        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (staged_tx, staged_rx) = mpsc::channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (router_comp_tx, router_comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
+        let handle = start_ui_loop(ui_slot, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
             Box::new(|_, _, _| Box::new(TestNoopA11y)), Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
@@ -2696,12 +2698,12 @@ mod tests {
             configured: true,
             ..ctk_runtime::state::ShellLayout::default()
         }));
-        let (ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
         let (staged_tx, staged_rx) = mpsc::channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let ui_handle = start_ui_loop(&ctk_runtime::platform::ThreadLoopHost, 
+        let ui_handle = start_ui_loop(ui_slot, 
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             Arc::clone(&shared),
             ui_tx.clone(),

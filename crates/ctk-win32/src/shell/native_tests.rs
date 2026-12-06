@@ -47,7 +47,7 @@ impl NativeWindow {
         let shared = Arc::new(RuntimeCore::default());
         let (comp, _rx) = mpsc::channel();
         let (ui, ui_rx) = mpsc::channel();
-        let comp = CompSender::new(comp, platform.create_loop_waker().unwrap());
+        let comp = CompSender::new(comp, platform.loop_host().register(ctk_runtime::platform::COMPOSITOR_STAGE, "ctk-comp").unwrap().waker);
         let (ready, _, thread) = platform.spawn_shell(ShellLaunchConfig {
             app_id: id.into(), title: id.into(), initial_size, min_size: [200, 200],
         }, shared.clone(), comp, ShellUiSender::from_channel(ui)).unwrap();

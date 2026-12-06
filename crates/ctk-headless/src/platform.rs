@@ -14,8 +14,8 @@ use ctk::{
 };
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck,
-    RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, LoopWaker, PopupAck,
+    RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, TouchInput, dispatch_content_action,
@@ -26,7 +26,7 @@ use ctk_runtime::state::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 struct HeadlessLoopWaker {
@@ -366,7 +366,7 @@ pub struct HeadlessShellController {
     driver: HeadlessPresentationDriver,
     telemetry: Arc<SharedTelemetry>,
     comp_tx: CompSender,
-    wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
+    wakers: Arc<Mutex<Vec<Weak<HeadlessLoopWaker>>>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
@@ -413,7 +413,7 @@ impl HeadlessShellController {
     }
 
     pub fn wake_wakers(&self) {
-        for waker in self.wakers.lock().unwrap().iter() {
+        for waker in self.wakers.lock().unwrap().iter().filter_map(Weak::upgrade) {
             waker.wake();
         }
     }
@@ -438,7 +438,7 @@ pub struct HeadlessRuntimePlatform {
     window: HeadlessWindowConfig,
     clock: Arc<SyntheticClock>,
     driver: HeadlessPresentationDriver,
-    wakers: Arc<Mutex<Vec<Arc<HeadlessLoopWaker>>>>,
+    wakers: Arc<Mutex<Vec<Weak<HeadlessLoopWaker>>>>,
     a11y: HeadlessAccessibilityHandle,
     ime_state: Arc<Mutex<HeadlessImeState>>,
     cursor: Arc<Mutex<CursorIcon>>,
@@ -484,17 +484,15 @@ impl HeadlessRuntimePlatform {
 }
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        self.clock.clone()
-    }
-
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        let waker = Arc::new(HeadlessLoopWaker::new(
-            self.clock.clone(),
-            self.driver.clone(),
-        ));
-        self.wakers.lock().unwrap().push(waker.clone());
-        Ok(waker)
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        let (clock, driver, wakers) = (self.clock.clone(), self.driver.clone(), self.wakers.clone());
+        Arc::new(ThreadLoopHost::new(self.clock.clone(), Arc::new(move || {
+            let waker = Arc::new(HeadlessLoopWaker::new(clock.clone(), driver.clone()));
+            let mut wakers = wakers.lock().unwrap();
+            wakers.retain(|waker| waker.strong_count() > 0);
+            wakers.push(Arc::downgrade(&waker));
+            Ok(waker as Arc<dyn LoopWaker>)
+        })))
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {

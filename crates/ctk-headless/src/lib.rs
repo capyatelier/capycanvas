@@ -244,7 +244,7 @@ mod tests {
 
         let (platform, controller_rx) =
             HeadlessRuntimePlatform::new(HeadlessWindowConfig::default());
-        let waker = platform.create_loop_waker().unwrap();
+        let waker = platform.loop_host().register(ctk_runtime::platform::COMPOSITOR_STAGE, "ctk-comp").unwrap().waker;
         let (comp_tx_raw, _comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(comp_tx_raw, waker);
         let (ui_tx_raw, ui_rx) = mpsc::channel();

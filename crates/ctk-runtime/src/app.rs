@@ -1,7 +1,7 @@
 use crate::compositor::start_compositor_loop;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
+    COMPOSITOR_STAGE, FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig, UI_STAGE,
 };
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
@@ -43,27 +43,26 @@ impl<App: CtkApp> CtkAppHost<App> {
         thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
         platform: Box<dyn RuntimePlatform<E>>,
     ) -> Result<(Self, E), String> {
-        let clock = platform.clock();
         let loop_host = platform.loop_host();
-        let comp_waker = platform.create_loop_waker()?;
-        let ui_waker = platform.create_loop_waker()?;
+        let ui_slot = loop_host.register(UI_STAGE, "ctk-ui")?;
+        let comp_slot = loop_host.register(COMPOSITOR_STAGE, "ctk-comp")?;
         let a11y_factory = platform.accessibility_factory();
-        let shared = Arc::new(SharedState::with_clocks(clock, ui_clock));
+        let shared = Arc::new(SharedState::with_clocks(loop_host.clock(), ui_clock));
         shared.shell.layout.store(Arc::new(ShellLayout {
             size: crate::state::SurfaceSize::Logical(config.initial_size),
             ..Default::default()
         }));
 
         let (raw_comp_tx, comp_rx) = mpsc::channel();
-        let comp_tx = CompSender::new(raw_comp_tx, comp_waker.clone());
-        let (ui_tx, ui_rx) = crate::state::channel(ui_waker);
+        let comp_tx = CompSender::new(raw_comp_tx, comp_slot.waker.clone());
+        let (ui_tx, ui_rx) = crate::state::channel(ui_slot.waker.clone());
         let shell_ui_tx = ShellUiSender::from_ui_tx(ui_tx.clone());
 
         let (shell_ready, content_bind_tx, shell_join) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
         let ui_thread = start_ui_loop(
-            loop_host.as_ref(),
+            ui_slot,
             app,
             shared.clone(),
             ui_tx.clone(),
@@ -75,11 +74,10 @@ impl<App: CtkApp> CtkAppHost<App> {
             shell_ready.services.clone(),
         )?;
         let comp_thread = start_compositor_loop::<App>(
-            loop_host.as_ref(),
+            comp_slot,
             shell_ready.compositor,
             gpu_factory.clone(),
             thread_cpu_ms,
-            comp_waker,
             shared.clone(),
             ui_tx.clone(),
             comp_rx,

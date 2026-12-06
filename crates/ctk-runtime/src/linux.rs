@@ -1,5 +1,6 @@
-use crate::platform::{LoopWaker, RuntimeClock};
+use crate::platform::{LoopHost, LoopWaker, RuntimeClock, ThreadLoopHost};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub fn monotonic_ns() -> u64 {
@@ -26,6 +27,10 @@ pub fn thread_cpu_ms() -> f64 {
         libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts);
     }
     ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1_000_000.0
+}
+
+pub fn loop_host() -> Arc<dyn LoopHost> {
+    Arc::new(ThreadLoopHost::new(Arc::new(MonotonicClock), Arc::new(|| Ok(Arc::new(EventFdLoopWaker::new()?) as Arc<dyn LoopWaker>))))
 }
 
 pub struct MonotonicClock;

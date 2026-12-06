@@ -1,5 +1,5 @@
-use crate::clock::now_ns;
-use ctk_loop::{FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopRole, LoopStart, LoopWaker, RuntimeClock, ShellJoin};
+use crate::clock::{WebClock, now_ns};
+use ctk_loop::{FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ impl Driver {
 }
 
 thread_local! {
-    static SCHEDULER: FrameScheduler = FrameScheduler::default();
+    static SCHEDULER: FrameScheduler = FrameScheduler::new(Arc::new(wake));
     static DRIVER: Driver = Driver::new();
     static JOBS: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -65,18 +65,20 @@ thread_local! {
 pub struct FrameLoopHost;
 
 impl LoopHost for FrameLoopHost {
-    fn waker(&self, _clock: Arc<dyn RuntimeClock>) -> Arc<dyn LoopWaker> {
-        Arc::new(FrameWaker)
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::new(WebClock)
     }
 
-    fn start(&self, role: LoopRole, start: LoopStart, _waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
-        SCHEDULER.with(|scheduler| scheduler.start(role, start));
-        wake();
-        Ok(Box::new(Detached))
+    fn register(&self, stage: LoopStage, _name: &'static str) -> Result<LoopSlot, String> {
+        let (id, waker) = SCHEDULER.with(|scheduler| scheduler.register(stage));
+        Ok(LoopSlot::new(waker, move |start| {
+            SCHEDULER.with(|scheduler| scheduler.start(id, start));
+            Ok(Box::new(Detached) as Box<dyn ShellJoin>)
+        }))
     }
 
     fn job_lane(&self, _name: &str) -> Result<JobLane, String> {
-        Ok(std::sync::Arc::new(FrameLane))
+        Ok(Arc::new(FrameLane))
     }
 }
 
@@ -98,19 +100,13 @@ fn run_jobs() {
             break;
         }
     }
-    if JOBS.with(|jobs| !jobs.borrow().is_empty()) {
-        wake();
-    }
 }
 
-pub struct FrameWaker;
-
-impl LoopWaker for FrameWaker {
-    fn wake(&self) {
+fn finish_turn(posted: bool) {
+    DRIVER.with(|driver| driver.delivery_posted.set(posted));
+    if SCHEDULER.with(FrameScheduler::has_pending) || JOBS.with(|jobs| !jobs.borrow().is_empty()) {
         wake();
     }
-
-    fn wait_until(&self, _deadline_ns: Option<u64>) {}
 }
 
 pub(crate) struct Detached;
@@ -169,11 +165,13 @@ fn driver_frame_reset() {
 }
 
 fn deliver() {
-    DRIVER.with(|driver| driver.delivery_posted.set(false));
-    SCHEDULER.with(FrameScheduler::deliver);
+    let changed = SCHEDULER.with(FrameScheduler::deliver);
     after_turn();
     run_jobs();
-    request_frame();
+    finish_turn(false);
+    if changed {
+        request_frame();
+    }
 }
 
 fn frame(time_ns: u64) {
@@ -186,13 +184,15 @@ fn frame(time_ns: u64) {
         }
         driver.period_ns.get()
     });
+    let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
     DRIVER.with(|driver| {
         if let Some(hook) = driver.before_frame.borrow().as_ref() {
             hook(time_ns, period_ns);
         }
     });
-    let next = SCHEDULER.with(FrameScheduler::frame);
+    let next = SCHEDULER.with(|scheduler| scheduler.frame(now_ns()));
     after_turn();
+    finish_turn(posted);
     schedule(next, period_ns);
 }
 

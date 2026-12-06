@@ -5,7 +5,7 @@ use crate::capy_app::{
 use crate::owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 use crate::owner_state::{OwnerMsg, OwnerQuery, StatusInterest};
 use ctk_runtime::app::CtkAppHost;
-use ctk_runtime::platform::{RuntimePlatform, ShellJoin, ShellLaunchConfig};
+use ctk_runtime::platform::{MODEL_STAGE, RuntimePlatform, ShellJoin, ShellLaunchConfig};
 use ctk_runtime::state::{Delivery, PopupFrameSample, ShellLayout, UiMsg, WindowFrameSample};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::surface::CanvasParent;
@@ -115,7 +115,7 @@ impl GpuApp {
             services.init_process();
             layer_ui_kit::CapyTheme::install_ui_font();
         });
-        let owner_waker = platform.create_loop_waker()?;
+        let owner_slot = platform.loop_host().register(MODEL_STAGE, "ctk-owner")?;
         let canvas_platform = services.canvas_platform();
         let ui_clock = Arc::new(FrameClockAdapter(Arc::new(FrameClock::default())));
         let thread_cpu_ms = Arc::new(canvas_platform.thread_cpu_ms);
@@ -126,7 +126,7 @@ impl GpuApp {
             min_size: [280, 280],
         };
         let non_canvas_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (owner, owner_rx) = owner_channel(owner_waker.clone());
+        let (owner, owner_rx) = owner_channel(owner_slot.waker.clone());
         let chrome = Arc::default();
         let (status_tx, status_rx) = mpsc::channel();
         let (mut host, embedded) = CtkAppHost::launch(
@@ -145,7 +145,7 @@ impl GpuApp {
         let status_services = services.clone();
         let status_owner = owner.clone();
         let owner_thread = start_owner_loop(
-            host.loop_host.as_ref(),
+            owner_slot,
             OwnerInit {
                 loop_host: host.loop_host.clone(),
                 parent: canvas_init.parent,
@@ -153,7 +153,6 @@ impl GpuApp {
                 services,
                 platform: host.services.clone(),
                 shell: host.shell.clone(),
-                waker: owner_waker,
                 initial_logical: initial_size,
                 initial_scale: host.initial_scale,
                 form_factor: host.form_factor,

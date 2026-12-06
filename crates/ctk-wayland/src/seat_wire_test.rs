@@ -1,4 +1,5 @@
 use super::*;
+use ctk_runtime::linux::EventFdLoopWaker;
 use std::{io::Read, os::unix::net::UnixStream, time::Duration};
 use wayland_client::protocol::{wl_callback, wl_compositor, wl_display};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;

@@ -118,13 +118,12 @@ impl OwnerFixture {
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let init = OwnerInit {
-            loop_host: Arc::new(ctk_runtime::platform::ThreadLoopHost),
+            loop_host: Arc::new(ctk_runtime::platform::ThreadLoopHost::default()),
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
             services: Arc::new(services),
             platform,
             shell: Arc::new(DetachedShell),
-            waker: waker.clone(),
             initial_logical,
             initial_scale: 1.0,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,

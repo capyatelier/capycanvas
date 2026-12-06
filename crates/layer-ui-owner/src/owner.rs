@@ -20,7 +20,7 @@ use crate::owner_state::{
 use ctk_runtime::model::{
     Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{LoopBody, LoopHost, LoopRole, LoopWaker, ShellHandle, ShellJoin};
+use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, ShellHandle, ShellJoin};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
@@ -333,7 +333,6 @@ pub struct OwnerInit {
     pub services: Arc<dyn HostServices>,
     pub platform: Arc<dyn ctk_runtime::services::PlatformServices>,
     pub shell: Arc<dyn ShellHandle>,
-    pub waker: Arc<dyn LoopWaker>,
     pub initial_logical: [u32; 2],
     pub initial_scale: f64,
     pub form_factor: ctk_runtime::platform::FormFactor,
@@ -367,7 +366,7 @@ pub fn owner_channel(waker: Arc<dyn LoopWaker>) -> (OwnerSender, mpsc::Receiver<
 }
 
 pub fn start_owner_loop(
-    host: &dyn LoopHost,
+    slot: LoopSlot,
     init: OwnerInit,
     owner: OwnerSender,
     rx: mpsc::Receiver<OwnerMsg>,
@@ -382,15 +381,15 @@ pub fn start_owner_loop(
     let offer_owner = owner.clone();
     shared.canvas_geometry.set_offer_sink(Arc::new(move |owner| offer_owner.send(OwnerMsg::CanvasFrameOffered { owner })));
     let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
-        waker: init.waker.clone(),
+        waker: slot.waker.clone(),
         owner: owner.clone(),
         comp_tx: comp_tx.clone(),
         geometry_gate: Arc::clone(&shared.canvas_geometry),
     });
-    let waker = init.waker.clone();
-    host.start(LoopRole::Owner, Box::new(move || {
+    let inbox_waker = slot.waker.clone();
+    slot.start(Box::new(move || {
         let exit = OwnerExit { gate: end_gate, comp_tx: end_comp };
-        let inbox = Inbox::new(rx, init.waker.clone());
+        let inbox = Inbox::new(rx, inbox_waker);
         match OwnerRuntime::start(init, shared, owner, wake, ui_tx, comp_tx) {
             Ok(rt) => Some(Box::new(ModelLoop::new(OwnerLoopState {
                 rt,
@@ -405,7 +404,7 @@ pub fn start_owner_loop(
                 None
             }
         }
-    }), waker)
+    }))
 }
 
 struct OwnerExit {
@@ -1081,6 +1080,7 @@ impl WorkerSpawnEnv<'_> {
     ) -> Result<RenderWorker, String> {
         let renderer = RenderWorker::new_with_host(
             self.loop_host.as_ref(),
+            CONTENT_STAGE,
             self.services.canvas_platform(),
             self.parent.clone(),
             Some(Box::new(self.surface_lease.clone())),
@@ -2807,6 +2807,7 @@ impl OwnerRuntime {
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
+            CONTENT_STAGE,
             init.services.canvas_platform(),
             init.parent.clone(),
             Some(Box::new(init.surface_lease.clone())),
@@ -6411,7 +6412,7 @@ mod tests {
         let mut filters = FilterPreviewUpload::new(decode_owner, crate::test_job_lane());
         let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
             .expect("default catalog includes a bundled preview").id.clone();
-        let (ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();
+        let (_ui_slot, ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();
         let demand = crate::owner_state::FilterPreviewDemand { visible: vec![id.clone()], ..Default::default() };
         filters.set_demand(demand.clone(), 100);
         filters.poll(&mut session, &ui_tx, 100, FRAME_NS);

@@ -1,7 +1,7 @@
 use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{Batch, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
-use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopHost, LoopRole, ShellHandle, ShellJoin};
+use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopSlot, ShellHandle, ShellJoin};
 use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
@@ -500,7 +500,7 @@ impl<S, Q> DispatchedMsg<S, Q> {
 
 #[allow(clippy::too_many_arguments)]
 pub fn start_ui_loop<App: CtkApp>(
-    host: &dyn LoopHost,
+    slot: LoopSlot,
     mut app: App,
     shared: Arc<SharedState<App::Snapshot>>,
     ui_self_tx: UiSender<App::Snapshot, App::Query>,
@@ -512,9 +512,8 @@ pub fn start_ui_loop<App: CtkApp>(
     services: Arc<dyn PlatformServices>,
 ) -> Result<Box<dyn ShellJoin>, String> {
     ctk::style::text_measure::preload_resident_fonts();
-    let waker = ui_self_tx.waker().clone();
-    let inbox_waker = waker.clone();
-    host.start(LoopRole::Ui, Box::new(move || {
+    let inbox_waker = slot.waker.clone();
+    slot.start(Box::new(move || {
         let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
         let font_tx = ui_self_tx.clone();
         ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| {
@@ -562,7 +561,7 @@ pub fn start_ui_loop<App: CtkApp>(
             pending_custom: Vec::new(),
         };
         Some(Box::new(ModelLoop::new(ui, Inbox::new(rx, inbox_waker))) as Box<dyn LoopBody>)
-    }), waker)
+    }))
 }
 
 #[derive(Debug, Default)]
@@ -1495,8 +1494,11 @@ mod tests {
         assert_eq!(a11y.updates[2].nodes.len(), 3);
     }
 
-    fn test_ui_channel<S: Send + Sync + 'static, Q: Send + 'static>() -> (UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
-        ctk_loop::channel(Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))))
+    fn test_ui_channel<S: Send + Sync + 'static, Q: Send + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
+        use crate::platform::LoopHost;
+        let slot = crate::platform::ThreadLoopHost::default().register(crate::platform::UI_STAGE, "ctk-ui").unwrap();
+        let (tx, rx) = ctk_loop::channel(slot.waker.clone());
+        (slot, tx, rx)
     }
 
     struct NoopWaker;
@@ -1847,12 +1849,12 @@ mod tests {
     #[test]
     fn compositor_scroll_sample_updates_accessibility_without_new_scene() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app, shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
@@ -1886,7 +1888,7 @@ mod tests {
     #[test]
     fn toy_ctk_app_handles_all_app_input_and_app_event_variants() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
         let sink = Arc::new(RecordingSink::default());
@@ -1895,7 +1897,7 @@ mod tests {
         let inputs = Arc::clone(&app.inputs);
         let events = Arc::clone(&app.events);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2063,7 +2065,7 @@ mod tests {
 
     #[test]
     fn ui_thread_handles_its_whole_shutdown_batch_without_building_a_scene() {
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let sink = Arc::new(RecordingSink::default());
         let app = ToyApp::new();
@@ -2085,7 +2087,7 @@ mod tests {
             ui_tx.send(msg).unwrap();
         }
         start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::new(SharedState::<u32>::default()),
             ui_tx,
@@ -2108,14 +2110,14 @@ mod tests {
     fn hidden_lifecycle_defers_scene_builds_until_the_window_presents_again() {
         use crate::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
         let shell_ui_tx = crate::state::ShellUiSender::from_ui_tx(ui_tx.clone());
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app, Arc::clone(&shared), ui_tx.clone(), ui_rx, comp_tx.clone(),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
@@ -2149,10 +2151,10 @@ mod tests {
 
     #[test]
     fn each_same_size_configure_requires_a_new_live_scene() {
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             ToyApp::new(), Arc::new(SharedState::<u32>::default()),
             ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
@@ -2182,12 +2184,12 @@ mod tests {
 
     #[test]
     fn stale_compositor_settled_is_ignored_until_matching_scene_seq() {
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
         let events = Arc::clone(&app.events);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::new(SharedState::<u32>::default()),
             ui_tx.clone(),
@@ -2244,13 +2246,13 @@ mod tests {
     #[test]
     fn pending_frame_does_not_hide_pointer_changes_on_presented_layout_or_leak_future_menu() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let shell = Arc::new(RecordingShell::default());
         let mut app = ToyApp::new();
         app.open_popup_on_snapshot = Some(2);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app, Arc::clone(&shared), ui_tx.clone(), ui_rx,
             CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
@@ -2298,12 +2300,12 @@ mod tests {
     #[test]
     fn cursor_reconciliation_sends_set_cursor_only_on_transitions() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, _comp_rx) = mpsc::channel();
         let shell = Arc::new(RecordingShell::default());
         let app = ToyApp::new();
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2352,14 +2354,14 @@ mod tests {
     #[test]
     fn next_timer_ns_wakes_ui_thread_on_deadline_without_messages_and_respects_cancel() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, _comp_rx) = mpsc::channel();
         let (tick_tx, tick_rx) = mpsc::channel();
         let mut app = ToyApp::new();
         app.timer_notify = Some(tick_tx);
         let timer_ticks = Arc::clone(&app.timer_ticks);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2406,7 +2408,7 @@ mod tests {
     #[test]
     fn popup_reconciler_closes_on_snapshot_relayouts_same_gen_and_rejects_stale_callbacks() {
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let sink = Arc::new(RecordingSink::default());
         let shell = Arc::new(RecordingShell::default());
@@ -2414,7 +2416,7 @@ mod tests {
         app.close_popup_on_snapshot = Some(99);
         let inputs = Arc::clone(&app.inputs);
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),
@@ -2538,11 +2540,11 @@ mod tests {
         }
 
         let shared = Arc::new(SharedState::<u32>::default());
-        let (ui_tx, ui_rx) = test_ui_channel();
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let app = ToyApp::new();
         let handle = start_ui_loop(
-            &crate::platform::ThreadLoopHost,
+            ui_slot,
             app,
             Arc::clone(&shared),
             ui_tx.clone(),

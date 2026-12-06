@@ -4,9 +4,9 @@ use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use content_input::PenPhase;
 use accesskit::TreeUpdate;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
-use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, thread_cpu_ms};
+use ctk_runtime::linux::thread_cpu_ms;
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
@@ -44,16 +44,12 @@ impl AccessibilityPlatform for InactiveAccessibility {
 }
 
 impl RuntimePlatform<AndroidEmbeddedSurface> for AndroidRuntimePlatform {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(MonotonicClock)
-    }
-
     fn thread_cpu_ms(&self) -> f64 {
         thread_cpu_ms()
     }
 
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        Ok(Arc::new(EventFdLoopWaker::new()?))
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        ctk_runtime::linux::loop_host()
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {

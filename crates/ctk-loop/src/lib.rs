@@ -1,7 +1,6 @@
 mod frame;
 
-pub use frame::FrameScheduler;
-use std::ops::ControlFlow;
+pub use frame::{FrameScheduler, TurnRequest};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -157,8 +156,15 @@ impl ShellJoin for JoinHandle<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handled {
+    Idle,
+    Changed,
+    Stop,
+}
+
 pub trait LoopBody: 'static {
-    fn handle(&mut self) -> ControlFlow<()>;
+    fn handle(&mut self) -> Handled;
     fn render(&mut self) -> Option<u64>;
 }
 
@@ -185,19 +191,26 @@ pub fn task_waker(waker: Arc<dyn LoopWaker>) -> std::task::Waker {
     Arc::new(TaskWake(waker)).into()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum LoopRole {
-    Ui,
-    Owner,
-    Compositor,
-    Canvas,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LoopStage(pub u16);
+
+type SlotStart = Box<dyn FnOnce(LoopStart) -> Result<Box<dyn ShellJoin>, String> + Send>;
+
+pub struct LoopSlot {
+    pub waker: Arc<dyn LoopWaker>,
+    start: SlotStart,
 }
 
-impl LoopRole {
-    pub const ALL: [Self; 4] = [Self::Ui, Self::Owner, Self::Compositor, Self::Canvas];
+impl LoopSlot {
+    pub fn new(
+        waker: Arc<dyn LoopWaker>,
+        start: impl FnOnce(LoopStart) -> Result<Box<dyn ShellJoin>, String> + Send + 'static,
+    ) -> Self {
+        Self { waker, start: Box::new(start) }
+    }
 
-    fn index(self) -> usize {
-        self as usize
+    pub fn start(self, body: LoopStart) -> Result<Box<dyn ShellJoin>, String> {
+        (self.start)(body)
     }
 }
 
@@ -216,8 +229,8 @@ impl dyn JobRunner {
 }
 
 pub trait LoopHost: Send + Sync + 'static {
-    fn waker(&self, clock: Arc<dyn RuntimeClock>) -> Arc<dyn LoopWaker>;
-    fn start(&self, role: LoopRole, start: LoopStart, waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String>;
+    fn clock(&self) -> Arc<dyn RuntimeClock>;
+    fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
     fn job_lane(&self, name: &str) -> Result<JobLane, String>;
 }
 
@@ -230,7 +243,7 @@ impl JobRunner for ThreadLane {
 }
 
 pub fn run(body: &mut dyn LoopBody, waker: &dyn LoopWaker) {
-    while body.handle().is_continue() {
+    while body.handle() != Handled::Stop {
         match body.render() {
             RUN_AGAIN => {}
             deadline_ns => waker.wait_until(deadline_ns),
@@ -238,11 +251,39 @@ pub fn run(body: &mut dyn LoopBody, waker: &dyn LoopWaker) {
     }
 }
 
-pub struct ThreadLoopHost;
+pub type WakerFactory = Arc<dyn Fn() -> Result<Arc<dyn LoopWaker>, String> + Send + Sync>;
+
+pub struct ThreadLoopHost {
+    clock: Arc<dyn RuntimeClock>,
+    wakers: WakerFactory,
+}
+
+impl ThreadLoopHost {
+    pub fn new(clock: Arc<dyn RuntimeClock>, wakers: WakerFactory) -> Self {
+        Self { clock, wakers }
+    }
+
+    pub fn with_condvars(clock: Arc<dyn RuntimeClock>) -> Self {
+        let waker_clock = clock.clone();
+        Self::new(clock, Arc::new(move || Ok(Arc::new(CondvarWaker::new(waker_clock.clone())) as Arc<dyn LoopWaker>)))
+    }
+}
+
+impl Default for ThreadLoopHost {
+    fn default() -> Self {
+        Self::with_condvars(Arc::new(StdMonotonicClock))
+    }
+}
 
 impl LoopHost for ThreadLoopHost {
-    fn waker(&self, clock: Arc<dyn RuntimeClock>) -> Arc<dyn LoopWaker> {
-        Arc::new(CondvarWaker::new(clock))
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        self.clock.clone()
+    }
+
+    fn register(&self, _stage: LoopStage, name: &'static str) -> Result<LoopSlot, String> {
+        let waker = (self.wakers)()?;
+        let thread_waker = waker.clone();
+        Ok(LoopSlot::new(waker, move |start| spawn_loop(name, start, thread_waker)))
     }
 
     fn job_lane(&self, name: &str) -> Result<JobLane, String> {
@@ -257,30 +298,24 @@ impl LoopHost for ThreadLoopHost {
             .map_err(|error| error.to_string())?;
         Ok(Arc::new(ThreadLane(Mutex::new(tx))))
     }
+}
 
-    #[cfg(target_arch = "wasm32")]
-    fn start(&self, _role: LoopRole, _start: LoopStart, _waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
-        Err("This platform runs loops without threads".into())
-    }
+#[cfg(target_arch = "wasm32")]
+fn spawn_loop(_name: &'static str, _start: LoopStart, _waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
+    Err("This platform runs loops without threads".into())
+}
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn start(&self, role: LoopRole, start: LoopStart, waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
-        let name = match role {
-            LoopRole::Ui => "ctk-ui",
-            LoopRole::Owner => "ctk-owner",
-            LoopRole::Compositor => "ctk-comp",
-            LoopRole::Canvas => "canvas-gpu",
-        };
-        let thread = std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                if let Some(mut body) = start() {
-                    run(body.as_mut(), waker.as_ref());
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(thread))
-    }
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_loop(name: &'static str, start: LoopStart, waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
+    let thread = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            if let Some(mut body) = start() {
+                run(body.as_mut(), waker.as_ref());
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(Box::new(thread))
 }
 
 #[cfg(test)]
@@ -294,10 +329,10 @@ mod tests {
     }
 
     impl LoopBody for Counter {
-        fn handle(&mut self) -> ControlFlow<()> {
+        fn handle(&mut self) -> Handled {
             match self.inbox.try_iter().find(|value| *value == 0) {
-                Some(_) => ControlFlow::Break(()),
-                None => ControlFlow::Continue(()),
+                Some(_) => Handled::Stop,
+                None => Handled::Changed,
             }
         }
 
@@ -311,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_thread_lane_runs_jobs_in_order_off_the_submitter_and_ends_with_its_last_handle() {
-        let lane = ThreadLoopHost.job_lane("lane-test").unwrap();
+        let lane = ThreadLoopHost::default().job_lane("lane-test").unwrap();
         let (tx, rx) = mpsc::channel();
         let submitter = std::thread::current().id();
         for index in 0..3 {
@@ -329,13 +364,10 @@ mod tests {
 
     #[test]
     fn thread_host_runs_a_body_on_its_own_thread_until_it_breaks_waking_on_sends_and_due_deadlines() {
-        let host = ThreadLoopHost;
-        let waker = host.waker(Arc::new(StdMonotonicClock));
-        let (tx, inbox) = channel(waker.clone());
+        let slot = ThreadLoopHost::default().register(LoopStage(0), "canvas-gpu").unwrap();
+        let (tx, inbox) = channel(slot.waker.clone());
         let (seen, renders) = mpsc::channel();
-        let join = host
-            .start(LoopRole::Canvas, Box::new(move || Some(Box::new(Counter { inbox, seen, renders: 0 }) as Box<dyn LoopBody>)), waker)
-            .unwrap();
+        let join = slot.start(Box::new(move || Some(Box::new(Counter { inbox, seen, renders: 0 }) as Box<dyn LoopBody>))).unwrap();
         let wait = Duration::from_secs(5);
         assert_eq!(renders.recv_timeout(wait).unwrap(), ("canvas-gpu".to_owned(), 1));
         assert_eq!(renders.recv_timeout(wait).unwrap().1, 2);

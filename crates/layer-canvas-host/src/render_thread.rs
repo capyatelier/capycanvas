@@ -12,12 +12,11 @@ use layer_render::{
     ReadbackImage, TipOutline, ViewState,
 };
 use layer_render_wgpu::{TargetRetention, ViewportPresenter, WgpuRasterizer};
-use ctk_loop::{ChannelSender, LoopBody, LoopHost, LoopRole, LoopWaker, ShellJoin};
+use ctk_loop::{ChannelSender, Handled, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
     future::Future,
-    ops::ControlFlow,
     pin::Pin,
     rc::Rc,
     sync::{
@@ -313,11 +312,11 @@ impl ThumbnailDemand {
 }
 #[derive(Clone)]
 struct WorkerWait {
-    now_ns: fn() -> u64,
+    clock: Arc<dyn RuntimeClock>,
     deadline_ns: Rc<Cell<Option<u64>>>,
 }
 impl WorkerWait {
-    fn new(now_ns: fn() -> u64) -> Self { Self { now_ns, deadline_ns: Rc::default() } }
+    fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default() } }
     async fn until(&self, deadline_ns: Option<u64>) {
         self.deadline_ns.set(deadline_ns);
         let mut yielded = false;
@@ -336,7 +335,7 @@ impl WorkerWait {
                 FrameDemand::WaitUntil(deadline) => {
                     let remaining = deadline.saturating_duration_since(web_time::Instant::now());
                     if remaining.is_zero() { return Err(mpsc::RecvTimeoutError::Timeout); }
-                    Some((self.now_ns)().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+                    Some(self.clock.now_ns().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
                 }
                 FrameDemand::Wait => None,
             };
@@ -353,15 +352,15 @@ struct WorkerLoop {
     exited: Arc<AtomicBool>,
 }
 impl LoopBody for WorkerLoop {
-    fn handle(&mut self) -> ControlFlow<()> {
-        let Some(mut run) = self.run.take() else { return ControlFlow::Break(()) };
+    fn handle(&mut self) -> Handled {
+        let Some(mut run) = self.run.take() else { return Handled::Stop };
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
         }));
         let result = match polled {
             Ok(Poll::Pending) => {
                 self.run = Some(run);
-                return ControlFlow::Continue(());
+                return Handled::Changed;
             }
             Ok(Poll::Ready(result)) => result,
             Err(payload) => Err(payload
@@ -371,7 +370,7 @@ impl LoopBody for WorkerLoop {
                 .unwrap_or_else(|| "GPU worker panicked".into())),
         };
         if let Some(finish) = self.finish.take() { finish(result, run); }
-        ControlFlow::Break(())
+        Handled::Stop
     }
     fn render(&mut self) -> Option<u64> { self.wait.deadline_ns.get() }
 }
@@ -1198,6 +1197,7 @@ impl RenderWorker {
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_host(
         loop_host: &dyn LoopHost,
+        stage: LoopStage,
         platform: CanvasPlatform,
         parent: impl CanvasParent + 'static,
         lease: Option<Box<dyn std::any::Any>>,
@@ -1207,7 +1207,9 @@ impl RenderWorker {
         transition: Option<CanvasTransition>,
     ) -> Result<Self, String> {
         let parent: Box<dyn CanvasParent> = Box::new(parent);
-        let waker = loop_host.waker(Arc::new(platform.monotonic_ns));
+        let slot = loop_host.register(stage, "canvas-gpu")?;
+        let waker = slot.waker.clone();
+        let clock = loop_host.clock();
         let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone(), waker.clone());
         let (clock_wake, clock_status) = (wake.clone(), renderer.presented_chrome.clone());
         renderer.clock.set_wake(Arc::new(move || wake_canvas(&clock_wake, &clock_status)));
@@ -1235,12 +1237,12 @@ impl RenderWorker {
         let worker_stats = renderer.stats.clone();
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = exited.clone();
-        let join = loop_host.start(LoopRole::Canvas, Box::new(move || {
+        let join = slot.start(Box::new(move || {
             let final_context = ContextRequest { value: worker_report.final_context.clone() };
             let receiver = Rc::new(receiver);
             let worker_receiver = receiver.clone();
             let worker_reply = reply.clone();
-            let wait = WorkerWait::new(platform.monotonic_ns);
+            let wait = WorkerWait::new(clock);
             let worker_wait = wait.clone();
             let run = async move {
                 #[cfg(any(test, feature = "test-support"))]
@@ -1284,7 +1286,7 @@ impl RenderWorker {
                 }
             });
             Some(Box::new(WorkerLoop { run: Some(Box::pin(run)), wait, finish: Some(finish), exited: worker_exited }) as Box<dyn LoopBody>)
-        }), waker)?;
+        }))?;
         renderer.thread = Some(WorkerThread { join, exited });
         Ok(renderer)
     }
@@ -3925,7 +3927,7 @@ pub mod test_worker {
         pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
         pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
         pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
-            let wait = WorkerWait::new(test_now_ns);
+            let wait = WorkerWait::new(Arc::new(test_now_ns as fn() -> u64));
             let chrome_requests = mpsc::channel().1;
             let (telemetry, count, report) = (Default::default(), Arc::new(AtomicUsize::new(0)), Default::default());
             let mut run = std::pin::pin!(self.0.run((&commands.0, &chrome_requests, &reply.0), &telemetry, &count, &report, &wait, Arc::default()));

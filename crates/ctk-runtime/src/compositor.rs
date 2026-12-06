@@ -1,7 +1,7 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{
-    BackdropSource, CompositorPlatform, GpuBackendFactory, LoopBody, LoopHost, LoopRole, LoopWaker, PopupAck, ShellJoin,
+    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, LoopBody, LoopSlot, PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
 use crate::state::{
@@ -14,7 +14,6 @@ use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpac
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
 
 const LATCH_WAKE_EPSILON_NS: u64 = 200_000;
@@ -925,26 +924,21 @@ struct CompositorLoop<App: CtkApp> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_compositor_loop<App: CtkApp>(
-    host: &dyn LoopHost,
+    slot: LoopSlot,
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
-    waker: Arc<dyn LoopWaker>,
     shared: Arc<SharedState<App::Snapshot>>,
     ui_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<Box<dyn ShellJoin>, String> {
-    host.start(
-        LoopRole::Compositor,
-        Box::new(move || match CompositorLoop::<App>::new(platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
-            Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
-            Err(err) => {
-                eprintln!("ctk-comp error: {err}");
-                None
-            }
-        }),
-        waker,
-    )
+    slot.start(Box::new(move || match CompositorLoop::<App>::new(platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
+        Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
+        Err(err) => {
+            eprintln!("ctk-comp error: {err}");
+            None
+        }
+    }))
 }
 
 impl<App: CtkApp> CompositorLoop<App> {
@@ -1251,8 +1245,8 @@ impl<App: CtkApp> CompositorLoop<App> {
 }
 
 impl<App: CtkApp> LoopBody for CompositorLoop<App> {
-    fn handle(&mut self) -> ControlFlow<()> {
-        let mut flow = ControlFlow::Continue(());
+    fn handle(&mut self) -> Handled {
+        let mut handled = Handled::Idle;
         loop {
             match self.rx.try_recv() {
                 Ok(CompMsg::Lifecycle(state)) => {
@@ -1260,10 +1254,16 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
                     self.presents = state.presents();
                     self.shared.telemetry.ui_parked.store(!self.presents, Ordering::Release);
                 }
-                Ok(CompMsg::Shutdown) => flow = ControlFlow::Break(()),
+                Ok(CompMsg::Shutdown) => {
+                    handled = Handled::Stop;
+                    continue;
+                }
                 Ok(msg) => self.process(msg),
-                Err(mpsc::TryRecvError::Empty) => return flow,
-                Err(mpsc::TryRecvError::Disconnected) => return ControlFlow::Break(()),
+                Err(mpsc::TryRecvError::Empty) => return handled,
+                Err(mpsc::TryRecvError::Disconnected) => return Handled::Stop,
+            }
+            if handled == Handled::Idle {
+                handled = Handled::Changed;
             }
         }
     }

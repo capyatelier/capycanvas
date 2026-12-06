@@ -99,9 +99,11 @@ pub(crate) fn new(
         _surface: surface,
     };
     let wake = GtkWake::new(area);
+    let platform = layer_linux_common::canvas::platform();
     let worker = RenderWorker::new_with_host(
-        &ctk_loop::ThreadLoopHost,
-        layer_linux_common::canvas::platform(),
+        &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
+        ctk_loop::LoopStage(0),
+        platform,
         parent,
         Some(Box::new(lease)),
         wake.clone(),

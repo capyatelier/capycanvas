@@ -8,6 +8,6 @@ mod shell;
 
 pub use clock::{WebClock, event_ns, now_ns};
 pub use gpu::WebGpu;
-pub use host::{FrameLoopHost, FrameWaker, wake};
+pub use host::{FrameLoopHost, wake};
 pub use shell::{WebEmbedded, WebPlatform};
 pub use launch::{launch, report_panics};

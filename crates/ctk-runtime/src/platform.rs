@@ -6,10 +6,15 @@ use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
-    CondvarWaker, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopRole, LoopStart, LoopWaker, RuntimeClock, ShellJoin,
-    StdMonotonicClock, ThreadLoopHost,
+    CondvarWaker, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker, RuntimeClock,
+    ShellJoin, StdMonotonicClock, ThreadLoopHost, WakerFactory,
 };
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
+
+pub const MODEL_STAGE: LoopStage = LoopStage(100);
+pub const UI_STAGE: LoopStage = LoopStage(200);
+pub const COMPOSITOR_STAGE: LoopStage = LoopStage(300);
+pub const CONTENT_STAGE: LoopStage = LoopStage(400);
 
 pub trait ShellHandle: Send + Sync + 'static {
     fn send(&self, cmd: ShellCmd);
@@ -188,16 +193,10 @@ pub type SpawnedShell<E> = (
 );
 
 pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(StdMonotonicClock)
-    }
     fn thread_cpu_ms(&self) -> f64 {
         0.0
     }
-    fn loop_host(&self) -> Arc<dyn LoopHost> {
-        Arc::new(ThreadLoopHost)
-    }
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String>;
+    fn loop_host(&self) -> Arc<dyn LoopHost>;
     fn accessibility_factory(&self) -> AccessibilityFactory;
     fn spawn_shell(
         self: Box<Self>,

@@ -10,9 +10,9 @@ use ctk::{
 };
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, CondvarWaker, LoopWaker, PopupAck,
-    RuntimeClock, RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
-    SpawnedShell,
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck,
+    RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
+    SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
@@ -61,16 +61,12 @@ pub(crate) const NATIVE_FRAME: TiledEdges = TiledEdges { left: true, right: true
 pub struct AppleRuntimePlatform;
 
 impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
-    fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(AppleClock)
-    }
-
     fn thread_cpu_ms(&self) -> f64 {
         thread_cpu_ms()
     }
 
-    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
-        Ok(Arc::new(CondvarWaker::new(Arc::new(AppleClock))))
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        Arc::new(ThreadLoopHost::with_condvars(Arc::new(AppleClock)))
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {
