@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Controls::{MARGINS, POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_EXTERNAL_PEN};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext,
@@ -48,7 +48,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ToUnicode, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
-    GetPointerInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType,
+    GetPointerDevice, GetPointerInfo, GetPointerPenInfoHistory, GetPointerTouchInfo, GetPointerType,
     POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_INFO, POINTER_PEN_INFO,
     POINTER_TOUCH_INFO,
 };
@@ -886,7 +886,7 @@ struct ShellState {
     open_paths: Option<(usize, OpenFileHandler)>,
     menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
-    pen_devices: HashMap<usize, Arc<content_input::InputDevice>>,
+    pen_devices: HashMap<usize, (Arc<content_input::InputDevice>, content_input::SampleFlags)>,
     pen_down_ids: HashMap<u32, bool>,
     next_press_gen: u64,
     active_win32_grants: HashMap<u64, (u64, bool)>,
@@ -1339,13 +1339,16 @@ impl ShellState {
         }
     }
 
-    fn pen_device_for(&mut self, handle: HANDLE) -> Arc<content_input::InputDevice> {
+    fn pen_device_for(&mut self, handle: HANDLE) -> (Arc<content_input::InputDevice>, content_input::SampleFlags) {
         let key = handle.0 as usize;
         self.pen_devices
             .entry(key)
             .or_insert_with(|| {
                 let id = if key == 0 { 1 } else { key as u64 };
-                Arc::new(content_input::InputDevice {
+                let mut info = POINTER_DEVICE_INFO::default();
+                let external = unsafe { GetPointerDevice(handle, &mut info) }.is_ok()
+                    && info.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN;
+                (Arc::new(content_input::InputDevice {
                     id,
                     class: content_input::DeviceClass::Pen,
                     identity: content_input::DeviceIdentity { name: "Windows Pen".into(), serial: id, ..Default::default() },
@@ -1353,7 +1356,7 @@ impl ShellState {
                     features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
                     buttons: 2,
                     tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
-                })
+                }), if external { content_input::SampleFlags::INDIRECT_POINTER } else { content_input::SampleFlags::NONE })
             })
             .clone()
     }
@@ -1401,7 +1404,7 @@ impl ShellState {
         let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
         let modifiers = self.cached_modifiers;
-        let device = self.pen_device_for(base.sourceDevice);
+        let (device, device_flags) = self.pen_device_for(base.sourceDevice);
         let device_id = device.id;
         let scale = self.scale.max(0.5) as f32;
         let mut pending: Option<(ContactInput, bool)> = None;
@@ -1502,7 +1505,8 @@ impl ShellState {
             }
             let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
             let flags = content_input::SampleFlags(
-                if has_tilt { content_input::SampleFlags::MEASURED_TILT.0 } else { 0 }
+                device_flags.0
+                    | if has_tilt { content_input::SampleFlags::MEASURED_TILT.0 } else { 0 }
                     | if has_rotation { content_input::SampleFlags::BARREL_TWIST.0 } else { 0 },
             );
             let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
