@@ -4168,6 +4168,7 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn showing_drawing(&self) -> bool { self.presentation.showing }
     fn showing_navigator(&self) -> bool { self.presentation.navigator }
+    fn follows_contact(&self) -> bool { self.scale_display.as_ref().is_some_and(|display| display.contact_id().is_some()) }
     fn set_canvas_transition(&mut self, fade: layer_render::CanvasFade) { self.canvas_transition=fade; }
     fn telemetry(&self) -> layer_render::RendererTelemetry {
         let mut t = self.telemetry.snapshot(&self.device, &self.queue);

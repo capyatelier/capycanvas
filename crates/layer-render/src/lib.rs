@@ -1176,6 +1176,7 @@ pub trait CanvasRenderer {
     fn set_fill_reveal(&mut self, _reveal: Option<FillReveal>) {}
     fn showing_drawing(&self) -> bool { false }
     fn showing_navigator(&self) -> bool { false }
+    fn follows_contact(&self) -> bool { false }
     fn set_canvas_transition(&mut self, _fade: CanvasFade) {}
     fn flush_canvas_transition(&mut self) {}
     /// A retouching stroke whose source was not ready while the pen was down.

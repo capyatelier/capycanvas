@@ -1290,6 +1290,7 @@ impl ViewportPresenter {
     pub fn needs_overview_present(&self, renderer: &WgpuRasterizer, extent: [u32;2]) -> bool {
         assert!(self.standalone_overview);
         let previous=&self.history;
+        if previous.valid() && renderer.follows_contact() { return false; }
         let navigator=renderer.navigator.view().unwrap_or(&renderer.empty_view);
         !previous.valid()
             || self.presented_drawing!=Some(renderer.presentation)

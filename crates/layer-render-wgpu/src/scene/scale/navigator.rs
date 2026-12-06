@@ -345,6 +345,42 @@ mod tests {
     }
 
     #[test]
+    fn w1_a_contact_stroke_holds_the_standalone_navigator_until_the_contact_ends() {
+        let doc = document();
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let mut frame = packet(doc.scene(), doc.composition().size);
+        frame.composite_all = false;
+        frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
+        submit_settled(&mut r, frame);
+        let extent = [64; 2];
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut presenter = crate::ViewportPresenter::for_overview_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+        presenter.set_overviews(&r, &[crate::OverviewPlacement { bounds: [0., 0., 64., 64.], clip: None,
+            work_area: [[0., 0.], [64., 0.], [64., 64.], [0., 64.]], outline_linear: [1.; 3], scale: 1., opacity: 1. }]);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let (_texture, target) = crate::create_target(r.device(), extent, format, "W1 Navigator");
+        presenter.present_overviews(&r, &target, extent).unwrap();
+        let revision = r.navigator.revision;
+        let mut dab = crate::tests::test_dab([100., 100.], [0.9, 0.02, 0.1, 1.], 1.);
+        dab.radii = [20.; 2];
+        let batch = |start, end, dab: &crate::Dab| DabBatch { stroke_start: start, stroke_end: end, ..crate::test_support::dab_batch(
+            doc.working.target.unwrap(), crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen), dab.bounds()) };
+        for step in 1..=30u8 {
+            dab.center.x = 100. + f32::from(step) * 20.;
+            frame.time_seconds = f32::from(step) / 60.;
+            crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[dab], dab_batches: &[batch(step == 1, false, &dab)], ..frame }).unwrap();
+            assert!(r.follows_contact());
+            assert!(!presenter.needs_overview_present(&r, extent), "step {step} republished the Navigator during the contact");
+        }
+        assert!(r.navigator.revision > revision);
+        frame.time_seconds = 31. / 60.;
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[dab], dab_batches: &[batch(false, true, &dab)], ..frame }).unwrap();
+        submit_settled(&mut r, frame);
+        assert!(!r.follows_contact());
+        assert!(presenter.needs_overview_present(&r, extent));
+    }
+
+    #[test]
     fn a_contact_stroke_at_sixty_hertz_republishes_the_navigator_at_most_every_fifty_milliseconds() {
         let doc = document();
         let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
