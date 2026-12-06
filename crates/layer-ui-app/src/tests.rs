@@ -11758,8 +11758,13 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     let close = dialog_node(D::Header(DialogHeaderAction::Close), T::Activate);
     assert!(tree.nodes.iter().any(|(node, n)| *node == close && n.bounds().is_some()), "a subpage keeps GTK's close button");
 
-    let at = node_center(&mut host, dialog_node(D::ExportFit, T::Option(1)));
-    let fit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    let at = node_center(&mut host, dialog_node(D::ExportFit, T::Activate));
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    assert!(opened.popup_changed && host.active_menu_popup().is_some(), "Size is a combo row like GTK's");
+    let fit_label = session.export_dialog().unwrap().view.copy.fit_bounds.to_string();
+    let item = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
+        (node.role() == accesskit::Role::MenuItemRadio && node.label() == Some(fit_label.as_str())).then_some(*id)).expect("fit menu item");
+    let fit = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: item, data: None }, 3_500_000);
     publish_dialog(&mut host, &mut session, fit, &mut snap, 4_000_000);
     let width = dialog_node(D::ExportWidth, T::Field);
     let _ = a11y_action(&mut host, accesskit::Action::SetValue, width, Some(accesskit::ActionData::Value("300".into())), 5_000_000);

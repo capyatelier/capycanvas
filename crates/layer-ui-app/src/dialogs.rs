@@ -761,7 +761,8 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
         (D::ExportRendition, FormTarget::Option(index)) => act(A::Rendition { sdr: view.renditions.get(index)?.value }),
         (D::ExportClip, _) => act(A::Edit { action: ExportDraftAction::ClipHdrRange(!view.clip) }),
         (D::ExportPage(index), _) => act(A::Navigate { page: *EXPORT_PAGES.get(usize::from(index))? }),
-        (D::ExportFit, FormTarget::Option(index)) => act(A::Fit { enabled: index == 1 }),
+        (D::ExportFit, _) => Some(menu(&copy.size, [(false, copy.original_size.to_string(), true), (true, copy.fit_bounds.to_string(), true)],
+            view.show_size, |enabled| export_action(export, A::Fit { enabled }))),
         (D::ExportEnlarge, _) => act(A::Enlarge { enabled: !view.enlarge }),
         (D::ExportResolution, _) => Some(choices(&copy.resolution, &view.resolutions, &view.fields.resolution,
             |value| edit(ExportDraftAction::Resolution(value.clone())))),
@@ -927,10 +928,9 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             ])
         }
         ExportDialogPage::Size => {
-            let fit = [&copy.original_size, &copy.fit_bounds].into_iter().enumerate()
-                .map(|(index, label)| FormOption { label, icon: None, selected: view.show_size == (index == 1) }).collect();
+            let fit: &str = if view.show_size { &copy.fit_bounds } else { &copy.original_size };
             (&copy.image_size, vec![
-                Some(row(D::ExportFit, &copy.size, FormControl::Options(fit))),
+                Some(row(D::ExportFit, &copy.size, FormControl::MenuBelow(fit))),
                 shown(view.show_size, row(D::ExportWidth, &copy.maximum_width, number(D::ExportWidth))),
                 shown(view.show_size, row(D::ExportHeight, &copy.maximum_height, number(D::ExportHeight))),
                 shown(view.show_size, row(D::ExportEnlarge, &copy.enlarge, FormControl::Switch(view.enlarge))),
