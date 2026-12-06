@@ -1218,7 +1218,7 @@ impl OwnerRuntime {
         if snap.workspace_switcher_options.as_deref() != options {
             snap.workspace_switcher_options = options.cloned().map(Arc::new);
         }
-        let manager = self.workspaces.as_ref().map(|workspace| &workspace.view).filter(|view| view.dialog_open());
+        let manager = self.workspaces.as_ref().map(|workspace| &workspace.view).filter(|view| view.presented());
         if snap.workspace_manager.as_deref() != manager {
             snap.workspace_manager = manager.cloned().map(Arc::new);
         }
@@ -1226,7 +1226,7 @@ impl OwnerRuntime {
 
     fn workspace_presentation_stale(&self) -> bool {
         let Some(view) = self.workspaces.as_ref().map(|workspace| &workspace.view) else { return false };
-        self.snapshot.workspace_manager.as_deref() != Some(view).filter(|view| view.dialog_open())
+        self.snapshot.workspace_manager.as_deref() != Some(view).filter(|view| view.presented())
             || self.snapshot.workspace_switcher_menu.as_deref() != Some(&view.switcher_menu)
             || self.snapshot.workspace_switcher_options.as_deref() != Some(&view.switcher_options)
     }

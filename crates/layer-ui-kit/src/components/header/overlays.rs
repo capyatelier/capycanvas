@@ -1,5 +1,4 @@
-use super::{CanvasBarTarget, canvas_bar_controls, paint_canvas_action_bar,
-    paint_canvas_notice, paint_host_error_banner};
+use super::{CanvasBarTarget, NoticeActionSpec, StatusBanner, canvas_bar_controls, paint_canvas_action_bar, paint_status_banner};
 use super::ids as a11y;
 use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
@@ -18,6 +17,7 @@ use crate::{CapyButton, CapyClass, CapyDialog, CapyTheme, UI_FONT_PX, bounds_to_
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
+const WORKSPACE_STATUS_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 310;
 const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +26,7 @@ pub enum OverlayPart<A, I = ()> {
     CanvasBarMenu { key: u64, context: CanvasBarContext, id: CanvasBarMenuId, enabled: bool },
     NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
     RestartCanvas,
+    WorkspaceStatusAction { retry: bool },
     DialogScrim, DialogCard,
     CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryAction { discard: bool },
@@ -42,6 +43,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
             Self::NoticeAction { .. } => Some(ctk::a11y::keyed_node(NOTICE_ACTION_NODE_BASE, self.part_key())),
             Self::RestartCanvas => Some(RESTART_CANVAS_NODE_ID),
+            Self::WorkspaceStatusAction { retry } => Some(NodeId(WORKSPACE_STATUS_NODE_BASE + u64::from(*retry))),
             Self::CloseConfirmAction { decision, .. } => Some(match decision {
                 CloseDecision::Cancel => a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
                 CloseDecision::Discard => a11y::CLOSE_CONFIRM_DISCARD_NODE_ID,
@@ -71,6 +73,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
                 hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
             }
             Self::RestartCanvas => hash_key(12u8),
+            Self::WorkspaceStatusAction { retry } => hash_key(("workspace-status", *retry)),
             Self::Form(part) => hash_key((13u8, part)),
             Self::DialogBody => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
@@ -90,6 +93,7 @@ pub struct CanvasOverlayView<'a> {
     pub glass: GlassState,
     pub notice: Option<&'a layer_ui::Notice>,
     pub error: Option<&'a str>,
+    pub workspace: Option<&'a layer_ui::ManagerStatus>,
     pub placement: NoticePlacement,
     pub bar: Option<&'a CanvasBarView>,
     pub presentation: Option<layer_ui::CanvasBarPresentation>,
@@ -113,7 +117,8 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     let notice_rect = view.notice.map(|notice| {
         let mut children = Vec::new();
         if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
-        let nr = paint_canvas_notice(out, theme, notice.text.as_str(), &notice.actions, base_notice, glass, |out, idx, btn_rect| {
+        let specs: Vec<_> = notice.actions.iter().map(|action| NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }).collect();
+        let nr = paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, base_notice, glass, |out, idx, btn_rect| {
             let act = &notice.actions[idx];
             let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
             controls.button(part, act.enabled)
@@ -135,10 +140,12 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         nr
     });
 
+    let mut stacked = notice_rect;
     if let Some(err) = view.error {
-        let err_placement = base_notice.above_notice(notice_rect.map(rect_to_bounds));
+        let err_placement = base_notice.above_notice(stacked.map(rect_to_bounds));
         let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
-        let (err_rect, _) = paint_host_error_banner(out, theme, err, restart_label.as_ref(), err_placement, glass, |out, rect| {
+        let restart = [NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
+        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &restart, error: true }, err_placement, glass, |out, _, rect| {
             controls.button(OverlayPart::RestartCanvas, true)
                 .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
                     || labeled_button("restart-canvas", restart_label.as_ref(), rect))
@@ -150,6 +157,23 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             owner,
             || ctk::a11y::label_node("canvas-status", err, err_rect),
         );
+        stacked = Some(err_rect);
+    }
+
+    if let Some(status) = view.workspace {
+        let retry = layer_ui::ManagerAction::RetryStorage.label(loc);
+        let parts: Vec<_> = status.retry.then_some((true, retry.as_str())).into_iter()
+            .chain(status.action.as_ref().map(|action| (false, action.label.as_str()))).collect();
+        let specs: Vec<_> = parts.iter().map(|(retry, label)| NoticeActionSpec { label, accent: !retry, enabled: true }).collect();
+        let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
+        let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, glass, |out, idx, rect| {
+            let (retry, label) = parts[idx];
+            controls.button(OverlayPart::WorkspaceStatusAction { retry }, true)
+                .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", label, rect))
+        });
+        out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(WORKSPACE_STATUS_NODE_BASE + 2), owner,
+            || ctk::a11y::label_node("workspace-status", &status.text, rect));
+        bounds = bounds.union(rect);
     }
 
     out.set_base_rect(bounds, false);

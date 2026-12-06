@@ -5,7 +5,7 @@ use ctk::{
     dialog_key, hash_key, open_menu_popup,
 };
 use ctk_scene::Rect;
-use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
+use layer_ui::{ApplicationMenu, Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
@@ -25,6 +25,7 @@ pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<U
 pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
+            || s.workspace_manager.as_ref().is_some_and(|view| view.status.is_some())
     })
 }
 fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
@@ -54,7 +55,8 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     });
     let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
-    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), placement: base_notice,
+    let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
+    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(), placement: base_notice,
         bar, presentation, has_more, open_menu };
     let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
@@ -107,6 +109,11 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
             .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
             Some(AppIntent::from(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
         OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
+        OverlayPart::WorkspaceStatusAction { retry } => {
+            let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
+            let input = if *retry { status.retry.then_some(WorkspaceInput::Retry)? } else { WorkspaceInput::Form { action: status.action.as_ref()?.action.clone() } };
+            Some(AppIntent::from(layer_ui::workspace_input_action(input)))
+        }
         _ => None,
     }
 }
@@ -281,7 +288,8 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
     let state = ctx.state();
     ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| (part.node() == Some(node)).then(|| {
         match part {
-            OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas =>
+            OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
+                | OverlayPart::WorkspaceStatusAction { .. } =>
                 canvas_part_intent(state, ctx.hits(), part, *hit).map_or_else(Update::consumed, Update::intent),
             _ => popup_part_update(ctx, part, *hit),
         }
@@ -573,6 +581,38 @@ mod tests {
         session.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: "qqqzzzxx".into() } }).unwrap();
         let no_matches = session.localization().text(layer_ui::MessageId::NATIVE_SEARCH_NO_MATCHES).to_string();
         assert!(texts(&mut session, &mut host, 2_000).contains(&no_matches));
+    }
+
+    #[test]
+    fn workspace_storage_status_offers_retry_and_save_as_new_without_opening_the_manager() {
+        use layer_ui::{ManagerAction, ManagerButton, ManagerStatus, WorkspaceCommand, WorkspaceView};
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let loc = snap.settings.localization.clone();
+        let action = ManagerButton { label: ManagerAction::SaveAsNew.label(&loc), action: ManagerAction::SaveAsNew, enabled: true, primary: false };
+        snap.workspace_manager = Some(Arc::new(WorkspaceView {
+            status: Some(ManagerStatus { text: "Workspace changes could not be saved.".into(), error: true, retry: true, action: Some(action) }),
+            ..Default::default()
+        }));
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(Arc::new(snap), 0);
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(false), 1_000);
+        assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Workspace changes could not be saved.")));
+        assert!(host.active_menu_popup().is_none() && !modal_open(host.snapshot().unwrap()), "a status alone opens no dialog");
+        let tree = host.build_accessibility_tree();
+        let mut inputs = Vec::new();
+        for (index, (_, node)) in tree.nodes.iter().filter(|(_, n)| n.author_id() == Some("workspace-status-action")).enumerate() {
+            let r = node.bounds().unwrap();
+            let pt = [(r.x0 + r.x1) as f32 * 0.5, (r.y0 + r.y1) as f32 * 0.5];
+            let t = 2_000 + index as u64 * 10;
+            host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], t));
+            inputs.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, [1400.0, 900.0], t + 1))
+                .into_ui_actions().filter_map(|action| match action {
+                    UiAction::WorkspaceManager { command: WorkspaceCommand::Input { input } } => Some(input), _ => None,
+                }));
+        }
+        assert_eq!(inputs, [WorkspaceInput::Retry, WorkspaceInput::Form { action: ManagerAction::SaveAsNew }]);
     }
 
     #[test]

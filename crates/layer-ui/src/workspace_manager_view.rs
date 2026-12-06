@@ -282,6 +282,7 @@ impl WorkspaceView {
         });
     }
     pub fn dialog_open(&self) -> bool { self.page.is_some() || self.prompt.is_some() }
+    pub fn presented(&self) -> bool { self.dialog_open() || self.status.is_some() }
     pub fn row_menu(&self, index: usize, localization: &Localizer) -> Option<ContextMenu> {
         let row = self.rows.get(index)?;
         let options = row.options.iter().map(|button| {

@@ -1225,40 +1225,27 @@ fn paint_notice_action_button<T, O>(
     .finish();
 }
 
-pub fn paint_canvas_notice<T, O>(
+pub struct StatusBanner<'a> {
+    pub message: &'a str,
+    pub actions: &'a [NoticeActionSpec<'a>],
+    pub error: bool,
+}
+
+pub fn paint_status_banner<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
-    text: &str,
-    actions: &[layer_ui::NoticeAction],
+    banner: StatusBanner<'_>,
     placement: NoticePlacement,
     glass: GlassState,
     mut on_action: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
 ) -> Rect {
-    let layout = layout_canvas_notice(theme, text, actions.iter().map(|a| a.label.as_str()), placement);
-    layout.paint(ctx, theme, glass, text, false);
-    for (idx, (action, &btn_rect)) in actions.iter().zip(&layout.action_rects).enumerate() {
-        let state = on_action(ctx, idx, btn_rect);
-        paint_notice_action_button(ctx, theme, btn_rect, &NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }, state);
+    let layout = layout_canvas_notice(theme, banner.message, banner.actions.iter().map(|action| action.label), placement);
+    layout.paint(ctx, theme, glass, banner.message, banner.error);
+    for (idx, (action, &rect)) in banner.actions.iter().zip(&layout.action_rects).enumerate() {
+        let state = on_action(ctx, idx, rect);
+        paint_notice_action_button(ctx, theme, rect, action, state);
     }
     layout.rect
-}
-
-pub fn paint_host_error_banner<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    message: &str,
-    restart_label: &str,
-    placement: NoticePlacement,
-    glass: GlassState,
-    mut on_restart: impl FnMut(&mut PaintCtx<'_, T, O>, Rect) -> Interaction,
-) -> (Rect, Rect) {
-    let action = NoticeActionSpec { label: restart_label, accent: true, enabled: true };
-    let layout = layout_canvas_notice(theme, message, std::iter::once(restart_label), placement);
-    layout.paint(ctx, theme, glass, message, true);
-    let restart_rect = layout.action_rects[0];
-    let state = on_restart(ctx, restart_rect);
-    paint_notice_action_button(ctx, theme, restart_rect, &action, state);
-    (layout.rect, restart_rect)
 }
 
 #[cfg(test)]
@@ -1663,26 +1650,13 @@ mod tests {
                 layer_ui::Bounds::default(),
             )
             .above(Some(layer_ui::Bounds { x: bar_rect.x, y: bar_rect.y, width: bar_rect.width, height: bar_rect.height }));
-            let actions = [layer_ui::NoticeAction { id: layer_ui::NoticeActionId::NewPaintLayer, label: "New Paint Layer".into(), accent: true, enabled: true, reason: None }];
-            notice_r = paint_canvas_notice(
-                ctx,
-                &theme,
-                "Layer is locked",
-                &actions,
-                base_p,
-                glass(),
-                |_, _, _| Interaction::HOVER,
-            );
+            let actions = [NoticeActionSpec { label: "New Paint Layer", accent: true, enabled: true }];
+            notice_r = paint_status_banner(ctx, &theme, StatusBanner { message: "Layer is locked", actions: &actions, error: false },
+                base_p, glass(), |_, _, _| Interaction::HOVER);
             let err_p = base_p.above_notice(Some(crate::rect_to_bounds(notice_r)));
-            (err_r, restart_r) = paint_host_error_banner(
-                ctx,
-                &theme,
-                "GPU device lost",
-                "Restart Canvas",
-                err_p,
-                glass(),
-                |_, _| Interaction::default(),
-            );
+            let restart = [NoticeActionSpec { label: "Restart Canvas", accent: true, enabled: true }];
+            err_r = paint_status_banner(ctx, &theme, StatusBanner { message: "GPU device lost", actions: &restart, error: true },
+                err_p, glass(), |_, _, rect| { restart_r = rect; Interaction::default() });
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));

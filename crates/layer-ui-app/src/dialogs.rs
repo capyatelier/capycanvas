@@ -96,7 +96,7 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
             .or_else(|| snap.export_dialog.as_deref().map(Self::Export))
             .or_else(|| snap.document_properties.as_deref().map(Self::Properties))
-            .or_else(|| snap.workspace_manager.as_deref().map(Self::Workspace))
+            .or_else(|| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
