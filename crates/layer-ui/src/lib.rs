@@ -39,7 +39,7 @@ mod phone;
 mod dialog_presentation;
 mod menu_presentation;
 pub use menu_presentation::{MenuAnchor, MenuPresentation, MenuTarget};
-pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE};
+pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE, DOCUMENT_PROPERTIES_DIALOG_SIZE};
 pub use phone::{phone_ui, phone_window, phone_bar_begin, phone_bar_valid, phone_bar_step, PhoneBarInput, PhoneBarReply, CommandSearchPlacement, PhoneAction, PhoneBarContact, PhoneBarOutcome, PhoneLayout, PhoneMenu, PhoneMenuGeometry, PhoneMenuNavigation, PhoneMenuContact, PhoneMenuSwipe, PhoneMenuHit, PhoneMenuSettle, PhoneMenuInput, PhoneMenuReply, PhoneMenuRoute, PhoneMenuRow, PhoneMenuEllipsis, PhoneMenuClose, PhoneMenuPageView, PhoneMenuSwitcher, PhoneMenuView, PhoneState};
 pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
 mod document_sessions;
@@ -2064,6 +2064,7 @@ pub enum UiAction {
     PrepareExport { id: u32, owner: u64, recipe: ExportRecipe, location: DocumentLocation },
     ExportDialog { id: u32, action: ExportDialogAction },
     RespondExportDialog { id: u32, export: bool },
+    RespondDocumentProperties { id: u32, appearance: bool },
     CompleteRequest {
         id: u32,
         error: Option<String>,
@@ -2299,7 +2300,8 @@ pub use keymaps::{shortcut_default_caption, modifier_hold_help};
 pub mod native_copy;
 pub use native_copy::{NativeCopy, NativeCaption, RecoveryCopy};
 pub mod document_properties;
-pub use document_properties::{DocumentPropertiesView, document_properties};
+pub use document_properties::{DocumentPropertiesPublished, DocumentPropertiesView, document_properties};
+pub use layer_color::{DocumentInfo, InspectedDocumentInfo};
 pub mod color_feature_error;
 pub use color_feature_error::ColorFeatureError;
 

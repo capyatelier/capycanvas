@@ -10945,3 +10945,32 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     assert!(snap.export_dialog.is_none());
     assert!(host.build_accessibility_tree().nodes.iter().all(|(node, _)| *node != export));
 }
+
+#[test]
+fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_request() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, DocumentRequest, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::DocumentProperties }).unwrap();
+    let id = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Properties })).unwrap().id;
+    let info = layer_ui::DocumentInfo::capture(&session.document_snapshot().unwrap()).inspect().unwrap();
+    session.show_document_properties(id, info).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let view = &snap.document_properties.as_ref().unwrap().view;
+    assert!(tree.nodes.iter().any(|(_, node)| node.label().is_some_and(|label| label == view.title.as_ref())));
+    assert!(tree.nodes.iter().any(|(node, _)| *node == dialog_node(D::PropertiesAppearance, T::Activate)));
+
+    let done = dialog_node(D::Header(DialogHeaderAction::Close), T::Activate);
+    let at = node_center(&host, done);
+    let closed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    assert!(closed.ui_actions().any(|a| *a == UiAction::RespondDocumentProperties { id, appearance: false }));
+    publish_dialog(&mut host, &mut session, closed, &mut snap, 2_000_000);
+    assert!(snap.document_properties.is_none());
+    assert!(!session.state().requests.iter().any(|r| r.id == id));
+}

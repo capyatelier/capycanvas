@@ -36,6 +36,7 @@ enum ResultKind {
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
+    Properties(Result<layer_ui::InspectedDocumentInfo, String>),
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
@@ -479,6 +480,10 @@ impl HostRequests {
                     new.push(id);
                     continue;
                 }
+                HostRequestKind::Document { request: DocumentRequest::Properties } if session.document_properties().is_none() => {
+                    let info = layer_ui::DocumentInfo::capture(&session.document_snapshot()?);
+                    self.submit(id, move || ResultKind::Properties(info.inspect()));
+                }
                 HostRequestKind::Document { request: DocumentRequest::Export { repeat, .. } } => {
                     exports.push((id, repeat.clone()));
                     continue;
@@ -629,6 +634,8 @@ impl HostRequests {
                 Err(error) => session.complete_document_request(id.request, Err(error)),
             },
             ResultKind::ExportSource(Err(error)) => session.complete_document_request(id.request, Err(error)),
+            ResultKind::Properties(Ok(info)) => session.show_document_properties(id.request, info),
+            ResultKind::Properties(Err(error)) => session.complete_document_request(id.request, Err(error)),
             ResultKind::Exported(result, remembered) => {
                 let change = finish_export(session, id.request, result, &job);
                 if let Err(reason) = remembered { session.set_host_error_copy(Some(DocumentHostErrorCopy::ExportPreferences(reason))); }

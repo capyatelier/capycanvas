@@ -3,7 +3,7 @@ use layer_core::{BlendSpace, authored::PaintBasePolicy, color::{SampleDepth, sou
 use serde::Serialize;
 use std::sync::Arc;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct DocumentPropertiesView {
     pub dialog: crate::DialogIntent,
     pub title: Arc<str>,
@@ -55,6 +55,12 @@ pub fn document_properties(info: &layer_color::InspectedDocumentInfo, localizer:
     }).collect();
     DocumentPropertiesView { dialog:crate::DialogIntent::alert_editor(Some(crate::DialogPrimary::Close), false), title: localizer.text(MessageId::COLOR_PROPERTIES_TITLE), source_images: localizer.text(MessageId::COLOR_PROPERTIES_SOURCE_IMAGES), done: localizer.text(MessageId::COMMON_DONE), proof: localizer.text(MessageId::COLOR_FEATURES_PROOF_TITLE), rows, sources }
 }
+#[derive(Debug)]
+pub struct DocumentPropertiesPublished {
+    pub id: u32,
+    pub view: DocumentPropertiesView,
+}
+
 pub(crate) fn source_channels_label(channels: SourceChannels, localizer: &Localizer) -> Arc<str> {
     match channels {
         SourceChannels::Rgb | SourceChannels::Rgba => "RGB".into(),

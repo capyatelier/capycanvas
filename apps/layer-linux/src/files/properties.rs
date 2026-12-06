@@ -39,12 +39,12 @@ pub(crate) async fn show(w: &Rc<Workspace>) -> Result<bool, String> {
     let scroll = crate::input::pen_scroller(gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
-        .max_content_height(450)
+        .max_content_height(layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE[1] as i32)
         .child(&body)
         .build());
     let dialog = adw::AlertDialog::builder()
         .heading(view.title.as_ref())
-        .content_width(440)
+        .content_width(layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE[0] as i32)
         .extra_child(&scroll)
         .build();
     dialog.set_widget_name("document-properties-dialog");

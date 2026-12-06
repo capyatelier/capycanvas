@@ -201,6 +201,7 @@ pub const PREFERENCES_DIALOG_SIZE: [f32; 2] = [1000., 744.];
 pub const TOOL_PICKER_DIALOG_SIZE: [f32; 2] = [480., 560.];
 pub const TOOLBAR_MANAGER_DIALOG_SIZE: [f32; 2] = [480., 420.];
 pub const EXPORT_DIALOG_SIZE: [f32; 2] = [480., 680.];
+pub const DOCUMENT_PROPERTIES_DIALOG_SIZE: [f32; 2] = [440., 450.];
 
 pub fn preferences_content_width(width: f32, minimum: f32) -> f32 {
     let lower = 400_f32.max(minimum + 24.);

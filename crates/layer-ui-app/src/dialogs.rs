@@ -1,7 +1,7 @@
 use ctk::{ScrollAreaKey, StableTransformPool, TextFieldEvent};
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
-    DialogHeaderAction, DialogPresentation, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
+    DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot,
@@ -29,6 +29,7 @@ pub enum DialogItem {
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
     ExportProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
+    PropertyRow, PropertiesAppearance,
 }
 
 const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
@@ -49,6 +50,7 @@ pub(crate) enum OpenDialog<'a> {
     CanvasSize(&'a CanvasSizeView),
     ImageSize(&'a ImageSizeView),
     Export(&'a ExportDialogPublished),
+    Properties(&'a DocumentPropertiesPublished),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -84,6 +86,7 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
             .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
             .or_else(|| snap.export_dialog.as_deref().map(Self::Export))
+            .or_else(|| snap.document_properties.as_deref().map(Self::Properties))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
@@ -92,6 +95,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
+            Self::Properties(_) => false,
         }
     }
 
@@ -105,6 +109,7 @@ impl<'a> OpenDialog<'a> {
             Self::CanvasSize(_) => ctk::hash_key(5u8),
             Self::ImageSize(_) => ctk::hash_key(6u8),
             Self::Export(export) => ctk::hash_key(("export", export.id, export.view.page.tag(), export.view.page == ExportDialogPage::SavePreset)),
+            Self::Properties(properties) => ctk::hash_key(("document-properties", properties.id)),
         }
     }
 
@@ -152,6 +157,7 @@ impl<'a> OpenDialog<'a> {
                     ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
                 }
             }
+            Self::Properties(_) => Vec::new(),
         }
     }
 
@@ -161,7 +167,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) => None,
-            Self::Export(_) => None,
+            Self::Export(_) | Self::Properties(_) => None,
         };
         let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
         let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
@@ -175,6 +181,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
                 single_pane),
+            (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
         }
     }
 
@@ -209,6 +216,7 @@ impl<'a> OpenDialog<'a> {
                     DialogHeaderAction::Cancel | DialogHeaderAction::Close => UiAction::RespondExportDialog { id: export.id, export: false },
                 })
             }
+            (Self::Properties(properties), _) => Some(UiAction::RespondDocumentProperties { id: properties.id, appearance: false }),
         }
     }
 
@@ -298,6 +306,8 @@ impl<'a> OpenDialog<'a> {
                 view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
                 |resample| image_size(ImageSizeAction::Resample { resample }))),
             (Self::Export(export), item, target) => export_activation(export, item, target),
+            (Self::Properties(properties), D::PropertiesAppearance, _) =>
+                Some(Activation::Action(UiAction::RespondDocumentProperties { id: properties.id, appearance: true })),
             _ => None,
         }
     }
@@ -374,6 +384,8 @@ impl<'a> OpenDialog<'a> {
                 let (title, form) = export_form(&export.view, fields);
                 (export.view.dialog, title, layer_ui::EXPORT_DIALOG_SIZE, None, form)
             }
+            Self::Properties(properties) =>
+                (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -416,6 +428,7 @@ impl<'a> OpenDialog<'a> {
                 (&export.view.copy.common.save, export.view.name_valid, CapyButton::Accent),
             (Self::Export(export), DialogHeaderAction::Primary) => (&export.view.copy.choose_file, export.view.can_export, CapyButton::Accent),
             (Self::Export(export), _) => (&export.view.copy.common.cancel, true, CapyButton::Standard),
+            (Self::Properties(properties), _) => (&properties.view.done, true, CapyButton::Accent),
         }
     }
 }
@@ -452,6 +465,16 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
         (D::ExportPresetOperation(index), _) => act(A::BeginPreset { operation: *PRESET_OPERATIONS.get(usize::from(index))? }),
         _ => None,
     }
+}
+
+fn property_row((title, detail): &(String, String)) -> FormBlock<'_, DialogItem> {
+    FormBlock::Row(FormRow { id: DialogItem::PropertyRow, label: title, description: detail, control: FormControl::Value(""), enabled: true })
+}
+
+fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogItem> {
+    let sources = (!view.sources.is_empty()).then(|| FormBlock::Heading(&*view.source_images));
+    Form { blocks: view.rows.iter().map(property_row).chain(sources).chain(view.sources.iter().map(property_row))
+        .chain([row(DialogItem::PropertiesAppearance, "", FormControl::Action(&view.proof))]).collect() }
 }
 
 fn chosen<'a, T: PartialEq>(choices: &'a [ExportChoice<T>], current: &T) -> &'a str {

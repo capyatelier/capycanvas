@@ -4684,6 +4684,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (HOST, false)
             }
             UiAction::RespondExportDialog { id, export } => (self.respond_export_dialog(id, export)?, false),
+            UiAction::RespondDocumentProperties { id, appearance } => {
+                let mut regions = self.complete_document_request(id, Ok(true))?.regions;
+                if appearance { regions |= self.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup })?.regions; }
+                (regions, false)
+            }
             UiAction::CompleteRequest { id, error } => {
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);

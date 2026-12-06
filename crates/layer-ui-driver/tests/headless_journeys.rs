@@ -1386,6 +1386,23 @@ fn export_request_previews_in_the_shared_dialog_then_writes_the_chosen_file() {
 }
 
 #[test]
+fn document_properties_request_inspects_off_the_owner_thread_and_done_completes_it() {
+    let headless = HeadlessApp::launch_default().unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    app.dispatch(UiAction::Invoke { command: CommandId::DocumentProperties }).unwrap();
+    assert!(settled(&|s| s.document_properties.as_ref().is_some_and(|dialog| !dialog.view.rows.is_empty())), "Properties opens with the inspected rows");
+    let id = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document_properties.as_ref().unwrap().id;
+    app.dispatch(UiAction::RespondDocumentProperties { id, appearance: false }).unwrap();
+    assert!(settled(&|s| s.document_properties.is_none() && s.host.requests.is_empty() && s.host.host_error.is_none()), "Done completes the request");
+    headless.close();
+}
+
+#[test]
 fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() {
     use layer_ui::{LengthUnit, NewDrawingAction};
     let headless = HeadlessApp::launch_default().unwrap();

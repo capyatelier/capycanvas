@@ -428,10 +428,11 @@ pub(super) struct DocumentFiles {
     pub(super) last_export: Option<ExportRepeat>,
     pending_export: Option<(u64, u64, ExportRepeat)>,
     export_dialog: Option<(u32, ExportDialogState)>,
+    properties: Option<(u32, crate::InspectedDocumentInfo)>,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
@@ -820,6 +821,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (id, state) = self.files.export_dialog.as_ref().filter(|(_, state)| !state.confirmed())?;
         Some(crate::ExportDialogPublished { id: *id, view: state.view(self.localization()) })
     }
+    pub fn show_document_properties(&mut self, id: u32, info: crate::InspectedDocumentInfo) -> Result<UiChange, String> {
+        if !matches!(self.document_request(id)?, DocumentRequest::Properties) { return Err(FileFailure::UnknownRequest.message(self.localization())); }
+        self.files.properties = Some((id, info));
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn document_properties(&self) -> Option<crate::DocumentPropertiesPublished> {
+        let (id, info) = self.files.properties.as_ref()?;
+        Some(crate::DocumentPropertiesPublished { id: *id, view: crate::document_properties(info, self.localization()) })
+    }
     pub fn export_dialog_confirmed(&self, id: u32) -> bool {
         self.files.export_dialog.as_ref().is_some_and(|(request, state)| *request == id && state.confirmed())
     }
@@ -927,6 +937,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.pinned = None;
         let captured = self.files.captured_rasters.take();
         self.files.export_dialog=None;
+        self.files.properties = None;
         self.files.pending_copy = None;
         self.state.requests.retain(|r| r.id != id);
         let success = result == Ok(true);
