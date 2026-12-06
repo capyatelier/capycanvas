@@ -880,6 +880,7 @@ struct FrameReport {
     paper_drawn: std::sync::atomic::AtomicU64,
     showing_drawing: AtomicBool,
     showing_navigator: AtomicBool,
+    region_cache_prepared: AtomicBool,
     wet: std::sync::Mutex<layer_render::WetStatus>,
 }
 #[derive(Clone, Copy)]
@@ -1551,6 +1552,9 @@ impl RenderWorker {
     #[cfg(any(test, feature = "test-support"))]
     pub fn worker_is_retired(&self) -> bool {
         self.retirement.as_ref().is_some_and(|retirement| retirement.is_complete())
+    }
+    pub fn region_cache_prepared(&self) -> bool {
+        self.report.region_cache_prepared.load(Ordering::Acquire)
     }
     pub fn frames_drawn(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
@@ -3185,6 +3189,7 @@ impl Worker {
             && self.renderer.settled()
             && (self.hidden || !self.pending_present && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
+        report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
         update_pending_work(report, pending, &self.wake, &self.presented_chrome);
         demand
     }

@@ -2447,9 +2447,8 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
     )
     .expect("new 2048x1024 drawing");
     headless.app().open_project(doc).expect("open 2048x1024 project");
-    let _ = headless.wait_idle(Duration::from_secs(15)).expect("idle after open");
-    std::thread::sleep(Duration::from_millis(250));
-    let before = headless.wait_idle(Duration::from_secs(10)).expect("settled before AutoSelect");
+    let before = headless.wait_idle(Duration::from_secs(15)).expect("idle after open");
+    assert!(!before.region_cache_prepared, "no region cache is prepared before AutoSelect");
 
     headless
         .app()
@@ -2458,17 +2457,14 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
         })
         .expect("dispatch AutoSelect");
 
-    let saw_prewarm = wait_until(Duration::from_secs(8), || {
-        headless
-            .app()
-            .query_owner()
-            .is_ok_and(|q| q.frames_rendered >= before.frames_rendered + 3)
+    let prepared = wait_until(Duration::from_secs(10), || {
+        headless.app().query_owner().is_ok_and(|q| q.region_cache_prepared)
     });
     let after = headless.wait_idle(Duration::from_secs(10)).expect("idle after AutoSelect");
     headless.close();
     assert!(
-        saw_prewarm,
-        "owner did not drive idle background region-cache prewarm frames: before={} after={}",
+        prepared,
+        "owner did not drive the idle background region-cache prewarm to completion: frames {} -> {}",
         before.frames_rendered, after.frames_rendered
     );
 }

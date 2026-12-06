@@ -2612,6 +2612,7 @@ impl OwnerRuntime {
             frames_rendered: engine.metrics().frames,
             frames_idle: engine.backend().frames_idle(),
             frames_drawn: engine.backend().frames_drawn(),
+            region_cache_prepared: engine.backend().region_cache_prepared(),
             pending_document_edits: engine.has_pending_input() || engine.has_pending_document_edits(),
             document_revision: state.document_file.revision,
             camera_revision: state.camera.revision,

@@ -1045,6 +1045,9 @@ impl WgpuRasterizer {
         self.regions.as_ref().is_some_and(|r| r.pending.is_some() || r.running.is_some() || r.areas.as_ref().is_some_and(areas::AreasJob::awaits_result)
             || r.waiting.as_ref().is_some_and(|(_,wait)|matches!(wait,frame_demand::UnitWait::Ready(_))))
     }
+    pub fn region_cache_prepared(&self) -> bool {
+        self.regions.as_ref().is_some_and(|regions| regions.preparation.is_some() && !regions.background_pending())
+    }
     pub fn region_pending(&self) -> bool {
         self.regions
             .as_ref()
