@@ -72,6 +72,14 @@ mod tests {
     }
 
     #[test]
+    fn switcher_pills_hover_like_gtk_choice_wells_and_header_tools_like_chrome_controls() {
+        let theme = CapyTheme::light_default();
+        let hover_alpha = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::HOVER).fill.0[3];
+        assert!((hover_alpha(CapyButton::Pill) - 0.08).abs() < 1e-6);
+        assert!((hover_alpha(CapyButton::Header) - 0.10).abs() < 1e-6);
+    }
+
+    #[test]
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = theme.metrics.radius.corner_shape;

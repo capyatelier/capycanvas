@@ -972,7 +972,7 @@ impl ButtonCatalog for CapyTheme {
             transition: Some(m.motion.control_state()),
         };
         let (hover_a, press_a) = match class {
-            CapyButton::Header | CapyButton::Pill => (0.10, 0.16),
+            CapyButton::Header => (0.10, 0.16),
             _ => (0.08, 0.16),
         };
         match class {
