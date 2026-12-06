@@ -885,7 +885,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Color(swatch) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", row.label, Some(r)));
-                let border = if state.is_focused() { Border::new(theme.palette.accent, theme.metrics.border.selected) }
+                let border = if state.is_focus_visible() { Border::new(theme.palette.accent, theme.metrics.border.selected) }
                     else { Border::new(theme.palette.border, theme.metrics.border.thin) };
                 ctx.declare(control).radii(Radii::uniform(theme.metrics.radius.control)).fill(swatch.color).border(border).finish();
             }
@@ -999,7 +999,7 @@ fn choice_node(role: Role, entry: &FormEntry<'_>, rect: Rect) -> Node {
 fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, Border) {
     let c = &theme.palette;
     let base = if selected { c.selection } else { Color::TRANSPARENT };
-    let border = if state.is_focused() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
+    let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
     (theme.state_tint(base, state, 0.08, 0.16), border)
 }
 
@@ -1049,7 +1049,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
 fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &FormChip<'_>, cell: Rect, state: Interaction, layout: SwatchLayout) {
     let c = &theme.palette;
     if layout == SwatchLayout::Grid {
-        let ring = if chip.selected || state.is_focused() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::new(c.border, theme.metrics.border.thin) };
+        let ring = if chip.selected || state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::new(c.border, theme.metrics.border.thin) };
         ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(chip.swatch.color, state, 0.08, 0.16)).border(ring).finish();
         return;
     }
@@ -1062,7 +1062,7 @@ fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &
         let fill = if chip.swatch.color.0[3] > 0.0 { chip.swatch.color } else { c.text.with_alpha(f.swatch_empty_opacity) };
         ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(fill, state, 0.08, 0.16)).border(ring).finish();
     }
-    if chip.selected || state.is_focused() {
+    if chip.selected || state.is_focus_visible() {
         let outline = cell.expand(f.swatch_outline[0] + f.swatch_outline[1]);
         ctx.declare(outline).radii(Radii::uniform(outline.width * 0.5)).shape(ShapeKind::Circle).border(Border::new(c.text, f.swatch_outline[1])).finish();
     }
@@ -1100,7 +1100,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     let c = &theme.palette;
     let base = if entry.selected { m.fg.with_alpha(m.fg.0[3] * NAV_SELECTED) } else { Color::TRANSPARENT };
     let fill = theme.state_tint(base, state, NAV_HOVER, NAV_PRESS);
-    let border = if state.is_focused() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
+    let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
     ctx.declare(cell).radius(m.f.nav_row_radius).shape(ShapeKind::Circle).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.fg } else { m.off };
     let size = theme.metrics.icon.md;
