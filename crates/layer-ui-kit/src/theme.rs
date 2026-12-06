@@ -1505,7 +1505,7 @@ impl SeparatorCatalog for CapyTheme {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CapyMenu { #[default] Context, Button, ChoiceList }
+pub enum CapyMenu { #[default] Context, Button, ChoiceList, Phone }
 
 impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
@@ -1540,6 +1540,7 @@ impl MenuCatalog for CapyTheme {
         s.surface_shape = ctk_scene::ShapeKind::Circle;
         s.item_radius = 9.0;
         s.item_pad_x = 12.;
+        s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
         s.shortcut_gap = 12.;
         s.text = m.typography.body;
         s.shortcut_text = m.typography.body;

@@ -319,7 +319,7 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
         let switcher = view.switcher.as_ref().expect("the main page carries the workspace switcher");
         let other = switcher.choices.iter().position(|choice| choice.selected != Some(true)).unwrap();
         let [choice, options, row] = [M::SwitcherChoice(other), M::SwitcherOptions, M::Switcher].map(|part| menu_rect(&phone, part).expect("the switcher sits inline"));
-        assert!((menu_rect(&phone, M::Row([0, 0])).unwrap().y - row.max_y()).abs() < 1., "{viewport:?}: the switcher row keeps its own slot right above the drawing row");
+        assert!((menu_rect(&phone, M::Row([0, 0])).unwrap().y - row.max_y() - 4.).abs() < 1., "{viewport:?}: the switcher row keeps its own slot and GTK's 4 px gap above the drawing row");
         let inside = |r: ctk_scene::Rect| r.x >= row.x && r.max_x() <= row.max_x() && r.y >= row.y && r.max_y() <= row.max_y();
         assert!(inside(choice) && inside(options) && options.max_x() < row.max_x() - row.width * 0.1, "{viewport:?}: the switcher sits inside its row, clear of the chevron");
         assert_eq!(phone.tap([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]), [switcher.choices[other].action.clone().unwrap()]);

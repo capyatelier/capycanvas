@@ -164,7 +164,7 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         .finish();
     if item.has_submenu {
         let ar = Rect::new(
-            end - style.icon_size,
+            end - style.icon_size + style.arrow_outset,
             item_rect.y + (item_rect.height - style.icon_size) * 0.5,
             style.icon_size,
             style.icon_size,

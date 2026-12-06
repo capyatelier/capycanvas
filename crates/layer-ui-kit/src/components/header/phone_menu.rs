@@ -51,7 +51,7 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
             node
         })
     } else { Interaction::NONE };
-    let style = ctk::MenuCatalog::menu_style(theme, CapyMenu::Context, out.tone, state);
+    let style = ctk::MenuCatalog::menu_style(theme, CapyMenu::Phone, out.tone, state);
     let arrow = Rect::new(row.max_x() - style.item_pad_x - style.icon_size, row.y + (row.height - style.icon_size) * 0.5, style.icon_size, style.icon_size);
     out.declare(arrow).icon(style.submenu_icon, style.submenu_color, None).finish();
     let choices: Vec<_> = switcher.choices.iter().enumerate().map(|(index, choice)| layer_ui::WorkspaceChoice { id: index.to_string(), name: choice.label.clone() }).collect();
@@ -80,7 +80,22 @@ impl ChromeControl for PhoneMenuPart {
     fn focus_node(&self) -> Option<NodeId> { Some(self.node()) }
 }
 
-pub fn phone_menu_style(theme: &CapyTheme) -> MenuStyle { theme.popup_menu_style(CapyMenu::Context, None) }
+pub fn phone_menu_style(theme: &CapyTheme) -> MenuStyle { theme.popup_menu_style(CapyMenu::Phone, None) }
+
+const SWITCHER_ROW_GAP: f32 = 4.;
+
+fn place_page(view: &PhoneMenuView, page: &PhoneMenuPageView, origin: [f32; 2], width: Option<f32>, style: &MenuStyle) -> (InlineMenu<()>, Vec<PhoneMenuPart>) {
+    let (sections, parts) = page_rows(view, page);
+    let mut menu = InlineMenu::place(sections, origin, width, style);
+    if let Some(index) = parts.iter().position(|part| *part == PhoneMenuPart::Switcher) {
+        let below = menu.rows[index].rect.max_y();
+        for rect in menu.rows.iter_mut().map(|row| &mut row.rect).chain(&mut menu.separators).filter(|rect| rect.y >= below) {
+            rect.y += SWITCHER_ROW_GAP;
+        }
+        menu.size.height += SWITCHER_ROW_GAP;
+    }
+    (menu, parts)
+}
 
 fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupItemSpec<()>>>, Vec<PhoneMenuPart>) {
     let mut sections = Vec::new();
@@ -118,8 +133,7 @@ pub struct PhoneMenuFrame { pub placement: DrawerPlacement, pub geometry: PhoneM
 
 pub fn place_phone_menu(view: &PhoneMenuView, layout: &PhoneLayout, viewport: [f32; 2], theme: &CapyTheme) -> Option<PhoneMenuFrame> {
     let style = phone_menu_style(theme);
-    let (sections, _) = page_rows(view, page(view, &PhoneMenuRoute::default())?);
-    let root = InlineMenu::place(sections, [0., 0.], None, &style);
+    let (root, _) = place_page(view, page(view, &PhoneMenuRoute::default())?, [0., 0.], None, &style);
     let row = style.row_height;
     let width = layout.menu_width(root.size.width, root.size.width, row);
     let placement = layout.menu(viewport, width, root.size.height + 2. * style.pad_y, row)?;
@@ -183,18 +197,16 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         }
         paint_separator(out, theme, origin(geometry.separator), CapySeparator::Divider);
         let Some(current) = page(content.view, content.route) else { return };
-        let (sections, mut parts) = page_rows(content.view, current);
-        let mut menu = InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style);
+        let (mut menu, mut parts) = place_page(content.view, current, [list.x, list.y + style.pad_y], Some(list.width), &style);
         let switcher_row = parts.iter().position(|part| *part == PhoneMenuPart::Switcher).map(|index| { parts.remove(index); menu.rows.remove(index) });
         let swiping = content.reveal > 0.;
         let parent = content.parent.and_then(|route| page(content.view, route)).filter(|_| swiping).map(|parent| {
-            let (sections, _) = page_rows(content.view, parent);
-            InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style)
+            place_page(content.view, parent, [list.x, list.y + style.pad_y], Some(list.width), &style).0
         });
         let area = DialogScrollArea { pool: content.pool, key: content.scroll_key.clone(), class: crate::CapyClass, viewport: list,
             content_height: menu.size.height + 2. * style.pad_y, shows_scrollbar: content.shows_scrollbar };
         PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
-            |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Context, &style, [0., 0.], |_| Interaction::NONE) },
+            |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Phone, &style, [0., 0.], |_| Interaction::NONE) },
             |out, offset| content.scroll.paint(out, theme, area, page_hit, |out, _| {
                 let mut states = vec![Interaction::NONE; menu.rows.iter().map(|row| row.index + 1).max().unwrap_or(0)];
                 for (row, &part) in menu.rows.iter().zip(&parts) {
@@ -224,7 +236,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                         });
                     }
                 }
-                menu.paint(out, theme, CapyMenu::Context, &style, offset, |index| states[index]);
+                menu.paint(out, theme, CapyMenu::Phone, &style, offset, |index| states[index]);
                 if let (Some(switcher), Some(row)) = (&content.view.switcher, &switcher_row) {
                     paint_menu_switcher(out, theme, &mut controls, owner, &mut children, switcher, row.rect.translate(offset[0], offset[1]), glass, !swiping);
                 }

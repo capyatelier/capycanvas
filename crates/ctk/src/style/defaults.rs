@@ -373,7 +373,7 @@ impl MenuCatalog for DefaultTheme {
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,
             anchor_align: crate::PlacementAlign::Start, anchor_gap: 0.0, has_pointer: false, background_clip: ctk_scene::BackgroundClip::BorderBox,
-            label_list: false, item_pad_x: 10., shortcut_gap: 16.,
+            label_list: false, item_pad_x: 10., shortcut_gap: 16., arrow_outset: 0.,
             min_width: 196.0, max_width: 280.0, item_radius: t.radius.control, item_fill,
             text_color: if state.is_disabled() { c.secondary_text.with_alpha(0.45) } else { c.text },
             shortcut_color: if state.is_disabled() { c.secondary_text.with_alpha(0.45) } else { c.secondary_text }, icon_color: c.secondary_text, submenu_color: c.secondary_text, check_color: c.accent,
