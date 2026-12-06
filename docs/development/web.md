@@ -75,6 +75,9 @@ instantiate the same module: byte jobs run on `ctk-web` worker lanes, and
 workspaces use `apps/layer-web`'s `workspace-store.js` on `workspace-worker.js`.
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
+`node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
+closes it with Escape, a press on its owner and a press outside, and checks that
+the UI presents each change;
 `node crates/ctk-web/smoke/teardown.mjs` checks that closing a ctk web app
 detaches its canvases and listeners before teardown finishes;
 `node crates/ctk-web/smoke/services.mjs` checks the browser file, clipboard and

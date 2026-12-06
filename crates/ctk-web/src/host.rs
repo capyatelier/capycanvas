@@ -14,7 +14,7 @@ use wasm_bindgen::closure::Closure;
 const DEFAULT_PERIOD_NS: u64 = 16_666_667;
 const JOB_SLICE_NS: u64 = 4_000_000;
 
-type FrameHook = Rc<dyn Fn(FrameTarget)>;
+type FrameHook = Rc<dyn Fn()>;
 type TurnHook = Rc<dyn Fn()>;
 
 struct Driver {
@@ -257,7 +257,7 @@ fn frame(time_ns: u64) {
     let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
     before_turn();
     if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
-        hook(target);
+        hook();
     }
     let next = SCHEDULER.with(|scheduler| scheduler.frame(due_by_ns));
     after_turn();

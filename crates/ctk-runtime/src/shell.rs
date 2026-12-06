@@ -3,7 +3,7 @@ use crate::router::{
     ContentEventSink, InWindowMenu, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
 };
 use crate::state::{
-    CompMsg, CompSender, FrameTarget, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellLayout, ShellUiMsg,
+    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellLayout, ShellUiMsg,
     ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
@@ -132,8 +132,7 @@ impl FrameCallbackGate {
         self.requested.load(Ordering::Acquire)
     }
 
-    pub fn tick(&self, core: &RuntimeCore, comp_tx: &CompSender, target: FrameTarget) {
-        core.record_frame_target(target);
+    pub fn frame(&self, comp_tx: &CompSender) {
         if self.requested.swap(false, Ordering::AcqRel) {
             let _ = comp_tx.send(CompMsg::FrameCallbackDone);
         }
@@ -414,6 +413,25 @@ mod tests {
                 _ => "other".to_owned(),
             };
             self.0.lock().unwrap().push(name);
+        }
+    }
+
+    #[test]
+    fn a_browser_frame_answers_one_requested_frame_callback_and_never_paces_the_ui_by_latch_slots() {
+        let core = RuntimeCore::default();
+        let (raw_comp, comp_rx) = mpsc::channel();
+        let comp_tx = CompSender::new(raw_comp, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))));
+        let gate = FrameCallbackGate::default();
+        let period = 16_666_667;
+        for frame in 1..=3u64 {
+            gate.frame(&comp_tx);
+            assert!(comp_rx.try_recv().is_err(), "a frame with no pending callback sends nothing");
+            assert!(gate.request());
+            gate.frame(&comp_tx);
+            assert!(matches!(comp_rx.try_recv(), Ok(CompMsg::FrameCallbackDone)));
+            let callback_ns = frame * period + 500_000;
+            assert!(crate::pacing::next_latch_slot(core.compositor.ui_clock.as_ref(), callback_ns, 0, crate::pacing::INITIAL_LATCH_LEAD_NS).is_none(),
+                "a changed UI presents in the frame that answered its callback, not at a latch slot between browser frames");
         }
     }
 

@@ -209,8 +209,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             std::rc::Rc::new(|| {
                 with_shell(WebShell::flush_touches);
             }),
-            std::rc::Rc::new(move |target| {
-                with_shell(|shell| gate.tick(&shell.input.link.core, &shell.input.link.comp_tx, target));
+            std::rc::Rc::new(move || {
+                with_shell(|shell| gate.frame(&shell.input.link.comp_tx));
             }),
             std::rc::Rc::new(|| {
                 if with_shell(WebShell::drain_commands) == Some(true) {
