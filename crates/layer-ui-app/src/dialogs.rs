@@ -607,10 +607,9 @@ impl<'a> OpenDialog<'a> {
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane),
             Self::ColorEditor(view, display) => {
-                let title = if self.subpage(single_pane) { &view.copy.all_swatches } else { &view.copy.edit };
                 let (side, form) = color_editor_form(view, display, fields, single_pane);
                 let side = side.map(|form| PageSidebar { kind: PaneKind::Aside, title: "", start: None, form });
-                (view.editor.dialog, &**title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
+                (view.editor.dialog, &*view.copy.edit, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
