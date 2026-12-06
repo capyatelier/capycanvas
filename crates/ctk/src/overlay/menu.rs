@@ -124,8 +124,8 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     let shortcut_tint = style.shortcut_color;
     let gutter_y = item_rect.y + (item_rect.height - style.icon_size) * 0.5;
     let first_r = Rect::new(item_rect.x + style.item_pad_x, gutter_y, style.icon_size, style.icon_size);
-    let slots = u8::from(item.section_has_gutter) + u8::from(item.section_has_dual_gutter);
-    if item.section_has_gutter {
+    let slots = u8::from(item.indicator_gutter) + u8::from(item.icon.is_some());
+    if item.indicator_gutter {
         match item.selected {
             Some(crate::ChoiceIndicator::Check(true)) => { ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish(); }
             Some(crate::ChoiceIndicator::Radio(active)) => {
@@ -140,10 +140,10 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
             }
             _ => {}
         }
-        if let Some(icon) = item.icon {
-            let dx = if item.section_has_dual_gutter { style.icon_size + 6. } else { 0. };
-            ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
-        }
+    }
+    if let Some(icon) = item.icon {
+        let dx = if item.indicator_gutter { style.icon_size + 6. } else { 0. };
+        ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
     }
     let label_x = item_rect.x + style.label_offset(slots);
     let end = item_rect.max_x() - style.item_pad_x;
@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_paints_per_section_gutter_icons_headings_disabled_dim_focus_ring_and_light_surface() {
+    fn menu_paints_a_menu_wide_check_gutter_inline_icons_headings_disabled_dim_focus_ring_and_light_surface() {
         let light = DefaultTheme::light();
         let dark = DefaultTheme::dark();
         let light_style = light.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
@@ -282,6 +282,12 @@ mod tests {
             _ => None,
         });
         assert_eq!(grid_x, rulers_x);
+        let export_x = scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Export" => Some(run.rect.x),
+            _ => None,
+        });
+        assert_eq!(export_x.zip(grid_x).map(|(e, g)| e - g), Some(light_style.icon_size + 6.));
+        assert!(!scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "view-grid")));
 
         let export_icon_alpha = scene.display_list.commands.iter().find_map(|c| match c {
             DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "document-export" => Some(tint[3]),

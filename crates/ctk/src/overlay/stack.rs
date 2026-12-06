@@ -88,8 +88,7 @@ impl<A> PopupItemSpec<A> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PopupItemLayout<A> {
-    pub index: usize, pub rect: Rect, pub icon: Option<IconId>,
-    pub section_has_gutter: bool, pub section_has_dual_gutter: bool,
+    pub index: usize, pub rect: Rect, pub icon: Option<IconId>, pub indicator_gutter: bool,
     section: usize, spec: PopupItemSpec<A>,
 }
 
@@ -253,42 +252,19 @@ impl<M, A> PopupModel<M, A> {
             .map(|s| s.into_iter().filter(|i| !i.label.is_empty()).collect::<Vec<_>>())
             .filter(|v| !v.is_empty())
             .collect();
-        let section_gutters: Vec<(bool, bool)> = flat
-            .iter()
-            .map(|sec| {
-                let has_check = sec.iter().any(|i| !i.heading && i.selected.is_some());
-                if style.label_list { return (has_check, false); }
-                let has_icon = sec.iter().any(|i| !i.heading && i.icon.is_some());
-                let dual = sec.iter().any(|i| !i.heading && i.selected.is_some() && i.icon.is_some());
-                (has_check || has_icon, dual)
-            })
-            .collect();
-        let has_leading_gutter = section_gutters.iter().any(|(g, _)| *g);
+        let has_leading_gutter = flat.iter().flatten().any(|i| !i.heading && i.selected.is_some());
+        let inline_icon = |item: &PopupItemSpec<A>| item.icon.filter(|_| !style.label_list && !item.heading && item.selected.is_none());
         let mut max_text_w = style.min_width - style.pad_x * 2.0;
-        for (section, &(sec_gutter, sec_dual)) in flat.iter().zip(&section_gutters) {
-            for item in section {
-                let sub = item.has_submenu || !item.submenu.is_empty();
-                let slots = if item.heading || !sec_gutter {
-                    0
-                } else if sec_dual {
-                    2
-                } else {
-                    1
-                };
-                max_text_w = max_text_w.max(item_width(
-                    &item.label,
-                    item.shortcut.as_deref(),
-                    item.heading,
-                    slots,
-                    sub,
-                ));
-            }
+        for item in flat.iter().flatten() {
+            let sub = item.has_submenu || !item.submenu.is_empty();
+            let slots = if item.heading { 0 } else { u8::from(has_leading_gutter) + u8::from(inline_icon(item).is_some()) };
+            max_text_w = max_text_w.max(item_width(&item.label, item.shortcut.as_deref(), item.heading, slots, sub));
         }
         let min_width = if style.label_list { style.min_width.max(anchor_rect.width) } else { style.min_width };
         let width = (max_text_w + style.pad_x * 2.0).clamp(min_width, style.max_width.max(min_width));
         let row_w = (width - style.pad_x * 2.0).max(32.0);
         let (mut y, mut items, mut separator_ys) = (style.pad_y, Vec::new(), Vec::new());
-        for (s_idx, (section, (sec_gutter, sec_dual))) in flat.into_iter().zip(section_gutters).enumerate() {
+        for (s_idx, section) in flat.into_iter().enumerate() {
             if s_idx > 0 {
                 separator_ys.push(y + style.separator_height * 0.5);
                 y += style.separator_height;
@@ -299,9 +275,8 @@ impl<M, A> PopupModel<M, A> {
                 items.push(PopupItemLayout {
                     index: items.len(),
                     rect: Rect::new(style.pad_x, y, row_w, row_h),
-                    section: s_idx, icon: item.icon.filter(|_| !style.label_list),
-                    section_has_gutter: sec_gutter && !item.heading,
-                    section_has_dual_gutter: sec_dual && !item.heading,
+                    section: s_idx, icon: inline_icon(&item),
+                    indicator_gutter: has_leading_gutter && !item.heading,
                     spec: PopupItemSpec { enabled: item.enabled && !item.heading, has_submenu, ..item },
                 });
                 y += row_h;
@@ -2018,10 +1993,10 @@ mod tests {
         assert!(!themed.surface_changed(&menu));
         let sub_row = {
             let root = stack.top_menu().unwrap();
-            assert!(!root.items[0].section_has_gutter);
-            assert!(root.items[1].section_has_gutter);
-            assert!(root.items[2].section_has_gutter);
-            assert!(!root.items[3].section_has_gutter);
+            assert!(!root.items[0].indicator_gutter);
+            assert!(root.items[1].indicator_gutter);
+            assert!(root.items[2].indicator_gutter);
+            assert!(root.items[3].indicator_gutter);
             root.items[3].rect
         };
 
