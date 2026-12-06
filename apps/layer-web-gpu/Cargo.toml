@@ -24,7 +24,7 @@ layer-workspace = { path = "../../crates/layer-workspace" }
 wasm-bindgen = "0.2.128"
 wasm-bindgen-futures = "0.4.78"
 wgpu.workspace = true
-web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement", "Window"] }
+web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement", "MediaQueryList", "Window"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 console_error_panic_hook = "0.1"

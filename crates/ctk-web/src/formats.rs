@@ -14,6 +14,14 @@ pub(crate) fn page_lifecycle(event: &str, visible: bool) -> Lifecycle {
     }
 }
 
+pub(crate) fn css_px(value: &str) -> f32 {
+    value.trim().strip_suffix("px").and_then(|number| number.trim().parse::<f32>().ok()).filter(|px| px.is_finite() && *px >= 0.0).unwrap_or(0.0)
+}
+
+pub(crate) fn safari_rotation_step(previous_degrees: f32, degrees: f32) -> f32 {
+    (degrees - previous_degrees).to_radians()
+}
+
 pub(crate) fn clipboard_format(media_type: &str) -> String {
     format!("web {media_type}")
 }
@@ -26,6 +34,17 @@ pub(crate) fn app_media_type(format: &str, known: &[&'static str]) -> Option<&'s
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn web8_safe_area_insets_read_from_css_pixels_and_safari_rotation_arrives_as_steps() {
+        assert_eq!(css_px("47px"), 47.0);
+        assert_eq!(css_px(" 0.5px "), 0.5);
+        assert_eq!(css_px(""), 0.0);
+        assert_eq!(css_px("auto"), 0.0);
+        assert_eq!(css_px("-3px"), 0.0);
+        assert!((safari_rotation_step(10.0, 25.0) - 15f32.to_radians()).abs() < 1e-6);
+        assert_eq!(safari_rotation_step(25.0, 25.0), 0.0);
+    }
 
     #[test]
     fn web6_page_hide_and_freeze_reach_the_owner_as_hidden_and_suspended_whatever_the_visibility() {

@@ -12,11 +12,12 @@ use ctk_runtime::platform::{
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
+use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
 use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupPlacement, ShellLink};
 use ctk_runtime::state::{
-    CompSender, FrameTarget, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+    CompSender, FrameTarget, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
-use ctk::{TiledEdges, WindowCapabilities};
+use ctk::{EdgeInsets, TiledEdges, WindowCapabilities, WindowInsets};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -133,6 +134,10 @@ struct WebShell {
     cursor_device: ctk::CursorDevice,
     text: web_sys::HtmlTextAreaElement,
     ime: ImeComposer,
+    services: Arc<crate::services::WebServices>,
+    drag: Option<DragSession>,
+    gesture_rotation: f32,
+    safe_area: Option<web_sys::HtmlElement>,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
 }
@@ -176,6 +181,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::HOVER.0 | DeviceFeatures::ERASER.0), 2));
         let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
         EXIT.with(|exit| *exit.borrow_mut() = Exit::default());
+        #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
+        let services = Arc::new(crate::services::WebServices::new(crate::languages::browser_languages()));
+        let safe_area = safe_area_probe(&document, &root);
         SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
             root: root.clone(),
             layers,
@@ -186,6 +194,10 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             pen,
             cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             cursor_device: ctk::CursorDevice::Pointer,
+            services: services.clone(),
+            drag: None,
+            gesture_rotation: 0.0,
+            safe_area,
             _listeners: listen(&root, &document, &text),
             text,
             ime: ImeComposer::default(),
@@ -209,8 +221,6 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 }
             }),
         );
-        #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
-        let services = Arc::new(crate::services::WebServices::new(crate::languages::browser_languages()));
         Ok((
             ShellReady {
                 embedded: WebEmbedded,
@@ -259,6 +269,18 @@ pub(crate) fn root_element() -> Option<web_sys::HtmlElement> {
     SHELL.with(|shell| shell.try_borrow().ok()?.as_ref().map(|shell| shell.root.clone()))
 }
 
+fn safe_area_probe(document: &web_sys::Document, root: &web_sys::HtmlElement) -> Option<web_sys::HtmlElement> {
+    let probe: web_sys::HtmlElement = document.create_element("div").ok()?.dyn_into().ok()?;
+    let style = probe.style();
+    for (name, value) in [("position", "absolute"), ("visibility", "hidden"), ("pointer-events", "none"), ("width", "0"), ("height", "0"),
+        ("padding-top", "env(safe-area-inset-top)"), ("padding-right", "env(safe-area-inset-right)"),
+        ("padding-bottom", "env(safe-area-inset-bottom)"), ("padding-left", "env(safe-area-inset-left)")] {
+        let _ = style.set_property(name, value);
+    }
+    root.append_child(&probe).ok()?;
+    Some(probe)
+}
+
 fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
     SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
 }
@@ -279,6 +301,17 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         on(root, name, WebShell::pointer);
     }
     on(root, "wheel", WebShell::wheel);
+    for name in ["dragenter", "dragover", "dragleave", "drop"] {
+        on(root, name, WebShell::drag);
+    }
+    for name in ["gesturestart", "gesturechange", "gestureend"] {
+        on(root, name, WebShell::gesture);
+    }
+    on(document, "fullscreenchange", |shell, _| shell.publish_layout());
+    on(&window, "languagechange", |shell, _| {
+        let current = shell.services.system_settings().current();
+        shell.services.system_settings().publish(SystemSettings { languages: crate::languages::browser_languages(), ..(*current).clone() });
+    });
     on(root, "contextmenu", |_, event| event.prevent_default());
     on(root, "mousedown", |_, event| event.prevent_default());
     for name in ["compositionupdate", "compositionend"] {
@@ -325,6 +358,9 @@ impl Drop for WebShell {
         for canvas in &self.layers {
             canvas.remove();
         }
+        if let Some(probe) = &self.safe_area {
+            probe.remove();
+        }
     }
 }
 
@@ -347,20 +383,103 @@ impl WebShell {
             let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
             let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
         }
+        self.publish_layout();
+    }
+
+    fn publish_layout(&mut self) {
         self.serial = self.serial.wrapping_add(1).max(1);
+        let document = web_sys::window().and_then(|window| window.document());
         let layout = ShellLayout {
-            size: SurfaceSize::Physical(physical),
-            scale,
+            size: SurfaceSize::Physical(self.physical),
+            scale: self.scale,
             refresh_hz: 1_000_000_000.0 / host::period_ns() as f64,
             maximized: true,
-            fullscreen: false,
+            fullscreen: document.as_ref().is_some_and(|document| document.fullscreen_element().is_some()),
+            insets: WindowInsets { safe_area: self.safe_area(), ..WindowInsets::default() },
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
-            activated: web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.has_focus().unwrap_or(true)),
+            activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
             configured: true,
             ..ShellLayout::default()
         };
         self.input.link.publish_layout(layout, self.serial, false, now_ns());
+    }
+
+    fn safe_area(&self) -> EdgeInsets {
+        let Some(style) = self.safe_area.as_ref().and_then(|probe| web_sys::window()?.get_computed_style(probe).ok().flatten()) else {
+            return EdgeInsets::default();
+        };
+        let side = |name: &str| crate::formats::css_px(&style.get_property_value(name).unwrap_or_default());
+        EdgeInsets { top: side("padding-top"), right: side("padding-right"), bottom: side("padding-bottom"), left: side("padding-left") }
+    }
+
+    fn drag(&mut self, event: web_sys::Event) {
+        let Ok(event) = event.dyn_into::<web_sys::DragEvent>() else { return };
+        let Some(transfer) = event.data_transfer() else { return };
+        if !transfer.types().iter().any(|kind| kind.as_string().as_deref() == Some("Files")) { return; }
+        event.prevent_default();
+        let position = [event.offset_x() as f32, event.offset_y() as f32];
+        let time_ns = event_ns(event.time_stamp());
+        match event.type_().as_str() {
+            "dragleave" => {
+                if let Some(session) = self.drag.take() {
+                    let closed = self.input.route(RouterInput::Drop(session.input(DropPhase::Leave, position, None, time_ns)));
+                    self.hide_popups(closed);
+                }
+            }
+            "drop" => {
+                let session = self.drag.take().unwrap_or_else(|| DragSession::new(DataKinds::FILES));
+                let list = transfer.files();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let mut files = Vec::new();
+                    for file in (0..list.as_ref().map_or(0, web_sys::FileList::length)).filter_map(|index| list.as_ref()?.get(index)) {
+                        match crate::files::from_file(file, None).await {
+                            Ok(file) => files.push(file),
+                            Err(error) => web_sys::console::error_2(&"Reading a dropped file failed".into(), &error),
+                        }
+                    }
+                    with_shell(|shell| {
+                        let closed = shell.input.route(RouterInput::Drop(session.input(DropPhase::Drop, position, Some(files), time_ns)));
+                        shell.hide_popups(closed);
+                    });
+                });
+            }
+            kind => {
+                let phase = if self.drag.is_none() || kind == "dragenter" { DropPhase::Enter } else { DropPhase::Move };
+                let session = self.drag.get_or_insert_with(|| DragSession::new(DataKinds::FILES)).clone();
+                let closed = self.input.route(RouterInput::Drop(session.input(phase, position, None, time_ns)));
+                self.hide_popups(closed);
+                transfer.set_drop_effect(if session.accepts() { "copy" } else { "none" });
+            }
+        }
+    }
+
+    fn gesture(&mut self, event: web_sys::Event) {
+        event.prevent_default();
+        let number = |name: &str| js_sys::Reflect::get(&event, &name.into()).ok().and_then(|value| value.as_f64()).unwrap_or(0.0) as f32;
+        let (scale, rotation) = (number("scale"), number("rotation"));
+        let (phase, gesture_scale, rotation_radians) = match event.type_().as_str() {
+            "gesturestart" => {
+                self.gesture_rotation = rotation;
+                (GesturePhase::Begin, Some(1.0), 0.0)
+            }
+            "gesturechange" => {
+                let step = crate::formats::safari_rotation_step(self.gesture_rotation, rotation);
+                self.gesture_rotation = rotation;
+                (GesturePhase::Update, Some(scale), step)
+            }
+            _ => (GesturePhase::End, None, 0.0),
+        };
+        let closed = self.input.route(RouterInput::Pinch {
+            phase, origin_logical: None, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32, gesture_scale, rotation_radians,
+        });
+        self.hide_popups(closed);
+    }
+
+    fn set_fullscreen(&self, fullscreen: bool) {
+        let Some(document) = web_sys::window().and_then(|window| window.document()) else { return };
+        if fullscreen == document.fullscreen_element().is_some() { return; }
+        let _ = if fullscreen { self.root.request_fullscreen() } else { document.exit_fullscreen(); Ok(()) };
     }
 
     fn page_lifecycle(&mut self, event: &str) {
@@ -634,6 +753,7 @@ impl WebShell {
                     }
                 }
                 ShellCmd::SetImeState(state) => self.set_ime(state),
+                ShellCmd::SetFullscreen(fullscreen) => self.set_fullscreen(fullscreen),
                 ShellCmd::RequestClose => self.input.link.request_close(),
                 ShellCmd::CloseWindow => return true,
                 _ => {}
