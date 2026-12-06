@@ -976,12 +976,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn brush_settings_drag_area(&self, viewport: [f32; 2]) -> crate::session::response_calibration::ResponseArea {
         let [left, right, titlebar] = self.state.workspace.layout.titlebar_insets;
         let layout = self.layout(viewport);
-        let top = layout.work_area.y.max(titlebar);
-        let bottom = if layout.status.height > 0. { layout.status.y } else { viewport[1] };
+        let phone = &self.state.phone;
+        let [safe_left, safe_top, safe_right, safe_bottom] = std::array::from_fn::<f32, 4, _>(|side| phone.insets[side].max(phone.safe_area[side]));
+        let top = layout.work_area.y.max(titlebar).max(safe_top);
+        let bottom = if layout.status.height > 0. { layout.status.y } else { viewport[1] }.min(viewport[1] - safe_bottom);
         let bounds = Bounds {
-            x: 0.,
+            x: safe_left,
             y: top,
-            width: viewport[0],
+            width: (viewport[0] - safe_left - safe_right).max(0.),
             height: (bottom - top).max(0.),
         };
         crate::session::response_calibration::ResponseArea {

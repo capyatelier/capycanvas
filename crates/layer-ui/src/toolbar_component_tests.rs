@@ -1847,7 +1847,7 @@ fn normalized_component_schema(component: &ToolbarComponentView) -> serde_json::
                 if map.contains_key("group_id") && map.contains_key("group") {
                     map.remove("group");
                 }
-                for key in ["label", "title", "tooltip", "description", "disabled_reason", "hint"] {
+                for key in ["label", "title", "tooltip", "description", "disabled_reason", "hint", "pen_range"] {
                     map.remove(key);
                 }
                 for value in map.values_mut() {
@@ -1914,7 +1914,7 @@ fn normalized_component_schema(component: &ToolbarComponentView) -> serde_json::
 }
 
 #[test]
-fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs() {
+fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
     use layer_core::DefaultBrushPreset as P;
 
     for platform in [Platform::Windows, Platform::Mac, Platform::Ios] {
@@ -1929,25 +1929,11 @@ fn hosts_without_brush_settings_keep_stable_toolbar_option_schemas_during_scrubs
 
         for preset in [P::GPen, P::Paintbrush, P::Spray] {
             s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
-            assert!(s.state().key_settings.is_none(), "{platform:?} {preset:?}: key_settings belongs to Brush Settings hosts");
-            assert!(
-                s.state().tool_settings.iter().all(|setting| !tool_settings::editor_only(setting.id)),
-                "{platform:?} {preset:?}: editor-only controls stay hidden"
-            );
 
             let options_before = s.state().toolbar_component(ToolbarControl::TOOL_OPTIONS).unwrap();
             let slider_before = s.state().toolbar_component(ToolbarControl::BrushSizeSlider).unwrap();
             let options_schema_before = normalized_component_schema(&options_before);
             let slider_schema_before = normalized_component_schema(&slider_before);
-
-            for setting in &s.state().tool_settings {
-                assert_eq!(setting.details, crate::ToolSettingDetails::default(), "{platform:?} {preset:?} {}: Brush Settings details leaked", setting.id);
-            }
-            assert!(!s.state().brush_changed, "{platform:?} {preset:?}: the Edit Brush mark belongs to Brush Settings hosts");
-            let options_json = serde_json::to_string(&options_before).unwrap();
-            for forbidden in ["\"pen_range\"", "\"pen_tooltip\"", "\"inputs\"", "\"changed\"", "\"description\"", "\"dynamics\""] {
-                assert!(!options_json.contains(forbidden), "{platform:?} {preset:?}: {forbidden} leaked into toolbar JSON");
-            }
 
             let context = s.state().toolbar_context();
             let scrub = |s: &mut UiSession<Recorder>, value: f32| {

@@ -793,7 +793,6 @@ impl CommandId {
         match self {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
             Self::NewWindow => platform.native_windows(),
-            Self::EditBrush | Self::ResetBrush => matches!(platform, Platform::Gtk | Platform::Web | Platform::Android),
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,
         }

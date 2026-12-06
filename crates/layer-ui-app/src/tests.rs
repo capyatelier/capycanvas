@@ -11307,3 +11307,97 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
     assert!(radius(&session).is_none());
     assert!(session.state().layers.len() > layers, "Apply inserts the separated layers");
 }
+
+#[test]
+fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_area_and_edits_by_touch() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, PhoneAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1180.0, 820.0];
+    let mut session = test_session_for_viewport(Platform::Ios, [2360, 1640]);
+    let safe_area = [24.0, 24.0, 24.0, 20.0];
+    session.dispatch(UiAction::Phone { action: PhoneAction::Metrics { native: [0.0; 2], native_counts: [0; 2], insets: [0.0; 4], corners: [0.0; 4],
+        safe_area, movable: false, keyboard: 0.0 } }).unwrap();
+    let mut snap = apply_host_measurements(&mut session, viewport, 2.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 0);
+    let rect_of = |host: &WorkspaceHost, pick: &dyn Fn(&crate::panels::PanelPart) -> bool| host.latest_layout().hits.iter()
+        .find_map(|(r, hit)| host.latest_layout().parts.with_panel(*hit, |_, part| pick(part).then_some(*r)).flatten());
+    let touch_tap = |host: &mut WorkspaceHost, r: ctk_scene::Rect, t: u64| {
+        let at = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        let mut actions: Vec<_> = host.touch_event(1, ContactPhase::Down, at, viewport, t).into_ui_actions().collect();
+        actions.extend(host.touch_event(1, ContactPhase::Up, at, viewport, t + 50_000_000).into_ui_actions());
+        actions
+    };
+    let brush_tool = host.latest_layout().hits.iter().find_map(|(r, hit)| matches!(host.latest_layout().parts.header(*hit),
+        Some(crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush } }, .. })).then_some(*r))
+        .expect("the iPad title bar has the brush tool");
+    let mut pending = touch_tap(&mut host, brush_tool, 1_000_000);
+    for step in 0..4 {
+        for action in pending { session.dispatch(action).unwrap(); }
+        snap = snap_from(&mut session, Some(&snap), 2 + step);
+        host.update_snapshot(snap.clone(), 100_000_000 * (step + 2));
+        pending = host.build_scene(viewport, 2.0, Some(true), 100_000_000 * (step + 2)).actions;
+    }
+    let edit = rect_of(&host, &|part| matches!(part.button_action(), Some(UiAction::Invoke { command: CommandId::EditBrush })))
+        .expect("the brush tool's drawer offers Edit Brush");
+    let actions = touch_tap(&mut host, edit, 700_000_000);
+    assert!(actions.contains(&UiAction::Invoke { command: CommandId::EditBrush }), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 6);
+    host.update_snapshot(snap.clone(), 800_000_000);
+    let built = host.build_scene(viewport, 2.0, Some(true), 800_000_000);
+    for action in built.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 7);
+    host.update_snapshot(snap.clone(), 850_000_000);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 850_000_000);
+    let view = session.state().brush_settings.clone().expect("Brush Settings opens on iPad");
+    let b = view.bounds;
+    assert!(b.x >= safe_area[0] && b.y >= safe_area[1] && b.x + b.width <= viewport[0] - safe_area[2] && b.y + b.height <= viewport[1] - safe_area[3],
+        "the panel fits inside the safe area: {b:?}");
+
+    let row = view.shown.iter().flat_map(|group| &group.rows).find(|row| !row.setting.details.dynamics.is_empty())
+        .expect("a row with pen dynamics").clone();
+    let slider = node(B::Setting(row.setting.id), T::Slider);
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("slider row is mounted");
+    let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+    let (left, right) = (bounds.x0 as f32 + 2.0, bounds.x1 as f32 - 2.0);
+    let mut slid: Vec<_> = host.touch_event(2, ContactPhase::Down, [left, y], viewport, 1_000_000_000).into_ui_actions().collect();
+    for step in 1..=4 {
+        slid.extend(host.touch_event(2, ContactPhase::Move, [left + (right - left) * step as f32 / 4.0, y], viewport, 1_000_000_000 + step * 16_000_000).into_ui_actions());
+    }
+    slid.extend(host.touch_event(2, ContactPhase::Up, [right, y], viewport, 1_100_000_000).into_ui_actions());
+    let edits: Vec<_> = slid.iter().filter_map(|a| match a { UiAction::SetToolSetting { id, value } if *id == row.setting.id => Some(*value), _ => None }).collect();
+    assert!(edits.len() > 1 && edits.last() > edits.first(), "a touch drag moves the slider: {slid:?}");
+    for action in slid { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 8);
+    host.update_snapshot(snap.clone(), 5_000_000_000);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 5_000_000_000);
+
+    let tap = |host: &mut WorkspaceHost, node: accesskit::NodeId, t: u64| {
+        let at = node_center(host, node);
+        let mut actions: Vec<_> = host.touch_event(3, ContactPhase::Down, at, viewport, t).into_ui_actions().collect();
+        actions.extend(host.touch_event(3, ContactPhase::Up, at, viewport, t + 50_000_000).into_ui_actions());
+        let _ = host.build_scene(viewport, 2.0, Some(true), t + 60_000_000);
+        actions
+    };
+    let _ = tap(&mut host, node(B::Setting(row.setting.id), T::Toggle(0)), 6_000_000_000);
+    let dynamic = node(B::Dynamic(row.setting.details.dynamics[0].setting.id), T::Slider);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(n, _)| *n == dynamic), "tapping the pen button opens the row's dynamics");
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename }).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 9);
+    host.update_snapshot(snap.clone(), 6_500_000_000);
+    let _ = host.build_scene(viewport, 2.0, Some(true), 6_500_000_000);
+    let rename = tap(&mut host, node(B::Name, T::Activate), 6_600_000_000);
+    assert!(rename.contains(&UiAction::BrushSettings { action: BrushSettingsAction::BeginRename }), "tapping an own brush's name renames it in place: {rename:?}");
+
+    let closed = tap(&mut host, node(B::Close, T::Activate), 7_000_000_000);
+    assert!(closed.contains(&UiAction::BrushSettings { action: BrushSettingsAction::Close }), "{closed:?}");
+}

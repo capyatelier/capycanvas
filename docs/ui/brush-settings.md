@@ -9,8 +9,8 @@ Tool panel, in the brush's menu or in command search, or <kbd>F5</kbd> (on
 desktop hosts; <kbd>F5</kbd> stays browser-reserved on Web) opens it,
 as tool tiles open their drawer on a second press (`ToolSetView::tap`). Tool Set
 marks a changed brush with a dot. Lists without Edit Brush,
-such as the Tools panel, only choose. It is on GTK, Web and Android; Apple and
-Windows keep the Tool panel until they present it.
+such as the Tools panel, only choose. Every host has it: GTK and the ctk GPU
+UI on Linux, Windows, Android, Apple and Web.
 
 Shared Rust owns the content: `brush_settings.rs` builds `BrushSettingsView` from
 the same setting definitions as the Tool panel, so every setting a brush uses
@@ -88,15 +88,13 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   each with up to two pen input glyphs, then "+n", and the pen's band. As in
   Clip Studio Paint, a row that can follow the pen but has no dynamics shows the
   faint pen instead; the glyphs or the pen open the same pop-up as in Brush
-  Settings (`ToolSettingDetails::dynamics`, which only Brush Settings hosts
-  receive). A footer follows with Edit Brush…, marked with a dot while the brush
+  Settings (`ToolSettingDetails::dynamics`). A footer follows with Edit Brush…, marked with a dot while the brush
   has changes (`UiState::brush_changed`), and, once it has changes, Reset
   (`tool_action_label`; command search keeps Reset Brush), which works with the
   editor closed (`ToolActionRow::Brush` hides its disabled
   commands). The eye on each other row shows that setting in the Tool panel
   too, per brush, saved as `ToolMemory::panel`; rows always in the Tool panel
-  show a dimmed eye. Hosts without Brush Settings keep every setting in the
-  Tool panel. The bubble's ring keeps its own list, edited from the bubble.
+  show a dimmed eye. The bubble's ring keeps its own list, edited from the bubble.
 - **Pen dynamics.** After a setting's label, glyphs name the pen inputs that
   drive it (pressure, tilt, twist, speed, direction, random, fade), up to three
   and then "+n", and a lighter band on the slider's track shows the range the

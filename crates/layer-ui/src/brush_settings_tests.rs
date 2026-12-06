@@ -82,8 +82,8 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
 }
 
 #[test]
-fn tapping_the_selected_brush_opens_brush_settings_where_the_editor_exists() {
-    for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Windows] {
+fn tapping_the_selected_brush_opens_brush_settings_on_every_platform() {
+    for platform in Platform::ALL {
         let mut s = session(platform);
         let (spray, eraser) = (UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }, UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 });
         s.dispatch(spray.clone()).unwrap();
@@ -91,25 +91,20 @@ fn tapping_the_selected_brush_opens_brush_settings_where_the_editor_exists() {
         assert_eq!(s.state.tool_set.tap(&eraser), eraser, "tapping another brush chooses it");
         let edit = s.state.tool_set.edit.clone();
         assert_eq!(s.state.tool_panel_presentation(Panel::Brushes, None).edit, edit.as_ref());
-        if CommandId::EditBrush.available_on(platform) {
-            assert_eq!(edit, Some(UiAction::Invoke { command: CommandId::EditBrush }));
-            assert_eq!(s.state.tool_set.tap(&spray), edit.clone().unwrap(), "tapping the selected brush edits it");
-            assert_eq!(s.state.tool_panel(Panel::Tools).tap(&spray), spray, "lists without Edit Brush only choose");
-            s.dispatch(edit.unwrap()).unwrap();
-            assert!(s.state.brush_settings.is_some());
-            s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
-            assert_eq!(s.state.brush_settings.as_ref().unwrap().preset, DefaultBrushPreset::Eraser as u32);
-            s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
-            let shrunk = s.state.brush_settings.as_ref().expect("panel stays open in its shrunk state");
-            assert!(!shrunk.available);
-            assert_eq!(shrunk.empty_message.as_ref(), "Choose a brush to edit");
-            assert!(shrunk.sections.is_empty());
-            s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
-            assert!(s.state.brush_settings.as_ref().unwrap().available);
-        } else {
-            assert_eq!((edit, s.state.tool_set.tap(&spray)), (None, spray));
-            assert!(s.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).is_err() || s.state.brush_settings.is_none());
-        }
+        assert_eq!(edit, Some(UiAction::Invoke { command: CommandId::EditBrush }), "{platform:?}");
+        assert_eq!(s.state.tool_set.tap(&spray), edit.clone().unwrap(), "tapping the selected brush edits it");
+        assert_eq!(s.state.tool_panel(Panel::Tools).tap(&spray), spray, "lists without Edit Brush only choose");
+        s.dispatch(edit.unwrap()).unwrap();
+        assert!(s.state.brush_settings.is_some());
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 }).unwrap();
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().preset, DefaultBrushPreset::Eraser as u32);
+        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
+        let shrunk = s.state.brush_settings.as_ref().expect("panel stays open in its shrunk state");
+        assert!(!shrunk.available);
+        assert_eq!(shrunk.empty_message.as_ref(), "Choose a brush to edit");
+        assert!(shrunk.sections.is_empty());
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().available);
     }
 }
 
@@ -420,8 +415,7 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
 
     let mut other = session(Platform::Windows);
     other.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
-    assert!(other.state.key_settings.is_none());
-    assert_eq!(panel(&other).len(), other.state.tool_settings.len(), "without Brush Settings the panel keeps every setting");
+    assert!(other.state.key_settings.is_some(), "every host edits brushes in Brush Settings and keeps the Tool panel to key settings");
 }
 
 #[test]
@@ -736,7 +730,7 @@ fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end
     for platform in [Platform::Windows, Platform::Mac, Platform::Ios] {
         let mut host = session(platform);
         host.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
-        assert!(host.state.tool_settings.iter().all(|t| !tool_settings::editor_only(t.id)), "{platform:?} must hide editor-only controls");
+        assert!(host.state.tool_settings.iter().any(|t| tool_settings::editor_only(t.id)), "{platform:?} offers editor-only controls in Brush Settings");
     }
 }
 

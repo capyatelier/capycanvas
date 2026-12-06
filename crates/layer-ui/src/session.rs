@@ -6637,7 +6637,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }).collect();
         }
         view.edit = (self.brush_editable()
-            && CommandId::EditBrush.available_on(self.state.platform)
             && view.subtools.iter().any(|item| matches!(item.action, UiAction::SelectBrush { .. })))
             .then_some(UiAction::Invoke { command: CommandId::EditBrush });
         if let Some(edit) = view.edit.clone() {
@@ -6793,7 +6792,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.operation.active() {
             self.transform_controls()
         } else if self.layer_interaction.tool == LayerCanvasTool::Paint {
-            let defaults = CommandId::EditBrush.available_on(self.state.platform).then(|| self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok()).flatten();
+            let defaults = self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space).ok();
             let brush = self.engine.configured_brush();
             tool_settings::controls(self.state.brush.base, brush, &self.state.localization)
                 .into_iter()
@@ -6844,7 +6843,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             Vec::new()
         };
         self.liquify_controls();
-        self.state.key_settings = (self.brush_editable() && CommandId::EditBrush.available_on(self.state.platform)).then(|| {
+        self.state.key_settings = self.brush_editable().then(|| {
             tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
         });
         if self.state.key_settings.is_some() {
