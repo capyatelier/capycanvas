@@ -145,12 +145,15 @@ pub(crate) trait TransitionResolver {
         transition: Option<Transition>,
         now_ns: u64,
     ) -> Color;
+    fn resolve_value(&self, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
 }
 
 #[derive(Clone, Debug)]
 pub struct ControlTransitions<O> {
     tweens: StyleTweens<u64, Color>,
     last_targets: HashMap<u64, (Color, u8)>,
+    values: StyleTweens<u64, f32>,
+    value_targets: HashMap<u64, f32>,
     key_owners: HashMap<u64, O>,
     active_owners: HashMap<u64, O>,
     current_owner: Option<O>,
@@ -163,6 +166,8 @@ impl<O> Default for ControlTransitions<O> {
         Self {
             tweens: StyleTweens::new(),
             last_targets: HashMap::new(),
+            values: StyleTweens::new(),
+            value_targets: HashMap::new(),
             key_owners: HashMap::new(),
             active_owners: HashMap::new(),
             current_owner: None,
@@ -174,14 +179,15 @@ impl<O> Default for ControlTransitions<O> {
 
 impl<O: Clone> ControlTransitions<O> {
     pub fn new() -> Self { Self::default() }
-    pub fn has_active(&self) -> bool { !self.tweens.is_empty() }
-    pub fn active_count(&self) -> usize { self.tweens.len() }
+    pub fn has_active(&self) -> bool { !self.tweens.is_empty() || !self.values.is_empty() }
+    pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if reduced {
             self.tweens.clear();
+            self.values.clear();
             self.active_owners.clear();
         }
     }
@@ -191,6 +197,8 @@ impl<O: Clone> ControlTransitions<O> {
             self.theme_epoch = epoch;
             self.tweens.clear();
             self.last_targets.clear();
+            self.values.clear();
+            self.value_targets.clear();
             self.key_owners.clear();
             self.active_owners.clear();
         }
@@ -207,6 +215,8 @@ impl<O: Clone> ControlTransitions<O> {
             } else {
                 self.last_targets.remove(key);
                 self.tweens.remove(key);
+                self.value_targets.remove(key);
+                self.values.remove(key);
                 self.active_owners.remove(key);
                 false
             }
@@ -214,15 +224,31 @@ impl<O: Clone> ControlTransitions<O> {
     }
 
     pub fn step(&mut self, now_ns: u64, mut bump_owner: impl FnMut(&O)) -> bool {
-        if self.tweens.is_empty() {
+        if !self.has_active() {
             return false;
         }
         for owner in self.active_owners.values() {
             bump_owner(owner);
         }
-        let active = self.tweens.step(now_ns);
-        self.active_owners.retain(|key, _| self.tweens.contains_key(key));
+        let active = self.tweens.step(now_ns) | self.values.step(now_ns);
+        self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key));
         active
+    }
+
+    pub fn resolve_value_for(&mut self, owner: &O, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
+        self.key_owners.insert(key, owner.clone());
+        let Some(previous) = self.value_targets.insert(key, target) else { return target };
+        if previous != target {
+            let from = self.values.sample(&key, previous, now_ns);
+            match transition.filter(|_| !self.reduced_motion) {
+                Some(tr) => self.values.start(key, from, target, tr, now_ns, false),
+                None => { self.values.remove(&key); }
+            }
+        }
+        if self.values.contains_key(&key) {
+            self.active_owners.insert(key, owner.clone());
+        }
+        self.values.sample(&key, target, now_ns)
     }
 
     pub fn resolve_for(
@@ -286,6 +312,12 @@ impl<O: Clone> TransitionResolver for RefCell<ControlTransitions<O>> {
             return target;
         };
         this.resolve_for(&owner, key, interactive_bits, target, transition, now_ns)
+    }
+
+    fn resolve_value(&self, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return target };
+        this.resolve_value_for(&owner, key, target, transition, now_ns)
     }
 }
 
@@ -381,5 +413,28 @@ mod tests {
         assert_eq!(trs.resolve_for(&9, 99, 0, rest, Some(tr), 300_000_000), rest);
         assert_eq!(trs.resolve_for(&9, 99, 1, hover, Some(tr), 310_000_000), hover);
         assert!(!trs.has_active());
+    }
+
+    #[test]
+    fn value_transitions_cut_without_a_transition_and_retarget_from_the_current_sample() {
+        let mut trs = ControlTransitions::<u32>::new();
+        let tr = Transition::new(AnimProp::Translation, Curve::FAST_OUT_SLOW_IN, Duration::from_millis(100));
+        assert_eq!(trs.resolve_value_for(&3, 5, 0.0, Some(tr), 0), 0.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, 40.0, None, 10), 40.0);
+        assert!(!trs.has_active());
+        assert_eq!(trs.resolve_value_for(&3, 5, 100.0, Some(tr), 20), 40.0);
+        let mut bumped = Vec::new();
+        assert!(trs.step(70_000_020, |&o| bumped.push(o)));
+        assert_eq!(bumped, [3]);
+        let mid = trs.resolve_value_for(&3, 5, 100.0, Some(tr), 70_000_020);
+        assert!(mid > 40.0 + 60.0 * Curve::FAST_OUT_SLOW_IN.sample(0.69) && mid < 100.0, "{mid}");
+        let back = trs.resolve_value_for(&3, 5, 0.0, Some(tr), 70_000_020);
+        assert_eq!(back, mid);
+        assert!(!trs.step(170_000_020, |_| {}));
+        assert_eq!(trs.resolve_value_for(&3, 5, 0.0, Some(tr), 170_000_020), 0.0);
+        trs.set_reduced_motion(true);
+        assert_eq!(trs.resolve_value_for(&3, 5, 1.0, Some(tr), 180_000_000), 1.0);
+        assert!(!trs.has_active());
+        assert!((Curve::EASE_OUT_QUAD.sample(0.5) - 0.7713).abs() < 1e-3);
     }
 }

@@ -287,6 +287,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.resolve(key, bits, target, transition, self.now_ns)
     }
 
+    pub fn transition_value(&mut self, key: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
+        let Some(transitions) = self.transitions else { return target };
+        self.out.mark_used_interaction();
+        transitions.resolve_value(hash_key(("value", key)), target, transition, self.now_ns)
+    }
+
     pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }
     pub fn set_base_rect(&mut self, rect: Rect, elevated: bool) {
         self.out.base_rect = rect;
