@@ -330,7 +330,7 @@ impl WorkspaceController {
         let start_group_drag = |st: &mut HostState, group: u32, item: DockItem| {
             let tabs = layout.tabs.clone();
             let strip = tabs.strip(group);
-            let move_group = matches!(item, DockItem::Group { .. }) || strip.is_some_and(|strip| strip.tabs.len() == 1);
+            let move_group = matches!(item, DockItem::Group { .. });
             let pending_tab = if matches!(item, DockItem::Panel { .. }) {
                 strip.map(|strip| (tabs.hits(), rect_to_bounds(strip.clip)))
             } else { None };
@@ -1749,7 +1749,7 @@ mod tests {
     }
 
     #[test]
-    fn single_tab_tear_off_keeps_multi_tab_group_stationary_while_grip_moves_group() {
+    fn dragging_a_tab_slides_it_in_its_strip_for_one_or_many_tabs_while_grip_moves_group() {
         let vp = [1600.0, 1000.0];
         let mut session = make_session();
         let mut host = WorkspaceHost::new();
@@ -1768,39 +1768,24 @@ mod tests {
         let group_tx = host
             .latest_layout().group_grip_transform(multi.id)
             .expect("group transform");
-        let tab_rect = host
-            .latest_layout().hits
-            .iter()
-            .find_map(|(r, h)| match host.latest_layout().parts.workspace(*h) {
-                Some(super::WorkspacePart::PanelTab { group, panel, .. })
-                    if group == multi.id && panel == multi.panels[0] =>
-                {
-                    Some(*r)
-                }
+        let tab_drag = |host: &mut WorkspaceHost, group: u32, panel: Panel, at: u64| {
+            let tab_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.workspace(*h) {
+                Some(super::WorkspacePart::PanelTab { group: g, panel: p, .. }) if g == group && p == panel => Some(*r),
                 _ => None,
-            })
-            .expect("panel tab hit");
-
-        let start = [tab_rect.x + tab_rect.width * 0.5, tab_rect.y + tab_rect.height * 0.5];
-        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 1_000_000);
-        assert!(down.consumed);
-        let mv = host.pointer_event(
-            ContactPhase::Move,
-            PointerButton::Primary,
-            [start[0] + 60.0, start[1]],
-            vp,
-            10_000_000,
-        );
-        let tab_frame = host.build_scene(vp, 1.0, Some(true), 10_000_001);
-        assert_eq!(tab_frame.scene.transforms.get(group_tx).unwrap().translation, [0.0, 0.0],
-            "dragging one tab of a multi-tab group must not move the whole mounted group");
-        assert!(mv.ui_actions().any(|a| matches!(a, UiAction::BeginTabDrag { .. })));
-        assert!(mv.ui_actions().any(|a| matches!(
-            a,
-            UiAction::DragWorkspace { item: DockItem::Panel { panel }, phase: ContactPhase::Move, .. }
-                if *panel == multi.panels[0]
-        )));
-        let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, start, vp, 20_000_000);
+            }).expect("panel tab hit");
+            let tx = host.latest_layout().group_grip_transform(group).expect("group transform");
+            let start = [tab_rect.x + tab_rect.width * 0.5, tab_rect.y + tab_rect.height * 0.5];
+            assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, at).consumed);
+            let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] + 60.0, start[1]], vp, at + 9_000_000);
+            let frame = host.build_scene(vp, 1.0, Some(true), at + 9_000_001);
+            assert_eq!(frame.scene.transforms.get(tx).unwrap().translation, [0.0, 0.0],
+                "dragging the tab of {panel:?} slides the tab, not the whole group");
+            assert!(mv.ui_actions().any(|a| matches!(a, UiAction::BeginTabDrag { .. })), "{panel:?} starts a tab slide");
+            assert!(mv.ui_actions().any(|a| matches!(a,
+                UiAction::DragWorkspace { item: DockItem::Panel { panel: p }, phase: ContactPhase::Move, .. } if *p == panel)));
+            let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, start, vp, at + 10_000_000);
+        };
+        tab_drag(&mut host, multi.id, multi.panels[0], 1_000_000);
 
         let grip = host.target_rect(TargetQuery::GroupGrip(multi.active)).expect("group grip");
         let gstart = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
@@ -1825,6 +1810,10 @@ mod tests {
             *c,
             DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic"
         )));
+        let _ = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, gstart, vp, 50_000_000);
+
+        let single = host.resolved_layout().unwrap().groups.iter().find(|g| g.tabs_visible && g.panels.len() == 1).cloned().expect("a group with one tab");
+        tab_drag(&mut host, single.id, single.panels[0], 70_000_000);
     }
 
     #[test]
