@@ -1289,6 +1289,10 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         ime: ImeEvent,
         input_ns: u64,
     },
+    PasteText {
+        node: accesskit::NodeId,
+        text: String,
+    },
     WindowFocus(bool),
     Platform(PlatformEvent),
     ContentFocus,

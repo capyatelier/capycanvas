@@ -112,7 +112,7 @@ impl<Msg> WindowOutcome<Msg> {
 
     #[cfg(test)]
     pub(crate) fn effects_vec(&self) -> Vec<Effect> {
-        self.effects_iter().copied().collect()
+        self.effects_iter().cloned().collect()
     }
 }
 

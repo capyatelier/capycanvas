@@ -4,13 +4,13 @@ use accesskit::{Action, Invalid, Node, NodeId, Role};
 use ctk_scene::{Radii, Rect, TextAlign};
 
 use crate::a11y::{labeled_node, text_run_node};
-use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
+use crate::dispatch::{DoubleClickTracker, Effect, PointerEvent, PointerPhase};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::TextInputCatalog;
 use crate::text_edit::{
-    ImeCursorState, ImeEvent, InlineEditResult, InlineTextEditor, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB,
-    KeyPress,
+    ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineTextEditor, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB,
+    KeyPress, clipboard_command,
 };
 use crate::update::Update;
 use crate::widget::text_input::editor_line_rect;
@@ -131,6 +131,20 @@ impl TextField {
         self.sync();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         let before = editor.committed_text();
+        if let Some(command) = clipboard_command(key) {
+            let copied = editor.selected_text().map(str::to_owned);
+            return match (command, copied) {
+                (ClipboardCommand::Paste, _) => {
+                    self.node().map_or_else(Update::consumed, |node| Update::consumed().with_effect(Effect::ReadClipboardText(node)))
+                }
+                (ClipboardCommand::Copy, Some(text)) => Update::consumed().with_effect(Effect::WriteClipboardText(text)),
+                (ClipboardCommand::Cut, Some(text)) => {
+                    editor.delete_selection();
+                    self.edited(before).with_effect(Effect::WriteClipboardText(text))
+                }
+                (_, None) => Update::consumed(),
+            };
+        }
         match editor.handle_key(key) {
             InlineEditResult::Continue => self.edited(before),
             InlineEditResult::Commit(text) => self.changed().with_intent(TextFieldEvent::Submitted(text)),

@@ -929,6 +929,11 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
 
+    pub fn paste_text(&mut self, node: NodeId, text: String, now_ns: u64) -> UiEventOutcome {
+        if self.components.focused_node() != Some(node) { return UiEventOutcome::default(); }
+        self.ime_event(&ImeEvent { commit: Some(text), ..ImeEvent::default() }, now_ns)
+    }
+
     pub fn ime_event(&mut self, ime: &ImeEvent, now_ns: u64) -> UiEventOutcome {
         if !self.text_input_active() { return UiEventOutcome::default(); }
         let Some(owner) = self.focused_input_owner() else { return UiEventOutcome::default() };

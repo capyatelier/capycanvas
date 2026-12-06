@@ -32,7 +32,7 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         let field = state.command_search.field_mut();
         if !field.is_open() { return None; }
         let _ = field.set_text(value);
-        return Some(crate::overlays::search_update(state, Some(ctk::SearchKeyAction::QueryEdited)));
+        return Some(crate::overlays::search_update(state, Some(ctk::Update::intent(ctk::SearchKeyAction::QueryEdited))));
     }
     if req.action == Action::SetValue && let Some(ActionData::Value(value)) = req.data.as_ref()
         && let Some(form) = ctx.state_mut().dialogs.set_text(req.target_node, value) {

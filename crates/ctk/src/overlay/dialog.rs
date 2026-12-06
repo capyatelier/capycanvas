@@ -359,25 +359,26 @@ impl SearchDialogState {
     pub fn field(&self) -> &TextField { &self.field }
     pub fn field_mut(&mut self) -> &mut TextField { &mut self.field }
 
-    pub fn handle_key(&mut self, key: &KeyPress, allow_move: bool) -> Option<SearchKeyAction> {
+    pub fn handle_key(&mut self, key: &KeyPress, allow_move: bool) -> Option<Update<SearchKeyAction>> {
         if !self.field.is_open() { return None; }
         if !self.field.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
-            return allow_move.then_some(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 }));
+            return allow_move.then(|| Update::intent(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 })));
         }
         Some(Self::action(self.field.key(key)))
     }
 
-    pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<SearchKeyAction> {
+    pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<Update<SearchKeyAction>> {
         self.field.is_open().then(|| Self::action(self.field.ime(ime)))
     }
 
-    fn action(update: Update<TextFieldEvent>) -> SearchKeyAction {
-        match update.into_intents().next() {
+    fn action(update: Update<TextFieldEvent>) -> Update<SearchKeyAction> {
+        let action = match update.intents_iter().next() {
             Some(TextFieldEvent::Cancelled) => SearchKeyAction::Back,
             Some(TextFieldEvent::Submitted(_)) => SearchKeyAction::Commit,
             Some(TextFieldEvent::Edited(_)) => SearchKeyAction::QueryEdited,
             Some(TextFieldEvent::Blurred(_)) | None => SearchKeyAction::Editing,
-        }
+        };
+        update.effects_iter().fold(Update::intent(action), |out, effect| out.with_effect(effect.clone()))
     }
 
     pub fn committed_text(&self) -> String { self.field.value() }
@@ -590,19 +591,25 @@ mod tests {
         assert_eq!(dialog_key(&press(0x61, "a")), DialogKey::Swallow);
 
         let mut search = SearchDialogState::default();
+        let action = |update: Option<Update<SearchKeyAction>>| update.and_then(|update| update.into_intents().next());
         assert_eq!(search.sync(true, None, "zoom", 13.0), Some(true));
         assert_eq!(search.field().text(), "zoom");
         assert_eq!(search.sync(true, None, "ignored", 13.0), None);
-        assert_eq!(search.handle_key(&press(KEYSYM_DOWN, ""), true), Some(SearchKeyAction::Move(1)));
-        assert_eq!(search.handle_key(&press(KEYSYM_UP, ""), false), None);
-        assert_eq!(search.handle_key(&press(0x20, " "), true), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(action(search.handle_key(&press(KEYSYM_DOWN, ""), true)), Some(SearchKeyAction::Move(1)));
+        assert_eq!(action(search.handle_key(&press(KEYSYM_UP, ""), false)), None);
+        assert_eq!(action(search.handle_key(&press(0x20, " "), true)), Some(SearchKeyAction::QueryEdited));
         assert_eq!(search.field().text(), "zoom ");
-        assert_eq!(
-            search.handle_key(&press(crate::text_edit::KEYSYM_BACKSPACE, ""), true),
-            Some(SearchKeyAction::QueryEdited),
-        );
+        assert_eq!(action(search.handle_key(&press(crate::text_edit::KEYSYM_BACKSPACE, ""), true)), Some(SearchKeyAction::QueryEdited));
         assert_eq!(search.field().text(), "zoom");
-        assert_eq!(search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() }), Some(SearchKeyAction::Editing));
+        search.field().set_node(NodeId(9));
+        let shortcut = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
+        let _ = search.handle_key(&shortcut(0x61), true);
+        let cut = search.handle_key(&shortcut(0x78), true).unwrap();
+        assert_eq!(cut.effects_vec(), [crate::Effect::WriteClipboardText("zoom".into())]);
+        assert_eq!(cut.into_intents().next(), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(search.handle_key(&shortcut(0x76), true).unwrap().effects_vec(), [crate::Effect::ReadClipboardText(NodeId(9))]);
+        assert_eq!(action(search.handle_ime(&ImeEvent { commit: Some("zoom".into()), ..Default::default() })), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(action(search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() })), Some(SearchKeyAction::Editing));
         assert!(search.field().is_composing());
         assert_eq!(search.sync(false, None, "", 13.0), Some(false));
         assert!(!search.field().is_open());

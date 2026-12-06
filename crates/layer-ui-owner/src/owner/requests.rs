@@ -7,6 +7,8 @@ use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation,
     PhotoOpenPolicy, ScreenInfo, UiAction, UiChange, UiSession, snapshot::RequestProgress};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
+mod clipboard;
+
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
 
@@ -23,6 +25,7 @@ enum ResultKind {
     Picked(Result<FileChoice, ServiceError>),
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
+    Clip(clipboard::ClipResult),
 }
 
 pub(super) struct SaveDestination {
@@ -85,6 +88,10 @@ pub(super) struct OpenBatch {
     rest: std::vec::IntoIter<FileHandle>,
     error: Option<String>,
     name: Option<String>,
+}
+
+impl OpenBatch {
+    fn single(id: RequestId) -> Self { Self { id, rest: Vec::new().into_iter(), error: None, name: None } }
 }
 
 #[derive(Clone)]
@@ -226,7 +233,7 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let mut new = Vec::new();
+        let (mut new, mut copies) = (Vec::new(), Vec::new());
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
@@ -249,6 +256,8 @@ impl HostRequests {
                     new.push(id);
                     continue;
                 }
+                HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
+                HostRequestKind::Document { request: DocumentRequest::Paste { .. } } => self.read_clipboard(id),
                 _ => continue,
             }
             self.running.insert(id, Arc::default());
@@ -262,6 +271,7 @@ impl HostRequests {
                 regions |= self.create(id, session)?;
             }
         }
+        for id in copies { self.copy(session, id); }
         Ok(regions)
     }
 
@@ -339,6 +349,10 @@ impl HostRequests {
             }
             ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false).map_err(String::from)),
             ResultKind::Saved(result) => finish_save(session, id.request, result, &job),
+            ResultKind::Clip(result) => match self.finish_clip(session, id, result, job) {
+                Some(outcome) => session.complete_document_request(id.request, outcome),
+                None => return Ok(None),
+            },
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),

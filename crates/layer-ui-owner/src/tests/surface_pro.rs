@@ -45,7 +45,9 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
         app.host = WorkspaceHost::with_platform(Platform::Windows);
         let handle = spawn_ui_thread(app, shared.clone(), ui_tx.clone(), ui_rx,
             CompSender::new(comp_tx, Arc::new(TestNoopWaker)), Box::new(|_, _, _| Box::new(TestNoopA11y)),
-            Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell));
+            Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+        );
         let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
             ShellUiSender::from_ui_tx(ui_tx.clone()));
         let present = || loop {

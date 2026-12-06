@@ -537,3 +537,32 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         if self.scroll.scroll_by(delta) { update.with_rebuild() } else { update }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk::{Effect, KeyModifiers};
+
+    #[test]
+    fn form_text_and_number_fields_copy_cut_and_paste_through_clipboard_effects() {
+        let control = NumericControl::number(1., 4000., 1., 0);
+        let mut host = FormHost::<u8>::default();
+        host.sync(1, [(0, FormValue::Text("Harbor")), (1, FormValue::Number(&control, 640.))], None, 13.);
+        let (name, width) = (NodeId(20), NodeId(21));
+        host.field(0).unwrap().set_node(name);
+        host.field(1).unwrap().set_node(width);
+        let shortcut = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
+
+        let _ = host.key(Some(name), &shortcut(0x61));
+        let cut = host.key(Some(name), &shortcut(0x78));
+        assert!(cut.effects_iter().eq([&Effect::WriteClipboardText("Harbor".into())]));
+        assert!(cut.intents_iter().eq([&FormEvent::Text(0, TextFieldEvent::Edited(String::new()))]));
+
+        let shown = host.field(1).unwrap().value();
+        let _ = host.key(Some(width), &shortcut(0x61));
+        assert!(host.key(Some(width), &shortcut(0x63)).effects_iter().eq([&Effect::WriteClipboardText(shown)]));
+        assert!(host.key(Some(width), &shortcut(0x76)).effects_iter().eq([&Effect::ReadClipboardText(width)]));
+        let _ = host.ime(Some(width), &ImeEvent { commit: Some("800".into()), ..ImeEvent::default() });
+        assert!(host.blur(width).intents_iter().eq([&FormEvent::Number(1, 800.)]));
+    }
+}

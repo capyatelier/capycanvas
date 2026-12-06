@@ -107,7 +107,7 @@ pub use style::{
     with_shared_measurer,
 };
 pub use text_edit::{
-    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
+    ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
     HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, KeyRepeat,
 };
 pub use tree::{

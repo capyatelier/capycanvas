@@ -1,19 +1,41 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending,
     PlatformServices, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 
-#[derive(Default)]
+pub(crate) enum DataRequest {
+    Read { accept: DataKinds, done: Completion<Option<DataPayload>> },
+    Write { payload: DataPayload, done: Completion<()> },
+}
+
 pub(crate) struct WaylandServices {
     portal_parent: OnceLock<String>,
+    data: calloop::channel::Sender<DataRequest>,
+    selection: Mutex<DataKinds>,
     settings: SystemSettingsSource,
 }
 
 impl WaylandServices {
+    pub(crate) fn new(data: calloop::channel::Sender<DataRequest>) -> Self {
+        Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), settings: SystemSettingsSource::default() }
+    }
+
     pub(crate) fn exported(&self, handle: String) {
         let _ = self.portal_parent.set(format!("wayland:{handle}"));
+    }
+
+    pub(crate) fn selection_changed(&self, kinds: DataKinds) { *self.selection.lock().unwrap() = kinds; }
+
+    fn request(&self, request: DataRequest) {
+        if let Err(std::sync::mpsc::SendError(request)) = self.data.send(request) {
+            let closed = ServiceError::Failed("The window closed".into());
+            match request {
+                DataRequest::Read { done, .. } => complete_on_worker(done, move || Err(closed)),
+                DataRequest::Write { done, .. } => complete_on_worker(done, move || Err(closed)),
+            }
+        }
     }
 }
 
@@ -24,15 +46,26 @@ impl PlatformServices for WaylandServices {
         Pending::done()
     }
 
-    fn clipboard_kinds(&self, _source: ClipboardSource) -> DataKinds { DataKinds::empty() }
+    fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
+        match source {
+            ClipboardSource::Clipboard => *self.selection.lock().unwrap(),
+            ClipboardSource::Primary => DataKinds::empty(),
+        }
+    }
 
-    fn read_clipboard(&self, _source: ClipboardSource, _accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+        match source {
+            ClipboardSource::Clipboard => self.request(DataRequest::Read { accept, done }),
+            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+        }
         Pending::done()
     }
 
-    fn write_clipboard(&self, _source: ClipboardSource, _payload: DataPayload, done: Completion<()>) {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+        match source {
+            ClipboardSource::Clipboard => self.request(DataRequest::Write { payload, done }),
+            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+        }
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }

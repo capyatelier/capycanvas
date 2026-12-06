@@ -2,6 +2,7 @@ use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
+use crate::services::{ClipboardSource, DataKinds, DataPayload, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
     PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg,
@@ -92,6 +93,11 @@ pub enum AppInput {
     Ime {
         ime: ImeEvent,
         input_ns: u64,
+        now_ns: u64,
+    },
+    PasteText {
+        node: accesskit::NodeId,
+        text: String,
         now_ns: u64,
     },
     PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64, now_ns: u64 },
@@ -499,6 +505,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
     a11y_factory: AccessibilityFactory,
     action_sink: Arc<dyn ActionSink<App::Action>>,
     shell: Arc<dyn ShellHandle>,
+    services: Arc<dyn PlatformServices>,
 ) -> JoinHandle<()> {
     ctk::style::text_measure::preload_resident_fonts();
     std::thread::Builder::new()
@@ -510,6 +517,7 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 let _ = font_tx.send(UiMsg::FontsLoaded);
             })));
             let a11y_action_tx = ui_self_tx.clone();
+            let paste_tx = ui_self_tx.clone();
             let a11y = a11y_factory(
                 app.initial_accessibility_tree(),
                 Box::new(move |req| {
@@ -527,6 +535,8 @@ pub fn spawn_ui_thread<App: CtkApp>(
                 a11y_tracker: AccessibilityDeltaTracker::default(),
                 action_sink,
                 shell,
+                services,
+                paste_tx,
                 logical_size: [1100, 760],
                 scale: 1.0,
                 configure_generation: 0,
@@ -575,6 +585,8 @@ struct UiLoop<App: CtkApp> {
     a11y_tracker: AccessibilityDeltaTracker,
     action_sink: Arc<dyn ActionSink<App::Action>>,
     shell: Arc<dyn ShellHandle>,
+    services: Arc<dyn PlatformServices>,
+    paste_tx: mpsc::Sender<UiMsg<App::Snapshot, App::Query>>,
     logical_size: [u32; 2],
     scale: f64,
     configure_generation: u64,
@@ -887,6 +899,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
             }
+            UiMsg::PasteText { node, text } => DispatchedMsg::input(AppInput::PasteText { node, text, now_ns: now }, 0),
             UiMsg::WindowFocus(focused) => {
                 self.a11y.set_focused(focused);
                 DispatchedMsg::input(AppInput::WindowFocus { focused, now_ns: now }, 0)
@@ -958,6 +971,19 @@ impl<App: CtkApp> UiLoop<App> {
             }
             Effect::CancelFling(key) => self.comp_tx.send(CompMsg::CancelScrollFling(key)),
             Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
+            Effect::WriteClipboardText(text) => {
+                self.services.write_clipboard(ClipboardSource::Clipboard, DataPayload::text(text), Box::new(|_| {}));
+                Ok(())
+            }
+            Effect::ReadClipboardText(node) => {
+                let paste = self.paste_tx.clone();
+                let _ = self.services.read_clipboard(ClipboardSource::Clipboard, DataKinds::TEXT, Box::new(move |result| {
+                    if let Ok(Some(DataPayload { text: Some(text), .. })) = result {
+                        let _ = paste.send(UiMsg::PasteText { node, text });
+                    }
+                }));
+                Ok(())
+            }
         };
     }
 
@@ -1625,6 +1651,7 @@ mod tests {
                     self.ime_enabled = true;
                     ("ime", InputOutcome::default())
                 }
+                AppInput::PasteText { .. } => ("paste", InputOutcome::default()),
                 AppInput::PopupGesture { .. } => ("popup_gesture", InputOutcome::default()),
                 AppInput::PopupMotion { .. } => {
                     self.popup_content_rev += 1;
@@ -1813,6 +1840,7 @@ mod tests {
             app, shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -1858,6 +1886,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
             sink.clone(),
             shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
@@ -2045,6 +2074,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })),
             sink.clone(),
             Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         )
         .join()
         .unwrap();
@@ -2068,6 +2098,7 @@ mod tests {
             app, Arc::clone(&shared), ui_tx.clone(), ui_rx, comp_tx.clone(),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
         let publish = |event: PlatformEvent| event.publish(&shared, &comp_tx, &shell_ui_tx);
         let drain = || comp_rx.try_iter().map(|msg| match msg {
@@ -2103,6 +2134,7 @@ mod tests {
             ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
         let mut scenes = Vec::new();
         for generation in 1..=2 {
@@ -2139,6 +2171,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
@@ -2195,6 +2228,7 @@ mod tests {
             CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()), shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
@@ -2249,6 +2283,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()),
             shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
 
         let _ = sync_ui_barrier(&ui_tx);
@@ -2302,6 +2337,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(RecordingSink::default()),
             Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
 
         let now = shared.now_ns();
@@ -2354,6 +2390,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             sink.clone(),
             shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
 
         ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
@@ -2479,6 +2516,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
             Arc::new(LogActions(Arc::clone(&log))),
             Arc::new(LogShell(Arc::clone(&log))),
+            Arc::new(crate::services::UnsupportedServices::default()),
         );
         let _ = sync_ui_barrier(&ui_tx);
         log.lock().unwrap().clear();

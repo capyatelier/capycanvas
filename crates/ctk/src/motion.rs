@@ -312,9 +312,9 @@ impl CompositorMotionState {
     pub fn apply_effects(&mut self, effects: &[Effect]) {
         for effect in effects {
             match *effect {
-                Effect::ScrollTo(..) => {}
                 Effect::CancelFling(key) => self.cancel_scroll_fling(key),
                 Effect::StartFling(fling) => self.start_scroll_fling(fling),
+                Effect::ScrollTo(..) | Effect::WriteClipboardText(_) | Effect::ReadClipboardText(_) => {}
             }
         }
     }

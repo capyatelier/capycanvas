@@ -921,6 +921,10 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.ime_event(&ime, now_ns);
                 self.convert_outcome(out, now_ns)
             }
+            AppInput::PasteText { node, text, now_ns } => {
+                let out = self.host.paste_text(node, text, now_ns);
+                self.convert_outcome(out, now_ns)
+            }
             AppInput::PopupGesture { surface, gesture, input_ns, now_ns } if surface.slot == PopupSlot::Menu => {
                 match gesture {
                     ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } =>
@@ -1581,6 +1585,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(NoopA11y)),
             Arc::new(TestSink { tx: action_tx }),
             shell.clone(),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
         );
         let mut router = InputRouter::new(
             shared.runtime_core(),
@@ -2252,6 +2257,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(TestNoopA11y)),
             Arc::new(TestActionSink(action_tx)),
             Arc::new(TestNoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
         );
         let mut router = InputRouter::new(
             shared.runtime_core(),
@@ -2501,6 +2507,7 @@ mod tests {
             CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
             shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
             Box::new(|_, _, _| Box::new(TestNoopA11y)), Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
         );
         let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(router_comp_tx, Arc::new(TestNoopWaker)), ShellUiSender::from_channel(staged_tx));
         let sync = || {
@@ -2613,6 +2620,7 @@ mod tests {
             Box::new(|_, _, _| Box::new(TestNoopA11y)),
             Arc::new(TestActionSink(action_tx)),
             Arc::new(TestNoopShell),
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
         );
         let mut router = InputRouter::new(
             shared.runtime_core(),

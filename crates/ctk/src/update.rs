@@ -286,7 +286,7 @@ impl<I> Update<I> {
 
     #[cfg(test)]
     pub(crate) fn effects_vec(&self) -> Vec<Effect> {
-        self.effects_iter().copied().collect()
+        self.effects_iter().cloned().collect()
     }
 
     pub fn retain_intents(&mut self, mut keep: impl FnMut(&I) -> bool) {

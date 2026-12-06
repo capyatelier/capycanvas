@@ -3,11 +3,14 @@
 pub mod clock;
 pub mod keys;
 pub mod protocol;
+mod transfer;
 
 #[cfg(target_os = "windows")]
 pub mod a11y;
 #[cfg(target_os = "windows")]
 pub mod dcomp;
+#[cfg(target_os = "windows")]
+mod clipboard;
 #[cfg(target_os = "windows")]
 mod file_chooser;
 #[cfg(target_os = "windows")]

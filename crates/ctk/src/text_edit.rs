@@ -77,6 +77,20 @@ pub fn activation_key(key: &KeyPress) -> bool {
         && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardCommand { Copy, Cut, Paste }
+
+pub fn clipboard_command(key: &KeyPress) -> Option<ClipboardCommand> {
+    let modifiers = key.modifiers;
+    if modifiers.ctrl == modifiers.logo || modifiers.alt { return None; }
+    match key.keysym {
+        0x0063 | 0x0043 => Some(ClipboardCommand::Copy),
+        0x0078 | 0x0058 => Some(ClipboardCommand::Cut),
+        0x0076 | 0x0056 => Some(ClipboardCommand::Paste),
+        _ => None,
+    }
+}
+
 pub fn context_menu_key(key: &KeyPress) -> bool {
     !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
         && (key.keysym == KEYSYM_MENU || key.keysym == KEYSYM_F10 && key.modifiers.shift)
@@ -197,6 +211,13 @@ impl InlineTextEditor {
         self.editor.text().to_string()
     }
 
+    pub fn selected_text(&self) -> Option<&str> { self.editor.selected_text() }
+
+    pub fn delete_selection(&mut self) {
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).delete_selection();
+        self.refresh_fonts_for_text();
+    }
+
     pub fn handle_key(&mut self, key: &KeyPress) -> InlineEditResult {
         match key.keysym {
             KEYSYM_RETURN | KEYSYM_KP_ENTER => {
@@ -301,8 +322,8 @@ impl InlineTextEditor {
         if let Some(after) = NonZeroUsize::new(ime.delete_after as usize) {
             drv.delete_bytes_after_selection(after);
         }
-        if let Some(commit) = &ime.commit && !commit.is_empty() {
-            drv.insert_or_replace_selection(commit);
+        if let Some(commit) = ime.commit.as_deref().map(|text| text.replace(char::is_control, "")).filter(|text| !text.is_empty()) {
+            drv.insert_or_replace_selection(&commit);
         }
         if let Some(preedit) = &ime.preedit && !preedit.is_empty() {
             let cursor = ime.preedit_cursor.and_then(|(b, e)| {

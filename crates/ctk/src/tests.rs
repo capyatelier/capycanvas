@@ -211,7 +211,7 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
     let up_fling = scroll.end_drag::<()>(40_000_000);
     assert!(up_fling.intents_vec().is_empty());
-    let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().copied() else { panic!("scroll fling") };
+    let Some(Effect::StartFling(fling)) = up_fling.effects_iter().last().cloned() else { panic!("scroll fling") };
     assert_eq!(fling.key, area);
     assert_eq!(fling.scroll_id, sid);
 
@@ -1801,6 +1801,24 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
 
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Leave, [0.0, 0.0]));
     assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
+}
+
+#[test]
+fn text_field_copies_cuts_and_pastes_through_clipboard_effects() {
+    use crate::{ImeEvent, KeyModifiers, KeyPress};
+    let node = accesskit::NodeId(7);
+    let mut field = crate::TextField::default();
+    field.set_node(node);
+    field.open("Layer name", 13.0, 1.0);
+    let shortcut = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
+    let _ = field.key(&shortcut(0x61));
+    assert_eq!(field.key(&shortcut(0x63)).effects_vec(), [Effect::WriteClipboardText("Layer name".into())]);
+    let cut = field.key(&shortcut(0x78));
+    assert_eq!((cut.effects_vec(), field.value()), (vec![Effect::WriteClipboardText("Layer name".into())], String::new()));
+    assert!(cut.intents_iter().any(|event| *event == crate::TextFieldEvent::Edited(String::new())));
+    assert_eq!(field.key(&shortcut(0x76)).effects_vec(), [Effect::ReadClipboardText(node)]);
+    let _ = field.ime(&ImeEvent { commit: Some("Two\nlines".into()), ..Default::default() });
+    assert_eq!(field.value(), "Twolines");
 }
 
 #[test]

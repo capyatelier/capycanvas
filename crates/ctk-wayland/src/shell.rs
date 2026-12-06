@@ -37,6 +37,7 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
@@ -980,6 +981,7 @@ pub(crate) struct InputSerials {
     pen_down_gens: HashMap<u64, u64>,
     pen_secondary: Option<u32>,
     keyboard: Option<u32>,
+    latest: Option<u32>,
     last_menu_source: Option<MenuSerialSource>,
     last_popup_grab: Option<(u32, PopupGrabSource)>,
 }
@@ -992,6 +994,7 @@ impl InputSerials {
         serial: u32,
     ) -> (u64, PressGrant) {
         self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
+        self.latest = Some(serial);
         let press_gen = self.next_press_gen;
         self.active_grants.insert(
             press_gen,
@@ -1032,6 +1035,7 @@ impl InputSerials {
 
     pub(crate) fn record_pointer_secondary(&mut self, serial: u32) {
         self.pointer_secondary = Some(serial);
+        self.latest = Some(serial);
         self.last_menu_source = Some(MenuSerialSource::Pointer);
         self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
     }
@@ -1097,8 +1101,11 @@ impl InputSerials {
 
     pub(crate) fn record_keyboard(&mut self, serial: u32) {
         self.keyboard = Some(serial);
+        self.latest = Some(serial);
         self.last_popup_grab = Some((serial, PopupGrabSource::Keyboard));
     }
+
+    pub(crate) fn latest_input(&self) -> Option<u32> { self.latest }
 
     pub(crate) fn consume_move_grant(&mut self, seat_id: u32, grant: PressGrant) -> Option<u32> {
         let PressAuthority {
@@ -1753,10 +1760,13 @@ impl RuntimePlatform<WaylandEmbeddedSurface> for WaylandRuntimePlatform {
 mod color_feedback;
 #[path = "color_output.rs"]
 mod color_output;
+#[path = "data_device.rs"]
+mod data_device;
 
 struct ShellState {
     color_feedback: color_feedback::ColorFeedback,
     services: Arc<crate::services::WaylandServices>,
+    data: Option<data_device::DataDevice>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2385,6 +2395,8 @@ fn run_shell(
         .as_ref()
         .zip(text_input_manager.as_ref())
         .map(|(s, mgr)| mgr.get_text_input(s, &qh, ()));
+    let data = seat.as_ref().zip(globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ()).ok())
+        .map(|(seat, manager)| data_device::DataDevice::new(manager, seat, &qh));
 
     let mut event_loop: EventLoop<ShellState> =
         EventLoop::try_new().map_err(|e| e.to_string())?;
@@ -2397,6 +2409,15 @@ fn run_shell(
         .insert_source(cmd_rx, move |event, _, state| {
             if let ChannelEvent::Msg(cmd) = event {
                 state.handle_cmd(cmd, &conn_for_cmd);
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    let (data_tx, data_rx) = calloop::channel::channel::<crate::services::DataRequest>();
+    let conn_for_data = conn.clone();
+    loop_handle
+        .insert_source(data_rx, move |event, _, state| {
+            if let ChannelEvent::Msg(request) = event {
+                state.serve_data(request, &conn_for_data);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -2423,7 +2444,8 @@ fn run_shell(
     let initial_size = config.initial_size;
     let mut state = ShellState {
         color_feedback: color_feedback::ColorFeedback::new(colors),
-        services: Arc::default(),
+        services: Arc::new(crate::services::WaylandServices::new(data_tx)),
+        data,
         shared,
         comp_tx,
         ui_tx,
@@ -2584,6 +2606,7 @@ fn run_shell(
 }
 
 delegate_noop!(ShellState: ignore WlCompositor);
+delegate_noop!(ShellState: ignore WlDataDeviceManager);
 delegate_noop!(ShellState: ignore WlRegion);
 delegate_noop!(ShellState: ignore WlShm);
 delegate_noop!(ShellState: ignore WlShmPool);

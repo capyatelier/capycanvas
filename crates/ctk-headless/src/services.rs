@@ -15,6 +15,7 @@ struct ChooserScript {
 #[derive(Default)]
 struct ServiceState {
     chooser: Mutex<ChooserScript>,
+    clipboard: Mutex<Option<DataPayload>>,
     settings: SystemSettingsSource,
 }
 
@@ -25,6 +26,8 @@ impl HeadlessServices {
     pub fn answer(&self, choice: FileChoice) { self.0.chooser.lock().unwrap().answers.push_back(choice); }
 
     pub fn chooser_requests(&self) -> Vec<FileChooserRequest> { self.0.chooser.lock().unwrap().requests.clone() }
+
+    pub fn clipboard(&self) -> Option<DataPayload> { self.0.clipboard.lock().unwrap().clone() }
 }
 
 impl PlatformServices for HeadlessServices {
@@ -36,16 +39,48 @@ impl PlatformServices for HeadlessServices {
         Pending::done()
     }
 
-    fn clipboard_kinds(&self, _source: ClipboardSource) -> DataKinds { DataKinds::empty() }
+    fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
+        match source {
+            ClipboardSource::Clipboard => self.clipboard().map_or(DataKinds::empty(), |payload| payload.kinds()),
+            ClipboardSource::Primary => DataKinds::empty(),
+        }
+    }
 
-    fn read_clipboard(&self, _source: ClipboardSource, _accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+        let payload = self.clipboard().filter(|_| source == ClipboardSource::Clipboard).and_then(|payload| payload.accepted(accept));
+        complete_on_worker(done, move || Ok(payload));
         Pending::done()
     }
 
-    fn write_clipboard(&self, _source: ClipboardSource, _payload: DataPayload, done: Completion<()>) {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+        let result = match source {
+            ClipboardSource::Clipboard => {
+                *self.0.clipboard.lock().unwrap() = Some(payload);
+                Ok(())
+            }
+            ClipboardSource::Primary => Err(ServiceError::Unsupported),
+        };
+        complete_on_worker(done, move || result);
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.0.settings }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn copied_payloads_paste_back_with_only_the_accepted_kinds() {
+        let services = HeadlessServices::default();
+        let (sent, finished) = mpsc::channel();
+        let copied = DataPayload { png: Some(Arc::from(&b"png"[..])), ..DataPayload::text("caption") };
+        let written = sent.clone();
+        services.write_clipboard(ClipboardSource::Clipboard, copied, Box::new(move |result| written.send(result.map(|()| None)).unwrap()));
+        assert_eq!(finished.recv().unwrap(), Ok(None));
+        assert_eq!(services.clipboard_kinds(ClipboardSource::Clipboard), DataKinds::TEXT | DataKinds::PNG);
+        let _ = services.read_clipboard(ClipboardSource::Clipboard, DataKinds::TEXT, Box::new(move |result| sent.send(result).unwrap()));
+        assert_eq!(finished.recv().unwrap(), Ok(Some(DataPayload::text("caption"))));
+    }
 }

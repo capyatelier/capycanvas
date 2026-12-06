@@ -69,7 +69,7 @@ async fn portal_request(connection: &Connection, parent: &str, request: &FileCho
     }
 }
 
-fn file_path(uri: &str) -> Result<PathBuf, String> {
+pub(crate) fn file_path(uri: &str) -> Result<PathBuf, String> {
     let path = uri.strip_prefix("file://").map(|rest| rest.strip_prefix("localhost").unwrap_or(rest))
         .filter(|path| path.starts_with('/') && !path.contains(['?', '#']))
         .ok_or_else(|| format!("Expected a local file destination: {uri}"))?;

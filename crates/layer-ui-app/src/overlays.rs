@@ -350,18 +350,20 @@ pub(crate) fn handle_popups_key(
     search_update(s, action)
 }
 
-pub(crate) fn search_update(state: &HostState, action: Option<SearchKeyAction>) -> Update<AppIntent> {
-    let Some(action) = action else { return Update::ignored() };
+pub(crate) fn search_update(state: &HostState, update: Option<Update<SearchKeyAction>>) -> Update<AppIntent> {
+    let Some(update) = update else { return Update::ignored() };
     let query = || state.command_search.committed_text();
-    let action = match action {
-        SearchKeyAction::Back => CommandSearchAction::Back,
-        SearchKeyAction::Commit => CommandSearchAction::Commit { text: query() },
-        SearchKeyAction::Move(delta) => CommandSearchAction::Move { delta },
-        SearchKeyAction::QueryEdited if state.snapshot.as_deref().is_some_and(|s| s.command_search.as_ref().as_ref().is_some_and(|v| v.parameter.is_none())) =>
-            CommandSearchAction::Query { text: query() },
-        SearchKeyAction::QueryEdited | SearchKeyAction::Editing => return Update::consumed().with_ime_changed(),
-    };
-    Update::intent(AppIntent::from(UiAction::CommandSearch { action })).with_ime_changed()
+    update.flat_map(|action| {
+        let action = match action {
+            SearchKeyAction::Back => CommandSearchAction::Back,
+            SearchKeyAction::Commit => CommandSearchAction::Commit { text: query() },
+            SearchKeyAction::Move(delta) => CommandSearchAction::Move { delta },
+            SearchKeyAction::QueryEdited if state.snapshot.as_deref().is_some_and(|s| s.command_search.as_ref().as_ref().is_some_and(|v| v.parameter.is_none())) =>
+                CommandSearchAction::Query { text: query() },
+            SearchKeyAction::QueryEdited | SearchKeyAction::Editing => return Update::consumed(),
+        };
+        Update::intent(AppIntent::from(UiAction::CommandSearch { action }))
+    }).with_ime_changed()
 }
 
 pub(crate) fn is_active_menu_valid(

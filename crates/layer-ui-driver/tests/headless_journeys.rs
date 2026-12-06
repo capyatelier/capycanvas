@@ -1379,6 +1379,35 @@ fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() 
 }
 
 #[test]
+fn copy_publishes_to_the_platform_clipboard_and_paste_reads_own_and_external_images() {
+    use ctk_runtime::services::{ClipboardSource, DataPayload, PlatformServices};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
+    let (app, clipboard) = (headless.app(), headless.services());
+    let run = |command| {
+        app.dispatch(UiAction::Invoke { command }).unwrap();
+        assert!(wait_until(Duration::from_secs(20), || {
+            headless.advance_frame();
+            app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
+                s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
+            })
+        }), "{command:?} settles without an error");
+        headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len()
+    };
+
+    assert_eq!(run(CommandId::Copy), layers);
+    let copied = clipboard.clipboard().expect("Copy publishes to the platform clipboard");
+    let png = copied.png.clone().expect("Copy offers other applications a PNG");
+    assert_eq!(copied.app.as_ref().map(|app| app.media_type), Some("application/x-capycanvas-clip"));
+    assert_eq!(run(CommandId::PasteInPlace), layers + 1, "Paste reads this app's own copy");
+
+    clipboard.write_clipboard(ClipboardSource::Clipboard, DataPayload { png: Some(png), ..DataPayload::default() }, Box::new(|_| {}));
+    assert!(wait_until(Duration::from_secs(5), || clipboard.clipboard().is_some_and(|payload| payload.app.is_none())));
+    assert_eq!(run(CommandId::PasteInPlace), layers + 2, "Paste imports another application's PNG");
+    headless.close();
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(

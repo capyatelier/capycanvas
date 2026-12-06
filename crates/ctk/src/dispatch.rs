@@ -283,13 +283,13 @@ pub(crate) enum CaptureAction {
     Release,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
-
-
     ScrollTo(ScrollAreaKey, f32),
     StartFling(ScrollFlingAnim),
     CancelFling(ScrollAreaKey),
+    WriteClipboardText(String),
+    ReadClipboardText(accesskit::NodeId),
 }
 
 #[derive(Clone, Copy, Debug)]

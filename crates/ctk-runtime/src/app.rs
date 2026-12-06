@@ -68,6 +68,7 @@ impl<App: CtkApp> CtkAppHost<App> {
             a11y_factory,
             action_sink,
             shell_ready.shell.clone(),
+            shell_ready.services.clone(),
         );
         let comp_thread = spawn_compositor_thread::<App>(
             shell_ready.compositor,

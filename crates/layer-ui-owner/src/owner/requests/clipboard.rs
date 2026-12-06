@@ -1,0 +1,155 @@
+use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, RequestId, ResultKind, Session};
+use crate::OwnerMsg;
+use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, FileHandle, ServiceError};
+use layer_ui::{DocumentDeliveryMessage, DocumentRequest, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+pub(super) const CLIP_MEDIA_TYPE: &str = "application/x-capycanvas-clip";
+
+pub(super) enum ClipResult {
+    Copied(Result<PixelClip, String>),
+    Published(Result<(PixelClip, u64), ServiceError>),
+    Read(Result<Option<DataPayload>, ServiceError>),
+    Converted(Result<PixelClip, String>, ImagePlacementContext),
+    Imported(Result<PreparedImages, String>, ImagePlacementContext),
+}
+
+pub(super) enum ImageSource {
+    File(FileHandle),
+    Png(Arc<[u8]>),
+}
+
+fn unsupported_clipboard(localization: &layer_ui::Localizer) -> String {
+    DocumentDeliveryMessage::ClipboardFormats { formats: layer_color::photo::format_names() }.message(localization)
+}
+
+fn encode_limit() -> usize {
+    layer_color::photo::PhotoMemoryBudget::from_limit(layer_core::MemoryBudget::process().import_headroom_bytes()).encode_bytes
+}
+
+fn read_images(sources: Vec<ImageSource>, working: layer_core::color::RgbSpace, cancelled: &AtomicBool) -> Result<PreparedImages, String> {
+    let mut images = layer_ui::ImageImportBatch::new(Default::default(), working, layer_ui::photo_decode_limits());
+    for source in sources {
+        match source {
+            ImageSource::File(file) => {
+                let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+                images.read(file.read().map_err(|error| error.to_string())?, &name, cancelled)?;
+            }
+            ImageSource::Png(bytes) => images.read(std::io::Cursor::new(bytes), "Clipboard image", cancelled)?,
+        }
+    }
+    images.take_sources(cancelled.load(Ordering::Relaxed))
+}
+
+impl HostRequests {
+    fn clip_completion<T: Send + 'static>(&self, id: RequestId, result: impl FnOnce(T) -> ClipResult + Send + 'static) -> Box<dyn FnOnce(T) + Send> {
+        let owner = self.owner.clone();
+        Box::new(move |value| owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Clip(result(value)) })))
+    }
+
+    pub(super) fn copy(&self, session: &mut Session, id: RequestId) {
+        let capture = session.engine().backend().snapshot_gpu().and_then(|gpu| {
+            let context = session.engine().backend().capture_context()?;
+            Ok((layer_host::clipboard::ClipTask::new(session, id.request, gpu)?, context))
+        });
+        self.submit(id, move || ResultKind::Clip(ClipResult::Copied(capture.and_then(|(mut task, context)| {
+            task.set_evaluation_context(pollster::block_on(context.resolve())?);
+            task.run(layer_core::PortableId::random().to_string(), Default::default())
+        }))));
+    }
+
+    pub(super) fn read_clipboard(&self, id: RequestId) {
+        let _ = self.platform.read_clipboard(ClipboardSource::Clipboard, DataKinds::APP | DataKinds::PNG | DataKinds::FILES,
+            self.clip_completion(id, ClipResult::Read));
+    }
+
+    pub(super) fn import_images(&mut self, id: RequestId, sources: Vec<ImageSource>, session: &Session, context: ImagePlacementContext) {
+        self.track(id, session);
+        let working = session.engine().document().composition().color.space;
+        let cancelled = self.running.get(&id).cloned().unwrap_or_default();
+        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(sources, working, &cancelled), context)));
+    }
+
+    pub(super) fn finish_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult, job: Arc<AtomicBool>) -> Option<Result<bool, String>> {
+        if job.load(Ordering::Relaxed) && !matches!(result, ClipResult::Published(_)) { return Some(Ok(false)); }
+        self.running.insert(id, job);
+        match self.advance_clip(session, id, result) {
+            Ok(None) => None,
+            outcome => {
+                self.retire(&id);
+                Some(outcome.map(|done| done == Some(true)))
+            }
+        }
+    }
+
+    fn advance_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult) -> Result<Option<bool>, String> {
+        let mode = match session.document_request(id.request)? {
+            DocumentRequest::Paste { mode } => *mode,
+            _ => PasteMode::default(),
+        };
+        match result {
+            ClipResult::Copied(clip) => {
+                let clip = clip?;
+                let publication = RetainedClipboard::publication();
+                let payload = DataPayload {
+                    png: Some(clip.png.clone()),
+                    app: Some(AppData { media_type: CLIP_MEDIA_TYPE, bytes: clip.nonce.as_bytes().into() }),
+                    ..DataPayload::default()
+                };
+                self.platform.write_clipboard(ClipboardSource::Clipboard, payload,
+                    self.clip_completion(id, move |result: Result<(), ServiceError>| ClipResult::Published(result.map(|()| (clip, publication)))));
+                Ok(None)
+            }
+            ClipResult::Published(published) => {
+                let (clip, publication) = published?;
+                RetainedClipboard.set_published(clip, publication);
+                Ok(Some(true))
+            }
+            ClipResult::Read(payload) => match payload? {
+                Some(payload) => self.paste(session, id, mode, payload),
+                None => Err(unsupported_clipboard(session.localization())),
+            },
+            ClipResult::Converted(clip, context) => {
+                let clip = clip?;
+                session.validate_image_placement(&context)?;
+                session.paste_clip(&clip, mode)?;
+                Ok(Some(true))
+            }
+            ClipResult::Imported(images, context) => {
+                let images = images?;
+                if mode == PasteMode::NewImage {
+                    let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
+                    self.load(OpenOrigin::Request(OpenBatch::single(id)),
+                        move |_| layer_ui::clipboard_document(images, policy, &localization).map(|document| (document, None, None)));
+                    return Ok(None);
+                }
+                session.paste_layer_sources(images, mode, &context)?;
+                Ok(Some(true))
+            }
+        }
+    }
+
+    fn paste(&mut self, session: &mut Session, id: RequestId, mode: PasteMode, payload: DataPayload) -> Result<Option<bool>, String> {
+        let retained = payload.app.as_ref().and_then(|app| RetainedClipboard.get().filter(|clip| *app.bytes == *clip.nonce.as_bytes()));
+        let Some(mut clip) = retained else {
+            let sources: Vec<_> = payload.files.into_iter().map(ImageSource::File).chain(payload.png.map(ImageSource::Png)).collect();
+            if sources.is_empty() { return Err(unsupported_clipboard(session.localization())); }
+            let context = session.image_placement_context(None, None)?;
+            self.import_images(id, sources, session, context);
+            return Ok(None);
+        };
+        if mode == PasteMode::NewImage {
+            let localization = session.localization().clone();
+            self.load(OpenOrigin::Request(OpenBatch::single(id)), move |_| clip.document(&localization).map(|document| (document, None, None)));
+            return Ok(None);
+        }
+        let color = session.engine().document().composition().color;
+        if mode == PasteMode::Into || clip.layers.as_ref().is_none_or(|layers| layers.scene.view().composition().color == color) {
+            session.paste_clip(&clip, mode)?;
+            return Ok(Some(true));
+        }
+        let context = session.image_placement_context(None, None)?;
+        self.submit(id, move || ResultKind::Clip(ClipResult::Converted(clip.convert_layers(color, encode_limit(), || false).map(|()| clip), context)));
+        Ok(None)
+    }
+}

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctk_runtime::services::{
@@ -8,11 +8,16 @@ use ctk_runtime::services::{
 
 pub(crate) struct Win32Services {
     hwnd: Arc<AtomicUsize>,
+    app: Mutex<Option<&'static str>>,
     settings: SystemSettingsSource,
 }
 
 impl Win32Services {
-    pub(crate) fn new(hwnd: Arc<AtomicUsize>) -> Self { Self { hwnd, settings: SystemSettingsSource::default() } }
+    pub(crate) fn new(hwnd: Arc<AtomicUsize>) -> Self {
+        Self { hwnd, app: Mutex::default(), settings: SystemSettingsSource::default() }
+    }
+
+    pub(crate) fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
 }
 
 impl PlatformServices for Win32Services {
@@ -24,15 +29,29 @@ impl PlatformServices for Win32Services {
         Pending::done()
     }
 
-    fn clipboard_kinds(&self, _source: ClipboardSource) -> DataKinds { DataKinds::empty() }
+    fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
+        match source {
+            ClipboardSource::Clipboard => crate::clipboard::available(self.app_type()),
+            ClipboardSource::Primary => DataKinds::empty(),
+        }
+    }
 
-    fn read_clipboard(&self, _source: ClipboardSource, _accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+        let app = self.app_type();
+        match source {
+            ClipboardSource::Clipboard => complete_on_worker(done, move || crate::clipboard::read(accept, app)),
+            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+        }
         Pending::done()
     }
 
-    fn write_clipboard(&self, _source: ClipboardSource, _payload: DataPayload, done: Completion<()>) {
-        complete_on_worker(done, || Err(ServiceError::Unsupported));
+    fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+        if let Some(app) = &payload.app { *self.app.lock().unwrap() = Some(app.media_type); }
+        let owner = self.hwnd.load(Ordering::Acquire);
+        match source {
+            ClipboardSource::Clipboard => complete_on_worker(done, move || crate::clipboard::write(owner, &payload)),
+            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
+        }
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
