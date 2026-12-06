@@ -1,5 +1,7 @@
-use ctk_loop::{Job, JobLane, MaybeSend};
-use std::sync::{Arc, OnceLock};
+use ctk_loop::{Job, JobLane, LocalFuture, MaybeSend};
+use std::sync::Arc;
+
+use crate::pipeline_host::{CompiledPipeline, PipelineHost, PipelineSlot};
 
 use ctk_scene::{CustomDraw, CustomParamData, Rect};
 
@@ -19,6 +21,7 @@ pub struct CustomRenderInfo<'a> {
     pub frag_storage_layout: &'a wgpu::BindGroupLayout,
     pub(crate) shader_prelude: &'a Arc<str>,
     pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
+    pub(crate) host: &'a PipelineHost,
 }
 
 #[must_use]
@@ -38,7 +41,10 @@ impl PrewarmQueue {
 
     pub fn submit(self, lane: &JobLane) {
         for task in self.tasks {
-            lane.submit(task);
+            lane.spawn(Box::new(move || {
+                task();
+                Box::pin(std::future::ready(())) as LocalFuture
+            }));
         }
     }
 
@@ -167,6 +173,7 @@ fn build_custom_layout_and_module(
 
 #[allow(clippy::too_many_arguments)]
 fn build_custom_pipeline_for_format(
+    host: &PipelineHost,
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
@@ -175,8 +182,8 @@ fn build_custom_pipeline_for_format(
     fs_entry: &str,
     target_format: wgpu::TextureFormat,
     pipeline_cache: Option<&wgpu::PipelineCache>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+) -> CompiledPipeline {
+    host.compile(device, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
@@ -216,7 +223,7 @@ fn create_custom_pipeline(
     vs_entry: &str,
     fs_entry: &str,
     target_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+) -> CompiledPipeline {
     let (pipeline_layout, module) = build_custom_layout_and_module(
         device,
         info.globals_layout,
@@ -226,6 +233,7 @@ fn create_custom_pipeline(
         wgsl_body,
     );
     build_custom_pipeline_for_format(
+        info.host,
         device,
         &pipeline_layout,
         &module,
@@ -239,8 +247,8 @@ fn create_custom_pipeline(
 
 #[derive(Default)]
 struct PreparedPipelines {
-    direct: Arc<OnceLock<wgpu::RenderPipeline>>,
-    bake: Option<Arc<OnceLock<wgpu::RenderPipeline>>>,
+    direct: Arc<PipelineSlot>,
+    bake: Option<Arc<PipelineSlot>>,
     prewarm_queued: bool,
 }
 
@@ -261,7 +269,7 @@ impl CustomPipelineSlot {
             if let Some(key) = self.active.replace(target) { self.retained.push((key, old)); }
         }
         if info.cache_format != info.format && self.slots.bake.is_none() {
-            self.slots.bake = Some(Arc::new(OnceLock::new()));
+            self.slots.bake = Some(Arc::default());
         }
     }
 
@@ -289,6 +297,7 @@ impl CustomPipelineSlot {
                 extra_layouts.iter().map(|l| (*l).clone()).collect();
             let prelude = Arc::clone(info.shader_prelude);
             let cache = info.pipeline_cache.cloned();
+            let host = info.host.clone();
             let format = info.format;
             let cache_format = info.cache_format;
             let body = wgsl_body();
@@ -321,8 +330,9 @@ impl CustomPipelineSlot {
                     &body,
                 );
                 if let Some(slot) = bake_slot {
-                    let _ = slot.get_or_init(|| {
+                    let _ = slot.ensure(&host, || {
                         build_custom_pipeline_for_format(
+                            &host,
                             &device,
                             &layout,
                             &module,
@@ -334,8 +344,9 @@ impl CustomPipelineSlot {
                         )
                     });
                 }
-                let _ = direct_slot.get_or_init(|| {
+                let _ = direct_slot.ensure(&host, || {
                     build_custom_pipeline_for_format(
+                        &host,
                         &device,
                         &layout,
                         &module,
@@ -360,10 +371,10 @@ impl CustomPipelineSlot {
         wgsl_body: impl FnOnce() -> String,
         vs_entry: &str,
         fs_entry: &str,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         self.sync_slots(info);
         let slot = self.slots.bake.as_ref().unwrap_or(&self.slots.direct);
-        slot.get_or_init(|| {
+        slot.ensure(info.host, || {
             let body = wgsl_body();
             create_custom_pipeline(
                 device,
@@ -388,9 +399,9 @@ impl CustomPipelineSlot {
         wgsl_body: impl FnOnce() -> String,
         vs_entry: &str,
         fs_entry: &str,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         self.sync_slots(info);
-        self.slots.direct.get_or_init(|| {
+        self.slots.direct.ensure(info.host, || {
             let body = wgsl_body();
             create_custom_pipeline(
                 device,

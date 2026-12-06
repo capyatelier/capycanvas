@@ -12,8 +12,9 @@ use ctk_scene::{
 use crate::layer_cache::{LayerCache, bucket_size};
 use crate::{
     BackdropBinding, CompositorDriver, CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo,
-    CustomRenderNode, CustomStorageBuffer, PrewarmQueue, SurfaceColorSpace, UiRenderer,
+    CustomRenderNode, CustomStorageBuffer, PipelineHost, PrewarmQueue, SurfaceColorSpace, UiRenderer,
 };
+use crate::test_support::HeldPipelines;
 
 const CORNER_FIT: f32 = 0.54;
 const TEST_SURFACE_RADIUS: f32 = 18.0;
@@ -3363,4 +3364,72 @@ fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
 
     assert!(px_at(&moving_px, extent[0], 126, 61)[3] > 200, "moving round cap missing");
     assert!(px_at(&still_px, extent[0], 126, 61)[3] > 80, "still round cap missing");
+}
+
+#[derive(Default)]
+struct CountingWaker(std::sync::atomic::AtomicU32);
+
+impl ctk_loop::LoopWaker for CountingWaker {
+    fn wake(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn wait_until(&self, _deadline_ns: Option<u64>) {}
+}
+
+fn held_driver(held: &HeldPipelines, waker: Option<Arc<CountingWaker>>) -> (wgpu::Device, wgpu::Queue, CompositorDriver) {
+    use ctk_loop::LoopHost;
+    let (device, queue) = headless_device();
+    let lane = ctk_loop::ThreadLoopHost::default().job_lane("ui pipeline test").unwrap();
+    let host = PipelineHost::new(Arc::new(held.clone()), Some(lane), waker.map(|waker| waker as Arc<dyn ctk_loop::LoopWaker>));
+    let renderer =
+        UiRenderer::with_pipeline_host(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None, host);
+    let driver = CompositorDriver::new(&device, &queue, renderer);
+    (device, queue, driver)
+}
+
+fn wait_for_pipelines(driver: &CompositorDriver) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while driver.renderer.pipelines_pending() {
+        assert!(std::time::Instant::now() < deadline, "pipelines never finished compiling");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn web2_a_renderer_draws_nothing_while_its_pipelines_compile_and_wakes_its_loop_once_they_are_ready() {
+    let held = HeldPipelines::default();
+    let waker = Arc::new(CountingWaker::default());
+    let (device, queue, mut driver) = held_driver(&held, Some(waker.clone()));
+    let extent = [256u32, 256u32];
+    let (_tex, view) = create_target(&device, extent);
+    let scene = test_damage_scene([256.0, 256.0], 1.0, [0.0, 0.0]);
+
+    assert!(driver.renderer.pipelines_pending());
+    assert_eq!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls, 0);
+    assert_eq!(waker.0.load(std::sync::atomic::Ordering::Acquire), 0);
+
+    held.release();
+    wait_for_pipelines(&driver);
+    assert!(waker.0.load(std::sync::atomic::Ordering::Acquire) > 0);
+    assert!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls > 0);
+
+    let compiled = held.requested();
+    driver.composition.set_rotation(1);
+    assert!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls > 0);
+    driver.capture_outgoing(&device, &queue, &scene, extent, None);
+    assert_eq!(held.requested(), compiled + 2, "the rotation resolve and the cross-fade pipelines are created through the host");
+}
+
+#[test]
+fn web2_a_pipeline_that_fails_to_compile_leaves_its_slot_empty_instead_of_stopping_the_app() {
+    let held = HeldPipelines::default();
+    let (device, queue, mut driver) = held_driver(&held, None);
+    let extent = [256u32, 256u32];
+    let (_tex, view) = create_target(&device, extent);
+    let scene = test_damage_scene([256.0, 256.0], 1.0, [0.0, 0.0]);
+    held.refuse();
+    wait_for_pipelines(&driver);
+    assert!(!driver.renderer.pipelines_ready());
+    assert_eq!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls, 0);
 }

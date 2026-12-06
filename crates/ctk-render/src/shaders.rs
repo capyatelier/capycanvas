@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use ctk_scene::CustomNodeId;
 
 use crate::custom::PrewarmQueue;
+use crate::pipeline_host::{CompiledPipeline, PipelineHost, PipelineSlot};
 
 pub const SRGB_TO_DISPLAY_P3: [[f64; 3]; 3] = [
     [0.822461968714362, 0.17753803128563772, 0.0],
@@ -1578,33 +1579,34 @@ struct LazyPipelineSpec<'a> {
     body: &'static str,
     format: wgpu::TextureFormat,
     cache: Option<&'a wgpu::PipelineCache>,
+    host: &'a PipelineHost,
 }
 
 #[derive(Default)]
 struct LazyPipeline {
-    slot: Arc<OnceLock<wgpu::RenderPipeline>>,
+    slot: Arc<PipelineSlot>,
     prewarm_queued: bool,
 }
 
 impl LazyPipeline {
     fn get(&self) -> Option<&wgpu::RenderPipeline> { self.slot.get() }
 
-    fn ensure(&self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> &wgpu::RenderPipeline {
-        self.slot.get_or_init(|| compile_premul_pipeline(device, spec))
+    fn ensure(&self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> Option<&wgpu::RenderPipeline> {
+        self.slot.ensure(spec.host, || compile_premul_pipeline(device, spec))
     }
 
     fn enqueue_prewarm(&mut self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>, queue: &mut PrewarmQueue) {
         if self.prewarm_queued || self.slot.get().is_some() { return; }
         self.prewarm_queued = true;
         {
-            let (device, layout, prelude) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude));
+            let (device, layout, prelude, host) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude), spec.host.clone());
             let (label, body, format, cache) = (spec.label, spec.body, spec.format, spec.cache.cloned());
             let weak = Arc::downgrade(&self.slot);
             queue.push(move || {
                 let Some(slot) = weak.upgrade() else { return };
-                let _ = slot.get_or_init(|| {
+                let _ = slot.ensure(&host, || {
                     compile_premul_pipeline(&device, LazyPipelineSpec {
-                        layout: &layout, shader_prelude: &prelude, label, body, format, cache: cache.as_ref(),
+                        layout: &layout, shader_prelude: &prelude, label, body, format, cache: cache.as_ref(), host: &host,
                     })
                 });
             });
@@ -1617,6 +1619,7 @@ pub(crate) struct UiPipelines {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) shader_prelude: Arc<str>,
     pub(crate) saved_cache: Option<wgpu::PipelineCache>,
+    pub(crate) host: PipelineHost,
     layout_storage_only: wgpu::PipelineLayout,
     layout_fill: wgpu::PipelineLayout,
     layout_textured: wgpu::PipelineLayout,
@@ -1626,12 +1629,16 @@ pub(crate) struct UiPipelines {
     pub(crate) frag_storage_layout: wgpu::BindGroupLayout,
     pub(crate) tex_sampler_layout: wgpu::BindGroupLayout,
     pub(crate) glyph_atlas_layout: wgpu::BindGroupLayout,
+    eager: Arc<OnceLock<EagerPipelines>>,
+    lazy: [LazyPipeline; 6],
+}
+
+pub(crate) struct EagerPipelines {
     pub(crate) quad_sdf: wgpu::RenderPipeline,
     pub(crate) quad_solid: wgpu::RenderPipeline,
     pub(crate) quad_solid_opaque: wgpu::RenderPipeline,
     pub(crate) scissor_clear: wgpu::RenderPipeline,
     pub(crate) window_corner_mask: wgpu::RenderPipeline,
-    lazy: [LazyPipeline; 6],
     pub(crate) shadow_mask: wgpu::RenderPipeline,
     pub(crate) glass: wgpu::RenderPipeline,
     pub(crate) glass_interior: wgpu::RenderPipeline,
@@ -1687,6 +1694,7 @@ fn pipe_layout(device: &wgpu::Device, label: &str, layouts: &[Option<&wgpu::Bind
 
 #[allow(clippy::too_many_arguments)]
 fn create_render_pipeline(
+    host: &PipelineHost,
     device: &wgpu::Device,
     label: &str,
     layout: &wgpu::PipelineLayout,
@@ -1696,8 +1704,8 @@ fn create_render_pipeline(
     target_format: wgpu::TextureFormat,
     blend: wgpu::BlendState,
     cache: Option<&wgpu::PipelineCache>,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+) -> CompiledPipeline {
+    host.compile(device, &wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
@@ -1721,6 +1729,7 @@ impl UiPipelines {
         format: wgpu::TextureFormat,
         color_space: SurfaceColorSpace,
         cache: Option<&wgpu::PipelineCache>,
+        host: PipelineHost,
     ) -> Self {
         let color = color_prelude(format, color_space);
         let prelude = shared_prelude(&color);
@@ -1764,7 +1773,7 @@ impl UiPipelines {
             })
         };
         let make = |label: &str, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, vs: &str, fs: &str, blend: wgpu::BlendState| {
-            create_render_pipeline(device, label, layout, module, vs, fs, format, blend, cache)
+            create_render_pipeline(&host, device, label, layout, module, vs, fs, format, blend, cache)
         };
         let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
 
@@ -1789,7 +1798,7 @@ impl UiPipelines {
         };
         let compile_group_b = || {
             let shadow_mod = shader("ui shadow_sdf", format!("{prelude}\n{SHADOW_SDF_WGSL}"));
-            let shadow_mask = create_render_pipeline(device, "ui shadow_mask", &layout_storage_only, &shadow_mod, "vs_main", "fs_mask", wgpu::TextureFormat::R8Unorm, wgpu::BlendState::REPLACE, cache);
+            let shadow_mask = create_render_pipeline(&host, device, "ui shadow_mask", &layout_storage_only, &shadow_mod, "vs_main", "fs_mask", wgpu::TextureFormat::R8Unorm, wgpu::BlendState::REPLACE, cache);
             let glass_mod = shader("ui glass", format!("{prelude}\n{GLASS_WGSL}"));
             let glass = make("ui glass", &layout_textured, &glass_mod, "vs_main", "fs_main", premul);
             let glass_int_mod = shader("ui glass_interior", format!("{color}\n{GLASS_INTERIOR_WGSL}"));
@@ -1808,12 +1817,31 @@ impl UiPipelines {
         let (group_a, group_b) = (compile_group_a(), compile_group_b());
         let (quad_sdf, quad_solid, quad_solid_opaque, scissor_clear, window_corner_mask, image) = group_a;
         let (shadow_mask, glass, glass_interior, glyph) = group_b;
+        let eager = Arc::new(OnceLock::new());
+        let published = Arc::clone(&eager);
+        host.publish(async move {
+            Ok(EagerPipelines {
+                quad_sdf: quad_sdf.finish().await?,
+                quad_solid: quad_solid.finish().await?,
+                quad_solid_opaque: quad_solid_opaque.finish().await?,
+                scissor_clear: scissor_clear.finish().await?,
+                window_corner_mask: window_corner_mask.finish().await?,
+                shadow_mask: shadow_mask.finish().await?,
+                glass: glass.finish().await?,
+                glass_interior: glass_interior.finish().await?,
+                glyph: glyph.finish().await?,
+                image: image.finish().await?,
+            })
+        }, move |pipelines| {
+            let _ = published.set(pipelines);
+        });
 
         Self {
             space: color_space,
             format,
             shader_prelude: Arc::from(prelude),
             saved_cache: cache.cloned(),
+            host,
             layout_storage_only,
             layout_fill,
             layout_textured,
@@ -1823,17 +1851,8 @@ impl UiPipelines {
             frag_storage_layout,
             tex_sampler_layout,
             glyph_atlas_layout,
-            quad_sdf,
-            quad_solid,
-            quad_solid_opaque,
-            scissor_clear,
-            window_corner_mask,
+            eager,
             lazy: std::array::from_fn(|_| LazyPipeline::default()),
-            shadow_mask,
-            glass,
-            glass_interior,
-            glyph,
-            image,
         }
     }
 
@@ -1853,6 +1872,7 @@ impl UiPipelines {
             body,
             format: self.format,
             cache: self.saved_cache.as_ref(),
+            host: &self.host,
         }
     }
 
@@ -1873,6 +1893,7 @@ impl UiPipelines {
                 body,
                 format: self.format,
                 cache: self.saved_cache.as_ref(),
+                host: &self.host,
             };
             self.lazy[kind as usize].enqueue_prewarm(device, spec, queue);
         }
@@ -1882,8 +1903,12 @@ impl UiPipelines {
         self.lazy.iter().all(|p| p.get().is_some())
     }
 
-    pub(crate) fn ensure_lazy(&self, device: &wgpu::Device, kind: LazyKind) -> &wgpu::RenderPipeline {
+    pub(crate) fn ensure_lazy(&self, device: &wgpu::Device, kind: LazyKind) -> Option<&wgpu::RenderPipeline> {
         self.lazy[kind as usize].ensure(device, self.lazy_spec(kind))
+    }
+
+    pub(crate) fn eager(&self) -> Option<&EagerPipelines> {
+        self.eager.get()
     }
 
     pub(crate) fn lazy(&self, kind: LazyKind) -> Option<&wgpu::RenderPipeline> {
@@ -1891,13 +1916,14 @@ impl UiPipelines {
     }
 }
 
-fn compile_premul_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> wgpu::RenderPipeline {
+fn compile_premul_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> CompiledPipeline {
     let source = format!("{}\n{}", spec.shader_prelude, spec.body);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     create_render_pipeline(
+        spec.host,
         device,
         spec.label,
         spec.layout,

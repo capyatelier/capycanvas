@@ -2,6 +2,7 @@ pub mod compositor;
 pub mod custom;
 pub mod icons;
 pub mod layer_cache;
+mod pipeline_host;
 mod presentation;
 pub mod shaders;
 pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition, rotate_to_buffer};
@@ -9,6 +10,7 @@ pub mod text;
 
 pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer};
 pub use icons::IconSet;
+pub use pipeline_host::{CompiledPipeline, DevicePipelineCompiler, PendingPipeline, PipelineCompiler, PipelineHost};
 pub use custom::{
     CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer,
     PrewarmQueue, custom_cache_format,
@@ -18,4 +20,6 @@ pub use text::TextShaper;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 mod path_mask;

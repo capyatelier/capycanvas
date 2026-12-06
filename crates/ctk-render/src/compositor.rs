@@ -16,6 +16,7 @@ use crate::custom::{
 };
 use crate::icons::{IconAtlas, IconSet};
 use crate::layer_cache::{LayerCache, LayerHandle, bucket_size};
+use crate::pipeline_host::PipelineHost;
 use crate::shaders::{
     CapsuleInstance, ConcaveInstance, FillInstance, GlassInstance, GlobalsUniform, GlyphInstance,
     ImageInstance, LazyKind, PipelineKind, QuadInstance, ShadowInstance, StrokeInstance,
@@ -574,8 +575,19 @@ impl UiRenderer {
         color_space: SurfaceColorSpace,
         saved_pipelines: Option<&wgpu::PipelineCache>,
     ) -> Self {
+        Self::with_pipeline_host(device, queue, format, color_space, saved_pipelines, PipelineHost::default())
+    }
+
+    pub fn with_pipeline_host(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        color_space: SurfaceColorSpace,
+        saved_pipelines: Option<&wgpu::PipelineCache>,
+        host: PipelineHost,
+    ) -> Self {
         let timer = Clock::start();
-        let pipelines = UiPipelines::compile(device, format, color_space, saved_pipelines);
+        let pipelines = UiPipelines::compile(device, format, color_space, saved_pipelines, host);
         let compile_ms = timer.elapsed_ms();
 
         let make_globals = |buf_label: &str, bg_label: &str| {
@@ -764,6 +776,7 @@ impl UiRenderer {
         if self.working_space == space { return; }
         let alternate = self.alternate_pipelines.get_or_insert_with(|| UiPipelines::compile(
             device, wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::Bt2100Pq, self.pipelines.saved_cache.as_ref(),
+            self.pipelines.host.clone(),
         ));
         std::mem::swap(&mut self.pipelines, alternate);
         self.working_space = space;
@@ -786,7 +799,17 @@ impl UiRenderer {
     }
 
     pub fn pipelines_ready(&self) -> bool {
-        self.pipelines.lazy_ready() && self.custom_nodes.values().all(|n| n.pipelines_ready())
+        self.pipelines.eager().is_some()
+            && self.pipelines.lazy_ready()
+            && self.custom_nodes.values().all(|n| n.pipelines_ready())
+    }
+
+    pub fn pipelines_pending(&self) -> bool {
+        self.pipelines.host.pending()
+    }
+
+    pub(crate) fn pipeline_host(&self) -> &PipelineHost {
+        &self.pipelines.host
     }
 
     pub fn custom_cache_len(&self) -> usize {
@@ -1555,7 +1578,7 @@ impl UiRenderer {
         queue: &wgpu::Queue,
         frame_allocs: &mut u64,
     ) {
-        if !self.pending_shadow_bakes.is_empty() {
+        if !self.pending_shadow_bakes.is_empty() && let Some(eager) = self.pipelines.eager() {
             let bake_globals = GlobalsUniform {
                 viewport_and_blur: [
                     1.0 / SHADOW_ATLAS_SIZE as f32,
@@ -1603,7 +1626,7 @@ impl UiRenderer {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.pipelines.shadow_mask);
+                pass.set_pipeline(&eager.shadow_mask);
                 pass.set_bind_group(0, &self.bake_globals_bind_group, &[]);
                 pass.set_bind_group(1, self.bake_shadow_pool.bind_group(), &[]);
                 pass.draw(0..6, 0..count);
@@ -2880,6 +2903,7 @@ impl UiRenderer {
         backdrop: Option<BackdropBinding<'_>>,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
+        let Some(eager) = self.pipelines.eager() else { return 0 };
         let PassTarget {
             view: target_view,
             redraw_rects,
@@ -2959,7 +2983,7 @@ impl UiRenderer {
             }
             pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
             if !is_full && !narrow_clear {
-                pass.set_pipeline(&self.pipelines.scissor_clear);
+                pass.set_pipeline(&eager.scissor_clear);
                 pass.draw(0..3, 0..1);
                 draw_calls += 1;
             }
@@ -3000,15 +3024,15 @@ impl UiRenderer {
                 };
                 if active_pipeline != Some(pipe_id) {
                     let Some((pipeline, inst_bg, extra_bg)) = (match pipe_id {
-                        0 => Some((&self.pipelines.quad_sdf, self.quads.bind_group(), None)),
-                        1 => Some((&self.pipelines.quad_solid, self.quads.bind_group(), None)),
-                        2 => Some((&self.pipelines.quad_solid_opaque, self.quads.bind_group(), None)),
+                        0 => Some((&eager.quad_sdf, self.quads.bind_group(), None)),
+                        1 => Some((&eager.quad_solid, self.quads.bind_group(), None)),
+                        2 => Some((&eager.quad_solid_opaque, self.quads.bind_group(), None)),
                         3 => self.pipelines.lazy(LazyKind::ShadowSdf).map(|p| (p, self.shadows.bind_group(), None)),
-                        4 => Some((&self.pipelines.glyph, self.glyphs.bind_group(), Some(&self.shadow_atlas_bind_group))),
-                        5 => Some((&self.pipelines.glass, self.glasses.bind_group(), Some(glass_tex_group))),
-                        6 => Some((&self.pipelines.glass_interior, self.glasses.bind_group(), Some(glass_tex_group))),
-                        7 => Some((&self.pipelines.glyph, self.glyphs.bind_group(), Some(&self.glyph_bind_group))),
-                        8 => Some((&self.pipelines.image, self.images.bind_group(), None)),
+                        4 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.shadow_atlas_bind_group))),
+                        5 => Some((&eager.glass, self.glasses.bind_group(), Some(glass_tex_group))),
+                        6 => Some((&eager.glass_interior, self.glasses.bind_group(), Some(glass_tex_group))),
+                        7 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.glyph_bind_group))),
+                        8 => Some((&eager.image, self.images.bind_group(), None)),
                         10 => self.pipelines.lazy(LazyKind::Fill).map(|p| (p, self.fills.bind_group(), None)),
                         11 => self.pipelines.lazy(LazyKind::Stroke).map(|p| (p, self.strokes.bind_group(), None)),
                         12 => self.pipelines.lazy(LazyKind::Concave).map(|p| (p, self.concaves.bind_group(), None)),
@@ -3064,7 +3088,7 @@ impl UiRenderer {
             if self.window_clip_px[2] > 0.0
                 && (is_full || window_corners_intersect(self.window_clip_px, *rect))
             {
-                pass.set_pipeline(&self.pipelines.window_corner_mask);
+                pass.set_pipeline(&eager.window_corner_mask);
                 pass.set_bind_group(0, &self.globals_bind_group, &[]);
                 pass.draw(0..24, 0..1);
                 draw_calls += 1;
@@ -3178,6 +3202,7 @@ fn custom_render_info(pipelines: &UiPipelines) -> CustomRenderInfo<'_> {
         frag_storage_layout: &pipelines.frag_storage_layout,
         shader_prelude: &pipelines.shader_prelude,
         pipeline_cache: pipelines.saved_cache.as_ref(),
+        host: &pipelines.host,
     }
 }
 
@@ -3490,7 +3515,7 @@ impl CompositorDriver {
     ) {
         self.composition.select(&mut self.renderer, device);
         self.renderer.prepare_scene(device, queue, scene, target_extent, backdrop, None);
-        let view = self.composition.outgoing_target(device, target_extent);
+        let view = self.composition.outgoing_target(device, self.renderer.pipeline_host(), target_extent);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui outgoing frame encoder") });
         let full = [PixelRect::full(target_extent)];
         self.renderer.encode_pass(device, &mut encoder, PassTarget { view: &view, redraw_rects: &full, is_full: true }, backdrop, None);

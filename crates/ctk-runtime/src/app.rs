@@ -63,6 +63,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let (ui_tx, ui_rx) = crate::state::channel(ui_slot.waker.clone());
         let shell_ui_tx = ShellUiSender::from_ui_tx(ui_tx.clone());
 
+        let pipeline_compiler = platform.pipeline_compiler();
         let (shell_ready, content_bind_tx, shell_join) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
@@ -81,6 +82,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let comp_thread = start_compositor_loop::<App>(
             comp_slot,
             loop_host.job_lane("ui-shader-prewarm").ok(),
+            pipeline_compiler,
             shell_ready.compositor,
             gpu_factory.clone(),
             thread_cpu_ms,

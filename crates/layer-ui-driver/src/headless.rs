@@ -944,8 +944,9 @@ impl HeadlessApp {
 mod tests {
     use super::*;
     use ctk_runtime::platform::{
-        AccessibilityFactory, JobLane, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellLaunchConfig, SpawnedShell,
+        AccessibilityFactory, JobLane, LoopHost, LoopSlot, LoopStage, PipelineCompiler, RuntimeClock, ShellLaunchConfig, SpawnedShell,
     };
+    use ctk_render::test_support::HeldPipelines;
     use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiSender};
 
     struct WithoutPrewarm(Box<HeadlessRuntimePlatform>);
@@ -988,6 +989,54 @@ mod tests {
     #[test]
     fn launch_presents_with_lazy_pipelines_when_the_prewarm_lane_is_unavailable() {
         let headless = HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithoutPrewarm(platform))).unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        assert!(headless.app().ui_presents() > 0);
+        headless.close();
+    }
+
+    struct WithHeldPipelines(Box<HeadlessRuntimePlatform>, HeldPipelines);
+
+    impl RuntimePlatform<HeadlessEmbeddedHost> for WithHeldPipelines {
+        fn loop_host(&self) -> Arc<dyn LoopHost> {
+            self.0.loop_host()
+        }
+        fn accessibility_factory(&self) -> AccessibilityFactory {
+            self.0.accessibility_factory()
+        }
+        fn pipeline_compiler(&self) -> Arc<dyn PipelineCompiler> {
+            Arc::new(self.1.clone())
+        }
+        fn spawn_shell(
+            self: Box<Self>,
+            config: ShellLaunchConfig,
+            shared: Arc<RuntimeCore>,
+            comp_tx: CompSender,
+            ui_tx: ShellUiSender,
+        ) -> Result<SpawnedShell<HeadlessEmbeddedHost>, String> {
+            self.0.spawn_shell(config, shared, comp_tx, ui_tx)
+        }
+    }
+
+    #[test]
+    fn web2_the_ui_presents_only_once_its_pending_pipelines_compile() {
+        let held = HeldPipelines::default();
+        let platform_held = held.clone();
+        let headless =
+            HeadlessApp::launch_on(HeadlessAppConfig::default(), |platform| Box::new(WithHeldPipelines(platform, platform_held))).unwrap();
+        let configured_by = Instant::now() + Duration::from_secs(30);
+        while !headless.app().layout().configured {
+            assert!(Instant::now() < configured_by, "the window was never configured");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let held_until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < held_until {
+            if headless.presentation().mode() == PresentationMode::Manual {
+                headless.tick_vblank();
+            }
+            assert_eq!(headless.app().ui_presents(), 0, "the UI presented before its pipelines compiled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        held.release();
         headless.wait_ready(Duration::from_secs(30)).unwrap();
         assert!(headless.app().ui_presents() > 0);
         headless.close();

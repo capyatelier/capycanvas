@@ -17,7 +17,7 @@ content-input = { path = "../content-input" }
 layer-ui = { path = "../layer-ui" }
 ctk = { path = "../ctk" }
 ctk-scene = { path = "../ctk-scene" }
-ctk-render = { path = "../ctk-render" }
+ctk-render = { path = "../ctk-render", features = ["test-support"] }
 layer-ui-app = { path = "../layer-ui-app" }
 layer-ui-kit = { path = "../layer-ui-kit" }
 layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }

@@ -28,7 +28,9 @@ pub trait PopupAck: Send + 'static {
     fn ack(&self, serial: u32, logical: [u32; 2]);
 }
 
-pub use ctk_render::{ChromeOutput, OutputPrimaries, OutputTransfer};
+pub use ctk_render::{
+    ChromeOutput, CompiledPipeline, DevicePipelineCompiler, OutputPrimaries, OutputTransfer, PendingPipeline, PipelineCompiler,
+};
 
 pub type DescribeSurface = std::sync::Arc<dyn Fn() + Send + Sync>;
 
@@ -207,6 +209,9 @@ pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
     }
     fn loop_host(&self) -> Arc<dyn LoopHost>;
     fn accessibility_factory(&self) -> AccessibilityFactory;
+    fn pipeline_compiler(&self) -> Arc<dyn PipelineCompiler> {
+        Arc::new(DevicePipelineCompiler)
+    }
     fn spawn_shell(
         self: Box<Self>,
         config: ShellLaunchConfig,

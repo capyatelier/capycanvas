@@ -1,8 +1,8 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{
-    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PopupAck,
-    ShellJoin,
+    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
+    PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
 use crate::state::{
@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
-use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, SurfaceColorSpace, UiRenderer};
+use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -499,7 +499,20 @@ struct PooledPopupState {
     tracker: PopupSlotTracker,
 }
 
+fn composition_awaits_pipelines(renderer: &mut UiRenderer, composition: &mut SurfaceComposition, device: &wgpu::Device, prewarm: Option<&JobLane>) -> bool {
+    composition.select(renderer, device);
+    let pending = renderer.pipelines_pending();
+    if pending && let Some(lane) = prewarm {
+        renderer.prewarm_pipelines(device).submit(lane);
+    }
+    pending
+}
+
 impl PooledPopupState {
+    fn awaits_pipelines(&mut self, renderer: &mut UiRenderer, device: &wgpu::Device, prewarm: Option<&JobLane>) -> bool {
+        self.tracker.ready_to_render() && composition_awaits_pipelines(renderer, &mut self.composition, device, prewarm)
+    }
+
     fn new(
         instance: &wgpu::Instance,
         adapter: &wgpu::Adapter,
@@ -879,6 +892,8 @@ struct CompositorLoop<App: CtkApp> {
     menu_popup: PooledPopupState,
     tooltip_popup: PooledPopupState,
     driver: CompositorDriver,
+    prewarm: Option<JobLane>,
+    awaiting_pipelines: bool,
     main_target: CompositorTarget,
     output: SurfaceOutput,
     frame_scene: Option<SceneTransaction>,
@@ -927,6 +942,7 @@ struct CompositorLoop<App: CtkApp> {
 pub(crate) fn start_compositor_loop<App: CtkApp>(
     slot: LoopSlot,
     prewarm: Option<JobLane>,
+    pipeline_compiler: Arc<dyn PipelineCompiler>,
     platform: Box<dyn CompositorPlatform>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -934,7 +950,8 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     ui_tx: UiSender<App::Snapshot, App::Query>,
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<Box<dyn ShellJoin>, String> {
-    slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm.as_ref(), platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
+    let pipelines = PipelineHost::new(pipeline_compiler, prewarm.clone(), Some(slot.waker.clone()));
+    slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
         Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
         Err(err) => {
             eprintln!("ctk-comp error: {err}");
@@ -944,8 +961,10 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
 }
 
 impl<App: CtkApp> CompositorLoop<App> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
-        prewarm: Option<&JobLane>,
+        prewarm: Option<JobLane>,
+        pipelines: PipelineHost,
         platform: Box<dyn CompositorPlatform>,
         gpu_factory: Arc<dyn GpuBackendFactory>,
         thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
@@ -989,7 +1008,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let queue = gpu.queue;
         let adapter = gpu.adapter;
 
-        let mut ui_renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+        let mut ui_renderer = UiRenderer::with_pipeline_host(&device, &queue, format, SurfaceColorSpace::Srgb, None, pipelines);
         let mut font_epoch = 0u64;
         let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
         if resident_fonts.is_ready() {
@@ -1000,7 +1019,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
         let pipelines = ui_renderer.prewarm_pipelines(&device);
-        if let Some(lane) = prewarm {
+        if let Some(lane) = &prewarm {
             pipelines.submit(lane);
         }
         let driver = CompositorDriver::new(&device, &queue, ui_renderer);
@@ -1018,6 +1037,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             menu_popup,
             tooltip_popup,
             driver,
+            prewarm,
+            awaiting_pipelines: false,
             main_target,
             output,
             frame_scene: None,
@@ -1251,6 +1272,10 @@ impl<App: CtkApp> CompositorLoop<App> {
 impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     fn handle(&mut self) -> Handled {
         let mut handled = Handled::Idle;
+        if self.awaiting_pipelines && !self.driver.renderer.pipelines_pending() {
+            self.awaiting_pipelines = false;
+            handled = Handled::Changed;
+        }
         if let Some(parent_commit) = self.shared.canvas_geometry.take_signals() {
             self.parent_commit_only |= parent_commit;
             handled = Handled::Changed;
@@ -1286,6 +1311,10 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
 
 impl<App: CtkApp> CompositorLoop<App> {
     fn render_frame(&mut self) -> Option<u64> {
+        if self.presents && composition_awaits_pipelines(&mut self.driver.renderer, &mut self.driver.composition, &self.device, self.prewarm.as_ref()) {
+            self.awaiting_pipelines = true;
+            return None;
+        }
         let parent_commit_only = std::mem::take(&mut self.parent_commit_only);
         let resumed = std::mem::take(&mut self.resumed);
         if !self.presents {
@@ -1307,20 +1336,13 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.pending_damage.mark_full();
             self.dirty = true;
         }
-        self.menu_popup.render_if_ready(
-            &self.device,
-            &self.queue,
-            &mut self.driver.renderer,
-            self.platform.as_ref(),
-            &self.shared,
-        );
-        self.tooltip_popup.render_if_ready(
-            &self.device,
-            &self.queue,
-            &mut self.driver.renderer,
-            self.platform.as_ref(),
-            &self.shared,
-        );
+        for popup in [&mut self.menu_popup, &mut self.tooltip_popup] {
+            if popup.awaits_pipelines(&mut self.driver.renderer, &self.device, self.prewarm.as_ref()) {
+                self.awaiting_pipelines = true;
+            } else {
+                popup.render_if_ready(&self.device, &self.queue, &mut self.driver.renderer, self.platform.as_ref(), &self.shared);
+            }
+        }
 
         let now_ns = self.shared.now_ns();
         let mut submitted_slot_ns = 0u64;
@@ -1685,6 +1707,11 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.pending_damage.clear();
             self.dirty_input_ns = 0;
             self.latest_ui_build_ns = 0;
+        }
+        if self.driver.renderer.pipelines_pending() {
+            self.awaiting_pipelines = true;
+            self.dirty = true;
+            self.pending_damage.mark_full();
         }
         self.shared.telemetry.ui_presents.fetch_add(1, Ordering::AcqRel);
         RUN_AGAIN

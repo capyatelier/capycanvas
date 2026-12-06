@@ -1,5 +1,7 @@
+use crate::pipeline_host::{PipelineHost, PipelineSlot};
 use crate::{BackdropBinding, PassTarget, UiRenderer};
 use ctk_scene::PixelRect;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ChromeWorkingSpace {
@@ -90,11 +92,11 @@ impl SurfaceComposition {
         self.cross_fade.as_ref().is_some_and(|fade| fade.outgoing.is_some())
     }
 
-    pub(crate) fn outgoing_target(&mut self, device: &wgpu::Device, extent: [u32; 2]) -> wgpu::TextureView {
+    pub(crate) fn outgoing_target(&mut self, device: &wgpu::Device, host: &PipelineHost, extent: [u32; 2]) -> wgpu::TextureView {
         let format = self.working_format();
-        let fade = self.cross_fade.get_or_insert_with(|| CrossFade::new(device, format));
+        let fade = self.cross_fade.get_or_insert_with(|| CrossFade::new(device, host, format));
         let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 };
-        let (view, group) = texel_binding(device, &fade.pipeline, "UI outgoing frame", size, format);
+        let (view, group) = fade.pipeline.binding(device, "UI outgoing frame", size, format);
         fade.outgoing = Some((view.clone(), group));
         fade.opacity = 1.0;
         view
@@ -115,8 +117,12 @@ impl SurfaceComposition {
         self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0
     }
 
-    pub fn select(&self, renderer: &mut UiRenderer, device: &wgpu::Device) {
+    pub fn select(&mut self, renderer: &mut UiRenderer, device: &wgpu::Device) {
         renderer.select_working_space(device, self.space);
+        if self.resolves() && self.resolve.is_none() {
+            let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
+            self.resolve = Some(ColorResolve::new(device, renderer.pipeline_host(), self.format, self.output, pq, self.quarter_turns));
+        }
     }
 
     pub fn encode(&mut self, renderer: &UiRenderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
@@ -127,9 +133,8 @@ impl SurfaceComposition {
             let draws = renderer.encode_pass(device, encoder, target, backdrop, timestamps);
             return draws + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, target.view));
         }
-        let (format, working_format, output, quarter_turns) = (self.format, self.working_format(), self.output, self.quarter_turns);
-        let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
-        let resolve = self.resolve.get_or_insert_with(|| ColorResolve::new(device, format, output, pq, quarter_turns));
+        let (working_format, quarter_turns) = (self.working_format(), self.quarter_turns);
+        let Some(resolve) = self.resolve.as_mut() else { return 0 };
         let buffer = target.view.texture().size();
         let extent = if quarter_turns % 2 == 1 {
             wgpu::Extent3d { width: buffer.height, height: buffer.width, ..buffer }
@@ -138,7 +143,7 @@ impl SurfaceComposition {
         };
         resolve.ensure_buffer(device, extent, working_format);
         let logical = [extent.width, extent.height];
-        let (view, group) = resolve.working.as_ref().unwrap();
+        let (Some((view, group)), Some(pipeline)) = (resolve.working.as_ref(), resolve.pipeline.get()) else { return 0 };
         let draws = renderer.encode_pass(device, encoder, PassTarget { view, ..target }, backdrop, timestamps)
             + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, view));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -152,7 +157,7 @@ impl SurfaceComposition {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&resolve.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         for &rect in target.redraw_rects {
             let PixelRect { x, y, width, height } = rotate_to_buffer(rect, logical, quarter_turns);
@@ -165,21 +170,21 @@ impl SurfaceComposition {
 }
 
 struct ColorResolve {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: TexelPipeline,
     working: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl ColorResolve {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
+    fn new(device: &wgpu::Device, host: &PipelineHost, format: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
         let source = crate::shaders::resolve_shader(format, output, pq, quarter_turns);
-        Self { pipeline: texel_pipeline(device, "UI working color to surface", source, format, None), working: None }
+        Self { pipeline: TexelPipeline::new(device, host, "UI working color to surface", source, format, None), working: None }
     }
 
     fn ensure_buffer(&mut self, device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
         if let Some((view, _)) = &self.working && view.texture().size() == size && view.texture().format() == format {
             return;
         }
-        self.working = Some(texel_binding(device, &self.pipeline, "UI working color", size, format));
+        self.working = Some(self.pipeline.binding(device, "UI working color", size, format));
     }
 }
 
@@ -190,20 +195,20 @@ const OUTGOING_BLEND: wgpu::BlendComponent = wgpu::BlendComponent {
 };
 
 struct CrossFade {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: TexelPipeline,
     outgoing: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     opacity: f32,
 }
 
 impl CrossFade {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, host: &PipelineHost, format: wgpu::TextureFormat) -> Self {
         let source = crate::shaders::resolve_shader(format, ChromeOutput::default(), false, 0);
         let blend = wgpu::BlendState { color: OUTGOING_BLEND, alpha: OUTGOING_BLEND };
-        Self { pipeline: texel_pipeline(device, "UI cross-fade", source, format, Some(blend)), outgoing: None, opacity: 1.0 }
+        Self { pipeline: TexelPipeline::new(device, host, "UI cross-fade", source, format, Some(blend)), outgoing: None, opacity: 1.0 }
     }
 
     fn blend(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) -> u32 {
-        let Some((view, group)) = &self.outgoing else { return 0 };
+        let (Some((view, group)), Some(pipeline)) = (&self.outgoing, self.pipeline.get()) else { return 0 };
         if view.texture().size() != target.texture().size() {
             return 0;
         }
@@ -216,7 +221,7 @@ impl CrossFade {
             ..Default::default()
         });
         let opacity = f64::from(self.opacity);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.set_blend_constant(wgpu::Color { r: opacity, g: opacity, b: opacity, a: opacity });
         pass.draw(0..3, 0..1);
@@ -224,33 +229,60 @@ impl CrossFade {
     }
 }
 
-fn texel_pipeline(
-    device: &wgpu::Device, label: &str, source: String, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>,
-) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label), layout: None,
-        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
-    })
+struct TexelPipeline {
+    layout: wgpu::BindGroupLayout,
+    slot: Arc<PipelineSlot>,
 }
 
-fn texel_binding(
-    device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, label: &str, size: wgpu::Extent3d, format: wgpu::TextureFormat,
-) -> (wgpu::TextureView, wgpu::BindGroup) {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
-    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some(label), layout: &pipeline.get_bind_group_layout(0),
-        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-    });
-    (view, group)
+impl TexelPipeline {
+    fn new(
+        device: &wgpu::Device, host: &PipelineHost, label: &str, source: String, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let slot = Arc::<PipelineSlot>::default();
+        slot.ensure(host, || host.compile(device, &wgpu::RenderPipelineDescriptor {
+            label: Some(label), layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+        }));
+        Self { layout, slot }
+    }
+
+    fn get(&self) -> Option<&wgpu::RenderPipeline> {
+        self.slot.get()
+    }
+
+    fn binding(&self, device: &wgpu::Device, label: &str, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> (wgpu::TextureView, wgpu::BindGroup) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label), layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+        });
+        (view, group)
+    }
 }
