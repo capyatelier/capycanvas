@@ -1,9 +1,10 @@
-use crate::session_stores::{SessionStores, WindowLease};
-use layer_core::authored::PortableId;
+use crate::session_stores::{CapturePreparation, SessionStores, StoreResult, WindowLease};
+use layer_core::{ProjectLimits, authored::PortableId};
 use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory,
     import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
-use layer_ui::session_recovery::{ClaimedManifest, SessionManifest, SessionReadError};
-use std::{collections::BTreeSet, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, UNIX_EPOCH}};
+use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest,
+    SessionReadError, SessionRecovery, SessionRestore, SessionStamp};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, UNIX_EPOCH}};
 
 const SET_ASIDE: &str = "preserved-";
 
@@ -286,6 +287,220 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 
     fn record_restore_cause(&self, lease: &Self::Lease, drawing: &str, cause: Option<&str>) -> Result<(), String> {
         set_restore_error(&self.store(lease, drawing)?, cause)
+    }
+}
+
+#[derive(Debug)]
+pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pub others: usize }
+
+#[derive(Debug)]
+pub struct OpenFailure { pub error: String, pub opening: Opening }
+
+pub struct Restored { pub drawing: SessionDrawing, pub restore: Box<SessionRestore>, pub recovered: bool }
+
+pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp, pub prepare: Option<CapturePreparation> }
+
+pub struct RecoveryWindow<S: SessionStorage> {
+    storage: S,
+    lease: S::Lease,
+    stores: SessionStores,
+    recovery: SessionRecovery,
+    unclean: bool,
+    durable: bool,
+    held: Vec<String>,
+    warnings: Vec<String>,
+    cancel: AtomicBool,
+}
+
+impl<S: SessionStorage> RecoveryWindow<S> {
+    pub fn open(storage: S, placeholder: Option<u64>) -> Result<(Self, Opening), OpenFailure> {
+        let mut opening = Opening { set_aside: Vec::new(), unreadable: storage.skipped_at_import(), others: 0 };
+        match Self::start(storage, placeholder, &mut opening) {
+            Ok(window) => Ok((window, opening)),
+            Err(error) => Err(OpenFailure { error, opening }),
+        }
+    }
+
+    fn start(storage: S, placeholder: Option<u64>, opening: &mut Opening) -> Result<Self, String> {
+        let (lease, saved) = Self::claim(&storage, opening)?;
+        let causes = saved.drawings.iter().filter_map(|drawing| match storage.restore_cause(&lease, &drawing.key) {
+            Ok(Some(cause)) | Err(cause) => Some((drawing.key.clone(), cause)),
+            Ok(None) => None,
+        }).collect::<BTreeMap<_, _>>();
+        let unclean = !saved.clean_exit;
+        let recovery = SessionRecovery::claim(saved, causes, placeholder)?;
+        let stores = storage.stores(&lease)?;
+        let mut window = Self { storage, lease, stores, recovery, unclean, durable: true, held: Vec::new(), warnings: Vec::new(), cancel: AtomicBool::new(false) };
+        window.collect();
+        Ok(window)
+    }
+
+    fn claim(storage: &S, opening: &mut Opening) -> Result<(S::Lease, SessionManifest), String> {
+        let scan = storage.scan()?;
+        let (mut claimed, mut spare) = (None, None);
+        for key in storage.windows(&scan)? {
+            let read = storage.claim(&scan, &key).and_then(|lease| lease.map(|lease| storage.read_claimed(&lease).map(|saved| (lease, saved))).transpose());
+            let (lease, saved) = match read {
+                Ok(Some(window)) => window,
+                Ok(None) => continue,
+                Err(error) => { opening.unreadable.push(Notice { path: storage.location(&key), error }); continue; }
+            };
+            match saved {
+                ClaimedManifest::SetAside { error, preserved } => opening.set_aside.push(Notice { path: preserved, error }),
+                ClaimedManifest::Ready(saved) if !saved.drawings.is_empty() => {
+                    if claimed.is_none() { claimed = Some((lease, saved)); } else { opening.others += 1; }
+                }
+                ClaimedManifest::Ready(saved) => { spare.get_or_insert((lease, saved)); }
+                ClaimedManifest::Missing => { spare.get_or_insert((lease, SessionManifest::default())); }
+            }
+        }
+        match claimed.or(spare) {
+            Some(window) => Ok(window),
+            None => Ok((storage.create(&PortableId::random().to_string())?, SessionManifest::default())),
+        }
+    }
+
+    pub fn key(&self) -> &str { self.storage.key(&self.lease) }
+    pub fn manifest(&self) -> &SessionManifest { self.recovery.manifest() }
+    pub fn stores(&self) -> &SessionStores { &self.stores }
+    pub fn next(&self, live: &[&str]) -> RecoveryStep { self.recovery.next(live) }
+    pub fn take_warnings(&mut self) -> Vec<String> { std::mem::take(&mut self.warnings) }
+
+    fn member(&self, key: &str) -> bool { self.recovery.manifest().drawings.iter().any(|drawing| drawing.key == key) }
+
+    fn commit(&mut self, candidate: SessionRecovery) -> Result<Option<String>, String> {
+        match self.storage.publish(&self.lease, candidate.manifest()) {
+            Ok(()) => {
+                self.recovery = candidate;
+                self.durable = true;
+                for key in std::mem::take(&mut self.held) { self.retire(&key); }
+                Ok(None)
+            }
+            Err(failure) if failure.published => { self.recovery = candidate; self.durable = false; Ok(Some(failure.error)) }
+            Err(failure) => Err(failure.error),
+        }
+    }
+
+    fn accept(&mut self, candidate: SessionRecovery) -> Result<bool, String> {
+        let unconfirmed = self.commit(candidate)?;
+        let durable = unconfirmed.is_none();
+        self.warnings.extend(unconfirmed);
+        Ok(durable)
+    }
+
+    fn confirm(&mut self, candidate: SessionRecovery) -> Result<(), String> {
+        self.commit(candidate)?.map_or(Ok(()), Err)
+    }
+
+    fn retire(&mut self, key: &str) {
+        if let Err(error) = self.stores.retire_copy(key).and_then(|reply| reply.wait_on_worker()) { self.warnings.push(error); }
+    }
+
+    fn collect(&mut self) {
+        let live = self.recovery.manifest().drawings.iter().map(|drawing| drawing.key.clone())
+            .chain(self.stores.bindings().into_iter().map(|(_, store)| store.key().to_owned())).collect();
+        if let Err(error) = self.storage.collect(&self.lease, &live, &self.cancel) { self.warnings.push(error); }
+    }
+
+    fn binding(ticket: &RestoreTicket) -> u64 { MAX_SESSION_DRAWING_ID + ticket.generation() }
+
+    pub fn begin(&mut self, key: &str) -> Result<RestoreTicket, String> {
+        let mut candidate = self.recovery.clone();
+        let (ticket, _) = candidate.begin(key)?;
+        if let Err(error) = self.accept(candidate) {
+            self.recovery.fail(key, error.clone())?;
+            return Err(error);
+        }
+        Ok(ticket)
+    }
+
+    pub fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> {
+        let drawing = self.recovery.arm(ticket)?;
+        let binding = Self::binding(ticket);
+        self.stores.adopt(binding, &drawing.key)?;
+        match self.stores.restore(binding, ProjectLimits::for_import())?.wait_on_worker()? {
+            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Restored { drawing, restore, recovered: self.unclean || recovered_previous }),
+            StoreResult::Restored { session: None, .. } => Err("Saved drawing has no complete checkpoint".into()),
+            _ => Err("Unexpected drawing storage reply".into()),
+        }
+    }
+
+    pub fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, String>) -> Result<(), String> {
+        let mut candidate = self.recovery.clone();
+        candidate.end(ticket, result.clone())?;
+        if let Err(cause) = &result && let Err(error) = self.storage.record_restore_cause(&self.lease, ticket.key(), Some(cause)) {
+            self.warnings.push(format!("{cause}\n{error}"));
+        }
+        self.accept(candidate)?;
+        let binding = Self::binding(ticket);
+        match result {
+            Ok(live) => {
+                self.stores.transfer_binding(binding, live);
+                if let Err(error) = self.storage.record_restore_cause(&self.lease, ticket.key(), None) { self.warnings.push(error); }
+            }
+            Err(_) => self.stores.release_binding(binding),
+        }
+        Ok(())
+    }
+
+    pub fn choose(&mut self, key: &str, choice: RestoreChoice) -> Result<(), String> {
+        let mut candidate = self.recovery.clone();
+        if candidate.choose(key, choice)?.is_none() {
+            self.recovery = candidate;
+            return Ok(());
+        }
+        self.remove(candidate, key)
+    }
+
+    pub fn checkpoint(&mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Result<(), String> {
+        let mut captured = BTreeSet::new();
+        if captures.iter().any(|capture| !live.iter().any(|drawing| drawing.key == capture.drawing.key) || !captured.insert(capture.drawing.key.as_str())) {
+            return Err("Each capture must be of a different live drawing".into());
+        }
+        if !self.durable || live.iter().any(|drawing| !self.member(&drawing.key)) {
+            let mut staged = self.recovery.clone();
+            staged.stage(live.clone(), active)?;
+            self.confirm(staged)?;
+        }
+        let mut saved = BTreeSet::new();
+        for Capture { drawing, capture, stamp, prepare } in captures {
+            if !self.member(&drawing.key) { return Err("A drawing is captured only after its window lists it".into()); }
+            let binding = self.stores.adopt(drawing.id, &drawing.key)?;
+            let current = self.stores.is_current(drawing.id, &stamp)
+                || matches!(self.stores.checkpoint_bound(&binding, capture, stamp, true, prepare)?.wait_on_worker()?, StoreResult::Checkpoint(_));
+            if current { saved.insert(drawing.key); }
+        }
+        if clean_exit && live.iter().any(|drawing| !saved.contains(&drawing.key)) {
+            return Err("The latest drawing changes were not saved before closing".into());
+        }
+        let mut checkpoint = self.recovery.clone();
+        checkpoint.checkpoint(live, active, clean_exit)?;
+        if clean_exit { self.confirm(checkpoint)?; } else { self.accept(checkpoint)?; }
+        self.collect();
+        Ok(())
+    }
+
+    pub fn close(&mut self, key: &str) -> Result<(), String> {
+        if !self.member(key) { return Ok(()); }
+        let mut candidate = self.recovery.clone();
+        candidate.close(key)?;
+        self.remove(candidate, key)
+    }
+
+    fn remove(&mut self, candidate: SessionRecovery, key: &str) -> Result<(), String> {
+        if self.accept(candidate)? {
+            self.retire(key);
+            self.collect();
+        } else {
+            self.held.push(key.to_owned());
+        }
+        Ok(())
+    }
+}
+
+impl<S: SessionStorage> Drop for RecoveryWindow<S> {
+    fn drop(&mut self) {
+        if !self.durable { let _ = self.confirm(self.recovery.clone()); }
     }
 }
 

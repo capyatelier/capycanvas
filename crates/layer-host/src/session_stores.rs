@@ -98,6 +98,11 @@ struct Drawing {
     storage_error:Option<StorageRefusal>,next_storage_sample:u64,next_compaction:u64,sequence:u64,running:bool,inflight:Option<SessionStamp>,retiring:bool,pending:Pending,
 }
 struct State {drawings:BTreeMap<String,Drawing>,aliases:BTreeMap<u64,String>,next_compaction:u64}
+impl State {
+    fn forget(&mut self,key:&str) {
+        if !self.aliases.values().any(|current|current==key) && self.drawings.get(key).is_some_and(|drawing|!drawing.running) {self.drawings.remove(key);}
+    }
+}
 struct Inner {
     assets:layer_ui::AssetStore,resolver:std::sync::OnceLock<layer_ui::AssetResolver>,root:PathBuf,opener:Arc<LeasedOpener>,clock:fn()->u64,activity:CompactionActivity,state:Mutex<State>,execute:StoreExecutor,wake:Mutex<Arc<dyn Fn()+Send+Sync>>,pressure:Mutex<Option<(layer_ui::StoragePressure,u64)>>,trims:Mutex<TrimRequests>,
 }
@@ -194,8 +199,12 @@ impl SessionStores {
     }
     pub fn release_binding(&self,id:u64) {
         let mut state=self.0.state.lock().unwrap();
-        if let Some(key)=state.aliases.remove(&id) && !state.aliases.values().any(|current|current==&key)
-            && state.drawings.get(&key).is_some_and(|drawing|!drawing.running) {state.drawings.remove(&key);}
+        if let Some(key)=state.aliases.remove(&id) {state.forget(&key);}
+    }
+    pub fn transfer_binding(&self,from:u64,to:u64) {
+        let mut state=self.0.state.lock().unwrap();
+        let Some(key)=state.aliases.remove(&from) else {return};
+        if let Some(previous)=state.aliases.insert(to,key) {state.forget(&previous);}
     }
     pub fn adopt(&self,id:u64,key:&str)->Result<DrawingStore,String> {
         let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
@@ -296,8 +305,7 @@ impl SessionStores {
         if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
         state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));
         state.aliases.retain(|&current,current_key|current==id || current_key!=&key);
-        let previous=state.aliases.insert(id,key);
-        if let Some(previous)=previous && !state.aliases.values().any(|key|key==&previous) && state.drawings.get(&previous).is_some_and(|drawing|!drawing.running) {state.drawings.remove(&previous);}
+        if let Some(previous)=state.aliases.insert(id,key) {state.forget(&previous);}
         Ok(())
     }
     pub fn import(&self,id:u64,capture:SessionCapture,stamp:SessionStamp)->Result<StoreReply,String> {self.checkpoint(id,capture,stamp,true)}

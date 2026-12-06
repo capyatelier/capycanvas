@@ -478,6 +478,7 @@ pub enum RecoveryStep {Busy,Attempt(SessionDrawing),Choose(Vec<(SessionDrawing,R
 pub struct RestoreTicket {owner:u64,key:String,generation:u64}
 impl RestoreTicket {
     pub fn key(&self)->&str {&self.key}
+    pub fn generation(&self)->u64 {self.generation}
 }
 
 static CLAIMS:AtomicU64=AtomicU64::new(1);
@@ -535,6 +536,9 @@ impl SessionRecovery {
         if !self.manifest.restoring.is_empty() {return Err("Another drawing is being restored".into());}
         self.manifest=self.manifest.begin_restore(id)?;self.failed.remove(key);self.attempted.insert(key.to_owned());
         Ok((RestoreTicket{owner:self.claim,key:key.to_owned(),generation:self.manifest.generation},self.manifest.clone()))
+    }
+    pub fn fail(&mut self,key:&str,cause:String)->Result<(),String> {
+        self.member(key)?;self.attempted.insert(key.to_owned());self.failed.insert(key.to_owned(),cause);Ok(())
     }
     pub fn arm(&mut self,ticket:&RestoreTicket)->Result<SessionDrawing,String> {
         self.open(ticket)?;self.armed=Some(ticket.generation);self.member(&ticket.key).cloned()

@@ -1,7 +1,8 @@
 use super::*;
-use layer_core::package::session_store::{SessionImportError, import_session_directories};
-use layer_ui::session_recovery::SessionDrawing;
-use std::sync::mpsc;
+use crate::session_stores::StoreWork;
+use layer_core::package::session_store::{CompactionActivity, NativeStoreOpener, SessionImportError, import_session_directories};
+use layer_ui::{Platform, UiSession};
+use std::{cell::RefCell, collections::VecDeque, sync::{Mutex, mpsc}};
 
 const LAYOUTS: [SessionLayout; 4] = [SessionLayout::GTK, SessionLayout::WINDOWS, SessionLayout::APPLE, SessionLayout::ANDROID];
 
@@ -37,6 +38,87 @@ fn opened(store: &Path) {
 }
 
 fn has_head(store: &Path) -> bool { ["head.0", "head.1", "head.json"].iter().any(|name| store.join(name).exists()) }
+
+fn saved_list(sessions: &Path, layout: SessionLayout, window: &str) -> SessionManifest {
+    SessionManifest::read(&layout.manifest_path(&sessions.join("packed"), window)).unwrap().unwrap()
+}
+
+fn listed<S: SessionStorage>(window: &RecoveryWindow<S>) -> Vec<String> { window.manifest().drawings.iter().map(|drawing| drawing.key.clone()).collect() }
+
+fn attempt<S: SessionStorage>(window: &mut RecoveryWindow<S>, live: &[&str]) -> (RestoreTicket, Result<Restored, String>) {
+    let RecoveryStep::Attempt(drawing) = window.next(live) else { panic!("a saved drawing is attempted") };
+    let ticket = window.begin(&drawing.key).unwrap();
+    let restored = window.restore(&ticket);
+    (ticket, restored)
+}
+
+fn blank_capture() -> (SessionCapture, SessionStamp) {
+    let document = layer_core::Document::new(PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let session = UiSession::new(crate::Renderer::default(), document, [256; 2], Platform::Gtk).unwrap();
+    (session.capture_session().unwrap(), session.session_stamp())
+}
+
+fn capture(drawing: &SessionDrawing) -> Capture {
+    let (capture, stamp) = blank_capture();
+    Capture { drawing: drawing.clone(), capture, stamp, prepare: None }
+}
+
+#[derive(Clone, Copy)]
+enum Fault { Pass, Refused, Unsynced }
+
+struct Scripted { inner: NativeSessionStorage, faults: RefCell<VecDeque<Fault>>, retire: Option<String>, parked: Arc<Mutex<Option<Vec<StoreWork>>>> }
+
+impl Scripted {
+    fn open(sessions: &Path, layout: SessionLayout, faults: impl IntoIterator<Item = Fault>) -> Self {
+        Self { inner: NativeSessionStorage::open(sessions, layout).unwrap(), faults: RefCell::new(faults.into_iter().collect()), retire: None, parked: Arc::default() }
+    }
+}
+
+impl SessionStorage for Scripted {
+    type Lease = NativeLease<OwnerLock>;
+    type Scan = NativeScan;
+    fn scan(&self) -> Result<NativeScan, String> { self.inner.scan() }
+    fn windows(&self, scan: &NativeScan) -> Result<Vec<String>, String> { self.inner.windows(scan) }
+    fn claim(&self, scan: &NativeScan, key: &str) -> Result<Option<Self::Lease>, String> { self.inner.claim(scan, key) }
+    fn create(&self, key: &str) -> Result<Self::Lease, String> { self.inner.create(key) }
+    fn key<'a>(&self, lease: &'a Self::Lease) -> &'a str { self.inner.key(lease) }
+    fn location(&self, key: &str) -> PathBuf { self.inner.location(key) }
+    fn skipped_at_import(&self) -> Vec<Notice> { self.inner.skipped_at_import() }
+    fn read_claimed(&self, lease: &Self::Lease) -> Result<ClaimedManifest, String> { self.inner.read_claimed(lease) }
+    fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError> {
+        match self.faults.borrow_mut().pop_front().unwrap_or(Fault::Pass) {
+            Fault::Pass => self.inner.publish(lease, manifest),
+            Fault::Refused => Err(AtomicReplaceError { published: false, error: "The saved list could not be replaced".into() }),
+            Fault::Unsynced => {
+                self.inner.publish(lease, manifest)?;
+                lease.0.unflushed.store(true, Ordering::Release);
+                Err(AtomicReplaceError { published: true, error: "The saved list was replaced but not flushed".into() })
+            }
+        }
+    }
+    fn stores(&self, lease: &Self::Lease) -> Result<SessionStores, String> {
+        let parked = self.parked.clone();
+        let execute = Arc::new(move |work: StoreWork| {
+            let work = match parked.lock().unwrap().as_mut() { Some(parked) => { parked.push(work); None } None => Some(work) };
+            if let Some(work) = work { work.run(); }
+        });
+        SessionStores::with_opener(lease.0.stores.clone(), Arc::new(NativeStoreOpener), execute, Arc::new(|| {}), || 0, CompactionActivity::default())
+            .holding(Arc::new(Refusing(self.retire.clone(), lease.0.clone())))
+    }
+    fn collect(&self, lease: &Self::Lease, live: &BTreeSet<String>, cancel: &AtomicBool) -> Result<usize, String> { self.inner.collect(lease, live, cancel) }
+    fn restore_cause(&self, lease: &Self::Lease, drawing: &str) -> Result<Option<String>, String> { self.inner.restore_cause(lease, drawing) }
+    fn record_restore_cause(&self, lease: &Self::Lease, drawing: &str, cause: Option<&str>) -> Result<(), String> {
+        self.inner.record_restore_cause(lease, drawing, cause)
+    }
+}
+
+struct Refusing(Option<String>, Arc<NativeWindow<OwnerLock>>);
+
+impl WindowLease for Refusing {
+    fn admit_retirement(&self, drawing: &str) -> Result<Box<dyn Send>, String> {
+        self.0.clone().map_or_else(|| self.1.admit_retirement(drawing), Err)
+    }
+}
 
 fn released_gtk_restart(sessions: &Path) {
     let dir = import_session_directories(sessions, ".json", ".lock").unwrap();
@@ -80,6 +162,54 @@ fn released_restart(sessions: &Path, layout: SessionLayout) {
 fn retiring(store: &Path) {
     opened(store);
     std::fs::write(store.join(".retiring"), b"retiring\n").unwrap();
+}
+
+type ReleasedPaths = fn(&Path, &str) -> (PathBuf, PathBuf, PathBuf);
+
+#[test]
+fn released_windows_restore_into_a_session_through_every_host_layout() {
+    let hosts: [(SessionLayout, ReleasedPaths); 4] = [
+        (SessionLayout::GTK, |dir, window| (dir.join(format!("{window}.json")), dir.join(format!("{window}.lock")), dir.to_path_buf())),
+        (SessionLayout::WINDOWS, |dir, window| (dir.join(window).join("session.json"), dir.join(window).join("owner.lock"), dir.join(window))),
+        (SessionLayout::APPLE, |dir, window| (dir.join(window).join("window.json"), dir.join(window).join(".lock"), dir.join(window))),
+        (SessionLayout::ANDROID, |dir, window| (dir.join(window).join("session.json"), dir.join(window).join("owner.lock"), dir.join(window))),
+    ];
+    for (release, folder) in [("1.0.15", ""), ("1.1.0", "packed")] {
+        let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(compat("expected").join(release).join("session.json")).unwrap()).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(compat(release).join("session.json")).unwrap()).unwrap();
+        for (layout, paths) in hosts {
+            for clean_exit in [false, true] {
+                let case = format!("{release} {layout:?} clean exit {clean_exit}");
+                saved["clean_exit"] = clean_exit.into();
+                let sessions = scratch("released");
+                let (manifest, lock, stores) = paths(&sessions.join(folder), "window");
+                std::fs::create_dir_all(&stores).unwrap();
+                std::fs::write(manifest, serde_json::to_vec(&saved).unwrap()).unwrap();
+                std::fs::write(lock, b"").unwrap();
+                copy_tree(&compat(release).join("drawing-a"), &stores.join("drawing-a"));
+                let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+                assert_eq!((window.key(), opening.others, opening.set_aside.len()), ("window", 0, 0), "{case}");
+                let (ticket, restored) = attempt(&mut window, &[]);
+                let restored = restored.unwrap();
+                assert_eq!(restored.recovered, !clean_exit, "{case} carries the claimed window's exit");
+                let mut session = UiSession::from_project(crate::Renderer::default(), restored.restore.document().clone(), None, [500, 400], Platform::Gtk).unwrap();
+                let observed = restored.restore.state.destination.clone();
+                session.restore_session(*restored.restore, restored.recovered, observed).unwrap();
+                window.end(&ticket, Ok(1)).unwrap();
+                let stamp = session.session_stamp();
+                assert_eq!(serde_json::to_value(&stamp.state.camera).unwrap(), expected["camera"], "{case}");
+                assert_eq!((stamp.checkpoint, stamp.state.saved_checkpoint), (expected["checkpoint"].as_u64().unwrap(), expected["saved"].as_u64().unwrap()), "{case}");
+                assert!(session.engine().can_undo(), "{case}");
+                assert_eq!(session.state().document_file.recovered, !clean_exit || expected["metadata"]["recovered"] == true, "{case}");
+                assert_eq!(window.next(&["drawing-a"]), RecoveryStep::Done, "{case}");
+                let (published, _, _) = paths(&sessions.join("packed"), "window");
+                let published = SessionManifest::read(&published).unwrap().unwrap();
+                assert_eq!((published.drawings, published.restoring), (vec![SessionDrawing { id: 1, key: "drawing-a".into() }], vec![]), "{case}");
+                drop((session, window));
+                std::fs::remove_dir_all(sessions).unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -131,6 +261,34 @@ fn a_listed_drawing_is_never_collected_or_retired() {
 }
 
 #[test]
+fn a_set_aside_window_is_reported_and_its_drawings_outlive_restarts() {
+    let release = compat("1.1.0");
+    for layout in LAYOUTS {
+        let sessions = scratch("set-aside");
+        let packed = sessions.join("packed");
+        place(&sessions, layout, "broken", b"{not json", &[("kept", &release.join("drawing-a"))]);
+        retiring(&layout.stores_path(&packed, "broken").join("kept"));
+        std::fs::File::options().write(true).open(layout.manifest_path(&packed, "broken")).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+        place(&sessions, layout, "newer", &released(), &[("drawing-a", &release.join("drawing-a"))]);
+        let mut kept = PathBuf::new();
+        for restart in 0..2 {
+            let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+            assert_eq!(window.key(), "newer", "{layout:?}");
+            if restart == 0 {
+                let [set_aside] = &opening.set_aside[..] else { panic!("{layout:?} reports the set-aside list") };
+                assert!(set_aside.path.strip_prefix(&sessions).is_ok_and(|inside| inside.to_string_lossy().contains("preserved-")), "{layout:?}");
+                assert_eq!(std::fs::read(&set_aside.path).unwrap(), b"{not json", "{layout:?}");
+                kept = if layout.per_window { set_aside.path.with_file_name("kept") } else { packed.join("kept") };
+            }
+            assert!(has_head(&kept), "{layout:?} restart {restart} keeps drawings the set-aside list may name");
+        }
+        released_restart(&sessions, layout);
+        assert!(has_head(&kept), "{layout:?} the released host keeps them too");
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
 fn a_new_window_publishes_under_its_lease_without_touching_other_windows() {
     let manifest = released();
     for layout in LAYOUTS {
@@ -174,6 +332,321 @@ fn a_lease_works_only_with_its_storage_and_its_stores_keep_the_window_claimed() 
 }
 
 #[test]
+fn gtk_startup_waits_for_a_window_the_importer_is_still_moving() {
+    let sessions = scratch("import");
+    let (probe, claims) = mpsc::channel::<PathBuf>();
+    let probe = Mutex::new(probe);
+    let storage = NativeSessionStorage::with_claim(&sessions, SessionLayout::GTK, Arc::new(move |path: &Path| {
+        let owner = OwnerLock::claim(path);
+        let _ = probe.lock().unwrap().send(path.to_owned());
+        owner
+    })).unwrap();
+    let packed = storage.packed().to_path_buf();
+    let legacy = sessions.join("window.lock");
+    let importer = [sessions.join(".gc.lock"), packed.join(".gc.lock"), legacy.clone()].map(|path| OwnerLock::claim(&path).unwrap().unwrap());
+    std::fs::write(packed.join("window.json"), released()).unwrap();
+    let opening = std::thread::spawn(move || RecoveryWindow::open(storage, None).map(|(window, _)| window));
+    let early = claims.recv_timeout(Duration::from_millis(300));
+    std::fs::rename(&legacy, packed.join("window.lock")).unwrap();
+    drop(importer);
+    let window = opening.join().unwrap().unwrap();
+    assert_eq!(window.key(), "window");
+    let rival = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    assert!(rival.claim(&rival.scan().unwrap(), "window").unwrap().is_none(), "one window is never claimed twice");
+    assert!(early.is_err(), "no window is claimed while the importer moves it");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn startup_restores_a_released_drawing_offers_a_broken_one_and_discards_it() {
+    let release = compat("1.1.0");
+    let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(compat("expected").join("1.1.0").join("session.json")).unwrap()).unwrap();
+    let saved = SessionManifest::parse(&released()).unwrap();
+    let good = saved.drawings[0].clone();
+    let broken = SessionDrawing { id: good.id + 1, key: "broken".into() };
+    let manifest = saved.reconcile(vec![good.clone(), broken.clone()], good.id, false).unwrap();
+    for layout in LAYOUTS {
+        let sessions = scratch("startup");
+        place(&sessions, layout, "window", &serde_json::to_vec(&manifest).unwrap(), &[(&good.key, &release.join(&good.key))]);
+        let broken_store = layout.stores_path(&sessions.join("packed"), "window").join(&broken.key);
+        std::fs::create_dir_all(broken_store.join("generations")).unwrap();
+        std::fs::write(broken_store.join("head.1"), b"not a head").unwrap();
+        let (mut window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_eq!((window.key(), opening.others, opening.set_aside.len()), ("window", 0, 0), "{layout:?}");
+        let (mut live, mut offered) = (Vec::<String>::new(), Vec::new());
+        loop {
+            match window.next(&live.iter().map(String::as_str).collect::<Vec<_>>()) {
+                RecoveryStep::Attempt(drawing) => {
+                    let ticket = window.begin(&drawing.key).unwrap();
+                    match window.restore(&ticket) {
+                        Ok(restored) => {
+                            assert_eq!(serde_json::to_value(&restored.restore.state).unwrap(), expected["metadata"], "{layout:?}");
+                            window.end(&ticket, Ok(restored.drawing.id)).unwrap();
+                            live.push(restored.drawing.key);
+                        }
+                        Err(cause) => {
+                            assert_eq!(drawing.key, broken.key);
+                            window.end(&ticket, Err(cause)).unwrap();
+                        }
+                    }
+                }
+                RecoveryStep::Choose(choices) => for (drawing, _) in choices {
+                    offered.push(drawing.key.clone());
+                    window.choose(&drawing.key, RestoreChoice::Discard).unwrap();
+                },
+                RecoveryStep::Busy | RecoveryStep::Done => break,
+            }
+        }
+        assert_eq!((live, offered), (vec![good.key.clone()], vec![broken.key.clone()]), "{layout:?}");
+        assert_eq!(listed(&window), std::slice::from_ref(&good.key), "{layout:?} keeps the restored drawing listed");
+        assert_eq!(&saved_list(&sessions, layout, "window"), window.manifest(), "{layout:?} publishes what it holds");
+        window.close(&good.key).unwrap();
+        assert!(listed(&window).is_empty(), "{layout:?} closing a drawing removes it from the list");
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn startup_skips_a_window_another_instance_holds() {
+    let manifest = released();
+    for layout in LAYOUTS {
+        let sessions = scratch("held");
+        place(&sessions, layout, "held", &manifest, &[]);
+        let other = NativeSessionStorage::open(&sessions, layout).unwrap();
+        let held = other.claim(&other.scan().unwrap(), "held").unwrap().unwrap();
+        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_ne!(window.key(), "held", "{layout:?}");
+        assert_eq!(opening.others, 0);
+        assert!(window.manifest().drawings.is_empty());
+        assert_eq!(std::fs::read(layout.manifest_path(&sessions.join("packed"), "held")).unwrap(), manifest, "{layout:?} leaves the held window alone");
+        drop((window, held));
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}
+
+#[test]
+fn a_window_marks_and_retires_only_drawings_no_other_saved_list_names() {
+    let store = compat("1.1.0").join("drawing-a");
+    let sessions = scratch("membership");
+    let drawing = |id: u64, key: &str| SessionDrawing { id, key: key.into() };
+    let other = SessionManifest::default().reconcile(vec![drawing(7, "foreign"), drawing(8, "shared")], 7, false).unwrap();
+    let own = SessionManifest::default().reconcile(vec![drawing(8, "shared")], 8, false).unwrap();
+    place(&sessions, SessionLayout::GTK, "other", &serde_json::to_vec(&other).unwrap(), &[("foreign", &store), ("shared", &store)]);
+    place(&sessions, SessionLayout::GTK, "own", &serde_json::to_vec(&own).unwrap(), &[]);
+    let packed = sessions.join("packed");
+    for key in ["foreign", "shared"] { opened(&packed.join(key)); }
+    let rival = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    let held = rival.claim(&rival.scan().unwrap(), "other").unwrap().unwrap();
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    assert_eq!(window.key(), "own");
+    window.close("foreign").unwrap();
+    assert!(window.choose("foreign", RestoreChoice::Discard).is_err());
+    assert!(!packed.join("foreign").join(".retiring").exists() && has_head(&packed.join("foreign")), "another window's drawing is never marked");
+    window.close("shared").unwrap();
+    assert!(listed(&window).is_empty());
+    assert!(has_head(&packed.join("shared")), "a drawing another saved list names keeps its copy");
+    drop((window, held));
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_stale_restore_ticket_writes_nothing() {
+    let release = compat("1.1.0");
+    let (first, second) = (scratch("ticket"), scratch("ticket"));
+    for sessions in [&first, &second] { place(sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &release.join("drawing-a"))]); }
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&first, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (mut stranger, _) = RecoveryWindow::open(NativeSessionStorage::open(&second, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    window.end(&ticket, Ok(1)).unwrap();
+    let (foreign, _) = attempt(&mut stranger, &[]);
+    assert!(window.end(&ticket, Err("Ended twice".into())).is_err());
+    assert!(window.end(&foreign, Err("Another window's attempt".into())).is_err());
+    let store = SessionLayout::WINDOWS.stores_path(&first.join("packed"), "window").join("drawing-a");
+    assert!(!store.join("restore-error.txt").exists(), "a rejected ticket records no restore failure");
+    drop((window, stranger));
+    for sessions in [first, second] { std::fs::remove_dir_all(sessions).unwrap(); }
+}
+
+#[test]
+fn a_restore_never_rebinds_an_open_drawing_that_has_the_saved_id() {
+    let release = compat("1.1.0");
+    let saved = SessionManifest::parse(&released()).unwrap();
+    let manifest = saved.reconcile(vec![saved.drawings[0].clone(), SessionDrawing { id: 8, key: "broken".into() }], saved.drawings[0].id, false).unwrap();
+    let sessions = scratch("binding");
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&manifest).unwrap(), &[("drawing-a", &release.join("drawing-a"))]);
+    let broken = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window").join("broken");
+    std::fs::create_dir_all(broken.join("generations")).unwrap();
+    std::fs::write(broken.join("head.1"), b"not a head").unwrap();
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let open = [7, 8].map(|id| window.stores().bind(id, None).unwrap().key().to_owned());
+    let bound = |window: &RecoveryWindow<NativeSessionStorage>| window.stores().bindings().into_iter().map(|(id, store)| (id, store.key().to_owned())).collect::<BTreeMap<_, _>>();
+    let (ticket, restored) = attempt(&mut window, &[&open[0], &open[1]]);
+    assert_eq!(restored.unwrap().drawing.key, "drawing-a");
+    assert_eq!((&bound(&window)[&7], &bound(&window)[&8]), (&open[0], &open[1]), "a restore reads through its own binding");
+    window.end(&ticket, Ok(9)).unwrap();
+    let admitted = BTreeMap::from([(7, open[0].clone()), (8, open[1].clone()), (9, "drawing-a".to_owned())]);
+    assert_eq!(bound(&window), admitted, "the admitted drawing takes over the restore binding");
+    let (ticket, restored) = attempt(&mut window, &[&open[0], &open[1], "drawing-a"]);
+    let cause = restored.err().expect("the broken drawing fails to restore");
+    window.end(&ticket, Err(cause)).unwrap();
+    assert_eq!(bound(&window), admitted, "a failed restore releases only its own binding");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_refused_restore_publication_offers_the_drawing_instead_of_waiting() {
+    let sessions = scratch("begin");
+    place(&sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Refused]), None).unwrap();
+    let RecoveryStep::Attempt(drawing) = window.next(&[]) else { panic!("the saved drawing is attempted") };
+    assert!(window.begin(&drawing.key).is_err());
+    assert!(matches!(window.next(&[]), RecoveryStep::Choose(choices) if choices.len() == 1), "a refused attempt is offered, not left running");
+    assert!(saved_list(&sessions, SessionLayout::WINDOWS, "window").restoring.is_empty());
+    window.choose(&drawing.key, RestoreChoice::Retry).unwrap();
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    window.end(&ticket, Ok(1)).unwrap();
+    assert_eq!(window.next(&["drawing-a"]), RecoveryStep::Done);
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_new_drawing_is_captured_only_after_its_listing_is_durable() {
+    let sessions = scratch("stage");
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Refused, Fault::Unsynced]), None).unwrap();
+    let fresh = SessionDrawing { id: 1, key: "fresh".into() };
+    let key = window.key().to_owned();
+    let store = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), &key).join("fresh");
+    for fault in ["refused", "unflushed"] {
+        assert!(window.checkpoint(vec![fresh.clone()], 1, false, vec![capture(&fresh)]).is_err(), "{fault}");
+        assert!(!has_head(&store), "a {fault} listing keeps the drawing uncaptured");
+    }
+    window.checkpoint(vec![fresh.clone()], 1, false, vec![capture(&fresh)]).unwrap();
+    assert!(has_head(&store));
+    assert_eq!(saved_list(&sessions, SessionLayout::WINDOWS, &key).drawings, [fresh]);
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_clean_exit_needs_every_live_drawing_saved() {
+    let sessions = scratch("superseded");
+    let storage = Scripted::open(&sessions, SessionLayout::WINDOWS, []);
+    let parked = storage.parked.clone();
+    let (mut window, _) = RecoveryWindow::open(storage, None).unwrap();
+    let fresh = SessionDrawing { id: 1, key: "fresh".into() };
+    assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![]).is_err());
+    assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit, "an uncaptured drawing is never a clean exit");
+    let current = capture(&fresh);
+    window.checkpoint(vec![fresh.clone()], 1, false, vec![Capture { drawing: fresh.clone(), capture: current.capture.clone(), stamp: current.stamp.clone(), prepare: None }]).unwrap();
+    *parked.lock().unwrap() = Some(Vec::new());
+    window.stores().retire(fresh.id).unwrap();
+    assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![current, capture(&fresh)]).is_err(), "two captures of one drawing are refused");
+    assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit);
+    drop(parked.lock().unwrap().take());
+    let other = SessionDrawing { id: 2, key: "other".into() };
+    window.checkpoint(vec![fresh.clone(), other.clone()], 1, false, Vec::new()).unwrap();
+    assert!(window.checkpoint(vec![fresh.clone()], 1, false, vec![capture(&other)]).is_err(), "a listed drawing that is not live is not captured");
+    assert!(!has_head(&SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), window.key()).join("other")));
+    window.checkpoint(vec![fresh.clone()], 1, false, vec![capture(&fresh)]).unwrap();
+    *parked.lock().unwrap() = Some(Vec::new());
+    window.stores().retire(fresh.id).unwrap();
+    assert!(window.checkpoint(vec![fresh.clone()], 1, true, vec![capture(&fresh)]).is_err());
+    assert!(!saved_list(&sessions, SessionLayout::WINDOWS, window.key()).clean_exit, "an unsaved capture is never a clean exit");
+    drop(parked.lock().unwrap().take());
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_published_close_is_accepted_when_cleanup_fails() {
+    let store = compat("1.1.0").join("drawing-a");
+    let drawing = |id: u64, key: &str| SessionDrawing { id, key: key.into() };
+    let manifest = SessionManifest::default().reconcile(vec![drawing(1, "first"), drawing(2, "second")], 1, false).unwrap();
+    let sessions = scratch("close");
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&manifest).unwrap(), &[("first", &store), ("second", &store)]);
+    let stores = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window");
+    for key in ["first", "second"] { opened(&stores.join(key)); }
+    let mut storage = Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Pass, Fault::Unsynced]);
+    storage.retire = Some("The drawing copy could not be removed".into());
+    let (mut window, _) = RecoveryWindow::open(storage, None).unwrap();
+    window.close("first").unwrap();
+    window.close("second").unwrap();
+    assert!(listed(&window).is_empty() && saved_list(&sessions, SessionLayout::WINDOWS, "window").drawings.is_empty());
+    assert_eq!(window.take_warnings().len(), 2, "both cleanup failures are reported");
+    assert!(has_head(&stores.join("second")), "an unflushed close keeps the copy for collection");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_refused_restore_end_moves_the_binding_only_once_published() {
+    let sessions = scratch("end");
+    place(&sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Pass, Fault::Refused]), None).unwrap();
+    let bound = |window: &RecoveryWindow<Scripted>| window.stores().bindings().into_iter().filter(|(id, _)| *id <= MAX_SESSION_DRAWING_ID)
+        .map(|(id, store)| (id, store.key().to_owned())).collect::<BTreeMap<_, _>>();
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    assert!(window.end(&ticket, Ok(9)).is_err());
+    assert!(bound(&window).is_empty(), "a refused end keeps the restore binding");
+    window.end(&ticket, Ok(10)).unwrap();
+    assert_eq!(bound(&window), BTreeMap::from([(10, "drawing-a".to_owned())]));
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn an_unflushed_close_keeps_the_drawing_from_every_collector_until_flushed() {
+    let manifest = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "first".into() }], 1, false).unwrap();
+    let sessions = scratch("unflushed");
+    place(&sessions, SessionLayout::GTK, "window", &serde_json::to_vec(&manifest).unwrap(), &[("first", &compat("1.1.0").join("drawing-a"))]);
+    let first = sessions.join("packed").join("first");
+    opened(&first);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::GTK, [Fault::Unsynced]), None).unwrap();
+    window.close("first").unwrap();
+    released_gtk_restart(&sessions);
+    let rival = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    let lease = rival.create("rival").unwrap();
+    rival.collect(&lease, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+    assert!(has_head(&first), "an unflushed close keeps the drawing from every collector");
+    window.checkpoint(Vec::new(), 0, false, Vec::new()).unwrap();
+    assert!(!has_head(&first), "the drawing is retired once its removal is flushed");
+    drop((window, lease));
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn windows_are_found_by_the_names_released_hosts_accept() {
+    let release = compat("1.1.0");
+    let sessions = scratch("names");
+    let saved = SessionManifest::default().reconcile(vec![SessionDrawing { id: 3, key: "kept".into() }], 3, false).unwrap();
+    place(&sessions, SessionLayout::GTK, ".saved", &serde_json::to_vec(&saved).unwrap(), &[("kept", &release.join("drawing-a"))]);
+    retiring(&sessions.join("packed").join("kept"));
+    let storage = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    assert_eq!(storage.windows(&storage.scan().unwrap()).unwrap(), [".saved"]);
+    let own = storage.create("own").unwrap();
+    storage.collect(&own, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+    assert!(has_head(&sessions.join("packed").join("kept")), "a drawing a dot-named GTK list names is kept");
+    drop(own);
+    std::fs::remove_dir_all(sessions).unwrap();
+    let sessions = scratch("scene");
+    place(&sessions, SessionLayout::APPLE, "scene.1", &released(), &[("drawing-a", &release.join("drawing-a"))]);
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::APPLE).unwrap(), None).unwrap();
+    assert_eq!(window.key(), "scene.1");
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    window.end(&ticket, Ok(1)).unwrap();
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
 fn gtk_storage_waits_for_a_running_cleanup_instead_of_failing() {
     let sessions = scratch("busy");
     let packed = sessions.join("packed");
@@ -187,6 +660,34 @@ fn gtk_storage_waits_for_a_running_cleanup_instead_of_failing() {
     drop(cleanup);
     opening.join().unwrap().unwrap();
     std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn an_unreadable_window_is_reported_and_skipped() {
+    let release = compat("1.1.0");
+    let kept = SessionManifest::default().reconcile(vec![SessionDrawing { id: 3, key: "kept".into() }], 3, false).unwrap();
+    for layout in LAYOUTS {
+        let sessions = scratch("unreadable");
+        let packed = sessions.join("packed");
+        place(&sessions, layout, "bad", &serde_json::to_vec(&kept).unwrap(), &[("kept", &release.join("drawing-a"))]);
+        retiring(&layout.stores_path(&packed, "bad").join("kept"));
+        std::fs::create_dir_all(layout.lock_path(&packed, "bad")).unwrap();
+        let mut unreadable = vec![layout.manifest_path(&packed, "bad")];
+        if layout == SessionLayout::GTK {
+            std::fs::create_dir_all(packed.join("broken.json")).unwrap();
+            unreadable.push(packed.join("broken.json"));
+        }
+        place(&sessions, layout, "good", &released(), &[("drawing-a", &release.join("drawing-a"))]);
+        let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_eq!(window.key(), "good", "{layout:?}");
+        let mut reported = opening.unreadable.iter().map(|notice| notice.path.clone()).collect::<Vec<_>>();
+        reported.sort();
+        unreadable.sort();
+        assert_eq!(reported, unreadable, "{layout:?}");
+        assert!(has_head(&layout.stores_path(&packed, "bad").join("kept")), "{layout:?} keeps drawings an unread list may name");
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
 }
 
 #[test]
@@ -222,5 +723,84 @@ fn a_stray_released_lock_does_not_pause_collection() {
     let own = storage.create("own").unwrap();
     assert!(storage.collect(&own, &BTreeSet::new(), &AtomicBool::new(false)).is_ok());
     drop(own);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_failed_open_still_reports_the_lists_it_set_aside() {
+    let sessions = scratch("open-failure");
+    let packed = sessions.join("packed");
+    place(&sessions, SessionLayout::WINDOWS, "broken", b"{not json", &[]);
+    std::fs::File::options().write(true).open(SessionLayout::WINDOWS.manifest_path(&packed, "broken")).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(1)).unwrap();
+    let mut exhausted: serde_json::Value = serde_json::from_slice(&released()).unwrap();
+    exhausted["generation"] = MAX_SESSION_DRAWING_ID.into();
+    place(&sessions, SessionLayout::WINDOWS, "exhausted", &serde_json::to_vec(&exhausted).unwrap(), &[]);
+    let failure = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).err().expect("an exhausted window does not open");
+    assert_eq!(failure.opening.set_aside.len(), 1, "{}", failure.error);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_refused_close_leaves_no_retirement_mark() {
+    let manifest = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "first".into() }], 1, false).unwrap();
+    let sessions = scratch("refused-close");
+    place(&sessions, SessionLayout::WINDOWS, "window", &serde_json::to_vec(&manifest).unwrap(), &[("first", &compat("1.1.0").join("drawing-a"))]);
+    let first = SessionLayout::WINDOWS.stores_path(&sessions.join("packed"), "window").join("first");
+    opened(&first);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Refused]), None).unwrap();
+    assert!(window.close("first").is_err());
+    assert!(!first.join(".retiring").exists() && has_head(&first), "a drawing the list still names is not marked");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn an_unflushed_close_keeps_the_drawing_after_the_window_closes() {
+    let manifest = SessionManifest::default().reconcile(vec![SessionDrawing { id: 1, key: "first".into() }], 1, false).unwrap();
+    let sessions = scratch("unflushed-exit");
+    place(&sessions, SessionLayout::GTK, "window", &serde_json::to_vec(&manifest).unwrap(), &[("first", &compat("1.1.0").join("drawing-a"))]);
+    let first = sessions.join("packed").join("first");
+    opened(&first);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::GTK, [Fault::Unsynced, Fault::Refused]), None).unwrap();
+    window.close("first").unwrap();
+    assert!(window.stores().retire_copy("first").unwrap().wait_on_worker().is_err(), "nothing is retired while the list is unflushed");
+    drop(window);
+    released_gtk_restart(&sessions);
+    let rival = NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap();
+    let lease = rival.create("rival").unwrap();
+    rival.collect(&lease, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+    assert!(has_head(&first) && !first.join(".retiring").exists(), "an unflushed close never leaves a drawing for another collector");
+    drop(lease);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_legacy_window_whose_lock_cannot_be_read_is_reported_and_left_in_place() {
+    let sessions = scratch("legacy-lock");
+    std::fs::write(sessions.join("legacy.json"), released()).unwrap();
+    std::fs::create_dir_all(sessions.join("legacy.lock")).unwrap();
+    place(&sessions, SessionLayout::GTK, "good", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
+    let (window, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::GTK).unwrap(), None).unwrap();
+    assert_eq!(window.key(), "good");
+    assert_eq!(opening.unreadable.iter().map(|notice| notice.path.clone()).collect::<Vec<_>>(), [sessions.join("legacy.json")]);
+    assert_eq!(std::fs::read(sessions.join("legacy.json")).unwrap(), released(), "the legacy window stays where it was");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_window_list_is_reported_and_never_reused() {
+    let sessions = scratch("dangling");
+    let window = sessions.join("packed").join("dangling");
+    std::fs::create_dir_all(&window).unwrap();
+    std::os::unix::fs::symlink(sessions.join("missing.json"), window.join("session.json")).unwrap();
+    copy_tree(&compat("1.1.0").join("drawing-a"), &window.join("kept"));
+    retiring(&window.join("kept"));
+    let (opened, opening) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    assert_ne!(opened.key(), "dangling");
+    assert_eq!(opening.unreadable.iter().map(|notice| notice.path.clone()).collect::<Vec<_>>(), [window.join("session.json")]);
+    assert!(has_head(&window.join("kept")));
+    drop(opened);
     std::fs::remove_dir_all(sessions).unwrap();
 }
