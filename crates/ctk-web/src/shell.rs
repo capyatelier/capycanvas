@@ -3,6 +3,8 @@ use crate::host::{self, FrameLoopHost};
 use ctk_loop::{ExitNotice, ShellJoin};
 use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk::{KeyModifiers, MouseButton, PointerPhase};
+use crate::ime::{DomText, WebTextInput, input_mode};
+use ctk_runtime::ime::{ImeComposer, ImeFocus};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, FormFactor, LoopHost, RuntimePlatform, SharedFonts, ShellHandle,
@@ -128,6 +130,8 @@ struct WebShell {
     pen: Arc<InputDevice>,
     cursors: ctk::CursorDecision,
     cursor_device: ctk::CursorDevice,
+    text: web_sys::HtmlTextAreaElement,
+    ime: ImeComposer,
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
 }
@@ -164,6 +168,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             let _ = style.set_property(name, value);
         }
         let layers = LAYERS.map(|name| layer(&document, &root, name));
+        let text = text_target(&document, &root);
         let (link, bind) = ShellLink::new(shared, comp_tx, ui_tx);
         let frame_gate = Arc::new(FrameCallbackGate::default());
         let pen = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0),
@@ -180,7 +185,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             pen,
             cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
             cursor_device: ctk::CursorDevice::Pointer,
-            _listeners: listen(&root, &document),
+            _listeners: listen(&root, &document, &text),
+            text,
+            ime: ImeComposer::default(),
             _resize: observe_resize(&root),
         }));
         with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
@@ -228,11 +235,28 @@ fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) 
     canvas
 }
 
+fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web_sys::HtmlTextAreaElement {
+    let text: web_sys::HtmlTextAreaElement = document.create_element("textarea").expect("textarea").unchecked_into();
+    for (name, value) in [("autocapitalize", "off"), ("autocomplete", "off"), ("autocorrect", "off"), ("spellcheck", "false"), ("tabindex", "-1")] {
+        let _ = text.set_attribute(name, value);
+    }
+    let style = text.style();
+    for (property, value) in [
+        ("position", "absolute"), ("left", "0"), ("top", "0"), ("width", "1px"), ("height", "1px"), ("opacity", "0"),
+        ("padding", "0"), ("border", "0"), ("margin", "0"), ("resize", "none"), ("overflow", "hidden"), ("font-size", "16px"),
+        ("pointer-events", "none"), ("caret-color", "transparent"), ("background", "transparent"), ("color", "transparent"),
+    ] {
+        let _ = style.set_property(property, value);
+    }
+    let _ = root.append_child(&text);
+    text
+}
+
 fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
     SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
 }
 
-fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document) -> Vec<Listener> {
+fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_sys::HtmlTextAreaElement) -> Vec<Listener> {
     let window = web_sys::window().expect("window");
     let options = web_sys::AddEventListenerOptions::new();
     options.set_passive(false);
@@ -249,6 +273,18 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document) -> Vec<List
     }
     on(root, "wheel", WebShell::wheel);
     on(root, "contextmenu", |_, event| event.prevent_default());
+    on(root, "mousedown", |_, event| event.prevent_default());
+    for name in ["compositionupdate", "compositionend"] {
+        on(text, name, WebShell::composition);
+    }
+    on(text, "beforeinput", WebShell::before_input);
+    on(text, "input", |shell, event| {
+        if !event.dyn_into::<web_sys::InputEvent>().is_ok_and(|event| event.is_composing()) {
+            shell.text.set_value("");
+        }
+    });
+    on(document, "keydown", |shell, event| shell.key(event, true));
+    on(document, "keyup", |shell, event| shell.key(event, false));
     on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
     on(&window, "blur", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false)));
     on(document, "visibilitychange", |shell, _| shell.visibility());
@@ -486,6 +522,81 @@ impl WebShell {
         self.hide_popups(closed);
     }
 
+    fn composition(&mut self, event: web_sys::Event) {
+        let Ok(event) = event.dyn_into::<web_sys::CompositionEvent>() else { return };
+        let data = event.data().unwrap_or_default();
+        let ended = event.type_() == "compositionend";
+        let dom = if ended { DomText::CompositionEnd(&data) } else { DomText::CompositionUpdate(&data) };
+        self.text_input(dom.convert(), event.time_stamp());
+        if ended {
+            self.text.set_value("");
+        }
+    }
+
+    fn before_input(&mut self, event: web_sys::Event) {
+        let Ok(event) = event.dyn_into::<web_sys::InputEvent>() else { return };
+        let data = event.data();
+        let converted = DomText::BeforeInput { input_type: &event.input_type(), data: data.as_deref(), composing: event.is_composing() }.convert();
+        if converted.is_some() {
+            event.prevent_default();
+        }
+        self.text_input(converted, event.time_stamp());
+    }
+
+    fn key(&mut self, event: web_sys::Event, pressed: bool) {
+        let Ok(event) = event.dyn_into::<web_sys::KeyboardEvent>() else { return };
+        let modifiers = KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() };
+        let converted = DomText::Key {
+            key: &event.key(),
+            pressed,
+            repeat: event.repeat(),
+            composing: event.is_composing() || event.key_code() == 229,
+            editing: self.ime.enabled(),
+            modifiers,
+        }
+        .convert();
+        if matches!(converted, Some(WebTextInput::Key(ctk::KeyEvent::Press { .. }))) {
+            event.prevent_default();
+        }
+        self.text_input(converted, event.time_stamp());
+    }
+
+    fn text_input(&mut self, input: Option<WebTextInput>, time_stamp: f64) {
+        let time_ns = event_ns(time_stamp);
+        let routed = match input {
+            Some(WebTextInput::Edit(edit)) => self.ime.edit(edit).map(|ime| RouterInput::Ime { ime, time_ns }),
+            Some(WebTextInput::Key(key)) => Some(RouterInput::Key { key, time_ns }),
+            None => None,
+        };
+        if let Some(input) = routed {
+            let closed = self.input.route(input);
+            self.hide_popups(closed);
+        }
+    }
+
+    fn set_ime(&mut self, state: ctk::ImeCursorState) {
+        let rect = state.cursor_rect;
+        let style = self.text.style();
+        for (property, value) in [("left", rect.x), ("top", rect.y), ("height", rect.height.max(1.0))] {
+            let _ = style.set_property(property, &format!("{value}px"));
+        }
+        let (mode, hint) = input_mode(state.purpose);
+        let _ = self.text.set_attribute("inputmode", mode);
+        let _ = self.text.set_attribute("enterkeyhint", hint);
+        match self.ime.set_state(state) {
+            Some(ImeFocus::Gained) => {
+                let options = web_sys::FocusOptions::new();
+                options.set_prevent_scroll(true);
+                let _ = self.text.focus_with_options(&options);
+            }
+            Some(ImeFocus::Lost) => {
+                let _ = self.text.blur();
+                self.text.set_value("");
+            }
+            None => {}
+        }
+    }
+
     fn drain_commands(&mut self) -> bool {
         self.input.link.sync_sink();
         while let Some(command) = COMMANDS.with(|commands| commands.borrow_mut().pop_front()) {
@@ -509,6 +620,7 @@ impl WebShell {
                         document.set_title(&title);
                     }
                 }
+                ShellCmd::SetImeState(state) => self.set_ime(state),
                 ShellCmd::RequestClose => self.input.link.request_close(),
                 ShellCmd::CloseWindow => return true,
                 _ => {}

@@ -1,15 +1,28 @@
-#![cfg(target_arch = "wasm32")]
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+#[cfg(target_arch = "wasm32")]
 mod clock;
+#[cfg(target_arch = "wasm32")]
 mod gpu;
+#[cfg(target_arch = "wasm32")]
 mod host;
+mod ime;
+#[cfg(target_arch = "wasm32")]
 mod launch;
+#[cfg(target_arch = "wasm32")]
 mod shell;
+#[cfg(target_arch = "wasm32")]
 mod workers;
 
+#[cfg(target_arch = "wasm32")]
 pub use clock::{WebClock, event_ns, now_ns};
+#[cfg(target_arch = "wasm32")]
 pub use gpu::WebGpu;
+#[cfg(target_arch = "wasm32")]
 pub use host::{FrameLoopHost, wake};
+#[cfg(target_arch = "wasm32")]
 pub use shell::{WebEmbedded, WebPlatform};
+#[cfg(target_arch = "wasm32")]
 pub use launch::{launch, report_panics};
+#[cfg(target_arch = "wasm32")]
 pub use workers::{ctk_run_worker_job, set_glue_url};
