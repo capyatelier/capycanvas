@@ -121,43 +121,38 @@ impl DockLayoutMotion {
         edge_for_group: impl Fn(u32) -> Option<Edge>, now_ns: u64, resize: Option<(u32, Bounds)>,
     ) {
         use DockMotionId as M;
-        let mut advance = |id, target: Bounds, start: Option<Bounds>, previous: &dyn Fn() -> Option<Bounds>| {
+        let mut advance = |id, target: Bounds, start: Option<Bounds>| {
             let target = DockBounds(target);
-            if let Some(from) = start.map(DockBounds).filter(|from| *from != target) {
-                self.0.start(id, from, target, DOCK_TRANSITION, now_ns, false);
-            } else if self.0.target(&id).is_some_and(|old| old != target) {
-                let from = previous().map(DockBounds).unwrap_or_else(|| self.0.sample(&id, target, now_ns));
-                self.0.start(id, from, target, DOCK_TRANSITION, now_ns, false);
+            match start.map(DockBounds).filter(|from| *from != target) {
+                Some(from) => self.0.start(id, from, target, DOCK_TRANSITION, now_ns, false),
+                None if self.0.contains_key(&id) => self.0.set_target(id, target, DOCK_TRANSITION, now_ns, false),
+                None => {}
             }
             self.0.contains_key(&id).then(|| self.0.sample(&id, target, now_ns).0)
         };
         let mut started = false;
         for group in &mut resolved.groups {
             let start = previous.collapsed.iter().find(|c| c.groups.iter().any(|g| g.group == group.id))
-                .filter(|_| !resolved.collapsed.iter().any(|c| c.groups.iter().any(|g| g.group == group.id)))
+                .filter(|_| !previous.groups.iter().any(|g| g.id == group.id) || !resolved.collapsed.iter().any(|c| c.groups.iter().any(|g| g.group == group.id)))
                 .map(|c| Bounds { x: c.bounds.x, width: c.bounds.width, ..group.bounds })
                 .or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from));
             started |= start.is_some_and(|from| from != group.bounds);
-            if let Some(bounds) = advance(M::Group(group.id), group.bounds, start,
-                &|| previous.groups.iter().find(|g| g.id == group.id).map(|g| g.bounds))
-            { group.interpolate_from(bounds, 0.0); }
+            if let Some(bounds) = advance(M::Group(group.id), group.bounds, start) { group.interpolate_from(bounds, 0.0); }
         }
         for column in &mut resolved.collapsed {
-            let start = (!previous.collapsed.iter().any(|c| c.id == column.id)).then(||
-                previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id))
-                    .map(|g| bounds_to_rect(g.bounds)).reduce(ctk_scene::Rect::union).map(rect_to_bounds)).flatten();
+            let mut absorbed = previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id)
+                && !resolved.groups.iter().any(|shown| shown.id == g.id)).map(|g| bounds_to_rect(g.bounds)).peekable();
+            let start = absorbed.peek().is_some().then(|| previous.collapsed.iter().find(|c| c.id == column.id)
+                .map(|c| bounds_to_rect(c.bounds)).into_iter().chain(absorbed).reduce(ctk_scene::Rect::union).map(rect_to_bounds)).flatten();
             started |= start.is_some_and(|from| from != column.bounds);
-            if let Some(bounds) = advance(M::CollapsedColumn(column.id), column.bounds, start,
-                &|| previous.collapsed.iter().find(|c| c.id == column.id).map(|c| c.bounds))
-            {
+            if let Some(bounds) = advance(M::CollapsedColumn(column.id), column.bounds, start) {
                 let edge = column.groups.first().and_then(|g| edge_for_group(g.group)).unwrap_or(Edge::Left);
                 column.interpolate_from(bounds, 0.0, edge);
             }
         }
         for divider in &mut resolved.dividers {
-            let previous_bounds = || previous.dividers.iter().find(|d| d.id == divider.id).map(|d| d.bounds);
-            let start = if started { previous_bounds() } else { None };
-            if let Some(bounds) = advance(M::Divider(divider.id), divider.bounds, start, &previous_bounds) { divider.bounds = bounds; }
+            let start = previous.dividers.iter().find(|d| d.id == divider.id).map(|d| d.bounds).filter(|_| started);
+            if let Some(bounds) = advance(M::Divider(divider.id), divider.bounds, start) { divider.bounds = bounds; }
         }
         self.0.step_retaining(now_ns, |id| match *id {
             M::Group(id) => resolved.groups.iter().any(|g| g.id == id),
