@@ -10917,10 +10917,17 @@ fn dialog_node(item: crate::dialogs::DialogItem, target: layer_ui_kit::component
     crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target }).node().unwrap()
 }
 
-fn node_center(host: &WorkspaceHost, node: accesskit::NodeId) -> [f32; 2] {
-    let tree = host.build_accessibility_tree();
-    let bounds = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).expect("mounted dialog control");
-    [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32]
+fn node_center(host: &mut WorkspaceHost, node: accesskit::NodeId) -> [f32; 2] {
+    let center = [600.0, 450.0];
+    let found = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds())
+        .filter(|b| b.y0 >= 0.0 && b.y1 <= 900.0);
+    if found(host).is_none() { host.scroll_event(center, [0.0, -10_000.0], 1); }
+    for step in 0..40 {
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), 2 + step);
+        if let Some(bounds) = found(host) { return [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32]; }
+        host.scroll_event(center, [0.0, 40.0], 3 + step);
+    }
+    panic!("mounted dialog control")
 }
 
 fn publish_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, prev: &mut Arc<UiSnapshot>, t: u64) {
@@ -10950,13 +10957,14 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
 
     let landscape = session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape;
     let option = dialog_node(D::Orientation, T::Option(usize::from(!landscape)));
-    let at = node_center(&host, option);
+    let at = node_center(&mut host, option);
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], 1_100_000);
     publish_dialog(&mut host, &mut session, down, &mut snap, 2_000_000);
     assert_ne!(session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape, landscape);
 
     let resolution = dialog_node(D::Resolution, T::Field);
+    node_center(&mut host, resolution);
     let typed = a11y_action(&mut host, accesskit::Action::SetValue, resolution, Some(accesskit::ActionData::Value("150".into())), 3_000_000);
     assert_eq!(typed.ui_actions().count(), 0, "numeric rows commit on Enter or focus loss");
     assert_eq!(host.focused_a11y_node(), Some(resolution));
@@ -10992,7 +11000,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
         .find_map(|row| match row.kind { PreferenceKind::Switch { active } if row.enabled && row.visible => Some((index, row.id, active)), _ => None }))
         .expect("a preferences page with a switch");
 
-    let at = node_center(&host, dialog_node(D::Pages, T::Option(page)));
+    let at = node_center(&mut host, dialog_node(D::Pages, T::Option(page)));
     let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.preferences().unwrap().page, view.pages[page].id);
@@ -11003,7 +11011,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
         assert!(host.scroll_event([700.0, 450.0], [0.0, 60.0], 2_000_000 + step).needs_rebuild, "the dialog body owns wheel input");
         host.build_scene([1200.0, 900.0], 1.0, Some(true), 2_000_000 + step);
     }
-    let at = node_center(&host, switch);
+    let at = node_center(&mut host, switch);
     let toggled = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
     publish_dialog(&mut host, &mut session, toggled, &mut snap, 4_000_000);
     let now = session.preferences().unwrap().pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows)
@@ -11020,7 +11028,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
     saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
     host.update_snapshot(Arc::new(saving), 7_000_000);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 7_000_000);
-    let cancel = node_center(&host, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID);
+    let cancel = node_center(&mut host, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID);
     let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, [1200.0, 900.0], 8_000_000);
     assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
@@ -11096,12 +11104,12 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
 
-    let at = node_center(&host, dialog_node(D::ExportPage(0), T::Activate));
+    let at = node_center(&mut host, dialog_node(D::ExportPage(0), T::Activate));
     let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Size);
 
-    let at = node_center(&host, dialog_node(D::ExportFit, T::Option(1)));
+    let at = node_center(&mut host, dialog_node(D::ExportFit, T::Option(1)));
     let fit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
     publish_dialog(&mut host, &mut session, fit, &mut snap, 4_000_000);
     let width = dialog_node(D::ExportWidth, T::Field);
@@ -11117,7 +11125,7 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     assert!(cancel.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: false }));
 
     let export = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
-    let at = node_center(&host, export);
+    let at = node_center(&mut host, export);
     let confirmed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 11_000_000);
     assert!(confirmed.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: true }));
     publish_dialog(&mut host, &mut session, confirmed, &mut snap, 12_000_000);
@@ -11147,7 +11155,7 @@ fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_re
     assert!(tree.nodes.iter().any(|(node, _)| *node == dialog_node(D::PropertiesAppearance, T::Activate)));
 
     let done = dialog_node(D::Header(DialogHeaderAction::Close), T::Activate);
-    let at = node_center(&host, done);
+    let at = node_center(&mut host, done);
     let closed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     assert!(closed.ui_actions().any(|a| *a == UiAction::RespondDocumentProperties { id, appearance: false }));
     publish_dialog(&mut host, &mut session, closed, &mut snap, 2_000_000);
@@ -11173,7 +11181,7 @@ fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_op
     host.build_scene(viewport, 1.0, Some(true), 0);
     let original = snap.color_editor.as_ref().unwrap().editor.value;
 
-    let at = node_center(&host, dialog_node(D::ColorWheel, T::Surface));
+    let at = node_center(&mut host, dialog_node(D::ColorWheel, T::Surface));
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000);
     let mut actions: Vec<_> = down.into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_050_000).into_ui_actions());
@@ -11283,7 +11291,8 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let slider = node(B::Setting(id), T::Slider);
     let tree = host.build_accessibility_tree();
     let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("slider row is mounted");
-    let _ = host.pointer_hover(Some(node_center(&host, slider)), 2_500_000);
+    let hover = node_center(&mut host, slider);
+    let _ = host.pointer_hover(Some(hover), 2_500_000);
     let due = host.next_timer_ns().expect("tooltip timer armed");
     let _ = host.tick_timers(due);
     let tip = host.active_tooltip_popup().map(|popup| popup.kind.clone());
@@ -11327,7 +11336,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
 
     let before = session.state().brush_settings.as_ref().unwrap().bounds;
-    let grip = node_center(&host, layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID);
+    let grip = node_center(&mut host, layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID);
     let grip = [grip[0], before.y + 12.0];
     let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip, viewport, 7_000_000).into_ui_actions().collect();
     drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_100_000).into_ui_actions());
@@ -11546,7 +11555,7 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::InterpretProfile, T::Activate)));
-    let at = node_center(&host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
+    let at = node_center(&mut host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
     let used = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     assert!(used.ui_actions().any(|a| *a == UiAction::ImportPrompt { id, action: ImportPromptAction::Use }));
     publish_dialog(&mut host, &mut session, used, &mut snap, 2_000_000);
@@ -11560,7 +11569,7 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
         source: backing, preview: Some(preview), outputs: Vec::new(), reason: "unsupported".into() }).unwrap();
     session.prompt_package(id, view).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
-    let at = node_center(&host, dialog_node(D::PackageExport, T::Activate));
+    let at = node_center(&mut host, dialog_node(D::PackageExport, T::Activate));
     let exported = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
     publish_dialog(&mut host, &mut session, exported, &mut snap, 5_000_000);
     assert_eq!(session.take_import_decision(id), Some(ImportDecision::Package(PackageAction::ExportPreview)));
@@ -11588,10 +11597,12 @@ fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready(
     show(&mut host, false, 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::SourceProfile, T::Activate)));
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
-    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 1_000_000);
+    let at = node_center(&mut host, apply);
+    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
     show(&mut host, true, 2_000_000);
-    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 3_000_000);
+    let at = node_center(&mut host, apply);
+    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
     assert!(applied.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Apply }));
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_000_000);
     assert!(escaped.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Cancel }));
@@ -11722,7 +11733,8 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::ChangeIntent, T::Activate)));
 
-    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, dialog_node(D::Space, T::Activate)), [1200.0, 900.0], 1_000_000);
+    let at = node_center(&mut host, dialog_node(D::Space, T::Activate));
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     assert!(opened.popup_changed && host.active_menu_popup().is_some());
     let p3 = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
         (node.role() == Role::MenuItemRadio && node.label().is_some_and(|label| label == "Display P3")).then_some(*id)).expect("Display P3 menu item");
@@ -11733,11 +11745,13 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     let Some(ColorChangeDecision::Prepare { revision, choice: Some(_) }) = session.take_color_change_decision(id) else { panic!("a new space prepares a comparison") };
 
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
-    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 4_000_000);
+    let at = node_center(&mut host, apply);
+    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
     assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
     session.color_change_prepared(id, revision, Ok(false)).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
-    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 6_000_000);
+    let at = node_center(&mut host, apply);
+    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 6_000_000);
     assert!(applied.ui_actions().any(|a| *a == UiAction::ColorChangeDialog { id, action: ColorChangeDialogAction::Apply }));
     publish_dialog(&mut host, &mut session, applied, &mut snap, 7_000_000);
     assert!(snap.color_change_dialog.is_none());
@@ -11757,7 +11771,10 @@ fn saved_profiles_extend_the_photo_profile_menu_and_the_manager_shows_hides_remo
             .unwrap_or_else(|| panic!("menu item {label}"));
         host.apply_accessibility_action(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: node, data: None }, t)
     };
-    let tap = |host: &mut WorkspaceHost, item, target, t| host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(host, dialog_node(item, target)), [1200.0, 900.0], t);
+    let tap = |host: &mut WorkspaceHost, item, target, t| {
+        let at = node_center(host, dialog_node(item, target));
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t)
+    };
     let mut session = test_session();
     let profile = SavedProfile { id: "a".repeat(64), name: "Studio printer".into(), channels: Some(ProfileChannels::Rgb), visible: true, issue: None };
     session.set_saved_profiles(Arc::from([profile.clone()]), None);

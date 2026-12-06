@@ -8,9 +8,11 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormTarget, FormToggle, FormValue,
 };
 
+use layer_ui_kit::components::header::overlays::{PageSidebar, PaneKind};
+
 use super::{Activation, DialogItem as D, entry, row};
 
-type Side<'a> = Option<Form<'a, D>>;
+type Side<'a> = Option<PageSidebar<'a, D>>;
 
 fn draft(fields: &FormHost<D>, item: D) -> String { fields.field(item).map(TextField::value).unwrap_or_default() }
 
@@ -160,7 +162,7 @@ pub(super) fn page<'a>(
     let (side, main) = match (single_pane, subpage(view, single_pane)) {
         (true, true) => (None, details_form(view)),
         (true, false) => (None, toolbar_list_form(view, page, fields)),
-        (false, _) => (Some(toolbar_list_form(view, page, fields)), details_form(view)),
+        (false, _) => (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: None, form: toolbar_list_form(view, page, fields) }), details_form(view)),
     };
     (intent, title, layer_ui::WORKSPACE_TOOLBARS_DIALOG_SIZE, side, main)
 }

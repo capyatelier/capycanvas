@@ -346,9 +346,18 @@ mod tests {
                 (*part == OverlayPart::Form(FormPart { item, target })).then_some(*rect)).flatten())
         }
         fn click(&mut self, item: D, target: FormTarget) -> Vec<UiAction> {
-            let layout = self.host.latest_layout();
-            let rect = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
-                (*part == OverlayPart::Form(FormPart { item, target })).then_some(*rect)).flatten()).unwrap_or_else(|| panic!("{item:?} {target:?}"));
+            let find = |host: &WorkspaceHost| {
+                let layout = host.latest_layout();
+                layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
+                    (*part == OverlayPart::Form(FormPart { item, target })).then_some(*rect)).flatten())
+            };
+            for _ in 0..40 {
+                if find(&self.host).is_some() { break; }
+                self.t += 1_000;
+                let _ = self.host.scroll_event([VIEWPORT[0] * 0.5, VIEWPORT[1] * 0.5], [0.0, 40.0], self.t);
+                let _ = self.host.build_scene(VIEWPORT, 1.0, Some(true), self.t);
+            }
+            let rect = find(&self.host).unwrap_or_else(|| panic!("{item:?} {target:?}"));
             let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
             self.t += 1_000;
             let mut actions: Vec<_> = self.host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, VIEWPORT, self.t).into_ui_actions().collect();

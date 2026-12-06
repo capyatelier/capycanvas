@@ -40,7 +40,9 @@ impl<C: Copy> ToggleSwitch<C> {
         let knob = style.knob_diameter.min(rect.height - 4.0).max(6.0);
         let inset = (rect.height - knob) * 0.5;
         let knob_x = rect.x + inset + (rect.width - knob - inset * 2.0) * progress;
-        ctx.declare(Rect::new(knob_x, rect.y + inset, knob, knob))
+        let knob_rect = Rect::new(knob_x, rect.y + inset, knob, knob);
+        ctx.box_shadows(knob_rect, Radii::uniform(knob * 0.5), style.shape, &[style.knob_shadow]);
+        ctx.declare(knob_rect)
             .shape(style.shape)
             .radii(Radii::uniform(knob * 0.5))
             .fill(style.knob_fill)

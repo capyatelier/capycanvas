@@ -95,7 +95,7 @@ pub use retained::{
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,
 };
 pub use style::{
-    Border, BorderTokens, BuildMeasureCtx,
+    Border, BorderTokens, BoxShadow, BuildMeasureCtx,
     ButtonCatalog, ButtonStyle, CachedTextMeasurer, CheckboxCatalog, CheckboxStyle, ColorTokens,
     ControlTransitions, DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,

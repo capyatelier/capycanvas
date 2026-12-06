@@ -12,7 +12,7 @@ use crate::interaction::Interaction;
 use crate::mount::LocalHit;
 use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
 use crate::paint::ScrollSpec;
-use crate::style::{ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TypeStyle};
+use crate::style::{Border, ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TypeStyle};
 use crate::tree::StableTransformPool;
 use crate::widget::ScrollbarPresentation;
 use crate::text_edit::{
@@ -141,8 +141,9 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             ctx.hit_unconditional(screen, self.scrim);
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
+        ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
         ctx.declare(card)
-            .radius(style.radius).fill(style.surface_fill).border(style.surface_border)
+            .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
             .finish();
         ctx.hit_unconditional(card, self.card);
         let mut slots = |ctx: &mut PaintCtx<'_, T, O>| {
@@ -157,6 +158,9 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             ctx.with_modal_focus(ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus }, slots);
         } else {
             slots(ctx);
+        }
+        if style.highlight.0[3] > 0.0 {
+            ctx.declare(card).radius(style.radius).shape(style.shape).border(Border::new(style.highlight, 1.0)).finish();
         }
         let modal = self.modal;
         ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
@@ -246,6 +250,7 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
 pub struct DialogHeaderButton<'a, B> {
     pub label: &'a str,
     pub icon: Option<&'static str>,
+    pub inset: f32,
     pub class: B,
     pub hit: LocalHit,
     pub node: NodeId,
@@ -283,7 +288,7 @@ impl<B: Copy, O: Copy + Eq + Hash> DialogHeaderBar<'_, B, O> {
         for (button, r) in start.into_iter().chain(end) {
             let state = MountedButton { hit: button.hit, node: button.node, enabled: button.enabled }
                 .bind(ctx, self.owner, r, ButtonParent::Node(self.dialog), || action_button(button.label, r));
-            let painted = Button::new(button.class, r).state(state.with(Interaction::DISABLED, !button.enabled));
+            let painted = Button::new(button.class, r.expand(-button.inset)).state(state.with(Interaction::DISABLED, !button.enabled));
             match button.icon {
                 Some(icon) => painted.icon(icon).paint(ctx, theme),
                 None => painted.label(button.label).paint(ctx, theme),

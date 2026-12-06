@@ -1,6 +1,7 @@
 pub const GAP: i32 = 12;
 pub const HEIGHT: i32 = 120;
 pub const WIDTH: i32 = 160;
+pub const LABEL_GAP: i32 = 4;
 pub const RASTER_BOUNDS: [u32; 2] = [220, 160];
 
 pub fn over_checker(pixel: [f32; 4], position: [u32; 2], checker: [f32; 2]) -> [f64; 3] {

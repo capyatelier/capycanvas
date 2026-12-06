@@ -21,7 +21,7 @@ use crate::mount::{MountId, MountRegistry};
 use crate::retained::{PaintPosition, SubtreeBuilder, SubtreeTransform};
 use crate::style::motion::TransitionResolver;
 use crate::style::{
-    Border, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
+    Border, BoxShadow, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
     SurfaceTone, TypeStyle, with_shared_measurer,
 };
 use crate::tree::{StableTransformPool, hash_key};
@@ -741,6 +741,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             vertices: vertices.into(), closed,
             transform: self.transform, clip: self.clip, effect: self.effect,
         });
+    }
+
+    pub fn box_shadows(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, layers: &[BoxShadow]) {
+        for layer in layers.iter().filter(|layer| layer.color.0[3] > 0.0) {
+            self.declare(rect).radii(radii).shape(shape)
+                .shadow(Shadow { color: layer.color, offset: layer.offset, blur_radius: layer.blur })
+                .shadow_spread(layer.spread).finish();
+        }
     }
 
     pub fn declare<'p>(&'p mut self, rect: Rect) -> Element<'p, 'a, T, O> {

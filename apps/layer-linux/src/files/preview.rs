@@ -139,7 +139,7 @@ impl Comparison {
         pictures.set_homogeneous(true);
         let labels = labels.map(|label| gtk::Label::builder().label(label.as_ref()).wrap(true).build());
         let make = |label: &gtk::Label, name: &str| {
-            let column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            let column = gtk::Box::new(gtk::Orientation::Vertical, layer_ui::color_comparison::LABEL_GAP);
             let picture = gtk::Picture::new();
             picture.set_widget_name(name);
             picture.set_alternative_text(Some(&label.text()));

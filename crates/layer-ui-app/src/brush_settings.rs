@@ -9,7 +9,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
     TileSize,
 };
-use layer_ui_kit::components::header::overlays::{FloatingPad, FloatingPanel, PageButton, mount_floating_panel};
+use layer_ui_kit::components::header::overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, mount_floating_panel};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{Activation, DialogItem};
@@ -247,7 +247,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let eyebrow = if view.changes_text.is_empty() { eyebrow.to_string() } else { format!("{eyebrow} · {}", view.changes_text) };
     let form = &state.brush_settings.form;
     let tool = |brush: BrushItem, label, icon, enabled| PageButton {
-        item: part(brush, FormTarget::Activate), label, icon: Some(icon), back: false, class: CapyButton::Standard, enabled,
+        item: part(brush, FormTarget::Activate), label, icon: Some(icon), kind: PageButtonKind::Text, class: CapyButton::Standard, enabled,
     };
     let close = tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true);
     let tools = if view.available {

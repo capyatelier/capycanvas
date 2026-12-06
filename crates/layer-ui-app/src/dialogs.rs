@@ -12,10 +12,10 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    ColorStage, Form, FormBlock, FormChip, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormSwatch, FormTarget, FormToggle, FormValue, TileSize,
+    ColorStage, Form, FormBlock, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormSwatch, FormTarget, FormToggle, FormValue, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
-use layer_ui_kit::components::header::overlays::{PageButton, PageDialog};
+use layer_ui_kit::components::header::overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind};
 
 use crate::property_nodes::PropertyTarget;
 
@@ -359,6 +359,7 @@ impl<'a> OpenDialog<'a> {
                 }
             }
             (Self::Preferences(view), item, target) if let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
+            (Self::Preferences(view), D::Search, T::Activate) => Some(Activation::Action(preference(PreferenceAction::ToggleSearch { open: !view.searching }))),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
             (Self::Preferences(view), D::Preference(id), target) => {
@@ -509,20 +510,27 @@ impl<'a> OpenDialog<'a> {
                 (view.dialog, title, layer_ui::NEW_DRAWING_DIALOG_SIZE, None, form)
             }
             Self::Preferences(view) => {
-                let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry { selected: page.id == view.page, ..entry(&page.title) }).collect() };
-                let search = row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false });
+                let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry {
+                    icon: Some(page.id.icon()), selected: page.id == view.page, ..entry(&page.title)
+                }).collect() };
+                let search = view.searching.then(|| row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false }));
+                let navigation = Form { blocks: search.into_iter().chain([pages]).collect() };
                 let subpage = self.subpage(single_pane);
+                let page_title = view.pages.iter().find(|page| page.id == view.page).map_or(view.title.as_str(), |page| page.title.as_str());
                 let title = match shortcuts::title(view) {
                     Some(title) => title,
-                    None if subpage => view.navigation.title.as_deref().unwrap_or(&view.title),
-                    None => &view.title,
+                    None if subpage => view.navigation.title.as_deref().unwrap_or(page_title),
+                    None if single_pane => &view.title,
+                    None => page_title,
                 };
                 let (side, form) = if single_pane && !subpage {
-                    (None, Form { blocks: vec![search, pages] })
+                    (None, navigation)
                 } else if single_pane {
                     (None, preferences_form(view, fields))
                 } else {
-                    (Some(Form { blocks: vec![search, pages] }), preferences_form(view, fields))
+                    let toggle = PageButton { item: FormPart { item: DialogItem::Search, target: FormTarget::Activate }, label: &view.search_label, icon: None,
+                        kind: PageButtonKind::Search { active: view.searching }, class: CapyButton::Header, enabled: true };
+                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(toggle), form: navigation }), preferences_form(view, fields))
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
@@ -540,6 +548,7 @@ impl<'a> OpenDialog<'a> {
             Self::ColorEditor(view, display) => {
                 let title = if self.subpage(single_pane) { &view.copy.all_swatches } else { &view.copy.edit };
                 let (side, form) = color_editor_form(view, display, fields, single_pane);
+                let side = side.map(|form| PageSidebar { kind: PaneKind::Aside, title: "", start: None, form });
                 (view.editor.dialog, &**title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
@@ -557,10 +566,27 @@ impl<'a> OpenDialog<'a> {
                 Self::Workspace(view) => workspace::header_label(view, action, labels.0, fields),
                 _ => self.header_label(action, labels),
             };
-            PageButton { item, label, icon: None, back: action == DialogHeaderAction::Back, class, enabled }
+            let kind = match action {
+                DialogHeaderAction::Back => PageButtonKind::Back,
+                DialogHeaderAction::Close => PageButtonKind::Close,
+                DialogHeaderAction::Cancel | DialogHeaderAction::Primary => PageButtonKind::Text,
+            };
+            PageButton { item, label, icon: None, kind, class, enabled }
+        };
+        let style = match self {
+            Self::Preferences(_) => FormStyle::Preferences,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => FormStyle::Compact,
+            _ => FormStyle::Sheet,
+        };
+        let (start, end) = match self {
+            Self::Properties(properties) => (Some(button(DialogHeaderAction::Close)), Some(PageButton {
+                item: FormPart { item: DialogItem::PropertiesAppearance, target: FormTarget::Activate }, label: &properties.view.proof,
+                icon: None, kind: PageButtonKind::Text, class: CapyButton::Standard, enabled: true,
+            })),
+            _ => (header.start.map(button), header.end.map(button)),
         };
         PageDialog {
-            title, intent, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
+            title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
         }
@@ -602,7 +628,7 @@ impl<'a> OpenDialog<'a> {
                 (&export.view.copy.common.save, export.view.name_valid, CapyButton::Accent),
             (Self::Export(export), DialogHeaderAction::Primary) => (&export.view.copy.choose_file, export.view.can_export, CapyButton::Accent),
             (Self::Export(export), _) => (&export.view.copy.common.cancel, true, CapyButton::Standard),
-            (Self::Properties(properties), _) => (&properties.view.done, true, CapyButton::Accent),
+            (Self::Properties(properties), _) => (&properties.view.done, true, CapyButton::Standard),
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
@@ -745,7 +771,7 @@ fn color_change_form(view: &ColorChangeDialogView) -> Form<'_, DialogItem> {
         view.status.as_deref().map(FormBlock::Note)].into_iter().flatten().collect() }
 }
 
-fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &str, [f32; 2], Option<Form<'_, DialogItem>>, Form<'_, DialogItem>) {
+fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &str, [f32; 2], Option<PageSidebar<'_, DialogItem>>, Form<'_, DialogItem>) {
     match prompt {
         ImportPromptView::Interpret { dialog, title, help, label, choices, selected, .. } => (*dialog, title, [0.0; 2], None, Form { blocks: vec![
             FormBlock::Note(help),
@@ -763,8 +789,7 @@ fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &st
 
 fn properties_form(view: &layer_ui::DocumentPropertiesView) -> Form<'_, DialogItem> {
     let sources = (!view.sources.is_empty()).then(|| FormBlock::Heading(&view.source_images));
-    Form { blocks: view.rows.iter().map(property_row).chain(sources).chain(view.sources.iter().map(property_row))
-        .chain([row(DialogItem::PropertiesAppearance, "", FormControl::Action(&view.proof))]).collect() }
+    Form { blocks: view.rows.iter().map(property_row).chain(sources).chain(view.sources.iter().map(property_row)).collect() }
 }
 
 fn chosen<'a, T: PartialEq>(choices: &'a [ExportChoice<T>], current: &T) -> &'a str {
@@ -784,21 +809,21 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, icon: None, selected: choice.value == view.preview_sdr }).collect();
             let [width, height] = view.source_extent;
             (&copy.title, vec![
-                shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::Menu(chosen(&view.outputs, &view.output)))),
-                shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::Menu(chosen(&view.formats, &view.fields.format)))),
+                shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
+                shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::MenuBelow(chosen(&view.formats, &view.fields.format)))),
                 shown(view.show_flatten, row(D::ExportFlatten, &copy.flatten, FormControl::Switch(view.flatten))),
                 shown(view.show_quality, row(D::ExportQuality, &copy.quality, number(D::ExportQuality))),
                 shown(view.show_metadata, row(D::ExportMetadata, &view.metadata.label,
-                    FormControl::Menu(view.metadata.choices.iter().find(|choice| choice.value == view.fields.metadata.keep).map_or("", |choice| &choice.label)))),
+                    FormControl::MenuBelow(view.metadata.choices.iter().find(|choice| choice.value == view.fields.metadata.keep).map_or("", |choice| &choice.label)))),
                 shown(view.show_location, row(D::ExportRemoveLocation, &view.metadata.remove_location, FormControl::Switch(view.fields.metadata.remove_location))),
                 note(view.metadata.note.as_deref().filter(|_| view.show_metadata_note)),
                 Some(FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
                     textures: view.preview_ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))), aspect: width as f32 / height.max(1) as f32 }),
                 shown(view.show_rendition, row(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition))),
                 note(view.compression_note.then_some(&*copy.compression_note)),
-                Some(row(D::ExportPage(0), &copy.size, FormControl::Action(&view.size_subtitle))),
-                shown(view.show_color, row(D::ExportPage(1), &view.color_title, FormControl::Action(&view.color_subtitle))),
-                Some(row(D::ExportPage(2), &copy.preset, FormControl::Action(preset))),
+                Some(described(D::ExportPage(0), &copy.size, &view.size_subtitle, FormControl::Next)),
+                shown(view.show_color, described(D::ExportPage(1), &view.color_title, &view.color_subtitle, FormControl::Next)),
+                Some(described(D::ExportPage(2), &copy.preset, preset, FormControl::Next)),
                 shown(view.show_clip, described(D::ExportClip, &copy.clip_hdr, &copy.clip_help, FormControl::Switch(view.clip))),
                 note(view.error.as_deref()),
             ])
@@ -811,23 +836,23 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 shown(view.show_size, row(D::ExportWidth, &copy.maximum_width, number(D::ExportWidth))),
                 shown(view.show_size, row(D::ExportHeight, &copy.maximum_height, number(D::ExportHeight))),
                 shown(view.show_size, row(D::ExportEnlarge, &copy.enlarge, FormControl::Switch(view.enlarge))),
-                Some(row(D::ExportResolution, &copy.resolution, FormControl::Menu(chosen(&view.resolutions, &view.fields.resolution)))),
+                Some(row(D::ExportResolution, &copy.resolution, FormControl::MenuBelow(chosen(&view.resolutions, &view.fields.resolution)))),
                 shown(view.show_ppi, row(D::ExportPpi, &copy.ppi, number(D::ExportPpi))),
                 note(Some(&view.size_summary)),
             ])
         }
         ExportDialogPage::Color => (&copy.color_transparency, vec![
-            shown(view.show_conversion, row(D::ExportProfile, &copy.profile, FormControl::Menu(chosen(&view.profiles, &view.fields.profile)))),
+            shown(view.show_conversion, row(D::ExportProfile, &copy.profile, FormControl::MenuBelow(chosen(&view.profiles, &view.fields.profile)))),
             shown(view.show_depth, FormBlock::Row(FormRow { id: D::ExportDepth, label: &copy.depth, description: "",
-                control: FormControl::Menu(chosen(&view.depths, &view.fields.depth)), enabled: view.depth_enabled })),
-            shown(view.show_background, row(D::ExportBackground, &copy.background, FormControl::Menu(chosen(&view.backgrounds, &view.fields.background)))),
+                control: FormControl::MenuBelow(chosen(&view.depths, &view.fields.depth)), enabled: view.depth_enabled })),
+            shown(view.show_background, row(D::ExportBackground, &copy.background, FormControl::MenuBelow(chosen(&view.backgrounds, &view.fields.background)))),
             shown(view.show_print_profile, FormBlock::Row(FormRow { id: D::ExportPrintProfile, label: &copy.use_print_profile, description: "",
                 control: FormControl::Action(view.print_profile_name.as_deref().unwrap_or(&copy.use_print_profile)), enabled: view.profile_ready })),
             shown(view.show_dither, described(D::ExportDither, &copy.reduce_banding, &copy.dither_gradients, FormControl::Switch(view.dither))),
             note(view.jpeg_note.then_some(&*copy.jpeg_note)),
             note(view.precision_note.as_deref()),
             shown(view.show_conversion, FormBlock::Heading(&copy.conversion)),
-            shown(view.show_conversion, row(D::ExportIntent, &copy.intent, FormControl::Menu(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
+            shown(view.show_conversion, row(D::ExportIntent, &copy.intent, FormControl::MenuBelow(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
         ]),
         ExportDialogPage::Presets => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
@@ -835,7 +860,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let operations = view.preset_labels.iter().zip(shown_operations).enumerate().filter(|(_, (_, shown))| *shown)
                 .map(|(index, (label, _))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
                     control: FormControl::Action(label), enabled: !view.preset_busy })));
-            (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::Menu(preset))), note(view.preset_status.as_deref())]
+            (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::MenuBelow(preset))), note(view.preset_status.as_deref())]
                 .into_iter().chain(operations).collect())
         }
         ExportDialogPage::SavePreset => (&copy.save_preset_title, vec![
@@ -873,14 +898,14 @@ fn color_editor_form<'a>(
     use DialogItem as D;
     let (editor, copy) = (&view.editor, &view.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
-    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected };
+    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None };
     let bare = |id, control| FormBlock::Row(FormRow { id, label: "", description: "", control, enabled: true });
     if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
         let mut blocks = vec![bare(D::ColorSearch, field(D::ColorSearch, &copy.swatch_search))];
         blocks.extend(sheet.empty.as_deref().map(FormBlock::Note));
         for (index, section) in sheet.sections.iter().enumerate() {
             blocks.push(FormBlock::Row(FormRow { id: D::ColorSheet(index), label: &section.title, description: "", control: FormControl::Value(&section.count), enabled: true }));
-            blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(),
+            blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(), layout: SwatchLayout::Grid,
                 add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current) });
         }
         return (None, Form { blocks });
@@ -901,7 +926,7 @@ fn color_editor_form<'a>(
     values.extend(editor.intensity.as_ref().map(|value| FormBlock::Row(FormRow { id: D::ColorIntensity, label: &value.name, description: "", control: field(D::ColorIntensity, ""), enabled: true })));
     values.extend(view.error.as_deref().map(FormBlock::Note));
     if !view.recent.is_empty() {
-        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None });
+        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid });
     }
     values.push(bare(D::ColorSwatches, FormControl::Action(&copy.all_swatches)));
     if single_pane {
@@ -958,8 +983,10 @@ fn canvas_size_form<'a>(view: &'a CanvasSizeView, fields: &'a FormHost<DialogIte
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
         number_row(fields, D::Height, &view.labels[1]),
-        row(D::Unit, &view.unit_label, FormControl::Menu(unit)),
-        row(D::Relative, &view.relative_label, FormControl::Switch(view.relative)),
+        FormBlock::Inline(vec![
+            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true },
+            FormRow { id: D::Relative, label: &view.relative_label, description: "", control: FormControl::Check(view.relative), enabled: true },
+        ]),
         row(D::Anchor, &view.anchor_label, FormControl::Grid { columns: 3, options: anchors }),
         FormBlock::Note(&view.message),
     ] }
@@ -972,8 +999,10 @@ fn image_size_form<'a>(view: &'a ImageSizeView, fields: &'a FormHost<DialogItem>
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
         number_row(fields, D::Height, &view.labels[1]),
-        row(D::Unit, &view.unit_label, FormControl::Menu(unit)),
-        row(D::Constrain, &view.constrain_label, FormControl::Switch(view.constrain)),
+        FormBlock::Inline(vec![
+            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true },
+            FormRow { id: D::Constrain, label: &view.constrain_label, description: "", control: FormControl::Check(view.constrain), enabled: true },
+        ]),
         number_row(fields, D::Resolution, &view.resolution_label),
         row(D::Resample, &view.resample_label, FormControl::Menu(resample)),
         FormBlock::Note(&view.message),
@@ -1075,6 +1104,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
         for pref in group.rows.iter().filter(|row| row.visible) {
             let id = DialogItem::Preference(pref.id);
             let mut tiles = None;
+            let mut chips = None;
             let control = match &pref.kind {
                 PreferenceKind::Switch { active } => FormControl::Switch(*active),
                 PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. } =>
@@ -1083,11 +1113,13 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry { selected: index == *selected as usize, ..entry(label) }).collect());
                     FormControl::Value("")
                 }
-                PreferenceKind::Swatches { swatches, selected, .. } => {
-                    tiles = Some(swatches.iter().enumerate().map(|(index, swatch)| FormEntry {
-                        swatch: swatch.color.map(FormSwatch::hex),
-                        selected: index == *selected as usize, ..entry(&swatch.label)
-                    }).collect());
+                PreferenceKind::Swatches { swatches, selected, inline, .. } => {
+                    let layout = if *inline { SwatchLayout::Inline } else { SwatchLayout::Below };
+                    chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
+                        swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None }, FormSwatch::hex),
+                        label: &swatch.label, selected: index == *selected as usize, icon: swatch.icon.as_deref(),
+                        ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)),
+                    }).collect()));
                     FormControl::Value("")
                 }
                 PreferenceKind::Number { .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: "", steps: true },
@@ -1097,6 +1129,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             };
             blocks.push(FormBlock::Row(FormRow { id, label: &pref.title, description: &pref.description, control, enabled: pref.enabled }));
             if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Medium }); }
+            if let Some((layout, chips)) = chips { blocks.push(FormBlock::Swatches { id, chips, add: None, layout }); }
         }
     }
     if let Some([title, help, manage]) = &view.profile_library {

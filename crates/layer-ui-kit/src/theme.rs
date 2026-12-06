@@ -5,7 +5,7 @@ use ctk::style::defaults::{
     DefaultTabBarClass, DefaultTheme, DefaultToastClass,
 };
 use ctk::{
-    Border, BorderTokens, ButtonCatalog, ButtonStyle,
+    Border, BorderTokens, BoxShadow, ButtonCatalog, ButtonStyle,
     CheckboxCatalog, CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ReorderCatalog, ReorderStyle,
@@ -31,6 +31,7 @@ use layer_ui::{
 };
 
 pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
+const ALERT_RADIUS: f32 = 18.0;
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 
 pub const CAPY_ICONS: IconNames = IconNames {
@@ -183,6 +184,14 @@ pub struct CapyPalette {
     pub marker_outer_ring: Color,
     pub marker_inner_ring: Color,
     pub default_swatch_fallback: Color,
+    pub settings: Color,
+    pub sidebar: Color,
+    pub sidebar_border: Color,
+    pub card_shade: Color,
+    pub card_ring: Color,
+    pub card_shadow: Color,
+    pub card_far_shadow: Color,
+    pub dialog_highlight: Color,
 }
 
 const SWIPE_DESTRUCTIVE_FILL: Color = Color::rgba(192.0 / 255.0, 28.0 / 255.0, 40.0 / 255.0, 1.0);
@@ -259,6 +268,14 @@ impl CapyPalette {
             marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
             marker_inner_ring: Color::WHITE,
             default_swatch_fallback: secondary_text,
+            settings: color_from_hex(palette.settings, 1.0),
+            sidebar: color_from_hex(palette.sidebar, 1.0),
+            sidebar_border: color_from_glass(palette.lines.sidebar_border),
+            card_shade: color_from_glass(palette.lines.settings.card_shade),
+            card_ring: color_from_glass(palette.lines.settings.card_ring),
+            card_shadow: color_from_glass(palette.lines.settings.card_shadow),
+            card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
+            dialog_highlight: color_from_glass(palette.lines.settings.highlight),
         }
     }
 
@@ -321,6 +338,14 @@ impl CapyPalette {
             marker_outer_ring: c.shadow.with_alpha(0.5),
             marker_inner_ring: c.accent_fg,
             default_swatch_fallback: c.secondary_text,
+            settings: c.surface,
+            sidebar: c.surface_strip,
+            sidebar_border: c.divider,
+            card_shade: c.divider,
+            card_ring: c.border,
+            card_shadow: c.shadow,
+            card_far_shadow: c.shadow,
+            dialog_highlight: Color::TRANSPARENT,
         }
     }
 
@@ -360,8 +385,101 @@ impl CapyPalette {
             self.border, self.divider, self.popover_border, self.shadow, self.expanded_shadow,
             self.drop_hint_body, self.drop_hint_border, self.popup_surface, self.text_input_fill,
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
+            self.settings, self.sidebar, self.sidebar_border, self.card_shade, self.card_ring,
+            self.card_shadow, self.card_far_shadow, self.dialog_highlight,
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormMetrics {
+    pub dialog_radius: f32,
+    pub header_height: f32,
+    pub header_pad: [f32; 2],
+    pub header_button: f32,
+    pub close_diameter: f32,
+    pub sidebar_fraction: f32,
+    pub sidebar_width: [f32; 2],
+    pub sidebar_pad: f32,
+    pub nav_row_height: f32,
+    pub nav_row_gap: f32,
+    pub nav_row_margin: f32,
+    pub nav_row_pad: f32,
+    pub nav_row_radius: f32,
+    pub nav_icon_gap: f32,
+    pub page_margin: f32,
+    pub group_gap: f32,
+    pub group_header: f32,
+    pub group_header_gap: f32,
+    pub list_radius: f32,
+    pub row_height: f32,
+    pub row_pad: [f32; 2],
+    pub row_spacing: f32,
+    pub subtitle_gap: f32,
+    pub suffix_gap: f32,
+    pub switch_size: [f32; 2],
+    pub switch_knob: f32,
+    pub field_height: f32,
+    pub field_radius: f32,
+    pub dim_opacity: f32,
+    pub disabled_opacity: f32,
+    pub sheet_margin: f32,
+    pub sheet_gap: f32,
+    pub response_height: f32,
+    pub response_radius_pad: [f32; 2],
+    pub swatch_size: [f32; 2],
+    pub swatch_gap: f32,
+    pub swatch_ring_opacity: f32,
+    pub swatch_empty_opacity: f32,
+    pub swatch_outline: [f32; 2],
+}
+
+impl FormMetrics {
+    pub const ADWAITA: Self = Self {
+        dialog_radius: 15.0,
+        header_height: 46.0,
+        header_pad: [6.0, 6.0],
+        header_button: 34.0,
+        close_diameter: 24.0,
+        sidebar_fraction: 0.26,
+        sidebar_width: [190.0, 210.0],
+        sidebar_pad: 6.0,
+        nav_row_height: 42.0,
+        nav_row_gap: 2.0,
+        nav_row_margin: 6.0,
+        nav_row_pad: 14.0,
+        nav_row_radius: 9.0,
+        nav_icon_gap: 12.0,
+        page_margin: 24.0,
+        group_gap: 24.0,
+        group_header: 34.0,
+        group_header_gap: 6.0,
+        list_radius: 12.0,
+        row_height: 54.0,
+        row_pad: [14.0, 8.0],
+        row_spacing: 6.0,
+        subtitle_gap: 3.0,
+        suffix_gap: 8.0,
+        switch_size: [46.0, 26.0],
+        switch_knob: 20.0,
+        field_height: 34.0,
+        field_radius: 9.0,
+        dim_opacity: 0.55,
+        disabled_opacity: 0.5,
+        sheet_margin: 18.0,
+        sheet_gap: 12.0,
+        response_height: 44.0,
+        response_radius_pad: [12.0, 20.0],
+        swatch_size: [28.0, 32.0],
+        swatch_gap: 10.0,
+        swatch_ring_opacity: 0.15,
+        swatch_empty_opacity: 0.1,
+        swatch_outline: [2.0, 2.0],
+    };
+
+    pub fn sidebar_width(&self, dialog_width: f32) -> f32 {
+        (dialog_width * self.sidebar_fraction).clamp(self.sidebar_width[0], self.sidebar_width[1])
     }
 }
 
@@ -428,6 +546,7 @@ pub struct CapyMetrics {
     pub menu_radio_ring: f32,
     pub menu_radio_dot: f32,
     pub window_control_disc_padding: f32,
+    pub form: FormMetrics,
 }
 
 impl CapyMetrics {
@@ -528,6 +647,7 @@ impl CapyMetrics {
             menu_radio_ring: 18.0,
             menu_radio_dot: 8.0,
             window_control_disc_padding: 4.0,
+            form: FormMetrics::ADWAITA,
         }
     };
 
@@ -554,6 +674,11 @@ pub enum CapyButton {
     ListRow,
     CompactAction,
     PanelAction,
+    Raised,
+    Suggested,
+    Response,
+    ResponseSuggested,
+    WindowClose,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -565,6 +690,9 @@ pub enum CapySlider {
     AxisHorizontal,
     ToolbarOption,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CapyToggle { #[default] Panel, Row }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapySegmented { #[default] Linked, Flat }
@@ -605,8 +733,10 @@ pub enum CapySeparator {
 pub enum CapyDialog {
     #[default]
     Modal,
+    Alert,
     Search,
     Sheet,
+    Floating,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -673,6 +803,11 @@ impl CapyTheme {
     pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
         let style = self.menu_button_style(class, tone, Interaction::default());
         style.metrics.natural_width(false, label(style.text))
+    }
+
+    pub fn button_natural_width(&self, class: CapyButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
+        let style = self.button_style(class, tone, Interaction::default());
+        label(style.text) + style.pad_x * 2.0
     }
 
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
@@ -838,11 +973,19 @@ impl ButtonCatalog for CapyTheme {
             _ => (0.08, 0.16),
         };
         match class {
-            CapyButton::Accent => {
+            CapyButton::Accent | CapyButton::Suggested | CapyButton::ResponseSuggested => {
                 s.fill = c.accent;
                 s.border = if self.high_contrast { self.std_border(c.accent_fg) } else { Border::NONE };
                 set_fg(&mut s, c.accent_fg);
                 s.text = t.header;
+                if class == CapyButton::Suggested {
+                    s.shape = ShapeKind::Circle;
+                    s.radius = m.form.field_radius;
+                    s.pad_x = m.form.row_pad[0] + 3.0;
+                } else if class == CapyButton::ResponseSuggested {
+                    s.shape = ShapeKind::Circle;
+                    [s.radius, s.pad_x] = m.form.response_radius_pad;
+                }
             }
             CapyButton::Destructive => {
                 s.fill = c.destructive_fill;
@@ -921,12 +1064,24 @@ impl ButtonCatalog for CapyTheme {
                     s.fill = c.selection;
                 }
             }
+            CapyButton::Raised | CapyButton::WindowClose | CapyButton::Response => {
+                s.fill = if sel { c.selection } else { c.native_control_fill };
+                s.shape = ShapeKind::Circle;
+                s.radius = m.form.field_radius;
+                s.text = t.header;
+                s.pad_x = m.form.row_pad[0] + 3.0;
+                if class == CapyButton::WindowClose {
+                    s.radius = m.form.close_diameter * 0.5;
+                } else if class == CapyButton::Response {
+                    [s.radius, s.pad_x] = m.form.response_radius_pad;
+                }
+            }
         }
         if dis {
             s.text_color = c.secondary_text.with_alpha(0.4);
             s.icon_color = c.secondary_text.with_alpha(0.4);
             s.fill = s.fill.with_alpha(s.fill.0[3] * 0.5);
-        } else if class == CapyButton::Accent {
+        } else if matches!(class, CapyButton::Accent | CapyButton::Suggested | CapyButton::ResponseSuggested) {
             if pre {
                 s.fill = alpha_over(s.fill, c.accent_fg, 0.16);
             } else if hov {
@@ -1004,15 +1159,24 @@ impl SliderCatalog for CapyTheme {
 }
 
 impl ToggleCatalog for CapyTheme {
-    type Class = CapyClass;
+    type Class = CapyToggle;
 
-    fn toggle_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle {
+    fn toggle_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle {
         let mut s = self.ctk_base().toggle_style(DefaultClass, tone, state);
         let c = &self.palette;
         if !state.contains(Interaction::SELECTED) {
             s.track_fill = self.state_tint(c.switch_track, state, 0.08, 0.16);
         }
         s.focus_ring = self.focus_ring(state);
+        if class == CapyToggle::Row {
+            let f = &self.metrics.form;
+            s.shape = ShapeKind::Circle;
+            s.knob_fill = Color::WHITE;
+            s.knob_shadow = BoxShadow { color: Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.2), offset: [0.0, 2.0], blur: 4.0, spread: 0.0 };
+            [s.width, s.height] = f.switch_size;
+            s.knob_diameter = f.switch_knob;
+            return s;
+        }
         s.knob_diameter = self.metrics.prop_toggle_knob_diameter;
         s.width = self.metrics.prop_toggle_width;
         s.height = self.metrics.prop_toggle_height;
@@ -1329,9 +1493,31 @@ impl DialogCatalog for CapyTheme {
         use DefaultDialogClass::{Modal, Search};
         let dc = if class == CapyDialog::Search { Search } else { Modal };
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
-        s.surface_fill = self.palette.popup_surface;
-        s.surface_border = self.std_border(self.palette.popover_border);
-        if class == CapyDialog::Search { s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32; }
+        if matches!(class, CapyDialog::Search | CapyDialog::Floating) {
+            s.surface_fill = self.palette.popup_surface;
+            s.surface_border = self.std_border(self.palette.popover_border);
+            if class == CapyDialog::Search { s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32; }
+            return s;
+        }
+        let shade = |alpha: f32| Color::rgba(0.0, 0.0, 6.0 / 255.0, alpha);
+        s.surface_fill = self.palette.settings;
+        s.surface_border = self.high_contrast_border();
+        s.radius = if class == CapyDialog::Alert { ALERT_RADIUS } else { self.metrics.form.dialog_radius };
+        if class == CapyDialog::Alert {
+            s.response_height = self.metrics.form.response_height;
+            s.gap = self.metrics.form.sheet_gap;
+        }
+        s.shape = ShapeKind::Circle;
+        s.shadows = [
+            BoxShadow { color: shade(0.03), offset: [0.0; 2], blur: 14.0, spread: 2.0 },
+            BoxShadow { color: shade(0.10), offset: [0.0; 2], blur: 5.0, spread: 2.0 },
+            BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, 0.05), offset: [0.0; 2], blur: 0.0, spread: 1.0 },
+        ];
+        s.highlight = self.palette.dialog_highlight;
+        if class == CapyDialog::Modal {
+            s.heading = self.metrics.typography.title;
+            s.heading_color = self.palette.text;
+        }
         if class == CapyDialog::Sheet { s.scrim = Color::TRANSPARENT; }
         s
     }

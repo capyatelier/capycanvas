@@ -37,6 +37,13 @@ pub struct FocusRing { pub color: Color, pub width: f32, pub offset: f32 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Shadow { pub color: Color, pub offset: [f32; 2], pub blur_radius: f32 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BoxShadow { pub color: Color, pub offset: [f32; 2], pub blur: f32, pub spread: f32 }
+
+impl BoxShadow {
+    pub const NONE: Self = Self { color: Color::TRANSPARENT, offset: [0.0; 2], blur: 0.0, spread: 0.0 };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorTokens {
     pub dark: bool,
@@ -254,7 +261,7 @@ pub trait SliderCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToggleStyle {
     pub shape: ShapeKind, pub track_fill: Color, pub track_border: Border, pub knob_fill: Color,
-    pub knob_diameter: f32, pub width: f32, pub height: f32,
+    pub knob_diameter: f32, pub knob_shadow: BoxShadow, pub width: f32, pub height: f32,
     pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>, pub slide: Option<Transition>,
 }
 
@@ -410,6 +417,7 @@ pub trait TooltipCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogStyle {
     pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
+    pub shape: ShapeKind, pub shadows: [BoxShadow; 3], pub highlight: Color,
     pub heading_color: Color, pub heading: TypeStyle, pub body_color: Color, pub body: TypeStyle,
     pub gap: f32, pub response_height: f32, pub close_icon: &'static str, pub close_fill: Color,
     pub close_border: Border, pub close_icon_color: Color, pub row_selected_fill: Color,

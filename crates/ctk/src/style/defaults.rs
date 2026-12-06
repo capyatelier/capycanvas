@@ -1,4 +1,4 @@
-use ctk_scene::Color;
+use ctk_scene::{Color, ShapeKind};
 
 use crate::anim::Transition;
 use crate::interaction::Interaction;
@@ -6,7 +6,7 @@ use crate::style::{
     Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
     CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle, FocusRing, GlassSurfaceStyle,
     IconRole, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle, MenuCatalog, MenuStyle, ScrollbarCatalog,
-    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
+    ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow, BoxShadow,
     SliderCatalog, SliderStyle, SurfaceCatalog, SurfaceTone, TabBarCatalog, TabBarStyle,
     TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle, ToggleCatalog, ToggleStyle,
     Tokens, TooltipCatalog, TooltipStyle, TypeStyle, WindowControlsCatalog, WindowControlsStyle,
@@ -194,7 +194,7 @@ impl ToggleCatalog for DefaultTheme {
         ToggleStyle {
             shape: self.tokens.radius.corner_shape, track_fill: self.toggle_fill(state), track_border: self.press_border(state),
             knob_fill: if state.is_disabled() { c.secondary_text } else { c.accent_fg },
-            knob_diameter: 16.0, width: 40.0, height: 20.0,
+            knob_diameter: 16.0, knob_shadow: BoxShadow::NONE, width: 40.0, height: 20.0,
             focus_ring: self.focus_ring(state), transition: self.control_transition(),
             slide: Some(self.tokens.motion.toggle()),
         }
@@ -425,7 +425,7 @@ impl DialogCatalog for DefaultTheme {
         };
         DialogStyle {
             scrim: if class == DefaultDialogClass::Search { Color::TRANSPARENT } else { c.scrim },
-            surface_fill: c.surface, surface_border: b_std, radius: 16.0,
+            surface_fill: c.surface, surface_border: b_std, radius: 16.0, shape: ShapeKind::Squircle, shadows: [BoxShadow::NONE; 3], highlight: Color::TRANSPARENT,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },
             body_color: c.secondary_text, body: Self::regular_sized(12.5, 16.0),
             gap: 12.0, response_height: 34.0,

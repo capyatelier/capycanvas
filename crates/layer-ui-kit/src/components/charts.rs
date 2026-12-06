@@ -14,7 +14,7 @@ use layer_ui::{
 use crate::CapyMetrics;
 use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::metrics::{adjustments as am, properties as prm, sizes as sm, stats as stm};
-use crate::theme::{CapyCheckbox, CapyClass, CapyMenuButton, CapySeparator, CapyTheme};
+use crate::theme::{CapyCheckbox, CapyMenuButton, CapySeparator, CapyTheme};
 
 pub const SWATCH_TILE_RADIUS: f32 = 4.0;
 pub const PALETTE_TILE_INSET: f32 = 3.0;
@@ -634,7 +634,7 @@ pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
 }
 
 pub fn paint_property_toggle<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, on: bool, state: Interaction) {
-    ToggleSwitch { class: CapyClass, rect, on, state }.paint(ctx, theme);
+    ToggleSwitch { class: crate::CapyToggle::Panel, rect, on, state }.paint(ctx, theme);
 }
 
 pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
