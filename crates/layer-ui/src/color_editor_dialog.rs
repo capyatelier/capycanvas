@@ -1,0 +1,117 @@
+use super::*;
+use crate::native_copy::ColorCopy;
+use layer_core::color::{RgbColor, RgbSpace};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColorEditTarget {
+    Slot(ColorSlot),
+    Property(PropertyColorTarget),
+    Gradient(GradientColorTarget),
+}
+
+impl ColorEditTarget {
+    pub fn accept(&self, color: RgbColor, intensity: Option<f32>) -> UiAction {
+        match self {
+            Self::Slot(slot) => UiAction::Color { action: match intensity {
+                Some(stops) => ColorAction::SetSlotIntensity { slot: *slot, color, stops },
+                None => ColorAction::SetSlot { slot: *slot, color },
+            } },
+            Self::Property(target) => UiAction::PropertyColorValue { target: target.clone(), color },
+            Self::Gradient(target) => UiAction::GradientColorValue { target: target.clone(), color },
+        }
+    }
+
+    fn editor(kind: &HostRequestKind, colors: &ColorState) -> Option<(Self, Result<ColorEditor, ColorEditorError>)> {
+        Some(match kind {
+            HostRequestKind::ColorSlot { slot, library: false } => (Self::Slot(*slot), ColorEditor::for_slot(colors, *slot)),
+            HostRequestKind::PropertyColor { target, color, opaque } => (Self::Property(target.clone()), ColorEditor::for_color(colors, *color, *opaque)),
+            HostRequestKind::GradientColor { target, color } => (Self::Gradient(target.clone()), ColorEditor::for_color(colors, *color, false)),
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ColorEditorDialogAction {
+    Open { request: u32 },
+    Edit { action: ColorEditorAction },
+    Apply,
+    Cancel,
+}
+
+pub(super) struct ColorEditorDialog {
+    target: ColorEditTarget,
+    editor: ColorEditor,
+    epoch: u64,
+    error: Option<ColorEditorError>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColorChipView {
+    pub color: RgbColor,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColorEditorDialogView {
+    pub editor: ColorEditorView,
+    pub picker: ColorState,
+    pub hdr_range: Option<[f32; 2]>,
+    pub copy: ColorCopy,
+    pub cancel: Arc<str>,
+    pub add_current: Arc<str>,
+    pub error: Option<String>,
+    pub recent: Vec<ColorChipView>,
+    pub sheet: Option<SwatchSheetView>,
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    pub fn color_editor_view(&self) -> Option<ColorEditorDialogView> {
+        let dialog = self.color_editor.as_ref()?;
+        let l = self.localization();
+        let editor = dialog.editor.view(RgbSpace::Srgb, None, l).ok()?;
+        let library = &self.state.color_library;
+        let sheet = (editor.route == ColorEditorRoute::Swatches)
+            .then(|| SwatchSheetView::new(library, &editor.search, editor.value, |color| color.rgba, l));
+        let picker = dialog.editor.picker().clone();
+        Some(ColorEditorDialogView {
+            hdr_range: editor.stops.map(|stops| HdrIntensityArc::range(stops, picker.hdr_depth())),
+            picker,
+            editor,
+            copy: ColorCopy::new(l),
+            cancel: l.text(MessageId::COMMON_CANCEL),
+            add_current: l.text(MessageId::NATIVE_PALETTES_ADD_CURRENT),
+            error: dialog.error.as_ref().map(|error| error.message(l)),
+            recent: library.history.iter().map(|&color| ColorChipView { color, detail: ColorLibrary::tile_detail("", color) }).collect(),
+            sheet,
+        })
+    }
+
+    pub(super) fn color_editor_action(&mut self, action: ColorEditorDialogAction) -> Result<Vec<UiAction>, String> {
+        match action {
+            ColorEditorDialogAction::Open { request } => {
+                let kind = self.state.requests.iter().find(|item| item.id == request).map(|item| item.kind.clone()).ok_or("Unknown host request")?;
+                let (target, editor) = ColorEditTarget::editor(&kind, self.state.display_colors()).ok_or("Choose a color to edit")?;
+                self.retire_host_request(request)?;
+                let editor = editor.map_err(|error| error.message(self.localization()))?;
+                self.color_editor = Some(ColorEditorDialog { target, editor, epoch: self.state.document_file.epoch, error: None });
+                Ok(Vec::new())
+            }
+            ColorEditorDialogAction::Edit { action } => {
+                let dialog = self.color_editor.as_mut().ok_or("The color editor is not open")?;
+                dialog.error = dialog.editor.apply(action).err();
+                Ok(Vec::new())
+            }
+            ColorEditorDialogAction::Apply | ColorEditorDialogAction::Cancel => {
+                let dialog = self.color_editor.take().ok_or("The color editor is not open")?;
+                let memory = dialog.editor.memory_changed().then(|| UiAction::Color { action: ColorAction::EditorMemory { memory: dialog.editor.memory().clone() } });
+                let current = dialog.epoch == self.state.document_file.epoch;
+                if action == ColorEditorDialogAction::Apply && !current { self.raise_message_notice(MessageId::COMMON_ACTION_FAILED); }
+                let accept = (action == ColorEditorDialogAction::Apply && current).then(|| dialog.target.accept(dialog.editor.value(), dialog.editor.intensity()));
+                Ok(memory.into_iter().chain(accept).collect())
+            }
+        }
+    }
+}

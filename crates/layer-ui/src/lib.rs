@@ -39,7 +39,7 @@ mod phone;
 mod dialog_presentation;
 mod menu_presentation;
 pub use menu_presentation::{MenuAnchor, MenuPresentation, MenuTarget};
-pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE, DOCUMENT_PROPERTIES_DIALOG_SIZE, WORKSPACE_MANAGER_DIALOG_SIZE, WORKSPACE_TOOLBARS_DIALOG_SIZE};
+pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE, DOCUMENT_PROPERTIES_DIALOG_SIZE, WORKSPACE_MANAGER_DIALOG_SIZE, WORKSPACE_TOOLBARS_DIALOG_SIZE, COLOR_EDITOR_DIALOG_SIZE};
 pub use phone::{phone_ui, phone_window, phone_bar_begin, phone_bar_valid, phone_bar_step, PhoneBarInput, PhoneBarReply, CommandSearchPlacement, PhoneAction, PhoneBarContact, PhoneBarOutcome, PhoneLayout, PhoneMenu, PhoneMenuGeometry, PhoneMenuNavigation, PhoneMenuContact, PhoneMenuSwipe, PhoneMenuHit, PhoneMenuSettle, PhoneMenuInput, PhoneMenuReply, PhoneMenuRoute, PhoneMenuRow, PhoneMenuEllipsis, PhoneMenuClose, PhoneMenuPageView, PhoneMenuSwitcher, PhoneMenuView, PhoneState};
 pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
 mod document_sessions;
@@ -234,7 +234,7 @@ pub use session::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
-pub use session::{NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
+pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
 pub use session::{FrequencySeparationAction, FrequencySeparationView};
 pub use session::{DocumentSwitch, LayerControls, PreparedWorkspace, ProofMode, UiSession, SelectionBrushOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
@@ -1776,6 +1776,7 @@ pub enum UiAction {
     CanvasSize { action: CanvasSizeAction },
     ImageSize { action: ImageSizeAction },
     NewDrawing { action: NewDrawingAction },
+    ColorEditor { action: ColorEditorDialogAction },
     FrequencySeparation { action: FrequencySeparationAction },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },

@@ -803,7 +803,7 @@ impl ColorForm {
 impl Editor {
     fn build(workspace: &Rc<Workspace>, draft: ColorEditor, epoch: u64, accepted: Accepted) -> Rc<Self> {
         let form = ColorForm::build(workspace, draft);
-        let dialog = adw::Dialog::builder().content_width(720).build();
+        let dialog = adw::Dialog::builder().content_width(layer_ui::COLOR_EDITOR_DIALOG_SIZE[0] as i32).build();
         dialog.set_widget_name("edit-color-dialog");
         dialog.add_css_class("edit-color-dialog");
         dialog.add_css_class("picker-dialog");
@@ -1279,12 +1279,8 @@ pub fn show(workspace: &Rc<Workspace>, slot: ColorSlot) {
     let Some(draft) = workspace.gpu.borrow().as_ref().map(|g| ColorEditor::for_slot(g.session.state().display_colors(), slot)) else {
         return;
     };
-    open(workspace, draft, move |workspace, color, intensity| {
-        workspace.dispatch(UiAction::Color {
-            action: if let Some(stops) = intensity { ColorAction::SetSlotIntensity { slot, color, stops } }
-                else { ColorAction::SetSlot { slot, color } },
-        });
-    });
+    let target = layer_ui::ColorEditTarget::Slot(slot);
+    open(workspace, draft, move |workspace, color, intensity| workspace.dispatch(target.accept(color, intensity)));
 }
 
 pub(crate) fn edit_fill(workspace: &Rc<Workspace>, layer: u64, fill: layer_ui::LayerFillColor) {
@@ -1294,15 +1290,13 @@ pub(crate) fn edit_fill(workspace: &Rc<Workspace>, layer: u64, fill: layer_ui::L
 }
 
 pub(crate) fn edit_property(workspace: &Rc<Workspace>, target: layer_ui::PropertyColorTarget, color: RgbColor, opaque: bool) {
-    choose_opaque(workspace, color, opaque, move |workspace, color| {
-        workspace.dispatch(UiAction::PropertyColorValue { target, color });
-    });
+    let target = layer_ui::ColorEditTarget::Property(target);
+    choose_opaque(workspace, color, opaque, move |workspace, color| workspace.dispatch(target.accept(color, None)));
 }
 
 pub(crate) fn edit_gradient(workspace: &Rc<Workspace>, target: layer_ui::GradientColorTarget, color: RgbColor) {
-    choose_opaque(workspace, color, false, move |workspace, color| {
-        workspace.dispatch(UiAction::GradientColorValue { target, color });
-    });
+    let target = layer_ui::ColorEditTarget::Gradient(target);
+    choose_opaque(workspace, color, false, move |workspace, color| workspace.dispatch(target.accept(color, None)));
 }
 
 fn choose_opaque(workspace: &Rc<Workspace>, definition: RgbColor, opaque: bool, accepted: impl FnOnce(&Rc<Workspace>, RgbColor) + 'static) {

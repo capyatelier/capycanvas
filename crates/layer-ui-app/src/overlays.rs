@@ -165,8 +165,11 @@ pub(crate) fn handle_popups_pointer(
     let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
     if selection.consumed { return selection; }
     if let Some(drag) = ctx.state_mut().dialogs.drag(ev) { return form_update(ctx, drag); }
-    let pressed = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
-    if let Some(lift) = pressed.and_then(|part| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
+    let pressed = hit.and_then(|h| {
+        let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
+        Some((part, ctx.hits().iter().find_map(|(rect, other)| (*other == h).then_some(*rect))?))
+    });
+    if let Some(lift) = pressed.and_then(|(part, _)| lift_row(ctx, part, ev)) { return form_update(ctx, lift); }
     let form = ctx.state_mut().dialogs.pointer(pressed, ev);
     let mut update = form_update(ctx, form);
     if update.consumed || ev.phase != PointerPhase::Down { return update; }
@@ -202,6 +205,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
+        (FormEvent::Contact { item, phase, point, start, rect }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
     })
 }
 

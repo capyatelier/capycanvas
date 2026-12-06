@@ -117,6 +117,9 @@ mod image_size;
 pub use image_size::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
 #[path = "new_drawing_dialog.rs"]
 mod new_drawing_dialog;
+#[path = "color_editor_dialog.rs"]
+mod color_editor_dialog;
+pub use color_editor_dialog::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView};
 pub use new_drawing_dialog::{NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
 #[path = "image_geometry.rs"]
 mod image_geometry;
@@ -347,6 +350,7 @@ pub struct UiSession<R: CanvasRenderer> {
     canvas_size: Option<canvas_size::CanvasSizeDraft>,
     image_size: Option<image_size::ImageSizeDraft>,
     new_drawing: Option<new_drawing_dialog::NewDrawingDialog>,
+    color_editor: Option<color_editor_dialog::ColorEditorDialog>,
     new_drawing_order: Option<NewDrawingOrder>,
     frequency_separation: Option<retouch_layers::SeparationDraft>,
     content_bounds: image_geometry::ContentBounds,
@@ -643,6 +647,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             canvas_size: None,
             image_size: None,
             new_drawing: None,
+            color_editor: None,
             new_drawing_order: None,
             frequency_separation: None,
             content_bounds: Default::default(),
@@ -3814,6 +3819,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let apply = action == CanvasSizeAction::Apply;
                 self.canvas_size_action(action)?;
                 (DOCUMENT | BRUSH | COMMANDS | if apply { CAMERA } else { 0 }, apply)
+            }
+            UiAction::ColorEditor { action } => {
+                let follow = self.color_editor_action(action)?;
+                if follow.is_empty() { (HOST, false) } else {
+                    let mut change = UiChange { regions: HOST, ..UiChange::default() };
+                    for action in follow { change = merge_change(change, self.dispatch(action)?); }
+                    return Ok(change);
+                }
             }
             UiAction::NewDrawing { action } => {
                 let (changed, saved) = self.new_drawing_action(action)?;

@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
-use layer_ui::{ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
+use layer_ui::{ColorEditorDialogAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
@@ -485,7 +485,7 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
@@ -524,6 +524,10 @@ impl HostRequests {
                 HostRequestKind::ImportKeymap => self.choose(id, keymap_chooser(session, None)),
                 HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
                 HostRequestKind::Document { request: DocumentRequest::Paste { .. } } => self.read_clipboard(id),
+                HostRequestKind::ColorSlot { .. } | HostRequestKind::PropertyColor { .. } | HostRequestKind::GradientColor { .. } => {
+                    colors.push(req.id);
+                    continue;
+                }
                 _ => continue,
             }
             self.running.insert(id, CaptureControl::default());
@@ -536,6 +540,9 @@ impl HostRequests {
                 Ok(regions) => regions,
                 Err(error) => session.complete_document_request(id.request, Err(error))?.regions,
             };
+        }
+        for request in colors {
+            regions |= session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } })?.regions;
         }
         for id in new {
             if self.dialogs.insert(id) {

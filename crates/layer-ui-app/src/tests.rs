@@ -10116,10 +10116,14 @@ fn p6_gradient_journey(panel: Panel) {
     let before = p6_gradient_value(&session, panel);
     apply(&mut host, &mut session, &mut snapshot, out, now);
     assert_eq!(p6_gradient_value(&session, panel), before);
-    let request = session.state().requests.iter().find_map(|r| match &r.kind { HostRequestKind::GradientColor { target, .. } => Some(target.clone()), _ => None }).expect("typed gradient picker request");
+    let (id, request) = session.state().requests.iter().find_map(|r| match &r.kind { HostRequestKind::GradientColor { target, .. } => Some((r.id, target.clone())), _ => None }).expect("typed gradient picker request");
     let new_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.2, 0.8, 0.4, 0.6]).unwrap();
-    session.dispatch(UiAction::GradientColorValue { target: request.clone(), color: new_color }).unwrap();
-    assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color);
+    let editor = |action| UiAction::ColorEditor { action };
+    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Open { request: id })).unwrap();
+    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: new_color } })).unwrap();
+    let new_color = session.color_editor_view().unwrap().editor.value;
+    session.dispatch(editor(layer_ui::ColorEditorDialogAction::Apply)).unwrap();
+    assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color, "the stop takes the editor's colour");
     let stale_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.3, 0.1, 0.9, 1.0]).unwrap();
     session.dispatch(UiAction::GradientColorValue { target: request, color: stale_color }).unwrap();
     assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color, "late picker cannot overwrite changed gradient");
@@ -11031,4 +11035,99 @@ fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_re
     publish_dialog(&mut host, &mut session, closed, &mut snap, 2_000_000);
     assert!(snap.document_properties.is_none());
     assert!(!session.state().requests.iter().any(|r| r.id == id));
+}
+
+#[test]
+fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_opened_for() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    assert!(session.state().requests.iter().all(|r| r.id != request), "opening the editor completes the slot request");
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let original = snap.color_editor.as_ref().unwrap().editor.value;
+
+    let at = node_center(&host, dialog_node(D::ColorWheel, T::Surface));
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000);
+    let mut actions: Vec<_> = down.into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_050_000).into_ui_actions());
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_100_000).into_ui_actions());
+    assert!(actions.len() >= 2 && actions.iter().all(|a| matches!(a, UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { .. } })), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 2_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    assert_ne!(snap.color_editor.as_ref().unwrap().editor.value, original, "the wheel drag edits the draft");
+    assert_eq!(session.state().display_colors().foreground, original, "the slot keeps its color until Use color");
+
+    let red = dialog_node(D::ColorValue(0, 0), T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, red, Some(accesskit::ActionData::Value("10".into())), 3_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
+    let draft = snap.color_editor.as_ref().unwrap();
+    assert_eq!(draft.editor.rows[0].values[0].edit, "10");
+    let chosen = draft.editor.value;
+
+    let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, apply, None, 6_000_000);
+    let applied = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 7_000_000);
+    publish_dialog(&mut host, &mut session, applied, &mut snap, 8_000_000);
+    assert!(snap.color_editor.is_none());
+    assert_eq!(session.state().display_colors().foreground, chosen);
+}
+#[test]
+fn color_editor_hdr_arc_and_intensity_field_set_the_slot_intensity() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HdrIntensityArc, HostRequestKind};
+    use layer_ui_kit::components::{form::FormTarget as T, panel_layout::ColorPanelStage};
+    let viewport = [1200.0, 900.0];
+    let mut document = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+    let mut session = UiSession::new(DummyRenderer { color: document.composition().color, ..Default::default() }, document, [1200, 900], Platform::Gtk).unwrap();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let range = snap.color_editor.as_ref().unwrap().hdr_range.expect("float drawings show the intensity arc");
+
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(id, _)| *id == dialog_node(D::ColorWheel, T::Surface)).and_then(|(_, n)| n.bounds()).unwrap();
+    let surface = ctk_scene::Rect::new(bounds.x0 as f32, bounds.y0 as f32, (bounds.x1 - bounds.x0) as f32, (bounds.y1 - bounds.y0) as f32);
+    let stage = ColorPanelStage::bare(surface, true).unwrap();
+    let arc = HdrIntensityArc::new(stage.rect.width).unwrap();
+    let at = |fraction| { let p = arc.point(fraction); [stage.rect.x + p[0], stage.rect.y + p[1]] };
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at(0.7), viewport, 1_000_000).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, at(0.75), viewport, 1_050_000).into_ui_actions());
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at(0.75), viewport, 1_100_000).into_ui_actions());
+    for action in actions { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 2_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let dragged = snap.color_editor.as_ref().unwrap().editor.stops.unwrap();
+    assert!((dragged - (range[0] + 0.75 * (range[1] - range[0]))).abs() < 0.1, "{dragged} {range:?}");
+
+    let intensity = dialog_node(D::ColorIntensity, T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, intensity, Some(accesskit::ActionData::Value("1.5".into())), 3_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
+    assert_eq!(snap.color_editor.as_ref().unwrap().editor.stops, Some(1.5));
+    let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, apply, None, 6_000_000);
+    let applied = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 7_000_000);
+    publish_dialog(&mut host, &mut session, applied, &mut snap, 8_000_000);
+    assert!(snap.color_editor.is_none());
+    assert_eq!(session.state().display_colors().hdr_intensity(), 1.5);
 }

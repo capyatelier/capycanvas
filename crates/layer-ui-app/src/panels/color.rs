@@ -20,7 +20,7 @@ use crate::panels::{
     bind_panel_button, PanelButtonOptions,
 };
 
-fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
+pub(crate) fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
     (hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
 }
 

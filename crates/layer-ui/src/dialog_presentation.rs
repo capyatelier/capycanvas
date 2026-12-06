@@ -204,6 +204,7 @@ pub const EXPORT_DIALOG_SIZE: [f32; 2] = [480., 680.];
 pub const DOCUMENT_PROPERTIES_DIALOG_SIZE: [f32; 2] = [440., 450.];
 pub const WORKSPACE_MANAGER_DIALOG_SIZE: [f32; 2] = [460., 500.];
 pub const WORKSPACE_TOOLBARS_DIALOG_SIZE: [f32; 2] = [780., 600.];
+pub const COLOR_EDITOR_DIALOG_SIZE: [f32; 2] = [720., 600.];
 
 pub fn preferences_content_width(width: f32, minimum: f32) -> f32 {
     let lower = 400_f32.max(minimum + 24.);

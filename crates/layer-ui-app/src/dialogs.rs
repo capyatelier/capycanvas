@@ -1,6 +1,9 @@
-use ctk::{ScrollAreaKey, StableTransformPool, TextFieldEvent};
+use ctk::{PointerPhase, ScrollAreaKey, StableTransformPool, TextFieldEvent};
+use ctk_scene::Rect;
+use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
-    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
+    ColorLibraryAction, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -8,8 +11,9 @@ use layer_ui::{
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormHost, FormOption, FormPart, FormRow, FormSwatch, FormTarget, FormValue, TileSize,
+    ColorStage, Form, FormBlock, FormChip, FormControl, FormEntry, FormField, FormHost, FormOption, FormPart, FormRow, FormSwatch, FormTarget, FormValue, TileSize,
 };
+use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::overlays::{PageButton, PageDialog};
 
 use crate::property_nodes::PropertyTarget;
@@ -36,6 +40,8 @@ pub enum DialogItem {
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
     ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport,
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
+    ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
+    ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
 }
 
 mod shortcuts;
@@ -62,6 +68,7 @@ pub(crate) enum OpenDialog<'a> {
     Export(&'a ExportDialogPublished),
     Properties(&'a DocumentPropertiesPublished),
     Workspace(&'a WorkspaceView),
+    ColorEditor(&'a ColorEditorDialogView, (f32, SdrRendition)),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -83,16 +90,19 @@ fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { ac
 fn customize(action: CustomizationAction) -> UiAction { UiAction::Customize { action } }
 fn canvas_size(action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { action } }
 fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { action } }
+fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEditor { action } }
+fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
 
 pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true } }
 
-pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a>) -> FormBlock<'a, DialogItem> {
+pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
 }
 
 impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
-        snap.document.new_drawing.as_ref().map(Self::NewDrawing).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
+        snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None)))
+            .or_else(|| snap.document.new_drawing.as_ref().map(Self::NewDrawing)).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
             .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
@@ -110,6 +120,7 @@ impl<'a> OpenDialog<'a> {
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
             Self::Properties(_) => false,
             Self::Workspace(view) => workspace::subpage(view, single_pane),
+            Self::ColorEditor(view, _) => view.editor.route == ColorEditorRoute::Swatches,
         }
     }
 
@@ -126,6 +137,7 @@ impl<'a> OpenDialog<'a> {
             Self::Export(export) => ctk::hash_key(("export", export.id, export.view.page.tag(), export.view.page == ExportDialogPage::SavePreset)),
             Self::Properties(properties) => ctk::hash_key(("document-properties", properties.id)),
             Self::Workspace(view) => workspace::page_key(view, single_pane),
+            Self::ColorEditor(..) => ctk::hash_key(("color-editor", self.subpage(single_pane))),
         }
     }
 
@@ -176,6 +188,11 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Properties(_) => Vec::new(),
             Self::Workspace(view) => workspace::field_values(view),
+            Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
+            Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
+                .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
+                    .map(move |(index, value)| (DialogItem::ColorValue(row, index), FormValue::Text(&value.edit)))))
+                .chain(view.editor.intensity.iter().map(|value| (DialogItem::ColorIntensity, FormValue::Text(&value.edit)))).collect(),
         }
     }
 
@@ -187,6 +204,7 @@ impl<'a> OpenDialog<'a> {
             Self::CanvasSize(_) | Self::ImageSize(_) => None,
             Self::Export(_) | Self::Properties(_) => None,
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
+            Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
         };
         let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
         let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
@@ -201,6 +219,9 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
                 single_pane),
             (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
+            (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
+            (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
+            (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
         }
     }
 
@@ -238,6 +259,9 @@ impl<'a> OpenDialog<'a> {
             }
             (Self::Properties(properties), _) => Some(UiAction::RespondDocumentProperties { id: properties.id, appearance: false }),
             (Self::Workspace(_), _) => None,
+            (Self::ColorEditor(..), DialogHeaderAction::Back) => Some(color(ColorEditorAction::Back)),
+            (Self::ColorEditor(..), DialogHeaderAction::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
+            (Self::ColorEditor(..), _) => Some(color_dialog(ColorEditorDialogAction::Apply)),
         }
     }
 
@@ -332,8 +356,38 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), item, target) => export_activation(export, item, target),
             (Self::Properties(properties), D::PropertiesAppearance, _) =>
                 Some(Activation::Action(UiAction::RespondDocumentProperties { id: properties.id, appearance: true })),
+            (Self::ColorEditor(view, _), item, target) => {
+                let edit = |action| Some(Activation::Action(color(action)));
+                let editor = &view.editor;
+                match (item, target) {
+                    (D::ColorShapes, T::Option(index)) => edit(ColorEditorAction::Wheel { action: ColorAction::Shape { shape: editor.shapes.get(index)?.shape } }),
+                    (D::ColorPair, T::Option(0)) => edit(ColorEditorAction::Revert),
+                    (D::ColorForm(row), _) => {
+                        let shown = editor.rows.get(row)?;
+                        Some(menu(&view.copy.format, shown.forms.iter().map(|choice| (choice.form, choice.label.to_string(), true)), shown.form,
+                            |form| color(ColorEditorAction::Form { row, form })))
+                    }
+                    (D::ColorRecent, T::Option(index)) => edit(ColorEditorAction::Color { color: view.recent.get(index)?.color }),
+                    (D::ColorSwatches, _) => edit(ColorEditorAction::ToggleSwatches),
+                    (D::ColorSheet(section), T::Option(index)) =>
+                        edit(ColorEditorAction::Color { color: view.sheet.as_ref()?.sections.get(section)?.tiles.get(index)?.color }),
+                    (D::ColorSheet(section), T::Activate) => {
+                        let palette = view.sheet.as_ref()?.sections.get(section)?.palette?;
+                        let action = ColorLibraryAction::Store { palette, name: String::new(), color: editor.value };
+                        Some(Activation::Action(UiAction::Color { action: ColorAction::Library { action } }))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
+    }
+
+    pub(crate) fn contact(&self, item: DialogItem, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect) -> Option<UiAction> {
+        let (Self::ColorEditor(view, _), DialogItem::ColorWheel, PointerPhase::Down | PointerPhase::Move) = (self, item, phase) else { return None };
+        let stage = ColorPanelStage::bare(rect, view.hdr_range.is_some())?;
+        let action = stage.contact(&view.picker, view.hdr_range, start)?.action(point)?;
+        Some(color(ColorEditorAction::Wheel { action }))
     }
 
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent, fields: &FormHost<DialogItem>) -> Option<UiAction> {
@@ -344,6 +398,7 @@ impl<'a> OpenDialog<'a> {
             _ => {}
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
+        if let Self::ColorEditor(view, _) = self { return color_commit(view, item, event).map(color); }
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
@@ -425,6 +480,11 @@ impl<'a> OpenDialog<'a> {
             Self::Properties(properties) =>
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane),
+            Self::ColorEditor(view, display) => {
+                let title = if self.subpage(single_pane) { &view.copy.all_swatches } else { &view.copy.edit };
+                let (side, form) = color_editor_form(view, display, fields, single_pane);
+                (view.editor.dialog, &**title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, side, form)
+            }
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -472,6 +532,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), _) => (&export.view.copy.common.cancel, true, CapyButton::Standard),
             (Self::Properties(properties), _) => (&properties.view.done, true, CapyButton::Accent),
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
+            (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
+            (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
         }
     }
 }
@@ -595,6 +657,72 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
         ]),
     };
     (title, Form { blocks: blocks.into_iter().flatten().collect() })
+}
+
+fn color_commit(view: &ColorEditorDialogView, item: DialogItem, event: &TextFieldEvent) -> Option<ColorEditorAction> {
+    let editor = &view.editor;
+    let text = match (item, event) {
+        (DialogItem::ColorSearch, TextFieldEvent::Edited(text)) => return Some(ColorEditorAction::Search { text: text.clone() }),
+        (_, TextFieldEvent::Submitted(text) | TextFieldEvent::Blurred(text)) => text.clone(),
+        _ => return None,
+    };
+    let current = match item {
+        DialogItem::ColorHex => &editor.hex,
+        DialogItem::ColorValue(row, index) => &editor.rows.get(row)?.values.get(index)?.edit,
+        DialogItem::ColorIntensity => &editor.intensity.as_ref()?.edit,
+        _ => return None,
+    };
+    if text.trim() == current { return None; }
+    Some(match item {
+        DialogItem::ColorHex => ColorEditorAction::Text { text, row: None },
+        DialogItem::ColorValue(row, index) => ColorEditorAction::Value { row, index, text },
+        _ => ColorEditorAction::Intensity { text },
+    })
+}
+
+fn color_editor_form<'a>(
+    view: &'a ColorEditorDialogView, (headroom, rendition): (f32, SdrRendition), fields: &'a FormHost<DialogItem>, single_pane: bool,
+) -> (Option<Form<'a, DialogItem>>, Form<'a, DialogItem>) {
+    use DialogItem as D;
+    let (editor, copy) = (&view.editor, &view.copy);
+    let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
+    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected };
+    let bare = |id, control| FormBlock::Row(FormRow { id, label: "", description: "", control, enabled: true });
+    if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
+        let mut blocks = vec![bare(D::ColorSearch, field(D::ColorSearch, &copy.swatch_search))];
+        blocks.extend(sheet.empty.as_deref().map(FormBlock::Note));
+        for (index, section) in sheet.sections.iter().enumerate() {
+            blocks.push(FormBlock::Row(FormRow { id: D::ColorSheet(index), label: &section.title, description: "", control: FormControl::Value(&section.count), enabled: true }));
+            blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(),
+                add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current) });
+        }
+        return (None, Form { blocks });
+    }
+    let pair = |label, color| FormEntry { swatch: Some(FormSwatch::rgb(color, None)), ..entry(label) };
+    let mut stage = vec![
+        FormBlock::Picker { id: D::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
+        bare(D::ColorShapes, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, icon: None, selected: shape.selected }).collect())),
+        FormBlock::Tiles { id: D::ColorPair, size: TileSize::Small, entries: vec![pair(&copy.current, editor.current_value), pair(&copy.new, editor.value)] },
+    ];
+    let mut values = vec![FormBlock::Row(FormRow { id: D::ColorHex, label: &copy.hex, description: editor.hex_note.as_ref().map_or("", |note| &note.text),
+        control: field(D::ColorHex, ""), enabled: true })];
+    for (row, shown) in editor.rows.iter().enumerate() {
+        values.push(FormBlock::Row(FormRow { id: D::ColorForm(row), label: shown.space.unwrap_or(""), description: "", control: FormControl::Menu(&shown.label), enabled: true }));
+        values.push(bare(D::ColorValues(row), FormControl::Fields(shown.values.iter().enumerate()
+            .map(|(index, value)| FormField { item: D::ColorValue(row, index), field: fields.field(D::ColorValue(row, index)), name: &value.name }).collect())));
+    }
+    values.extend(editor.intensity.as_ref().map(|value| FormBlock::Row(FormRow { id: D::ColorIntensity, label: &value.name, description: "", control: field(D::ColorIntensity, ""), enabled: true })));
+    values.extend(view.error.as_deref().map(FormBlock::Note));
+    if !view.recent.is_empty() {
+        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None });
+    }
+    values.push(bare(D::ColorSwatches, FormControl::Action(&copy.all_swatches)));
+    if single_pane {
+        stage.extend(values);
+        (None, Form { blocks: stage })
+    } else {
+        (Some(Form { blocks: stage }), Form { blocks: values })
+    }
 }
 
 fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {

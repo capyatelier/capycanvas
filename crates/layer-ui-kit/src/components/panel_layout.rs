@@ -52,6 +52,23 @@ impl ColorPanelStage {
         Some(Self { rect: place(body, Span::Center { size: fit.size }, Span::start(top, height)), layout: fit.layout })
     }
     pub fn part(&self, bounds: [f32; 4]) -> Rect { Rect::from_array(bounds).translate(self.rect.x, self.rect.y) }
+
+    fn bare_wheel(width: f32, hdr: bool) -> Option<layer_ui::BareColorWheel> {
+        layer_ui::BareColorWheel::new(width.clamp(layer_ui::BareColorWheel::MIN, layer_ui::BareColorWheel::MAX), hdr)
+    }
+
+    pub fn bare_height(width: f32, hdr: bool) -> f32 { Self::bare_wheel(width, hdr).map_or(0.0, |bare| bare.height.ceil()) }
+
+    pub fn bare(area: Rect, hdr: bool) -> Option<Self> {
+        let bare = Self::bare_wheel(area.width, hdr)?;
+        let layout = if hdr { layer_ui::ColorPanelLayout::with_hdr(bare.stage) } else { layer_ui::ColorPanelLayout::new(bare.stage) }?;
+        let rect = Rect::new(area.x + (area.width - bare.wheel) * 0.5 - bare.inset, area.y - bare.inset, bare.stage, bare.stage);
+        Some(Self { rect, layout })
+    }
+
+    pub fn contact(&self, colors: &layer_ui::ColorState, hdr_range: Option<[f32; 2]>, point: [f32; 2]) -> Option<layer_ui::ColorStageContact> {
+        layer_ui::ColorStageContact::hit([self.rect.x, self.rect.y], self.rect.width, self.layout.wheel, colors.shape, hdr_range, !colors.transparent(), point)
+    }
 }
 
 #[derive(Clone, Copy)]

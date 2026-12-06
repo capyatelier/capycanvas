@@ -204,6 +204,7 @@ pub struct UiSnapshot {
     pub tool_picker: Option<Arc<crate::ToolPickerView>>,
     pub export_dialog: Option<Arc<crate::ExportDialogPublished>>,
     pub document_properties: Option<Arc<crate::DocumentPropertiesPublished>>,
+    pub color_editor: Option<Arc<crate::ColorEditorDialogView>>,
     pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
@@ -472,7 +473,7 @@ impl UiSnapshot {
             workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
-            tool_picker: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None,
+            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -682,7 +683,7 @@ impl UiSnapshot {
             workspace_manager: self.workspace_manager.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             tool_menus: self.tool_menus.clone(),
-            tool_picker: self.tool_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
+            tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
             export_dialog: self.export_dialog.clone(), document_properties: self.document_properties.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
@@ -812,6 +813,9 @@ impl UiSnapshot {
         if mask & (regions::HOST | regions::DOCUMENT | regions::SETTINGS) != 0 {
             next.export_dialog = session.export_dialog().map(Arc::new);
             next.document_properties = session.document_properties().map(Arc::new);
+        }
+        if mask & (regions::HOST | regions::BRUSH | regions::SETTINGS) != 0 {
+            next.color_editor = session.color_editor_view().map(Arc::new);
         }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
