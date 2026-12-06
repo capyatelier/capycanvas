@@ -13,12 +13,12 @@ mod host {
         OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
         try_forward_to_existing_instance,
     };
-    use layer_ui::{DocumentLocation, ImportIntent, ImportOutcome, Platform, ScreenInfo};
+    use layer_ui::{Platform, ScreenInfo};
     use layer_ui_owner::{
-        CanvasHostInit, FileHandle, GpuApp, HostServices, LaunchProbeInfo, win32_pen_device_info,
+        CanvasHostInit, GpuApp, HostServices, LaunchProbeInfo, win32_pen_device_info,
     };
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 

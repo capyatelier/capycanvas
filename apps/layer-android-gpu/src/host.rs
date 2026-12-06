@@ -5,7 +5,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use layer_canvas_host::platform::CanvasPlatform;
 use layer_host::StorageRoots;
-use layer_ui::{DocumentLocation, PenDeviceInfo};
+use layer_ui::PenDeviceInfo;
 use layer_ui_owner::{CanvasHostInit, GpuApp, HostServices};
 use std::path::PathBuf;
 use std::sync::Arc;
