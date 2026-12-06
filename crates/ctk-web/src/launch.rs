@@ -15,6 +15,7 @@ impl ActionSink<()> for LocalActions {
 
 pub fn report_panics() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
+    ctk_loop::set_error_sink(|text| web_sys::console::error_1(&text.into()));
 }
 
 #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]

@@ -2419,6 +2419,8 @@ dependencies = [
  "objc2-metal 0.3.2",
  "png 0.17.16",
  "pollster",
+ "serde",
+ "serde_json",
  "wasm-bindgen-futures",
  "web-time",
  "webpkit",

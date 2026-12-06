@@ -100,7 +100,7 @@ impl PipelineHost {
 fn keep<T>(result: Result<T, String>, store: impl FnOnce(T)) {
     match result {
         Ok(value) => store(value),
-        Err(error) => eprintln!("ctk-render: a UI pipeline failed to compile and stays unavailable: {error}"),
+        Err(error) => ctk_loop::report_error(format_args!("ctk-render: a UI pipeline failed to compile and stays unavailable: {error}")),
     }
 }
 

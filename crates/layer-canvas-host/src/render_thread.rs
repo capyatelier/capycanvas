@@ -1309,7 +1309,7 @@ impl RenderWorker {
                 let _final_context = final_context;
                 finished_chrome.value.store(CHROME_RETIRED, Ordering::Release);
                 if let Err(error) = &result {
-                    eprintln!("Canvas GPU worker failed: {error}");
+                    ctk_loop::report_error(format_args!("Canvas GPU worker failed: {error}"));
                 }
                 drop(run);
                 drop(receiver);
@@ -1857,7 +1857,7 @@ impl CanvasRenderer for RenderWorker {
     fn paint_selection(&mut self, update: &layer_render::SelectionPaint) -> Result<bool,Self::Error> {
         self.ready().map_err(|_| BackendError("Selection worker unavailable"))?;
         if let Some(ack) = self.selection_ack.take() { return ack.map_err(|message| {
-            eprintln!("Selection paint: {message}"); BackendError("Selection painting failed") }); }
+            ctk_loop::report_error(format_args!("Selection paint: {message}")); BackendError("Selection painting failed") }); }
         if !self.selection_update_pending {
             self.send(Command::SelectionPaint(self.selection_generation, update.clone()))?;
             self.selection_update_pending = true;
@@ -2074,7 +2074,7 @@ impl CanvasRenderer for RenderWorker {
         self.ready().ok()?;
         self.filter_previews.pop_front().map(|r| {
             r.map_err(|message| {
-                eprintln!("Filter preview: {message}");
+                ctk_loop::report_error(format_args!("Filter preview: {message}"));
                 BackendError("Filter preview failed")
             })
         })
@@ -2237,6 +2237,9 @@ impl DetachedWorker {
     }
     pub fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
         let _ = self.replies.send(Reply::Startup(self.startup_generation, progress, HashMap::new()));
+    }
+    pub fn fail(&self, error: &str) {
+        let _ = self.replies.send(Reply::Error(error.into()));
     }
     pub fn show_drawing(&self) {
         self.report.showing_drawing.store(true, Ordering::Release);
@@ -2480,7 +2483,7 @@ impl Worker {
                 reply.send(Reply::Screen(screen)).map_err(error)?;
             }
             if let Some(result) = self.presenter.screen_check_result() {
-                if let Err(e) = &result { eprintln!("Screen gamut check: {e}"); }
+                if let Err(e) = &result { ctk_loop::report_error(format_args!("Screen gamut check: {e}")); }
                 reply.send(Reply::ScreenClipped(self.checked_generation, result.ok())).map_err(error)?;
             }
             let headroom = if self.hdr_encoding.is_some() { self.screen_headroom } else { 1. };

@@ -38,8 +38,19 @@ pub fn platform() -> CanvasPlatform {
     }
 }
 
-pub fn install_raster_workers(factory: &RendererFactory, lane: WorkerLane) {
+pub fn install_raster_workers(factory: &RendererFactory, lane: WorkerLane, decode: WorkerLane) {
     factory.set_renderer_setup(Rc::new(move |renderer| {
+        let decode = decode.clone();
+        layer_render_wgpu::browser_decode::install(renderer, Rc::new(move |request, buffers| {
+            let (decode, packed) = (decode.clone(), layer_render_wgpu::browser_decode::pack(&request, &buffers));
+            Box::pin(async move {
+                match decode.call(layer_render_wgpu::browser_decode::job, packed?).await {
+                    Outcome::Done(bytes) => Ok(bytes),
+                    Outcome::Cancelled => Err("Raster preparation was cancelled".into()),
+                    Outcome::Failed(error) => Err(error),
+                }
+            })
+        }));
         let lane = lane.clone();
         renderer.set_browser_raster_encoder(Rc::new(move |bytes, descriptors| {
             let reply = chunk::encode_request(bytes, &descriptors).map(|request| lane.call(chunk::encode_job, request));

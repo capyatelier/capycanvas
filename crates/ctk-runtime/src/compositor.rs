@@ -954,7 +954,7 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
         Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
         Err(err) => {
-            eprintln!("ctk-comp error: {err}");
+            ctk_loop::report_error(format_args!("ctk-comp error: {err}"));
             None
         }
     }))

@@ -251,6 +251,14 @@ impl OwnerFixture {
         self.owner.send(OwnerMsg::Key { key, pressed, input_ns: self.clock.now_ns() });
     }
 
+    pub(super) fn notice(&self) -> Option<String> {
+        self.body.app().rt.session.state().notice.as_ref().map(|notice| notice.text.clone())
+    }
+
+    pub(super) fn canvas_stopped(&self) -> bool {
+        self.body.app().rt.session.rendering_suspended()
+    }
+
     pub(super) fn host_error(&self) -> Option<String> {
         self.body.app().rt.session.state().host_error.clone()
     }

@@ -69,7 +69,7 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let instance = layer_host::gpu::process_instance((platform().instance_descriptor)());
     let gpu = layer_host::gpu::process_gpu_headless(&instance, &localizer, wgpu::PowerPreference::HighPerformance).await?;
-    install_raster_workers(&gpu.factory, FrameLoopHost.worker_lane("capy-raster-encode")?);
+    install_raster_workers(&gpu.factory, FrameLoopHost.worker_lane("capy-raster-encode")?, FrameLoopHost.worker_lane("capy-raster-decode")?);
     let app = GpuApp::launch_with_platform(APP_ID, window_size(), Arc::new(services), Box::new(WebPlatform::new(ROOT_ID)), |embedded: WebEmbedded| {
         let canvas = embedded.content_canvas().ok_or("The web shell has no canvas layer")?;
         Ok(CanvasHostInit {

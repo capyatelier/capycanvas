@@ -440,7 +440,7 @@ pub fn start_owner_loop(
                 _exit: exit,
             }, inbox)) as Box<dyn LoopBody>),
             Err(err) => {
-                eprintln!("capy-owner error: {err}");
+                ctk_runtime::platform::report_error(format_args!("capy-owner error: {err}"));
                 None
             }
         }
@@ -662,6 +662,7 @@ struct OwnerRuntime {
     needs_present: bool,
     pending_regions: u32,
     waiting_for_worker: bool,
+    canvas_stopped: bool,
     navigation_input_ns: u64,
     touch_points: HashMap<u64, [f32; 2]>,
     chrome_facts: layer_ui::ChromeFacts,
@@ -1290,7 +1291,7 @@ impl OwnerRuntime {
     }
 
     fn frame_demand(&self, now_ns: u64) -> Demand {
-        if self.waiting_for_worker {
+        if self.waiting_for_worker || self.canvas_stopped {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
@@ -1997,7 +1998,7 @@ impl OwnerRuntime {
     }
 
     fn report_tab_switch_failure(&mut self, error: String) {
-        eprintln!("capy-owner tab switch error: {error}");
+        ctk_runtime::platform::report_error(format_args!("capy-owner tab switch error: {error}"));
         if !self.session.rendering_suspended() && self.session.state().host_error.is_none() {
             self.surface_host_error(error);
             return;
@@ -2325,6 +2326,17 @@ impl OwnerRuntime {
         if renderer.present_chrome().is_ok() { renderer.wake_canvas_pair(); }
     }
 
+    fn stop_canvas(&mut self, error: String) -> Result<(), String> {
+        if std::mem::replace(&mut self.canvas_stopped, true) {
+            return Ok(());
+        }
+        ctk_runtime::platform::report_error(format_args!("capy-owner canvas stopped: {error}"));
+        self.session.raise_message_notice(layer_ui::MessageId::COMMON_CANVAS_STOPPED);
+        let change = self.session.suspend_renderer()?;
+        self.publish_snapshot(change, SnapshotSource::Action);
+        Ok(())
+    }
+
     fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
         if !self.configured_geometry {
             return Ok(());
@@ -2333,8 +2345,12 @@ impl OwnerRuntime {
         self.prepare_startup()?;
         let geom = self.geometry();
         self.apply_canvas_chrome();
+        let ready = match self.session.renderer_mut().ready() {
+            Ok(ready) => ready,
+            Err(error) => return self.stop_canvas(error),
+        };
+        self.waiting_for_worker = !ready;
         let renderer = self.session.renderer_mut();
-        self.waiting_for_worker = !renderer.ready()?;
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
             return Ok(());
@@ -2638,6 +2654,7 @@ impl OwnerRuntime {
         let retired = self.retire_for_switch();
         let renderer = self.spawn_worker_for_color(color, retired)?;
         self.session.replace_renderer(renderer)?;
+        self.canvas_stopped = false;
         self.session.renderer_mut().finish_startup_catalog()?;
         self.session.renderer_mut().geometry = Some(self.geometry());
         self.session.renderer_mut().present_frames = true;
@@ -2999,6 +3016,7 @@ impl OwnerRuntime {
             needs_present: true,
             pending_regions: 0,
             waiting_for_worker: false,
+            canvas_stopped: false,
             navigation_input_ns: 0,
             touch_points: HashMap::new(),
             chrome_facts: layer_ui::ChromeFacts::default(),
@@ -3663,7 +3681,7 @@ impl OwnerLoopState {
         let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
             .then(|| deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns);
         if let Err(err) = self.rt.render_frame(now_ns, scheduled_ns) {
-            eprintln!("capy-owner render_frame error: {err}");
+            ctk_runtime::platform::report_error(format_args!("capy-owner render_frame error: {err}"));
         }
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
@@ -4330,6 +4348,23 @@ mod tests {
             assert_eq!(layers(&owner), expected, "{command:?}");
             assert_eq!(owner.host_error(), None, "{command:?}");
         }
+    }
+
+    #[test]
+    fn web10_a_canvas_worker_that_exits_reaches_the_owner_as_a_canvas_stopped_notice() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert!(!owner.canvas_stopped());
+        owner.worker.fail("color: Raster preparation worker unavailable");
+        owner.turn();
+        owner.turn();
+        assert!(owner.canvas_stopped(), "the owner stops the canvas once its worker has exited");
+        let stopped = Localizer::shared(UiLanguage::English).text(layer_ui::MessageId::COMMON_CANVAS_STOPPED).to_string();
+        assert_eq!(owner.notice(), Some(stopped), "the painter sees that the canvas stopped");
+        owner.settle(64);
     }
 
     #[test]

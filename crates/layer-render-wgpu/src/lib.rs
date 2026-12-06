@@ -73,6 +73,8 @@ mod working_color;
 #[cfg(test)]
 mod flat_areas_tests;
 #[cfg(test)]
+mod tile_preparation_tests;
+#[cfg(test)]
 mod gigapixel_tests;
 pub use view_color::SdrSurfaceColor;
 mod raster;
@@ -85,6 +87,7 @@ mod upload_capacity_tests;
 mod pixel_transform;
 mod object_sampling;
 mod vector;
+pub mod browser_decode;
 mod object_image_mips;
 mod moving_projection;
 use moving_projection::MovingProjection;
@@ -3622,7 +3625,7 @@ impl WgpuRasterizer {
     fn request_raster_preparation(&mut self, blob: Arc<layer_core::raster::TileBlob>, source: layer_core::color::RgbSpace,destination:layer_core::color::RgbSpace,scalar:bool,class:residency::Class) -> Result<bool, GpuRasterError> {
         scene::sources::validate_raster(&blob, source)?;
         #[cfg(target_arch="wasm32")]
-        if self.browser_raster_decoder.is_none() && !self.snapshot_worker { return Err(GpuRasterError::Color("Raster preparation worker unavailable".into())); }
+        if self.browser_raster_decoder.is_none() && !self.snapshot_worker { return Ok(false); }
         let space = self.device.working_space();
         if self.moving_decode.as_ref().is_some_and(|(context,_)|*context!=space) {
             self.moving_decode=None;self.source_results.clear();
@@ -3634,8 +3637,8 @@ impl WgpuRasterizer {
         }
         let receipt=!scalar && self.source_receipt.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|receipt|receipt.matches_raster(&blob,source,destination));
         let weak=Arc::downgrade(&blob);
-        if let Some((_,_,_,error))=self.failed_raster_tiles.iter().find(|(stored,from,to,_)|stored.ptr_eq(&weak) && *from==source && *to==destination) {
-            return Err(GpuRasterError::Color(error.clone()));
+        if self.failed_raster_tiles.iter().any(|(stored,from,to,_)|stored.ptr_eq(&weak) && *from==source && *to==destination) {
+            return Ok(false);
         }
         let requested = self.image_decode_queue(space)?.request_raster(blob, source, destination, scalar, class, receipt);
         #[cfg(target_arch="wasm32")]
@@ -3644,7 +3647,7 @@ impl WgpuRasterizer {
     }
     fn request_paper_decode(&mut self,blob:Arc<layer_core::raster::TileBlob>,coordinate:[u32;2])->Result<bool,GpuRasterError> {
         #[cfg(target_arch="wasm32")]
-        if self.browser_raster_decoder.is_none() { return Err(GpuRasterError::Effect("Paper preparation worker unavailable".into())); }
+        if self.browser_raster_decoder.is_none() { return Ok(false); }
         let requested=self.image_decode_queue(self.device.working_space())?.request_paper(blob,coordinate);
         #[cfg(target_arch="wasm32")]
         self.dispatch_browser_image_decode()?;
@@ -3653,7 +3656,7 @@ impl WgpuRasterizer {
     pub(crate) fn request_nearest_coordinates(&mut self,inverse:[f64;6],size:[u32;2],first:u32,count:u32,destination:object_image_mips::CoordinateDestination)->Result<bool,GpuRasterError> {
         #[cfg(target_arch="wasm32")]
         if self.browser_nearest_coordinate_decoder.is_none() && (!self.snapshot_worker || self.browser_image_decoder.is_some()) {
-            return Err(GpuRasterError::Color("Coordinate preparation worker unavailable".into()));
+            return Ok(false);
         }
         let space = self.device.working_space();
         if self.moving_decode.as_ref().is_some_and(|(context,_)| *context != space) {
