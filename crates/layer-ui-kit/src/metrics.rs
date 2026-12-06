@@ -126,7 +126,7 @@ pub mod proof {
     pub const SLIDERS_RESERVE_HEIGHT: f32 = 96.0;
     pub const SLIDER_HEIGHT: f32 = 40.0;
     pub const MEASURE_SLIDERS_EXTRA: f32 = 104.0;
-    pub const MIN_BODY_SIZE: f32 = 48.0;
+    pub const MIN_BODY_WIDTH: f32 = 48.0;
     pub const MIN_AVAIL_WIDTH: f32 = 32.0;
 }
 

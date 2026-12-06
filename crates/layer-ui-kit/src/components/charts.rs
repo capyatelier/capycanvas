@@ -655,15 +655,6 @@ pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
 
 
 
-pub fn proof_measured_height(inner_width: f32, mode: layer_ui::ProofMode, has_status: bool, m: &CapyMetrics) -> f32 {
-    let body_h = match mode {
-        layer_ui::ProofMode::Off => 0.,
-        layer_ui::ProofMode::Sdr => inner_width.clamp(crate::metrics::proof::DIAL_MIN, crate::metrics::proof::DIAL_MAX) + crate::metrics::proof::MEASURE_SLIDERS_EXTRA,
-        layer_ui::ProofMode::Print => ProofPrintLayout::height(m, has_status),
-    };
-    m.spacing.panel_inset * 2.0 + PROOF_SEGMENTED_HEIGHT + m.spacing.sm + body_h
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn paint_color_wheel_markers<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,

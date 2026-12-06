@@ -156,7 +156,7 @@ impl PanelPart {
 
 fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
     use layer_ui_kit::components::{
-        charts::{AdjustmentsLayout, BrushSizeGrid, PalettePanelRects, ScopePanelRects, proof_measured_height, stats_content_height},
+        charts::{AdjustmentsLayout, BrushSizeGrid, PalettePanelRects, ScopePanelRects, stats_content_height},
         controls::ToolSetLayout, panel_layout::ListPanel,
     };
     let padded = |height: f32| height + 2. * m.spacing.panel_inset;
@@ -180,7 +180,7 @@ fn measure_panel(snap: &UiSnapshot, panel: Panel, width: f32, m: &CapyMetrics) -
         Panel::Sizes => { let (slider, presets) = sizes::sizes_visibility(snap); natural(padded(BrushSizeGrid::new(width, slider, presets, m).height())) }
         Panel::Navigator => ListPanel::navigator_height(width, panel_document_size(snap), m),
         Panel::Stats => natural(padded(stats_content_height(snap.stats.as_ref().as_ref(), m))),
-        Panel::Proof => natural(proof_measured_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
+        Panel::Proof => natural(layer_ui_kit::components::panel_layout::ProofPanelLayout::natural_height(width, snap.proof_mode, snap.proof_print.busy || snap.proof_print.error.is_some(), m)),
         Panel::Histogram | Panel::Waveform => (ScopePanelRects::measured_height(m, panel == Panel::Waveform), None),
         Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => (panel::DEFAULT_MEASURE_HEIGHT, None),
     }

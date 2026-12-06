@@ -3,7 +3,7 @@ use ctk_scene::Rect;
 use layer_ui::{NAVIGATOR_COMMANDS, PanelScrollMeasurement};
 use crate::CapyMetrics;
 use crate::metrics::{adjustments, filter_types, layers, navigator, proof};
-use super::charts::PROOF_SEGMENTED_HEIGHT;
+use super::charts::{PROOF_SEGMENTED_HEIGHT, ProofPrintLayout};
 
 pub struct PanelMeasurementStyle {
     context: layer_ui::PanelMetricContext,
@@ -187,8 +187,16 @@ pub struct ProofPanelLayout {
 }
 
 impl ProofPanelLayout {
+    pub fn natural_height(inner_width: f32, mode: layer_ui::ProofMode, has_status: bool, m: &CapyMetrics) -> f32 {
+        let content = match mode {
+            layer_ui::ProofMode::Off => 0.,
+            layer_ui::ProofMode::Sdr => inner_width.clamp(proof::DIAL_MIN, proof::DIAL_MAX) + proof::MEASURE_SLIDERS_EXTRA,
+            layer_ui::ProofMode::Print => ProofPrintLayout::height(m, has_status),
+        };
+        proof::PAD * 2.0 + PROOF_SEGMENTED_HEIGHT + m.spacing.sm + content
+    }
     pub fn new(body: Rect, m: &CapyMetrics) -> Option<Self> {
-        if body.width < proof::MIN_BODY_SIZE || body.height < proof::MIN_BODY_SIZE { return None; }
+        if body.width < proof::MIN_BODY_WIDTH || body.height < Self::natural_height(body.width, layer_ui::ProofMode::Off, false, m) { return None; }
         let across = Span::inset(proof::PAD, proof::MIN_AVAIL_WIDTH);
         let modes = place(body, across, Span::start(proof::PAD, PROOF_SEGMENTED_HEIGHT));
         let content = place(body, across, Span::Fill { before: proof::PAD + modes.height + m.spacing.sm, after: proof::PAD, min: 0.0 });
@@ -204,5 +212,26 @@ impl ProofPanelLayout {
         let rows = (0..).map(move |index| Rect::new(self.content.x, dial.max_y() + m.spacing.lg + index as f32 * step,
             self.content.width, proof::SLIDER_HEIGHT)).take_while(move |r| sliders && r.max_y() <= available);
         (dial, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProofPanelLayout;
+    use ctk_scene::Rect;
+    use layer_ui::ProofMode;
+
+    #[test]
+    fn uc2_proof_layout_accepts_every_measured_height() {
+        let m = crate::CapyTheme::dark_default().metrics;
+        for mode in [ProofMode::Off, ProofMode::Sdr, ProofMode::Print] {
+            for status in [false, true] {
+                for width in [160., 264., 400.] {
+                    let body = Rect::new(0., 0., width, ProofPanelLayout::natural_height(width, mode, status, &m));
+                    let layout = ProofPanelLayout::new(body, &m).unwrap_or_else(|| panic!("{mode:?} at its measured {body:?} lays out nothing"));
+                    assert!(layout.modes.intersect(body) == layout.modes && layout.content.max_y() <= body.max_y(), "{mode:?}: {:?} leaves {body:?}", layout.modes);
+                }
+            }
+        }
     }
 }
