@@ -1192,7 +1192,7 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
     match row {
         R::Heading { text, .. } => field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(text, TextRole::SectionHeading)),
         R::Number(n) => field(rect, F::Number(&n.setting, number_style(n.entry))),
-        R::Range { label, bounds: [lo, hi], .. } => field(rect, F::Range(label, [&lo.setting, &hi.setting], false)),
+        R::Range { label, bounds, .. } => field(rect, F::Range(label, [&bounds[0].setting, &bounds[1].setting], false)),
         R::Grid { choice: ToolOption::Choice { items, columns: Some(columns), .. }, numbers } => {
             let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, items.len(), numbers.len(), m.spacing.sm, m.spacing.lg);
             field(grid, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Grid { columns: *columns as usize }, 8));

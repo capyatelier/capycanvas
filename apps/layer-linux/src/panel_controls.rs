@@ -47,16 +47,15 @@ pub fn dropdown(choices: &[&str]) -> gtk::DropDown {
     dropdown
 }
 
-pub fn command_dropdown(commands: &[&layer_ui::CommandState]) -> gtk::DropDown {
+pub fn choice_dropdown() -> gtk::DropDown {
     let model = gtk::gio::ListStore::new::<gtk::glib::BoxedAnyObject>();
     let dropdown = gtk::DropDown::new(Some(model), None::<gtk::Expression>);
     dropdown.set_factory(Some(&choice_factory(true)));
     dropdown.set_list_factory(Some(&choice_factory(false)));
-    update_commands(&dropdown, commands);
     dropdown
 }
 
-pub fn update_commands(dropdown: &gtk::DropDown, commands: &[&layer_ui::CommandState]) {
+pub fn update_tool_commands(dropdown: &gtk::DropDown, commands: &[layer_ui::ToolPanelCommand]) {
     update_choices(dropdown, commands.len(), |i| (commands[i].label.clone(), commands[i].enabled));
 }
 

@@ -1338,7 +1338,7 @@ impl Component {
         );
         let field = match option {
             ToolOption::Checklist { .. } => {
-                let field=crate::tool_extra::ExtraField::new(w,option,context); row.append(&field.root); Field::Extra(field)
+                let field=crate::tool_extra::ExtraField::new(w,option,Some(context)); row.append(&field.root); Field::Extra(field)
             },
             ToolOption::Gradient(control)=> {
                 let field=crate::effects::GradientButton::new(w,control);row.append(&field.root);Field::Gradient(field)
@@ -1399,7 +1399,7 @@ impl Component {
                 Field::Numeric(number)
             }
             ToolOption::Choice { segmented: true, columns: Some(_), .. } => {
-                let field = crate::tool_extra::ExtraField::new(w, option, context);
+                let field = crate::tool_extra::ExtraField::new(w, option, Some(context));
                 row.append(&field.root);
                 Field::Extra(field)
             }

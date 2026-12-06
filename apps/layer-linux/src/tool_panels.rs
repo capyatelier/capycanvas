@@ -7,7 +7,7 @@ use crate::{
 use gtk::{glib, prelude::*, subclass::prelude::*};
 use layer_ui::{
     ColorAction, ColorPanelLayout, ColorShape, ColorSlot, ColorState,
-    ColorWheelGeometry, Theme, ToolSetItem, ToolSetView, ToolSetting, ToolSettingAction, UiAction,
+    ColorWheelGeometry, Theme, ToolSetItem, ToolSetView, UiAction,
     ToolActionGroup, UiState,
 };
 
@@ -415,6 +415,17 @@ use std::{
     rc::Rc,
 };
 
+enum RowWidget {
+    Static,
+    Heading(gtk::Label),
+    Number(NumberControl, Option<crate::brush_settings::PenButton>),
+    Range(Rc<crate::range_control::RangeControl>),
+    Extra(crate::tool_extra::ExtraField),
+    Grid(crate::tool_extra::ExtraField, Vec<NumberControl>),
+    Commands(Vec<(gtk::Widget, Option<gtk::Widget>)>),
+    Dropdown(gtk::DropDown),
+}
+
 pub struct ToolSettings {
     pub root: gtk::Box,
     settings: gtk::Box,
@@ -422,15 +433,9 @@ pub struct ToolSettings {
     modes: gtk::Box,
     mode_container: gtk::Box,
     extra: gtk::Box,
-    extra_fields: RefCell<Vec<(layer_ui::ToolOption,crate::tool_extra::ExtraField)>>,
-    extra_context: Cell<Option<layer_ui::ToolbarContext>>,
     picker: crate::color_picker::Settings,
-    fields: RefCell<Vec<(ToolSetting, NumberControl)>>,
-    pens: RefCell<Vec<(&'static str, crate::brush_settings::PenButton)>>,
-    edit_mark: RefCell<Option<gtk::Widget>>,
-    headings: RefCell<Vec<(&'static str, gtk::Label)>>,
-    range: RefCell<Option<Rc<crate::range_control::RangeControl>>>,
-    actions: RefCell<Vec<(ToolSettingAction, std::sync::Arc<str>, gtk::Widget)>>,
+    view: RefCell<Option<layer_ui::ToolPanelView>>,
+    rows: RefCell<Vec<RowWidget>>,
     selection_actions: gtk::MenuButton,
     selection_menu: gtk::PopoverMenu,
     selection_bound: Cell<bool>,
@@ -443,7 +448,7 @@ impl ToolSettings {
         root.add_css_class("tool-settings");
         let settings = gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::CONTROL_SPACING);
         let form = gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::CONTROL_SPACING);
-        let picker = crate::color_picker::Settings::new(localization);
+        let picker = crate::color_picker::Settings::new();
         let mode_container=gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::CONTROL_SPACING);
         let modes=gtk::Box::new(gtk::Orientation::Horizontal,0);
         modes.set_homogeneous(true);
@@ -467,13 +472,9 @@ impl ToolSettings {
         root.append(&settings);
         root.append(&picker.root);
         Self {
-            root, settings, form, picker, extra, modes, mode_container, extra_fields:RefCell::default(), extra_context:Cell::new(None),
-            fields: RefCell::default(),
-            pens: RefCell::default(),
-            edit_mark: RefCell::default(),
-            headings: RefCell::default(),
-            range: RefCell::default(),
-            actions: RefCell::default(),
+            root, settings, form, picker, extra, modes, mode_container,
+            view: RefCell::default(),
+            rows: RefCell::default(),
             selection_actions,
             selection_menu,
             selection_bound: Cell::new(false),
@@ -483,22 +484,25 @@ impl ToolSettings {
     pub(crate) fn set_localization(&self, localization: std::sync::Arc<layer_ui::Localizer>) {
         self.modes.update_property(&[gtk::accessible::Property::Label(&ToolActionGroup::SelectionMode.localized_label(&localization))]);
         self.selection_actions.set_label(&localization.text(layer_ui::MessageId::MENU_SELECT));
-        for (control, input) in self.fields.borrow().iter() { input.set_caption(&control.label, "", localization.clone()); }
-        self.picker.set_localization(&localization);
+        if let Some(view) = self.view.borrow().as_ref() {
+            for (row, widget) in view.rows.iter().zip(self.rows.borrow().iter()) {
+                if let (layer_ui::ToolPanelRow::Number(n), RowWidget::Number(input, _)) = (row, widget) { input.set_caption(&n.setting.label, "", localization.clone()); }
+            }
+        }
     }
     pub fn refresh(&self, workspace: &Rc<Workspace>, state: &UiState) {
-        let picking = state.layer_tools.tool.picks_color();
-        let compact = state.layer_tools.tool.selection_tool() == Some(layer_ui::SelectionTool::Tonal);
-        let action_caption=|command: &layer_ui::CommandState| state.canvas_bar.as_ref().into_iter().flat_map(|bar| &bar.completion).find_map(|item| match &item.option {
-            layer_ui::ToolOption::Action {state,..} if state.id==command.id => Some(item.label.clone()),
-            _ => None,
-        }).unwrap_or_else(|| layer_ui::tool_action_label(command, &workspace.localization()));
-        self.settings.set_visible(!picking);
-        self.extra.set_visible(!picking && state.tool_extra.iter().any(|option| option.anchor().is_none()));
-        let mode_group=state.tool_actions.iter().find_map(|action| action.group().filter(|group| group.segmented()));
-        self.mode_container.set_visible(!picking && mode_group.is_some());
-        if let Some(group)=mode_group { self.modes.update_property(&[gtk::accessible::Property::Label(&group.localized_label(&workspace.localization()))]); }
-        self.selection_actions.set_visible(!compact && state.layer_tools.tool.selection_tool().is_some());
+        use layer_ui::ToolPanelRow as R;
+        let view = state.tool_settings_panel();
+        let sampler = view.rows.iter().find_map(|row| match row { R::Sampler { source, size } => Some((source.as_ref(), size)), _ => None });
+        self.settings.set_visible(sampler.is_none());
+        self.extra.set_visible(matches!(view.rows.iter().find(|row| !matches!(row, R::Modes { .. } | R::SelectMenu { .. })), Some(R::Option(_))));
+        let modes = view.rows.iter().find_map(|row| match row { R::Modes { label, .. } => Some(label), _ => None });
+        self.mode_container.set_visible(modes.is_some());
+        if let Some(label) = modes { self.modes.update_property(&[gtk::accessible::Property::Label(label)]); }
+        if let Some(label) = view.rows.iter().find_map(|row| match row { R::SelectMenu { label } => Some(label), _ => None }) {
+            self.selection_actions.set_label(label);
+            self.selection_actions.set_visible(true);
+        } else { self.selection_actions.set_visible(false); }
         if !self.selection_bound.replace(true) {
             workspace.watch_popover(self.selection_menu.upcast_ref());
             self.selection_menu.connect_show(glib::clone!(
@@ -516,309 +520,190 @@ impl ToolSettings {
                 }
             ));
         }
-        self.picker.root.set_visible(picking);
-        if picking { self.picker.refresh(workspace, state); return; }
-        let context=state.toolbar_context();
-        let context_changed=self.extra_context.get()!=Some(context);
-        let same=self.extra_context.get()==Some(context) && self.extra_fields.borrow().len()==state.tool_extra.len() && self.extra_fields.borrow().iter().zip(&state.tool_extra).all(|((old,_),next)|old.same_schema(next));
-        let mut held = if same { None } else { self.hold_scroll() };
-        if !same {
-            self.extra_context.set(Some(context));
-            self.extra_fields.borrow_mut().clear();
-            while let Some(child)=self.extra.first_child() {self.extra.remove(&child);}
-            for option in &state.tool_extra {
-                let field=crate::tool_extra::ExtraField::new(workspace,option,context);
-                if option.anchor().is_none() { self.extra.append(&field.root); }
-                self.extra_fields.borrow_mut().push((option.clone(),field));
-            }
-        } else {
-            for ((old,field),next) in self.extra_fields.borrow_mut().iter_mut().zip(&state.tool_extra) {field.refresh(next);*old=next.clone();}
-        }
-        let controls = &state.tool_panel_settings().cloned().collect::<Vec<_>>();
+        self.picker.root.set_visible(sampler.is_some());
+        if let Some((source, size)) = sampler { self.picker.refresh(workspace, source, size); return; }
+        let same = self.view.borrow().as_ref().is_some_and(|old| old.same_schema(&view));
+        let held = if same { None } else { self.hold_scroll() };
         self.updating.set(true);
-        let mut fields = self.fields.take();
-        let mut actions = self.actions.take();
-        let same_schema = same && !context_changed && fields.len() == controls.len()
-            && fields.iter().zip(controls).all(|((old, _), next)| {
-                old.id == next.id
-                    && old.group_id == next.group_id
-                    && old.details.dynamics.is_empty() == next.details.dynamics.is_empty()
-                    && if compact { old.numeric == next.numeric } else { old.numeric.kind == next.numeric.kind }
-            })
-            && actions.len() == state.tool_actions.len()
-            && actions
-                .iter()
-                .zip(&state.tool_actions)
-                .all(|((old, _, _), next)| old == next);
-        if !same_schema {
-            if held.is_none() { held = self.hold_scroll(); }
-            if let Some(range) = self.range.borrow().as_ref() { range.retire(); }
-            for (option, field) in self.extra_fields.borrow().iter() {
-                if option.anchor().is_some()
-                    && let Some(parent) = field.root.parent().and_downcast::<gtk::Box>() { parent.remove(&field.root); }
+        if !same { self.build(workspace, &view); }
+        let old = self.view.take();
+        let localization = workspace.localization();
+        let refresh_number = |input: &NumberControl, pen: Option<&mut crate::brush_settings::PenButton>, old: &layer_ui::ToolPanelNumber, n: &layer_ui::ToolPanelNumber| {
+            let control = &n.setting;
+            if old.setting.label != control.label {
+                input.set_caption(&control.label, "", localization.clone());
+                input.set_tooltip_text(Some(&control.tooltip_localized(&localization)));
             }
-            while let Some(child) = self.form.first_child() {
-                self.form.remove(&child);
-            }
-            while let Some(child)=self.modes.first_child() {self.modes.remove(&child);}
-            fields.clear();
-            self.pens.borrow_mut().clear();
-            self.edit_mark.replace(None);
-            self.headings.borrow_mut().clear();
-            self.range.borrow_mut().take();
-            actions.clear();
-            let mut group = "";
-            let mut grouped = None::<gtk::Box>;
-            let mut grid_group = false;
-            let inline_labels=gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-            let inline_values=gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-            let dropdown_labels=gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
-            for control in controls {
-                if compact && control.id == "tonal_upper" { continue; }
-                if compact && control.id == "tonal_lower" {
-                    let upper = controls.iter().find(|f| f.id == "tonal_upper").unwrap();
-                    let weak = Rc::downgrade(workspace);
-                    let ids = [control.id, upper.id];
-                    let range = crate::range_control::RangeControl::new("tonal", "Range in stops relative to reference white (0)", [control, upper], move |index, value| {
-                        if let Some(w) = weak.upgrade() {
-                            w.dispatch(UiAction::ToolbarEdit { context, action: Box::new(UiAction::SetToolSetting { id: ids[index].into(), value: value as f32 }) });
-                        }
-                    }, workspace.localization().clone());
-                    self.form.append(&range.root);
-                    fields.extend([(control.clone(), range.inputs[0].clone()), (upper.clone(), range.inputs[1].clone())]);
-                    self.range.replace(Some(range));
-                    continue;
-                }
-                if group.is_empty() || group != control.group_id {
-                    group = control.group_id;
-                    grouped = None;
-                    grid_group = false;
-                    let extras = self.extra_fields.borrow();
-                    let heading = |text: &str| {
-                        let title = gtk::Label::new(Some(text));
-                        title.add_css_class("heading");
-                        title.add_css_class("dim-label");
-                        title.set_xalign(0.0);
-                        title.set_margin_top(if self.form.first_child().is_some() {
-                            crate::panel_controls::SPACING - crate::panel_controls::CONTROL_SPACING
-                        } else { 0 });
-                        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                        self.form.append(&title);
-                        title
-                    };
-                    let opening = |own: bool| extras.iter().filter(move |(option, _)| matches!(option,
-                        layer_ui::ToolOption::Choice { before: Some(id), heading, .. } if *id == control.id && heading.is_some() == own));
-                    for (option, field) in opening(true) {
-                        if let layer_ui::ToolOption::Choice { id, heading: Some(text), .. } = option { self.headings.borrow_mut().push((*id, heading(text))); }
-                        self.form.append(&field.root);
-                    }
-                    let beside = extras.iter().find(|(option, _)| matches!(option, layer_ui::ToolOption::Choice { beside: Some(id), .. } if *id == control.id));
-                    if !group.is_empty() {
-                        let title = heading(beside.map_or(control.group.as_ref(), |(option, _)| match option { layer_ui::ToolOption::Choice { label, .. } => label.as_ref(), _ => control.group.as_ref() }));
-                        self.headings.borrow_mut().push((control.id, title));
-                    }
-                    for (_, field) in opening(false) { self.form.append(&field.root); }
-                    if let Some((option, field)) = beside {
-                        grid_group = matches!(option, layer_ui::ToolOption::Choice { columns: Some(_), .. });
-                        let row = crate::panel_controls::action_row(if grid_group { crate::panel_controls::COMPOUND_SPACING } else { crate::panel_controls::CONTROL_SPACING });
-                        row.set_orientation(if grid_group { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical });
-                        let numbers = gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::COMPOUND_SPACING);
-                        numbers.set_hexpand(true);
-                        row.append(&field.root); row.append(&numbers); self.form.append(&row);
-                        grouped = Some(numbers);
-                    }
-                }
-                let input = if compact || grid_group {
-                    NumberControl::labeled_inline(control.numeric.clone(), &control.label, &control.tooltip_localized(&workspace.localization()), &inline_labels, &inline_values, workspace.localization().clone())
-                } else { NumberControl::panel(control.numeric.clone(), &control.label, workspace.localization().clone()) };
-                input.fit_spin_width();
-                if grid_group { input.set_slider_visible(false); }
-                input.set_widget_name(&format!("tool-setting-{}", control.id));
-                if !control.details.dynamics.is_empty() && !compact && !grid_group {
-                    let pen = crate::brush_settings::PenButton::new(control, 2, workspace.localization(), Rc::new(glib::clone!(#[weak] workspace, move |action| workspace.dispatch(action))));
-                    pen.button.set_widget_name(&format!("tool-setting-inputs-{}", control.id));
-                    input.caption_suffix(&pen.button);
-                    self.pens.borrow_mut().push((control.id, pen));
-                }
-                connect_setting(&input, control.id, control.preview, glib::clone!(#[weak] workspace, move |action| {
-                    workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action) });
-                }));
-                grouped.as_ref().unwrap_or(&self.form).append(&input);
-                fields.push((control.clone(), input));
-            }
-            let mut mode_group: Option<gtk::ToggleButton> = None;
-            let mut action_row = None::<(layer_ui::ToolActionRow, gtk::Box)>;
-            for action in &state.tool_actions {
-                let command = state
-                    .commands
-                    .iter()
-                    .find(|c| c.id == action.command)
-                    .expect("core command exists");
-                let mode = action.group().is_some_and(ToolActionGroup::segmented);
-                let caption=action_caption(command);
-                if action.checkable && let Some(group)=action.group().filter(|group| !group.segmented()) {
-                    let existing=actions.iter().find(|(old,_,_)| old.group()==Some(group));
-                    let dropdown=if let Some((_,_,widget))=existing { widget.clone() } else {
-                        let commands=state.tool_actions.iter().filter(|a| a.checkable && a.group()==Some(group)).map(|a| a.command).collect::<Vec<_>>();
-                        let states=commands.iter().map(|id| state.commands.iter().find(|c| c.id==*id).unwrap()).collect::<Vec<_>>();
-                        let dropdown=crate::panel_controls::command_dropdown(&states);
-                        dropdown.set_widget_name(&format!("tool-action-group-{}",group.id()));
-                        let updating=self.updating.clone();
-                        dropdown.connect_selected_notify(glib::clone!(#[weak] workspace,move |dropdown| {
-                            if !updating.get() && let Some(&command)=commands.get(dropdown.selected() as usize) { workspace.dispatch(UiAction::Invoke {command}); }
-                        }));
-                        self.form.append(&crate::panel_controls::row(&group.localized_label(&workspace.localization()),&dropdown,crate::panel_controls::CONTROL_SPACING,Some(&dropdown_labels)));
-                        dropdown.upcast()
-                    };
-                    actions.push((*action,command.label.clone(),dropdown));
-                    action_row=None;
-                    continue;
-                }
-                let widget: gtk::Widget = if mode {
-                    let button = gtk::ToggleButton::new();
-                    button.set_size_request(layer_ui::PANEL_CONTROL_METRICS.control_height as i32, layer_ui::PANEL_CONTROL_METRICS.control_height as i32);
-                    let image = crate::icons::image(&format!("layer-{}-symbolic", command.icon.unwrap()));
-                    image.set_pixel_size(16);
-                    button.set_child(Some(&image));
-                    button.update_property(&[gtk::accessible::Property::Label(&command.label)]);
-                    if let Some(first) = &mode_group { button.set_group(Some(first)); }
-                    else { mode_group = Some(button.clone()); }
-                    let updating = self.updating.clone();
-                    let id = action.command;
-                    button.connect_toggled(glib::clone!(
-                        #[weak]
-                        workspace,
-                        move |button| {
-                            if !updating.get() && button.is_active() {
-                                workspace.dispatch(UiAction::Invoke { command: id });
-                            }
-                        }
-                    ));
-                    button.upcast()
-                } else if action.checkable {
-                    let check = crate::panel_controls::check(&command.label);
-                    check.set_tooltip_text(Some(&command.label));
-                    let updating = self.updating.clone();
-                    let id = action.command;
-                    check.connect_toggled(glib::clone!(
-                        #[weak]
-                        workspace,
-                        move |_| {
-                            if !updating.get() {
-                                workspace.dispatch(UiAction::Invoke { command: id });
-                            }
-                        }
-                    ));
-                    check.upcast()
-                } else {
-                    let button = workspace.action_button(
-                        &caption,
-                        UiAction::Invoke {
-                            command: action.command,
-                        },
-                    );
-                    let content = icon_label(&caption, command.icon.unwrap());
-                    if action.command == layer_ui::CommandId::EditBrush {
-                        let mark = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                        mark.set_widget_name("tool-action-edit-changed");
-                        mark.add_css_class("brush-setting-dot");
-                        mark.set_valign(gtk::Align::Center);
-                        mark.set_can_target(false);
-                        content.insert_child_after(&mark, content.first_child().as_ref());
-                        self.edit_mark.replace(Some(mark.upcast()));
-                    }
-                    button.set_child(Some(&content));
-                    button.upcast()
-                };
-                widget.set_widget_name(&format!("tool-action-{:?}", action.command));
-                if mode { self.modes.append(&widget); }
-                else {
-                    if let Some(pair)=action.row() {
-                        if pair.icon_only() && let Some(button)=widget.downcast_ref::<gtk::Button>() {
-                            let icon=crate::icons::image(&format!("layer-{}-symbolic",command.icon.unwrap()));
-                            icon.set_pixel_size(16);button.set_child(Some(&icon));button.add_css_class("tool-icon-action");
-                        }
-                        if pair == layer_ui::ToolActionRow::Brush && let Some(label)=widget.downcast_ref::<gtk::Button>()
-                            .and_then(|button| button.child()).and_then(|row| row.last_child()).and_downcast::<gtk::Label>() {
-                            label.set_max_width_chars(-1);
-                            widget.set_hexpand(false);
-                        }
-                        if action_row.as_ref().is_none_or(|(old,_)| *old!=pair) {
-                            let row=crate::panel_controls::action_row(crate::panel_controls::CONTROL_SPACING);self.form.append(&row);action_row=Some((pair,row));
-                        }
-                        action_row.as_ref().unwrap().1.append(&widget);
-                    } else {
-                        action_row=None;
-                        self.form.append(&widget);
-                    }
-                }
-                actions.push((*action, caption, widget));
-            }
-        }
-        for (id, title) in self.headings.borrow().iter() {
-            if let Some(control) = controls.iter().find(|control| control.id == *id) { title.set_text(&control.group); }
-            else if let Some(layer_ui::ToolOption::Choice { heading: Some(text), .. }) = state.tool_extra.iter()
-                .find(|option| matches!(option, layer_ui::ToolOption::Choice { id: choice, .. } if choice == id)) { title.set_text(text); }
-        }
-        for ((old, input), control) in fields.iter_mut().zip(controls) {
-            if old.label != control.label { input.set_caption(&control.label, "", workspace.localization()); input.set_tooltip_text(Some(&control.tooltip_localized(&workspace.localization()))); }
-            if let Some((_, pen)) = self.pens.borrow_mut().iter_mut().find(|(id, _)| *id == control.id) { pen.refresh(control); }
+            if let Some(pen) = pen { pen.refresh(control); }
             input.set_hint(&control.details.description);
             input.set_band(control.details.pen_range.map(|range| range.map(f64::from)));
-            if old.numeric != control.numeric {
+            if old.setting.numeric != control.numeric {
                 input.set_spec(control.numeric.clone());
                 input.fit_spin_width();
             }
-            *old = control.clone();
             input.set_value(control.value as f64);
-        }
-        if let Some(range) = self.range.borrow().as_ref() {
-            range.set_values([fields[0].1.value(), fields[1].1.value()]);
-        }
-        if let Some(mark) = self.edit_mark.borrow().as_ref() { mark.set_visible(state.brush_changed); }
-        let mut refreshed_groups=Vec::new();
-        for (action, label, widget) in actions.iter_mut() {
-            if let Some(command) = state.commands.iter().find(|c| c.id == action.command) {
-                if let Some(dropdown)=widget.downcast_ref::<gtk::DropDown>() {
-                    let group=action.group().unwrap();
-                    *label=command.label.clone();
-                    if refreshed_groups.contains(&group) {continue;}
-                    refreshed_groups.push(group);
-                    let commands=state.tool_actions.iter().filter(|a| a.checkable && a.group()==Some(group)).filter_map(|a| state.commands.iter().find(|c| c.id==a.command)).collect::<Vec<_>>();
-                    crate::panel_controls::update_commands(dropdown,&commands);
-                    let caption=group.localized_label(&workspace.localization());
-                    dropdown.update_property(&[gtk::accessible::Property::Label(&caption)]);
-                    dropdown.set_tooltip_text(Some(&caption));
-                    if let Some(caption_label)=dropdown.parent().and_then(|row| row.first_child()).and_downcast::<gtk::Label>() {caption_label.set_label(&caption);}
-                    dropdown.set_sensitive(commands.iter().any(|c| c.enabled));
-                    dropdown.set_selected(commands.iter().position(|c| c.selected).map_or(gtk::INVALID_LIST_POSITION,|i| i as u32));
-                    continue;
+        };
+        let old_rows = old.as_ref().filter(|_| same).map_or(view.rows.as_slice(), |old| old.rows.as_slice());
+        for (index, (row, widget)) in view.rows.iter().zip(self.rows.borrow_mut().iter_mut()).enumerate() {
+            let previous = &old_rows[index];
+            match (row, widget) {
+                (R::Heading { text, .. }, RowWidget::Heading(title)) => title.set_text(text),
+                (R::Number(n), RowWidget::Number(input, pen)) => refresh_number(input, pen.as_mut(), match previous { R::Number(old) => old, _ => n }, n),
+                (R::Range { bounds, .. }, RowWidget::Range(range)) => {
+                    for (i, n) in bounds.iter().enumerate() {
+                        refresh_number(&range.inputs[i], None, match previous { R::Range { bounds, .. } => &bounds[i], _ => n }, n);
+                    }
+                    range.set_values([range.inputs[0].value(), range.inputs[1].value()]);
                 }
-                let caption=action_caption(command);
-                if *label != caption {
-                    if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
-                        check.set_label(Some(&caption));
-                    } else if let Some(button) = widget.downcast_ref::<gtk::Button>()
-                        && let Some(child) = button.child().and_then(|row| row.last_child()).and_downcast::<gtk::Label>() { child.set_text(&caption); }
-                    widget.update_property(&[gtk::accessible::Property::Label(&command.label)]);
-                    *label = caption;
+                (R::Option(option), RowWidget::Extra(field)) => field.refresh(option),
+                (R::Grid { choice, numbers }, RowWidget::Grid(field, inputs)) => {
+                    field.refresh(choice);
+                    for (i, (n, input)) in numbers.iter().zip(inputs.iter()).enumerate() {
+                        refresh_number(input, None, match previous { R::Grid { numbers, .. } => numbers.get(i).unwrap_or(n), _ => n }, n);
+                    }
                 }
-                widget.set_sensitive(command.enabled);
-                if action.row().is_some_and(layer_ui::ToolActionRow::hides_disabled) { widget.set_visible(command.enabled); }
-                widget.set_tooltip_text(Some(&command.tooltip));
-                if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
-                    check.set_active(command.selected);
+                (R::Dropdown { label, items, .. }, RowWidget::Dropdown(dropdown)) => {
+                    crate::panel_controls::update_tool_commands(dropdown, items);
+                    dropdown.update_property(&[gtk::accessible::Property::Label(label)]);
+                    dropdown.set_tooltip_text(Some(label));
+                    if let Some(caption) = dropdown.parent().and_then(|row| row.first_child()).and_downcast::<gtk::Label>() { caption.set_label(label); }
+                    dropdown.set_sensitive(items.iter().any(|item| item.enabled));
+                    dropdown.set_selected(items.iter().position(|item| item.selected).map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
                 }
-                if let Some(button) = widget.downcast_ref::<gtk::ToggleButton>() {
-                    button.set_active(command.selected);
-                    selected(button, command.selected);
-                }
+                (R::Modes { items, .. } | R::Buttons { items, .. }, RowWidget::Commands(widgets)) => refresh_commands(items, widgets),
+                (R::Check(item) | R::Button(item), RowWidget::Commands(widgets)) => refresh_commands(std::slice::from_ref(item), widgets),
+                _ => {}
             }
         }
-        self.fields.replace(fields);
-        self.actions.replace(actions);
+        self.view.replace(Some(view));
         self.updating.set(false);
         if let Some(held) = held { held.restore(&self.root); }
+    }
+    fn build(&self, workspace: &Rc<Workspace>, view: &layer_ui::ToolPanelView) {
+        use layer_ui::ToolPanelRow as R;
+        for row in self.rows.take() { if let RowWidget::Range(range) = row { range.retire(); } }
+        for container in [&self.extra, &self.form, &self.modes] {
+            while let Some(child) = container.first_child() { container.remove(&child); }
+        }
+        let localization = workspace.localization();
+        let inline_labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let inline_values = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let dropdown_labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
+        let context = view.context;
+        let send = glib::clone!(#[weak] workspace, move |action: UiAction| workspace.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action) }));
+        let number = |n: &layer_ui::ToolPanelNumber| {
+            let control = &n.setting;
+            let input = if n.entry == layer_ui::ToolPanelEntry::Slider { NumberControl::panel(control.numeric.clone(), &control.label, localization.clone()) }
+                else { NumberControl::labeled_inline(control.numeric.clone(), &control.label, &control.tooltip_localized(&localization), &inline_labels, &inline_values, localization.clone()) };
+            input.fit_spin_width();
+            if n.entry == layer_ui::ToolPanelEntry::Spin { input.set_slider_visible(false); }
+            input.set_widget_name(&format!("tool-setting-{}", control.id));
+            let pen = (!control.details.dynamics.is_empty() && n.entry == layer_ui::ToolPanelEntry::Slider).then(|| {
+                let pen = crate::brush_settings::PenButton::new(control, 2, localization.clone(), Rc::new(glib::clone!(#[weak] workspace, move |action| workspace.dispatch(action))));
+                pen.button.set_widget_name(&format!("tool-setting-inputs-{}", control.id));
+                input.caption_suffix(&pen.button);
+                pen
+            });
+            connect_setting(&input, control.id, control.preview, send.clone());
+            (input, pen)
+        };
+        let mut in_form = false;
+        let mut rows = Vec::with_capacity(view.rows.len());
+        for row in &view.rows {
+            let widget = match row {
+                R::SelectMenu { .. } | R::Sampler { .. } => RowWidget::Static,
+                R::Modes { items, .. } => {
+                    let mut first: Option<gtk::ToggleButton> = None;
+                    RowWidget::Commands(items.iter().map(|item| {
+                        let button = gtk::ToggleButton::new();
+                        button.set_size_request(layer_ui::PANEL_CONTROL_METRICS.control_height as i32, layer_ui::PANEL_CONTROL_METRICS.control_height as i32);
+                        let image = crate::icons::image(&format!("layer-{}-symbolic", item.icon.unwrap_or("select")));
+                        image.set_pixel_size(16);
+                        button.set_child(Some(&image));
+                        button.update_property(&[gtk::accessible::Property::Label(&item.name)]);
+                        if let Some(first) = &first { button.set_group(Some(first)); } else { first = Some(button.clone()); }
+                        let (updating, action) = (self.updating.clone(), item.action.clone());
+                        button.connect_toggled(glib::clone!(#[weak] workspace, move |button| {
+                            if !updating.get() && button.is_active() { workspace.dispatch(action.clone()); }
+                        }));
+                        button.set_widget_name(&format!("tool-action-{:?}", item.command));
+                        self.modes.append(&button);
+                        (button.upcast(), None)
+                    }).collect())
+                }
+                R::Option(option) => {
+                    let field = crate::tool_extra::ExtraField::new(workspace, option, None);
+                    if in_form { self.form.append(&field.root); } else { self.extra.append(&field.root); }
+                    RowWidget::Extra(field)
+                }
+                R::Heading { text, .. } => {
+                    let title = gtk::Label::new(Some(text));
+                    title.add_css_class("heading");
+                    title.add_css_class("dim-label");
+                    title.set_xalign(0.0);
+                    title.set_margin_top(if self.form.first_child().is_some() {
+                        crate::panel_controls::SPACING - crate::panel_controls::CONTROL_SPACING
+                    } else { 0 });
+                    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    self.form.append(&title);
+                    RowWidget::Heading(title)
+                }
+                R::Number(n) => {
+                    let (input, pen) = number(n);
+                    self.form.append(&input);
+                    RowWidget::Number(input, pen)
+                }
+                R::Range { id, label, bounds } => {
+                    let weak = Rc::downgrade(workspace);
+                    let actions = bounds.each_ref().map(|n| n.setting.id);
+                    let range = crate::range_control::RangeControl::new(id, label, [&bounds[0].setting, &bounds[1].setting], move |index, value| {
+                        if let Some(w) = weak.upgrade() {
+                            w.dispatch(UiAction::ToolbarEdit { context, action: Box::new(UiAction::SetToolSetting { id: actions[index].into(), value: value as f32 }) });
+                        }
+                    }, localization.clone());
+                    self.form.append(&range.root);
+                    RowWidget::Range(range)
+                }
+                R::Grid { choice, numbers } => {
+                    let field = crate::tool_extra::ExtraField::new(workspace, choice, None);
+                    let row = crate::panel_controls::action_row(crate::panel_controls::COMPOUND_SPACING);
+                    row.set_orientation(gtk::Orientation::Horizontal);
+                    let column = gtk::Box::new(gtk::Orientation::Vertical, crate::panel_controls::COMPOUND_SPACING);
+                    column.set_hexpand(true);
+                    let inputs = numbers.iter().map(|n| { let (input, _) = number(n); column.append(&input); input }).collect();
+                    row.append(&field.root); row.append(&column); self.form.append(&row);
+                    RowWidget::Grid(field, inputs)
+                }
+                R::Dropdown { id, label, items } => {
+                    let dropdown = crate::panel_controls::choice_dropdown();
+                    crate::panel_controls::update_tool_commands(&dropdown, items);
+                    dropdown.set_widget_name(&format!("tool-action-group-{id}"));
+                    let (updating, actions) = (self.updating.clone(), items.iter().map(|item| item.action.clone()).collect::<Vec<_>>());
+                    dropdown.connect_selected_notify(glib::clone!(#[weak] workspace, move |dropdown| {
+                        if !updating.get() && let Some(action) = actions.get(dropdown.selected() as usize) { workspace.dispatch(action.clone()); }
+                    }));
+                    self.form.append(&crate::panel_controls::row(label, &dropdown, crate::panel_controls::CONTROL_SPACING, Some(&dropdown_labels)));
+                    RowWidget::Dropdown(dropdown)
+                }
+                R::Check(item) | R::Button(item) => {
+                    let widget = command_widget(workspace, item, matches!(row, R::Check(_)), None, &self.updating);
+                    self.form.append(&widget.0);
+                    RowWidget::Commands(vec![widget])
+                }
+                R::Buttons { row: kind, items } => {
+                    let container = crate::panel_controls::action_row(crate::panel_controls::CONTROL_SPACING);
+                    self.form.append(&container);
+                    RowWidget::Commands(items.iter().map(|item| {
+                        let widget = command_widget(workspace, item, false, Some(*kind), &self.updating);
+                        container.append(&widget.0);
+                        widget
+                    }).collect())
+                }
+            };
+            in_form |= !matches!(row, R::Modes { .. } | R::SelectMenu { .. } | R::Sampler { .. } | R::Option(_));
+            rows.push(widget);
+        }
+        self.rows.replace(rows);
     }
     fn hold_scroll(&self) -> Option<HeldScroll> {
         let scroller = self.root.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>()?;
@@ -830,6 +715,64 @@ impl ToolSettings {
             .map(|widget| widget.widget_name());
         if let (Some(window), Some(_)) = (&window, &focus) { window.set_focus(None::<&gtk::Widget>); }
         Some(HeldScroll { offset: scroller.vadjustment().value(), scroller, focus: name })
+    }
+}
+
+fn command_widget(workspace: &Rc<Workspace>, item: &layer_ui::ToolPanelCommand, checkable: bool, row: Option<layer_ui::ToolActionRow>,
+    updating: &Rc<Cell<bool>>) -> (gtk::Widget, Option<gtk::Widget>) {
+    let mut mark = None;
+    let widget: gtk::Widget = if checkable {
+        let check = crate::panel_controls::check(&item.label);
+        check.set_tooltip_text(Some(&item.label));
+        let (updating, action) = (updating.clone(), item.action.clone());
+        check.connect_toggled(glib::clone!(#[weak] workspace, move |_| if !updating.get() { workspace.dispatch(action.clone()); }));
+        check.upcast()
+    } else {
+        let button = workspace.action_button(&item.label, item.action.clone());
+        let icon = item.icon.unwrap_or("select");
+        if row.is_some_and(layer_ui::ToolActionRow::icon_only) {
+            let image = crate::icons::image(&format!("layer-{icon}-symbolic"));
+            image.set_pixel_size(16);
+            button.set_child(Some(&image));
+            button.add_css_class("tool-icon-action");
+        } else {
+            let content = icon_label(&item.label, icon);
+            if item.command == layer_ui::CommandId::EditBrush {
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.set_widget_name("tool-action-edit-changed");
+                dot.add_css_class("brush-setting-dot");
+                dot.set_valign(gtk::Align::Center);
+                dot.set_can_target(false);
+                content.insert_child_after(&dot, content.first_child().as_ref());
+                mark = Some(dot.upcast());
+            }
+            if row == Some(layer_ui::ToolActionRow::Brush) && let Some(label) = content.last_child().and_downcast::<gtk::Label>() {
+                label.set_max_width_chars(-1);
+                button.set_hexpand(false);
+            }
+            button.set_child(Some(&content));
+        }
+        button.upcast()
+    };
+    widget.set_widget_name(&format!("tool-action-{:?}", item.command));
+    (widget, mark)
+}
+
+fn refresh_commands(items: &[layer_ui::ToolPanelCommand], widgets: &[(gtk::Widget, Option<gtk::Widget>)]) {
+    for (item, (widget, mark)) in items.iter().zip(widgets) {
+        if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
+            if check.label().as_deref() != Some(&*item.label) { check.set_label(Some(&item.label)); }
+            check.set_active(item.selected);
+        } else if let Some(toggle) = widget.downcast_ref::<gtk::ToggleButton>() {
+            toggle.set_active(item.selected);
+            selected(toggle, item.selected);
+        } else if let Some(label) = widget.downcast_ref::<gtk::Button>().and_then(|button| button.child()).and_then(|row| row.last_child()).and_downcast::<gtk::Label>()
+            && label.text() != *item.label { label.set_text(&item.label); }
+        widget.update_property(&[gtk::accessible::Property::Label(&item.name)]);
+        widget.set_sensitive(item.enabled);
+        widget.set_visible(item.visible);
+        widget.set_tooltip_text(Some(&item.tooltip));
+        if let Some(mark) = mark { mark.set_visible(item.changed); }
     }
 }
 

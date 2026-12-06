@@ -1582,7 +1582,7 @@ impl BrushSettingsPanel {
 
     fn build_choice(&self, w: &Rc<Workspace>, section: &gtk::Box, choice: &layer_ui::BrushSettingsChoice, context: layer_ui::ToolbarContext, labels: Option<&gtk::SizeGroup>) {
         let Some(id) = choice.id() else { return };
-        let field = crate::tool_extra::ExtraField::new(w, &choice.option, context);
+        let field = crate::tool_extra::ExtraField::new(w, &choice.option, Some(context));
         let dot = change_dot();
         let weak = Rc::downgrade(w);
         dot.connect_clicked(glib::clone!(#[strong] weak, move |_| send(&weak, UiAction::ResetToolSetting { id: id.into() })));

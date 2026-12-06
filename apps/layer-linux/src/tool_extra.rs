@@ -19,7 +19,8 @@ impl Drop for ExtraField {
     }
 }
 impl ExtraField {
-    pub fn new(w: &Rc<Workspace>, option: &ToolOption, context: ToolbarContext) -> Self {
+    pub fn new(w: &Rc<Workspace>, option: &ToolOption, context: Option<ToolbarContext>) -> Self {
+        let scoped = move |action: UiAction| match context { Some(context) => UiAction::ToolbarEdit { context, action: Box::new(action) }, None => action };
         if let ToolOption::Gradient(control)=option {
             let editor=crate::effects::GradientEditor::new(w,control,crate::panel_controls::CONTROL_SPACING);
             editor.update_control(control);
@@ -34,14 +35,14 @@ impl ExtraField {
                 check.set_widget_name(&format!("tool-check-{id}-{index}"));
                 let (action, updating) = (item.action.clone(), updating.clone());
                 check.connect_toggled(glib::clone!(#[weak] w, move |_| {
-                    if !updating.get() { w.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action.clone()) }); }
+                    if !updating.get() { w.dispatch(scoped(action.clone())); }
                 }));
                 root.append(&check); check
             }).collect();
             let field = Self { root, buttons:Vec::new(), checks, choice:None, gradient:None, updating }; field.refresh(option); return field;
         }
         if let ToolOption::Choice { id, label, items, segmented:false, .. } = option {
-            let choice = crate::panel_controls::command_dropdown(&[]);
+            let choice = crate::panel_controls::choice_dropdown();
             choice.set_widget_name(&format!("tool-choice-{id}"));
             choice.set_hexpand(true);
             let root = crate::panel_controls::row(label, &choice, crate::panel_controls::CONTROL_SPACING, None);
@@ -49,7 +50,7 @@ impl ExtraField {
             let (actions, guard): (Vec<_>, _) = (items.iter().map(|item| item.action.clone()).collect(), updating.clone());
             choice.connect_selected_notify(glib::clone!(#[weak] w, move |choice| {
                 if !guard.get() && let Some(action) = actions.get(choice.selected() as usize) {
-                    w.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action.clone()) });
+                    w.dispatch(scoped(action.clone()));
                 }
             }));
             let field = Self { root, buttons:Vec::new(), checks:Vec::new(), choice:Some(choice), gradient:None, updating }; field.refresh(option); return field;
@@ -78,7 +79,7 @@ impl ExtraField {
         });
         let updating = Rc::new(Cell::new(false));
         let send = glib::clone!(#[weak] w, #[strong] updating, move |action: UiAction| {
-            if !updating.get() { w.dispatch(UiAction::ToolbarEdit { context, action: Box::new(action) }); }
+            if !updating.get() { w.dispatch(scoped(action)); }
         });
         let mut buttons = if columns.is_none() {
             crate::workspace::toolbar_components::segment_buttons(&root, label, items, false, send.clone())

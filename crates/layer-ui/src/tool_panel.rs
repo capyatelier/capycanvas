@@ -49,7 +49,7 @@ pub enum ToolPanelRow {
     Option(ToolOption),
     Heading { id: &'static str, text: Arc<str> },
     Number(ToolPanelNumber),
-    Range { id: &'static str, label: Arc<str>, bounds: [ToolPanelNumber; 2] },
+    Range { id: &'static str, label: Arc<str>, bounds: Box<[ToolPanelNumber; 2]> },
     Grid { choice: ToolOption, numbers: Vec<ToolPanelNumber> },
     Dropdown { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand> },
     Check(ToolPanelCommand),
@@ -165,7 +165,7 @@ impl UiState {
             if compact && control.id == "tonal_lower" && let Some(upper) = controls.iter().find(|f| f.id == "tonal_upper") {
                 rows.push(ToolPanelRow::Range {
                     id: "tonal", label: l.text(MessageId::TOOLBAR_RANGE_IN_STOPS_RELATIVE_TO_REFERENCE_WHITE_0),
-                    bounds: [number(control, ToolPanelEntry::Inline), number(upper, ToolPanelEntry::Inline)],
+                    bounds: Box::new([number(control, ToolPanelEntry::Inline), number(upper, ToolPanelEntry::Inline)]),
                 });
                 continue;
             }
@@ -179,10 +179,7 @@ impl UiState {
                     rows.push(option(choice));
                 }
                 let beside = self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == control.id));
-                if !group.is_empty() {
-                    let text = match beside { Some(ToolOption::Choice { label, .. }) => label.clone(), _ => control.group.clone() };
-                    rows.push(ToolPanelRow::Heading { id: control.id, text });
-                }
+                if !group.is_empty() { rows.push(ToolPanelRow::Heading { id: control.id, text: control.group.clone() }); }
                 rows.extend(opening(false).map(option));
                 match beside.map(option) {
                     Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. })) => {
