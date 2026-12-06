@@ -1207,10 +1207,19 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.undo_focus = false;
             }
         }
+        let touch_time = match &input {
+            UiInput::Pointer { kind: PointerKind::Touch, time_ns, .. } | UiInput::TrackpadTouch { time_ns, .. } => Some(*time_ns),
+            _ => None,
+        };
+        let held = match touch_time.zip(self.touch.contacts.repeat_deadline()) {
+            Some((time_ns, due)) if due <= time_ns => self.advance_touch_gestures(time_ns)?,
+            _ => UiChange::default(),
+        };
         let mut reply = match self.hold_switch_input(&input) {
             Some(reply) => reply,
             None => self.route_input(input)?,
         };
+        reply.change = merge_change(held, reply.change);
         if !self.touch.contacts.active() { self.finger.withdrawn = false; }
         if self.canvas_bar_presentation().map(|value| value.hold) != self.state.canvas_bar.as_ref().map(|_| self.canvas_bar_hold()) {
             reply.change = merge_change(reply.change, self.changed(0, false));

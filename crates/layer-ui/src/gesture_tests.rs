@@ -470,6 +470,7 @@ fn two_and_three_finger_taps_undo_and_redo() {
 #[test]
 fn taps_fail_when_held_moved_staggered_or_untimed() {
     let mut s = painted_session();
+    bind(&mut s, "touch.tap.2", "command.AddLayer");
     let painted = s.engine.document().clone();
     tap(&mut s, 2, 0, 900);
     assert_eq!(s.engine.document(), &painted, "a long press is not a tap");

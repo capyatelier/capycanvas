@@ -706,3 +706,16 @@ fn a_held_finger_wakes_at_its_clock_deadline_however_far_the_clock_ran_without_f
         assert_eq!(s.clock_deadline_ns(deadline, now_ns), due);
     }
 }
+
+#[test]
+fn a_finger_sample_past_its_hold_deadline_holds_before_the_timer_frame_runs() {
+    let mut s = finger_session();
+    s.state.settings.finger_drawing = FingerDrawing::Off;
+    finger_sample(&mut s, 1, ContactPhase::Down, [250., 300.], 10);
+    finger_frames(&mut s, 12);
+    let due_ms = 10 + u64::from(s.touch_policy().tap_ms);
+    finger_sample(&mut s, 1, ContactPhase::Move, [251., 300.], due_ms - 1);
+    assert!(s.color_picker_overlay().is_none());
+    finger_sample(&mut s, 1, ContactPhase::Move, [251., 301.], due_ms + 50);
+    assert!(s.color_picker_overlay().is_some(), "the hold happened before this sample");
+}

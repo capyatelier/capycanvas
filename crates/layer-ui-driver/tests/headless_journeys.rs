@@ -2657,7 +2657,7 @@ fn holding_a_finger_on_the_canvas_picks_its_color_and_a_moving_finger_does_not()
     let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     let color = || app.query_owner().unwrap().color_linear_srgb;
     let start = color();
-    let hold = || for _ in 0..40 { headless.advance_frame(); std::thread::sleep(Duration::from_millis(20)); };
+    let hold = || headless.advance_ms(1000);
     touch(&headless, 0, InputPhase::Down, spot);
     touch(&headless, 0, InputPhase::Move, [spot[0] + 60., spot[1]]);
     hold();
