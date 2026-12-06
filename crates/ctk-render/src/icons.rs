@@ -30,6 +30,9 @@ pub trait IconSet: Send + Sync + 'static {
     fn svg_for_id(&self, icon: IconId) -> Option<&'static str> {
         self.svg(icon.as_str())
     }
+    fn resolve(&self, icon: IconId) -> Option<&'static str> {
+        self.svg_for_id(icon).or_else(|| window_control_svg(icon.as_str()))
+    }
 }
 
 fn window_control_svg(name: &str) -> Option<&'static str> {
@@ -142,11 +145,7 @@ impl IconAtlas {
         tint: [f32; 4],
     ) -> Option<(IconEntry, bool)> {
         let size_px = size_px.clamp(1, 256);
-        let svg_src = self
-            .icons
-            .as_ref()
-            .and_then(|icons| icons.svg_for_id(icon))
-            .or_else(|| window_control_svg(icon.as_str()))?;
+        let svg_src = self.icons.as_ref().map_or_else(|| window_control_svg(icon.as_str()), |icons| icons.resolve(icon))?;
         let ink = has_own_colors(svg_src).then(|| [0, 1, 2].map(|i| (tint[i].clamp(0.0, 1.0) * 255.0).round() as u8));
         let key = IconKey { icon, size_px, ink };
         if let Some(slot) = self.entries.get_mut(&key) {

@@ -13615,3 +13615,34 @@ fn g3_the_popup_fact_the_session_saw_equals_host_state_after_every_way_a_menu_cl
     }
 }
 
+#[test]
+fn uc5_every_icon_the_workspace_and_preferences_paint_is_in_the_bundle() {
+    use layer_ui::{CustomizationAction, PreferenceAction};
+    ctk::with_shared_measurer(|measurer| measurer.fonts().wait_until_ready());
+    let icons = layer_ui_kit::capy_icons();
+    let viewport = [1440., 900.];
+    let mut missing = std::collections::BTreeSet::new();
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], preset);
+        for panel in Panel::ALL {
+            let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: true } });
+        }
+        session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let pages: Vec<_> = apply_host_measurements(&mut session, viewport, 1., 1).preferences.as_ref().as_ref()
+            .map(|view| view.pages.iter().map(|page| page.id).collect()).unwrap_or_default();
+        assert!(!pages.is_empty(), "Preferences opened");
+        for page in pages {
+            session.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page } }).unwrap();
+            host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+            for dark in [false, true] {
+                let (frame, _) = host.build_scene_with_inventory(viewport, 1., Some(dark), 0);
+                missing.extend(frame.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::Icon { icon, .. } if icons.resolve(*icon).is_none() => Some(icon.as_str()),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "painted icons missing from the bundle: {missing:?}");
+}
