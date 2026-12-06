@@ -78,12 +78,14 @@ pub enum BubblePart {
     Wheel { id: u32 },
     Intensity { id: u32 },
     Choose { id: u32, index: usize },
+    PaletteStep { id: u32, step: i32 },
+    PaletteMenu { id: u32 },
 }
 impl BubblePart {
     pub fn id(self) -> u32 {
         match self {
             Self::Face { id, .. } | Self::HistoryHalf { id, .. } | Self::Ring { id, .. } | Self::Bead { id, .. }
-            | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } => id,
+            | Self::Wheel { id } | Self::Intensity { id } | Self::Choose { id, .. } | Self::PaletteStep { id, .. } | Self::PaletteMenu { id } => id,
         }
     }
     pub fn hit(self) -> BubbleHit {
@@ -95,6 +97,7 @@ impl BubblePart {
             Self::Wheel { .. } => BubbleHit::Wheel,
             Self::Intensity { .. } => BubbleHit::Intensity,
             Self::Choose { index, .. } => BubbleHit::Item(index),
+            Self::PaletteStep { .. } | Self::PaletteMenu { .. } => BubbleHit::Pill,
         }
     }
     pub fn part_key(&self) -> u64 { hash_key(self) }
@@ -511,6 +514,27 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         bounds = bounds.union(r);
     }
 
+    if let Some(name) = &bubble.view.pill {
+        let b = bubble.pill;
+        let pill = Rect::new(b.x, b.y, b.width, b.height).scale(scale);
+        let style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
+        let ink = c.text.with_alpha(alpha);
+        ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(pill.height * 0.5))
+            .glass(mul_alpha(style.tint, alpha), mode).border(style.border).finish();
+        let side = pill.height;
+        for (step, x, icon) in [(-1, pill.x, "go-previous-symbolic"), (1, pill.max_x() - side, "go-next-symbolic")] {
+            let button = Rect::new(x, pill.y, side, side);
+            ctx.declare(square_at([x + side * 0.5, pill.y + side * 0.5], m.icon.md * scale)).icon(icon, ink, Some(m.icon.md * scale)).finish();
+            ctx.shaped_hit(button, ShapeKind::Circle, Radii::uniform(side * 0.5), idle_cursor, hit(BubblePart::PaletteStep { id, step }));
+        }
+        let label = Rect::new(pill.x + side, pill.y, pill.width - side * 2.0, pill.height);
+        let lh = m.typography.body.line_height * scale;
+        ctx.declare(Rect::new(label.x, label.y + (label.height - lh) * 0.5, label.width, lh))
+            .text(name.as_str(), m.typography.body, ink, TextAlign::Center).max_lines(Some(1)).finish();
+        ctx.shaped_hit(label, ShapeKind::Squircle, Radii::ZERO, idle_cursor, hit(BubblePart::PaletteMenu { id }));
+        bounds = bounds.union(pill);
+    }
+
     if let Some(readout) = &bubble.view.readout {
         let rc = sp(bubble.readout);
         let measured = ctx.measure_text(readout.as_str(), m.typography.body, None);
@@ -675,6 +699,8 @@ mod tests {
             BubblePart::Wheel { .. } => 40,
             BubblePart::Intensity { .. } => 41,
             BubblePart::Choose { index: i, .. } => 50 + i as u32,
+            BubblePart::PaletteStep { step, .. } => if step < 0 { 60 } else { 62 },
+            BubblePart::PaletteMenu { .. } => 61,
         }
     }
 

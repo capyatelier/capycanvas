@@ -70,6 +70,9 @@ impl BubbleBinding for AppIntent {
     fn resize(id: u32, scale: f32) -> Self {
         Self::from(UiAction::Bubble { action: BubbleAction::Resize { id, scale } })
     }
+    fn palette(id: u32, step: i32) -> Self {
+        Self::from(UiAction::Bubble { action: BubbleAction::Palette { id, step } })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -111,6 +114,7 @@ impl BubblesController {
             BubbleFeedback::BeginFace(id) => { state.glass.mark_moving(GlassSurfaceId::Bubble(id)); }
             BubbleFeedback::Remove(id) => { state.glass.remove(GlassSurfaceId::Bubble(id)); }
             BubbleFeedback::Grabbing => { state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing)); }
+            BubbleFeedback::Palettes(id) => if let Some(menu) = palettes_menu(layout, id) { return update.with_intent(menu); },
         }
         update
     }
@@ -123,6 +127,12 @@ impl BubblesController {
         let history = |fingers| settings?.color_history_tap(fingers).map(|action| AppIntent::from(UiAction::Color { action }));
         state.bubbles.interaction.contact_gesture(gesture, down, viewport, history, || state.shell.next_action_seq())
     }
+}
+
+fn palettes_menu(layout: &crate::host::LayoutTree, id: u32) -> Option<AppIntent> {
+    let (rect, hit) = layout.hits.iter_entries().find(|(_, _, _, hit)| layout.parts.bubble(**hit) == Some(BubblePart::PaletteMenu { id }))
+        .map(|(rect, _, _, hit)| (*rect, *hit))?;
+    crate::popup::button_menu(layout.snapshot.as_deref()?, layer_ui::ContextTarget::BubblePalettes { id }, rect, (hit.mount, Some(menu_opener(id))))
 }
 
 fn bubble_down(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<BubbleDown<'_>> {
@@ -1076,13 +1086,16 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Gesture { Tap, Hold, Nudge, Drag, DragOut, EdgeOut, Secondary, Pair(Spot) }
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Outcome { Taps, Picks, Moves, LiftsByRim, Resizes, Menu, Nothing, Other }
+    enum Outcome { Taps, Picks, Moves, LiftsByRim, Resizes, Menu, PalettesMenu, Steps(i32), Nothing, Other }
     type Spot = fn([f32; 2], &layer_ui::BubbleView, &WorkspaceHost) -> [f32; 2];
     type Row = (Device, Gesture, Spot, Outcome);
     const VIEW: [f32; 2] = [1600., 1000.];
     const FACE: Spot = |c, _, _| c;
     const LEFT: Spot = |c, _, _| [c[0] - 12., c[1]];
     const RIGHT: Spot = |c, _, _| [c[0] + 12., c[1]];
+    const PILL_NAME: Spot = |c, v, _| { let b = v.palette_bounds(); [c[0] + b.x + b.width * 0.5, c[1] + b.y + b.height * 0.5] };
+    const PILL_PREVIOUS: Spot = |c, v, _| { let b = v.palette_bounds(); [c[0] + b.x + b.height * 0.5, c[1] + b.y + b.height * 0.5] };
+    const PILL_NEXT: Spot = |c, v, _| { let b = v.palette_bounds(); [c[0] + b.x + b.width - b.height * 0.5, c[1] + b.y + b.height * 0.5] };
     const RING: Spot = |c, v, _| v.rings.iter().find(|r| r.enabled).map_or(c, |r| { let p = r.arc.point(0.5); [c[0] + p[0], c[1] + p[1]] });
     const LAYER_ROW: Spot = |_, v, host| {
         let key = crate::hit::ComponentKey::Panel(crate::hit::PanelSlot::Bubble(v.id), layer_ui::Panel::Layers);
@@ -1092,8 +1105,15 @@ mod tests {
             .expect("a layer row in the card")
     };
 
-    fn perform(snapshot: &Arc<UiSnapshot>, (device, gesture, spot): (Device, Gesture, Spot), center: [f32; 2], view: &layer_ui::BubbleView) -> (Vec<UiAction>, bool) {
-        let (id, diameter) = (view.id, view.diameter);
+    fn open_menu(host: &WorkspaceHost) -> Option<layer_ui::ContextTarget> {
+        match host.active_menu_popup().map(|m| &m.kind) {
+            Some(ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::Context { target, .. }, .. }) => Some(*target),
+            _ => None,
+        }
+    }
+
+    fn perform(snapshot: &Arc<UiSnapshot>, (device, gesture, spot): (Device, Gesture, Spot), center: [f32; 2], view: &layer_ui::BubbleView) -> (Vec<UiAction>, Option<layer_ui::ContextTarget>) {
+        let diameter = view.diameter;
         let mut host = WorkspaceHost::new();
         host.update_snapshot(snapshot.clone(), 0);
         let _ = host.build_scene(VIEW, 1., Some(true), 0);
@@ -1120,7 +1140,7 @@ mod tests {
                 actions.extend(send(&mut host, 1, ContactPhase::Down, at, now));
                 let due = host.next_timer_ns().expect("a resting contact arms the hold");
                 actions.extend(host.tick_timers(due).into_ui_actions());
-                let open = bubble_menu_open(&host, id);
+                let open = open_menu(&host);
                 actions.extend(send(&mut host, 1, ContactPhase::Up, at, due + 1_000_000));
                 return (actions, open);
             }
@@ -1140,10 +1160,10 @@ mod tests {
                 actions.extend(send(&mut host, 1, ContactPhase::Up, path[path.len() - 1], now + 8_000_000));
             }
         }
-        (actions, bubble_menu_open(&host, id))
+        (actions, open_menu(&host))
     }
 
-    fn outcome(actions: &[UiAction], menu: bool, id: u32) -> Outcome {
+    fn outcome(actions: &[UiAction], menu: Option<layer_ui::ContextTarget>, id: u32) -> Outcome {
         let phases = |want: BubbleGrab| actions.iter().filter_map(|a| match a {
             UiAction::Bubble { action: BubbleAction::Drag { grab, phase, .. } } if *grab == want => Some(*phase),
             _ => None,
@@ -1157,21 +1177,33 @@ mod tests {
         let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
         let still = moved.is_empty() && rim.is_empty();
         let picked = wheel.first() == Some(&ContactPhase::Down);
-        if menu && still && !tap && wheel.is_empty() { return Outcome::Menu; }
+        let steps: Vec<_> = actions.iter().filter_map(|a| match a {
+            UiAction::Bubble { action: BubbleAction::Palette { id: p, step } } if *p == id => Some(*step), _ => None,
+        }).collect();
+        let quiet = still && !tap && wheel.is_empty() && steps.is_empty();
+        if quiet && menu == Some(layer_ui::ContextTarget::Bubble { id }) { return Outcome::Menu; }
+        if quiet && menu == Some(layer_ui::ContextTarget::BubblePalettes { id }) { return Outcome::PalettesMenu; }
+        if let [step] = steps[..] && still && !tap && menu.is_none() { return Outcome::Steps(step); }
         if ended(&rim) && moved.is_empty() && picked && !wheel.iter().any(|p| matches!(p, ContactPhase::Up | ContactPhase::Cancel)) {
             return Outcome::LiftsByRim;
         }
         if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
         if tap && still && wheel.is_empty() { return Outcome::Taps; }
         if picked && wheel.last() == Some(&ContactPhase::Up) && still { return Outcome::Picks; }
-        if !actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })) { return Outcome::Nothing; }
+        if menu.is_none() && !actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })) { return Outcome::Nothing; }
         Outcome::Other
     }
 
     fn check_rows(grab: impl FnOnce(&mut UiSession<StubRenderer>) -> BubbleGrab, kind: layer_ui::BubbleKind, rows: &[Row]) {
+        check_rows_after(grab, |_, _| {}, kind, rows);
+    }
+
+    fn check_rows_after(grab: impl FnOnce(&mut UiSession<StubRenderer>) -> BubbleGrab, prepare: impl FnOnce(&mut UiSession<StubRenderer>, u32),
+        kind: layer_ui::BubbleKind, rows: &[Row]) {
         let mut session = make_session();
         let grab = grab(&mut session);
         let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        prepare(&mut session, id);
         let snapshot = snap(&mut session, None, 1);
         let view = &snapshot.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
         assert_eq!(view.kind, kind);
@@ -1276,6 +1308,29 @@ mod tests {
             if device != Mouse { rows.push((device, Hold, wheel, Outcome::Menu)); }
         }
         check_rows(control_grab(ToolbarControl::Color), layer_ui::BubbleKind::Color, &rows);
+    }
+
+    #[test]
+    fn color_bubble_palette_pill_gestures_match_gtk() {
+        use {Device::*, Gesture::*};
+        let open_pill = |session: &mut UiSession<StubRenderer>, id: u32| {
+            let view = session.bubbles().into_iter().find(|b| b.id == id).unwrap();
+            session.dispatch(UiAction::Bubble { action: BubbleAction::SetOptions { id, options: layer_ui::BubbleOptions { palette: true, ..view.options } } }).unwrap();
+            let view = session.bubbles().into_iter().find(|b| b.id == id).unwrap();
+            let bead = view.beads.iter().find(|b| b.placement.bead == layer_ui::Bead::Palettes).expect("a palettes bead").placement.center;
+            for phase in [ContactPhase::Down, ContactPhase::Up] {
+                session.dispatch(UiAction::Bubble { action: BubbleAction::Beads { id, phase, position: bead } }).unwrap();
+            }
+            assert!(session.bubbles().into_iter().find(|b| b.id == id).unwrap().pill.is_some(), "the palettes bead opens the palette name");
+        };
+        let mut rows = vec![(Mouse, Secondary, PILL_NAME, Outcome::Nothing), (Touch, Hold, PILL_NAME, Outcome::Nothing)];
+        for device in [Mouse, Touch, Pen] {
+            rows.extend([
+                (device, Tap, PILL_PREVIOUS, Outcome::Steps(-1)), (device, Tap, PILL_NEXT, Outcome::Steps(1)),
+                (device, Tap, PILL_NAME, Outcome::PalettesMenu), (device, Drag, PILL_NAME, Outcome::Nothing),
+            ]);
+        }
+        check_rows_after(control_grab(ToolbarControl::Color), open_pill, layer_ui::BubbleKind::Color, &rows);
     }
 
     #[test]

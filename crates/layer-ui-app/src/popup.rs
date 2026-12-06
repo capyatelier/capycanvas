@@ -122,7 +122,13 @@ pub(crate) fn open_context_menu(
 pub(crate) fn tool_menu(
     snap: &UiSnapshot, anchor: layer_ui::DrawerAnchor, widget: ctk_scene::Rect, opener: (MountId, Option<accesskit::NodeId>),
 ) -> Option<crate::panels::AppIntent> {
-    target_menu(snap, ContextTarget::ToolVariants { anchor }, widget, Some([widget.x + widget.width * 0.5, widget.max_y()]), opener)
+    button_menu(snap, ContextTarget::ToolVariants { anchor }, widget, opener)
+}
+
+pub(crate) fn button_menu(
+    snap: &UiSnapshot, target: ContextTarget, widget: ctk_scene::Rect, opener: (MountId, Option<accesskit::NodeId>),
+) -> Option<crate::panels::AppIntent> {
+    target_menu(snap, target, widget, Some([widget.x + widget.width * 0.5, widget.max_y()]), opener)
 }
 
 fn target_menu(

@@ -144,6 +144,7 @@ impl ScenePartTables {
             Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabCompact { .. }) =>
                 (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::DocumentTitle))?) }, false),
             Part::Header(HeaderPart::ZenButton) => (C::ZenMode, true),
+            Part::Bubble(BubblePart::PaletteStep { .. } | BubblePart::PaletteMenu { .. }) => return None,
             Part::Bubble(part) => (C::Bubble { id: part.id() }, true),
             Part::Phone(PhonePart::Tool(tile)) => (C::PhoneTile { tile }, true),
             Part::Phone(PhonePart::Bar(_)) => (C::PhoneToolbar, true),

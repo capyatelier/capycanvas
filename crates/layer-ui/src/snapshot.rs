@@ -178,7 +178,7 @@ pub struct UiSnapshot {
     pub bubbles: Arc<[BubblePresentation]>,
     pub bubble_placements: Arc<[BubblePlacement]>,
     pub faded_bubbles: Arc<[u32]>,
-    bubble_menus: Arc<[(u32, crate::ContextMenu)]>,
+    bubble_menus: Arc<[(crate::ContextTarget, crate::ContextMenu)]>,
     pub sdr_rendition: layer_core::color::hdr::SdrRendition,
     pub is_float_document: bool,
     pub display_headroom: f32,
@@ -300,8 +300,8 @@ impl UiSnapshot {
         self.layout.workspace.context_menu(target, scope, |target| match target {
             T::ToolVariants { anchor } => Some(self.tool_menus.iter().find(|(key, _)| *key == anchor).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
             T::ColorSlot { .. } | T::ColorWheel => Some(self.color_menu_context.map_or_else(unavailable, |context| context.menu(target, &settings.localization))),
-            T::Bubble { id } => Some(self.bubble_menus.iter().find(|(bubble, _)| *bubble == id).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
-            T::BubblePalettes { .. } => Some(unavailable()),
+            T::Bubble { .. } | T::BubblePalettes { .. } =>
+                Some(self.bubble_menus.iter().find(|(menu_target, _)| *menu_target == target).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
             T::WorkspaceRow { row } => Some(self.workspace_manager.as_ref().and_then(|view| view.row_menu(row as usize, &settings.localization)).ok_or_else(String::new)),
             _ => None,
         }).ok()
@@ -766,8 +766,12 @@ impl UiSnapshot {
             if stroke || !self.faded_bubbles.is_empty() { next.faded_bubbles = Arc::from(if stroke { faded } else { Vec::new() }); }
         }
         if (mask & (regions::BUBBLES | regions::LAYOUT | regions::BRUSH | regions::DOCUMENT | regions::SETTINGS)) != 0 && (has_bubbles || !self.bubble_menus.is_empty()) {
-            let menus: Vec<_> = session.state().workspace.layout.bubbles.bubbles.iter()
-                .filter_map(|bubble| session.bubble_menu(bubble.id).ok().map(|menu| (bubble.id, menu))).collect();
+            let pill = |id: u32| next.bubbles.iter().any(|b| b.view.id == id && b.view.pill.is_some());
+            let menus: Vec<_> = session.state().workspace.layout.bubbles.bubbles.iter().flat_map(|bubble| {
+                let id = bubble.id;
+                [(crate::ContextTarget::Bubble { id }, session.bubble_menu(id).ok()),
+                    (crate::ContextTarget::BubblePalettes { id }, pill(id).then(|| session.bubble_palette_menu(id).ok()).flatten())]
+            }).filter_map(|(target, menu)| Some((target, menu?))).collect();
             if *self.bubble_menus != *menus { next.bubble_menus = menus.into(); }
         }
         next.proof_mode = session.proof_panel_mode();

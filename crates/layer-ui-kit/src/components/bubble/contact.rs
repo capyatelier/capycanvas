@@ -16,10 +16,11 @@ pub trait BubbleBinding: Sized {
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self;
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self>;
     fn resize(id: u32, scale: f32) -> Self;
+    fn palette(id: u32, step: i32) -> Self;
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Contact { Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Pair { spread: f32, pinch: Option<f32> } }
+enum Contact { Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Button(BubblePart), Pair { spread: f32, pinch: Option<f32> } }
 impl Contact {
     fn moves_bubble(self) -> bool { matches!(self, Self::Drag | Self::Pair { .. }) }
     fn pinch(self) -> f32 { if let Self::Pair { pinch: Some(pinch), .. } = self { pinch } else { 1. } }
@@ -33,7 +34,7 @@ fn local(position: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BubbleFeedback { #[default] None, BeginFace(u32), Remove(u32), Grabbing }
+pub enum BubbleFeedback { #[default] None, BeginFace(u32), Remove(u32), Grabbing, Palettes(u32) }
 
 pub struct BubbleDown<'a> {
     pub part: BubblePart,
@@ -182,6 +183,8 @@ impl BubbleInteraction {
             let (contact, update) = if hit.face_contact() {
                 *feedback = BubbleFeedback::BeginFace(id);
                 (Contact::Face(hit), Update::consumed())
+            } else if hit == BubbleHit::Pill {
+                (Contact::Button(part), Update::consumed())
             } else {
                 let local = local(pos, center, scale);
                 if let Some(action) = I::reset(id, hit, local).filter(|_| self.last_adjust_click.record(part, pos, event.now_ns)) {
@@ -237,6 +240,15 @@ impl BubbleInteraction {
             }
             Contact::Drag => Update::intent(I::drag(BubbleGrab::Bubble { id: press.id }, phase, pos, event.viewport)),
             Contact::Rim => Update::intent(I::drag(BubbleGrab::Rim { id: press.id }, phase, pos, event.viewport)),
+            Contact::Button(part) => match (phase, part) {
+                (C::Move, _) => return Update::consumed(),
+                (C::Up, BubblePart::PaletteStep { id, step }) if drag.distance() < PULL_OUT_THRESHOLD => Update::intent(I::palette(id, step)),
+                (C::Up, BubblePart::PaletteMenu { id }) if drag.distance() < PULL_OUT_THRESHOLD => {
+                    *feedback = BubbleFeedback::Palettes(id);
+                    Update::consumed()
+                }
+                _ => Update::consumed(),
+            },
             Contact::Pair { .. } => return Update::consumed(),
         };
         if phase == C::Move { return update; }
