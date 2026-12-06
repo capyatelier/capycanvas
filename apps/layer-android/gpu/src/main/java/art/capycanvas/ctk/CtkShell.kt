@@ -361,6 +361,11 @@ object CtkShell : SurfaceHolder.Callback {
 
     fun configurationChanged() = nativeLocalesChanged()
 
+    fun started() = nativeLifecycle(1)
+    fun resumed() = nativeLifecycle(2)
+    fun paused() = nativeLifecycle(3)
+    fun stopped() = nativeLifecycle(4)
+
     @JvmStatic
     fun chooseFiles(id: Int, save: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
         val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
@@ -451,4 +456,5 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?)
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
+    @JvmStatic private external fun nativeLifecycle(callback: Int)
 }

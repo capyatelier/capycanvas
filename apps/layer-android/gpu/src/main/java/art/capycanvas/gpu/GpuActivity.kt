@@ -14,6 +14,26 @@ class GpuActivity : Activity() {
         if (savedInstanceState == null) CtkShell.openIntent(this, intent)
     }
 
+    override fun onStart() {
+        super.onStart()
+        CtkShell.started()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        CtkShell.resumed()
+    }
+
+    override fun onPause() {
+        CtkShell.paused()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        CtkShell.stopped()
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

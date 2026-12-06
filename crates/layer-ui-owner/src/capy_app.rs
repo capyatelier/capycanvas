@@ -4,7 +4,7 @@ use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
-use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::lifecycle::PlatformEvent;
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
@@ -1107,8 +1107,8 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
             AppEvent::Platform(event) => {
-                if let PlatformEvent::Lifecycle(lifecycle) = event {
-                    self.chrome.owner.send(OwnerMsg::WindowHidden(matches!(lifecycle, Lifecycle::Hidden | Lifecycle::Suspended)));
+                if let PlatformEvent::Lifecycle(state) = event {
+                    self.chrome.owner.send(OwnerMsg::Lifecycle(state));
                 }
                 NotifyOutcome::default()
             }
@@ -2122,12 +2122,13 @@ mod tests {
     }
 
     #[test]
-    fn act16_every_lifecycle_change_tells_the_owner_whether_the_window_is_hidden() {
+    fn every_window_lifecycle_change_reaches_the_owner() {
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
-        for (lifecycle, hidden) in [(Lifecycle::Inactive, false), (Lifecycle::Hidden, true), (Lifecycle::Suspended, true), (Lifecycle::Active, false)] {
+        use ctk_runtime::lifecycle::Lifecycle;
+        for lifecycle in [Lifecycle::Inactive, Lifecycle::Hidden, Lifecycle::Suspended, Lifecycle::Active] {
             app.notify(AppEvent::Platform(PlatformEvent::Lifecycle(lifecycle)));
-            assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::WindowHidden(sent)) if sent == hidden), "{lifecycle:?}");
+            assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::Lifecycle(sent)) if sent == lifecycle), "{lifecycle:?}");
         }
     }
 

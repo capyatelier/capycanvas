@@ -380,6 +380,7 @@ impl ShellState {
                     self.route_input(RouterInput::Drop(input));
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
+                ShellEvent::Lifecycle(state) => ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx),
             }
         }
     }

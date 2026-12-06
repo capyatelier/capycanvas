@@ -19,6 +19,7 @@ use crate::capy_app::{
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
 use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSource};
 use crate::filter_previews::FilterPreviewUpload;
+use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::JobLane;
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
@@ -447,6 +448,11 @@ pub fn start_owner_loop(
     }))
 }
 
+fn background_change(backgrounded: bool, state: Lifecycle) -> Option<bool> {
+    let background = !state.presents();
+    (background != backgrounded).then_some(background)
+}
+
 struct OwnerExit {
     gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
@@ -644,6 +650,7 @@ struct OwnerRuntime {
     signals: Arc<OwnerSignals>,
     close_state: WindowCloseState,
     window_close_queued: bool,
+    backgrounded: bool,
     queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
@@ -2136,38 +2143,12 @@ impl OwnerRuntime {
         let now = wall_now_ms();
         if discard {
             self.close_state = WindowCloseState::AwaitingWorkspaceClose;
-            if self.workspaces.is_some() {
-                let (input_change, tick_change) = {
-                    let controller = self.workspaces.as_mut().unwrap();
-                    let input_change = controller
-                        .input(&mut self.session, WorkspaceInput::DiscardClose, now)
-                        .ok();
-                    let tick_change = controller.tick(&mut self.session, now);
-                    (input_change, tick_change)
-                };
-                if let Some(change) = input_change {
-                    self.apply_workspace_change(change);
-                }
-                self.apply_workspace_change(tick_change);
-            }
+            self.workspace_input(WorkspaceInput::DiscardClose, now);
             self.advance_window_close();
         } else {
             self.session.reset_document_close();
             self.close_state = WindowCloseState::Open;
-            if self.workspaces.is_some() {
-                let (input_change, tick_change) = {
-                    let controller = self.workspaces.as_mut().unwrap();
-                    let input_change = controller
-                        .input(&mut self.session, WorkspaceInput::Resume, now)
-                        .ok();
-                    let tick_change = controller.tick(&mut self.session, now);
-                    (input_change, tick_change)
-                };
-                if let Some(change) = input_change {
-                    self.apply_workspace_change(change);
-                }
-                self.apply_workspace_change(tick_change);
-            }
+            self.workspace_input(WorkspaceInput::Resume, now);
             let reset = UiChange {
                 revision: self.session.state().revision,
                 regions: layer_ui::regions::DOCUMENT | layer_ui::regions::COMMANDS,
@@ -2212,31 +2193,37 @@ impl OwnerRuntime {
     }
 
     fn close_after_capture(&mut self) {
-        if self.workspaces.is_none() {
+        let Some(controller) = self.workspaces.as_ref() else {
             self.finish_window_close();
             return;
-        }
-        let now = wall_now_ms();
-        let (input_change, tick_change) = {
-            let controller = self.workspaces.as_mut().unwrap();
-            if !controller.view.closed && !controller.view.closing {
-                let input_change = controller
-                    .input(&mut self.session, WorkspaceInput::Close, now)
-                    .ok();
-                let tick_change = controller.tick(&mut self.session, now);
-                (input_change, Some(tick_change))
-            } else {
-                (None, None)
-            }
         };
-        if let Some(change) = input_change {
-            self.apply_workspace_change(change);
-        }
-        if let Some(change) = tick_change {
-            self.apply_workspace_change(change);
+        if !controller.view.closed && !controller.view.closing {
+            self.workspace_input(WorkspaceInput::Close, wall_now_ms());
         }
         self.close_state = WindowCloseState::AwaitingWorkspaceClose;
         self.advance_window_close();
+    }
+
+    fn workspace_input(&mut self, input: WorkspaceInput, now: u64) {
+        let Some(controller) = self.workspaces.as_mut() else { return };
+        let input_change = controller.input(&mut self.session, input, now).ok();
+        let tick_change = controller.tick(&mut self.session, now);
+        if let Some(change) = input_change {
+            self.apply_workspace_change(change);
+        }
+        self.apply_workspace_change(tick_change);
+    }
+
+    fn lifecycle(&mut self, state: Lifecycle) {
+        self.session.renderer_mut().set_hidden(!state.presents());
+        self.needs_present |= state.presents();
+        let Some(background) = background_change(self.backgrounded, state) else { return };
+        self.backgrounded = background;
+        if self.close_state != WindowCloseState::Open { return; }
+        if background {
+            self.checkpoint_recovery_soon();
+        }
+        self.workspace_input(if background { WorkspaceInput::Suspend } else { WorkspaceInput::Resume }, wall_now_ms());
     }
 
     fn finish_window_close(&mut self) {
@@ -2983,6 +2970,7 @@ impl OwnerRuntime {
             signals,
             close_state: WindowCloseState::Open,
             window_close_queued: false,
+            backgrounded: false,
             queued_opens: std::collections::VecDeque::new(),
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
@@ -3611,10 +3599,7 @@ impl OwnerLoopState {
                 let result = self.rt.recording.delivered(result);
                 self.rt.publish_recording(result);
             }
-            OwnerMsg::WindowHidden(hidden) => {
-                self.rt.session.renderer_mut().set_hidden(hidden);
-                self.rt.needs_present |= !hidden;
-            }
+            OwnerMsg::Lifecycle(state) => self.rt.lifecycle(state),
             OwnerMsg::RestartCanvas => {
                 if let Err(err) = self.rt.restart_canvas() {
                     self.rt.surface_host_error(err);
@@ -5338,6 +5323,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mob_2_only_a_move_between_foreground_and_background_suspends_or_resumes_the_workspace() {
+        use ctk_runtime::lifecycle::Lifecycle::{Active, Hidden, Inactive, Suspended};
+        let moves = [(false, Inactive), (false, Hidden), (true, Suspended), (true, Inactive), (true, Active), (false, Suspended)];
+        assert_eq!(moves.map(|(backgrounded, state)| super::background_change(backgrounded, state)), [None, Some(true), None, Some(false), Some(false), Some(true)]);
+    }
+
+    #[test]
+    fn mob_2_a_backgrounded_window_checkpoints_its_drawings_and_suspends_its_workspace_until_it_returns() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        let dir = std::env::temp_dir().join(format!("capy-owner-background-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut owner = super::fixture::OwnerFixture::released(Platform::Android, roots);
+        let turn_until = |owner: &mut super::fixture::OwnerFixture, what: &str, done: &dyn Fn(&OwnerRuntime) -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !done(owner.runtime()) {
+                assert!(std::time::Instant::now() < deadline, "{what} never happened");
+                owner.turn();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let recovery_idle = |runtime: &OwnerRuntime| runtime.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due());
+        turn_until(&mut owner, "the workspace and recovery open", &|runtime| !runtime.session.workspace_read_only() && recovery_idle(runtime).is_some());
+        owner.send(OwnerMsg::Lifecycle(Lifecycle::Hidden));
+        owner.deliver();
+        let runtime = owner.runtime();
+        assert!(runtime.session.workspace_read_only(), "a backgrounded window suspends its workspace store");
+        assert!(recovery_idle(runtime).is_none_or(|due| due <= web_time::Instant::now()), "a backgrounded window checkpoints its drawings now");
+        owner.send(OwnerMsg::Lifecycle(Lifecycle::Suspended));
+        owner.send(OwnerMsg::Lifecycle(Lifecycle::Inactive));
+        turn_until(&mut owner, "the workspace resumes in the foreground", &|runtime| !runtime.session.workspace_read_only());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn settings_fixture() -> (std::path::PathBuf, layer_host::StorageRoots, super::fixture::OwnerFixture) {
         let dir = std::env::temp_dir().join(format!("capy-owner-settings-{}", layer_core::PortableId::random()));
         let roots = layer_host::StorageRoots::within(&dir);
@@ -6051,7 +6072,7 @@ mod tests {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         for hidden in [true, false] {
-            owner.send(OwnerMsg::WindowHidden(hidden));
+            owner.send(OwnerMsg::Lifecycle(if hidden { Lifecycle::Hidden } else { Lifecycle::Active }));
             owner.turn();
             assert_eq!(owner.worker.hidden(), hidden);
         }

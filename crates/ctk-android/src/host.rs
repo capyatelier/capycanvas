@@ -66,6 +66,7 @@ pub(crate) enum ShellEvent {
     Ime(ctk_runtime::ime::ImeEdit),
     Key(ctk::KeyEvent),
     Locales,
+    Lifecycle(ctk_runtime::lifecycle::Lifecycle),
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -522,6 +523,15 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
         let (opened, arrived) = &OPENED;
         opened.lock().unwrap().extend(files);
         arrived.notify_all();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLifecycle(_: JNIEnv, _: JClass, callback: jint) {
+    crate::jni_entry((), || {
+        if let (Some(host), Some(state)) = (HOST.get(), crate::lifecycle::from_activity(callback)) {
+            host.post(ShellEvent::Lifecycle(state));
+        }
     })
 }
 

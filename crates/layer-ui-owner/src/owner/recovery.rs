@@ -329,6 +329,15 @@ impl OwnerRuntime {
         }
     }
 
+    pub(super) fn checkpoint_recovery_soon(&mut self) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        if recovery.checkpoint_due().is_some() {
+            self.checkpoint_recovery();
+        } else {
+            recovery.next_checkpoint = web_time::Instant::now();
+        }
+    }
+
     pub(super) fn begin_clean_exit(&mut self) -> bool {
         if self.recovery.as_ref().is_none_or(|recovery| recovery.stores.is_none()) { return false; }
         if self.recovery.as_ref().is_some_and(|recovery| recovery.prompt.is_some()) {
