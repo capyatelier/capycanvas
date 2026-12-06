@@ -162,6 +162,15 @@ impl<I: Hash> FormBlock<'_, I> {
 
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
 
+impl<'a, I> Form<'a, I> {
+    pub fn lead_note(&mut self) -> &'a str {
+        match self.blocks.first() {
+            Some(&FormBlock::Note(text)) => { self.blocks.remove(0); text }
+            _ => "",
+        }
+    }
+}
+
 pub struct FormBinding<'b, O, I> {
     pub owner: O,
     pub parent: NodeId,

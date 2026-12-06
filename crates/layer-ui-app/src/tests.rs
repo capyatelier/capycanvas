@@ -12347,6 +12347,11 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::ChangeIntent, T::Activate)));
+    let body = snap.color_change_dialog.as_ref().map(|view| view.body.clone()).expect("colour change view");
+    let tree = host.build_accessibility_tree();
+    let alert = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).map(|(_, node)| node).expect("alert page");
+    assert_eq!(alert.description(), Some(&*body), "the leading note is the alert body");
+    assert!(!tree.nodes.iter().any(|(_, node)| node.role() == Role::Label && node.label() == Some(&*body)), "and is not repeated in the form");
 
     let at = node_center(&mut host, dialog_node(D::Space, T::Activate));
     let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);

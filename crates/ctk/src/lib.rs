@@ -74,7 +74,7 @@ pub use motion::{
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
-    AlertContent, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
+    AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
     PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, InlineMenu, PageReveal, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,

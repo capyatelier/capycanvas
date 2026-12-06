@@ -32,6 +32,7 @@ use layer_ui::{
 
 pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
 const ALERT_RADIUS: f32 = 18.0;
+const BODY_LINE_SCALE: f32 = 1.4;
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 
 pub const CAPY_ICONS: IconNames = IconNames {
@@ -428,6 +429,7 @@ pub struct FormMetrics {
     pub sheet_gap: f32,
     pub response_height: f32,
     pub response_radius_pad: [f32; 2],
+    pub alert_spacing: [ctk::AlertSpacing; 2],
     pub swatch_size: [f32; 2],
     pub swatch_gap: f32,
     pub swatch_ring_opacity: f32,
@@ -471,6 +473,10 @@ impl FormMetrics {
         sheet_gap: 12.0,
         response_height: 44.0,
         response_radius_pad: [12.0, 20.0],
+        alert_spacing: [
+            ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },
+            ctk::AlertSpacing { inset: 18.0, top: 24.0, heading_body: 6.0, before_child: [18.0, 14.0], before_responses: 18.0 },
+        ],
         swatch_size: [28.0, 32.0],
         swatch_gap: 10.0,
         swatch_ring_opacity: 0.15,
@@ -1512,7 +1518,10 @@ impl DialogCatalog for CapyTheme {
         s.radius = if class == CapyDialog::Alert { ALERT_RADIUS } else { self.metrics.form.dialog_radius };
         if class == CapyDialog::Alert {
             s.response_height = self.metrics.form.response_height;
-            s.gap = self.metrics.form.sheet_gap;
+            let t = &self.metrics.typography;
+            s.heading = t.header;
+            s.body = TypeStyle { line_height: t.body.size * BODY_LINE_SCALE, ..t.body };
+            s.body_color = s.heading_color;
         }
         s.shape = ShapeKind::Circle;
         s.shadows = [

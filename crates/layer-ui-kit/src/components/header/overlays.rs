@@ -4,7 +4,7 @@ use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
-use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
+use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart, FormStyle};
 use crate::components::progress::Progress;
@@ -401,7 +401,9 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_, I, K>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
-    for (layer, page) in view.pages.iter().enumerate() { paint_page(out, &mut controls, page, a11y::page_dialog_node(layer), &view, theme); }
+    let mut view = view;
+    let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
+    for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, theme); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
     if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
@@ -442,18 +444,27 @@ fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f3
     DialogFrame { area, width: area.width, align: DialogAlign::Fill, inset, gap }
 }
 
+fn alert_frame<I, K>(page: &PageDialog<'_, I, K>) -> Option<bool> {
+    match (page.intent.role, page.intent.frame, page.presentation) {
+        (layer_ui::DialogRole::CanvasPanel, _, _) => Some(false),
+        (_, layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) => Some(prefer_wide),
+        _ => None,
+    }
+}
+
+fn alert_spacing(theme: &CapyTheme, viewport: [f32; 2]) -> AlertSpacing {
+    theme.metrics.form.alert_spacing[usize::from(layer_ui::alert_dialog_short(viewport[1]))]
+}
+
 fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
+    page: &PageDialog<'p, I, K>, body: &'p str, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
 ) {
     let motion = view.motion(dialog, page.presentation);
     let (viewport, motion) = (view.viewport, DialogMotion { sheet: motion.sheet || page.intent.role == layer_ui::DialogRole::CanvasPanel, ..motion });
     let surface = PageSurface { dialog, viewport, motion };
-    if page.intent.role == layer_ui::DialogRole::CanvasPanel {
-        return paint_alert_page(out, controls, page, surface, theme, false);
-    }
-    if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.intent.frame, page.presentation) {
-        return paint_alert_page(out, controls, page, surface, theme, prefer_wide);
+    if let Some(prefer_wide) = alert_frame(page) {
+        return paint_alert_page(out, controls, page, body, surface, theme, prefer_wide);
     }
     let frame = page_frame(page.presentation, viewport, page.natural, 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
@@ -517,7 +528,7 @@ fn alert_response(class: CapyButton) -> CapyButton {
 
 fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, PageSurface { dialog, viewport, motion }: PageSurface, theme: &CapyTheme, prefer_wide: bool,
+    page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, theme: &CapyTheme, prefer_wide: bool,
 ) {
     let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Alert };
@@ -527,28 +538,30 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         DialogResponse { label: button.label, class: alert_response(button.class), node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
     }).collect();
     let owner = controls.owner;
-    let mut content = AlertContent { heading: page.title, body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog, owner };
+    let spacing = alert_spacing(theme, viewport);
+    let mut content = AlertContent { heading: page.title, body, responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, spacing, dialog, owner };
     let widths = content.widths(out, theme, &style);
-    let padding = layer_ui::alert_dialog_padding(viewport[1]);
+    let padding = spacing.inset * 2.0;
     let metrics = AlertMetrics {
         minimum: widths.responses.iter().copied().fold(0.0, f32::max) + padding,
-        natural: widths.heading.max(page.form.natural_width(out, theme, page.style)) + padding,
+        natural: widths.heading.max(widths.body).max(page.form.natural_width(out, theme, page.style)) + padding,
         heading: widths.heading + padding,
         responses: widths.responses,
     };
     let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / UI_FONT_PX, prefer_wide);
     content.stacked = alert.stacked;
+    let child = !page.form.blocks.is_empty();
     let heights = |width: f32| {
-        let [heading, _, footer] = content.heights(out, &style, width);
-        [heading, page.form.height(out, theme, width, page.style), footer]
+        let [message, _, footer] = content.heights(out, &style, width, child);
+        [message, page.form.height(out, theme, width, page.style), footer]
     };
     let presentation = if sheet { page.presentation } else { DialogPresentation::Floating };
-    let mut frame = presented_frame(presentation, viewport, alert.width, padding * 0.5, style.gap, heights);
+    let mut frame = presented_frame(presentation, viewport, alert.width, spacing.inset, 0.0, heights);
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
     let initial = responses.last().map_or(dialog, |response| response.node);
     DialogSurface {
-        class, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: "",
+        class, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: body,
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
@@ -758,11 +771,11 @@ fn paint_progress<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         DialogResponse { label, class: alert_response(CapyButton::Standard), node: part.node().expect("cancel has a node"), hit: controls.hit(part), enabled: true }
     }).collect();
     let owner = controls.owner;
-    let content = AlertContent { heading: "", body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog: a11y::PROGRESS_DIALOG_NODE_ID, owner };
-    let padding = layer_ui::alert_dialog_padding(viewport[1]);
+    let spacing = alert_spacing(theme, viewport);
+    let content = AlertContent { heading: "", body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, spacing, dialog: a11y::PROGRESS_DIALOG_NODE_ID, owner };
     let bar = Progress::height(theme, out.tone);
-    let heights = [0.0, bar, content.heights(out, &style, 0.0)[2]];
-    let frame = presented_frame(view.presentation, viewport, layer_ui::floating_dialog_width(viewport[0], 360.0), padding * 0.5, style.gap, |_| heights);
+    let heights = [0.0, bar, content.heights(out, &style, 0.0, true)[2]];
+    let frame = presented_frame(view.presentation, viewport, layer_ui::floating_dialog_width(viewport[0], 360.0), spacing.inset, 0.0, |_| heights);
     DialogSurface {
         class: CapyDialog::Alert, viewport, layout: frame.layout(heights), role: Role::AlertDialog, author: "progress-dialog",
         label: &dialog.progress.title, description: "", parent: a11y::ROOT_NODE_ID, dialog: a11y::PROGRESS_DIALOG_NODE_ID,
@@ -808,9 +821,10 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     let viewport = view.viewport;
     let style = theme.dialog_style(CapyDialog::Alert, out.tone, Interaction::NONE);
     let owner = controls.owner;
-    let mut content = AlertContent { heading, body, responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog, owner };
+    let spacing = alert_spacing(theme, viewport);
+    let mut content = AlertContent { heading, body, responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, spacing, dialog, owner };
     let widths = content.widths(out, theme, &style);
-    let padding = layer_ui::alert_dialog_padding(viewport[1]);
+    let padding = spacing.inset * 2.0;
     let metrics = AlertMetrics {
         minimum: widths.responses.iter().copied().fold(0.0, f32::max) + padding,
         natural: widths.heading.max(widths.body) + padding,
@@ -819,9 +833,9 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     };
     let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / UI_FONT_PX, false);
     content.stacked = alert.stacked;
-    let frame = presented_frame(view.presentation, viewport, alert.width, padding * 0.5, style.gap,
-        |width| content.heights(out, &style, width));
-    let layout = frame.layout(content.heights(out, &style, frame.content_width()));
+    let frame = presented_frame(view.presentation, viewport, alert.width, spacing.inset, 0.0,
+        |width| content.heights(out, &style, width, false));
+    let layout = frame.layout(content.heights(out, &style, frame.content_width(), false));
     DialogSurface {
         class: CapyDialog::Alert, viewport, layout, role: Role::AlertDialog, author: "", label: heading, description: body,
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: responses[prompt.default_response()].node, modal: true,

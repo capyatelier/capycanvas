@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::hash::Hash;
 
 use accesskit::{NodeId, Role};
-use ctk_scene::{Color, Radii, Rect, TextAlign, TransformId};
+use ctk_scene::{Radii, Rect, TextAlign, TransformId};
 
 use crate::a11y::{
     action_button, ak_rect, container_node, labeled_button, labeled_node, set_click_enabled,
@@ -210,12 +210,22 @@ pub struct AlertWidths {
     pub responses: Vec<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AlertSpacing {
+    pub inset: f32,
+    pub top: f32,
+    pub heading_body: f32,
+    pub before_child: [f32; 2],
+    pub before_responses: f32,
+}
+
 pub struct AlertContent<'a, B, O> {
     pub heading: &'a str,
     pub body: &'a str,
     pub responses: &'a [DialogResponse<'a, B>],
     pub gap: f32,
     pub stacked: bool,
+    pub spacing: AlertSpacing,
     pub dialog: NodeId,
     pub owner: O,
 }
@@ -233,31 +243,48 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
         }
     }
 
-    pub fn heights<T>(&self, ctx: &PaintCtx<'_, T, O>, style: &DialogStyle, width: f32) -> [f32; 3] {
+    fn message(&self, ctx: &PaintCtx<'_, impl Sized, O>, style: &DialogStyle, width: f32) -> [f32; 2] {
         let wrapped = |text: &str, style: TypeStyle| if text.is_empty() { 0.0 } else {
             ctx.measure_text(text, style, Some(width)).height.max(style.line_height)
         };
+        [wrapped(self.heading, style.heading), wrapped(self.body, style.body)]
+    }
+
+    pub fn heights<T>(&self, ctx: &PaintCtx<'_, T, O>, style: &DialogStyle, width: f32, child: bool) -> [f32; 3] {
+        let s = &self.spacing;
+        let [heading, body] = self.message(ctx, style, width);
         let rows = if self.stacked { self.responses.len() } else { self.responses.len().min(1) } as f32;
-        let footer = rows * style.response_height + (rows - 1.0).max(0.0) * self.gap;
-        [wrapped(self.heading, style.heading), wrapped(self.body, style.body), footer]
+        let footer = if rows > 0.0 { s.before_responses + rows * style.response_height + (rows - 1.0).max(0.0) * self.gap } else { 0.0 };
+        let shown = heading > 0.0 || body > 0.0;
+        let message = if shown { (s.top - s.inset).max(0.0) + heading } else { 0.0 }
+            + if body > 0.0 { s.heading_body + body } else { 0.0 }
+            + if child && shown { s.before_child[usize::from(body > 0.0)] } else { 0.0 };
+        [message, 0.0, footer]
     }
 
     pub fn paint<Th: ButtonCatalog<Class = B>>(
         &self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, slot: DialogSlot, rect: Rect,
     ) {
-        let text = |ctx: &mut PaintCtx<'_, LocalHit, O>, text: &str, style: TypeStyle, color: Color| {
-            ctx.declare(rect).text(text, style, color, TextAlign::Center).max_lines(None).finish();
-        };
+        let s = &self.spacing;
         match slot {
-            DialogSlot::Header => text(ctx, self.heading, style.heading, style.heading_color),
-            DialogSlot::Body => text(ctx, self.body, style.body, style.body_color),
+            DialogSlot::Header => {
+                let [heading, body] = self.message(ctx, style, rect.width);
+                let top = rect.y + (s.top - s.inset).max(0.0);
+                ctx.declare(Rect::new(rect.x, top, rect.width, heading)).text(self.heading, style.heading, style.heading_color, TextAlign::Center).max_lines(None).finish();
+                if body > 0.0 {
+                    ctx.declare(Rect::new(rect.x, top + heading + s.heading_body, rect.width, body)).text(self.body, style.body, style.body_color, TextAlign::Center).max_lines(None).finish();
+                }
+            }
+            DialogSlot::Body => {}
             DialogSlot::Footer => {
+                let rect = Rect::new(rect.x, rect.y + s.before_responses, rect.width, (rect.height - s.before_responses).max(0.0));
                 let count = self.responses.len().max(1) as f32;
                 let width = (rect.width - self.gap * (count - 1.0)) / count;
                 for (index, response) in self.responses.iter().enumerate() {
                     let step = index as f32;
                     let button = if self.stacked {
-                        Rect::new(rect.x, rect.y + step * (style.response_height + self.gap), rect.width, style.response_height)
+                        let row = (self.responses.len() - 1 - index) as f32;
+                        Rect::new(rect.x, rect.y + row * (style.response_height + self.gap), rect.width, style.response_height)
                     } else {
                         Rect::new(rect.x + step * (width + self.gap), rect.y, width, style.response_height)
                     };
@@ -644,13 +671,19 @@ mod tests {
             DialogResponse { label: "Cancel", class: DefaultButtonClass::Standard, hit: hit(3), node: NodeId(11), enabled: true },
             DialogResponse { label: "Save", class: DefaultButtonClass::Accent, hit: hit(4), node: NodeId(12), enabled: true },
         ];
-        let alert = AlertContent { heading: "Save?", body: "Unsaved changes", responses: &responses, gap: 12.0, stacked: true, dialog: NodeId(10), owner: 7 };
-        let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Center, inset: 24.0, gap: 12.0 };
+        let spacing = AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 };
+        let alert = AlertContent { heading: "Save?", body: "Unsaved changes", responses: &responses, gap: 12.0, stacked: true, spacing, dialog: NodeId(10), owner: 7 };
+        let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Center, inset: 24.0, gap: 0.0 };
         let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
         let mut ctx = PaintCtx::from_builder(&mut out);
         let style = theme.dialog_style(DefaultDialogClass::Modal, ctx.tone, Interaction::NONE);
-        let layout = frame.layout(alert.heights(&ctx, &style, frame.content_width()));
-        assert_eq!(layout.footer.height, style.response_height * 2.0 + 12.0);
+        let layout = frame.layout(alert.heights(&ctx, &style, frame.content_width(), false));
+        assert_eq!(layout.footer.height, 21.0 + style.response_height * 2.0 + 12.0);
+        let [heading, body] = alert.message(&ctx, &style, frame.content_width());
+        assert_eq!(layout.header.height, 8.0 + heading + 10.0 + body, "the message area starts 32 px below the card and keeps 10 px under the heading");
+        let [message, _, _] = alert.heights(&ctx, &style, frame.content_width(), true);
+        assert_eq!(message, layout.header.height + 18.0, "a child sits 18 px below a body");
+        assert_eq!(layout.card.max_y() - layout.footer.max_y(), 24.0);
         assert_eq!((layout.card.width, layout.body_overflow), (320.0, 0.0));
         DialogSurface {
             class: DefaultDialogClass::Modal, viewport, layout, role: Role::AlertDialog, author: "", label: "Save?",
@@ -659,6 +692,8 @@ mod tests {
         }.paint(&mut ctx, &theme, |ctx, style, slot, rect| alert.paint(ctx, &theme, style, slot, rect));
         let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();
         assert_eq!(keys, [1, 2, 3, 4]);
+        let top = |key| out.hits.iter().find(|(_, h)| h.part_key == key).map(|(r, _)| r.y).unwrap();
+        assert!(top(4) < top(3), "stacked responses put the last response on top");
         let subtree = out.finish_owned(1, 7);
         let scope = FocusScopeId::modal(NodeId(10));
         assert_eq!(subtree.modal(), Some(ModalFocus { scope, initial: NodeId(12) }));
@@ -670,7 +705,7 @@ mod tests {
         let mut short = frame;
         short.area.height = 200.0;
         let squeezed = short.layout([24.0, 400.0, 34.0]);
-        assert_eq!((squeezed.card.height, squeezed.body.height), (200.0, 70.0));
+        assert_eq!((squeezed.card.height, squeezed.body.height), (200.0, 94.0));
         assert_eq!(squeezed.body_overflow, 400.0 - squeezed.body.height);
 
         let mut search_field = TextField::new(TextFieldKind::Search);
