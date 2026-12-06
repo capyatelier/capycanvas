@@ -1,4 +1,5 @@
 use super::fixture::OwnerFixture;
+use layer_ui::CommandId;
 
 fn held(keysym: u32, utf8: &str) -> OwnerFixture {
     let mut owner = OwnerFixture::new([1200, 800]);
@@ -15,4 +16,13 @@ fn k2_a_held_space_pans_until_its_real_release() {
     owner.key(0x20, " ", false);
     owner.turn();
     assert_eq!(owner.session().navigation_mode(), None);
+}
+
+#[test]
+fn k3_holding_alt_samples_colour_until_alt_is_released() {
+    let mut owner = held(0xffe9, "");
+    assert!(owner.session().command(CommandId::Eyedropper).selected, "Alt holds the eyedropper");
+    owner.key(0xffe9, "", false);
+    owner.turn();
+    assert!(!owner.session().command(CommandId::Eyedropper).selected);
 }

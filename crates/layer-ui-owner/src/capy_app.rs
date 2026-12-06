@@ -518,10 +518,21 @@ pub(crate) fn key_press_to_ui_input(
     pressed: bool,
     modifiers: layer_ui::Modifiers,
 ) -> Option<layer_ui::UiInput> {
-    if (0xffe1..=0xffee).contains(&key.keysym) {
-        return None;
-    }
     let (name, latin) = match key.keysym {
+        0xffe1 => ("shift_l".to_owned(), None),
+        0xffe2 => ("shift_r".to_owned(), None),
+        0xffe3 => ("control_l".to_owned(), None),
+        0xffe4 => ("control_r".to_owned(), None),
+        0xffe5 => ("caps_lock".to_owned(), None),
+        0xffe6 => ("shift_lock".to_owned(), None),
+        0xffe7 => ("meta_l".to_owned(), None),
+        0xffe8 => ("meta_r".to_owned(), None),
+        0xffe9 => ("alt_l".to_owned(), None),
+        0xffea => ("alt_r".to_owned(), None),
+        0xffeb => ("super_l".to_owned(), None),
+        0xffec => ("super_r".to_owned(), None),
+        0xffed => ("hyper_l".to_owned(), None),
+        0xffee => ("hyper_r".to_owned(), None),
         0xff08 => ("backspace".to_owned(), None),
         0xff09 | 0xfe20 => ("tab".to_owned(), None),
         0xff0d | 0xff8d => ("enter".to_owned(), None),
@@ -1487,7 +1498,7 @@ mod tests {
     }
 
     #[test]
-    fn key_press_maps_windows_shortcuts_and_skips_lone_modifiers() {
+    fn key_press_maps_windows_shortcuts_and_names_lone_modifiers() {
         let ctrl = ctk::KeyModifiers {
             ctrl: true,
             ..Default::default()
@@ -1547,7 +1558,8 @@ mod tests {
                 ..Default::default()
             },
         };
-        assert!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()).is_none());
+        assert!(matches!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()),
+            Some(layer_ui::UiInput::Key { key, .. }) if key == "shift_l"));
     }
 
     #[test]
