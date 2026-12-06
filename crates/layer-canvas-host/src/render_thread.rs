@@ -3305,7 +3305,13 @@ impl Worker {
         self.config.desired_maximum_frame_latency = if shared { 1 } else { self.platform.frames_in_flight as u32 };
         let swap_chain_addresses = match &mut self.surface {
             WorkerSurface::Surface(surface) => {
-                surface.configure(self.renderer.device(), &self.config);
+                let turns = layer_render_wgpu::native_quarter_turns(surface, self.renderer.adapter()).unwrap_or(0);
+                let mut native = self.config.clone();
+                if turns % 2 == 1 {
+                    std::mem::swap(&mut native.width, &mut native.height);
+                }
+                surface.configure(self.renderer.device(), &native);
+                self.presenter.set_surface_rotation(turns);
                 self.child.on_surface_configured();
                 (self.platform.swap_chain_addresses)(surface)
             }

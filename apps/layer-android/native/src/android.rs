@@ -119,11 +119,7 @@ impl Surface {
         gpu.on_gpu_done(move || { complete.store(true, Ordering::Release); wake(); });
     }
     fn configure(&mut self, gpu: &WgpuRasterizer, extent: [u32; 2]) -> Result<(), String> {
-        self.quarter_turns = match (unsafe { self.surface.as_hal::<wgpu::hal::api::Vulkan>() },
-            unsafe { gpu.adapter().as_hal::<wgpu::hal::api::Vulkan>() }) {
-            (Some(surface), Some(adapter)) => surface.pre_rotate(&adapter).map_err(error)?,
-            _ => 0,
-        };
+        self.quarter_turns = layer_render_wgpu::native_quarter_turns(&self.surface, gpu.adapter())?;
         self.logical_extent = extent;
         let [width, height] = if self.quarter_turns.is_multiple_of(2) { extent } else { [extent[1], extent[0]] };
         self.config.width = width;

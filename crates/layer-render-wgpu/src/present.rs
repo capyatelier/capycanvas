@@ -82,6 +82,19 @@ impl OverviewPlacement {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+pub fn native_quarter_turns(surface: &wgpu::Surface<'_>, adapter: &wgpu::Adapter) -> Result<u32, String> {
+    match unsafe { (surface.as_hal::<wgpu::hal::api::Vulkan>(), adapter.as_hal::<wgpu::hal::api::Vulkan>()) } {
+        (Some(surface), Some(adapter)) => surface.pre_rotate(&adapter).map_err(|error| error.to_string()),
+        _ => Ok(0),
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+pub fn native_quarter_turns(_surface: &wgpu::Surface<'_>, _adapter: &wgpu::Adapter) -> Result<u32, String> {
+    Ok(0)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TargetRetention {
     #[default]
