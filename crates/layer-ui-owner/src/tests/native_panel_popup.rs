@@ -35,7 +35,7 @@ fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismiss
         serial, ack: Box::new(Ack), logical_size: spec.logical_size, scale: 1., opened_input_ns: spec.opened_input_ns,
     };
     let present = |tracker: &mut PopupSlotTracker, spec: &ctk::PopupSurfaceSpec, scene: &Arc<SceneTransaction>| {
-        let rendered = tracker.prepare_render().unwrap_or_else(|| panic!(
+        let rendered = tracker.prepare_render(true).unwrap_or_else(|| panic!(
             "active {} could not render: configured {}, scene {}, closed {}",
             spec.id, tracker.configured_gen(), tracker.scene_gen(), tracker.closed_gen()
         ));
@@ -62,7 +62,7 @@ fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismiss
     tracker.on_close(first.id);
     tracker.on_scene(menu.id, menu_scene.clone(), menu.opened_input_ns);
     tracker.on_configure(first.id, configure(&first, 2));
-    assert!(tracker.prepare_render().is_none());
+    assert!(tracker.prepare_render(true).is_none());
     tracker.on_configure(menu.id, configure(&menu, 3));
     tracker.on_scene(first.id, first_scene.clone(), first.opened_input_ns);
     present(&mut tracker, &menu, &menu_scene);
@@ -79,7 +79,7 @@ fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismiss
     tracker.on_configure(last.id, configure(&last, 4));
     tracker.on_close(menu.id);
     tracker.on_scene(menu.id, menu_scene, menu.opened_input_ns);
-    assert!(tracker.prepare_render().is_none());
+    assert!(tracker.prepare_render(true).is_none());
     tracker.on_scene(last.id, last_scene.clone(), last.opened_input_ns);
     tracker.on_configure(first.id, configure(&first, 5));
     present(&mut tracker, &last, &last_scene);

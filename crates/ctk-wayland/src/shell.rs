@@ -4556,7 +4556,7 @@ mod tests {
             slots.on_popup_configure(tag1, 200, 140);
             slots.on_surface_configure(tag1, 10, Box::new(NoopAck), 1.0, &comp_tx);
             drain_into_tracker(&comp_rx, &mut tracker);
-            let frame1 = tracker.prepare_render().expect("initial gen 7 renders");
+            let frame1 = tracker.prepare_render(true).expect("initial gen 7 renders");
             assert_eq!(frame1.generation, 7);
             assert_eq!(frame1.logical_size(), [200, 140]);
             assert_eq!(frame1.physical_size(), [200, 140]);
@@ -4606,7 +4606,7 @@ mod tests {
             drain_into_tracker(&comp_rx, &mut tracker);
 
             assert_eq!(tracker.closed_gen(), 0, "same-generation relayout must never retire generation 7");
-            let frame2 = tracker.prepare_render().expect("relayout gen 7 replacement scene must render");
+            let frame2 = tracker.prepare_render(true).expect("relayout gen 7 replacement scene must render");
             assert_eq!(frame2.generation, 7);
             assert_eq!(frame2.logical_size(), [220, 160]);
             assert_eq!(frame2.physical_size(), [440, 320]);

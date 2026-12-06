@@ -74,6 +74,9 @@ pub trait CompositorPlatform: Send + 'static {
         instance: &wgpu::Instance,
         slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String>;
+    fn crops_swapchain(&self) -> bool {
+        true
+    }
     fn set_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
     fn finish_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
     fn flush_before_main_present(&self) { self.flush(); }

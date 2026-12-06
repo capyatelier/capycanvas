@@ -357,7 +357,7 @@ impl PopupSlotTracker {
             && self.scene.is_some()
     }
 
-    pub fn prepare_render(&mut self) -> Option<PreparedPopupRender> {
+    pub fn prepare_render(&mut self, crops_swapchain: bool) -> Option<PreparedPopupRender> {
         if !self.ready_to_render() {
             return None;
         }
@@ -369,7 +369,7 @@ impl PopupSlotTracker {
             self.opened_input_ns = self.opened_input_ns.max(cfg.opened_input_ns);
         }
         let extent = BucketedExtent::from_size(SurfaceSize::Logical(self.active_logical), self.active_scale)
-            .sticky(self.current_extent, false);
+            .fitted(crops_swapchain, self.current_extent, false);
         let needs_reconfig = extent.needs_reconfigure(self.current_extent);
         Some(PreparedPopupRender {
             generation: self.configured_gen,
@@ -516,7 +516,7 @@ impl PooledPopupState {
         platform: &dyn CompositorPlatform,
         shared: &SharedState<S>,
     ) {
-        let Some(prepared) = self.tracker.prepare_render() else {
+        let Some(prepared) = self.tracker.prepare_render(platform.crops_swapchain()) else {
             return;
         };
         let extent = prepared.extent;
@@ -819,7 +819,7 @@ fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat 
 }
 
 fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
-    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied]
+    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied, wgpu::CompositeAlphaMode::Inherit]
         .into_iter()
         .find(|mode| caps.alpha_modes.contains(mode))
         .unwrap_or(caps.alpha_modes[0])
@@ -1180,7 +1180,7 @@ fn run_compositor<App: CtkApp>(
         if configure.pending.is_some() { dirty_input_ns = dirty_input_ns.max(cfg.input_ns); }
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
-            .sticky(current_extent, !is_resizing && configure_serial == Some(0));
+            .fitted(platform.crops_swapchain(), current_extent, !is_resizing && configure_serial == Some(0));
         let needs_reconfig = extent.needs_reconfigure(current_extent);
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1545,10 +1545,11 @@ mod tests {
 
     #[test]
     fn chrome_stays_translucent_where_the_backend_only_offers_post_multiplied_alpha() {
-        use wgpu::CompositeAlphaMode::{Opaque, PostMultiplied, PreMultiplied};
+        use wgpu::CompositeAlphaMode::{Inherit, Opaque, PostMultiplied, PreMultiplied};
         let caps = |modes: &[wgpu::CompositeAlphaMode]| wgpu::SurfaceCapabilities { alpha_modes: modes.to_vec(), ..Default::default() };
         assert_eq!(super::pick_alpha_mode(&caps(&[Opaque, PreMultiplied, PostMultiplied])), PreMultiplied);
         assert_eq!(super::pick_alpha_mode(&caps(&[Opaque, PostMultiplied])), PostMultiplied);
+        assert_eq!(super::pick_alpha_mode(&caps(&[Opaque, Inherit])), Inherit);
     }
 
     #[test]
@@ -2042,7 +2043,7 @@ mod tests {
         let mut tracker = PopupSlotTracker::new();
         tracker.on_scene(1, make_scene(180.0, 120.0, 1.0), 10);
         tracker.on_configure(1, make_cfg(1, [180, 120], 1.0, 10));
-        let frame_a = tracker.prepare_render().expect("gen 1 ready");
+        let frame_a = tracker.prepare_render(true).expect("gen 1 ready");
         assert_eq!(frame_a.generation, 1);
         tracker.finish_render(&frame_a);
 
@@ -2056,7 +2057,7 @@ mod tests {
         assert!(tracker.has_scene());
         assert!(tracker.has_pending_configure());
         assert!(tracker.ready_to_render());
-        let frame_b = tracker.prepare_render().expect("gen 2 survives late Close(1)");
+        let frame_b = tracker.prepare_render(true).expect("gen 2 survives late Close(1)");
         assert_eq!(frame_b.generation, 2);
         assert_eq!(frame_b.logical_size(), [220, 160]);
         assert_eq!(frame_b.physical_size(), [440, 320]);
@@ -2066,12 +2067,12 @@ mod tests {
         assert!(tracker.has_extent(), "late Close(1) must not clear gen 2 extent");
         assert!(tracker.has_scene(), "late Close(1) must not clear gen 2 scene");
         tracker.on_scene(2, make_scene(220.0, 160.0, 2.0), 25);
-        assert!(tracker.prepare_render().is_some(), "gen 2 follow-up redraw must still render");
+        assert!(tracker.prepare_render(true).is_some(), "gen 2 follow-up redraw must still render");
 
         let mut scene_first = PopupSlotTracker::new();
         scene_first.on_scene(1, make_scene(180.0, 120.0, 1.0), 10);
         scene_first.on_configure(1, make_cfg(1, [180, 120], 1.0, 10));
-        let f1 = scene_first.prepare_render().unwrap();
+        let f1 = scene_first.prepare_render(true).unwrap();
         scene_first.finish_render(&f1);
 
         scene_first.on_scene(2, make_scene(240.0, 180.0, 1.0), 30);
@@ -2080,7 +2081,7 @@ mod tests {
         assert!(!scene_first.has_extent(), "late Close(1) clears stale gen 1 extent");
         assert!(!scene_first.ready_to_render());
         scene_first.on_configure(2, make_cfg(3, [240, 180], 1.0, 30));
-        let f2 = scene_first.prepare_render().expect("Configure(2) pairs with preserved Scene(2)");
+        let f2 = scene_first.prepare_render(true).expect("Configure(2) pairs with preserved Scene(2)");
         assert_eq!(f2.generation, 2);
         assert_eq!(f2.logical_size(), [240, 180]);
         scene_first.finish_render(&f2);

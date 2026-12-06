@@ -22,6 +22,14 @@ impl BucketedExtent {
         }
     }
 
+    pub(crate) fn fitted(self, crops_swapchain: bool, previous: Option<Self>, allow_shrink: bool) -> Self {
+        if crops_swapchain {
+            self.sticky(previous, allow_shrink)
+        } else {
+            Self { swapchain: self.physical, ..self }
+        }
+    }
+
     pub(crate) fn sticky(self, previous: Option<Self>, allow_shrink: bool) -> Self {
         let Some(prev) = previous else {
             return self;
@@ -132,5 +140,14 @@ mod tests {
         assert!(!smaller.needs_reconfigure(Some(grown)));
         let shrunk_idle = BucketedExtent::from_size(SurfaceSize::Logical([1020, 600]), 1.0).sticky(Some(grown), true);
         assert_eq!(shrunk_idle.swapchain, [1024, 640]);
+    }
+
+    #[test]
+    fn surfaces_without_cropping_size_the_swapchain_to_the_exact_physical_extent() {
+        let start = BucketedExtent::from_size(SurfaceSize::Logical([1100, 760]), 2.0).fitted(false, None, false);
+        assert_eq!(start.swapchain, [2200, 1520]);
+        let smaller = BucketedExtent::from_size(SurfaceSize::Logical([760, 1100]), 2.0).fitted(false, Some(start), false);
+        assert_eq!(smaller.swapchain, [1520, 2200]);
+        assert!(smaller.needs_reconfigure(Some(start)));
     }
 }
