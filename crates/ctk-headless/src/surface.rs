@@ -273,8 +273,8 @@ impl HeadlessPresentationDriver {
         self.inner.popup_presents.load(Ordering::Acquire)
     }
 
-    pub fn pending_main_feedback_count(&self) -> usize {
-        self.inner.pending_main_feedback.lock().unwrap().len()
+    pub fn pending_main_feedback(&self) -> Vec<u64> {
+        self.inner.pending_main_feedback.lock().unwrap().iter().copied().collect()
     }
 
     pub fn main_frame_callback_pending(&self) -> bool {

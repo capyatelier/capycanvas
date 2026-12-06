@@ -833,32 +833,19 @@ fn manual_synthetic_clock_and_driver_stage_timing_journey() {
         }])[0];
         assert!(
             wait_until(Duration::from_secs(10), || {
-                if session
-                    .app()
-                    .unwrap()
-                    .shared
-                    .telemetry
-                    .pending_feedback
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .any(|meta| meta.newest_input_ns >= inject_ns)
-                {
+                let presented = session.input().controller().presentation().pending_main_feedback();
+                let carries_input = session.app().unwrap().shared.telemetry.pending_feedback.lock().unwrap()
+                    .iter().any(|(seq, meta)| meta.newest_input_ns >= inject_ns && presented.contains(seq));
+                if carries_input {
                     return true;
                 }
-                if session
-                    .input()
-                    .controller()
-                    .presentation()
-                    .pending_main_feedback_count()
-                    > 0
-                {
+                if !presented.is_empty() {
                     let t = session.input().controller().tick_vblank();
                     presented_stamps.push(t);
                 }
                 false
             }),
-            "compositor did not queue pending presentation for step {step}"
+            "compositor did not present a frame carrying step {step}"
         );
         let t = session.input().controller().tick_vblank();
         presented_stamps.push(t);
@@ -869,12 +856,12 @@ fn manual_synthetic_clock_and_driver_stage_timing_journey() {
         point: Some([center[0] as f64, center[1] as f64]),
     }]);
     if wait_until(Duration::from_millis(500), || {
-        session
+        !session
             .input()
             .controller()
             .presentation()
-            .pending_main_feedback_count()
-            > 0
+            .pending_main_feedback()
+            .is_empty()
     }) {
         let t = session.input().controller().tick_vblank();
         presented_stamps.push(t);

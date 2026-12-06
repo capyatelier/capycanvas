@@ -107,14 +107,14 @@ mod tests {
         assert!(!before_present.fire_frame_callback && before_present.main_feedback_seqs.is_empty(),
             "a vblank before the present completes nothing it requested");
         assert!(driver.record_present(None, snapshot.clone()).is_none());
-        assert_eq!(driver.pending_main_feedback_count(), 1);
+        assert_eq!(driver.pending_main_feedback().len(), 1);
         assert!(driver.main_frame_callback_pending());
 
         let completion = driver.tick_vblank();
         assert_eq!(completion.presented_ns, 2_016_666_666);
         assert_eq!(completion.main_feedback_seqs, vec![7]);
         assert!(completion.fire_frame_callback);
-        assert_eq!(driver.pending_main_feedback_count(), 0);
+        assert_eq!(driver.pending_main_feedback().len(), 0);
         assert!(!driver.main_frame_callback_pending());
 
         driver.set_mode(PresentationMode::Auto);
