@@ -425,6 +425,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             };
             let height = match block {
                 FormBlock::Heading(_) if m.panel => m.heading.line_height + m.pad,
+                FormBlock::Heading("") => 0.0,
                 FormBlock::Heading(_) => m.f.group_header + m.f.group_header_gap,
                 FormBlock::Note(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
                 FormBlock::Note(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
@@ -488,6 +489,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             let row = rows.as_ref().map(|rows| rows.row(index, area).reveal(ctx));
             match block {
+                FormBlock::Heading("") => {}
                 FormBlock::Heading(text) => {
                     let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
                     let line = Rect::new(area.x, top, area.width, m.heading.line_height);
@@ -1025,7 +1027,8 @@ fn paint_field<O: Copy + Eq + Hash, I>(
     field.place(world);
     TextFieldView { class, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme);
     if ctx.declares_a11y() {
-        ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, entry.invalid));
+        ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip,
+            || field.accessibility("", if entry.name.is_empty() { placeholder } else { entry.name }, input, entry.invalid));
         ctx.a11y_owned_scrolled(Some(node), ctk::a11y::text_run_id(node), binding.owner, input, binding.clip, || field.text_run(input));
     }
     state

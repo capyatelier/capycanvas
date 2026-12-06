@@ -13096,6 +13096,12 @@ impl PrefsDialog {
         node_center(&mut self.host, node);
         self.host.build_accessibility_tree().nodes.into_iter().find(|(id, _)| *id == node).map(|(_, n)| n).expect("mounted node")
     }
+    fn pick_menu(&mut self, index: usize) {
+        let item = self.host.active_menu_popup().expect("choice menu").items.iter().filter(|i| i.is_interactive()).nth(index).expect("menu row").clone();
+        let at = self.host.menu_row_center(item.rect);
+        let out = self.host.popup_pointer_click(at);
+        self.publish(out);
+    }
     fn saved(&self) -> layer_ui::Settings {
         let saved = self.session.state().requests.iter().rev().find_map(|r| match &r.kind {
             layer_ui::HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),
@@ -13103,6 +13109,75 @@ impl PrefsDialog {
         }).expect("a settings save");
         assert_eq!(saved, self.session.state().settings, "the save carries the live settings");
         saved
+    }
+}
+
+fn preference_value(kind: &layer_ui::PreferenceKind) -> String {
+    use layer_ui::PreferenceKind as K;
+    match kind {
+        K::Switch { active } => active.to_string(),
+        K::Choice { selected, .. } => selected.to_string(),
+        K::Swatches { value, .. } => value.clone(),
+        K::Number { value, .. } => value.to_string(),
+        K::Info { .. } | K::Link { .. } | K::Action { .. } => String::new(),
+    }
+}
+
+#[test]
+fn every_preferences_control_edits_its_shared_setting_and_saves_it() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ChoicePresentation as P, NumericKind, PreferenceKind as K, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let mut covered = Vec::new();
+    for page in [SettingsPage::Appearance, SettingsPage::Color, SettingsPage::Touch, SettingsPage::Input] {
+        let tab = dialog.view().pages.iter().position(|p| p.id == page).unwrap();
+        dialog.click(dialog_node(D::Pages, T::Option(tab)));
+        assert_eq!(dialog.view().page, page);
+        let rows: Vec<_> = dialog.view().pages.iter().filter(|p| p.id == page).flat_map(|p| &p.groups).flat_map(|g| &g.rows)
+            .filter(|r| r.visible && r.enabled && !matches!(r.kind, K::Info { .. } | K::Link { .. } | K::Action { .. })).map(|r| r.id).collect();
+        for id in rows {
+            let row = dialog.row(id);
+            let before = preference_value(&row.kind);
+            let item = D::Preference(id);
+            match &row.kind {
+                K::Switch { .. } => dialog.click(dialog_node(item, T::Activate)),
+                K::Choice { presentation: P::Dropdown, selected, options, .. } => {
+                    let next = (*selected as usize + 1) % options.len();
+                    dialog.click(dialog_node(item, T::Activate));
+                    dialog.pick_menu(next);
+                }
+                K::Choice { selected, options, .. } => dialog.click(dialog_node(item, T::Option((*selected as usize + 1) % options.len()))),
+                K::Swatches { swatches, selected, .. } => {
+                    let preset = swatches.iter().enumerate().position(|(i, s)| i != *selected as usize && !s.custom && !s.value.is_empty()).unwrap();
+                    dialog.click(dialog_node(item, T::Option(preset)));
+                }
+                K::Number { control, .. } if control.kind == NumericKind::Slider => {
+                    let slider = dialog.node(dialog_node(item, T::Slider)).bounds().unwrap();
+                    let at = [(slider.x0 + (slider.x1 - slider.x0) * 0.8) as f32, ((slider.y0 + slider.y1) * 0.5) as f32];
+                    let down = dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], dialog.t + 1);
+                    let up = dialog.host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], dialog.t + 2);
+                    let actions: Vec<_> = down.into_ui_actions().chain(up.into_ui_actions()).collect();
+                    for action in actions { dialog.session.dispatch(action).unwrap(); }
+                    dialog.publish(crate::UiEventOutcome::default());
+                }
+                K::Number { .. } => dialog.click(dialog_node(item, T::Step(1))),
+                K::Info { .. } | K::Link { .. } | K::Action { .. } => unreachable!(),
+            }
+            let after = preference_value(&dialog.row(id).kind);
+            assert_ne!(before, after, "{id:?} changes through its control");
+            dialog.saved();
+            covered.push(id);
+            dialog.session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::Reset { id } }).unwrap();
+            dialog.publish(crate::UiEventOutcome::default());
+            assert_eq!(before, preference_value(&dialog.row(id).kind), "{id:?} starts from its default");
+        }
+    }
+    use layer_ui::PreferenceId as I;
+    for id in [I::Language, I::Theme, I::Transparency, I::DarkBase, I::LightBase, I::Accent, I::ZenShowCapy, I::ZenIcon, I::PhotoDepth,
+        I::MissingProfile, I::PassThroughGroups, I::FingerDrawing, I::RotateWithTwoFingers, I::QuickPinchFit, I::QuickPinchRestore, I::Cursor,
+        I::BrushOutline, I::Feedback, I::PredictionHorizon, I::EraserTool, I::EraserErase, I::WheelBehavior, I::PanSpeed, I::ZoomSpeed] {
+        assert!(covered.contains(&id), "{id:?} is driven by the table");
     }
 }
 
@@ -13189,4 +13264,31 @@ fn p6_secondary_click_on_a_preference_offers_reset_to_default() {
     let out = dialog.host.popup_pointer_click(at);
     dialog.publish(out);
     assert!(matches!(dialog.row(PreferenceId::ZenShowCapy).kind, layer_ui::PreferenceKind::Switch { active: true }));
+}
+
+#[test]
+fn p7_profile_library_is_its_own_group_before_layers() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Color);
+    let library = dialog.node(dialog_node(D::ProfileLibrary, T::Activate)).bounds().unwrap();
+    let groups = dialog.node(dialog_node(D::Preference(PreferenceId::PassThroughGroups), T::Activate)).bounds().unwrap();
+    let missing = dialog.node(dialog_node(D::Preference(PreferenceId::MissingProfile), T::Activate)).bounds().unwrap();
+    assert!(missing.y1 < library.y0 && library.y1 < groups.y0);
+    let built = dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), dialog.t + 1);
+    let heading = built.scene.text_runs_in_view().find(|(run, _)| &*run.text == "Layers").map(|(_, rect)| rect).expect("Layers heading");
+    assert!(f64::from(heading.y) > library.y1, "the Layers heading follows the library group");
+}
+
+#[test]
+fn p9_bare_search_fields_are_named_by_their_placeholder() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceAction, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Touch);
+    dialog.session.dispatch(UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() } }).unwrap();
+    dialog.publish(crate::UiEventOutcome::default());
+    let name = dialog.view().shortcut_copy.search_actions.clone();
+    assert_eq!(dialog.node(dialog_node(D::PickerSearch, T::Field)).label(), Some(name.as_ref()));
 }

@@ -1255,7 +1255,12 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             .map(|result| FormEntry { detail: &result.description, ..entry(&result.title) }).collect() }] };
     }
     let mut blocks = Vec::new();
-    for group in view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups) {
+    let groups: Vec<_> = view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).collect();
+    for (index, group) in groups.iter().enumerate() {
+        if let Some([title, help, manage]) = view.profile_library.as_ref().filter(|_| index + 1 == groups.len()) {
+            blocks.push(FormBlock::Heading(""));
+            blocks.push(FormBlock::Row(FormRow { id: DialogItem::ProfileLibrary, label: title, description: help, control: FormControl::Action(manage), enabled: true }));
+        }
         if !group.title.is_empty() { blocks.push(FormBlock::Heading(group.title.as_str())); }
         for pref in group.rows.iter().filter(|row| row.visible) {
             let id = DialogItem::Preference(pref.id);
@@ -1303,10 +1308,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
         }
         shortcuts::trigger_rows(view, &group.title, &mut blocks);
     }
-    if let Some([title, help, manage]) = &view.profile_library {
-        blocks.push(FormBlock::Row(FormRow { id: DialogItem::ProfileLibrary, label: title, description: help, control: FormControl::Action(manage), enabled: true }));
-    }
-    let grouped: Vec<&str> = view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).map(|group| group.title.as_str()).collect();
+    let grouped: Vec<&str> = groups.iter().map(|group| group.title.as_str()).collect();
     shortcuts::trigger_blocks(view, &grouped, &mut blocks);
     Form { blocks }
 }
