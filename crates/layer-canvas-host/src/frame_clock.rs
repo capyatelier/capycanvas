@@ -35,6 +35,7 @@ pub struct FrameClock {
     draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
     timing: AtomicU8,
+    latch_lead_ns: AtomicU64,
 }
 impl FrameClock {
     pub fn set_dedicated_owner(&self, dedicated: bool) {
@@ -63,6 +64,10 @@ impl FrameClock {
         let previous = self.draw_work_ns.load(Ordering::Relaxed);
         self.draw_work_ns.store(elapsed_ns.max(previous.saturating_sub(previous / 16 + 1)), Ordering::Relaxed);
     }
+    pub fn observe_target(&self, expected_present_ns: u64, deadline_ns: u64, period_ns: u64) {
+        self.observe(expected_present_ns, period_ns);
+        self.latch_lead_ns.store(expected_present_ns.saturating_sub(deadline_ns), Ordering::Relaxed);
+    }
     fn default_lead(&self, period: u64) -> u64 {
         #[cfg(any(test, feature = "test-support"))]
         {
@@ -73,6 +78,10 @@ impl FrameClock {
                 assert!(lead > 0 && lead < period);
                 return lead;
             }
+        }
+        let latch = self.latch_lead_ns.load(Ordering::Relaxed);
+        if latch > 0 {
+            return latch + self.draw_work_ns.load(Ordering::Relaxed).max(period / 4);
         }
         if self.dedicated_owner.load(Ordering::Relaxed)
             && self.draw_work_ns.load(Ordering::Relaxed) <= period * 3 / 8
@@ -339,6 +348,18 @@ mod clock_tests {
         clock.set_present_timing(PresentTiming::Vsync);
         assert!(!clock.immediate());
         assert_eq!(clock.presentation(phase + 2_000_000), phase + period);
+    }
+    #[test]
+    fn a_compositor_deadline_moves_frame_starts_before_it_by_the_measured_work() {
+        let clock = FrameClock::default();
+        let period = 11_111_111;
+        let present = 1_000_000_000;
+        clock.observe_target(present, present - 13_100_000, period);
+        clock.observe_draw_work(4_000_000);
+        let start = clock.deadline(present - period).unwrap();
+        assert_eq!((present - start) % period, (13_100_000 + 4_000_000) % period);
+        assert!(clock.aligned(start, period));
+        assert_eq!(clock.next_presentation(present - 1), Some(present));
     }
     #[test]
     fn a_front_buffer_renders_on_arrival_and_predicts_one_refresh_ahead() {

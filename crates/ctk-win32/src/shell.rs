@@ -512,7 +512,9 @@ impl VBlankPacer {
                     let (vblank_ns, period_ns) = query_dwm_timing()
                         .unwrap_or((now_ns, 16_666_667));
                     let presented_ns = if vblank_ns > 0 { vblank_ns } else { now_ns };
-                    shared.record_vblank_presentation(presented_ns, period_ns, main_seqs, popup_seqs.into_iter().map(|(_, seq)| seq));
+                    let presented = |seq| ctk_runtime::state::PresentedFrame { seq, presented_ns };
+                    shared.record_vblank(presented_ns, period_ns);
+                    shared.record_presented(period_ns, main_seqs.into_iter().map(presented), popup_seqs.into_iter().map(|(_, seq)| presented(seq)));
 
                     if want_cb {
                         let _ = comp_tx.send(CompMsg::FrameCallbackDone);

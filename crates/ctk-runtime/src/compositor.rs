@@ -207,6 +207,20 @@ impl CompositorTarget {
         }
     }
 
+    fn time_next_present(&self, seq: u64) -> bool {
+        match self {
+            Self::Surface(surface) => time_hal_ui_present(surface, seq),
+            Self::Offscreen { .. } => false,
+        }
+    }
+
+    fn past_presentations(&self) -> Vec<crate::pacing::PresentedFrame> {
+        match self {
+            Self::Surface(surface) => past_hal_ui_presentations(surface),
+            Self::Offscreen { .. } => Vec::new(),
+        }
+    }
+
     fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
         match self {
             Self::Surface(surface) => surface.configure(device, config),
@@ -819,6 +833,30 @@ fn pre_rotate_hal_ui_surface(surface: &wgpu::Surface<'_>, clockwise_quarter_turn
 
 #[cfg(target_vendor = "apple")]
 fn pre_rotate_hal_ui_surface(_surface: &wgpu::Surface<'_>, _clockwise_quarter_turns: u32) {}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn time_hal_ui_present(surface: &wgpu::Surface<'_>, seq: u64) -> bool {
+    u32::try_from(seq).is_ok_and(|id| unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| hal.time_next_present(id)))
+}
+
+#[cfg(target_vendor = "apple")]
+fn time_hal_ui_present(_surface: &wgpu::Surface<'_>, _seq: u64) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn past_hal_ui_presentations(surface: &wgpu::Surface<'_>) -> Vec<crate::pacing::PresentedFrame> {
+    unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.map_or_else(Vec::new, |hal| {
+        hal.past_presentation_timings().into_iter()
+            .map(|timing| crate::pacing::PresentedFrame { seq: u64::from(timing.present_id), presented_ns: timing.actual_present_time })
+            .collect()
+    })
+}
+
+#[cfg(target_vendor = "apple")]
+fn past_hal_ui_presentations(_surface: &wgpu::Surface<'_>) -> Vec<crate::pacing::PresentedFrame> {
+    Vec::new()
+}
 
 fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
     for candidate in [
@@ -1447,7 +1485,7 @@ fn run_compositor<App: CtkApp>(
                 swapchain_reconfigured: needs_reconfig,
                 thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
             };
-            register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta);
+            register_main_presentation_feedback(&shared.telemetry, platform.as_ref(), meta, |seq| main_target.time_next_present(seq));
 
             output.describe();
             platform.flush_before_main_present();
@@ -1465,6 +1503,10 @@ fn run_compositor<App: CtkApp>(
             platform.flush_main_commit();
         });
 
+        let presented = main_target.past_presentations();
+        if !presented.is_empty() {
+            shared.record_presented(shared.compositor.ui_clock.refresh().unwrap_or(16_666_667), presented, []);
+        }
         if submitted_slot_ns != 0 {
             last_submitted_present_ns = submitted_slot_ns;
         }
@@ -1526,6 +1568,7 @@ fn register_main_presentation_feedback(
     telemetry: &SharedTelemetry,
     platform: &dyn CompositorPlatform,
     meta: PendingFrameMeta,
+    time_present: impl FnOnce(u64) -> bool,
 ) {
     let feedback_seq = telemetry.next_feedback_seq.fetch_add(1, Ordering::AcqRel);
     telemetry
@@ -1534,6 +1577,7 @@ fn register_main_presentation_feedback(
         .unwrap()
         .insert(feedback_seq, meta);
     if !platform.request_main_presentation_feedback(feedback_seq)
+        && !time_present(feedback_seq)
         && let Some(meta) = telemetry
             .pending_feedback
             .lock()
@@ -1960,7 +2004,7 @@ mod tests {
             register: true,
             deliver_immediately_at: Some(50_000_000),
         };
-        register_main_presentation_feedback(&telemetry, &immediate, sample_meta(41_000_000, 42_000_000));
+        register_main_presentation_feedback(&telemetry, &immediate, sample_meta(41_000_000, 42_000_000), |_| false);
         register_popup_presentation_feedback(
             &telemetry,
             &immediate,
@@ -1987,7 +2031,7 @@ mod tests {
             register: false,
             deliver_immediately_at: None,
         };
-        register_main_presentation_feedback(&telemetry, &fallback, sample_meta(60_000_000, 61_000_000));
+        register_main_presentation_feedback(&telemetry, &fallback, sample_meta(60_000_000, 61_000_000), |_| false);
         register_popup_presentation_feedback(
             &telemetry,
             &fallback,
@@ -2007,6 +2051,26 @@ mod tests {
         assert_eq!(popup_frames.len(), 2);
         assert_eq!(popup_frames[1].presented_ns, 61_000_000);
         assert!(!popup_frames[1].is_menu);
+    }
+
+    #[test]
+    fn a_timed_present_waits_for_the_swapchain_to_report_when_it_was_shown() {
+        let shared = crate::state::RuntimeCore::default();
+        let untracked = ScriptedFeedbackPlatform {
+            telemetry: shared.telemetry.clone(),
+            register: false,
+            deliver_immediately_at: None,
+        };
+        let mut timed = None;
+        register_main_presentation_feedback(&shared.telemetry, &untracked, sample_meta(70_000_000, 71_000_000), |seq| {
+            timed = Some(seq);
+            true
+        });
+        assert_eq!(shared.telemetry.pending_feedback.lock().unwrap().len(), 1);
+        let presented = crate::pacing::PresentedFrame { seq: timed.unwrap(), presented_ns: 90_000_000 };
+        shared.record_presented(11_111_111, [presented], []);
+        assert!(shared.telemetry.pending_feedback.lock().unwrap().is_empty());
+        assert_eq!(shared.telemetry.window_frames.lock().unwrap().last().map(|frame| frame.presented_ns), Some(90_000_000));
     }
 
     #[test]

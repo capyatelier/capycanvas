@@ -315,6 +315,10 @@ impl PresentationClock for FrameClockAdapter {
     fn observe(&self, presented_ns: u64, refresh_ns: u64) {
         self.0.observe(presented_ns, refresh_ns);
     }
+
+    fn observe_target(&self, target: ctk_runtime::pacing::FrameTarget) {
+        self.0.observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
+    }
 }
 
 pub struct PublishedBackdropSource(pub Arc<Mutex<Option<PublishedBackdrop>>>);

@@ -260,6 +260,18 @@ impl Surface {
         }
     }
 
+    pub fn time_next_present(&self, present_id: u32) -> bool {
+        self.swapchain.write().as_mut()
+            .and_then(|swapchain| swapchain.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
+            .is_some_and(|swapchain| swapchain.time_next_present(present_id))
+    }
+
+    pub fn past_presentation_timings(&self) -> Vec<vk::PastPresentationTimingGOOGLE> {
+        self.swapchain.read().as_ref()
+            .and_then(|swapchain| swapchain.as_any().downcast_ref::<swapchain::NativeSwapchain>())
+            .map_or_else(Vec::new, |swapchain| swapchain.past_presentation_timings())
+    }
+
     pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
         if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
             surface.set_pre_rotation(clockwise_quarter_turns);

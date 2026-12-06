@@ -1,10 +1,30 @@
 pub(crate) const INITIAL_LATCH_LEAD_NS: u64 = 2_000_000;
 const MIN_LATCH_LEAD_NS: u64 = 1_500_000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameTarget {
+    pub expected_present_ns: u64,
+    pub deadline_ns: u64,
+    pub period_ns: u64,
+}
+
+impl FrameTarget {
+    pub fn latch_lead_ns(&self) -> u64 {
+        self.expected_present_ns.saturating_sub(self.deadline_ns)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PresentedFrame {
+    pub seq: u64,
+    pub presented_ns: u64,
+}
+
 pub trait PresentationClock: Send + Sync + 'static {
     fn refresh(&self) -> Option<u64>;
     fn next_presentation(&self, now_ns: u64) -> Option<u64>;
     fn observe(&self, presented_ns: u64, refresh_ns: u64);
+    fn observe_target(&self, target: FrameTarget);
 }
 
 #[derive(Default)]
@@ -20,6 +40,8 @@ impl PresentationClock for NullPresentationClock {
     }
 
     fn observe(&self, _presented_ns: u64, _refresh_ns: u64) {}
+
+    fn observe_target(&self, _target: FrameTarget) {}
 }
 
 pub(crate) fn next_latch_slot(
@@ -152,6 +174,10 @@ impl PresentationClock for TestPresentationClock {
         if refresh_ns > 0 {
             *self.state.lock().unwrap() = Some((presented_ns, refresh_ns));
         }
+    }
+
+    fn observe_target(&self, target: FrameTarget) {
+        self.observe(target.expected_present_ns, target.period_ns);
     }
 }
 

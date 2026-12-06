@@ -159,7 +159,9 @@ impl FrameClock {
         self.posted.store(false, Ordering::Release);
         self.timeline.observe(frame_time_ns);
         let requests = std::mem::take(&mut *self.requests.pending.lock().unwrap());
-        self.shared.record_vblank_presentation(frame_time_ns, self.timeline.period_ns(), requests.main, requests.popups);
+        let presented = |seq| ctk_runtime::state::PresentedFrame { seq, presented_ns: frame_time_ns };
+        self.shared.record_vblank(frame_time_ns, self.timeline.period_ns());
+        self.shared.record_presented(self.timeline.period_ns(), requests.main.into_iter().map(presented), requests.popups.into_iter().map(presented));
         if requests.frame {
             let _ = self.comp_tx.send(CompMsg::FrameCallbackDone);
         }

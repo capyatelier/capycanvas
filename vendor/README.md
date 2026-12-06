@@ -538,6 +538,10 @@ pre-transform from the shell's buffer transform instead of querying
 `currentTransform`. The next swapchain is created in that orientation, so the
 compositor can show it without a rotation pass.
 
+`wgpu-vulkan-past-presentation-timing.patch` lets a host tag the next present
+with a `VK_GOOGLE_display_timing` id and read back the actual present times of
+earlier presents, so a compositor can report when each frame reached the screen.
+
 Android uses shared presentation for retained SDR and HDR ink when the driver
 supports it; other drivers use FIFO ink with a frame latency of one. Camera
 navigation uses FIFO until a new paint contact. Other platform hosts retain

@@ -1,4 +1,4 @@
-pub use crate::pacing::{PresentationClock, UiLatchPacer};
+pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, UiLatchPacer};
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
@@ -824,32 +824,38 @@ impl RuntimeCore {
         self.clock.on_wait_timeout(deadline_ns);
     }
 
-    pub fn record_vblank_presentation(
+    pub fn record_vblank(&self, vblank_ns: u64, period_ns: u64) {
+        self.compositor.ui_clock.observe(vblank_ns, period_ns);
+    }
+
+    pub fn record_frame_target(&self, target: FrameTarget) {
+        self.compositor.ui_clock.observe_target(target);
+    }
+
+    pub fn record_presented(
         &self,
-        presented_ns: u64,
         period_ns: u64,
-        main_seqs: impl IntoIterator<Item = u64>,
-        popup_seqs: impl IntoIterator<Item = u64>,
+        main: impl IntoIterator<Item = PresentedFrame>,
+        popups: impl IntoIterator<Item = PresentedFrame>,
     ) {
-        self.compositor.ui_clock.observe(presented_ns, period_ns);
         let mut pending = self.telemetry.pending_feedback.lock().unwrap();
-        let samples: Vec<_> = main_seqs.into_iter().filter_map(|seq| pending.remove(&seq)).map(|meta| {
+        let samples: Vec<_> = main.into_iter().filter_map(|frame| pending.remove(&frame.seq).map(|meta| (frame, meta))).map(|(frame, meta)| {
             if meta.target_present_ns > 0 {
-                self.compositor.ui_latch.lock().unwrap().observe_presentation(meta.target_present_ns, presented_ns, period_ns);
+                self.compositor.ui_latch.lock().unwrap().observe_presentation(meta.target_present_ns, frame.presented_ns, period_ns);
             }
-            meta.into_sample(presented_ns)
+            meta.into_sample(frame.presented_ns)
         }).collect();
         drop(pending);
         if !samples.is_empty() {
             self.telemetry.window_frames.lock().unwrap().extend(samples);
         }
         let mut pending = self.telemetry.pending_popup_feedback.lock().unwrap();
-        let samples: Vec<_> = popup_seqs.into_iter().filter_map(|seq| pending.remove(&seq)).map(|meta| PopupFrameSample {
+        let samples: Vec<_> = popups.into_iter().filter_map(|frame| pending.remove(&frame.seq).map(|meta| PopupFrameSample {
             is_menu: meta.slot == PopupSlot::Menu,
             generation: meta.generation,
             opened_input_ns: meta.opened_input_ns,
-            presented_ns,
-        }).collect();
+            presented_ns: frame.presented_ns,
+        })).collect();
         drop(pending);
         if !samples.is_empty() {
             self.telemetry.popup_frames.lock().unwrap().extend(samples);

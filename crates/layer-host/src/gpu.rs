@@ -227,7 +227,7 @@ async fn process_gpu_optional_surface<'a>(
     let (device, queue, watch) = request_device(&adapter, &wgpu::DeviceDescriptor {
         label: Some("Capy Canvas process GPU"),
         required_features: layer_render_wgpu::rendering_features(&adapter) | adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING),
         required_limits: limits, memory_hints: layer_render_wgpu::memory_hints(), ..Default::default()
     }).await.map_err(|e| e.to_string())?;
     let data = saved.join().unwrap_or(None);

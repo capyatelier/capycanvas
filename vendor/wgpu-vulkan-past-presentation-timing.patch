@@ -1,0 +1,50 @@
+diff --git a/vendor/wgpu-hal/src/vulkan/mod.rs b/vendor/wgpu-hal/src/vulkan/mod.rs
+index 8a68597f5..78a58009b 100644
+--- a/vendor/wgpu-hal/src/vulkan/mod.rs
++++ b/vendor/wgpu-hal/src/vulkan/mod.rs
+@@ -260,6 +260,18 @@ impl Surface {
+         }
+     }
+ 
++    pub fn time_next_present(&self, present_id: u32) -> bool {
++        self.swapchain.write().as_mut()
++            .and_then(|swapchain| swapchain.as_any_mut().downcast_mut::<swapchain::NativeSwapchain>())
++            .is_some_and(|swapchain| swapchain.time_next_present(present_id))
++    }
++
++    pub fn past_presentation_timings(&self) -> Vec<vk::PastPresentationTimingGOOGLE> {
++        self.swapchain.read().as_ref()
++            .and_then(|swapchain| swapchain.as_any().downcast_ref::<swapchain::NativeSwapchain>())
++            .map_or_else(Vec::new, |swapchain| swapchain.past_presentation_timings())
++    }
++
+     pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
+         if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+             surface.set_pre_rotation(clockwise_quarter_turns);
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+index 0de628dab..16947092a 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -856,6 +856,22 @@ impl NativeSwapchain {
+         self.raw
+     }
+ 
++    pub fn time_next_present(&mut self, present_id: u32) -> bool {
++        if !self.device.features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) || self.shared {
++            return false;
++        }
++        self.next_present_time = Some(vk::PresentTimeGOOGLE { present_id, desired_present_time: 0 });
++        true
++    }
++
++    pub fn past_presentation_timings(&self) -> Vec<vk::PastPresentationTimingGOOGLE> {
++        if !self.device.features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
++            return Vec::new();
++        }
++        let timing = ash::google::display_timing::Device::new(&self.device.instance.raw, &self.device.raw);
++        unsafe { timing.get_past_presentation_timing(self.raw) }.unwrap_or_default()
++    }
++
+     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
+         let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
+         if self.device.features.contains(features) {

@@ -856,6 +856,22 @@ impl NativeSwapchain {
         self.raw
     }
 
+    pub fn time_next_present(&mut self, present_id: u32) -> bool {
+        if !self.device.features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) || self.shared {
+            return false;
+        }
+        self.next_present_time = Some(vk::PresentTimeGOOGLE { present_id, desired_present_time: 0 });
+        true
+    }
+
+    pub fn past_presentation_timings(&self) -> Vec<vk::PastPresentationTimingGOOGLE> {
+        if !self.device.features.contains(wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING) {
+            return Vec::new();
+        }
+        let timing = ash::google::display_timing::Device::new(&self.device.instance.raw, &self.device.raw);
+        unsafe { timing.get_past_presentation_timing(self.raw) }.unwrap_or_default()
+    }
+
     pub fn set_next_present_time(&mut self, present_timing: vk::PresentTimeGOOGLE) {
         let features = wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING;
         if self.device.features.contains(features) {
