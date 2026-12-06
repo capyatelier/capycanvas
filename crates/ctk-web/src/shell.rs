@@ -186,6 +186,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
         with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
         let gate = frame_gate.clone();
         host::set_shell_hooks(
+            std::rc::Rc::new(|| {
+                with_shell(WebShell::flush_touches);
+            }),
             std::rc::Rc::new(move |time_ns, period_ns| {
                 with_shell(|shell| {
                     let target = FrameTarget { expected_present_ns: time_ns + period_ns, deadline_ns: time_ns + period_ns / 2, period_ns };
@@ -391,7 +394,12 @@ impl WebShell {
             let time = InputTimestamp::new(event_ns(sample.time_stamp()).min(receipt_ns), receipt_ns);
             closed.extend(self.input.touch(event.pointer_id(), phase, logical(&sample), self.scale as f32, time));
         }
-        closed.extend(self.input.touch_frame());
+        self.hide_popups(closed);
+        host::wake();
+    }
+
+    fn flush_touches(&mut self) {
+        let closed = self.input.touch_frame();
         self.hide_popups(closed);
     }
 

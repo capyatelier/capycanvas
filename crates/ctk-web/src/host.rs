@@ -28,6 +28,7 @@ struct Driver {
     on_frame: Closure<dyn FnMut(f64)>,
     on_hidden_frame: Closure<dyn FnMut()>,
     on_timer: Closure<dyn FnMut()>,
+    before_turn: RefCell<Option<TurnHook>>,
     before_frame: RefCell<Option<FrameHook>>,
     after_turn: RefCell<Option<TurnHook>>,
 }
@@ -54,6 +55,7 @@ impl Driver {
                 DRIVER.with(|driver| driver.timer.set(None));
                 request_frame();
             }),
+            before_turn: RefCell::new(None),
             before_frame: RefCell::new(None),
             after_turn: RefCell::new(None),
         }
@@ -142,8 +144,9 @@ impl ShellJoin for ScheduledJoin {
     }
 }
 
-pub(crate) fn set_shell_hooks(before_frame: FrameHook, after_turn: TurnHook) {
+pub(crate) fn set_shell_hooks(before_turn: TurnHook, before_frame: FrameHook, after_turn: TurnHook) {
     DRIVER.with(|driver| {
+        driver.before_turn.replace(Some(before_turn));
         driver.before_frame.replace(Some(before_frame));
         driver.after_turn.replace(Some(after_turn));
     });
@@ -151,6 +154,7 @@ pub(crate) fn set_shell_hooks(before_frame: FrameHook, after_turn: TurnHook) {
 
 pub(crate) fn clear_shell_hooks() {
     DRIVER.with(|driver| {
+        driver.before_turn.take();
         driver.before_frame.take();
         driver.after_turn.take();
     });
@@ -216,6 +220,7 @@ fn driver_frame_reset() {
 }
 
 fn deliver() {
+    before_turn();
     let changed = SCHEDULER.with(FrameScheduler::deliver);
     after_turn();
     run_jobs();
@@ -237,6 +242,7 @@ fn frame(time_ns: u64) {
         driver.period_ns.get()
     });
     let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
+    before_turn();
     if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
         hook(time_ns, period_ns);
     }
@@ -244,6 +250,12 @@ fn frame(time_ns: u64) {
     after_turn();
     finish_turn(posted);
     schedule(next, period_ns);
+}
+
+fn before_turn() {
+    if let Some(hook) = DRIVER.with(|driver| driver.before_turn.borrow().clone()) {
+        hook();
+    }
 }
 
 fn after_turn() {
