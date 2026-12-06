@@ -127,16 +127,22 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.color_change_dialog.as_deref().map(Self::ColorChange))
     }
 
-    pub(crate) fn subpage(&self, single_pane: bool) -> bool {
+    pub(crate) fn subpage(&self, single_pane: bool) -> bool { self.depth(single_pane) > 0 }
+
+    pub(crate) fn depth(&self, single_pane: bool) -> u8 {
         match self {
-            Self::NewDrawing(view) => view.drawer.is_some(),
-            Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
-                view.page_requested).subpage,
-            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => false,
-            Self::Export(export) => export.view.page != ExportDialogPage::Root,
-            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) => false,
-            Self::Workspace(view) => workspace::subpage(view, single_pane),
-            Self::ColorEditor(view, _) => view.editor.route == ColorEditorRoute::Swatches,
+            Self::NewDrawing(view) => match &view.drawer {
+                None => 0,
+                Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => 2,
+                Some(_) => 1,
+            },
+            Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
+                view.page_requested).subpage) + u8::from(shortcuts::back(view).is_some()),
+            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
+                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) => 0,
+            Self::Export(export) => match export.view.page { ExportDialogPage::Root => 0, ExportDialogPage::SavePreset => 2, _ => 1 },
+            Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
+            Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
         }
     }
 
@@ -589,7 +595,7 @@ impl<'a> OpenDialog<'a> {
             title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
-            page: ctk::DialogPage { key: self.page_key(single_pane), forward: self.subpage(single_pane), transform: pool.id_for(PropertyTarget::DialogPage) },
+            page: ctk::DialogPage { key: self.page_key(single_pane), direction: fields.page_direction(), transform: pool.id_for(PropertyTarget::DialogPage) },
         }
     }
 

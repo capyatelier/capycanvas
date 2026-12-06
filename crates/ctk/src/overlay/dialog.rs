@@ -110,14 +110,13 @@ pub struct DialogMotion {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialogPage {
     pub key: u64,
-    pub forward: bool,
+    pub direction: std::cmp::Ordering,
     pub transform: TransformId,
 }
 
 impl DialogPage {
     pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, rect: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R) -> R {
-        let frame = ctx.surface_frame(("page", self.key), style.motion.page(self.forward));
-        ctx.with_surface(frame, self.transform, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], f)
+        ctx.surface(("page", self.key), style.motion.page(self.direction), self.transform, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], f)
     }
 }
 
@@ -156,16 +155,15 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
         let motion = if self.motion.sheet { style.motion.sheet([0.0, 1.0]) } else { style.motion.dialog() };
-        let frame = ctx.surface_frame(self.dialog, motion);
         if self.modal {
             if style.scrim.0[3] > 0.0 {
-                ctx.with_opacity(frame.opacity, |ctx| ctx.declare(screen).fill(style.scrim).finish());
+                ctx.surface(("scrim", self.dialog), motion.faded(), self.motion.transform, [0.0; 2], |ctx| ctx.declare(screen).fill(style.scrim).finish());
             }
             ctx.hit_unconditional(screen, self.scrim);
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
         let (pivot, modal) = ([card.x + card.width * 0.5, card.y + card.height * 0.5], self.modal);
-        ctx.with_surface(frame, self.motion.transform, pivot, |ctx| {
+        ctx.surface(self.dialog, motion, self.motion.transform, pivot, |ctx| {
             ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
             ctx.declare(card)
                 .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)

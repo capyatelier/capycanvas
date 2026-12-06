@@ -1074,11 +1074,16 @@ pub struct FormHost<I: Eq + Hash> {
     scroll: DialogScroll,
     drag: Option<FormDrag<I>>,
     contact: Option<(I, Rect, [f32; 2])>,
+    page: (u64, u8),
+    direction: std::cmp::Ordering,
 }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
-        Self { fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None }
+        Self {
+            fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
+            page: (0, 0), direction: std::cmp::Ordering::Equal,
+        }
     }
 }
 
@@ -1096,7 +1101,9 @@ fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<Tex
 }
 
 impl<I: Copy + Eq + Hash> FormHost<I> {
-    pub fn sync<'a>(&mut self, page: u64, values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) {
+    pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) {
+        if self.page.0 != page { self.direction = depth.cmp(&self.page.1); }
+        self.page = (page, depth);
         self.scroll.show(page);
         self.numbers.clear();
         let mut live = Vec::new();
@@ -1132,6 +1139,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             |id, phase, value| FormEvent::Slide(*id, phase, value))
     }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
+    pub fn page_direction(&self) -> std::cmp::Ordering { self.direction }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 
@@ -1316,7 +1324,7 @@ mod tests {
     fn form_text_and_number_fields_copy_cut_and_paste_through_clipboard_effects() {
         let control = NumericControl::number(1., 4000., 1., 0);
         let mut host = FormHost::<u8>::default();
-        host.sync(1, [(0, FormValue::Text("Harbor")), (1, FormValue::Number(&control, 640.))], None, 13.);
+        host.sync((1, 0), [(0, FormValue::Text("Harbor")), (1, FormValue::Number(&control, 640.))], None, 13.);
         let (name, width) = (NodeId(20), NodeId(21));
         host.field(0).unwrap().set_node(name);
         host.field(1).unwrap().set_node(width);

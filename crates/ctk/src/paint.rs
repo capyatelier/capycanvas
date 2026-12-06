@@ -18,7 +18,7 @@ use crate::hit::in_scroll_hit_range;
 use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
 use crate::mount::{MountId, MountRegistry};
-use crate::retained::{PaintPosition, SubtreeBuilder, SubtreeTransform};
+use crate::retained::{PaintPosition, PaintedSurface, SubtreeBuilder, SubtreeTransform};
 use crate::style::motion::TransitionResolver;
 use crate::style::{
     Border, BoxShadow, CachedTextMeasurer, FocusRing, GlassSurfaceStyle, ScrollbarCatalog, Shadow,
@@ -309,12 +309,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.resolve_value(hash_key(("value", key)), initial, target, transition, self.now_ns)
     }
 
-    pub fn surface_frame(&mut self, key: impl Hash, motion: crate::SurfaceMotion) -> crate::SurfaceFrame {
-        let Some(transitions) = self.transitions else { return crate::SurfaceFrame::SETTLED };
-        self.out.mark_used_interaction();
-        let motion = if self.entering { crate::SurfaceMotion { from: crate::SurfaceFrame::SETTLED, ..motion } } else { motion };
-        transitions.resolve_surface(hash_key(("surface", key)), motion, self.now_ns)
-    }
+    pub fn in_motion(&self) -> bool { self.entering }
 
     pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
         if opacity >= 1.0 { return f(self); }
@@ -323,15 +318,29 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.with_effect(effect, f)
     }
 
-    pub fn with_surface<R>(
-        &mut self, frame: crate::SurfaceFrame, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
+    pub fn surface<R>(
+        &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        if frame == crate::SurfaceFrame::SETTLED { return f(self); }
-        let (translation, scale) = frame.transform(pivot);
-        self.out.transforms.push(SubtreeTransform { id: transform, parent: Some(self.transform), translation, scale });
-        let entering = std::mem::replace(&mut self.entering, true);
-        let result = self.with_opacity(frame.opacity, |ctx| ctx.with_transform(transform, f));
-        self.entering = entering;
+        let key = hash_key(("surface", key));
+        let frame = self.transitions.map_or(crate::SurfaceFrame::SETTLED, |transitions| {
+            self.out.mark_used_interaction();
+            let from = if self.entering { crate::SurfaceFrame::SETTLED } else { motion.from };
+            transitions.resolve_surface(key, crate::SurfaceMotion { from, ..motion }, self.now_ns)
+        });
+        let (start, base) = (self.out.list.commands.len(), self.transform);
+        let result = if frame == crate::SurfaceFrame::SETTLED { f(self) } else {
+            let moved = frame.scale != 1.0 || frame.offset != [0.0; 2];
+            if moved {
+                let (translation, scale) = frame.transform(pivot);
+                self.out.transforms.push(SubtreeTransform { id: transform, parent: Some(self.transform), translation, scale });
+            }
+            let entering = std::mem::replace(&mut self.entering, true);
+            let result = self.with_opacity(frame.opacity, |ctx| if moved { ctx.with_transform(transform, f) } else { f(ctx) });
+            self.entering = entering;
+            result
+        };
+        let commands = start..self.out.list.commands.len();
+        if !commands.is_empty() { self.out.surfaces.push(PaintedSurface { key, commands, base, exit: motion.to, transition: motion.exit }); }
         result
     }
 

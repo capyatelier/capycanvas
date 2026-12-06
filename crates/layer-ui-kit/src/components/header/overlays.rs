@@ -5,7 +5,7 @@ use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
-    DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, SurfaceFrame, hash_key};
+    DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart, FormStyle};
 use crate::components::progress::Progress;
 use std::hash::Hash;
@@ -121,18 +121,20 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         let mut children = Vec::new();
         if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
         let specs: Vec<_> = notice.actions.iter().map(|action| NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }).collect();
-        let frame = out.surface_frame(("notice", notice.id), theme.metrics.motion.toast([0.0, 1.0]));
-        let glass = if frame == SurfaceFrame::SETTLED { glass } else { GlassState::new(ctk_scene::GlassMode::MovingOwnsBlur, false) };
-        let nr = out.with_surface(frame, view.notice_transform, [0.0, 0.0], |out| paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, base_notice, glass, |out, idx, btn_rect| {
-            let act = &notice.actions[idx];
-            let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
-            controls.button(part, act.enabled)
-                .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
-                    let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
-                    if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
-                    node
-                })
-        }));
+        let motion = theme.metrics.motion.toast([0.0, 1.0]);
+        let nr = out.surface(("notice", notice.id), motion, view.notice_transform, [0.0, 0.0], |out| {
+            let glass = if out.in_motion() { GlassState::new(ctk_scene::GlassMode::MovingOwnsBlur, false) } else { glass };
+            paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, base_notice, glass, |out, idx, btn_rect| {
+                let act = &notice.actions[idx];
+                let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
+                controls.button(part, act.enabled)
+                    .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
+                        let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
+                        if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
+                        node
+                    })
+            })
+        });
         bounds = bounds.union(nr);
         out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
             ctk::a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)

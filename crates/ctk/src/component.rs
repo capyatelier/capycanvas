@@ -287,6 +287,7 @@ pub struct Components<C: Component> {
     gestures: Option<gestures::MountedContacts<C>>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
+    retired: Vec<crate::retained::RetiredSurface<C::Key>>,
     a11y_owners: RefCell<Arc<NodeOwners<C::Key>>>,
     declares_a11y: bool,
 }
@@ -302,13 +303,14 @@ impl<C: Component> Components<C> {
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
-            transitions: RefCell::new(ControlTransitions::new()),
+            transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.transitions.borrow_mut().set_reduced_motion(reduced);
+        if reduced { self.retired.clear(); }
     }
 
     pub fn sync_transition_theme(&mut self, epoch: u64) {
@@ -316,7 +318,7 @@ impl<C: Component> Components<C> {
     }
 
     pub fn has_active_transitions(&self) -> bool {
-        self.transitions.borrow().has_active()
+        self.transitions.borrow().has_active() || !self.retired.is_empty()
     }
 
     pub fn set_fallback_focus(&mut self, node: Option<NodeId>) {
@@ -705,7 +707,15 @@ impl<C: Component> Components<C> {
         let mut overlays = Vec::new();
         let mut modal = None;
         for component in &mut self.entries {
-            if !component.visible(ctx) { continue; }
+            let animate = !self.transitions.borrow().reduced_motion();
+            if !component.visible(ctx) {
+                if let Some(cache) = self.caches.get_mut(&component.key()).filter(|cache| !cache.subtree.surfaces.is_empty()) {
+                    if animate { cache.subtree.retire_surfaces(&component.key(), &[], now_ns, &mut self.retired); }
+                    cache.subtree.surfaces.clear();
+                    cache.key = None;
+                }
+                continue;
+            }
             let key = component.key();
             let translation = component.translation(ctx);
             let contact = self.dispatcher.has_capture();
@@ -734,6 +744,7 @@ impl<C: Component> Components<C> {
                 let reusable = can_reuse && inputs.reusable;
                 let mut product = builder.finish_owned(cache.subtree.revision, key.clone());
                 product.inherit_layer_revisions(&cache.subtree);
+                if animate { cache.subtree.retire_surfaces(&key, &product.surfaces, now_ns, &mut self.retired); }
                 if cache.subtree.revision == 0 || product != cache.subtree {
                     product.revision = product.revision.wrapping_add(1);
                     cache.subtree = product;
@@ -772,6 +783,10 @@ impl<C: Component> Components<C> {
             self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone(), &mut self.surface_ranges);
         }
         self.transitions.borrow_mut().retain_painted(|owner| self.caches.get(owner).is_some_and(|cache| cache.last_visible));
+        self.retired.retain(|retired| match retired.frame(now_ns) {
+            Some(frame) => { retired.splice(frame, target); true }
+            None => { target.damage.push(retired.bounds); false }
+        });
         let before_modal = self.focus.focused();
         if self.focus.sync_modal(modal, &self.mounts) {
             if self.focus.focused().is_none() {

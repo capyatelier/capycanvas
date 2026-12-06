@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, Rect, RetainedLayer,
+    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, GlassMode, Rect, RetainedLayer,
     SceneExtract, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
@@ -11,7 +11,9 @@ use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
+use crate::anim::Transition;
 use crate::motion::CompositorMotionState;
+use crate::style::{Lerp, SurfaceFrame};
 use crate::tree::PodDamageTracker;
 
 pub struct InputLayouts<L> {
@@ -111,6 +113,69 @@ pub(crate) struct PaintOverlay {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PaintedSurface {
+    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceFrame, pub transition: Transition,
+}
+
+pub(crate) struct RetiredSurface<K> {
+    pub owner: K, pub bounds: Rect, key: u64, start_ns: u64,
+    base: TransformId, to: SurfaceFrame, transition: Transition,
+    commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
+}
+
+impl<K> RetiredSurface<K> {
+    fn retire<T, O>(owner: K, subtree: &RetainedSubtree<T, O>, surface: &PaintedSurface, now_ns: u64) -> Self {
+        let effect = |id: EffectId| match id.local_index() {
+            Some(index) => EffectId::local(index + 1),
+            None if id == EffectId::ROOT => EffectId::local(0),
+            None => id,
+        };
+        let commands = subtree.commands[surface.commands.clone()].iter().map(|cmd| {
+            let mut cmd = cmd.clone();
+            let id = cmd.properties_mut().2;
+            *id = effect(*id);
+            if let DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } = &mut cmd {
+                *mode = GlassMode::MovingOwnsBlur;
+            }
+            cmd
+        }).collect();
+        let reach = surface.exit.offset[0].abs().max(surface.exit.offset[1].abs());
+        Self {
+            owner, key: surface.key, start_ns: now_ns, base: surface.base, to: surface.exit, transition: surface.transition,
+            bounds: subtree.content_damage_base.iter().fold(subtree.base_rect, |bounds, rect| bounds.union(*rect)).expand(reach),
+            commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
+            transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
+        }
+    }
+
+    pub(crate) fn frame(&self, now_ns: u64) -> Option<SurfaceFrame> {
+        let progress = now_ns.saturating_sub(self.start_ns) as f32 / self.transition.duration.as_nanos().max(1) as f32;
+        (progress < 1.0).then(|| SurfaceFrame::SETTLED.lerp(self.to, self.transition.curve.sample(progress)))
+    }
+
+    pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>) {
+        let exit = target.transforms.push(Some(self.base), frame.offset, [frame.scale; 2]);
+        let mut transforms = HashMap::from([(self.base, exit)]);
+        for st in &self.transforms {
+            let parent = st.parent.map(|parent| transforms.get(&parent).copied().unwrap_or(parent));
+            transforms.insert(st.id, target.transforms.push(parent, st.translation, st.scale));
+        }
+        let transform = |id| transforms.get(&id).copied().unwrap_or(id);
+        let clips: Vec<_> = self.clips.iter().map(|clip| ClipNode { transform: transform(clip.transform), ..*clip }).collect();
+        let clip = target.clips.splice(&clips);
+        let effects: Vec<_> = std::iter::once((EffectId::ROOT, frame.opacity)).chain(self.effects.iter().copied()).collect();
+        let effect = target.effects.splice(&effects);
+        for cmd in &self.commands {
+            let mut cmd = cmd.clone();
+            let (t, c, e) = cmd.properties_mut();
+            (*t, *c, *e) = (transform(*t), c.map(|id| clip.rebase(id)), effect.rebase(*e));
+            target.list.push(cmd);
+        }
+        target.damage.push(self.bounds);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RetainedSubtree<T, O> {
     pub revision: u64,
     pub root_transform: Option<TransformId>,
@@ -118,6 +183,7 @@ pub struct RetainedSubtree<T, O> {
     layers: Vec<RetainedLayer>,
     clips: Vec<ClipNode>,
     effects: Vec<(EffectId, f32)>,
+    pub(crate) surfaces: Vec<PaintedSurface>,
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
     pub(crate) hits: Vec<HitEntry<T>>,
@@ -143,7 +209,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
     fn default() -> Self {
         Self {
             revision: 0, root_transform: None,
-            commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
+            commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -176,6 +242,7 @@ pub struct SubtreeBuilder<T, O> {
     pub list: DisplayList,
     pub clips: ClipTree,
     pub(crate) effects: Vec<(EffectId, f32)>,
+    pub(crate) surfaces: Vec<PaintedSurface>,
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<O>,
@@ -205,7 +272,7 @@ impl<T, O> SubtreeBuilder<T, O> {
     ) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
-            clips: ClipTree::new(), effects: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
+            clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -374,7 +441,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         }
         RetainedSubtree {
             revision, root_transform, commands: self.list.commands, layers: self.list.layers,
-            clips: self.clips.nodes().to_vec(), effects: self.effects, scrolls: self.scrolls.nodes().to_vec(),
+            clips: self.clips.nodes().to_vec(), effects: self.effects, surfaces: self.surfaces, scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms, hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, distinct_hit_owners,
             still_backdrops: self.still_backdrops,
@@ -395,6 +462,7 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
     pub still_backdrops: &'a mut Vec<StillBackdropRect>,
+    pub damage: &'a mut Vec<Rect>,
 }
 
 pub struct SceneAssembly<T, O> {
@@ -405,6 +473,7 @@ pub struct SceneAssembly<T, O> {
     pub list: DisplayList,
     pub hits: OwnedHits<T, O>,
     pub still_backdrops: Vec<StillBackdropRect>,
+    pub damage: Vec<Rect>,
 }
 
 impl<T, O> SceneAssembly<T, O> {
@@ -415,14 +484,14 @@ impl<T, O> SceneAssembly<T, O> {
             .with_corner_radius(outer_corner_radius);
         Self {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
-            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), still_backdrops: Vec::new(),
+            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), still_backdrops: Vec::new(), damage: Vec::new(),
         }
     }
 
     pub fn splice_target(&mut self) -> SubtreeSpliceTarget<'_, T, O> {
         SubtreeSpliceTarget {
             transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
-            list: &mut self.list, hits: &mut self.hits, still_backdrops: &mut self.still_backdrops,
+            list: &mut self.list, hits: &mut self.hits, still_backdrops: &mut self.still_backdrops, damage: &mut self.damage,
         }
     }
 
@@ -436,7 +505,8 @@ impl<T, O> SceneAssembly<T, O> {
         self.transforms.resolve();
         self.effects.resolve();
         let hit_regions = self.hits.to_hit_test_regions();
-        let (full_redraw, dirty_rects) = damage.finish_frame(surface_hash, viewport, force_full);
+        let (full_redraw, mut dirty_rects) = damage.finish_frame(surface_hash, viewport, force_full);
+        if !full_redraw { dirty_rects.append(&mut self.damage); }
         let mut scene = SceneTransaction {
             display_list: Arc::new(self.list), transforms: self.transforms, clips: self.clips,
             effects: self.effects, scrolls: self.scrolls, hit_regions, dirty_rects, full_redraw,
@@ -452,6 +522,16 @@ impl<T, O> SceneAssembly<T, O> {
 }
 
 impl<T, O> RetainedSubtree<T, O> {
+    pub(crate) fn retire_surfaces<K: Clone + PartialEq>(&self, owner: &K, live: &[PaintedSurface], now_ns: u64, retired: &mut Vec<RetiredSurface<K>>) {
+        retired.retain(|surface| surface.owner != *owner || !live.iter().any(|painted| painted.key == surface.key));
+        let gone = |surface: &&PaintedSurface| !live.iter().any(|painted| painted.key == surface.key);
+        for surface in self.surfaces.iter().filter(gone) {
+            let nested = self.surfaces.iter().filter(gone).any(|outer| outer.key != surface.key
+                && outer.commands.start <= surface.commands.start && surface.commands.end <= outer.commands.end);
+            if !nested { retired.push(RetiredSurface::retire(owner.clone(), self, surface, now_ns)); }
+        }
+    }
+
     pub fn has_declared_a11y(&self) -> bool { !self.a11y_nodes.is_empty() }
     pub(crate) fn declares_a11y(&self) -> bool { self.declares_a11y }
     pub(crate) fn distinct_hit_owners(&self) -> &[O] { &self.distinct_hit_owners }

@@ -192,15 +192,19 @@ impl MotionTokens {
         }
     }
 
-    fn surface(self, scale: f32, [x, y]: [f32; 2], duration: Duration) -> SurfaceMotion {
+    fn surface(self, scale: f32, [x, y]: [f32; 2], duration: Duration, slides_out: bool) -> SurfaceMotion {
         let offset = [x * self.enter_offset, y * self.enter_offset];
-        SurfaceMotion { from: SurfaceFrame { opacity: 0.0, scale, offset }, enter: Transition::new(AnimProp::Opacity, self.ease_out, duration) }
+        let hidden = SurfaceFrame { opacity: 0.0, ..SurfaceFrame::SETTLED };
+        SurfaceMotion {
+            from: SurfaceFrame { scale, offset, ..hidden }, enter: Transition::new(AnimProp::Opacity, self.ease_out, duration),
+            to: if slides_out { SurfaceFrame { offset, ..hidden } } else { hidden }, exit: Transition::new(AnimProp::Opacity, self.ease_out, self.fast),
+        }
     }
 
-    pub fn dialog(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.emphasized) }
-    pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized) }
-    pub fn page(self, forward: bool) -> SurfaceMotion { self.surface(1.0, [if forward { 1.0 } else { 0.0 }, 0.0], self.standard) }
-    pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard) }
+    pub fn dialog(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.emphasized, false) }
+    pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized, true) }
+    pub fn page(self, direction: std::cmp::Ordering) -> SurfaceMotion { self.surface(1.0, [direction as i8 as f32, 0.0], self.standard, false) }
+    pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard, false) }
 
     pub const fn cross_fade(self) -> Transition {
         Transition::new(AnimProp::Opacity, self.ease_out, self.fast)
@@ -211,7 +215,14 @@ impl MotionTokens {
 pub struct ListMotion { pub shift: Transition, pub fade: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition }
+pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition, pub to: SurfaceFrame, pub exit: Transition }
+
+impl SurfaceMotion {
+    pub fn faded(self) -> Self {
+        let hidden = SurfaceFrame { opacity: 0.0, ..SurfaceFrame::SETTLED };
+        Self { from: hidden, to: hidden, ..self }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupMotion {

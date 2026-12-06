@@ -337,6 +337,10 @@ impl EffectId {
     const LOCAL: u32 = 1 << 31;
 
     pub const fn local(index: usize) -> Self { Self(Self::LOCAL | index as u32) }
+
+    pub const fn local_index(self) -> Option<usize> {
+        if self.0 & Self::LOCAL == 0 { None } else { Some((self.0 & !Self::LOCAL) as usize) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

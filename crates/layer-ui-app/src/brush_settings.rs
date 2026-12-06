@@ -93,7 +93,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     let values = view(snap).map(field_values).unwrap_or_default();
     let page = view(snap).map_or(0, |view| ctk::hash_key(("brush-settings", view.preset, std::mem::discriminant(&view.section), view.query.is_empty())));
     let form = &mut state.brush_settings.form;
-    form.sync(page, values, focused, font_size);
+    form.sync((page, 0), values, focused, font_size);
     form.acknowledge(snap.map_or(0, |snap| snap.acked_action_seq));
 }
 
