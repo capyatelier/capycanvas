@@ -835,6 +835,7 @@ dependencies = [
  "objc2-metal",
  "objc2-quartz-core",
  "objc2-ui-kit",
+ "percent-encoding",
  "wgpu",
 ]
 

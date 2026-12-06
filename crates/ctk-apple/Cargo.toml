@@ -7,11 +7,12 @@ license.workspace = true
 
 [dependencies]
 content-input = { path = "../content-input" }
+ctk-runtime = { path = "../ctk-runtime" }
+percent-encoding = "2"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ctk-scene = { path = "../ctk-scene" }
 ctk = { path = "../ctk" }
-ctk-runtime = { path = "../ctk-runtime" }
 wgpu.workspace = true
 accesskit = "0.25"
 libc = "0.2"
@@ -24,7 +25,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-metal", "CABase", "CADisplayLink", "CAFrameRateRange", "CALayer", "CAMetalLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIHoverGestureRecognizer", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "UITouch", "UITraitCollection", "UIUpdateActionPhase", "UIUpdateInfo", "UIUpdateLink", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }

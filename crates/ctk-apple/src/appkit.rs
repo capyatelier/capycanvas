@@ -11,8 +11,11 @@ use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
+use ctk_runtime::router::RouterInput;
+use ctk_runtime::services::{DragSession, DropPhase};
+use crate::clock::uptime_ns;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSEvent,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
     NSEventModifierFlags, NSEventPhase, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
@@ -25,6 +28,7 @@ use std::sync::Arc;
 pub(crate) struct ViewIvars {
     last_press: RefCell<Option<Retained<NSEvent>>>,
     cursor_hidden: Cell<bool>,
+    drag: RefCell<DragSession>,
 }
 
 define_class!(
@@ -131,6 +135,38 @@ define_class!(
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
             self.pointer_button(event, other_button(event), false);
+        }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            let types = sender.draggingPasteboard().types().map_or_else(Vec::new, |types| types.iter().map(|kind| kind.to_string()).collect());
+            self.ivars().drag.replace(crate::drop::started(&types));
+            self.drag(sender, DropPhase::Enter)
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            self.drag(sender, DropPhase::Move)
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            let input = self.ivars().drag.take().input(DropPhase::Leave, [0., 0.], None, uptime_ns());
+            with_state(|state| state.route(RouterInput::Drop(input)));
+        }
+
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let drag = self.ivars().drag.take();
+            let accepts = drag.accepts();
+            if accepts {
+                let files: Vec<_> = sender.draggingPasteboard().pasteboardItems().map_or_else(Vec::new, |items| items.iter()
+                    .filter_map(|item| item.stringForType(unsafe { NSPasteboardTypeFileURL }))
+                    .filter_map(|url| crate::drop::file(&url.to_string())).collect());
+                let input = drag.input(DropPhase::Drop, self.drag_location(sender), Some(files), uptime_ns());
+                with_state(|state| state.route(RouterInput::Drop(input)));
+            }
+            accepts
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -241,6 +277,20 @@ impl CtkView {
     fn location(&self, event: &NSEvent) -> [f32; 2] {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         [point.x as f32, point.y as f32]
+    }
+
+    fn drag_location(&self, sender: &ProtocolObject<dyn NSDraggingInfo>) -> [f32; 2] {
+        let point = self.convertPoint_fromView(sender.draggingLocation(), None);
+        [point.x as f32, point.y as f32]
+    }
+
+    fn drag(&self, sender: &ProtocolObject<dyn NSDraggingInfo>, phase: DropPhase) -> NSDragOperation {
+        let drag = self.ivars().drag.borrow().clone();
+        if drag.wanted() {
+            let input = drag.input(phase, self.drag_location(sender), None, uptime_ns());
+            with_state(|state| state.route(RouterInput::Drop(input)));
+        }
+        if drag.accepts() { NSDragOperation::Copy } else { NSDragOperation::None }
     }
 
     fn pointer_moved(&self, event: &NSEvent) {
@@ -366,6 +416,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
         NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, tracking, Some(&view), None)
     };
     view.addTrackingArea(&area);
+    view.registerForDraggedTypes(&objc2_foundation::NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
     let host_layer = view.layer().ok_or("The AppKit view has no backing layer")?;
     let target = VsyncTarget::new(Arc::clone(vsync));
     let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
