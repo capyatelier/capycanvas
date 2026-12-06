@@ -95,6 +95,32 @@ impl FramelessInsets {
         let top = client[1].clamp(work[1], work[3] - height);
         self.outer_for_client([left, top, left + width, top + height])
     }
+
+    pub(crate) fn restored_origin_under_pointer(self, pointer: [i32; 2], maximized_local: [i32; 2], maximized_width: i32, restored_outer_width: i32) -> [i32; 2] {
+        let restored_width = i64::from(restored_outer_width - 2 * self.side);
+        let along = i64::from(maximized_local[0]) * restored_width / i64::from(maximized_width.max(1));
+        [pointer[0] - along as i32 - self.side, pointer[1] - maximized_local[1]]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ContactMove {
+    pub pointer_id: u32,
+    grab: Option<[i32; 2]>,
+}
+
+impl ContactMove {
+    pub(crate) fn new(pointer_id: u32) -> Self {
+        Self { pointer_id, grab: None }
+    }
+
+    pub(crate) fn grab_at(&mut self, pointer: [i32; 2], window_origin: [i32; 2]) {
+        self.grab = Some([pointer[0] - window_origin[0], pointer[1] - window_origin[1]]);
+    }
+
+    pub(crate) fn window_origin(self, pointer: [i32; 2]) -> Option<[i32; 2]> {
+        self.grab.map(|grab| [pointer[0] - grab[0], pointer[1] - grab[1]])
+    }
 }
 
 pub(crate) fn workspace_work_area(work: [i32; 4], monitor: [i32; 4]) -> [i32; 4] {
@@ -203,6 +229,17 @@ mod tests {
         assert_eq!(top_taskbar, [1920, 0, 3840, 1032]);
         assert_eq!(insets.fit_to_work_area(insets.outer_for_client([1900, -10, 4000, 1200]), top_taskbar),
             insets.outer_for_client([1920, 0, 3840, 1032]));
+    }
+
+    #[test]
+    fn a_contact_move_keeps_the_grab_point_under_the_finger_and_restores_proportionally() {
+        let insets = FramelessInsets { side: 16, bottom: 16 };
+        let mut drag = ContactMove::new(7);
+        assert_eq!(drag.window_origin([500, 30]), None);
+        drag.grab_at([500, 30], [300, 10]);
+        assert_eq!(drag.window_origin([620, 410]), Some([420, 390]));
+        assert_eq!(insets.restored_origin_under_pointer([1440, 30], [1440, 30], 2880, 1232), [1440 - 600 - 16, 0]);
+        assert_eq!(insets.restored_origin_under_pointer([2000, 70], [720, 40], 2880, 1232), [2000 - 300 - 16, 30]);
     }
 
     #[test]

@@ -84,7 +84,7 @@ use crate::clock::{
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
 use crate::protocol::{
-    FramelessInsets, SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
+    ContactMove, FramelessInsets, SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
     encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
     rotation_deg_to_rad, tilt_deg_to_rad, workspace_work_area,
 };
@@ -269,6 +269,38 @@ fn restore_within_work_area(hwnd: HWND) {
     placement.showCmd = SW_RESTORE.0 as u32;
     if unsafe { SetWindowPlacement(hwnd, &placement) }.is_err() {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+}
+
+fn apply_pointer_outcome(cell: &RefCell<ShellState>, hwnd: HWND, outcome: PointerOutcome) -> bool {
+    match outcome {
+        PointerOutcome::Unhandled => return false,
+        PointerOutcome::Handled => {}
+        PointerOutcome::GrabWindowAt(pointer) => grab_window_at(cell, hwnd, pointer),
+        PointerOutcome::MoveWindowTo([x, y]) => {
+            let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+    true
+}
+
+fn grab_window_at(cell: &RefCell<ShellState>, hwnd: HWND, pointer: POINT) {
+    if unsafe { IsZoomed(hwnd) }.as_bool() {
+        let (mut client, mut local) = (RECT::default(), pointer);
+        let measured = unsafe { GetClientRect(hwnd, &mut client) }.is_ok() && unsafe { ScreenToClient(hwnd, &mut local) }.as_bool();
+        restore_within_work_area(hwnd);
+        let mut restored = RECT::default();
+        if measured && unsafe { GetWindowRect(hwnd, &mut restored) }.is_ok() {
+            let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
+            let [x, y] = insets.restored_origin_under_pointer(
+                [pointer.x, pointer.y], [local.x, local.y], client.right - client.left, restored.right - restored.left);
+            let _ = unsafe { SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        }
+    }
+    let mut window = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut window) };
+    if let Ok(mut state) = cell.try_borrow_mut() && let Some(drag) = state.contact_move.as_mut() {
+        drag.grab_at([pointer.x, pointer.y], [window.left, window.top]);
     }
 }
 
@@ -860,6 +892,19 @@ struct ShellState {
     active_win32_grants: HashMap<u64, (u64, bool)>,
     mouse_primary_grant_gen: Option<u64>,
     pointer_grant_gens: HashMap<u32, u64>,
+    contact_move: Option<ContactMove>,
+}
+
+enum MoveHandoff {
+    Mouse,
+    Contact(u32),
+}
+
+enum PointerOutcome {
+    Unhandled,
+    Handled,
+    GrabWindowAt(POINT),
+    MoveWindowTo([i32; 2]),
 }
 
 impl ShellState {
@@ -873,33 +918,46 @@ impl ShellState {
         )
     }
 
-    fn consume_win32_grant(&mut self, grant: PressGrant) -> bool {
+    fn consume_win32_grant(&mut self, grant: PressGrant) -> Option<u64> {
         let PressAuthority { contact_id, press_gen, native_serial: None } = grant.into_authority() else {
-            return false;
+            return None;
         };
-        let Some((stored_contact, consumed)) = self.active_win32_grants.get_mut(&press_gen) else {
-            return false;
-        };
+        let (stored_contact, consumed) = self.active_win32_grants.get_mut(&press_gen)?;
         if *consumed || *stored_contact != contact_id {
-            return false;
+            return None;
         }
         *consumed = true;
-        true
+        Some(press_gen)
     }
 
-    fn yield_pointer_to_system_move(&mut self, grant: PressGrant) -> bool {
-        if !self.consume_win32_grant(grant) {
-            return false;
-        }
-        self.mouse_buttons_down = 0;
-        if let Some(press_gen) = self.mouse_primary_grant_gen.take() {
-            self.active_win32_grants.remove(&press_gen);
+    fn yield_pointer_to_system_move(&mut self, grant: PressGrant) -> Option<MoveHandoff> {
+        let press_gen = self.consume_win32_grant(grant)?;
+        let contact = self.pointer_grant_gens.iter().find_map(|(&pointer_id, &granted)| (granted == press_gen).then_some(pointer_id));
+        if contact.is_none() {
+            self.mouse_buttons_down = 0;
+            if let Some(press_gen) = self.mouse_primary_grant_gen.take() {
+                self.active_win32_grants.remove(&press_gen);
+            }
         }
         let (touch_slots, _) = self.router.cancel_ui_captures(qpc_now_ns());
         for slot in touch_slots {
             self.clear_pointer_grant(slot as u32);
         }
-        true
+        Some(contact.map_or(MoveHandoff::Mouse, MoveHandoff::Contact))
+    }
+
+    fn follow_contact_move(&mut self, msg: u32, info: &POINTER_INFO) -> PointerOutcome {
+        let Some(drag) = self.contact_move else { return PointerOutcome::Unhandled };
+        let held = (info.pointerFlags & POINTER_FLAG_INCONTACT).0 != 0 && (info.pointerFlags & POINTER_FLAG_CANCELED).0 == 0;
+        if msg == WM_POINTERUPDATE && held {
+            let pointer = info.ptPixelLocation;
+            return drag.window_origin([pointer.x, pointer.y])
+                .map_or(PointerOutcome::GrabWindowAt(pointer), PointerOutcome::MoveWindowTo);
+        }
+        self.contact_move = None;
+        self.pen_down_ids.remove(&drag.pointer_id);
+        self.clear_pointer_grant(drag.pointer_id);
+        PointerOutcome::Handled
     }
 
     fn drags_window_at(&self, screen: POINT) -> bool {
@@ -1209,16 +1267,23 @@ impl ShellState {
                     }
                 }
                 ShellCmd::StartMove(grant) => {
-                    if cell.borrow_mut().yield_pointer_to_system_move(grant) {
-                        let _ = unsafe { ReleaseCapture() };
-                        let _ = unsafe {
-                            SendMessageW(
-                                hwnd,
-                                WM_NCLBUTTONDOWN,
-                                Some(WPARAM(HTCAPTION as usize)),
-                                Some(LPARAM(0)),
-                            )
-                        };
+                    let handoff = cell.borrow_mut().yield_pointer_to_system_move(grant);
+                    match handoff {
+                        Some(MoveHandoff::Mouse) => {
+                            let _ = unsafe { ReleaseCapture() };
+                            let _ = unsafe {
+                                SendMessageW(
+                                    hwnd,
+                                    WM_NCLBUTTONDOWN,
+                                    Some(WPARAM(HTCAPTION as usize)),
+                                    Some(LPARAM(0)),
+                                )
+                            };
+                        }
+                        Some(MoveHandoff::Contact(pointer_id)) => {
+                            cell.borrow_mut().contact_move = Some(ContactMove::new(pointer_id));
+                        }
+                        None => {}
                     }
                 }
                 ShellCmd::ShowWindowMenu(_) => {
@@ -1293,24 +1358,29 @@ impl ShellState {
             .clone()
     }
 
-    fn handle_pointer_message(&mut self, msg: u32, wparam: WPARAM) -> bool {
+    fn handle_pointer_message(&mut self, msg: u32, wparam: WPARAM) -> PointerOutcome {
         let pointer_id = pointer_id_from_wparam(wparam);
+        if self.contact_move.is_some_and(|drag| drag.pointer_id == pointer_id) {
+            let mut info = POINTER_INFO::default();
+            let _ = unsafe { GetPointerInfo(pointer_id, &mut info) };
+            return self.follow_contact_move(msg, &info);
+        }
         let mut kind = windows::Win32::UI::WindowsAndMessaging::POINTER_INPUT_TYPE::default();
         if unsafe { GetPointerType(pointer_id, &mut kind) }.is_err() {
-            return false;
+            return PointerOutcome::Unhandled;
         }
         match kind {
             PT_PEN => {
                 self.applied_cursor = None;
                 self.handle_pen_pointer(msg, pointer_id);
-                true
+                PointerOutcome::Handled
             }
             PT_TOUCH => {
                 self.applied_cursor = None;
                 self.handle_touch_pointer(msg, pointer_id);
-                true
+                PointerOutcome::Handled
             }
-            _ => false,
+            _ => PointerOutcome::Unhandled,
         }
     }
 
@@ -1882,9 +1952,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE
         | WM_POINTERCAPTURECHANGED => {
-            if let Ok(mut state) = cell.try_borrow_mut()
-                && state.handle_pointer_message(msg, wparam)
-            {
+            let outcome = cell.try_borrow_mut().map_or(PointerOutcome::Unhandled, |mut state| state.handle_pointer_message(msg, wparam));
+            if apply_pointer_outcome(cell, hwnd, outcome) {
                 return LRESULT(0);
             }
         }
@@ -2174,6 +2243,7 @@ fn spawn_win32_shell_thread(
                     active_win32_grants: HashMap::new(),
                     mouse_primary_grant_gen: None,
                     pointer_grant_gens: HashMap::new(),
+                    contact_move: None,
                 }));
 
                 unsafe {

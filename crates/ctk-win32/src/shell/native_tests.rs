@@ -16,6 +16,23 @@ unsafe extern "system" fn observe_cursor(code: i32, w: WPARAM, l: LPARAM) -> LRE
 const CURSOR_QUERY: usize = 0x4354_4b43;
 static OBSERVED_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+type ShellStep = Option<Box<dyn FnOnce(&RefCell<ShellState>, HWND) + Send>>;
+const SHELL_STEP: usize = 0x4354_4b53;
+
+unsafe extern "system" fn run_shell_step(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let msg = unsafe { &*(l.0 as *const CWPSTRUCT) };
+        let state = unsafe { GetWindowLongPtrW(msg.hwnd, GWLP_USERDATA) } as *const RefCell<ShellState>;
+        if msg.message == WM_NULL && msg.wParam.0 == SHELL_STEP
+            && let Some(step) = unsafe { (*(msg.lParam.0 as *mut ShellStep)).take() }
+            && let Some(cell) = unsafe { state.as_ref() }
+        {
+            step(cell, msg.hwnd);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
 struct NativeWindow {
     ready: ShellReady<Win32EmbeddedSurface>,
     shared: Arc<RuntimeCore>,
@@ -37,6 +54,14 @@ impl NativeWindow {
         Self { ready, shared, ui: ui_rx, thread: Some(thread) }
     }
     fn hwnd(&self) -> HWND { HWND(self.ready.embedded.hwnd as _) }
+    fn on_shell(&self, step: impl FnOnce(&RefCell<ShellState>, HWND) + Send + 'static) {
+        let owner = unsafe { GetWindowThreadProcessId(self.hwnd(), None) };
+        let hook = unsafe { SetWindowsHookExW(WH_CALLWNDPROC, Some(run_shell_step), None, owner) }.unwrap();
+        let mut step: ShellStep = Some(Box::new(step));
+        self.message(WM_NULL, SHELL_STEP, (&mut step as *mut ShellStep) as isize);
+        unsafe { UnhookWindowsHookEx(hook) }.unwrap();
+        assert!(step.is_none(), "the shell thread did not run the step");
+    }
     fn screen_point(&self, [x, y]: [f32; 2]) -> POINT {
         let (client, scale) = (self.client_rect(), self.shared.shell.layout.load().scale as f32);
         POINT { x: client.left + (x * scale).round() as i32, y: client.top + (y * scale).round() as i32 }
@@ -256,4 +281,65 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
         logical_size: [120, 120], anchor_rect: Rect::new(300., 90., 10., 10.), opened_input_ns: 1000,
     }));
     assert_eq!(window.hit_test([400., 30.]), HTCLIENT, "a press outside an open menu dismisses it before any window move");
+}
+
+#[test]
+fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_screen_until_release() {
+    fn touch(cell: &RefCell<ShellState>, hwnd: HWND, message: u32, id: u32, point: POINT, flags: u32) {
+        let info = POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, ptPixelLocation: point,
+            pointerFlags: windows::Win32::UI::Input::Pointer::POINTER_FLAGS(flags), ..Default::default() };
+        let outcome = {
+            let mut state = cell.borrow_mut();
+            if state.contact_move.is_some_and(|drag| drag.pointer_id == id) {
+                state.follow_contact_move(message, &info)
+            } else {
+                state.route_touch_pointer(message, id, &info);
+                PointerOutcome::Handled
+            }
+        };
+        apply_pointer_outcome(cell, hwnd, outcome);
+    }
+    const HELD: u32 = 0x6;
+    let window = NativeWindow::new("ctk.test.contact-window-move");
+    let mut hits = ctk_scene::HitRegionBuilder::new();
+    hits.push(Rect::new(100., 8., 120., 32.), true, None);
+    window.shared.ui.publish_presented_hits(29, hits.build());
+    let path = [[150., 24.], [160., 24.], [175., 26.], [190., 30.], [200., 90.], [205., 160.]].map(|p| window.screen_point(p));
+    window.on_shell(move |cell, hwnd| {
+        touch(cell, hwnd, WM_POINTERDOWN, 41, path[0], HELD);
+        for point in &path[1..] { touch(cell, hwnd, WM_POINTERUPDATE, 41, *point, HELD); }
+        touch(cell, hwnd, WM_POINTERUP, 41, path[5], 0);
+    });
+    let packets: Vec<_> = window.ui.try_iter().filter_map(|msg| match msg {
+        ShellUiMsg::Pointer { phase, position_logical, .. } => Some((phase, position_logical)),
+        _ => None,
+    }).collect();
+    assert_eq!(packets.iter().map(|(phase, _)| *phase).collect::<Vec<_>>(),
+        [PointerPhase::Down, PointerPhase::Move, PointerPhase::Move, PointerPhase::Move, PointerPhase::Move, PointerPhase::Move, PointerPhase::Up]);
+    assert!(packets.windows(2).all(|pair| pair[1].1[0] > pair[0].1[0] || pair[1].0 == PointerPhase::Up));
+    assert!((packets[5].1[1] - 160.).abs() < 1., "the contact keeps tracking after it leaves the control");
+
+    let start = window.screen_point([150., 24.]);
+    window.on_shell(move |cell, hwnd| touch(cell, hwnd, WM_POINTERDOWN, 42, start, HELD));
+    let grant = window.ui.try_iter().find_map(|msg| match msg {
+        ShellUiMsg::Pointer { phase: PointerPhase::Down, press_grant, .. } => press_grant,
+        _ => None,
+    }).unwrap();
+    window.command(ShellCmd::StartMove(grant));
+    assert!(window.ui.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, .. })));
+    let mut before = RECT::default();
+    unsafe { GetWindowRect(window.hwnd(), &mut before) }.unwrap();
+    window.on_shell(move |cell, hwnd| {
+        touch(cell, hwnd, WM_POINTERUPDATE, 42, POINT { x: start.x + 2, y: start.y + 3 }, HELD);
+        touch(cell, hwnd, WM_POINTERUPDATE, 42, POINT { x: start.x + 32, y: start.y + 43 }, HELD);
+        touch(cell, hwnd, WM_POINTERUP, 42, POINT { x: start.x + 32, y: start.y + 43 }, 0);
+    });
+    let mut after = RECT::default();
+    unsafe { GetWindowRect(window.hwnd(), &mut after) }.unwrap();
+    assert_eq!([after.left - before.left, after.top - before.top], [30, 40]);
+    assert!(!window.ui.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { .. })), "a moving contact never reaches the UI");
+    let next = window.screen_point([150., 24.]);
+    window.on_shell(move |cell, hwnd| touch(cell, hwnd, WM_POINTERDOWN, 42, next, HELD));
+    assert!(window.ui.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
+        "the released contact id routes to the UI again");
 }
