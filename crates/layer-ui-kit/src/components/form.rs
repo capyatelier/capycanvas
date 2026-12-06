@@ -9,6 +9,8 @@ use ctk::{Border, Button, DialogKey, DialogScroll, Interaction, LocalHit, MenuBu
     SegmentedControl, SegmentedItem, TextField, TextFieldEvent, TextFieldKind, TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
+use layer_ui::{NumericControl, NumericOperation};
+
 use crate::{CapyButton, CapyClass, CapyMenuButton, CapySegmented, CapyTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -39,6 +41,16 @@ pub struct FormRow<'a, I> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormSwatch { pub color: Color, pub aspect: Option<f32> }
 
+impl FormSwatch {
+    pub fn rgb(color: layer_core::color::RgbColor, aspect: Option<f32>) -> Self {
+        let [r, g, b, _] = color.rgba.map(f64::from);
+        let [r, g, b] = color.space.convert(layer_core::color::RgbSpace::Srgb, [r, g, b]).map(|v| v as f32);
+        Self { color: Color::rgba(r, g, b, color.rgba[3]), aspect }
+    }
+
+    pub fn hex(hex: layer_color::HexColor) -> Self { Self { color: crate::color_from_hex(hex, 1.0), aspect: None } }
+}
+
 pub struct FormEntry<'a> {
     pub label: &'a str,
     pub detail: &'a str,
@@ -47,12 +59,21 @@ pub struct FormEntry<'a> {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileSize { Preview, Large, Medium, Small }
+
+impl TileSize {
+    fn min_width(self) -> f32 {
+        match self { Self::Preview => f32::MAX, Self::Large => 132.0, Self::Medium => 104.0, Self::Small => 88.0 }
+    }
+}
+
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
     Note(&'a str),
     Row(FormRow<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
-    Tiles { id: I, entries: Vec<FormEntry<'a>>, min_width: f32 },
+    Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
 }
 
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
@@ -112,8 +133,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Note(text) => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
             FormBlock::Row(row) => self.row_height(ctx, theme, row, width),
             FormBlock::List { entries, .. } => entries.iter().map(|e| m.entry_height(e)).sum(),
-            FormBlock::Tiles { entries, min_width, .. } => {
-                let columns = m.tile_columns(width, *min_width);
+            FormBlock::Tiles { entries, size, .. } => {
+                let columns = m.tile_columns(width, size.min_width());
                 let rows = entries.len().div_ceil(columns) as f32;
                 rows * (m.tile_height(m.tile_width(width, columns)) + m.gap)
             }
@@ -151,8 +172,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         paint_entry(ctx, theme, &m, entry, cell, state);
                     }
                 }
-                FormBlock::Tiles { id, entries, min_width } => {
-                    let columns = m.tile_columns(area.width, *min_width);
+                FormBlock::Tiles { id, entries, size } => {
+                    let columns = m.tile_columns(area.width, size.min_width());
                     let tile = m.tile_width(area.width, columns);
                     for (index, entry) in entries.iter().enumerate() {
                         let (row, column) = (index / columns, index % columns);
@@ -224,8 +245,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let unit_width = if unit.is_empty() { 0.0 } else { ctx.measure_text(unit, m.label, None).width.ceil() + m.gap };
                 let input = Rect::new(control.x, control.y, (control.width - step * 2.0 - unit_width).max(m.control), control.height);
                 let (hit, node) = (binding.bind)(part(FormTarget::Field));
-                let focus = if row.enabled { MountedFocus::Text } else { MountedFocus::Button };
-                let world = row.enabled.then(|| MountedControl { hit, spec: focus.control(node, CursorIcon::Text), shape: MountedHitShape::Rect }
+                let world = row.enabled.then(|| MountedControl { hit, spec: MountedFocus::Text.control(node, CursorIcon::Text), shape: MountedHitShape::Rect }
                     .bind(ctx, binding.owner, input, binding.clip)).flatten();
                 let state = ctx.interaction_for_owned(&binding.owner, &hit, Some(node)).with(Interaction::DISABLED, !row.enabled);
                 if let Some(field) = field {
@@ -340,51 +360,81 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+pub enum FormValue<'a> {
+    Text(&'a str),
+    Search(&'a str),
+    Number(&'a NumericControl, f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum FormEvent<I> {
     Text(I, TextFieldEvent),
+    Number(I, f64),
     Escape(Option<(I, String)>),
     Press(NodeId),
 }
 
+type Numbers<I> = HashMap<I, (NumericControl, f64)>;
+
 pub struct FormHost<I> {
     fields: HashMap<I, TextField>,
+    numbers: Numbers<I>,
     scroll: DialogScroll,
 }
 
 impl<I> Default for FormHost<I> {
-    fn default() -> Self { Self { fields: HashMap::new(), scroll: DialogScroll::default() } }
+    fn default() -> Self { Self { fields: HashMap::new(), numbers: HashMap::new(), scroll: DialogScroll::default() } }
+}
+
+fn focused_in<I: Copy>(fields: &mut HashMap<I, TextField>, focused: Option<NodeId>) -> Option<(I, &mut TextField)> {
+    fields.iter_mut().find(|(_, field)| field.focused_by(focused)).map(|(id, field)| (*id, field))
+}
+
+fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<TextFieldEvent>) -> Update<FormEvent<I>> {
+    update.flat_map(|event| match (numbers.get(&item), event) {
+        (Some((control, value)), TextFieldEvent::Submitted(text) | TextFieldEvent::Blurred(text)) =>
+            control.resolve(*value, NumericOperation::Expression { text }).map_or_else(|_| Update::ignored(), |v| Update::intent(FormEvent::Number(item, v.value))),
+        (Some(_), _) => Update::ignored(),
+        (None, event) => Update::intent(FormEvent::Text(item, event)),
+    }).with_ime_changed()
 }
 
 impl<I: Copy + Eq + Hash> FormHost<I> {
-    pub fn sync<'a>(&mut self, page: u64, values: impl IntoIterator<Item = (I, TextFieldKind, &'a str)>, focused: Option<NodeId>, font_size: f32) {
+    pub fn sync<'a>(&mut self, page: u64, values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) {
         self.scroll.show(page);
+        self.numbers.clear();
         let mut live = Vec::new();
-        for (id, kind, text) in values {
+        for (id, value) in values {
             live.push(id);
+            let (kind, text) = match value {
+                FormValue::Text(text) => (TextFieldKind::Text, text.to_owned()),
+                FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
+                FormValue::Number(control, value) => {
+                    self.numbers.insert(id, (control.clone(), value));
+                    (TextFieldKind::Text, control.resolve(value, NumericOperation::Format).map(|v| v.text).unwrap_or_default())
+                }
+            };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
-            if !field.is_open() || (!field.focused_by(focused) && field.value() != text) { field.open(text, font_size, 1.0); }
+            if !field.is_open() || (!field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
         }
         self.fields.retain(|id, _| live.contains(id));
     }
 
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
-
-    fn focused(&mut self, focused: Option<NodeId>) -> Option<(I, &mut TextField)> {
-        self.fields.iter_mut().find(|(_, field)| field.focused_by(focused)).map(|(id, field)| (*id, field))
-    }
-
-    pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { self.focused(focused).map(|(_, field)| field) }
+    pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn field_focused(&self, focused: Option<NodeId>) -> bool { self.fields.values().any(|field| field.focused_by(focused)) }
 
-    fn text(item: I, update: Update<TextFieldEvent>) -> Update<FormEvent<I>> {
-        update.map(|event| FormEvent::Text(item, event)).with_ime_changed()
+    pub fn step(&self, part: FormPart<I>) -> Option<FormEvent<I>> {
+        let FormTarget::Step(steps) = part.target else { return None };
+        let (control, value) = self.numbers.get(&part.item)?;
+        control.resolve(*value, NumericOperation::Step { steps: f64::from(steps) }).ok().map(|v| FormEvent::Number(part.item, v.value))
     }
 
     pub fn blur(&mut self, lost: NodeId) -> Update<FormEvent<I>> {
-        match self.focused(Some(lost)) {
-            Some((item, field)) => Self::text(item, field.blur(lost)),
+        match focused_in(&mut self.fields, Some(lost)) {
+            Some((item, field)) => events(&self.numbers, item, field.blur(lost)),
             None => Update::ignored(),
         }
     }
@@ -395,15 +445,15 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             Some(item) => self.fields.get_mut(&item).map(|field| (item, field.pointer(event, true))),
             None => self.fields.iter_mut().find(|(_, field)| field.is_selecting()).map(|(item, field)| (*item, field.pointer(event, false))),
         };
-        selection.map_or_else(Update::ignored, |(item, update)| Self::text(item, update))
+        selection.map_or_else(Update::ignored, |(item, update)| events(&self.numbers, item, update))
     }
 
     pub fn key(&mut self, focused: Option<NodeId>, key: &KeyPress) -> Update<FormEvent<I>> {
         let escape = dialog_key(key) == DialogKey::Escape;
-        if let Some((item, field)) = self.focused(focused) {
+        if let Some((item, field)) = focused_in(&mut self.fields, focused) {
             if escape && !field.is_composing() { return Update::intent(FormEvent::Escape(Some((item, field.value())))); }
             let update = field.key(key);
-            if update.consumed || update.has_intents() { return Self::text(item, update); }
+            if update.consumed || update.has_intents() { return events(&self.numbers, item, update); }
         }
         match dialog_key(key) {
             DialogKey::Escape => Update::intent(FormEvent::Escape(None)),
@@ -414,11 +464,11 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
 
     pub fn ime(&mut self, focused: Option<NodeId>, ime: &ImeEvent) -> Option<Update<FormEvent<I>>> {
-        self.focused(focused).map(|(item, field)| Self::text(item, field.ime(ime)))
+        focused_in(&mut self.fields, focused).map(|(item, field)| events(&self.numbers, item, field.ime(ime)))
     }
 
     pub fn set_text(&mut self, node: NodeId, text: &str) -> Option<Update<FormEvent<I>>> {
-        self.focused(Some(node)).map(|(item, field)| Self::text(item, field.set_text(text)))
+        focused_in(&mut self.fields, Some(node)).map(|(item, field)| events(&self.numbers, item, field.set_text(text)))
     }
 
     pub fn wheel(&mut self, delta: f32) -> Update<FormEvent<I>> {

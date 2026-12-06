@@ -9,11 +9,16 @@ use layer_ui::{DocumentRequest, Localizer};
 use crate::theme::CapyTheme;
 
 const PULSE_SPAN: f32 = 0.3;
+const PULSE_PERIOD_NS: u64 = 1_500_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProgressAmount {
     Fraction(f32),
     Pulse(f32),
+}
+
+impl ProgressAmount {
+    pub fn pulse_at(now_ns: u64) -> Self { Self::Pulse((now_ns % PULSE_PERIOD_NS) as f32 / PULSE_PERIOD_NS as f32) }
 }
 
 #[derive(Clone, Debug, PartialEq)]

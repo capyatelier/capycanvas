@@ -196,6 +196,9 @@ pub fn new_drawing_layout(width: f32) -> NewDrawingLayout {
         fit: [196, if single_pane { 104 } else { 214 }] }
 }
 
+pub const NEW_DRAWING_DIALOG_SIZE: [f32; 2] = [720., 500.];
+pub const PREFERENCES_DIALOG_SIZE: [f32; 2] = [1000., 744.];
+
 pub fn preferences_content_width(width: f32, minimum: f32) -> f32 {
     let lower = 400_f32.max(minimum + 24.);
     let upper = 600_f32.max(lower);

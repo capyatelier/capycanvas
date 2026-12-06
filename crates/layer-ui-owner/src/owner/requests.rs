@@ -229,11 +229,8 @@ impl HostRequests {
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
                     let settings = settings.clone();
-                    self.submit(id, move || ResultKind::Action(services.settings_path().and_then(|path| match path {
-                        Some(path) => serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())
-                            .and_then(|bytes| layer_core::package::session_store::atomic_replace(&path, &bytes)),
-                        None => Ok(()),
-                    })));
+                    self.submit(id, move || ResultKind::Action(services.settings_path()
+                        .and_then(|path| path.map_or(Ok(()), |path| write_settings(&path, &settings)))));
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let expectation = session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref());
@@ -329,6 +326,11 @@ impl HostRequests {
         }?;
         Ok(selected.then_some(result))
     }
+}
+
+pub(super) fn write_settings(path: &Path, settings: &layer_ui::Settings) -> Result<(), String> {
+    serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())
+        .and_then(|bytes| layer_core::package::session_store::atomic_replace(path, &bytes))
 }
 
 fn native_location(path: &Path, localization: &Localizer) -> Result<DocumentLocation, String> {

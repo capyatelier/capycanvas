@@ -332,7 +332,8 @@ pub(crate) async fn run(w: &Rc<Workspace>) -> Result<Option<NewDrawingOrder>, St
 impl NewDrawing {
     fn build(w: &Rc<Workspace>) -> Rc<Self> {
         let localization = w.localization();
-        let dialog = adw::Dialog::builder().content_width(720).content_height(500).build();
+        let [width, height] = NEW_DRAWING_DIALOG_SIZE.map(|extent| extent as i32);
+        let dialog = adw::Dialog::builder().content_width(width).content_height(height).build();
         dialog.set_widget_name("new-drawing-dialog");
         dialog.add_css_class("picker-dialog");
         dialog.add_css_class("new-drawing-dialog");

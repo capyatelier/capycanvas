@@ -4720,6 +4720,35 @@ mod tests {
     }
 
     #[test]
+    fn preference_edits_save_through_the_settings_request_and_reload_with_released_keys() {
+        use layer_ui::{HostRequestKind, PreferenceAction, PreferenceKind, PreferenceValue, Settings, SettingsPage};
+        let dir = std::env::temp_dir().join(format!("capy-settings-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, include_bytes!("../../layer-ui/tests/compat/1.0.15/settings-complete.json")).unwrap();
+        let localization = Localizer::shared(UiLanguage::English);
+        let released = layer_host::storage::read_saved_settings(&path).unwrap();
+        let mut session = UiSession::from_project_localized(DummyRenderer, layer_ui::new_drawing(64, 64, &localization).unwrap(),
+            None, [800, 600], Platform::Gtk, localization.clone()).unwrap();
+        session.dispatch(UiAction::RestoreSettings { settings: Box::new(Settings::restore_localized(&released, &localization)) }).unwrap();
+        session.dispatch(UiAction::OpenSettings { page: SettingsPage::Touch }).unwrap();
+        let view = session.preferences().unwrap();
+        let (id, active) = view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
+            .find_map(|row| match row.kind { PreferenceKind::Switch { active } if row.enabled => Some((row.id, active)), _ => None }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id, value: PreferenceValue::Bool(!active) } }).unwrap();
+        let saved = session.state().requests.iter().rev().find_map(|request| match &request.kind {
+            HostRequestKind::SaveSettings { settings } => Some(settings.clone()), _ => None,
+        }).expect("a preference edit asks the host to save settings");
+        requests::write_settings(&path, &saved).unwrap();
+        let written = layer_host::storage::read_saved_settings(&path).unwrap();
+        assert_eq!(Settings::restore_localized(&written, &localization), *saved);
+        assert_ne!(*saved, Settings::restore_localized(&released, &localization));
+        let keys = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap().as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert!(keys(&released).is_subset(&keys(&written)), "saving keeps every released settings key");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn capy_package_detection_and_open_loads_saved_drawing_and_fingerprint() {
         let base = std::env::var_os("TMPDIR")
             .map(PathBuf::from)

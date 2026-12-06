@@ -281,6 +281,14 @@ impl<B: Copy, O: Copy + Eq + Hash> DialogHeaderBar<'_, B, O> {
     }
 }
 
+pub struct DialogScrollArea<'a, K, C> {
+    pub pool: &'a StableTransformPool<K>,
+    pub key: K,
+    pub class: C,
+    pub viewport: Rect,
+    pub content_height: f32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DialogScroll {
     page: u64,
@@ -303,9 +311,10 @@ impl DialogScroll {
     }
 
     pub fn paint<K: Eq + Hash, T, O, C: Copy, Th: ScrollbarCatalog<Class = C>, R>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, class: C, pool: &StableTransformPool<K>, key: K,
-        viewport: Rect, content_height: f32, target: T, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, target: T,
+        content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
+        let DialogScrollArea { pool, key, class, viewport, content_height } = area;
         let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset };
         self.max.set((content_height - viewport.height).max(0.0));
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);

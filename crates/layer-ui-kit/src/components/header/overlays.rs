@@ -5,7 +5,7 @@ use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
-use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogResponse, DialogScroll,
+use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogResponse, DialogScroll, DialogScrollArea,
     DialogSlot, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart};
 use crate::components::progress::Progress;
@@ -193,7 +193,7 @@ impl AlertPrompt {
 pub struct PageButton<'a, I> {
     pub item: FormPart<I>,
     pub label: &'a str,
-    pub icon: Option<&'static str>,
+    pub back: bool,
     pub class: CapyButton,
     pub enabled: bool,
 }
@@ -214,6 +214,13 @@ pub struct PageDialog<'a, I, K> {
 pub struct ProgressDialog<'a> {
     pub progress: Progress,
     pub cancel: Option<(&'a str, u64)>,
+}
+
+impl<'a> ProgressDialog<'a> {
+    pub fn for_job(job: &layer_ui::snapshot::RequestProgress, cancel: &'a str, now_ns: u64) -> Self {
+        let amount = crate::components::progress::ProgressAmount::pulse_at(now_ns);
+        Self { progress: Progress { title: job.title.clone(), amount }, cancel: job.cancellable.then_some((cancel, job.job)) }
+    }
 }
 
 pub struct DialogView<'a, I = (), K = ()> {
@@ -281,7 +288,7 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     let layout = frame.layout([style.response_height, frame.area.height, 0.0]);
     let header = |button: &PageButton<'p, I>, controls: &mut ChromeMount<O, OverlayPart<A, I>>| -> DialogHeaderButton<'p, CapyButton> {
         let part = OverlayPart::Form(button.item);
-        DialogHeaderButton { label: button.label, icon: button.icon, class: button.class, node: part.node().expect("form parts have nodes"),
+        DialogHeaderButton { label: button.label, icon: button.back.then_some(theme.metrics.icons.submenu_back), class: button.class, node: part.node().expect("form parts have nodes"),
             hit: controls.hit(part), enabled: button.enabled }
     };
     let (mut start, mut end) = (page.start.as_ref().map(|b| header(b, controls)), page.end.as_ref().map(|b| header(b, controls)));
@@ -309,7 +316,8 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
             if let (Some(side), Some(pane)) = (&page.side, pane) {
                 side.paint(ctx, theme, pane, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: pane, bind: &mut bind });
             }
-            page.scroll.paint(ctx, theme, CapyClass, page.pool, page.scroll_key.clone(), content, height, target, |ctx, rect| {
+            let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height };
+            page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
                 page.form.paint(ctx, theme, rect, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: content, bind: &mut bind });
             });
         }

@@ -382,8 +382,7 @@ pub(crate) fn update_snapshot(
     let dialog = crate::dialogs::OpenDialog::of(&next);
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
     let values = dialog.as_ref().map(|dialog| dialog.field_values()).unwrap_or_default();
-    state.dialogs.sync(dialog.map_or(0, |dialog| dialog.page_key(single_pane)), values.iter().map(|(item, kind, text)| (*item, *kind, text.as_str())),
-        components.focused_node(), CAPY_METRICS.typography.body.size);
+    state.dialogs.sync(dialog.map_or(0, |dialog| dialog.page_key(single_pane)), values, components.focused_node(), CAPY_METRICS.typography.body.size);
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {

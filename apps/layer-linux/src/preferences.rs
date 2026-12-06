@@ -405,10 +405,11 @@ impl Preferences {
         let localization = crate::launch_localization();
         let copy = NativeCopy::new(localization);
         let title = localization.text(MessageId::SETTINGS_TITLE);
+        let [width, height] = PREFERENCES_DIALOG_SIZE.map(|extent| extent as i32);
         let dialog = adw::Dialog::builder()
             .title(title.as_ref())
-            .content_width(1000)
-            .content_height(744)
+            .content_width(width)
+            .content_height(height)
             .build();
         dialog.add_css_class("layer-preferences");
         let stack = adw::ViewStack::builder().hhomogeneous(false).vhomogeneous(false).build();

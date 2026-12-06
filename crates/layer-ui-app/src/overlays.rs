@@ -9,7 +9,7 @@ use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, Comma
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
     a11y, hit::ComponentKey,
@@ -137,10 +137,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let ctx = inputs.current_frame();
     let (frame, state) = (ctx.frame(), ctx.state());
     let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
-    let (back, cancel) = (crate::dialogs::back_label(loc), loc.text(layer_ui::MessageId::COMMON_CANCEL));
+    let (back, cancel) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL));
     let dialog = frame.snapshot.and_then(OpenDialog::of);
     let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, &back, editor, &state.allocator));
-    let progress = frame.snapshot.and_then(|snap| crate::dialogs::progress(snap, &cancel, frame.now_ns));
+    let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: AlertPrompt::top(pending, recovery), page, progress };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
@@ -165,12 +165,15 @@ pub(crate) fn handle_popups_pointer(
 
 pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
     let state = ctx.state();
-    let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return update.flat_map(|_| Update::consumed()) };
+    let dialog = state.snapshot.as_deref().filter(|s| s.progress.is_none()).and_then(OpenDialog::of);
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
-    update.flat_map(|event| match event {
-        FormEvent::Text(item, event) => action(dialog.commit(item, &event)),
-        FormEvent::Escape(focused) => action(dialog.escape(single_pane(state), focused)),
-        FormEvent::Press(node) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
+    update.flat_map(|event| match (event, &dialog) {
+        (FormEvent::Press(node), _) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
+        (FormEvent::Escape(_), None) => overlay_click(ctx, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID).unwrap_or_else(Update::consumed),
+        (_, None) => Update::consumed(),
+        (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event)),
+        (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
+        (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
     })
 }
 
@@ -205,6 +208,7 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     let state = ctx.state();
     let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return Update::consumed() };
     let node = OverlayPart::Form(part).node();
+    if let Some(step) = state.dialogs.step(part) { return form_update(ctx, Update::intent(step)); }
     let update = match dialog.activate(part, single_pane(state)) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Menu(model)) => {
@@ -257,17 +261,10 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 
 fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppIntent>> {
     let focused = ctx.focused();
-    let snap = ctx.state().snapshot.clone()?;
-    if snap.progress.is_some() {
-        return Some(match dialog_key(key) {
-            DialogKey::Escape => overlay_click(ctx, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID).unwrap_or_else(Update::consumed),
-            DialogKey::Traverse => Update::ignored(),
-            _ => Update::consumed(),
-        });
-    }
-    OpenDialog::of(&snap)?;
-    let form = ctx.state_mut().dialogs.key(focused, key);
-    Some(form_update(ctx, form))
+    ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
+        let form = ctx.state_mut().dialogs.key(focused, key);
+        form_update(ctx, form)
+    })
 }
 
 pub(crate) fn handle_popups_ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<AppIntent> {

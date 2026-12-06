@@ -1356,6 +1356,29 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
 }
 
 #[test]
+fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() {
+    use layer_ui::{LengthUnit, NewDrawingAction};
+    let headless = HeadlessApp::launch_default().unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    assert!(settled(&|s| s.document.new_drawing.is_some()), "a New request opens the shared dialog");
+    for action in [NewDrawingAction::Linked { linked: false }, NewDrawingAction::Unit { unit: LengthUnit::Px }, NewDrawingAction::Width { value: 640. },
+        NewDrawingAction::Height { value: 480. }, NewDrawingAction::Name { text: "Harbor".into() }, NewDrawingAction::Create] {
+        app.dispatch(UiAction::NewDrawing { action }).unwrap();
+    }
+    assert!(settled(&|s| s.host.requests.is_empty() && s.document.new_drawing.is_none() && s.document.tabs.len() == 2
+        && s.document.tabs.iter().any(|tab| tab.active && (tab.width, tab.height) == (640, 480))
+        && s.document.document_file.unsaved_name.as_deref() == Some("Harbor")), "Create adopts a new named drawing and completes the request");
+    headless.close();
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(
