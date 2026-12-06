@@ -424,8 +424,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     {
         if self.popups.top_menu().is_none() { return false; }
         self.hover_sample = None;
-        let hit = self.popups.hit_pane(pos);
-        let changed = self.popups.hover_menu_item(hit);
+        let changed = self.popups.pointer_moved(pos);
         self.set_hovered_cursor(Some(CursorIcon::Default)) || changed
     }
 

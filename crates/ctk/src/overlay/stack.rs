@@ -469,6 +469,7 @@ pub struct PopupStack<M, A> {
     menus: Vec<PopupModel<M, A>>,
     prefer_pages: bool,
     touch: Option<MenuTouch>,
+    pointer: Option<[f32; 2]>,
     opener: Option<(MountId, Option<NodeId>)>,
     entrance: Option<PopupFade>,
     exit: Option<PopupExit<M, A>>,
@@ -490,6 +491,7 @@ impl<M, A> Default for PopupStack<M, A> {
             menus: Vec::new(),
             prefer_pages: false,
             touch: None,
+            pointer: None,
             opener: None,
             entrance: None,
             exit: None,
@@ -733,6 +735,7 @@ impl<M, A> PopupStack<M, A> {
             pane.reveal(idx);
             if !self.open_submenu_with_mode(idx, next.keyboard_focus, true) { break; }
         }
+        self.follow_pointer();
         self.bump_content_rev();
         true
     }
@@ -828,9 +831,29 @@ impl<M, A> PopupStack<M, A> {
         true
     }
 
-    pub fn scroll_menu(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
+    pub fn scroll_menu(&mut self, pos: [f32; 2], delta_y: f32) -> bool
+    where M: Clone, A: Clone,
+    {
         let Some((level, _)) = self.hit_pane(pos) else { return false };
-        self.scroll_pane_to(level, self.menus[level].scroll_y + delta_y)
+        let scrolled = self.scroll_pane_to(level, self.menus[level].scroll_y + delta_y);
+        scrolled | self.follow_pointer()
+    }
+
+    pub fn pointer_moved(&mut self, pos: [f32; 2]) -> bool
+    where M: Clone, A: Clone,
+    {
+        self.pointer = self.menu_bounds().map(|bounds| [pos[0] + bounds.x, pos[1] + bounds.y]);
+        self.hover_menu_item(self.hit_pane(pos))
+    }
+
+    fn follow_pointer(&mut self) -> bool
+    where M: Clone, A: Clone,
+    {
+        let pointer_last = self.menus.last().is_some_and(|top| !top.keyboard_focus);
+        match self.pointer.filter(|_| pointer_last).zip(self.menu_bounds()) {
+            Some(([x, y], bounds)) => self.hover_menu_item(self.hit_pane([x - bounds.x, y - bounds.y])),
+            None => false,
+        }
     }
 
     pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> Option<[f32; 2]> {
@@ -1002,6 +1025,7 @@ impl<M, A> PopupStack<M, A> {
         self.exit = self.last_style.filter(|_| !dismissed).and_then(|style| PopupFade::exit(style.motion, self.reduced_motion, self.entrance))
             .map(|fade| PopupExit { content: ExitContent::Menus(menus), fade });
         self.touch = None;
+        self.pointer = None;
         self.opener = None;
         self.entrance = None;
         self.bump_content_rev();
@@ -1702,6 +1726,34 @@ mod tests {
         assert!(stack.pane_pointer(1, pane, at).is_none());
         style.has_pointer = false;
         assert!(menu_pointer(at, anchor, &style).is_none());
+    }
+
+    #[test]
+    fn the_menu_highlight_is_the_row_under_the_pointer_unless_the_keyboard_moved_last() {
+        let theme = DefaultTheme::dark();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let viewport = Rect::new(0., 0., 300., 175.);
+        let mut stack = PopupStack::new();
+        stack.set_viewport(viewport);
+        stack.open_menu((), "Menu".into(), vec![(0..12).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
+            Rect::new(35., 6., 40., 12.), &style, 1);
+        let bounds = stack.menu_bounds().unwrap();
+        let at = stack.root_menu().unwrap().placed_rect(viewport).translate(-bounds.x, -bounds.y);
+        let still = [at.x + 40., at.y + 60.];
+        let under = |stack: &PopupStack<(), u32>| stack.hit_pane(still).and_then(|(_, row)| row);
+        assert!(stack.pointer_moved(still));
+        let first = under(&stack);
+        assert_eq!(stack.highlighted_item(), first, "motion highlights the row under the pointer");
+        assert!(stack.scroll_menu(still, 40.));
+        assert_ne!(under(&stack), first, "the wheel moved other rows under the still pointer");
+        assert_eq!(stack.highlighted_item(), under(&stack), "the highlight is the row a click there would activate");
+        let down = crate::KeyPress { keysym: crate::text_edit::KEYSYM_DOWN, utf8: String::new(), modifiers: Default::default() };
+        assert!(matches!(stack.handle_menu_key(&down, &style, viewport, 2), MenuKeyOutcome::Moved(Some(_))));
+        let chosen = stack.highlighted_item();
+        stack.scroll_menu(still, -12.);
+        assert_eq!(stack.highlighted_item(), chosen, "after a menu key the keyboard row stays highlighted while the pointer is still");
+        assert!(stack.pointer_moved([still[0] + 1., still[1]]));
+        assert_eq!(stack.highlighted_item(), under(&stack), "the next pointer motion takes the highlight back");
     }
 
     #[test]
