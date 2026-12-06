@@ -627,7 +627,7 @@ fn maximize_without_input_reaches_quiet() {
         .with_initial_size([1100, 760])
         .with_maximized_size([1440, 900])
         .with_stepped_loops()).unwrap();
-    layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app(), &|elapsed| { app.advance_ms(elapsed.as_millis() as u64); });
+    layer_ui_driver::resize::assert_maximize_reaches_quiet(app.app(), &|| { app.controller().step_idle(); }, &|elapsed| { app.advance_ms(elapsed.as_millis() as u64); });
     app.close();
 }
 

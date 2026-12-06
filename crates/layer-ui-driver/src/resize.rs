@@ -1,9 +1,9 @@
-use crate::protocol::wait_owner_idle;
+use crate::protocol::wait_owner_idle_stepping;
 use crate::wait::wait_until;
 use layer_ui_owner::app::GpuApp;
 use std::time::Duration;
 
-pub fn assert_maximize_reaches_quiet(app: &GpuApp, advance: &dyn Fn(Duration)) {
+pub fn assert_maximize_reaches_quiet(app: &GpuApp, step: &dyn Fn(), advance: &dyn Fn(Duration)) {
     let deadline = Duration::from_secs(15);
     app.wait_configured(deadline).expect("initial configure");
     assert!(wait_until(deadline, || app.target_rect(layer_ui_app::TargetQuery::LaunchCover).is_none()),
@@ -13,8 +13,8 @@ pub fn assert_maximize_reaches_quiet(app: &GpuApp, advance: &dyn Fn(Duration)) {
     app.maximize();
     assert!(wait_until(deadline, || app.layout().maximized && app.shared.ui.presented_scene_seq() > scene),
         "maximized workspace frame was never presented");
-    let settled = || wait_owner_idle(app, deadline, |query| !query.workspace_images_pending && app.ui_settled(),
-        "maximized workspace never settled its images and scene").unwrap();
+    let settled = || wait_owner_idle_stepping(app, deadline, |query| !query.workspace_images_pending && app.ui_settled(),
+        "maximized workspace never settled its images and scene", step).unwrap();
     let owner = settled();
     let publications = || (app.ui_presents(), owner.stats.lock().unwrap().camera_publications.len());
     let at_rest = publications();
