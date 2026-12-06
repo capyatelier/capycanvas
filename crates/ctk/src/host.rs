@@ -489,7 +489,10 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             }
             components.route_hover(next.map(|(hit, _, _)| (hit.owner.clone(), hit.target.clone())));
         } else {
-            if effective_pos.is_some() { self.set_hovered_cursor(next.map(|(_, _, cursor)| cursor)); }
+            let grabbed = self.popups.top_menu().is_some_and(|menu| menu.grab);
+            if effective_pos.is_some() {
+                self.set_hovered_cursor(if grabbed { Some(CursorIcon::Default) } else { next.map(|(_, _, cursor)| cursor) });
+            }
             components.clear_hover_if(|k, _| k != &self.popup_key);
         }
         self.invalidate_pointer_paint(components, &before, &mut out);

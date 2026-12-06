@@ -6972,7 +6972,10 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     host.popup_pointer_motion(host.menu_row_center(row));
     assert_eq!(host.desired_cursor(), CursorIcon::Default);
     host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 7_000_000);
-    assert_eq!(host.desired_cursor(), CursorIcon::ColResize, "returned to main surface while menu is open");
+    assert_eq!(host.desired_cursor(), CursorIcon::Default, "a grabbing menu keeps the arrow on the main surface, as GTK does");
+    assert!(host.close_menu_popup());
+    host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 8_000_000);
+    assert_eq!(host.desired_cursor(), CursorIcon::ColResize, "the divider cursor returns once the menu closes");
 }
 
 #[test]
