@@ -999,7 +999,7 @@ mod tests {
         assert_eq!(open(&host), None);
         press(&mut host, file);
         let (down, up) = press(&mut host, [700.0, 500.0]);
-        assert!(down.consumed && down.ops.is_empty() && up.ops.is_empty());
+        assert!(down.consumed && down.ops_besides_chrome().is_empty() && up.ops_besides_chrome().is_empty());
         assert_eq!(open(&host), None);
     }
 

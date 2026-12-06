@@ -12758,6 +12758,9 @@ impl PainterHeader {
         self.now += 20_000_000;
         let out = if self.mouse { self.host.pointer_event(phase, PointerButton::Primary, at, Self::VIEWPORT, self.now) }
             else { self.host.touch_event(1, phase, at, Self::VIEWPORT, self.now) };
+        self.apply(out)
+    }
+    fn apply(&mut self, out: crate::UiEventOutcome) -> Vec<UiAction> {
         let mut actions = Vec::new();
         for op in out.ops {
             match op {
@@ -12878,4 +12881,23 @@ fn a_tile_drawer_leaves_with_no_exit_motion_when_its_toolbar_starts_a_drag() {
     assert!(snap.workspace_update.drag.is_some(), "the toolbar drag has started");
     assert!(host.latest_layout().drawers.is_empty() && !host.has_animating_drawers(), "the drawer leaves on the first drag frame without exit motion");
     assert!(host.target_rect(TargetQuery::Drawer).is_none(), "no drawer surface or bridge is left behind");
+}
+
+
+#[test]
+fn a_shortcut_after_escaping_a_header_menu_reaches_the_session() {
+    let mut h = PainterHeader::new(true);
+    let menu = h.host.target_rect(TargetQuery::MainMenu).expect("main menu");
+    let at = [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5];
+    h.contact(ContactPhase::Down, at);
+    h.contact(ContactPhase::Up, at);
+    assert!(h.host.active_menu_popup().is_some());
+    h.now += 20_000_000;
+    let escape = h.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() }, h.now);
+    h.apply(escape);
+    assert!(h.host.active_menu_popup().is_none());
+    let reply = h.session.input(layer_ui::UiInput::Key { key: "F11".into(), latin: None, pressed: true, repeat: false,
+        modifiers: Default::default(), editing: false, divider: None }).unwrap();
+    assert!(reply.handled, "F11 reaches the session's shortcuts once the menu is closed");
+    assert!(h.session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::SetFullscreen { fullscreen: true })));
 }

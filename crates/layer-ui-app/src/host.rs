@@ -420,6 +420,7 @@ pub struct WorkspaceHost {
     pending_layer_context: Option<PendingLayerContext>,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
+    reported_popup_open: bool,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -435,7 +436,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
+            pending_layer_context: None, key_modifiers: KeyModifiers::default(), repaint_panel: None, reported_popup_open: false,
         }
     }
 
@@ -1247,19 +1248,23 @@ impl WorkspaceHost {
 
     fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
         layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+        let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
+            crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
+        });
+        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position, canvas: false }, contact_tab, viewport)
+    }
+
+    fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<SessionCommand> {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
         let drawer = snapshot.customization.drawer.as_ref()
             .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline);
-        let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
-            crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
-        });
         let facts = layer_ui::ChromeFacts {
             popup_open: self.state.popups.top_menu().is_some(),
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
             contact_tab, ..Default::default()
         };
-        Some(SessionCommand::Chrome { event: layer_ui::ChromeEvent::Contact { position, canvas: false }, facts, viewport })
+        Some(SessionCommand::Chrome { event, facts, viewport })
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
@@ -1268,6 +1273,11 @@ impl WorkspaceHost {
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
+        let popup_open = self.state.popups.top_menu().is_some();
+        if std::mem::replace(&mut self.reported_popup_open, popup_open) != popup_open
+            && let Some(refresh) = self.chrome_event(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport) {
+            out.ops.push(AppOutputOp::Action(refresh));
+        }
         if out.ime_changed {
             let text_active = self.text_input_active();
             if !text_active && self.components.focused_node() == Some(a11y::DRAWING_CANVAS_NODE_ID) {
