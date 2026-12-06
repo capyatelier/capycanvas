@@ -193,8 +193,17 @@ fn inked_tiles_are_written_in_their_frame_and_the_rest_catch_up_within_the_share
     assert!(tiles > budget + 8, "the trail spans more tiles than one frame writes: {tiles}");
     let wet = r.wet.target(target).unwrap();
     assert!(layer_render::watercolor_footprint(&dabs, false, wet.tiles()).all(|tile| wet.current(tile)), "every inked tile is written in its frame");
-    let centres: Vec<_> = dabs.iter().map(|dab| [dab.center.x as u32, dab.center.y as u32]).collect();
-    assert!(centres.iter().all(|&centre| at(&live_pixels(&r, target, centre.map(|v| v / crate::PAGE_SIZE)), centre)[3] > 0.), "every dab shows its paint in its frame");
+    for dab in &dabs {
+        let centre = [dab.center.x as u32, dab.center.y as u32];
+        let page = live_pixels(&r, target, centre.map(|v| v / crate::PAGE_SIZE));
+        let [cx, cy] = centre.map(|v| (v % crate::PAGE_SIZE) as f32);
+        let visible = page.iter().enumerate().any(|(i, pixel)| {
+            let x = (i as u32 % crate::PAGE_SIZE) as f32 - cx;
+            let y = (i as u32 / crate::PAGE_SIZE) as f32 - cy;
+            x*x + y*y <= dab.radii[0].powi(2) && pixel[3] >= 1. / 255.
+        });
+        assert!(visible, "the dab at {centre:?} must show ink inside its footprint in its first frame");
+    }
     std::thread::sleep(Duration::from_millis(40));
     idle_in(&mut r, &layer, WIDE);
     let written = current(&r, target);
@@ -1753,7 +1762,7 @@ fn discarded_inject_and_step_frame_rolls_back_and_matches_clean_retry() {
     assert_eq!(clean, retried, "retry after discarded inject + stroke end must match clean run bit-for-bit");
 }
 
-fn brush_record(r: &WgpuRasterizer, target: SourceTarget, slot: u32) -> [f32; 72] {
+fn brush_record(r: &WgpuRasterizer, target: SourceTarget, slot: u32) -> [f32; super::BRUSH_RECORD_STRIDE as usize / 4] {
     let bytes = crate::test_support::buffer_bytes(r, r.wet.target(target).unwrap().layer.brush_record_buffer());
     let start = slot as usize * super::BRUSH_RECORD_STRIDE as usize;
     std::array::from_fn(|word| {
@@ -1775,7 +1784,8 @@ fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
     drain_gpu(&mut r, layer.scene(), extent);
     let now = web_time::Instant::now() + Duration::from_secs(5);
     r.wet.timeline_mut().stop();
-    let mut prior = [0.0; 72];
+    let slot = r.wet.target(target).unwrap().strokes[&StrokeId(1)].slot;
+    let mut prior = brush_record(&r, target, slot);
     for i in 1..=2 {
         let mut d = blue([80. + 35. * i as f32, 128.], 12.);
         d.motion = [35., 0.];
@@ -1783,15 +1793,13 @@ fn swept_film_opens_with_the_remaining_brush_load_even_without_a_paper_tick() {
         let paper = r.wet.timeline_mut().paper();
         submit_wet_at(&mut r, FramePacket { dabs: &[d], dab_batches: &[b], ..packet(layer.scene(), extent) }, now);
         assert_eq!(r.wet.timeline_mut().paper(), paper);
-        let slot = r.wet.target(target).unwrap().strokes[&StrokeId(1)].slot;
         let values = brush_record(&r, target, slot);
         if i == 2 {
-            assert_eq!(&values[56..60], &prior[0..4]);
+            assert_eq!(&values[56..60], &prior[..4]);
             assert_eq!(&values[60..63], &prior[44..47]);
-            assert_eq!(&values[64..67], &prior[4..7]);
-            assert_eq!(&values[68..71], &prior[48..51]);
         }
-        assert!(values[0] < values[56] && values[44] < values[60], "the dab spends opening water and stock");
+        assert!(values[0] > 0. && values[0] < prior[0], "the moving brush spends remaining water");
+        assert!(values[44] > 0. && values[44] < prior[44], "the moving brush spends remaining pigment");
         prior = values;
     }
 }

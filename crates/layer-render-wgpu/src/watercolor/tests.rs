@@ -4575,7 +4575,7 @@ fn stirring_a_512px_wet_ring_keeps_the_interior_dry() {
     assert!(ring_max_r_over_white < 0.72, "baked ring band must not turn white: {ring_max_r_over_white}");
 }
 
-fn read_brush_record(h: &Harness, layer: &WetLayer, slot: u32) -> [f32; 72] {
+fn read_brush_record(h: &Harness, layer: &WetLayer, slot: u32) -> [f32; BRUSH_RECORD_STRIDE as usize / 4] {
     let buf = h.r.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: BRUSH_RECORD_STRIDE,
@@ -4996,72 +4996,61 @@ fn hair_shear_follows_open_faces_across_closed_selection() {
     use layer_render::DabStyle;
 
     let h = Harness::new(true);
-    let mut layer = h.layer_in(&[[0, 0]], [256, 256]);
-    let header = [0u32, 0, 256, 256, 0, 2, 0, 0];
-    let mut mask = vec![255u8; 256 * 256];
-    for y in 0..256usize {
-        for x in 132..136usize {
-            mask[y * 256 + x] = 0;
-        }
-    }
-    let bytes: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
-    let selection = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE,
-    });
-    layer.select(Some(&selection));
-
-    h.set_tile(&layer, [0, 0], |[x, _]| {
-        if x <= 32 {
-            Cell { state: [1.5, 0.0, 0.0, 0.0], pops: [1.5 / 6.0; 4], deposit: [0.0, 0.0, 0.0, 1.5], word: u32::MAX }
-        } else if x >= 34 {
-            Cell { state: [1.5, 1.0, 0.0, 0.0], pops: [1.5 / 6.0; 4], deposit: [0.0, 0.0, 0.0, 1.5], word: u32::MAX }
-        } else {
-            Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 }
-        }
-    });
-
     let mut brush = layer_core::default_brush(DefaultBrushPreset::ClearWater);
     brush.diameter = 128.0;
     brush.contact.as_mut().unwrap().ridge = 0.0;
     brush.contact.as_mut().unwrap().hair_drag = 3.0;
-    brush.transport.as_mut().unwrap().water_load = 0.75;
+    brush.transport.as_mut().unwrap().water_load = 0.;
+    brush.transport.as_mut().unwrap().pull_scale = 0.;
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     let mut d0 = crate::tests::test_dab([148.0, 128.0], [1.0, 1.0, 1.0, 0.0], 0.54);
     d0.radii = [64.0, 64.0];
     d0.contact = [1.0, 0.0, 0.0, 0.0];
     d0.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
     let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style);
-    let mut gpu_dabs = Vec::new();
-    for i in 0..8 {
+    let gpu_dabs: Vec<_> = (0..8).filter_map(|i| {
         let mut d = d0;
         d.center.x = 160.0 - i as f32 * 8.0;
         d.motion = [-8.0, 0.0];
-        if let Some((mut gd, _)) = rec.advance(&d, &style) {
-            gd.exchange_rate = 1e-6;
-            gpu_dabs.push(gd);
+        rec.advance(&d, &style).map(|(gd, _)| gd)
+    }).collect();
+
+    for closed in [true, false] {
+        let mut layer = h.layer_in(&[[0, 0]], [256, 256]);
+        let header = [0u32, 0, 256, 256, 0, 2, 0, 0];
+        let mut mask = vec![255u8; 256 * 256];
+        if closed {
+            for row in mask.chunks_mut(256) { row[132..136].fill(0); }
         }
-    }
-    h.run_with_uploads(|encoder, uploads| {
-        layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
-        layer.inject_stroke(encoder, uploads, 0, &gpu_dabs, false, true).unwrap();
-    });
-    let st = h.tile_rgba(&layer, 0, [0, 0]);
-    let br_s = read_brush_record(&h, &layer, 0);
-    let brush_r = f64::from(br_s[1] + br_s[4]);
-    let mut max_left_r = 0.0f32;
-    let mut right_sum_r = 0.0f64;
-    for y in 0..64usize {
-        for x in 0..64usize {
-            let r = st[y * 64 + x][1];
-            if x <= 32 {
-                max_left_r = max_left_r.max(r);
-            } else if x >= 34 {
-                right_sum_r += f64::from(r);
-            }
+        let bytes: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
+        let selection = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE,
+        });
+        layer.select(Some(&selection));
+        h.set_tile(&layer, [0, 0], |[x, _]| {
+            if x == 33 && closed { Cell { word: 0, ..prewet(0., 0.) } }
+            else if x == 33 { prewet(0.65, 0.) }
+            else { Cell { state: [0.65, if x >= 34 { 1. } else { 0. }, 0., 0.],
+                deposit: [0., 0., 0., 0.65], ..prewet(0.65, 0.) } }
+        });
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(encoder, uploads, 0, &gpu_dabs, false, true).unwrap();
+        });
+        let st = h.tile_rgba(&layer, 0, [0, 0]);
+        let br = read_brush_record(&h, &layer, 0);
+        let left = st.chunks_exact(64).flat_map(|row| &row[..33]).map(|s| s[1]).fold(0., f32::max);
+        let wall = st.chunks_exact(64).map(|row| row[33][1]).fold(0., f32::max);
+        let total = st.iter().map(|s| f64::from(s[1])).sum::<f64>();
+        if closed {
+            assert_eq!(left, 0., "hair shear must not pull red across the closed selection: {left}");
+            assert_eq!(wall, 0., "unadmitted wall must remain clear");
+        } else {
+            assert!(wall > 0.001, "admitted face must transport pigment: {wall}");
         }
+        assert_eq!(br[1] + br[4], 0., "no pigment exchange with the brush");
+        assert!((total - 30. * 64.).abs() < 0.2, "paper mass conserved: {total}");
     }
-    assert_eq!(max_left_r, 0.0, "hair shear must not pull red across closed selection column 33: max_left_r={max_left_r}");
-    assert!((right_sum_r + brush_r - (30.0 * 64.0)).abs() < 0.2, "right island + brush red pigment must remain conserved: paper={right_sum_r}, brush={brush_r}");
 }
 
 #[test]
@@ -5808,7 +5797,7 @@ fn tip_exchange_gap(seconds: f32) {
         layer.inject_stroke(enc, uploads, 0, &[first], false, false).unwrap();
     });
     let before = read_brush_record(&h, &layer, 0);
-    let ct = (before[68] * first.absorbance[0] + before[64]) / (3. * init.phys[0].powi(2));
+    let ct = (before[48] * first.absorbance[0] + before[4]) / (3. * init.phys[0].powi(2));
     let peak_before = h.tile_rgba(&layer, 0, [0, 0]).iter().map(|s| s[1] / s[0]).fold(0., f32::max);
     pen.center.x += 4.;
     pen.motion = [4., 0.];
@@ -5825,6 +5814,103 @@ fn a_sparse_100ms_gap_does_not_overshoot_tip_concentration() { tip_exchange_gap(
 
 #[test]
 fn a_held_500ms_gap_does_not_overshoot_tip_concentration() { tip_exchange_gap(0.5); }
+
+fn shared_tip_wet_cells(h: &Harness, transform: impl Fn([u32; 2]) -> [u32; 2], packets: &[usize]) -> (Vec<[f32; 4]>, [f32; BRUSH_RECORD_STRIDE as usize / 4]) {
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let mut layer = h.layer_in(&tiles, [512; 2]);
+    for tile in tiles {
+        h.set_tile(&layer, tile, |cell| {
+            let [x, y] = transform(cell);
+            let pigment = if (50..78).contains(&y) && (50..60).contains(&x) {
+                [1.5, 0., 0.]
+            } else if (50..78).contains(&y) && (68..78).contains(&x) {
+                [0., 1.1, 0.]
+            } else { [0.; 3] };
+            Cell { state: [1.6, pigment[0], pigment[1], pigment[2]], ..prewet(1.6, 0.) }
+        });
+    }
+    let (mut init, tip, dabs) = simple_brush_and_dabs(&[SimpleDab {
+        center: [256.; 2], radii: [96.; 2], rotation: [1., 0.], hardness: 1.,
+        water: 2., absorbance: [0., 0., 0.5], pickup: 0., flow: 0.12,
+    }]).unwrap();
+    init.stock = [0.; 4];
+    init.tip_stock = [0., 0., 10., 0.];
+    let dab = Dab { exposure: 8., release_exposure: 8., ..dabs[0] };
+    let (_, initial_paper) = sum_paper_water_and_pigment(h, &layer, &tiles);
+    h.run_with_uploads(|e, u| layer.open_brush(e, u, 0, &init, tip).unwrap());
+    for &count in packets {
+        h.run_with_uploads(|e, u| {
+            layer.inject_stroke(e, u, 0, &vec![dab; count], false, false).unwrap();
+        });
+    }
+    let brush = read_brush_record(h, &layer, 0);
+    let (_, paper) = sum_paper_water_and_pigment(h, &layer, &tiles);
+    for c in 0..3 {
+        let before = initial_paper[c] + f64::from(init.tip_stock[c] * dab.absorbance[c]);
+        let after = paper[c] + f64::from(brush[1+c]) + f64::from(brush[4+c])
+            + f64::from(brush[44+c] + brush[48+c]) * f64::from(dab.absorbance[c]);
+        assert!((before - after).abs() < 2e-5 * before.max(1.), "channel {c}: {before} → {after}");
+        for value in [brush[1+c], brush[4+c], brush[44+c], brush[48+c]] {
+            assert!(value.is_finite() && value >= 0., "channel {c}: negative or nonfinite inventory {value}");
+        }
+    }
+    let mut cells = vec![[0.; 4]; 128*128];
+    for tile in tiles {
+        for (i, value) in h.tile_rgba(&layer, 0, tile).into_iter().enumerate() {
+            let x = tile[0] as usize * 64 + i % 64;
+            let y = tile[1] as usize * 64 + i / 64;
+            cells[y*128+x] = value;
+        }
+    }
+    (cells, brush)
+}
+
+#[test]
+fn a_dab_uses_the_opening_tip_colour_in_every_direction() {
+    let h = Harness::new(true);
+    let (cells, _) = shared_tip_wet_cells(&h, |p| p, &[1]);
+    let centre = cells[64*128+63];
+    assert_eq!([centre[1], centre[2]], [0.; 2], "pickup elsewhere in the dab cannot change its opening colour");
+    let (later, _) = shared_tip_wet_cells(&h, |p| p, &[2]);
+    let second = later[64*128+63];
+    assert!(second[1] > 0.001 && second[2] > 0.001, "the next dab releases the pickup: {second:?}");
+    let neighbouring = cells[63*128+64];
+    for c in 1..4 {
+        assert!((centre[c]/centre[0] - neighbouring[c]/neighbouring[0]).abs() < 2e-5, "unequal concentration at equivalent interior cells: {centre:?} {neighbouring:?}");
+    }
+    type CoordinateMap = fn([u32; 2]) -> [u32; 2];
+    let transforms: [(CoordinateMap, CoordinateMap); 2] = [
+        (|[x,y]| [127-x,y], |[x,y]| [127-x,y]),
+        (|[x,y]| [y,127-x], |[x,y]| [127-y,x]),
+    ];
+    for (transform, inverse) in transforms {
+        let (other, _) = shared_tip_wet_cells(&h, inverse, &[1]);
+        for y in 0..128 {
+            for x in 0..128 {
+                let [u,v] = transform([x,y]);
+                let (a,b) = (cells[(y*128+x) as usize], other[(v*128+u) as usize]);
+                for c in 0..4 {
+                    assert!((a[c]-b[c]).abs() < 2e-5 * a[c].abs().max(1.), "cell {x},{y} channel {c}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_tip_exchange_does_not_depend_on_dab_packet_boundaries() {
+    let h = Harness::new(true);
+    let (packet, a) = shared_tip_wet_cells(&h, |p| p, &[4]);
+    let (singletons, b) = shared_tip_wet_cells(&h, |p| p, &[1, 1, 1, 1]);
+    for (i, (a,b)) in packet.into_iter().zip(singletons).enumerate() {
+        for c in 0..4 {
+            assert_eq!(a[c].to_bits(), b[c].to_bits(), "cell {i} channel {c}: {a:?} vs {b:?}");
+        }
+    }
+    for i in [0, 1, 2, 3, 4, 5, 6, 44, 45, 46, 48, 49, 50] {
+        assert_eq!(a[i].to_bits(), b[i].to_bits(), "brush stock {i}: {} vs {}", a[i], b[i]);
+    }
+}
 
 #[test]
 fn a_ten_pixel_tip_feeds_the_middle_of_a_fast_sample_interval() {

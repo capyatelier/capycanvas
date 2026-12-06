@@ -27,7 +27,7 @@ const INJECT_GROUPS_PER_TILE: usize = (SLOT_CELLS / 8 * (SLOT_CELLS / 8)) as usi
 const MIN_INJECT_SLOTS: usize = CommandEncoder::WASH_VISITS as usize / (INJECT_GROUPS_PER_TILE * layer_render::MAX_WATERCOLOR_INTERVAL_DABS);
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
 const BRUSH_SLOTS: u32 = 8;
-pub(crate) const BRUSH_RECORD_STRIDE: u64 = 320;
+pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
 const BRUSH_DELTA_STRIDE: u64 = 13 * 10 * 4;
 const BRUSH_RECORD_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_RECORD_STRIDE;
 const BRUSH_DELTA_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_DELTA_STRIDE;
@@ -134,7 +134,7 @@ impl BrushRecordInit {
             self.wp, self.tip_cap, self.phys, self.char_p, self.dyn_p, self.aux_p,
             self.tr_c03, self.tr_g03, self.tr_p03, self.tr_45_a, self.tr_45_b,
             self.stock, self.tip_stock, [1.0, 1.0, 1.0, 0.0],
-            self.wp, self.stock, [self.tip_cap[0], self.tip_cap[1], self.tip_cap[2], 0.0], self.tip_stock,
+            self.wp, self.stock,
         ];
         let mut out = [0u8; BRUSH_RECORD_STRIDE as usize];
         for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(rows.into_iter().flatten()) {
@@ -214,7 +214,7 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
         Binding::BrushRecords, Binding::DabMeta], true),
     ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
         Binding::DabMeta, Binding::RelMaxRw], true),
-    ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRo], false),
+    ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRo, Binding::DabMeta], false),
     BELLY_DEMAND,
     ("dab_belly_budget", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
     INJECT,
@@ -1226,8 +1226,7 @@ impl WetLayer {
         run_shear: bool,
     ) -> Result<(), GpuRasterError> {
         if dabs.len() > layer_render::MAX_WATERCOLOR_INTERVAL_DABS {
-            for (index, interval) in dabs.chunks(layer_render::MAX_WATERCOLOR_INTERVAL_DABS).enumerate() {
-                if index != 0 { self.refresh_brush_opening(encoder, 1 << slot)?; }
+            for interval in dabs.chunks(layer_render::MAX_WATERCOLOR_INTERVAL_DABS) {
                 self.inject_stroke(encoder, uploads, slot, interval, run_ridge, run_shear)?;
             }
             return Ok(());
@@ -1244,11 +1243,6 @@ impl WetLayer {
         }
         self.hold_dirty = true;
         let buffer = self.dab_packet(dabs, &touched)?;
-        let (belly, inject) = if dabs.iter().all(Dab::uses_cell_midpoint) {
-            (Entry::MidpointBellyDemand, Entry::MidpointInject)
-        } else {
-            (Entry::DabBellyDemand, Entry::Inject)
-        };
         let exp_sum: f32 = dabs.iter().map(|d| d.exposure).sum();
         let ridge_cap = 0.15 * (exp_sum / 4.0).clamp(0.0, 1.0);
         let meta = self.dab_meta([slot, ridge_cap.to_bits(), 0, 0])?;
@@ -1287,69 +1281,78 @@ impl WetLayer {
         let (words_cur, words_spare) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
         let rel_max_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Watercolor dab rel max"),
-            size: 8 * dabs.len() as u64,
+            size: 4 * dabs.len() as u64,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let estimate = if dabs.len() > 1 { Some(self.dab_meta([slot, 0, 1, 0])?) } else { None };
-        for phase in estimate.iter().chain(std::iter::once(&meta)) {
+        encoder.wash_dabs = 1;
+        for (i, dab) in dabs.iter().enumerate() {
+            let meta = self.dab_meta([slot, 0, 0, i as u32])?;
+            let (belly, inject) = if dab.uses_cell_midpoint() {
+                (Entry::MidpointBellyDemand, Entry::MidpointInject)
+            } else {
+                (Entry::DabBellyDemand, Entry::Inject)
+            };
             for (list, count) in self.inject_list.chunks() {
                 self.dispatch(encoder, Entry::DabRelMax, &[
                     self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
                     current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
-                    self.brush_record.as_entire_binding(), phase.as_entire_binding(), rel_max_buf.as_entire_binding(),
+                    self.brush_record.as_entire_binding(), meta.as_entire_binding(), rel_max_buf.as_entire_binding(),
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
-        }
-        self.dispatch(encoder, Entry::DabPatchRelMax, &[
-            buffer.as_entire_binding(), rel_max_buf.as_entire_binding(),
-        ], [(dabs.len() as u32).div_ceil(64), 1, 1]);
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, belly, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
+            self.dispatch(encoder, Entry::DabPatchRelMax, &[
+                buffer.as_entire_binding(), rel_max_buf.as_entire_binding(), meta.as_entire_binding(),
+            ], [1, 1, 1]);
+            for chunk in 0..self.inject_list.counts.len() {
+                let list = &self.inject_list.buffers[chunk];
+                let count = self.inject_list.counts[chunk];
+                self.dispatch(encoder, belly, &[
+                    self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
+                    current.state.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
+                    self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            }
+            self.dispatch(encoder, Entry::DabBellyBudget, &[
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-        }
-        self.dispatch(encoder, Entry::DabBellyBudget, &[
-            self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [1, 1, 1]);
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, inject, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
-                spare.state.resource(), spare.deposit.resource(), buffer.as_entire_binding(),
-                self.atlas.flux_b.resource(), self.atlas.dry_cov.resource(), self.atlas.hold.resource(),
+            ], [1, 1, 1]);
+            for chunk in 0..self.inject_list.counts.len() {
+                let list = &self.inject_list.buffers[chunk];
+                let count = self.inject_list.counts[chunk];
+                self.dispatch(encoder, inject, &[
+                    self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
+                    current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
+                    spare.state.resource(), spare.deposit.resource(), buffer.as_entire_binding(),
+                    self.atlas.flux_b.resource(), self.atlas.dry_cov.resource(), self.atlas.hold.resource(),
+                    self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            }
+            for chunk in 0..self.inject_list.counts.len() {
+                let list = &self.inject_list.buffers[chunk];
+                let count = self.inject_list.counts[chunk];
+                self.dispatch(encoder, Entry::DabSync, &[
+                    self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
+                    spare.state.resource(), current.pops.resource(), spare.deposit.resource(), words_cur.resource(),
+                    self.atlas.link.resource(), spare.pops.resource(), words_spare.resource(), self.tile_flags.as_entire_binding(),
+                    self.atlas.flux_b.resource(), self.pipelines.parity[self.parity].as_entire_binding(),
+                    self.atlas.dry_cov.resource(), self.atlas.hold.resource(), current.deposit.resource(),
+                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            }
+            self.dispatch(encoder, Entry::DabTipBudget, &[
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-        }
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::DabSync, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), current.pops.resource(), spare.deposit.resource(), words_cur.resource(),
-                self.atlas.link.resource(), spare.pops.resource(), words_spare.resource(), self.tile_flags.as_entire_binding(),
-                self.atlas.flux_b.resource(), self.pipelines.parity[self.parity].as_entire_binding(),
-                self.atlas.dry_cov.resource(), self.atlas.hold.resource(), current.deposit.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
-        }
-        self.dispatch(encoder, Entry::DabTipBudget, &[
-            self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [1, 1, 1]);
-        for chunk in 0..self.inject_list.counts.len() {
-            let list = &self.inject_list.buffers[chunk];
-            let count = self.inject_list.counts[chunk];
-            self.dispatch(encoder, Entry::DabTip, &[
-                self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
-                spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(), self.atlas.link.resource(),
-                current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
-                buffer.as_entire_binding(), self.atlas.flux_b.resource(), self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [1, 1, 1]);
+            for chunk in 0..self.inject_list.counts.len() {
+                let list = &self.inject_list.buffers[chunk];
+                let count = self.inject_list.counts[chunk];
+                self.dispatch(encoder, Entry::DabTip, &[
+                    self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
+                    spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), words_spare.resource(), self.atlas.link.resource(),
+                    current.state.resource(), current.pops.resource(), current.deposit.resource(), words_cur.resource(),
+                    buffer.as_entire_binding(), self.atlas.flux_b.resource(), self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+                ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            }
+            self.dispatch(encoder, Entry::DabCommitBrush, &[
+                self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
+            ], [1, 1, 1]);
         }
         if run_ridge {
             for chunk in 0..self.inject_list.counts.len() {
@@ -1414,9 +1417,6 @@ impl WetLayer {
                 ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
             }
         }
-        self.dispatch(encoder, Entry::DabCommitBrush, &[
-            self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
-        ], [1, 1, 1]);
         self.brush_dirty_mask |= 1u8 << slot;
         self.reach_needs_water = true;
         Ok(())

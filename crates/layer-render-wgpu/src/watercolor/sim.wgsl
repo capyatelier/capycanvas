@@ -87,8 +87,6 @@ struct BrushRecord {
     budget: vec4<f32>,
     open_wp: vec4<f32>,
     open_stock: vec4<f32>,
-    open_pt: vec4<f32>,
-    open_tip_stock: vec4<f32>,
     stock_budget: vec4<f32>,
     pickup_budget: vec4<f32>,
 }
@@ -1519,62 +1517,42 @@ fn dab_water_exchange(bslot: u32, i: u32, cell_pos: vec2<f32>, p_cell: f32, blot
 @compute @workgroup_size(8, 8)
 fn dab_rel_max(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
     let bslot = dab_meta.x;
-    let estimate = dab_meta.z != 0u;
-    let loaded = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) >= 0.4;
-    if loaded && estimate { return; }
+    let i = dab_meta.w;
     let index = dispatched(group.z);
-    let bin = dab_bin(index, group.xy, suction_enabled(bslot));
-    if bin.x == bin.y { return; }
+    let bin = dab_bin(index, group.xy, false);
+    if i < bin.x || i >= bin.y { return; }
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     let lword = textureLoad(link, at, 0).x;
-    if (lword & LINK_ADMITTED) == 0u { return; }
     let global = global_cell(index, local);
-    let sel_frac = eval_sel_frac(global);
-    if sel_frac <= 0.0 { return; }
     let pos = vec2<f32>(global);
-    let p = height_of(lword);
+    if (lword & LINK_ADMITTED) == 0u || eval_sel_frac(global) <= 0.0 || !within_dab(i, pos, false) { return; }
     let bxy = pos / max(brush_records[bslot].char_p.w, 0.5);
     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
+    let loaded = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) >= 0.4;
     var water = 0.0;
     if !loaded { water = textureLoad(state_in, at, 0).x; }
-    let n = dab_packet.info.x;
-    for (var i = bin.x; i < bin.y; i++) {
-        let contact = within_dab(i, pos, false);
-        if !contact && (loaded || !within_dab(i, pos, true)) { continue; }
-        let shape = dab_contact(bslot, i, pos, lword, blot, water).shape.xy;
-        if contact {
-            let dest = select(i, n + i, estimate);
-            let peak = bitcast<u32>(shape.y);
-            if peak > atomicLoad(&rel_max_rw[dest]) { atomicMax(&rel_max_rw[dest], peak); }
-        }
-        if !loaded && i + 1u < bin.y {
-            var peak = 1.0;
-            if estimate {
-                let press = dab_at(i).geom.w;
-                peak = min(4.0 * press, 1.0) * (1.0 + 0.065 * press * press);
-            } else {
-                peak = bitcast<f32>(atomicLoad(&rel_max_rw[n + i]));
-            }
-            let profile = clamp(shape.y / max(peak, 1e-9), 0.0, 1.0);
-            water = max(water + dab_water_exchange(bslot, i, pos, p, blot, water, capacity(p), sel_frac, shape, profile), 0.0);
-        }
-    }
+    let shape = dab_contact(bslot, i, pos, lword, blot, water).shape.xy;
+    let peak = bitcast<u32>(shape.y);
+    if peak > atomicLoad(&rel_max_rw[i]) { atomicMax(&rel_max_rw[i], peak); }
 }
 
-@compute @workgroup_size(64)
-fn dab_patch_rel_max(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i < dabs_rw.info.x {
-        dabs_rw.words[7u * i + 5u].w = bitcast<f32>(rel_max_ro[i]);
-    }
+@compute @workgroup_size(1)
+fn dab_patch_rel_max() {
+    let i = dab_meta.w;
+    dabs_rw.words[7u * i + 5u].w = bitcast<f32>(rel_max_ro[i]);
+}
+
+fn current_dab_bin(index: u32, group: vec2<u32>, suction: bool) -> vec2<u32> {
+    let bin = dab_bin(index, group, suction);
+    return vec2<u32>(max(bin.x, dab_meta.w), min(bin.y, dab_meta.w + 1u));
 }
 
 @compute @workgroup_size(8, 8)
 fn dab_belly_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatched(group.z);
     let bslot = dab_meta.x;
-    let bin = dab_bin(index, group.xy, suction_enabled(bslot));
+    let bin = current_dab_bin(index, group.xy, suction_enabled(bslot));
     let hit = bin.x < bin.y;
     var req_w_out = 0.0;
     var req_w_in = 0.0;
@@ -1666,7 +1644,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
     let bslot = dab_meta.x;
-    let bin = dab_bin(index, group.xy, suction_enabled(bslot));
+    let bin = current_dab_bin(index, group.xy, suction_enabled(bslot));
     let hit = bin.x < bin.y;
 
     var flags_bits = 0u;
@@ -1791,56 +1769,54 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     demand_tip(index, group.xy, local, lane, wg_b0[lane]);
 }
 
-fn demand_tip(index: u32, group: vec2<u32>, local: vec2<i32>, lane: u32, st0: vec4<f32>) {
+fn tip_exchange_fraction(index: u32, local: vec2<i32>, w: f32) -> f32 {
+    if w <= 1e-6 { return 0.0; }
     let bslot = dab_meta.x;
-    let bin = dab_bin(index, group, false);
+    let i = dab_meta.w;
+    let global = global_cell(index, local);
+    let pos = vec2<f32>(global);
+    let lword = textureLoad(link, padded(index) + local, 0).x;
+    if (lword & LINK_ADMITTED) == 0u || !within_dab(i, pos, false) { return 0.0; }
+    let paper = height_of(lword);
+    let cap = capacity(paper);
+    let film = max(w - cap, 0.0);
+    let load = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6);
+    let depth = film + 0.12 * min(load / 0.7, 1.0) * min(w, cap);
+    let gate = 0.25 + 0.75 * clamp(film / 0.3, 0.0, 1.0);
+    let d = dab_at(i);
+    let footprint = swept_shape(bslot, i, pos, 0.15 * (paper - 0.5),
+        vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true).x * eval_sel_frac(global);
+    return exchange_fraction(0.3 * footprint * min(depth, 0.6) * gate / w, d.rate.w);
+}
+
+struct TipExchange {
+    fresh: vec3<f32>,
+    picked: vec3<f32>,
+    uptake: vec3<f32>,
+}
+
+fn tip_exchange(index: u32, local: vec2<i32>, st: vec4<f32>) -> TipExchange {
+    let h = tip_exchange_fraction(index, local, st.x);
+    let slot = dab_meta.x;
+    let radius = brush_records[slot].phys.x;
+    let volume = max(3.0 * radius * radius, 1e-6);
+    let fresh = brush_records[slot].tip_stock.xyz;
+    let picked = brush_records[slot].tip_cap.xyz;
+    let absorbance = dab_at(dab_meta.w).abs_col.xyz;
+    let pigment = fresh * absorbance + picked;
+    let flux = max(h * ((pigment / volume) * st.x - st.yzw), -0.5 * st.yzw);
+    let fraction = max(flux, vec3<f32>(0.0)) / select(vec3<f32>(1.0), pigment, pigment > vec3<f32>(0.0));
+    return TipExchange(select(vec3<f32>(0.0), fraction * fresh, absorbance > vec3<f32>(0.0)),
+        fraction * picked, max(-flux, vec3<f32>(0.0)));
+}
+
+fn demand_tip(index: u32, group: vec2<u32>, local: vec2<i32>, lane: u32, st: vec4<f32>) {
+    let bin = current_dab_bin(index, group, false);
     let hit = bin.x < bin.y;
-    var req_ts = vec3<f32>(0.0);
-    var req_ptp = vec3<f32>(0.0);
-    if hit {
-        let at = padded(index) + local;
-        let global = global_cell(index, local);
-        let lword = textureLoad(link, at, 0).x;
-        if (lword & LINK_ADMITTED) != 0u {
-            let sel_frac = eval_sel_frac(global);
-            if sel_frac > 0.0 && st0.x > 1e-6 {
-                let cell_pos = vec2<f32>(global);
-                let p_cell = height_of(lword);
-                let c_h = capacity(p_cell);
-                let film1 = max(st0.x - c_h, 0.0);
-                let wb = brush_records[bslot].open_wp.x;
-                let cap_b = max(brush_records[bslot].tip_cap.w, 1e-6);
-                let r_b = brush_records[bslot].phys.x;
-                let vt = max(3.0 * r_b * r_b, 1e-6);
-                let tip_stock = brush_records[bslot].open_tip_stock.xyz;
-                let pt_pick = brush_records[bslot].open_pt.xyz;
-                let depth = film1 + 0.12 * min((wb / cap_b) / 0.7, 1.0) * min(st0.x, c_h);
-                let wet_gate = 0.25 + 0.75 * clamp(film1 / 0.3, 0.0, 1.0);
-                let bump_paper = 0.15 * (p_cell - 0.5);
-                var s_sim = st0.yzw;
-                for (var k = bin.x; k < bin.y; k += 1u) {
-                    let i = k;
-                    if !within_dab(i, cell_pos, false) { continue; }
-                    let d = dab_at(i);
-                    let a_tip = swept_shape(bslot, i, cell_pos, bump_paper, vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true).x * sel_frac;
-                    if a_tip <= 0.0 { continue; }
-                    let abs_i = dab_at(i).abs_col.xyz;
-                    let pt_eff = tip_stock * abs_i + pt_pick;
-                    let ct = pt_eff / vt;
-                    let exchange = exchange_fraction(0.3 * a_tip * min(depth, 0.6) * wet_gate / st0.x, dab_at(i).rate.w);
-                    let flux_raw = exchange * (ct * st0.x - s_sim);
-                    let flux = max(flux_raw, -0.5 * s_sim);
-                    let pos_f = max(flux, vec3<f32>(0.0));
-                    let fraction = pos_f / select(vec3<f32>(1.0), pt_eff, pt_eff > vec3<f32>(0.0));
-                    req_ts += select(vec3<f32>(0.0), fraction * tip_stock, abs_i > vec3<f32>(0.0));
-                    req_ptp += fraction * pt_pick;
-                    s_sim = max(s_sim + flux, vec3<f32>(0.0));
-                }
-            }
-        }
-    }
-    wg_dp[lane] = req_ts;
-    wg_dpt[lane] = req_ptp;
+    var exchange: TipExchange;
+    if hit { exchange = tip_exchange(index, local, st); }
+    wg_dp[lane] = exchange.fresh;
+    wg_dpt[lane] = exchange.picked;
     workgroupBarrier();
     for (var stride = 32u; stride > 0u; stride >>= 1u) {
         if lane < stride {
@@ -1850,7 +1826,7 @@ fn demand_tip(index: u32, group: vec2<u32>, local: vec2<i32>, lane: u32, st0: ve
         workgroupBarrier();
     }
     if lane == 0u && hit {
-        let base = bslot * BRUSH_SUMS;
+        let base = dab_meta.x * BRUSH_SUMS;
         add_brush_sum(base + 7u, wg_dp[0].x);
         add_brush_sum(base + 8u, wg_dp[0].y);
         add_brush_sum(base + 9u, wg_dp[0].z);
@@ -1884,56 +1860,22 @@ fn dab_tip_budget() {
 fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatched(group.z);
     let bslot = dab_meta.x;
-    let bin = dab_bin(index, group.xy, false);
+    let bin = current_dab_bin(index, group.xy, false);
     let hit = bin.x < bin.y;
-    var d_ts_acc = vec3<f32>(0.0);
-    var d_ptp_acc = vec3<f32>(0.0);
+    var stock_out = vec3<f32>(0.0);
+    var pickup_delta = vec3<f32>(0.0);
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     if bitcast<f32>(textureLoad(flux_b_in, at, 0).w) >= 0.0 {
         let st0 = textureLoad(state_in, at, 0);
         var out_v = st0;
-        if hit && st0.x > 1e-6 {
-            let global = global_cell(index, local);
-            let lword = textureLoad(link, at, 0).x;
-            let sel_frac = eval_sel_frac(global);
-            let cell_pos = vec2<f32>(global);
-            let p_cell = height_of(lword);
-            let c_h = capacity(p_cell);
-            let film1 = max(st0.x - c_h, 0.0);
-            let wb = brush_records[bslot].open_wp.x;
-            let cap_b = max(brush_records[bslot].tip_cap.w, 1e-6);
-            let r_b = brush_records[bslot].phys.x;
-            let vt = max(3.0 * r_b * r_b, 1e-6);
-            let tip_stock = brush_records[bslot].open_tip_stock.xyz;
-            let pt_pick = brush_records[bslot].open_pt.xyz;
-            let depth = film1 + 0.12 * min((wb / cap_b) / 0.7, 1.0) * min(st0.x, c_h);
-            let wet_gate = 0.25 + 0.75 * clamp(film1 / 0.3, 0.0, 1.0);
-            let bump_paper = 0.15 * (p_cell - 0.5);
-            var s_sim = st0.yzw;
-            var s = st0.yzw;
-            for (var k = bin.x; k < bin.y; k += 1u) {
-                let i = k;
-                if !within_dab(i, cell_pos, false) { continue; }
-                let d = dab_at(i);
-                let a_tip = swept_shape(bslot, i, cell_pos, bump_paper, vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true).x * sel_frac;
-                if a_tip <= 0.0 { continue; }
-                let abs_i = dab_at(i).abs_col.xyz;
-                let pt_eff = tip_stock * abs_i + pt_pick;
-                let ct = pt_eff / vt;
-                let exchange = exchange_fraction(0.3 * a_tip * min(depth, 0.6) * wet_gate / st0.x, dab_at(i).rate.w);
-                let flux_raw = exchange * (ct * st0.x - s_sim);
-                let flux = max(flux_raw, -0.5 * s_sim);
-                s_sim = max(s_sim + flux, vec3<f32>(0.0));
-                let fraction = max(flux, vec3<f32>(0.0)) / select(vec3<f32>(1.0), pt_eff, pt_eff > vec3<f32>(0.0));
-                let stock_out = select(vec3<f32>(0.0), fraction * tip_stock * brush_records[bslot].stock_budget.xyz, abs_i > vec3<f32>(0.0));
-                let pickup_out = fraction * pt_pick * brush_records[bslot].pickup_budget.xyz;
-                let pickup_in = min(max(-flux, vec3<f32>(0.0)), 0.5 * s);
-                s = (s - pickup_in) + stock_out * abs_i + pickup_out;
-                d_ts_acc -= stock_out;
-                d_ptp_acc += pickup_in - pickup_out;
-            }
-            out_v = vec4<f32>(st0.x, s);
+        if hit {
+            let exchange = tip_exchange(index, local, st0);
+            stock_out = exchange.fresh * brush_records[bslot].stock_budget.xyz;
+            let pickup_out = exchange.picked * brush_records[bslot].pickup_budget.xyz;
+            pickup_delta = exchange.uptake - pickup_out;
+            let pigment = (st0.yzw - exchange.uptake) + stock_out * dab_at(dab_meta.w).abs_col.xyz + pickup_out;
+            out_v = vec4<f32>(st0.x, pigment);
         }
         let dp = textureLoad(dep_in, at, 0);
         let pops = textureLoad(pops_in, at, 0);
@@ -1948,8 +1890,8 @@ fn dab_tip(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
             textureStore(words_out, dst, word);
         }
     }
-    wg_dp[lane] = d_ts_acc;
-    wg_dpt[lane] = d_ptp_acc;
+    wg_dp[lane] = -stock_out;
+    wg_dpt[lane] = pickup_delta;
     workgroupBarrier();
     for (var stride = 32u; stride > 0u; stride >>= 1u) {
         if lane < stride {
@@ -2104,8 +2046,6 @@ fn settle_brush() {
         brush_records_rw[s].budget = vec4<f32>(1.0, 1.0, 1.0, 0.0);
         brush_records_rw[s].open_wp = wp_fin;
         brush_records_rw[s].open_stock = sb_fin;
-        brush_records_rw[s].open_pt = vec4<f32>(pt_fin, 0.0);
-        brush_records_rw[s].open_tip_stock = ts_fin;
     }
 }
 

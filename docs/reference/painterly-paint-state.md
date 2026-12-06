@@ -111,8 +111,9 @@ Position, pressure, tilt and the time between samples determine where the tip
 touches the paper. The brush lays water and pigment along that path, picks up
 paint from wet paper and catches on the grain of dry paper. A moving tip pushes
 pigment ahead and drags it along its bristles. The record accounts for clean
-paint and picked-up pigment separately in each colour channel. The next input
-frame uses what remains even when the wash took no simulation step. Holding
+paint and picked-up pigment separately in each colour channel. Each dab mixes
+the colour on the tip with the wet paint it touches. The next dab uses the
+remaining paint and the colour just picked up, even in the same frame. Holding
 the brush still before lifting can leave a bead from the remaining load.
 
 Each 256×256-pixel tile holds 64×64 paper cells. A coarse velocity grid carries
