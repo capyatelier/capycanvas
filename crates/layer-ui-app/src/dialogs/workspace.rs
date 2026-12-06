@@ -5,7 +5,7 @@ use layer_ui::{
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    Caption, Form, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue,
+    Caption, Form, FormAction, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue,
 };
 use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
 
@@ -123,6 +123,15 @@ fn prompt_header(view: &WorkspaceView, action: DialogHeaderAction, fields: &Form
 
 pub(super) fn footer(view: &WorkspaceView) -> bool { view.page.is_some_and(|page| !page.toolbar()) }
 
+pub(super) fn footer_lead(view: &WorkspaceView) -> Form<'_, D> {
+    let copy = &view.copy;
+    let actions = vec![
+        FormAction { label: &copy.new_workspace, icon: "list-add-symbolic", text: false, enabled: true },
+        FormAction { label: &copy.delete, icon: "layer-delete-symbolic", text: false, enabled: selected_delete(view).is_some() },
+    ];
+    Form { blocks: (view.page == Some(ManagerPage::Workspaces)).then(|| row(D::WorkspaceActions, "", FormControl::Actions(actions))).into_iter().collect() }
+}
+
 pub(super) fn header_label<'a>(view: &'a WorkspaceView, action: DialogHeaderAction, back: &'a str) -> (&'a str, bool, CapyButton) {
     let copy = &view.copy;
     match action {
@@ -148,9 +157,9 @@ pub(super) fn activate(view: &WorkspaceView, part: FormPart<D>, single_pane: boo
             action(WorkspaceInput::EditSwitcher { edit: pin.edit.clone() })
         }
         (D::WorkspaceTabs, FormTarget::Option(index)) => action(WorkspaceInput::Open { page: *ManagerCopy::TOOLBAR_PAGES.get(index)? }),
-        (D::NewWorkspace, _) => action(WorkspaceInput::Form { action: ManagerAction::New }),
+        (D::WorkspaceActions, FormTarget::Option(0)) => action(WorkspaceInput::Form { action: ManagerAction::New }),
         (D::NewToolbar, _) => action(WorkspaceInput::Form { action: ManagerAction::NewToolbar(None) }),
-        (D::DeleteWorkspace, _) => action(WorkspaceInput::Action { action: selected_delete(view)?.clone() }),
+        (D::WorkspaceActions, FormTarget::Option(1)) => action(WorkspaceInput::Action { action: selected_delete(view)?.clone() }),
         (D::DetailAction(index), _) => {
             let button = view.details.as_ref()?.actions.get(usize::from(index)).filter(|button| button.enabled && !view.busy)?;
             action(WorkspaceInput::Action { action: button.action.clone() })
@@ -228,9 +237,6 @@ fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHos
                 invalid: view.error.is_some() || fields.field(D::RowName).is_some_and(|name| !workspace_name_valid(name.value().trim())),
             }),
         }).collect(), drag: fields.ordered(D::WorkspaceRows) });
-        blocks.push(row(D::NewWorkspace, "", FormControl::Action(&copy.new_workspace)));
-        blocks.push(FormBlock::Row(FormRow { id: D::DeleteWorkspace, label: "", description: "", control: FormControl::Action(&copy.delete),
-            enabled: selected_delete(view).is_some() }));
     } else if view.rows.is_empty() {
         blocks.push(FormBlock::Note(&copy.no_items));
     } else {
@@ -368,6 +374,17 @@ mod tests {
     }
 
     #[test]
+    fn wm2_new_and_delete_are_icon_buttons_pinned_under_the_list() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut dialog = Mounted::new(manager(&loc));
+        let (new, delete) = (dialog.rect(D::WorkspaceActions, FormTarget::Option(0)), dialog.rect(D::WorkspaceActions, FormTarget::Option(1)));
+        let (rows, switch) = (dialog.rect(D::WorkspaceRows, FormTarget::Option(1)), dialog.rect(D::Header(DialogHeaderAction::Primary), FormTarget::Activate));
+        assert!(new.y > rows.max_y() && (new.y + new.height * 0.5 - switch.y - switch.height * 0.5).abs() < switch.height, "the footer holds them, outside the scroller");
+        assert!(new.width <= new.height * 1.5 && delete.x > new.x && delete.y == new.y, "two icon buttons side by side");
+        assert_eq!(inputs(dialog.click(D::WorkspaceActions, FormTarget::Option(0))), [WorkspaceInput::Form { action: ManagerAction::New }]);
+    }
+
+    #[test]
     fn workspace_manager_selects_pins_switches_and_opens_a_row_menu() {
         let loc = Localizer::shared(UiLanguage::English);
         let mut dialog = Mounted::new(manager(&loc));
@@ -379,7 +396,7 @@ mod tests {
         assert!(switch.y > rows.max_y() && close.max_y() < rows.y, "like GTK, Cancel and Switch sit in a footer and the header keeps only the close button");
         assert!(dialog.hit(D::Header(DialogHeaderAction::Cancel), FormTarget::Activate).is_some_and(|cancel| cancel.x < switch.x && cancel.y == switch.y));
         assert_eq!(inputs(dialog.click(D::Header(DialogHeaderAction::Primary), FormTarget::Activate)), [WorkspaceInput::Confirm]);
-        assert_eq!(inputs(dialog.click(D::DeleteWorkspace, FormTarget::Activate)),
+        assert_eq!(inputs(dialog.click(D::WorkspaceActions, FormTarget::Option(1))),
             [WorkspaceInput::Action { action: ManagerAction::Delete("photo".into()) }]);
         dialog.show(|view| view.switcher_busy = true);
         assert!(dialog.hit(D::WorkspaceRows, FormTarget::Toggle(1)).is_none(), "a pending switcher edit holds the pins");

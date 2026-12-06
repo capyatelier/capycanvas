@@ -14,7 +14,7 @@ use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, 
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
     Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
-    FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, PreviewSize, TileSize,
+    FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageHeight, PageSidebar, PaneKind}};
@@ -36,7 +36,7 @@ pub enum DialogItem {
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
     ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
-    WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
+    WorkspaceTabs, WorkspaceSearch, WorkspaceRows, WorkspaceActions, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
@@ -255,7 +255,7 @@ impl<'a> OpenDialog<'a> {
             Self::ToolbarPrompt(view) => view.name.as_deref().map(|name| (DialogItem::PromptName, FormValue::Draft(name))).into_iter().collect(),
             Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
-            Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
+            Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Edit(&view.editor.hex)))
                 .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
                     .map(move |(index, value)| (DialogItem::ColorValue(row, index), FormValue::Scrub(&value.edit)))))
                 .chain(view.editor.intensity.iter().map(|value| (DialogItem::ColorIntensity, FormValue::Scrub(&value.edit)))).collect(),
@@ -729,7 +729,7 @@ impl<'a> OpenDialog<'a> {
         };
         let (start, end, footer) = match self {
             Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)),
-                PageFooter { lead: Form { blocks: Vec::new() }, buttons: [start, end].into_iter().flatten().collect() }),
+                PageFooter { lead: workspace::footer_lead(view), buttons: [start, end].into_iter().flatten().collect() }),
             Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
             Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
             Self::ImportPrompt(ImportPromptView::Package { summary, .. }) => {
@@ -1004,7 +1004,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
     let (title, blocks): (&str, Vec<Option<FormBlock<'a, DialogItem>>>) = match view.page {
         ExportDialogPage::Root => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
-            let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, icon: None, selected: choice.value == view.preview_sdr }).collect();
+            let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, face: OptionFace::Label, selected: choice.value == view.preview_sdr }).collect();
             let [width, height] = view.source_extent;
             (&copy.title, vec![
                 shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
@@ -1147,7 +1147,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
     let pair = |label, color| FormEntry { swatch: Some(FormSwatch::rgb(color, None)), ..entry(label) };
     let lead = Form { blocks: vec![
         FormBlock::Picker { id: D::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
-        cells(vec![cell(D::ColorShapes, &copy.wheel, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, icon: None,
+        cells(vec![cell(D::ColorShapes, &copy.wheel, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, face: OptionFace::IconLabel(shape.shape.icon()),
             selected: shape.selected }).collect()), Caption::Hidden, 1.0)]),
     ] };
     let invalid = |field| view.invalid == Some(field);
@@ -1226,7 +1226,7 @@ fn canvas_size_form<'a>(view: &'a CanvasSizeView, fields: &'a FormHost<DialogIte
     let unit = view.units.iter().find(|choice| choice.unit == view.unit).map_or("", |choice| choice.label.as_ref());
     let anchors = view.anchors.iter().map(|choice| {
         let selected = choice.anchor == view.anchor;
-        FormOption { label: &choice.label, icon: selected.then_some("layer-rectangle-fill-symbolic"), selected }
+        FormOption { label: &choice.label, face: if selected { OptionFace::Icon("layer-rectangle-fill-symbolic") } else { OptionFace::Label }, selected }
     }).collect();
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
@@ -1282,7 +1282,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
             let lead = Form { blocks: vec![FormBlock::Preview { id: D::Preview, note: &view.page.capacity, sizes, entry: FormEntry {
                 detail: &view.page.orientation_label, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), ..entry(&view.page.preset) } }] };
             let orientation = [(copy.portrait.as_ref(), "layer-portrait-symbolic", Orientation::Portrait), (copy.landscape.as_ref(), "layer-landscape-symbolic", Orientation::Landscape)]
-                .map(|(label, icon, value)| FormOption { label, icon: Some(icon), selected: view.page.orientation == value }).into();
+                .map(|(label, icon, value)| FormOption { label, face: OptionFace::Icon(icon), selected: view.page.orientation == value }).into();
             let link = if view.linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
             let attached = |cell: FormCell<'a, DialogItem>| FormCell { attached: true, ..cell };
             let spans = layer_ui::NEW_DRAWING_COLOR_SPANS.map(f32::from);
@@ -1344,7 +1344,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
         ] }),
         Some(NewDrawingDrawerView::PaperColor(drawer)) => {
             let modes = [(copy.color.as_ref(), "layer-solid-symbolic", false), (copy.transparent.as_ref(), "layer-transparent-symbolic", true)]
-                .map(|(label, icon, transparent)| FormOption { label, icon: Some(icon), selected: drawer.transparent == transparent }).into();
+                .map(|(label, icon, transparent)| FormOption { label, face: OptionFace::Icon(icon), selected: drawer.transparent == transparent }).into();
             (&copy.paper_color, Form { blocks: vec![
                 cells(vec![cell(D::Transparent, &copy.sheet_mode, FormControl::Options(modes), Caption::Hidden, 0.0)]),
                 FormBlock::Heading(&copy.paper_colors),

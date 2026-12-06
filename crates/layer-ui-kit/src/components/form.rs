@@ -26,7 +26,19 @@ pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), G
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
 
-pub struct FormOption<'a> { pub label: &'a str, pub icon: Option<&'static str>, pub selected: bool }
+pub struct FormOption<'a> { pub label: &'a str, pub face: OptionFace, pub selected: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionFace { Label, Icon(&'static str), IconLabel(&'static str) }
+
+impl OptionFace {
+    fn icon(self) -> Option<&'static str> { match self { Self::Label => None, Self::Icon(icon) | Self::IconLabel(icon) => Some(icon) } }
+    fn labeled(self) -> bool { !matches!(self, Self::Icon(_)) }
+}
+
+fn option_width(option: &FormOption<'_>, labeled: f32, icon: f32, theme: &CapyTheme) -> f32 {
+    match option.face { OptionFace::Label => labeled, OptionFace::Icon(_) => icon, OptionFace::IconLabel(_) => labeled + theme.metrics.icon.md + 4.0 }
+}
 
 pub struct FormAction<'a> { pub label: &'a str, pub icon: &'static str, pub text: bool, pub enabled: bool }
 
@@ -372,9 +384,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let span = match &row.control {
             FormControl::Switch(_) if m.panel => theme.metrics.prop_toggle_width,
             FormControl::Switch(_) => m.f.switch_size[0],
-            FormControl::Options(options) if !m.boxed && !m.panel => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.f.toggle_width + m.f.well_pad))
+            FormControl::Options(options) if !m.boxed && !m.panel => options.iter().map(|o| option_width(o, text(o.label) + m.pad * 2.0, m.f.toggle_width + m.f.well_pad, theme))
                 .sum::<f32>() + m.f.well_pad * 2.0,
-            FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
+            FormControl::Options(options) => options.iter().map(|o| option_width(o, text(o.label) + m.pad * 2.0, m.control, theme)).sum::<f32>()
                 .max(m.control * options.len() as f32),
             FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
@@ -982,7 +994,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         node.set_toggled(toggled(option.selected));
                         node
                     });
-                    items.push(SegmentedItem { label: option.icon.is_none().then_some(option.label), icon: option.icon, selected: option.selected, state });
+                    items.push(SegmentedItem { label: option.face.labeled().then_some(option.label), icon: option.face.icon(), selected: option.selected, state });
                 }
                 SegmentedControl { class: CapySegmented::Linked, rect: control, items: &items }.paint_linked(ctx, theme, false, |_, _, _| {});
             }
@@ -1051,7 +1063,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 Button::new(if m.panel { CapyButton::Standard } else { m.raised() }, control).label(label).state(state).paint(ctx, theme);
             }
             FormControl::Actions(actions) => {
-                let width = (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32;
+                let width = if actions.iter().any(|a| a.text) { (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32 } else { m.control };
                 for (index, action) in actions.iter().enumerate() {
                     let cell = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
                     let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && action.enabled, MountedFocus::Button,
@@ -1133,7 +1145,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     });
                     let class = if m.panel { CapyButton::PanelAction } else { m.raised() };
                     let button = Button::new(class, cell).state(state.with(Interaction::SELECTED, option.selected));
-                    match option.icon {
+                    match option.face.icon() {
                         Some(icon) => button.icon(icon).paint(ctx, theme),
                         None => button.paint(ctx, theme),
                     };
@@ -1540,6 +1552,7 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
 #[derive(Clone, Copy, Debug)]
 pub enum FormValue<'a> {
     Text(&'a str),
+    Edit(&'a str),
     Draft(&'a str),
     Search(&'a str),
     KeySearch(&'a str),
@@ -1589,6 +1602,7 @@ pub struct FormHost<I: Eq + Hash> {
     images: HashMap<u64, u64>,
     scrubs: HashSet<I>,
     key_searches: HashSet<I>,
+    committed: HashMap<I, String>,
     press: Option<FieldPress<I>>,
     clicks: DoubleClickTracker<I>,
 }
@@ -1597,7 +1611,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
+            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -1623,6 +1637,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.numbers.clear();
         self.scrubs.clear();
         self.key_searches.clear();
+        self.committed.clear();
         let mut live = Vec::new();
         let mut drafted = None;
         for (id, value) in values {
@@ -1630,8 +1645,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             let draft = matches!(value, FormValue::Draft(_));
             let (kind, text) = match value {
                 FormValue::Text(text) | FormValue::Draft(text) => (TextFieldKind::Text, text.to_owned()),
+                FormValue::Edit(text) => {
+                    self.committed.insert(id, text.to_owned());
+                    (TextFieldKind::Text, text.to_owned())
+                }
                 FormValue::Scrub(text) => {
                     self.scrubs.insert(id);
+                    self.committed.insert(id, text.to_owned());
                     (TextFieldKind::Text, text.to_owned())
                 }
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
@@ -1750,7 +1770,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             return Update::intent(FormEvent::Key { item, key: key.clone() });
         }
         if let Some((item, field)) = focused_in(&mut self.fields, focused) {
-            if escape && !field.is_composing() { return Update::intent(FormEvent::Escape(Some((item, field.value())))); }
+            if escape && !field.is_composing() {
+                if let Some(text) = self.committed.get(&item) {
+                    let _ = field.set_text(text);
+                    return Update::consumed().with_ime_changed();
+                }
+                return Update::intent(FormEvent::Escape(Some((item, field.value()))));
+            }
             if self.key_searches.contains(&item) && !field.is_composing() && ctk::text_edit::shortcut_search_key(key) {
                 return Update::intent(FormEvent::Key { item, key: key.clone() });
             }

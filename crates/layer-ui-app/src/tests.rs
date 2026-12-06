@@ -6040,6 +6040,16 @@ fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
 }
 
 #[test]
+fn cs1_command_search_shows_its_placeholder_while_empty() {
+    let mut h = A11yHarness::windows();
+    h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let placeholder = h.session.localization().text(layer_ui::MessageId::NATIVE_SEARCH_SEARCH_COMMANDS).to_string();
+    let snap = h.snap.clone();
+    let built = h.with_snapshot(snap);
+    assert!(built.scene.text_runs_in_view().any(|(run, _)| *run.text == *placeholder), "the empty field shows {placeholder:?}");
+}
+
+#[test]
 fn command_search_composition_precedes_a_native_menu_on_escape() {
     let mut h = A11yHarness::windows();
     h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
@@ -12048,6 +12058,57 @@ fn act18_color_editor_copies_and_pastes_its_hex_outside_its_fields() {
     assert_eq!(pasted, [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit {
         action: ColorEditorAction::Text { text: "#c03080".into(), row: None } } }]);
 }
+#[test]
+fn ce8_escape_in_a_color_value_field_reverts_the_field_and_keeps_the_editor() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let editor = &snap.color_editor.as_ref().unwrap().editor;
+    for (item, committed) in [(D::ColorHex, editor.hex.clone()), (D::ColorValue(0, 0), editor.rows[0].values[0].edit.clone())] {
+        let _ = a11y_action(&mut host, accesskit::Action::Focus, dialog_node(item, T::Field), None, 1_000_000);
+        let _ = key(&mut host, '7' as u32, "7", 2_000_000);
+        let value = |host: &mut WorkspaceHost| {
+            host.build_scene([1200.0, 900.0], 1.0, Some(true), 4_000_000);
+            host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == dialog_node(item, T::Field)).and_then(|(_, node)| node.value().map(str::to_owned))
+        };
+        assert_ne!(value(&mut host).as_deref(), Some(committed.as_str()));
+        let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 3_000_000);
+        assert!(escaped.into_ui_actions().next().is_none(), "{item:?}: Escape keeps the editor open");
+        assert_eq!(value(&mut host).as_deref(), Some(committed.as_str()), "{item:?}: Escape reverts the field");
+    }
+}
+#[test]
+fn ce6_color_shape_choices_show_their_icon_beside_their_label() {
+    use layer_ui::{ColorEditorDialogAction, ColorSlot, HostRequestKind};
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 2_000_000_000);
+    let icons: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Icon { icon, .. } => Some((icon.as_str(), cmd.world_bounds(&built.scene.transforms))),
+        _ => None,
+    }).collect();
+    for shape in &snap.color_editor.as_ref().unwrap().editor.shapes {
+        let beside = |icon: ctk_scene::Rect, label: ctk_scene::Rect| icon.max_x() <= label.x && label.x - icon.max_x() < 12.0 && (icon.y + icon.height * 0.5 - label.y - label.height * 0.5).abs() < label.height;
+        assert!(icons.iter().filter(|(name, _)| *name == shape.shape.icon()).any(|(_, icon)| built.scene.text_runs_in_view()
+            .any(|(run, label)| *run.text == *shape.label && beside(*icon, label))), "{} shows its icon before its label", shape.label);
+    }
+}
+
 #[test]
 fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_opened_for() {
     use crate::dialogs::DialogItem as D;

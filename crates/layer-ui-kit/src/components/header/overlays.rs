@@ -1007,6 +1007,8 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(viewport, view.area, false));
     let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
     let input_label = search.parameter.as_ref().map_or(default_in.as_ref(), |p| p.label.as_str());
+    let enter_value = loc.text(MessageId::NATIVE_SEARCH_ENTER_VALUE);
+    let placeholder = if search.parameter.is_some() { enter_value.as_ref() } else { default_in.as_ref() };
     let (title, close, results, no_matches) = (
         loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
         loc.text(MessageId::COMMANDS_COMMANDS), loc.text(MessageId::NATIVE_SEARCH_NO_MATCHES),
@@ -1020,7 +1022,7 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         row_h: COMMAND_SEARCH_STYLE.row_height as f32,
         field, unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
         detail: &search.detail, empty: no_matches.as_ref(),
-        dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
+        dialog_title: title.as_ref(), input_label, placeholder, close_label: close.as_ref(),
         results_label: results.as_ref(), selected: search.selected,
         show_results: search.parameter.is_none(), result_count: search.results.len(),
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard),

@@ -522,6 +522,7 @@ pub struct SearchDialog<'a, C, O> {
     pub empty: &'a str,
     pub dialog_title: &'a str,
     pub input_label: &'a str,
+    pub placeholder: &'a str,
     pub close_label: &'a str,
     pub results_label: &'a str,
     pub selected: usize,
@@ -638,7 +639,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         }
         TextFieldView {
             class: <Th as TextInputCatalog>::Class::default(), field: self.field, rect: input_rect,
-            state: Interaction::FOCUSED, placeholder: None, invalid: false,
+            state: Interaction::FOCUSED, placeholder: Some(self.placeholder).filter(|text| !text.is_empty()), invalid: false,
         }.paint(ctx, theme);
         self.field.set_node(ids.input);
         self.field.place(Some(input_rect));
@@ -719,7 +720,7 @@ mod tests {
         SearchDialog {
             class: DefaultDialogClass::Search, viewport,
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
-            row_h: 32.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query",
+            row_h: 32.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query", placeholder: "Search",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {

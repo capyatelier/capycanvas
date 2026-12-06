@@ -6,7 +6,7 @@ use layer_ui::{
     UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_contact, curve_key, curve_remove};
-use layer_ui_kit::components::form::{Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, FormRow, FormTarget};
+use layer_ui_kit::components::form::{Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, OptionFace, FormRow, FormTarget};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
@@ -90,7 +90,7 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
     ];
     if let Some(tilt) = tilt {
         let axes = [(&tilt.reverse_horizontal, tilt.axes.reverse_horizontal), (&tilt.reverse_vertical, tilt.axes.reverse_vertical), (&tilt.swap_axes, tilt.axes.swap)]
-            .into_iter().zip(AXES).map(|((label, selected), icon)| FormOption { label, icon: Some(icon), selected }).collect();
+            .into_iter().zip(AXES).map(|((label, selected), icon)| FormOption { label, face: OptionFace::Icon(icon), selected }).collect();
         blocks.push(FormBlock::Row(FormRow { id: item(CalibrationItem::Axes), label: &tilt.direction, description: "",
             control: FormControl::Options(axes), enabled: true }));
     }

@@ -6,7 +6,7 @@ use layer_ui::{
     ContextMenu, ContextMenuItem, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
+    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, OptionFace, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
     TileSize,
 };
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
@@ -161,7 +161,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
         let (head, tail) = group.rows.split_at((group.leading_rows as usize).min(group.rows.len()));
         blocks.extend(head.iter().flat_map(|row| setting_rows(host, row)));
         if group.section == BrushSettingsSection::Tip && shows(view, BrushSettingsSection::Tip) && let Some(tip) = &view.tip_well {
-            let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, icon: None, selected: option.selected }).collect();
+            let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected }).collect();
             blocks.push(FormBlock::Setting(FormSetting {
                 row: FormRow { id: item(BrushItem::TipShape), label: &tip.shape_label, description: "", control: FormControl::Options(shapes), enabled: true },
                 reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
