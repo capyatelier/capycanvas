@@ -180,11 +180,19 @@ struct CanvasFeedback {
     presented: Vec<(u64, u64)>,
 }
 
+#[derive(Default)]
+struct NextPresentRequests {
+    main_frame_callback: bool,
+    main_feedback: Vec<u64>,
+    popup_feedback: Vec<(PopupSlot, u64)>,
+}
+
 struct PresentationDriverInner {
     clock: Arc<SyntheticClock>,
     mode: AtomicU8,
     format: wgpu::TextureFormat,
     vblank_epoch: AtomicU64,
+    next_present: Mutex<NextPresentRequests>,
     pending_main_feedback: Mutex<VecDeque<u64>>,
     pending_popup_feedback: Mutex<VecDeque<(PopupSlot, u64)>>,
     canvas_feedback: Mutex<CanvasFeedback>,
@@ -217,6 +225,7 @@ impl HeadlessPresentationDriver {
                 mode: AtomicU8::new(mode as u8),
                 format,
                 vblank_epoch: AtomicU64::new(0),
+                next_present: Mutex::default(),
                 pending_main_feedback: Mutex::new(VecDeque::new()),
                 pending_popup_feedback: Mutex::new(VecDeque::new()),
                 canvas_feedback: Mutex::default(),
@@ -273,25 +282,34 @@ impl HeadlessPresentationDriver {
     }
 
     pub(crate) fn request_main_frame_callback(&self) {
-        self.inner
-            .main_frame_callback_pending
-            .store(true, Ordering::Release);
+        self.inner.next_present.lock().unwrap().main_frame_callback = true;
     }
 
     pub(crate) fn request_main_feedback(&self, seq: u64) {
-        self.inner
-            .pending_main_feedback
-            .lock()
-            .unwrap()
-            .push_back(seq);
+        self.inner.next_present.lock().unwrap().main_feedback.push(seq);
     }
 
     pub(crate) fn request_popup_feedback(&self, slot: PopupSlot, seq: u64) {
-        self.inner
-            .pending_popup_feedback
-            .lock()
-            .unwrap()
-            .push_back((slot, seq));
+        self.inner.next_present.lock().unwrap().popup_feedback.push((slot, seq));
+    }
+
+    fn commit_requests(&self, slot: Option<PopupSlot>) {
+        let mut next = self.inner.next_present.lock().unwrap();
+        match slot {
+            None => {
+                self.inner.pending_main_feedback.lock().unwrap().extend(next.main_feedback.drain(..));
+                if std::mem::take(&mut next.main_frame_callback) {
+                    self.inner.main_frame_callback_pending.store(true, Ordering::Release);
+                }
+            }
+            Some(popup_slot) => {
+                let (committed, later) = std::mem::take(&mut next.popup_feedback)
+                    .into_iter()
+                    .partition::<Vec<_>, _>(|request| request.0 == popup_slot);
+                next.popup_feedback = later;
+                self.inner.pending_popup_feedback.lock().unwrap().extend(committed);
+            }
+        }
     }
 
     pub(crate) fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
@@ -354,6 +372,7 @@ impl HeadlessPresentationDriver {
                 self.inner.popup_presents.fetch_add(1, Ordering::AcqRel);
             }
         }
+        self.commit_requests(slot);
         if self.mode() == PresentationMode::Auto {
             Some(self.tick_vblank())
         } else {
