@@ -1490,8 +1490,8 @@ impl TooltipCatalog for CapyTheme {
         s.text = m.typography.body;
         s.figure = TypeStyle { weight: 500.0, ..m.typography.body };
         s.radius = 9.0;
-        s.pad_x = 10.0;
-        s.pad_y = 6.0;
+        s.pad_x = 10.0 + s.surface_border.width;
+        s.pad_y = 6.0 + s.surface_border.width;
         s.max_width = 320.0;
         s
     }

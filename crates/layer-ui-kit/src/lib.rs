@@ -80,6 +80,12 @@ mod tests {
     }
 
     #[test]
+    fn tooltip_text_sits_inside_the_border_and_gtk_padding() {
+        let style = CapyTheme::light_default().tooltip_style(CapyClass, SurfaceTone::Opaque);
+        assert_eq!((style.surface_border.width, style.pad_x, style.pad_y), (1., 11., 7.));
+    }
+
+    #[test]
     fn controls_resolve_the_theme_squircle_corner() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = theme.metrics.radius.corner_shape;
