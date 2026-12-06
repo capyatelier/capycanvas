@@ -2270,3 +2270,22 @@ fn open_column_divider_drag_with_gtk_layout_grid_returns_to_origin() {
     }
     }
 }
+
+#[test]
+fn a_workspace_drag_refused_during_a_transition_ends_without_error_like_divider_and_resize_drags() {
+    let mut s = session(Platform::Gtk);
+    let group = s.layout(STACK_VIEW).groups[0].clone();
+    let press = [group.bounds.x + 20., group.bounds.y + 10.];
+    let before = crate::durable_layout(&s.state.workspace.layout);
+    let action = |phase, position| UiAction::DragWorkspace {
+        item: DockItem::Group { group: group.id }, phase, position, viewport: STACK_VIEW, tabs: Default::default(),
+    };
+    s.begin_workspace_transition().unwrap();
+    assert!(s.dispatch(action(ContactPhase::Down, press)).is_err());
+    s.end_workspace_transition();
+    for phase in [ContactPhase::Move, ContactPhase::Up] {
+        s.dispatch(action(phase, [press[0] + 300., press[1] + 200.])).unwrap();
+    }
+    assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
+    s.require_workspace_idle().unwrap();
+}

@@ -2238,10 +2238,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             return Ok(());
         }
-        let mut drag = self
-            .workspace_drag
-            .filter(|d| d.original == item)
-            .ok_or("Workspace drag is not active")?;
+        let Some(mut drag) = self.workspace_drag.filter(|d| d.original == item) else { return Ok(()) };
         if self.state.phone_presentation(viewport).is_some() {
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
