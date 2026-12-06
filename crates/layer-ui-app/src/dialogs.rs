@@ -650,7 +650,7 @@ impl<'a> OpenDialog<'a> {
         };
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => FormStyle::Compact,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let (start, end) = match self {
