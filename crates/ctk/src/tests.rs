@@ -2787,6 +2787,55 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
 }
 
 #[test]
+fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_test() {
+    use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
+    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let mut comps = crate::Components::<ToyComponent>::new();
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let tips = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let menu_style = DefaultTheme::dark().menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::default());
+    let hits_at = |at: Rect, cursor| {
+        let mut hits = crate::OwnedHits::new();
+        hits.push_shaped_cursor(at, ShapeKind::Squircle, Radii::ZERO, cursor, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+        hits
+    };
+    let (over, away) = (hits_at(rect, CursorIcon::Text), hits_at(rect.translate(300.0, 0.0), CursorIcon::Text));
+    shell.set_canvas_cursor_hint(CursorIcon::Hidden);
+    let still = [20.0, 20.0];
+    let mut now = 10;
+    let mut frame = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, comps: &mut crate::Components<ToyComponent>, hits: &crate::OwnedHits<ToyTarget, ToyKey>, mutation: &str| {
+        now += 10;
+        let sample = shell.retained_hover().map(|(pos, _, _)| pos);
+        shell.dispatch_hover::<ToyComponent, ToyMsg>(comps, hits, false, sample, Some(mouse), crate::KeyModifiers::default(), &[], 1, now, &tips, |_| None);
+        let fresh = sample.filter(|_| shell.popups.top_menu().is_none()).and_then(|pos| hits.hit_and_cursor(pos, &[], Some(mouse)))
+            .map(|(hit, _, cursor)| ((hit.owner, hit.target.clone()), cursor));
+        assert_eq!(comps.hovered().cloned(), fresh.clone().map(|(hit, _)| hit), "{mutation}: hover is the presented hit under the still pointer");
+        let cursor = if shell.popups.top_menu().is_some() { CursorIcon::Default } else { fresh.map_or(CursorIcon::Hidden, |(_, cursor)| cursor) };
+        assert_eq!(shell.desired_cursor(), cursor, "{mutation}: the cursor is the presented hit's, the menu's or the canvas hint");
+    };
+    shell.remember_hover(Some(still), Some(mouse), crate::KeyModifiers::default());
+    frame(&mut shell, &mut comps, &over, "first frame");
+    shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &menu_style, 15);
+    frame(&mut shell, &mut comps, &over, "a grabbing menu opens");
+    assert!(shell.dismiss_top_popup(&mut comps));
+    frame(&mut shell, &mut comps, &over, "the menu closes");
+    frame(&mut shell, &mut comps, &away, "the control moves away");
+    frame(&mut shell, &mut comps, &over, "the control moves back");
+    let mut out = crate::WindowOutcome::<ToyMsg>::default();
+    shell.apply_capture_transition(crate::dispatch::CaptureTransition::Started(mouse, crate::dispatch::CaptureCursorPolicy::PressedTarget), Some(CursorIcon::Grabbing), &mut out);
+    shell.apply_capture_transition(crate::dispatch::CaptureTransition::Released(mouse), None, &mut out);
+    frame(&mut shell, &mut comps, &over, "a capture ends");
+    shell.remember_hover(None, Some(mouse), crate::KeyModifiers::default());
+    frame(&mut shell, &mut comps, &over, "the pointer leaves the window");
+}
+
+#[test]
 fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(

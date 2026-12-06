@@ -1841,6 +1841,35 @@ mod tests {
     }
 
     #[test]
+    fn each_device_keeps_a_hover_sample_only_while_it_hovers_and_touch_never_hovers() {
+        let modifiers = KeyModifiers::default();
+        let time = |ns| InputTimestamp::same(ns);
+        let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+        let pen = PointerSource::Pen { tool_id: 7 };
+        let touch = |phase, ns| RouterInput::TouchSample { scale: 1.0, contact: TouchInput {
+            slot: 1, surface: None, phase, position_logical: (phase == PointerPhase::Down).then_some([500.0, 400.0]), press_grant: None, time: time(ns),
+        } };
+        for (chrome, at) in [("canvas", [500.0, 400.0]), ("chrome", [100.0, 400.0])] {
+            let mut f = RouterFixture::new();
+            let sample = |f: &RouterFixture| f.shared.shell.hover_sample().map(|sample| (sample.source, sample.pos));
+            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: time(1) });
+            assert_eq!(sample(&f), Some((mouse, at)), "{chrome}: the mouse hovers where it moved");
+            f.send(RouterInput::PointerLeave { time_ns: 2 });
+            assert_eq!(sample(&f), None, "{chrome}: the mouse sample ends at leave");
+            f.pen(7, PenPhase::Hover, at, 3);
+            assert_eq!(sample(&f), Some((pen, at)), "{chrome}: a hovering pen has a sample");
+            f.send(RouterInput::ContactLeave { contact: 7, time_ns: 4 });
+            assert_eq!(sample(&f), None, "{chrome}: the pen sample ends at proximity-out");
+            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: time(5) });
+            for phase in [PointerPhase::Down, PointerPhase::Up] {
+                f.send(touch(phase, 6));
+                f.send(RouterInput::TouchFrame);
+                assert_eq!(sample(&f), None, "{chrome}: a finger leaves no hover, and its contact ends the mouse's");
+            }
+        }
+    }
+
+    #[test]
     fn a_flush_that_delivers_input_wakes_the_ui() {
         struct Wakes(std::sync::atomic::AtomicUsize);
         impl LoopWaker for Wakes {
