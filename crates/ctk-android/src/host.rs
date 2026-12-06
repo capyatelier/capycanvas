@@ -273,6 +273,13 @@ impl Host {
         }
     }
 
+    pub(crate) fn open_uri(&self, uri: &str) -> Result<(), ServiceError> {
+        self.with_env(|env| {
+            let uri = env.new_string(uri)?;
+            self.call(env, "openUri", "(Ljava/lang/String;)Z", &[JValue::Object(&uri)])?.z()
+        }).filter(|&opened| opened).map(drop).ok_or_else(|| ServiceError::Failed("Android could not open the link".into()))
+    }
+
     fn chosen(&self, id: i32, choice: Result<FileChoice, ServiceError>) {
         let done = self.choices.lock().unwrap().pending.remove(&id);
         if let Some(done) = done {

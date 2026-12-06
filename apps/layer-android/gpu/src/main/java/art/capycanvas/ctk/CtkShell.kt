@@ -440,6 +440,16 @@ object CtkShell : SurfaceHolder.Callback {
         }
     }
 
+    @JvmStatic
+    fun openUri(uri: String): Boolean {
+        val activity = activity ?: return false
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addCategory(Intent.CATEGORY_BROWSABLE)
+        activity.runOnUiThread {
+            try { activity.startActivity(intent) } catch (_: ActivityNotFoundException) {}
+        }
+        return true
+    }
+
     private fun clipboard(): ClipboardManager? = activity?.getSystemService(ClipboardManager::class.java)
 
     @JvmStatic

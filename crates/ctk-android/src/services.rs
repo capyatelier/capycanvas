@@ -206,6 +206,11 @@ mod platform {
             }
         }
 
+        fn open_uri(&self, uri: &str, done: Completion<()>) {
+            let (host, uri) = (self.host, uri.to_owned());
+            complete_on_worker(done, move || host.open_uri(&uri));
+        }
+
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 }
