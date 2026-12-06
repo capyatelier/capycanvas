@@ -297,6 +297,7 @@ fn run_recipe(
         "hover" | "switch-menu" => perform(&[Event::Point(point), Event::Wait(250)]),
         "tooltip" => perform(&[Event::Point(point), Event::Wait(750)]),
         "menu" | "click" => click(&mut perform, point),
+        "context" => perform(&[Event::Point(point), Event::Wait(100), Event::Secondary(true), Event::Wait(50), Event::Secondary(false), Event::Wait(300)]),
         "press" | "drag-size" | "scrub-size" => {
             perform(&[Event::Point(point), Event::Wait(140), Event::Button(true), Event::Wait(100)]);
             outcome.cleanup.insert(0, Event::Button(false));
@@ -316,7 +317,7 @@ fn run_recipe(
     if *numeric == "1" { outcome.after_value = read_value(); }
     if !verify.is_empty() {
         let verified = locate(verify);
-        if matches!(*action, "menu" | "switch-menu" | "tooltip") {
+        if matches!(*action, "menu" | "switch-menu" | "tooltip" | "context") {
             outcome.popup = verified;
             outcome.target = verified;
         } else { outcome.target = verified; }
@@ -371,6 +372,20 @@ mod tests {
             Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_),
             Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_), Event::Point(_), Event::Wait(_),
         ])));
+    }
+
+    #[test]
+    fn context_action_secondary_clicks_the_target_and_records_the_open_menu() {
+        let row = [1150.0, 627.0, 242.0, 40.0];
+        let menu = [1170.0, 37.0, 203.0, 610.0];
+        let mut secondary = Vec::new();
+        let result = run_recipe("ctx-layer-row", "ctx-layer-row\t\tactive-layer-row\tcontext\tpopup:\tescape\t0", [720.0, 450.0],
+            |kind| match kind { "active-layer-row" => Some(row), "popup:" => Some(menu), _ => None },
+            || None, |_| false, |events| secondary.extend(events.iter().filter_map(|e| match e { Event::Secondary(down) => Some(*down), _ => None })),
+        ).unwrap();
+        assert_eq!(secondary, vec![true, false]);
+        assert_eq!((result.opener, result.popup, result.point), (Some(row), Some(menu), Some(center(row))));
+        assert!(result.observed);
     }
 
     #[test]

@@ -475,6 +475,21 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertEqual((found["bounds"], found["path"]), ([360.0, 150.0, 720.0, 600.0], [0, 3]))
         self.assertFalse(parity_a11y.select_node(nodes, "dialog:Edit Color|Export")["found"])
 
+    def test_chrome_queries_find_any_open_menu_the_zoom_readout_and_the_gtk_wheel(self):
+        def node(role, name, path, bounds, **extra):
+            return dict(role=role, name=name, path=path, window_bounds=bounds, states=["showing", "visible"], **extra)
+        nodes = [
+            node("button", "Zoom (Z)", [0], [6, 372, 36, 36]),
+            node("button", "17% · 0°", [1], [1057, 864, 79, 30], description="Zoom"),
+            node("grouping", "", [2], [86, 652, 242, 242]),
+            node("button", "Use HSV square", [2, 0], [255, 669, 24, 24]),
+        ]
+        self.assertFalse(parity_a11y.select_node(nodes, "popup:")["found"])
+        self.assertEqual(parity_a11y.select_node(nodes, "zoom-readout")["bounds"], [1057, 864, 79, 30])
+        self.assertEqual(parity_a11y.select_node(nodes, "color-wheel")["bounds"], [108, 674, 198, 198])
+        nodes.append(node("popup menu", "", [3], [1170, 37, 203, 610]))
+        self.assertEqual(parity_a11y.select_node(nodes, "popup:")["bounds"], [1170, 37, 203, 610])
+
     def test_brush_scroller_locator_survives_scrolling_initial_preset_out_of_view(self):
         def node(role, name, path, bounds, **extra):
             return dict(role=role, name=name, path=path, window_bounds=bounds, states=["showing", "visible"], **extra)

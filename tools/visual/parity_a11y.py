@@ -316,6 +316,19 @@ def select_node(nodes, query_kind):
                 y2 = max(n["window_bounds"][1] + n["window_bounds"][3] for n in items)
                 return _node_result(dict(alert, window_bounds=[min(xs), min(ys), x2 - min(xs), y2 - min(ys)]))
         return {"found": False}
+    if query_kind == "zoom-readout":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "button" and _named(n, "Zoom") and ((n.get("id") or "") == "canvas-view-info" or "%" in (n.get("name") or ""))), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind == "color-wheel":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "button" and _named(n, "Color wheel")), None)
+        if node is None:
+            square = _named_button(visible, "Use HSV square")
+            node = next((p for p in _ancestors(square, visible) if p["window_bounds"][2] >= 150 and abs(p["window_bounds"][2] - p["window_bounds"][3]) <= 4), None) if square else None
+            if node is not None:
+                x, y, w, h = node["window_bounds"]
+                inset = round(w * 0.09)
+                node = dict(node, window_bounds=[x + inset, y + inset, w - 2 * inset, h - 2 * inset])
+        return _node_result(node) if node else {"found": False}
     if query_kind == "header-zen":
         node = next((n for n in visible if normalize_role(n.get("role")) == "button" and (n.get("name") or "").startswith("Zen mode")), None)
         return _node_result(node) if node else {"found": False}
@@ -335,6 +348,9 @@ def select_node(nodes, query_kind):
             node = next((n for n in visible if normalize_role(n.get("role")) == "button" and _named(n, name) and ((n.get("id") or "").startswith("column-icon-") or (not n.get("name") and n.get("description") and 25 <= n["window_bounds"][2] <= 42 and 25 <= n["window_bounds"][3] <= 42))), None)
         else:
             node = _named_button(visible, name, tab=kind == "tab")
+        return _node_result(node) if node else {"found": False}
+    if query_kind == "popup:":
+        node = next((n for n in visible if normalize_role(n.get("role")) == "menu"), None)
         return _node_result(node) if node else {"found": False}
     if query_kind.startswith("popup:"):
         name = query_kind.split(":", 1)[1]

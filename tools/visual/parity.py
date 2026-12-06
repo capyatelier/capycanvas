@@ -316,6 +316,23 @@ for spec in (
     journey_state("p5", "hover-swatch", "button:Foreground color", "hover", setup="click:tab:Color"),
     journey_state("p5", "press-swatch", "button:Foreground color", "press", setup="click:tab:Color", cleanup="escape"),
     journey_state("p5", "scrolled-list", "brushes-list", "wheel", setup="click:tab:Tool Set"),
+    journey_state("chrome", "hover-window-close", "button:Close", "hover", cursor="default"),
+    journey_state("chrome", "hover-workspace-switch", "button:Sketch", "hover", cursor="default"),
+    journey_state("chrome", "hover-tool-tile", "tool-pen", "hover", cursor="default"),
+    journey_state("chrome", "press-tool-tile", "tool-pen", "press", cursor="default"),
+    journey_state("chrome", "hover-navigator-button", "button:Zoom in", "hover", cursor="default"),
+    journey_state("chrome", "workspace-options-menu", "button:Workspace options", "menu", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "zoom-readout-menu", "zoom-readout", "menu", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "add-filter-menu", "button:Add Filter", "menu", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "color-mode-menu", "button:Full color", "menu", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "layer-actions-menu", "button:Layer actions", "menu", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "pen-dynamics-popover", "button:Pen dynamics", "click", setup="click:tab:Tool", cleanup="escape", cursor="default"),
+    journey_state("chrome", "ctx-layer-row", "active-layer-row", "context", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "ctx-panel-tab", "tab:Layers", "context", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "ctx-tool-tile", "tool-pen", "context", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "ctx-group-grip", "layers-grip", "context", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "ctx-color-wheel", "color-wheel", "context", setup="click:tab:Color", verify="popup:", cleanup="escape", cursor="default", popup=True),
+    journey_state("chrome", "canvas-bar-more-menu", "button:More", "menu", setup="click:tool-lasso|key:select-all", verify="popup:", cleanup="escape", cursor="default", popup=True),
 ):
     STATE_SPECS[spec.name] = spec
 
@@ -334,7 +351,7 @@ for slug, tab, marker in (
     STATE_SPECS[spec.name] = spec
 
 STATE_GROUPS = {"layers": tuple(DEFAULT_STATES) + ("hovered-layer-row", "pressed-layer-row")}
-for group in ("p3", "p4", "p5", "p6", "dialogs", "forms"):
+for group in ("p3", "p4", "p5", "p6", "dialogs", "forms", "chrome"):
     STATE_GROUPS[group] = tuple(spec.name for spec in STATE_SPECS.values() if spec.group == group)
 
 
