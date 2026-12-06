@@ -959,7 +959,7 @@ mod navigation_controls {
                 let view = s.panel_view(panel).unwrap();
                 let button = view.tiles.iter().find(|item| item.id == Some(tile)).unwrap();
                 assert_eq!(Some(button.choice.icon), command.icon());
-                assert!(button.double_click);
+                assert_eq!(button.double_click, Some(UiAction::DoubleClickTool { control: button.resolved_control }));
                 s.dispatch(UiAction::SetZoom { zoom: 3.1 }).unwrap();
                 s.dispatch(UiAction::SetRotation { rotation: 0.37 }).unwrap();
                 invoke(&mut s, CommandId::FlipHorizontal);

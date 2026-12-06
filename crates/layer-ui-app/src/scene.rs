@@ -296,7 +296,7 @@ impl CapyComponent {
                             && ctx.parts().with_panel(hit, |_, part| part.is_button()) == Some(true)
                         {
                             update.merge(ctk::button_pointer_update(ev.phase, over, || {
-                                ctx.activate_panel_hit(hit).unwrap_or_else(Update::ignored)
+                                ctx.click_panel_hit(hit, ev).unwrap_or_else(Update::ignored)
                             }));
                         }
                         update

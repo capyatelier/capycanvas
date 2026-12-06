@@ -319,7 +319,7 @@ impl UiSnapshot {
         Arc::new(state.workspace.layout.panels.iter().flat_map(|panel| {
             panel.tiles().iter().map(move |tile| {
                 let (choice, tooltip) = crate::customization::tile_copy(state, tile.control);
-                ((panel.id, tile.id), crate::customization::tile_view(state, tile, choice, &tooltip))
+                ((panel.id, tile.id), crate::customization::tile_view(state, crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id }, tile, choice, &tooltip))
             })
         }).collect())
     }

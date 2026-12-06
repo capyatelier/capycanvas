@@ -101,13 +101,13 @@ impl crate::UiState {
     pub fn phone_settings(&self) -> crate::TileView {
         let choice = crate::customization::tool_choice_localized(PhoneLayout::SETTINGS, &self.localization);
         let label = choice.label.clone();
-        crate::customization::control_view(self, PhoneLayout::SETTINGS, None, Default::default(), choice, &label)
+        crate::customization::control_view(self, PhoneLayout::SETTINGS, None, None, Default::default(), choice, &label)
     }
     pub fn phone_tools(&self) -> Vec<crate::TileView> {
         self.workspace.layout.phone.iter().flatten().map(|tile| {
             let choice = crate::customization::tool_choice_localized(tile.control, &self.localization);
             let label = choice.label.clone();
-            crate::customization::tile_view(self, tile, choice, &label)
+            crate::customization::tile_view(self, crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }, tile, choice, &label)
         }).collect()
     }
 }

@@ -121,6 +121,7 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState,
+    pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
@@ -156,6 +157,7 @@ impl HostState {
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             canvas_camera_moving: false, workspace_close_recovery_open: false,
             command_search: SearchDialogState::default(),
+            tool_clicks: Default::default(),
             dialogs: Default::default(),
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
@@ -281,6 +283,21 @@ impl<'a> CapyEventCtx<'a> {
     pub(crate) fn state_mut(&mut self) -> &mut HostState { self.state }
     pub(crate) fn focused_hit(&self) -> Option<LocalHit> { self.focused_hit }
     pub(crate) fn focused(&self) -> Option<NodeId> { self.focused }
+
+    pub(crate) fn tool_click(&mut self, declared: Option<(layer_ui::DrawerAnchor, &UiAction)>, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
+        let policy = self.state.window_chrome.chrome().double_click;
+        self.state.tool_clicks.click(declared, event, policy).map(|action| ctk::Update::intent(AppIntent::from(action)))
+    }
+
+    pub(crate) fn click_panel_hit(&mut self, hit: LocalHit, event: &ctk::PointerEvent) -> Option<ctk::Update<AppIntent>> {
+        let snap = self.state.snapshot.clone();
+        let declared = match self.parts().panel(hit) {
+            Some((panel, PanelPart::ToolbarTile { tile_id, control })) => snap.as_deref().and_then(|snap| snap.toolbar_tile(panel, tile_id, control))
+                .and_then(|view| Some((layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, view.double_click.as_ref()?))),
+            _ => None,
+        };
+        self.tool_click(declared, event).or_else(|| self.activate_panel_hit(hit))
+    }
 
     pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
         let rect = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;

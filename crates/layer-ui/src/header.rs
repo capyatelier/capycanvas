@@ -747,10 +747,11 @@ pub struct HeaderView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_menu: Option<ContextMenu>,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HeaderItemView {
     pub menu: bool,
-    pub double_click: bool,
+    #[serde(serialize_with = "crate::customization::serialize_double_click_tool")]
+    pub double_click: Option<UiAction>,
     pub has_variants: bool,
     pub tears_bubble: bool,
     pub resolved_control: Option<ToolbarControl>,
@@ -864,7 +865,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
                 };
                 HeaderItemView {
                     menu: resolved_control.is_some_and(ToolbarControl::opens_menu),
-                    double_click: resolved_control.and_then(ToolbarControl::double_click_command).is_some(),
+                    double_click: resolved_control.and_then(|control| control.double_click_action(DrawerAnchor::Header { id: entry.id })),
                     tears_bubble: matches!(entry.item, HeaderItem::Tool { control } if crate::BubbleSource::tears_without_hold(control)),
                     has_variants,resolved_control,
                     id: entry.id,

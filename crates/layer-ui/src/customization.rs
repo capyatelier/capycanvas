@@ -476,6 +476,13 @@ impl ToolbarControl {
     pub fn opens_menu(self) -> bool {
         self == Self::Command { command: CommandId::OneFingerDrag }
     }
+    pub fn double_click_action(self, anchor: DrawerAnchor) -> Option<UiAction> {
+        match (self, anchor) {
+            (Self::ColorPicker | Self::Command { command: CommandId::Eyedropper }, DrawerAnchor::Tile { .. } | DrawerAnchor::Header { .. }) =>
+                Some(UiAction::ColorPicker { action: crate::ColorPickerAction::Settings { anchor } }),
+            (control, _) => control.double_click_command().map(|_| UiAction::DoubleClickTool { control }),
+        }
+    }
     pub fn double_click_command(self) -> Option<CommandId> {
         match self {
             Self::Command { command: CommandId::Hand } => Some(CommandId::FitCanvas),
@@ -1709,7 +1716,8 @@ pub struct PanelControlView {
 pub struct TileView {
     pub slider_style: crate::ToolbarSliderStyle,
     pub menu: bool,
-    pub double_click: bool,
+    #[serde(serialize_with = "serialize_double_click_tool")]
+    pub double_click: Option<UiAction>,
     pub has_variants: bool,
     pub tears_bubble: bool,
     pub resolved_control: ToolbarControl,
@@ -1777,10 +1785,14 @@ pub(crate) fn tile_copy(state: &UiState, control: ToolbarControl) -> (ToolChoice
     (choice, tooltip)
 }
 
-pub(crate) fn tile_view(state: &UiState, tile: &ToolbarTile, choice: ToolChoice, tooltip: &str) -> TileView {
-    control_view(state, tile.control, Some(tile.id), tile.slider_style, choice, tooltip)
+pub(crate) fn serialize_double_click_tool<S: serde::Serializer>(action: &Option<UiAction>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(matches!(action, Some(UiAction::DoubleClickTool { .. })))
 }
-pub(crate) fn control_view(state: &UiState, control: ToolbarControl, id: Option<u32>, slider_style: crate::ToolbarSliderStyle, mut choice: ToolChoice, tooltip: &str) -> TileView {
+
+pub(crate) fn tile_view(state: &UiState, anchor: DrawerAnchor, tile: &ToolbarTile, choice: ToolChoice, tooltip: &str) -> TileView {
+    control_view(state, tile.control, Some(anchor), Some(tile.id), tile.slider_style, choice, tooltip)
+}
+pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Option<DrawerAnchor>, id: Option<u32>, slider_style: crate::ToolbarSliderStyle, mut choice: ToolChoice, tooltip: &str) -> TileView {
     let mut enabled = true;
     choice.selected = match control {
         ToolbarControl::ColorPicker => {
@@ -1818,7 +1830,7 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, id: Option<
     TileView {
         slider_style,
         menu: resolved_control.opens_menu(),
-        double_click: resolved_control.double_click_command().is_some(),
+        double_click: anchor.and_then(|anchor| resolved_control.double_click_action(anchor)),
         tears_bubble: crate::BubbleSource::tears_without_hold(control),
         has_variants: control.has_variants(),
         resolved_control,
@@ -1848,7 +1860,7 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
         .iter()
         .map(|tile| {
             let (_, choice, tooltip) = copy.tiles.iter().find(|(id, choice, _)| *id == tile.id && choice.control == tile.control).ok_or("The tool no longer exists")?;
-            Ok(tile_view(state, tile, choice.clone(), tooltip))
+            Ok(tile_view(state, DrawerAnchor::Tile { panel, tile: tile.id }, tile, choice.clone(), tooltip))
         })
         .collect::<Result<Vec<_>, &str>>()?;
     Ok(PanelView {

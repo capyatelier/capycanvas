@@ -231,6 +231,22 @@ pub(super) fn paint_tool_group_marker<T, O>(
     rect
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ToolClicks(ctk::DoubleClickTracker<layer_ui::DrawerAnchor>);
+
+impl Default for ToolClicks {
+    fn default() -> Self { Self(ctk::DoubleClickTracker::new()) }
+}
+
+impl ToolClicks {
+    pub fn click<A: Clone>(
+        &mut self, declared: Option<(layer_ui::DrawerAnchor, &A)>, event: &ctk::PointerEvent, policy: ctk::DoubleClickPolicy,
+    ) -> Option<A> {
+        let Some((anchor, action)) = declared else { self.0.clear(); return None };
+        self.0.record_with(anchor, event.pos, event.now_ns, policy.for_source(event.source)).then(|| action.clone())
+    }
+}
+
 pub struct ToolbarButton {
     pub rect: Rect,
     pub style: layer_ui::TilePresentation,

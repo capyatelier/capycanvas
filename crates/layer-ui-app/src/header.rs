@@ -222,13 +222,19 @@ impl HeaderComponent {
             && !matches!(p, P::WindowControl(_) | P::DragRegion)
         {
             if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
-            let intent = || control_intent(ctx, p, hit, if hit_rect.is_empty() {
-                ctx.layout().find_header_rect(|part| part == p).unwrap_or(hit_rect)
-            } else { hit_rect });
+            let rect = if hit_rect.is_empty() { ctx.layout().find_header_rect(|part| part == p).unwrap_or(hit_rect) } else { hit_rect };
             if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
-                return if down { intent().map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
+                return if down { control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
             }
-            return button_pointer_update(event.phase, hovered, || intent().map_or_else(Update::consumed, Update::intent));
+            return button_pointer_update(event.phase, hovered, || {
+                let snap = ctx.state().snapshot.clone().filter(|snap| !snap.customization.header_editing);
+                let declared = match p {
+                    P::Item { id, .. } => snap.as_deref().and_then(|snap| snap.header_items.iter().find(|item| item.id == *id)?.double_click.as_ref())
+                        .map(|action| (DrawerAnchor::Header { id: *id }, action)),
+                    _ => None,
+                };
+                ctx.tool_click(declared, event).unwrap_or_else(|| control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent))
+            });
         }
         let is_drag = down && matches!(&part, Some(P::DragRegion));
         let control = match part { Some(P::WindowControl(b)) => Some(b), _ => None };

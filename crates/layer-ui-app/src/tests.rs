@@ -688,6 +688,50 @@ fn clicking_a_finger_drawing_button_opens_its_choices_beneath_it_and_a_choice_se
 }
 
 #[test]
+fn double_clicking_a_tool_button_runs_its_declared_action_within_the_double_click_interval() {
+    use layer_ui::{ColorPickerAction, DrawerAnchor, HeaderAction, HeaderItem, HeaderZone, ToolbarControl};
+    let viewport = [1440.0, 900.0];
+    let hand = ToolbarControl::Command { command: CommandId::Hand };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    for control in [ToolbarControl::ColorPicker, hand] {
+        session.dispatch(HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control } }.action()).unwrap();
+    }
+    let header = |control| session.state().workspace.layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control }).unwrap().id;
+    let (picker, navigation) = (header(ToolbarControl::ColorPicker), header(hand));
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let layout = host.latest_layout().clone();
+    let snap = layout.snapshot.clone().unwrap();
+    let item = |id: u32| layout.hits.iter().find_map(|(rect, hit)|
+        matches!(layout.parts.header(*hit), Some(crate::header::HeaderPart::Item { id: found, .. }) if found == id).then_some(*rect)).unwrap();
+    let tile = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+        Some((panel, PanelPart::ToolbarTile { tile_id, control })) => snap.toolbar_tile(panel, tile_id, control)
+            .and_then(|view| view.double_click.clone()).filter(|action| matches!(action, UiAction::DoubleClickTool { .. })).map(|action| (*rect, action)),
+        _ => None,
+    }).expect("a navigation tile declares its double-click");
+    let buttons = [
+        (item(picker), UiAction::ColorPicker { action: ColorPickerAction::Settings { anchor: DrawerAnchor::Header { id: picker } } }),
+        (item(navigation), UiAction::DoubleClickTool { control: hand }),
+        tile,
+    ];
+    let mut now = 0;
+    for (rect, double) in buttons {
+        let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let mut click = |gap: u64| {
+            now += gap;
+            host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, now);
+            host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, now + 1_000_000).into_ui_actions().collect::<Vec<_>>()
+        };
+        let first = click(1_000_000_000);
+        assert!(!first.is_empty() && !first.contains(&double), "a single click activates: {first:?}");
+        assert_eq!(click(100_000_000), std::slice::from_ref(&double), "a second click within the interval runs the declared action");
+        let late = [click(1_000_000_000), click(ctk::DEFAULT_DOUBLE_CLICK_NS + 50_000_000)];
+        assert!(late.iter().all(|actions| !actions.contains(&double)), "clicks further apart stay single: {late:?}");
+    }
+}
+
+#[test]
 fn holding_a_draggable_context_target_opens_its_menu_and_dragging_on_closes_it_and_carries_the_drag() {
     let viewport = [1440.0, 900.0];
     let tile = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| matches!(host.latest_layout().parts.panel(*hit),
