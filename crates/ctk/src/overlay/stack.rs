@@ -1422,6 +1422,9 @@ impl PopupA11yIds {
             if !item.heading {
                 set_click_enabled(&mut node, item.enabled);
                 node.add_action(Action::ScrollIntoView);
+                if let Some(shortcut) = &item.shortcut {
+                    node.set_keyboard_shortcut(shortcut.as_str());
+                }
                 if let Some(sel) = item.selected {
                     node.set_toggled(toggled(sel.active()));
                 }
@@ -1951,6 +1954,28 @@ mod tests {
             &mut bctx,
         );
         assert!(measured.logical_size[0] as f32 >= menu_style.min_width);
+    }
+
+    #[test]
+    fn a3_menu_items_carry_their_place_in_the_menu_and_their_shortcut() {
+        let theme = DefaultTheme::dark();
+        let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut stack: PopupStack<&str, u32> = PopupStack::new();
+        stack.set_viewport(Rect::new(0.0, 0.0, 270.0, 700.0));
+        let mut copy = PopupItemSpec::command("Copy", Some(1));
+        copy.shortcut = Some("Ctrl+C".into());
+        let paste = PopupItemSpec::command("Paste", Some(2));
+        let mut grid = PopupItemSpec::command("Show Grid", Some(3));
+        grid.selected = Some(ChoiceIndicator::Check(false));
+        stack.open_menu("edit", "Edit".into(), vec![vec![PopupItemSpec::heading("Clipboard"), copy, paste], vec![grid]], Rect::new(40.0, 48.0, 60.0, 26.0), &menu_style, 100);
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 300, tooltip: NodeId(4) };
+        let tree = ids.tree(&stack, ids.root, |row| row.label.clone()).unwrap();
+        let item = |label: &str| tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).unwrap().1.clone();
+        let position = |label: &str| item(label).position_in_set();
+        assert_eq!([position("Copy"), position("Paste"), position("Show Grid"), position("Clipboard")], [Some(0), Some(1), Some(2), None]);
+        let menu = tree.nodes.iter().find(|(_, node)| node.role() == Role::Menu).unwrap();
+        assert_eq!(menu.1.size_of_set(), Some(3));
+        assert_eq!((item("Copy").keyboard_shortcut(), item("Paste").keyboard_shortcut()), (Some("Ctrl+C"), None));
     }
 
     #[test]

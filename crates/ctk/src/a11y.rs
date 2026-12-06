@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::num::NonZeroU64;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Node, NodeId, Rect as AkRect, Role, Toggled, TreeId,
+    Action, ActionData, ActionRequest, Node, NodeId, Orientation, Rect as AkRect, Role, Toggled, TreeId,
     TreeInfo, TreeUpdate,
 };
 use ctk_scene::Rect;
@@ -187,6 +187,7 @@ impl<K: Clone> TreeBuilder<K> {
                 }
             }
         }
+        number_set_items(&mut self.nodes, &self.index);
         let focus = self
             .priority_focus
             .map(|(_, id)| id)
@@ -206,6 +207,38 @@ impl<K: Clone> TreeBuilder<K> {
             owners: NodeOwners {
                 owners: self.owners,
             },
+        }
+    }
+}
+
+fn set_item_roles(container: Role) -> &'static [Role] {
+    match container {
+        Role::List => &[Role::ListItem],
+        Role::ListBox => &[Role::ListBoxOption],
+        Role::Menu | Role::MenuBar => &[Role::MenuItem, Role::MenuItemCheckBox, Role::MenuItemRadio],
+        Role::TabList => &[Role::Tab],
+        Role::RadioGroup => &[Role::RadioButton],
+        Role::Tree => &[Role::TreeItem],
+        _ => &[],
+    }
+}
+
+fn number_set_items(nodes: &mut [(NodeId, Node)], index: &HashMap<NodeId, usize>) {
+    for container in 0..nodes.len() {
+        let roles = set_item_roles(nodes[container].1.role());
+        if roles.is_empty() { continue; }
+        let items: Vec<usize> = nodes[container].1.children().iter()
+            .filter_map(|child| index.get(child).copied())
+            .filter(|&item| roles.contains(&nodes[item].1.role()))
+            .collect();
+        if items.is_empty() { continue; }
+        if nodes[container].1.size_of_set().is_none() {
+            nodes[container].1.set_size_of_set(items.len());
+        }
+        for (position, &item) in items.iter().enumerate() {
+            if nodes[item].1.position_in_set().is_none() {
+                nodes[item].1.set_position_in_set(position);
+            }
         }
     }
 }
@@ -259,6 +292,12 @@ pub fn labeled_node(role: Role, author_id: impl Into<String>, label: impl Into<S
 pub fn focusable_node(role: Role, author_id: impl Into<String>, label: impl Into<String>, bounds: Rect) -> Node {
     let mut node = labeled_node(role, author_id, label, Some(bounds));
     node.add_action(Action::Focus);
+    node
+}
+
+pub fn splitter_node(author_id: impl Into<String>, bounds: Rect, separates_columns: bool) -> Node {
+    let mut node = focusable_node(Role::Splitter, author_id, "", bounds);
+    node.set_orientation(if separates_columns { Orientation::Vertical } else { Orientation::Horizontal });
     node
 }
 
@@ -381,6 +420,7 @@ pub fn slider_node(spec: &SliderA11ySpec<'_>) -> Node {
     slider.set_min_numeric_value(spec.min);
     slider.set_max_numeric_value(spec.max);
     slider.set_numeric_value_step(spec.step);
+    slider.set_orientation(if spec.track.height > spec.track.width { Orientation::Vertical } else { Orientation::Horizontal });
     for act in [Action::SetValue, Action::Increment, Action::Decrement, Action::Focus] {
         slider.add_action(act);
     }
@@ -408,5 +448,36 @@ impl SliderAction {
             (Action::Decrement, None) => Some(Self::Step(-1)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a3_set_items_are_numbered_and_sliders_report_their_orientation() {
+        let mut tree = TreeBuilder::<usize>::new(NodeId(1), NodeId(1));
+        tree.push_child(NodeId(1), NodeId(2), Node::new(Role::List));
+        for (id, role) in [(3, Role::ListItem), (4, Role::Label), (5, Role::ListItem), (6, Role::ListItem)] {
+            tree.push_child(NodeId(2), NodeId(id), Node::new(role));
+        }
+        let mut explicit = Node::new(Role::Tab);
+        explicit.set_position_in_set(4);
+        let mut tabs = Node::new(Role::TabList);
+        tabs.set_size_of_set(9);
+        tree.push_child(NodeId(1), NodeId(7), tabs);
+        tree.push_child(NodeId(7), NodeId(8), explicit);
+        let spec = |track: Rect| SliderA11ySpec { author_id: "size", label: "Size", hit_rect: track, track, value: 1.0, min: 0.0, max: 2.0, step: 1.0 };
+        tree.push_child(NodeId(1), NodeId(9), slider_node(&spec(Rect::new(0.0, 0.0, 120.0, 8.0))));
+        tree.push_child(NodeId(1), NodeId(10), slider_node(&spec(Rect::new(0.0, 0.0, 8.0, 120.0))));
+        let update = tree.finish_update(Node::new(Role::Window));
+        let node = |id: u64| &update.nodes.iter().find(|(node, _)| node.0 == id).unwrap().1;
+        let position = |id: u64| node(id).position_in_set();
+        assert_eq!(node(2).size_of_set(), Some(3), "the container carries the set size");
+        assert_eq!([position(3), position(5), position(6)], [Some(0), Some(1), Some(2)], "positions are zero-based");
+        assert_eq!(position(4), None, "only the container's item roles count");
+        assert_eq!((position(8), node(7).size_of_set()), (Some(4), Some(9)), "a component's own numbering wins");
+        assert_eq!((node(9).orientation(), node(10).orientation()), (Some(Orientation::Horizontal), Some(Orientation::Vertical)));
     }
 }

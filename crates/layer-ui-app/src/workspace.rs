@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use accesskit::{NodeId, Role};
-use ctk::a11y::{focusable_node, labeled_button};
+use accesskit::NodeId;
+use ctk::a11y::{labeled_button, splitter_node};
 pub use ctk::concentric_window_radii;
 use ctk::{
     DoubleClickTracker,
@@ -860,11 +860,11 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         if bounds.is_empty() { continue; }
         if !zen_mode {
             let part = WorkspacePart::Divider { id, band, axis };
-            let cursor = ctk::CursorRole::Divider { columns: axis == Axis::Horizontal }.icon();
-            out.hit_unconditional_cursor(bounds, cursor, reg(&mut table, mount, part));
+            let columns = axis == Axis::Horizontal;
+            out.hit_unconditional_cursor(bounds, ctk::CursorRole::Divider { columns }.icon(), reg(&mut table, mount, part));
             out.a11y(
                 Some(a11y::WORKSPACE_CONTAINER_NODE_ID), NodeId(a11y::DIVIDER_BASE + u64::from(id)),
-                || focusable_node(Role::Splitter, format!("divider-{id}"), "", bounds),
+                || splitter_node(format!("divider-{id}"), bounds, columns),
             );
         }
     }
@@ -1605,7 +1605,8 @@ mod tests {
 
     #[test]
     fn scrolling_a_mounted_dock_strip_updates_the_next_drag_geometry() {
-        use super::{a11y, MessageId, NodeId, Rect, Role};
+        use super::{a11y, MessageId, NodeId, Rect};
+        use accesskit::Role;
         let viewport = [1600.0, 1000.0];
         let mut session = make_session();
         let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();

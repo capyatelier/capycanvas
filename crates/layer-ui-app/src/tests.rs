@@ -13043,3 +13043,26 @@ fn l4_the_calibration_panel_first_draws_where_the_session_places_its_measured_ex
     assert!(second.scene.hit_regions.pen_surface_at([placed.x + 4.0, placed.y + 4.0]), "the first drawn frame uses the placed bounds");
     assert!(!second.actions.iter().any(|a| matches!(a, UiAction::PressureCalibration { .. })), "an unchanged measurement is not reported again");
 }
+
+#[test]
+fn a2_every_control_of_every_content_panel_has_an_accessible_name() {
+    use accesskit::Action;
+    use layer_ui::PanelKind;
+    let vp = [1600., 1000.];
+    let mut unnamed = Vec::new();
+    for (seq, panel) in Panel::ALL.into_iter().filter(|panel| panel.kind() == PanelKind::Content).enumerate() {
+        let mut session = test_session();
+        p6_show_panel(&mut session, panel);
+        let snapshot = apply_host_measurements(&mut session, vp, 1., 0);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(snapshot, seq as u64);
+        host.build_scene(vp, 1., Some(true), seq as u64);
+        let tree = host.build_accessibility_tree();
+        unnamed.extend(tree.nodes.iter()
+            .filter(|(_, node)| [Action::Click, Action::Focus, Action::SetValue].into_iter().any(|action| node.supports_action(action)))
+            .filter(|(_, node)| if node.role() == accesskit::Role::Splitter { node.orientation().is_none() } else { node.label().is_none_or(str::is_empty) && node.labelled_by().is_empty() })
+            .map(|(id, node)| (panel, id.0, node.role(), node.author_id().map(str::to_owned))));
+    }
+    assert!(unnamed.is_empty(), "{unnamed:?}");
+}
