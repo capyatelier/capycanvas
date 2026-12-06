@@ -343,7 +343,8 @@ for spec in (
     journey_state("phone", "phone-layers-drawer", "button:Layers panel", "click", cleanup="escape"),
     journey_state("phone", "phone-slider-drag", "phone-slider:0", "drag-size"),
     journey_state("phone", "phone-hold-tile", "button:Eraser", "hold", cleanup="escape"),
-    journey_state("phone", "phone-menu-page", "menuitem:File", "click", setup="click:button:Main Menu", cleanup="escape"),
+    journey_state("phone", "phone-menu-page", "menuitem:File", "click", setup="click:button:Main Menu", cleanup="click:button:Main Menu"),
+    journey_state("phone", "phone-layer-properties", "button:Layer properties", "click", setup="click:button:Layers panel", cleanup="click:button:Layers panel"),
     journey_state("phone", "phone-press-tool", "button:Eraser", "press"),
 ):
     STATE_SPECS[spec.name] = spec
