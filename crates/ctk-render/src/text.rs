@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ctk_scene::{
-    FontFamilyKind, Rect, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
+    FontFamilyKind, Rect, Rotation, Size, TextAlign, TextMeasureRequest, TextMeasurer, TextRun, TextStyle,
     TextTruncate, f32_key,
 };
 use etagere::{AtlasAllocator, size2};
@@ -20,10 +20,12 @@ use skrifa::instance::{LocationRef, NormalizedCoord, Size as FontSize};
 use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlineGlyph, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, GlyphId, MetadataProvider, OutlineGlyphCollection};
-use zeno::{Command, Format, Mask, Origin, Placement, Point as ZenoPoint, Scratch, Vector};
+use zeno::{Command, Format, Mask, Origin, Placement, Point as ZenoPoint, Scratch, Transform};
 
 const GLYPH_ATLAS_SIZE: u32 = 1024;
 const GLYPH_PADDING: u32 = 1;
+const TURN_STEPS_PER_DEGREE: f32 = 16.;
+const TURN_STEPS: u16 = 360 * TURN_STEPS_PER_DEGREE as u16;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CachedGlyph {
@@ -73,7 +75,8 @@ struct GlyphCacheKey {
     font_id: u32,
     glyph_id: u16,
     size_q: u32,
-    subpixel_x: u8,
+    phase: [u8; 2],
+    turn_q: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -148,7 +151,7 @@ impl FontInstances {
 
 fn rasterize_outline_mask(
     outline: &OutlineGlyph<'_>, size: FontSize, location: LocationRef<'_>, hint: Option<&HintingInstance>,
-    subpixel_offset: f32, commands: &mut Vec<Command>, scratch: &mut Scratch,
+    transform: Transform, commands: &mut Vec<Command>, scratch: &mut Scratch,
 ) -> Option<(Vec<u8>, Placement)> {
     let mut pen = ZenoPen { commands: std::mem::take(commands) };
     pen.commands.clear();
@@ -158,10 +161,8 @@ fn rasterize_outline_mask(
     };
     *commands = pen.commands;
     if drawn.is_err() || commands.is_empty() { return None; }
-    let phase = Vector::new(subpixel_offset, 0.);
     let (mask, placement) = Mask::with_scratch(commands.as_slice(), scratch)
-        .format(Format::Alpha).origin(Origin::TopLeft)
-        .offset(phase).render_offset(phase).render();
+        .format(Format::Alpha).origin(Origin::TopLeft).transform(Some(transform)).render();
     (placement.width > 0 && placement.height > 0).then_some((mask, placement))
 }
 
@@ -398,28 +399,26 @@ impl GlyphAtlas {
     }
 
     pub(crate) fn placed_glyph(
-        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, origin: [f32; 2],
-    ) -> Option<(Rect, CachedGlyph)> {
-        let quarter_x = (origin[0] * 4. + 0.5).floor() * 0.25;
-        let x = quarter_x.floor();
-        let phase = ((quarter_x - x) * 4.) as u8;
-        let image = self.rasterize_glyph(queue, font_id, glyph_id, size_px, phase)?;
-        let rect = Rect::new(x + image.bearing_x, (origin[1] + 0.5).floor() + image.bearing_y,
-            image.width as f32, image.height as f32);
-        Some((rect, image))
+        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, origin: [f32; 2], rotation: Rotation,
+    ) -> Option<(Rect, CachedGlyph, Rotation)> {
+        let [cos, sin] = rotation.vector([1., 0.]);
+        let turn_q = (sin.atan2(cos).to_degrees().rem_euclid(360.) * TURN_STEPS_PER_DEGREE).round() as u16 % TURN_STEPS;
+        let quarter = |v: f32| (v * 4. + 0.5).floor() * 0.25;
+        let pen = [quarter(origin[0]), if turn_q == 0 { (origin[1] + 0.5).floor() } else { quarter(origin[1]) }];
+        let cell = pen.map(f32::floor);
+        let phase = [0, 1].map(|axis| ((pen[axis] - cell[axis]) * 4.) as u8);
+        let image = self.rasterize_glyph(queue, font_id, glyph_id, size_px, phase, turn_q)?;
+        let rect = Rect::new(cell[0] + image.bearing_x, cell[1] + image.bearing_y, image.width as f32, image.height as f32);
+        if image.is_color && turn_q != 0 { return Some((rotation.move_center(rect, pen), image, rotation)); }
+        Some((rect, image, Rotation::IDENTITY))
     }
 
     fn rasterize_glyph(
-        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, subpixel_x: u8,
+        &mut self, queue: &wgpu::Queue, font_id: u32, glyph_id: u16, size_px: f32, phase: [u8; 2], turn_q: u16,
     ) -> Option<CachedGlyph> {
         let size_px = size_px.clamp(1.0, 256.0);
         let size_q = (size_px * 4.0).round() as u32;
-        let key = GlyphCacheKey {
-            font_id,
-            glyph_id,
-            size_q,
-            subpixel_x,
-        };
+        let key = GlyphCacheKey { font_id, glyph_id, size_q, phase, turn_q };
         if let Some(&cached) = self.glyphs.get(&key) {
             return cached;
         }
@@ -446,19 +445,14 @@ impl GlyphAtlas {
             }
         })
         .map(|mut image| {
-            image.bearing_x += f32::from(subpixel_x) * 0.25;
+            image.bearing_x += f32::from(phase[0]) * 0.25;
+            image.bearing_y += f32::from(phase[1]) * 0.25;
             image
         })
         .or_else(|| {
-            self.try_rasterize_outline(
-                queue,
-                font_id,
-                size_q,
-                &font_ref,
-                gid,
-                size_px,
-                f32::from(subpixel_x) * 0.25, location,
-            )
+            let [cos, sin] = Rotation::degrees(f32::from(turn_q) / TURN_STEPS_PER_DEGREE).vector([1., 0.]);
+            let [x, y] = phase.map(|quarters| f32::from(quarters) * 0.25);
+            self.try_rasterize_outline(queue, font_id, size_q, &font_ref, gid, size_px, Transform::new(cos, sin, -sin, cos, x, y), location)
         });
 
         self.glyphs.insert(key, entry);
@@ -477,7 +471,7 @@ impl GlyphAtlas {
         font_ref: &FontRef<'_>,
         gid: GlyphId,
         size_px: f32,
-        subpixel_offset: f32,
+        transform: Transform,
         location: LocationRef<'_>,
     ) -> Option<CachedGlyph> {
         let outlines = font_ref.outline_glyphs();
@@ -500,8 +494,9 @@ impl GlyphAtlas {
                 .ok()
             });
 
-        let (mask, placement) = rasterize_outline_mask(&outline, size, location, hinted.as_ref(),
-            subpixel_offset, &mut self.pen_commands, &mut self.zeno_scratch)?;
+        let upright = transform.xy == 0. && transform.yx == 0.;
+        let (mask, placement) = rasterize_outline_mask(&outline, size, location, hinted.as_ref().filter(|_| upright),
+            transform, &mut self.pen_commands, &mut self.zeno_scratch)?;
         let uv = self.upload_alpha(queue, placement.width, placement.height, &mask)?;
         Some(CachedGlyph {
             uv,
@@ -1307,7 +1302,7 @@ mod tests {
             let mut draw = |coords: &[NormalizedCoord]| {
                 let location = LocationRef::new(coords);
                 let hints = hinted.then(|| HintingInstance::new(&outlines, size, location, HintingOptions::default()).unwrap());
-                rasterize_outline_mask(&outline, size, location, hints.as_ref(), 0.0, &mut commands, &mut scratch).unwrap().0
+                rasterize_outline_mask(&outline, size, location, hints.as_ref(), Transform::IDENTITY, &mut commands, &mut scratch).unwrap().0
             };
             let regular = draw(&rc);
             let bold = draw(&bc);

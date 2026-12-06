@@ -245,6 +245,12 @@ impl Rotation {
         [self.cos * x - self.sin * y, self.sin * x + self.cos * y]
     }
 
+    pub fn about(self, point: [f32; 2], pivot: [f32; 2]) -> [f32; 2] {
+        if self == Self::IDENTITY { return point; }
+        let [x, y] = self.vector([point[0] - pivot[0], point[1] - pivot[1]]);
+        [pivot[0] + x, pivot[1] + y]
+    }
+
     pub fn move_center(self, rect: Rect, pivot: [f32; 2]) -> Rect {
         if self == Self::IDENTITY { return rect; }
         let dx = rect.x + rect.width * 0.5 - pivot[0];

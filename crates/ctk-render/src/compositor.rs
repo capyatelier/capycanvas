@@ -2552,22 +2552,20 @@ impl UiRenderer {
                     let origin_px = [layout_px.x, layout_px.y + baseline_shift];
                     let glyphs = shaped.glyphs.clone();
                     let pivot = [layout_px.x + layout_px.width * 0.5, layout_px.y + layout_px.height * 0.5];
-                    let [cos_delta, sin] = run.rotation.shader_basis();
                     let run_unclipped = matches!(run_clip, ResolvedClip::Unclipped);
                     let start = self.glyphs.len() as u32;
                     let mut group_bounds = Rect::ZERO;
                     for sg in glyphs {
-                        let abs_x = origin_px[0] + sg.x_px;
-                        let abs_y = origin_px[1] + sg.y_px;
-                        let Some((glyph, cached)) = self.glyph_atlas.placed_glyph(queue, sg.font_id, sg.glyph_id,
-                            sg.size_px, [abs_x, abs_y]) else { continue };
-                        let mut rect = run.rotation.move_center(glyph, pivot);
+                        let pen = run.rotation.about([origin_px[0] + sg.x_px, origin_px[1] + sg.y_px], pivot);
+                        let Some((mut rect, cached, rotation)) = self.glyph_atlas.placed_glyph(queue, sg.font_id, sg.glyph_id,
+                            sg.size_px, pen, run.rotation) else { continue };
                         let mut uv = cached.uv;
-                        let ink = run.rotation.bounds(rect);
+                        let ink = rotation.bounds(rect);
                         let clip = if run_unclipped { ResolvedClip::Unclipped } else {
                             resolve_cached_clip(&self.resolved_clips, run.clip, ink)
                         };
-                        let Some((clip_rect, clip_radii)) = clip.atlas(run.rotation, &mut rect, &mut uv) else { continue };
+                        let Some((clip_rect, clip_radii)) = clip.atlas(rotation, &mut rect, &mut uv) else { continue };
+                        let [cos_delta, sin] = rotation.shader_basis();
                         self.glyphs.push(GlyphInstance {
                             bounds: rect.to_array(),
                             uv,
@@ -2581,7 +2579,7 @@ impl UiRenderer {
                             clip_radii,
                             params: [if cached.is_color { 1.0 } else { 0.0 }, cos_delta, sin, 0.0],
                         });
-                        group_bounds = group_bounds.union(if run.rotation == ctk_scene::Rotation::IDENTITY { rect } else { ink });
+                        group_bounds = group_bounds.union(if rotation == ctk_scene::Rotation::IDENTITY { rect } else { ink });
                     }
                     let count = self.glyphs.len() as u32 - start;
                     if count > 0 {
@@ -2616,8 +2614,8 @@ impl UiRenderer {
                     for g in glyphs {
                         let abs_x = (g.x * wscale[0] + offset[0]) * scale;
                         let abs_y = (g.y * wscale[1] + offset[1]) * scale;
-                        let Some((glyph, cached)) = self.glyph_atlas.placed_glyph(queue, g.font_index, g.glyph_id,
-                            g.size_px * scale, [abs_x, abs_y]) else { continue };
+                        let Some((glyph, cached, _)) = self.glyph_atlas.placed_glyph(queue, g.font_index, g.glyph_id,
+                            g.size_px * scale, [abs_x, abs_y], ctk_scene::Rotation::IDENTITY) else { continue };
                         self.glyphs.push(GlyphInstance {
                             bounds: glyph.to_array(),
                             uv: cached.uv,

@@ -708,6 +708,53 @@ fn shaped_and_positioned_glyphs_share_four_nearest_pixel_phases_at_both_scales()
 }
 
 #[test]
+fn rotated_glyphs_land_on_their_rotated_pen_and_keep_their_ink() {
+    let (device, queue) = headless_device();
+    let cell = 48u32;
+    let angles = [30f32, -55., 90.];
+    let extent = [cell * 5, cell * angles.len() as u32];
+    let (texture, view) = create_target(&device, extent);
+    for scale in [1f32, 2.] {
+        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(extent[0] as f32 / scale, extent[1] as f32 / scale), scale);
+        let size = 11.;
+        let shifts = |angle: f32| (0..5).map(move |k| ctk_scene::Rotation::degrees(angle).vector([0., k as f32 * 0.25]));
+        for (row, &angle) in angles.iter().enumerate() {
+            for (k, shift) in shifts(angle).enumerate() {
+                let anchor = [(k as u32 * cell) as f32 + 20.3 + shift[0], (row as u32 * cell) as f32 + 24.6 + shift[1]];
+                let mut run = TextRun::new("8", Rect::new(anchor[0] / scale - size, anchor[1] / scale - size, size * 2., size * 2.),
+                    size, [1.; 4], TransformId::ROOT, None, EffectId::ROOT).with_align(ctk_scene::TextAlign::Center);
+                run.rotation = ctk_scene::Rotation::degrees(angle);
+                run.baseline = ctk_scene::TextBaseline::FromTop(size);
+                list.push(DrawCmd::TextRun(run));
+            }
+        }
+        driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx(list, ClipTree::new())));
+        let pixels = readback_rgba8(&device, &queue, &texture, extent);
+        let ink = |row: u32, k: u32| {
+            let (mut mass, mut cx, mut cy) = (0f64, 0f64, 0f64);
+            for y in row * cell..(row + 1) * cell {
+                for x in k * cell..(k + 1) * cell {
+                    let a = f64::from(px_at(&pixels, extent[0], x, y)[3]);
+                    (mass, cx, cy) = (mass + a, cx + a * f64::from(x - k * cell), cy + a * f64::from(y - row * cell));
+                }
+            }
+            (mass, [cx / mass, cy / mass])
+        };
+        for (row, &angle) in angles.iter().enumerate() {
+            let (base_mass, base) = ink(row as u32, 0);
+            for (k, shift) in shifts(angle).enumerate().skip(1) {
+                let (mass, center) = ink(row as u32, k as u32);
+                let error = [center[0] - base[0] - f64::from(shift[0]), center[1] - base[1] - f64::from(shift[1])];
+                assert!(error.iter().all(|e| e.abs() <= 0.25), "{angle}° glyph moved {k}/4 px off its pen by {error:?} at {scale}×");
+                assert!((mass / base_mass - 1.).abs() < 0.015, "{angle}° glyph ink {mass} differs from {base_mass} at {scale}×");
+            }
+        }
+    }
+}
+
+#[test]
 fn text_shapes_and_rasterizes_15_languages_and_emoji() {
     let (device, queue) = headless_device();
     let extent = [640, 760];
@@ -761,8 +808,8 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
         let glyphs_copy = shaped.glyphs.clone();
         let mut rasterized_any = false;
         for g in glyphs_copy {
-            if let Some((_, cached)) = driver.renderer.glyph_atlas.placed_glyph(
-                &queue, g.font_id, g.glyph_id, g.size_px, [g.x_px, g.y_px],
+            if let Some((_, cached, _)) = driver.renderer.glyph_atlas.placed_glyph(
+                &queue, g.font_id, g.glyph_id, g.size_px, [g.x_px, g.y_px], ctk_scene::Rotation::IDENTITY,
             ) {
                 rasterized_any = true;
                 if cached.is_color {
@@ -2152,7 +2199,7 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
                 let shaped = atlas.shape_text_run(run, scale).glyphs.clone();
                 assert!(!shaped.is_empty());
                 for sg in shaped {
-                    let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px]);
+                    let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px], ctk_scene::Rotation::IDENTITY);
                 }
             }
         }
@@ -2171,7 +2218,7 @@ fn glyph_hinting_cache_rasterizes_popup_runs_cleanly() {
     );
     let shaped = atlas.shape_text_run(&repeat, 1.0).glyphs.clone();
     for sg in shaped {
-        let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px]);
+        let _ = atlas.placed_glyph(&queue, sg.font_id, sg.glyph_id, sg.size_px, [sg.x_px, sg.y_px], ctk_scene::Rotation::IDENTITY);
     }
     assert_eq!(atlas.shape_count(), shapes_after);
     assert_eq!(atlas.raster_count(), rasters_after);
