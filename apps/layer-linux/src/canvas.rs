@@ -217,10 +217,8 @@ impl GpuCanvas {
             [area.width().max(1) as f32, area.height().max(1) as f32],
             extent(area),
         )?;
-        let clock = &self.session.engine().backend().clock;
-        let presentation_ns = clock.presentation(now_ns);
-        let target = crate::wayland::StrokeTarget::for_frame(clock, presentation_ns, scheduled_ns, self.stroke_pacing());
-        self.session.renderer_mut().stroke_target = target;
+        let stroke_pacing = self.stroke_pacing();
+        let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled_ns, stroke_pacing);
         let refresh = self.session.engine().backend().clock.refresh();
         self.session.set_display_period(refresh);
         let mut changed = self.session.frame(now_ns, presentation_ns)?;

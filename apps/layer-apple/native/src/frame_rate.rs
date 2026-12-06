@@ -1,8 +1,6 @@
 use layer_host::CanvasFrameRate;
+use layer_render::GlassLatency;
 use std::sync::{Arc, Mutex, MutexGuard};
-
-const GLASS_SAMPLES: usize = 15;
-const LATEST_GLASS_NS: u64 = 64_000_000;
 
 pub struct FrameRateObserver {
     rate: Arc<CanvasFrameRate>,
@@ -10,27 +8,6 @@ pub struct FrameRateObserver {
 }
 impl FrameRateObserver {
     fn glass(&self) -> MutexGuard<'_, GlassLatency> { self.glass.lock().unwrap_or_else(|e| e.into_inner()) }
-}
-
-#[derive(Default)]
-struct GlassLatency {
-    recent: [u64; GLASS_SAMPLES],
-    next: usize,
-    full: bool,
-}
-impl GlassLatency {
-    fn presented(&mut self, presented: u64, target: u64) {
-        if presented == 0 || target == 0 { return; }
-        self.recent[self.next] = presented.saturating_sub(target).min(LATEST_GLASS_NS);
-        self.next = (self.next + 1) % GLASS_SAMPLES;
-        self.full |= self.next == 0;
-    }
-    fn presentation(&self, target: u64) -> u64 {
-        if !self.full { return target; }
-        let mut recent = self.recent;
-        recent.sort_unstable();
-        target.saturating_add(recent[GLASS_SAMPLES / 2])
-    }
 }
 
 /// # Safety
@@ -110,8 +87,8 @@ mod tests {
     fn frames_aim_at_their_link_target_until_fifteen_frames_reach_the_glass() {
         let surface = Surface::new();
         assert_eq!(surface.aim(), 0, "frames aim at their link target before any feedback");
-        surface.learn([COMPOSITED; GLASS_SAMPLES - 1]);
-        for frame in 0..GLASS_SAMPLES as u64 {
+        surface.learn([COMPOSITED; GlassLatency::SAMPLES - 1]);
+        for frame in 0..GlassLatency::SAMPLES as u64 {
             let target = 1_500_000_000 + frame * PERIOD;
             surface.present(target, 0);
             surface.present(0, target + COMPOSITED);
@@ -145,21 +122,21 @@ mod tests {
     #[test]
     fn the_aim_follows_any_measured_delay_up_to_64_ms_whatever_the_link_rate() {
         let surface = Surface::new();
-        surface.learn([4_170_000; GLASS_SAMPLES]);
+        surface.learn([4_170_000; GlassLatency::SAMPLES]);
         assert_eq!(surface.aim(), 4_170_000, "frames that reach the glass within one refresh aim there");
-        surface.learn([29_000_000; GLASS_SAMPLES]);
+        surface.learn([29_000_000; GlassLatency::SAMPLES]);
         assert_eq!(surface.aim(), 29_000_000, "frames that reach the glass more than three refreshes late aim there");
-        surface.learn([16_680_000; GLASS_SAMPLES]);
-        surface.learn([33_360_000; GLASS_SAMPLES / 2]);
+        surface.learn([16_680_000; GlassLatency::SAMPLES]);
+        surface.learn([33_360_000; GlassLatency::SAMPLES / 2]);
         assert_eq!(surface.aim(), 16_680_000, "a slower link keeps the measured aim until most recent frames land later");
         surface.learn([33_360_000]);
         assert_eq!(surface.aim(), 33_360_000);
-        for frame in 0..=GLASS_SAMPLES as u64 / 2 {
+        for frame in 0..=GlassLatency::SAMPLES as u64 / 2 {
             let target = 2_000_000_000 + frame * PERIOD;
             surface.present(target, target - 1_000_000);
         }
         assert_eq!(surface.aim(), 0, "frames shown before their target count as reaching the glass on time");
-        surface.learn([87_500_000; GLASS_SAMPLES]);
+        surface.learn([87_500_000; GlassLatency::SAMPLES]);
         assert_eq!(surface.aim(), 64_000_000, "a stalled display aims no more than 64 ms late");
     }
 

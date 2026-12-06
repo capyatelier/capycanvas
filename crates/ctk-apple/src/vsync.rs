@@ -11,14 +11,21 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const FALLBACK_PERIOD_NS: u64 = 16_666_667;
 
+pub type FrameListener = Arc<dyn Fn(FrameTarget) + Send + Sync>;
+
 #[derive(Default)]
 pub struct DisplayTiming {
     target: Mutex<Option<FrameTarget>>,
+    listener: Mutex<Option<FrameListener>>,
 }
 
 impl DisplayTiming {
     pub fn target(&self) -> Option<FrameTarget> {
         *self.target.lock().unwrap()
+    }
+
+    pub fn set_listener(&self, listener: FrameListener) {
+        *self.listener.lock().unwrap() = Some(listener);
     }
 
     pub fn period_ns(&self) -> u64 {
@@ -71,6 +78,10 @@ impl Vsync {
 
     pub(crate) fn frame(&self, target: FrameTarget) {
         *self.timing.target.lock().unwrap() = Some(target);
+        let listener = self.timing.listener.lock().unwrap().clone();
+        if let Some(listener) = listener {
+            listener(target);
+        }
         self.shared.record_frame_target(target);
         let frame_callback = {
             let mut requests = self.requests.lock().unwrap();

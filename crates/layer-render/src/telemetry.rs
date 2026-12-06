@@ -40,6 +40,29 @@ impl PresentationRate {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct GlassLatency {
+    recent: [u64; Self::SAMPLES],
+    next: usize,
+    full: bool,
+}
+impl GlassLatency {
+    pub const SAMPLES: usize = 15;
+    const LATEST_NS: u64 = 64_000_000;
+    pub fn presented(&mut self, presented_ns: u64, target_ns: u64) {
+        if presented_ns == 0 || target_ns == 0 { return; }
+        self.recent[self.next] = presented_ns.saturating_sub(target_ns).min(Self::LATEST_NS);
+        self.next = (self.next + 1) % Self::SAMPLES;
+        self.full |= self.next == 0;
+    }
+    pub fn presentation(&self, target_ns: u64) -> u64 {
+        if !self.full { return target_ns; }
+        let mut recent = self.recent;
+        recent.sort_unstable();
+        target_ns.saturating_add(recent[Self::SAMPLES / 2])
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FrameRateSource { Presented, Submitted }
 

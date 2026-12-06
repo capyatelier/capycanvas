@@ -2,7 +2,7 @@ use ctk_android::{FrameTimeline, NativeWindow};
 use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::pacing::StrokeFrame;
+use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
@@ -162,7 +162,7 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, _id: u64, _stroke: Option<StrokeFrame>) {}
+    fn feedback(&mut self, _id: u64, _frame: FrameFeedback) {}
 
     fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: OutputScale) {}
 }

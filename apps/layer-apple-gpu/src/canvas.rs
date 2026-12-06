@@ -1,7 +1,7 @@
 use ctk_apple::{AppleEmbeddedSurface, DisplayTiming, PresentationFeedback};
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::pacing::StrokeFrame;
+use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
@@ -55,7 +55,7 @@ impl MetalCanvasParent {
 #[derive(Default)]
 struct PendingPresentations {
     next_tag: u64,
-    strokes: HashMap<u64, Option<StrokeFrame>>,
+    frames: HashMap<u64, FrameFeedback>,
 }
 
 impl CanvasParent for MetalCanvasParent {
@@ -66,18 +66,20 @@ impl CanvasParent for MetalCanvasParent {
         let sink_pending = Arc::clone(&pending);
         let timing = Arc::clone(&self.timing);
         self.presented.set_sink(Arc::new(move |tag, presented_ns| {
-            let Some(stroke) = sink_pending.lock().unwrap().strokes.remove(&tag) else { return };
+            let Some(frame) = sink_pending.lock().unwrap().frames.remove(&tag) else { return };
             let clock = sink_clock.lock().unwrap().clone();
-            match (presented_ns, stroke) {
-                (Some(time), stroke) => clock.presented(time, timing.period_ns(), stroke.as_ref()),
-                (None, Some(stroke)) => clock.discarded(&stroke),
-                (None, None) => {}
+            match presented_ns {
+                Some(time) => clock.presented(time, timing.period_ns(), &frame),
+                None => clock.discarded(&frame),
             }
+        }));
+        let tick_clock = Arc::clone(&clock);
+        self.timing.set_listener(Arc::new(move |target| {
+            tick_clock.lock().unwrap().tick(target.expected_present_ns, target.deadline_ns, target.period_ns);
         }));
         Ok(Box::new(MetalCanvasSurface {
             layer: self.layer,
             presented: Arc::clone(&self.presented),
-            timing: Arc::clone(&self.timing),
             clock,
             pending,
             geometry: None,
@@ -91,7 +93,6 @@ impl CanvasParent for MetalCanvasParent {
 struct MetalCanvasSurface {
     layer: usize,
     presented: Arc<PresentationFeedback>,
-    timing: Arc<DisplayTiming>,
     clock: Arc<Mutex<Arc<FrameClock>>>,
     pending: Arc<Mutex<PendingPresentations>>,
     geometry: Option<Geometry>,
@@ -122,9 +123,6 @@ impl CanvasSurface for MetalCanvasSurface {
     }
 
     fn dispatch(&mut self) -> Result<(), String> {
-        if let Some(target) = self.timing.target() {
-            self.clock.lock().unwrap().observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
-        }
         if self.initial_commit_requested.swap(false, Ordering::AcqRel) {
             self.initial_applied = true;
         }
@@ -147,7 +145,7 @@ impl CanvasSurface for MetalCanvasSurface {
     }
 
     fn feedback_pending(&self) -> bool {
-        !self.pending.lock().unwrap().strokes.is_empty()
+        !self.pending.lock().unwrap().frames.is_empty()
     }
 
     fn watching_display(&self) -> bool {
@@ -178,16 +176,19 @@ impl CanvasSurface for MetalCanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, _id: u64, stroke: Option<StrokeFrame>) {
+    fn feedback(&mut self, _id: u64, frame: FrameFeedback) {
         let tag = {
             let mut pending = self.pending.lock().unwrap();
             pending.next_tag += 1;
             let tag = pending.next_tag;
-            pending.strokes.insert(tag, stroke);
+            pending.frames.insert(tag, frame);
             tag
         };
         if !self.presented.tag_latest(tag) {
-            self.pending.lock().unwrap().strokes.remove(&tag);
+            let untagged = self.pending.lock().unwrap().frames.remove(&tag);
+            if let Some(frame) = untagged {
+                self.clock.lock().unwrap().discarded(&frame);
+            }
         }
     }
 

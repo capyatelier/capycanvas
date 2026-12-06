@@ -3,7 +3,7 @@ use ctk_win32::{Win32EmbeddedSurface, qpc_now_ns, qpc_ticks_to_ns};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
-use layer_canvas_host::pacing::StrokeFrame;
+use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
 use std::collections::VecDeque;
@@ -157,7 +157,7 @@ struct Win32CanvasSurface {
     initial_commit_requested: AtomicBool,
     initial_applied: bool,
     pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
-    pending_feedback: VecDeque<StrokeFrame>,
+    pending_feedback: VecDeque<FrameFeedback>,
 }
 
 impl Win32CanvasSurface {
@@ -232,8 +232,8 @@ impl CanvasSurface for Win32CanvasSurface {
                 completion.parent_committed();
             }
         }
-        while let Some(stroke) = self.pending_feedback.front() {
-            let ready_ns = stroke.ready_ns.load(Ordering::Acquire);
+        while let Some(frame) = self.pending_feedback.front() {
+            let ready_ns = frame.stroke.as_ref().map_or(0, |stroke| stroke.ready_ns.load(Ordering::Acquire));
             if ready_ns == 0
                 || (vblank_ns <= ready_ns && now_ns.saturating_sub(ready_ns) < period_ns)
             {
@@ -244,7 +244,7 @@ impl CanvasSurface for Win32CanvasSurface {
             } else {
                 now_ns
             };
-            self.clock.inferred_presentation(presented_ns, period_ns, Some(stroke));
+            self.clock.inferred_presentation(presented_ns, period_ns, frame);
             self.pending_feedback.pop_front();
         }
         Ok(())
@@ -313,8 +313,8 @@ impl CanvasSurface for Win32CanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, _id: u64, stroke: Option<StrokeFrame>) {
-        self.pending_feedback.extend(stroke);
+    fn feedback(&mut self, _id: u64, frame: FrameFeedback) {
+        self.pending_feedback.extend(frame.stroke.is_some().then_some(frame));
     }
 
     fn set_viewport_crop(&mut self, physical: [u32; 2], _scale: OutputScale) {
@@ -329,7 +329,7 @@ impl CanvasSurface for Win32CanvasSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_canvas_host::pacing::StrokeTarget;
+    use layer_canvas_host::pacing::{FrameAim, StrokeTarget};
 
     #[test]
     fn resolve_timing_period_prefers_secondary_monitor_then_dwm_then_primary() {
@@ -367,17 +367,18 @@ mod tests {
             pending_launch: Mutex::new(VecDeque::new()),
             pending_feedback: VecDeque::new(),
         };
-        surface.feedback(1, None);
+        surface.feedback(1, FrameFeedback::default());
         assert!(!surface.feedback_pending());
-        let stroke = StrokeFrame::new(StrokeTarget {
+        let frame = FrameFeedback::new(FrameAim { target_ns: 100, stroke: Some(StrokeTarget {
             presentation_ns: 100,
             period_ns: 8_333_333,
             start_ns: 0,
-        });
-        surface.feedback(2, Some(stroke.clone()));
+        }) });
+        let ready = frame.stroke.as_ref().unwrap().ready_ns.clone();
+        surface.feedback(2, frame);
         surface.dispatch().unwrap();
         assert!(surface.feedback_pending());
-        stroke.ready_ns.store(1, Ordering::Release);
+        ready.store(1, Ordering::Release);
         surface.dispatch().unwrap();
         assert!(!surface.feedback_pending());
     }

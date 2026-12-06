@@ -98,10 +98,16 @@ pub struct StrokeTarget {
 }
 
 impl StrokeTarget {
-    pub fn for_frame(clock: &FrameClock, presentation_ns: u64, scheduled_ns: Option<u64>, stroke_pacing: bool) -> Option<Self> {
+    pub fn for_frame(clock: &FrameClock, target_ns: u64, scheduled_ns: Option<u64>, stroke_pacing: bool) -> Option<Self> {
         let start_ns = scheduled_ns.filter(|_| stroke_pacing && !clock.immediate())?;
-        Some(Self { presentation_ns, period_ns: clock.period(), start_ns })
+        Some(Self { presentation_ns: target_ns, period_ns: clock.period(), start_ns })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameAim {
+    pub target_ns: u64,
+    pub stroke: Option<StrokeTarget>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +119,19 @@ pub struct StrokeFrame {
 impl StrokeFrame {
     pub fn new(target: StrokeTarget) -> Self {
         Self { target, ready_ns: Arc::default() }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FrameFeedback {
+    pub target_ns: u64,
+    pub stroke: Option<StrokeFrame>,
+    pub presentation: u64,
+}
+
+impl FrameFeedback {
+    pub fn new(aim: FrameAim) -> Self {
+        Self { target_ns: aim.target_ns, stroke: aim.stroke.map(StrokeFrame::new), presentation: 0 }
     }
 }
 
@@ -443,7 +462,7 @@ mod tests {
 
         clock.set_present_timing(crate::frame_clock::PresentTiming::Immediate);
         assert_eq!(StrokeTarget::for_frame(&clock, phase, start, true), None);
-        assert_eq!(StrokeTarget::for_frame(&clock, clock.presentation(phase), Some(phase), true), None);
+        assert_eq!(StrokeTarget::for_frame(&clock, clock.target(phase), Some(phase), true), None);
 
         let now = phase + 1_000_000;
         assert_eq!(

@@ -2,7 +2,7 @@
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
     frame_clock::{FrameClock, PresentTiming},
-    pacing::{StrokeFrame, StrokeTarget},
+    pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
 };
@@ -519,7 +519,7 @@ struct Frame {
     blend_space: layer_core::BlendSpace,
     present: bool,
     chrome: ChromePresentation,
-    stroke_target: Option<StrokeTarget>,
+    aim: FrameAim,
     // Every queued producer must resolve its immutable roots, even on failure.
     pending_rasters: PendingRasters,
     memory_refusals: u64,
@@ -1023,7 +1023,7 @@ pub struct RenderWorker {
     pub chrome: u64,
     pub chrome_hold: bool,
     presented_chrome: Arc<ChromeStatus>,
-    pub stroke_target: Option<StrokeTarget>,
+    aim: FrameAim,
     #[cfg(any(test, feature = "test-support"))]
     pub stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
 }
@@ -1090,7 +1090,11 @@ impl RenderWorker {
         Ok(receiver)
     }
     pub fn set_hidden(&mut self, hidden: bool) {
+        if hidden { self.clock.release_presentations(); }
         if self.hidden != hidden && self.send(Command::Hidden(hidden)).is_ok() { self.hidden = hidden; }
+    }
+    pub fn release_presentations(&self) {
+        self.clock.release_presentations();
     }
     pub fn wake_canvas_pair(&self) { let _ = self.send(Command::CanvasFrameOffered); }
     pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
@@ -1164,6 +1168,8 @@ impl RenderWorker {
         let parent: Box<dyn CanvasParent> = Box::new(parent);
         let waker = loop_host.waker(Arc::new(platform.monotonic_ns));
         let (mut renderer, receiver, chrome_requests, reply) = Self::channels(platform, color, wake.clone(), waker.clone());
+        let (clock_wake, clock_status) = (wake.clone(), renderer.presented_chrome.clone());
+        renderer.clock.set_wake(Arc::new(move || wake_canvas(&clock_wake, &clock_status)));
         renderer.parent = lease;
         renderer.transition = transition.clone();
         #[cfg(any(test, feature = "test-support"))]
@@ -1303,7 +1309,7 @@ impl RenderWorker {
             selection_paint: None,
             quick_thumbnail: None,
             clock: Arc::default(),
-            stroke_target: None,
+            aim: FrameAim::default(),
             telemetry: Arc::default(),
             observed_telemetry: Default::default(),
             telemetry_enabled: false,
@@ -1416,6 +1422,11 @@ impl RenderWorker {
     pub fn started(&self) -> bool {
         self.initialized
     }
+    pub fn aim_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>, stroke_pacing: bool) -> u64 {
+        let (aim, presentation_ns) = self.clock.aim(now_ns, scheduled_ns, stroke_pacing);
+        self.aim = aim;
+        presentation_ns
+    }
     pub fn ready(&mut self) -> Result<bool, String> {
         if let Some(error) = self.failure.get().cloned() {
             self.stop();
@@ -1500,7 +1511,7 @@ impl RenderWorker {
         }
         Ok(self.initialized
             && (!self.first_frame_sent || self.startup.canvas_ready)
-            && self.in_flight.load(Ordering::Acquire) < self.platform.frames_in_flight)
+            && self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.platform.frames_in_flight, (self.platform.monotonic_ns)()))
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn worker_is_retired(&self) -> bool {
@@ -1547,6 +1558,7 @@ impl RenderWorker {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(pause) = &self.startup_pause { pause.store(false, Ordering::Release); }
         let _ = self.discard_prepared_color();
+        self.clock.release_presentations();
         self.presented_chrome.accepting.store(false, Ordering::Release);
         let _ = self.send(command);
         self.commands = ChannelSender::new(mpsc::channel().0, self.commands.waker().clone());
@@ -1671,7 +1683,8 @@ impl CanvasRenderer for RenderWorker {
         }
     }
     fn can_submit(&self) -> bool {
-        !self.has_pending_submission() && self.in_flight.load(Ordering::Acquire) < self.platform.frames_in_flight
+        !self.has_pending_submission()
+            && self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.platform.frames_in_flight, (self.platform.monotonic_ns)())
     }
     fn next_frame(&self) -> FrameDemand {
         if self.has_pending_submission()
@@ -2062,11 +2075,12 @@ impl CanvasRenderer for RenderWorker {
             blend_space: packet.blend_space,
             present: self.present_frames,
             chrome: self.chrome_presentation(),
-            stroke_target: self.stroke_target,
+            aim: self.aim,
             #[cfg(any(test, feature = "test-support"))]
             queued_ns: (self.platform.monotonic_ns)(),
         };
         self.in_flight.fetch_add(1, Ordering::Release);
+        self.clock.frame_submitted();
         self.first_frame_sent = true;
         self.settling_view = None;
         let stamp_end = packet.commit_rasters
@@ -2397,7 +2411,7 @@ impl Worker {
             };
             if queued.is_none() {
                 if self.pending_present && self.renderer.has_presentable_frame() {
-                    self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 } else {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                 }
@@ -2502,8 +2516,10 @@ impl Worker {
                         thumbnail_waiting = false;
                     }
                     let quiet = last_canvas_frame + Duration::from_millis(50);
+                    self.clock.expire_presentations((self.platform.monotonic_ns)());
                     let display = !self.hidden && (self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
-                        || self.child.feedback_pending() || self.launch_frame.submitted || self.presenter.screen_check_busy());
+                        || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted
+                        || self.presenter.screen_check_busy());
                     let idle = ThumbnailDemand {
                         ready: thumbnail_ready,
                         progress: thumbnail_progress,
@@ -2842,7 +2858,7 @@ impl Worker {
                 }
                 Command::Present(_) => {
                     self.apply_presentation()?;
-                    self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 }
                 Command::Frame(frame, _) => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -2890,7 +2906,10 @@ impl Worker {
                         self.presenter.needs_present(&self.renderer, view, self.surround)
                     });
                 }
-                Command::Hidden(hidden) => self.hidden = hidden,
+                Command::Hidden(hidden) => {
+                    if hidden { self.clock.release_presentations(); }
+                    self.hidden = hidden;
+                }
                 Command::Stop => break,
                 Command::Park(reply) => { park = Some(reply); break; },
             }
@@ -3242,7 +3261,7 @@ impl Worker {
         self.apply_pending_chrome()?;
         let epoch_managed = self.geometry.is_some_and(|geometry| geometry.epoch != 0);
         if self.chrome.needs_publication(epoch_managed) && self.renderer.has_presentable_frame() {
-            self.present(None, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
+            self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
         Ok(())
     }
@@ -3366,7 +3385,7 @@ impl Worker {
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
             self.present(
-                frame.stroke_target,
+                frame.aim,
                 #[cfg(any(test, feature = "test-support"))]
                 Some(timing),
                 #[cfg(any(test, feature = "test-support"))]
@@ -3433,7 +3452,7 @@ impl Worker {
 
     fn present(
         &mut self,
-        stroke_target: Option<StrokeTarget>,
+        aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
@@ -3441,6 +3460,7 @@ impl Worker {
             let Some(native) = transition.take() else { return Ok(()); };
             self.transition = None;
             if let Some(mut native) = native {
+                self.clock.release_presentations();
                 native.child.set_clock(self.clock.clone());
                 if self.hdr_encoding.is_some() { let _ = native.child.describe_hdr()?; }
                 else if self.sdr_described { let _ = native.child.describe_sdr()?; }
@@ -3459,17 +3479,17 @@ impl Worker {
         let view = self.last_view.expect("rendered document");
         let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
         if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
-            self.present_to_surface(view, None, stroke_target, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+            self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         } else {
             let wake = self.wake.clone();
             let owner = self.presented_chrome.owner;
             let mut admitted = false;
-            let mut target = stroke_target;
+            let mut target = Some(aim);
             #[cfg(any(test, feature = "test-support"))]
             let mut timing = timing;
             wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
                 admitted = true;
-                self.present_to_surface(view, Some(epoch), target.take(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+                self.present_to_surface(view, Some(epoch), target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
             })?;
             if !admitted {
                 self.pending_present = false;
@@ -3480,7 +3500,7 @@ impl Worker {
     }
 
     fn present_to_surface(
-        &mut self, view: ViewState, epoch: Option<[u64; 2]>, stroke_target: Option<StrokeTarget>,
+        &mut self, view: ViewState, epoch: Option<[u64; 2]>, aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
@@ -3499,7 +3519,7 @@ impl Worker {
             self.child.synchronize(true)?;
             self.geometry_hold = Some(epoch);
         }
-        self.publish_inner(surface, stroke_target, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.publish_inner(surface, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         if let Some(epoch) = epoch { self.last_canvas_epoch = Some(epoch); }
         Ok(true)
     }
@@ -3569,7 +3589,7 @@ impl Worker {
     fn publish_inner(
         &mut self,
         target: AcquiredCanvasTarget,
-        stroke_target: Option<StrokeTarget>,
+        aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
@@ -3633,12 +3653,12 @@ impl Worker {
             self.child.launch_frame(completion);
             true
         } else { false };
-        let stroke = stroke_target.map(StrokeFrame::new);
-        let ready = stroke.as_ref().map(|stroke| stroke.ready_ns.clone());
+        let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)()), ..FrameFeedback::new(aim) };
+        let ready = feedback.stroke.as_ref().map(|stroke| stroke.ready_ns.clone());
         #[cfg(any(test, feature = "test-support"))]
-        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), stroke, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
+        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
-        self.child.feedback(0, stroke);
+        self.child.feedback(0, feedback);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(3);

@@ -5,7 +5,7 @@ use std::sync::{
 
 pub use layer_render_wgpu::OutputScale;
 
-use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::StrokeFrame};
+use crate::{display_color::ViewColor, frame_clock::FrameClock, pacing::FrameFeedback};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Geometry {
@@ -86,16 +86,18 @@ pub trait CanvasSurface: Send + 'static {
     fn geometry(&mut self, geometry: Geometry) -> bool;
     fn initial_commit(&self);
     fn launch_frame(&self, completion: Arc<LaunchCompletion>);
-    fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>);
+    fn feedback(&mut self, id: u64, frame: FrameFeedback);
     #[cfg(any(test, feature = "test-support"))]
     fn feedback_camera(
         &mut self,
-        _id: u64,
-        _stroke: Option<StrokeFrame>,
+        id: u64,
+        frame: FrameFeedback,
         _matrix: [f32; 6],
         _revision: u64,
         _chrome_revision: u64,
         _queued_frames_at_chrome_admission: Option<usize>,
-    ) {}
+    ) {
+        self.feedback(id, frame);
+    }
     fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale);
 }

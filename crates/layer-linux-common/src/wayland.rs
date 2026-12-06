@@ -6,12 +6,12 @@ mod hdr;
 pub use layer_canvas_host::{
     frame_clock::FrameClock,
     pacing::{
-        CanvasDeadlinePlan, StrokeTarget, canvas_deadline_aligned, clamp_deadline_not_before,
+        CanvasDeadlinePlan, canvas_deadline_aligned, clamp_deadline_not_before,
         plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before,
     },
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale},
 };
-use layer_canvas_host::pacing::StrokeFrame;
+use layer_canvas_host::pacing::FrameFeedback;
 use std::{
     ptr::NonNull,
     sync::Arc,
@@ -285,10 +285,10 @@ impl Child {
     pub fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
         self.parent.frame(&self.events.handle(), LaunchFrame(completion));
     }
-    pub fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>) {
+    pub fn feedback(&mut self, id: u64, frame: FrameFeedback) {
         if let Some(presentation) = &self.presentation {
             self.state.feedback_pending += 1;
-            presentation.feedback(&self.surface, &self.events.handle(), Presentation { id, stroke });
+            presentation.feedback(&self.surface, &self.events.handle(), Presentation { id, frame });
         }
     }
     pub fn initial_commit(&self) {
@@ -299,13 +299,13 @@ impl Child {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeFrame>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
+    pub fn feedback_camera(&mut self, id: u64, frame: FrameFeedback, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
         let id = if id == 0 {
             self.state.next_camera_feedback += 1;
             (1_u64 << 63) | self.state.next_camera_feedback
         } else { id };
         self.state.camera_feedback.push((id, matrix, revision, chrome_revision, queued_frames_at_chrome_admission));
-        self.feedback(id, stroke);
+        self.feedback(id, frame);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -341,10 +341,10 @@ impl CanvasSurface for Child {
     fn geometry(&mut self, geometry: Geometry) -> bool { Child::geometry(self, geometry) }
     fn initial_commit(&self) { Child::initial_commit(self) }
     fn launch_frame(&self, completion: Arc<LaunchCompletion>) { Child::launch_frame(self, completion) }
-    fn feedback(&mut self, id: u64, stroke: Option<StrokeFrame>) { Child::feedback(self, id, stroke) }
+    fn feedback(&mut self, id: u64, frame: FrameFeedback) { Child::feedback(self, id, frame) }
     #[cfg(any(test, feature = "test-support"))]
-    fn feedback_camera(&mut self, id: u64, stroke: Option<StrokeFrame>, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
-        Child::feedback_camera(self, id, stroke, matrix, revision, chrome_revision, queued_frames_at_chrome_admission)
+    fn feedback_camera(&mut self, id: u64, frame: FrameFeedback, matrix: [f32; 6], revision: u64, chrome_revision: u64, queued_frames_at_chrome_admission: Option<usize>) {
+        Child::feedback_camera(self, id, frame, matrix, revision, chrome_revision, queued_frames_at_chrome_admission)
     }
     fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale) { Child::set_viewport_crop(self, physical, scale) }
 }
@@ -352,7 +352,7 @@ impl CanvasSurface for Child {
 struct Presentation {
     #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))]
     id: u64,
-    stroke: Option<StrokeFrame>,
+    frame: FrameFeedback,
 }
 struct LaunchFrame(Arc<LaunchCompletion>);
 impl Dispatch<wl_callback::WlCallback, LaunchFrame> for Events {
@@ -450,14 +450,14 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, Presentation> fo
             let time = ((u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo)) * 1_000_000_000
                 + u64::from(tv_nsec);
             if state.monotonic {
-                state.clock.presented(time, u64::from(refresh), data.stroke.as_ref());
+                state.clock.presented(time, u64::from(refresh), &data.frame);
             }
             #[cfg(any(test, feature = "test-support"))]
             state.presented.push([data.id, time, u64::from(refresh), 1]);
         } else if matches!(event, wp_presentation_feedback::Event::Discarded) {
             state.feedback_pending -= 1;
-            if let Some(stroke) = data.stroke.as_ref().filter(|_| state.monotonic) {
-                state.clock.discarded(stroke);
+            if state.monotonic {
+                state.clock.discarded(&data.frame);
             }
             #[cfg(any(test, feature = "test-support"))]
             state.presented.push([data.id, 0, 0, 0]);

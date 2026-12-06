@@ -4,6 +4,7 @@ use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
+use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
@@ -1079,7 +1080,12 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
-            AppEvent::Platform(_) => NotifyOutcome::default(),
+            AppEvent::Platform(event) => {
+                if let PlatformEvent::Lifecycle(Lifecycle::Hidden | Lifecycle::Suspended) = event {
+                    self.chrome.owner.send(OwnerMsg::WindowHidden);
+                }
+                NotifyOutcome::default()
+            }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
@@ -2036,6 +2042,16 @@ mod tests {
             snap = snap.publish_session(&mut session, c, seq);
         }
         (session, snap, seq)
+    }
+
+    #[test]
+    fn a_hidden_or_suspended_window_releases_the_canvas_frames_awaiting_the_glass() {
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        for (lifecycle, releases) in [(Lifecycle::Inactive, false), (Lifecycle::Hidden, true), (Lifecycle::Suspended, true), (Lifecycle::Active, false)] {
+            app.notify(AppEvent::Platform(PlatformEvent::Lifecycle(lifecycle)));
+            assert_eq!(matches!(inbox.try_recv(), Ok(OwnerMsg::WindowHidden)), releases, "{lifecycle:?}");
+        }
     }
 
     #[test]

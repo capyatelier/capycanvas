@@ -24,8 +24,7 @@ use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
-    StrokeTarget, canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down,
-    stroke_rearm_not_before,
+    canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before,
 };
 use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
 use layer_canvas_host::surface::{CanvasParent, Geometry, OutputScale};
@@ -2181,10 +2180,8 @@ impl OwnerRuntime {
             self.logical_viewport(),
             extent,
         )?;
-        let clock = &self.session.engine().backend().clock;
-        let presentation_ns = clock.presentation(now_ns);
-        let target = StrokeTarget::for_frame(clock, presentation_ns, scheduled_ns, self.stroke_pacing());
-        self.session.renderer_mut().stroke_target = target;
+        let stroke_pacing = self.stroke_pacing();
+        let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled_ns, stroke_pacing);
         if let Some(trace) = self.latency_trace.as_ref()
             && !self.pending_pen_sequences.is_empty()
         {
@@ -3303,6 +3300,7 @@ impl OwnerLoopState {
                 let result = self.rt.recording.delivered(result);
                 self.rt.publish_recording(result);
             }
+            OwnerMsg::WindowHidden => self.rt.session.renderer_mut().release_presentations(),
             OwnerMsg::RestartCanvas => {
                 if let Err(err) = self.rt.restart_canvas(inbox) {
                     self.rt.surface_host_error(err);
@@ -3788,8 +3786,11 @@ impl FramePaceState {
         }
         match demand {
             Demand::Animate | Demand::Work => {
-                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) || (ctx.fresh_input && clock.renders_on_arrival()) {
+                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) {
                     return true;
+                }
+                if let Some(due) = clock.input_frame(ctx.fresh_input) {
+                    return due;
                 }
                 if self.next_deadline_ns == 0 {
                     let plan = plan_canvas_deadline(
@@ -4948,7 +4949,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_input_renders_on_arrival_without_waiting_for_the_next_deadline() {
+    fn fresh_input_renders_on_arrival_or_at_the_next_display_update() {
         let (period, phase) = (11_111_111, 10_000_000_000);
         let ctx = |now_ns, fresh_input| PaceContext {
             now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input,
@@ -4966,10 +4967,12 @@ mod tests {
         assert!(pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, true), false, &mut expedite));
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::VsyncOnArrival);
         let mut arrival = FramePaceState::default();
-        assert!(arrival.should_render(&clock, Demand::Work, ctx(now, true), false, &mut expedite));
-        assert!(!arrival.arm_after_render(&clock, Demand::Work, ctx(now + 500_000, false), now, false));
-        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, false), false, &mut expedite));
-        assert!(arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, true), false, &mut expedite));
+        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now, true), false, &mut expedite), "input waits for the update tick");
+        clock.tick(phase + period, phase + period, period);
+        assert!(arrival.should_render(&clock, Demand::Work, ctx(now + 500_000, true), false, &mut expedite));
+        clock.frame_submitted();
+        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, true), false, &mut expedite),
+            "a later batch of the same update waits for the next tick");
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Vsync);
         let mut paced = FramePaceState::default();
         paced.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite);

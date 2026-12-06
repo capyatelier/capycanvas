@@ -160,6 +160,7 @@ pub enum OwnerMsg {
     StrokeRecording,
     StrokeRecordingDelivered(Result<RecordingDelivery, String>),
     RestartCanvas,
+    WindowHidden,
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]
