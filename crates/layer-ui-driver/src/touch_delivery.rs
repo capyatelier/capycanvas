@@ -26,7 +26,14 @@ impl Smoke {
     fn lands(&self, what: &str, mut done: impl FnMut(&GpuApp) -> bool) {
         let start = Instant::now();
         while !done(&self.app) {
-            assert!(start.elapsed() < LANDS_WITHIN, "{what}: the finger input did not land within {LANDS_WITHIN:?}, with no further input");
+            if start.elapsed() >= LANDS_WITHIN {
+                let pointer = self.app.observed_pointer();
+                let hit = pointer.map(|at| self.app.query_hits(vec![at]));
+                panic!("{what}: the finger input did not land within {LANDS_WITHIN:?}, with no further input; \
+                    ui presents {}, settled {}, menu popup {}, tooltip popup {}, popup frames {:?}, pointer {pointer:?} over {hit:?}, cursor {:?}",
+                    self.app.ui_presents(), self.app.ui_settled(), self.app.menu_popup_mapped(), self.app.tooltip_popup_mapped(),
+                    self.app.popup_frames().iter().rev().take(3).collect::<Vec<_>>(), self.app.applied_cursor());
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         eprintln!("touch-delivery: {what} landed {:?} after the last finger event", start.elapsed());

@@ -896,7 +896,7 @@ mod tests {
         let placements = [layer_ui::BubblePlacement { id: 1, center: [0.; 2], lifted: false, homing: false }];
         let mut motion = BubbleInteraction::default();
         let at = |motion: &mut BubbleInteraction, bubble: &BubblePresentation, ms: u64|
-            motion.step_layout_motion(std::slice::from_ref(bubble), &placements, &[], ms * 1_000_000, false);
+            motion.step_layout_motion(std::slice::from_ref(bubble), &placements, 0, &[], ms * 1_000_000, false);
         at(&mut motion, &open, 0);
         at(&mut motion, &closed, 10);
         at(&mut motion, &closed, 60);
@@ -928,10 +928,10 @@ mod tests {
         at(&mut motion, &moved, 1600);
         at(&mut motion, &moved, 1650);
         let ids = BubbleA11y::new(NodeId(1), 1, 100);
-        let face = motion.visual_state(1, &placements, ids, |_, _| Interaction::default());
+        let face = motion.visual_state(1, &placements, 0, ids, |_, _| Interaction::default());
         assert!(face.lift_scale < 1. && face.opacity < 1. && face.targetable, "the face grows back in after the card: {face:?}");
         at(&mut motion, &moved, 1900);
-        assert_eq!(motion.visual_state(1, &placements, ids, |_, _| Interaction::default()).opacity, 1.);
+        assert_eq!(motion.visual_state(1, &placements, 0, ids, |_, _| Interaction::default()).opacity, 1.);
         assert!(!motion.has_layout_motion());
     }
 

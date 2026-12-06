@@ -170,7 +170,7 @@ pub(crate) fn bubble_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     let Some(snap) = ctx.frame().snapshot else { return [0.0, 0.0] };
     let s = ctx.state();
-    s.bubbles.interaction.placement_for(id, &snap.bubble_placements).center
+    s.bubbles.interaction.placement_for(id, &snap.bubble_placements, snap.acked_action_seq).center
 }
 
 fn layer_thumbnail(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, output: Option<&mut PanelRenderOutput>) -> Option<u64> {
@@ -189,7 +189,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let Some(mount) = out.mount_id(&owner) else { return; };
     let ids = BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE);
     let interaction = &s.bubbles.interaction;
-    let visual = interaction.visual_state(id, &snap.bubble_placements, ids, |part, node| {
+    let visual = interaction.visual_state(id, &snap.bubble_placements, snap.acked_action_seq, ids, |part, node| {
         out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
     });
     let (mode, include) = s.glass.surface_state(GlassSurfaceId::Bubble(id),
@@ -742,29 +742,35 @@ mod tests {
         let input = |part: Option<BubblePart>| part.map(|part| BubbleDown { part, face: face_rect, presented: &bubbles[0] });
         let down = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Down, [100., 100.], [240., 240.], 0), input(Some(face)), bubbles, || 1, &mut effect);
         assert!(down.consumed && down.ops.is_empty());
-        let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
+        let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, 0, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
-        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 0, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 0, false);
         let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
         assert_eq!(moved.ops.len(), 2);
         assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
-        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 1, false);
-        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 60_000_001, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 1, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui::BUBBLE_LIFTED_SCALE);
         let release_pos = [100. + PULL_OUT_THRESHOLD + 11., 100.];
         let up = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
             input(None), bubbles, || 8, &mut effect);
         assert!(up.consumed && up.ops.len() == 1);
-        assert_eq!(interaction.placement_for(id, &snapshot.bubble_placements).center, release_pos);
-        assert!(interaction.has_active_interaction());
-        assert!(!interaction.reconcile(7));
-        assert!(interaction.reconcile(8));
-        assert!(!interaction.has_active_interaction());
-        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 62_000_000, true);
+        assert!(!interaction.has_active_interaction(), "a released drag is no live contact");
+        let session_center = snapshot.bubble_placements.iter().find(|p| p.id == id).unwrap().center;
+        for (acked, center) in [(7, release_pos), (9, session_center), (6, session_center)] {
+            interaction.reconcile(acked);
+            assert_eq!(interaction.placement_for(id, &snapshot.bubble_placements, acked).center, center, "drawn with ack {acked}");
+        }
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 9, &[], 62_000_000, true);
         assert_eq!(visual(&interaction).lift_scale, 1.);
         assert!(!interaction.has_layout_motion());
+        let again = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(2, PointerPhase::Down, [100., 100.], [240., 240.], 70_000_000), input(Some(face)), bubbles, || 9, &mut effect);
+        assert!(again.consumed);
+        let dragged = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(2, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 5., 100.], [240., 240.], 71_000_000), input(None), bubbles, || 9, &mut effect);
+        assert_eq!(dragged.ops.len(), 2, "the next drag on the face moves the bubble although the last release was never acked");
+        assert!(interaction.has_active_interaction());
     }
 
     #[test]
