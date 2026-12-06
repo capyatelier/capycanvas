@@ -528,6 +528,12 @@ impl WorkspaceHost {
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> { self.state.panels.optimistic_slider(id) }
     pub(crate) fn active_menu_popup(&self) -> Option<&AppPopupModel> { self.state.popups.top_menu() }
     #[cfg(test)]
+    pub(crate) fn live_scroll_offsets(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.state.layout.scroll_hit_offsets(Some(&self.state.panels), None, &mut out);
+        out.into_iter().map(|offset| offset.delta_y).collect()
+    }
+    #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())

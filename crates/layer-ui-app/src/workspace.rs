@@ -385,7 +385,7 @@ impl WorkspaceController {
                 }
                 Some(P::PanelTab { group, panel, .. }) => {
                     let Some(drag) = start_group_drag(state, group, DockItem::Panel { panel }) else { return Update::ignored() };
-                    ui(UiAction::SelectPanelTab { group, panel }).with_intent(drag).with_capture()
+                    Update::intent(drag).with_capture()
                 }
                 Some(P::FloatingResize { group, edge }) => {
                     let start_bounds = layout.resolved.as_ref()
@@ -467,6 +467,9 @@ impl WorkspaceController {
                     state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
                 }
                 if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(pos, delta, vp, &snap.layout_input); }
+                if up && let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.kind.contact {
+                    update.push_intent(AppIntent::from(UiAction::SelectPanelTab { group, panel }));
+                }
                 update.push_intent(drag.kind.action(phase, pos, vp, &layout.tabs).into());
                 if up {
                     update = update.with_release();

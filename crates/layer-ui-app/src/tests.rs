@@ -13910,3 +13910,342 @@ fn grp1_export_puts_spin_rows_below_their_cards_and_presets_as_button_rows() {
         .try_into().unwrap();
     assert!((button.width - row.width).abs() < 1.0, "preset operations are full-width button rows: {button:?} {row:?}");
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClaimDevice { Mouse, Finger, Pen }
+
+#[derive(Clone, Copy, Debug)]
+enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings }
+
+#[derive(Debug, Default)]
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, scrolled: bool, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
+
+impl ClaimSeen {
+    fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
+    fn moved_panel(&self) -> bool { self.actions.iter().any(|a| a.contains("DragWorkspace") && a.contains("phase: Move")) }
+    fn reordered(&self) -> bool { self.acted("MoveLayer") || self.acted("Layer { action: Drop") || self.acted("LayerDropPreview") }
+    fn menu_or_request(&self) -> bool { self.menu || self.acted("ContextMenu") }
+    fn still(&self) -> bool { !self.moved_panel() && !self.window_move && !self.scrolled }
+    fn released_once(&self) -> bool {
+        let activation = |a: &&String| !a.starts_with("DragWorkspace");
+        !self.down_actions.iter().any(|a| activation(&a)) && self.actions.iter().any(|a| activation(&a))
+    }
+}
+
+struct ClaimRig { scenes: Vec<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> }
+
+impl ClaimRig {
+    fn host(&self, scene: ClaimScene) -> WorkspaceHost {
+        let mut host = WorkspaceHost::new();
+        let (snap, viewport) = self.scene(scene);
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+        host
+    }
+    fn scene(&self, scene: ClaimScene) -> (Arc<UiSnapshot>, [f32; 2]) {
+        self.scenes.iter().find(|(s, ..)| *s == scene).map(|(_, snap, viewport)| (snap.clone(), *viewport)).expect("scene")
+    }
+    fn swiped(host: &WorkspaceHost) -> bool {
+        let layout = host.latest_layout();
+        layout.hits.iter().any(|(_, hit)| matches!(layout.parts.panel(*hit), Some((_, crate::panels::PanelPart::LayerSwipeAction { .. }))))
+    }
+    fn run(&self, scene: ClaimScene, device: ClaimDevice, gesture: ClaimGesture, at: [f32; 2]) -> ClaimSeen {
+        let mut host = self.host(scene);
+        let vp = self.scene(scene).1;
+        let start = host.live_scroll_offsets();
+        let mut seen = ClaimSeen::default();
+        let mut t = 1_000_000_000u64;
+        let send = |host: &mut WorkspaceHost, phase: ContactPhase, pos: [f32; 2], t: u64| match device {
+            ClaimDevice::Mouse | ClaimDevice::Finger | ClaimDevice::Pen if phase == ContactPhase::Down => {
+                let source = match device {
+                    ClaimDevice::Mouse => ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+                    ClaimDevice::Finger => ctk::PointerSource::Touch { id: 5 },
+                    ClaimDevice::Pen => ctk::PointerSource::Pen { tool_id: 0 },
+                };
+                let grant = ctk::PressGrant::from_native_boundary(ctk::PressAuthority::new(1, t).with_native_serial(0, t as u32));
+                host.dispatch_pointer(ctk::PointerEvent::from_source(source, ctk::PointerPhase::Down, pos, vp, t).with_press_grant(Some(grant)))
+            }
+            ClaimDevice::Mouse => host.pointer_event(phase, PointerButton::Primary, pos, vp, t),
+            ClaimDevice::Finger => host.touch_event(5, phase, pos, vp, t),
+            ClaimDevice::Pen => host.pen_event(phase, pos, vp, t),
+        };
+        let record = |seen: &mut ClaimSeen, out: crate::UiEventOutcome, down: bool| {
+            seen.window_move |= out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(_))));
+            let names: Vec<String> = out.ui_actions().map(|a| format!("{a:?}").chars().take(90).collect()).collect();
+            if down { seen.down_consumed = out.consumed; seen.down_actions.extend(names.iter().cloned()); }
+            seen.actions.extend(names);
+        };
+        match gesture {
+            ClaimGesture::Tap | ClaimGesture::DoubleTap => {
+                for _ in 0..if matches!(gesture, ClaimGesture::Tap) { 1 } else { 2 } {
+                    let out = send(&mut host, ContactPhase::Down, at, t);
+                    record(&mut seen, out, true);
+                    let out = send(&mut host, ContactPhase::Up, at, t + 40_000_000);
+                    record(&mut seen, out, false);
+                    t += 120_000_000;
+                }
+            }
+            ClaimGesture::Hold => {
+                let out = send(&mut host, ContactPhase::Down, at, t);
+                record(&mut seen, out, true);
+                let due = host.next_timer_ns().unwrap_or(t + 1_000_000_000).max(t + ctk::LONG_PRESS_NS);
+                let out = host.tick_timers(due);
+                record(&mut seen, out, false);
+                seen.menu |= host.active_menu_popup().is_some();
+                let out = send(&mut host, ContactPhase::Up, at, due + 1);
+                record(&mut seen, out, false);
+            }
+            ClaimGesture::Secondary => {
+                let out = host.secondary_click(at, t);
+                record(&mut seen, out, true);
+            }
+            ClaimGesture::Drag(delta) => {
+                let out = send(&mut host, ContactPhase::Down, at, t);
+                record(&mut seen, out, true);
+                for step in 1..=12 {
+                    let f = step as f32 / 12.0;
+                    t += 8_000_000;
+                    let out = send(&mut host, ContactPhase::Move, [at[0] + delta[0] * f, at[1] + delta[1] * f], t);
+                    record(&mut seen, out, false);
+                }
+                seen.dragging = host.has_active_drag();
+                seen.scrolled = host.live_scroll_offsets() != start;
+                let out = send(&mut host, ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], t + 8_000_000);
+                record(&mut seen, out, false);
+                let _ = host.build_scene(vp, 1.0, Some(true), t + 100_000_000);
+                seen.swipe = Self::swiped(&host);
+            }
+        }
+        seen.menu |= host.active_menu_popup().is_some();
+        seen.scrolled |= host.live_scroll_offsets() != start;
+        seen
+    }
+}
+
+fn claim_probe_points(host: &WorkspaceHost, r: ctk_scene::Rect) -> Vec<(String, [f32; 2])> {
+    let (l, t, rr, b) = (r.x + 1.5, r.y + 1.5, r.x + r.width - 1.5, r.y + r.height - 1.5);
+    let (cx, cy) = (r.x + r.width * 0.5, r.y + r.height * 0.5);
+    let mut points: Vec<(String, [f32; 2])> = [("centre", [cx, cy]), ("top-left", [l, t]), ("top-right", [rr, t]), ("bottom-left", [l, b]),
+        ("bottom-right", [rr, b]), ("top edge", [cx, t]), ("bottom edge", [cx, b]), ("left edge", [l, cy]), ("right edge", [rr, cy])]
+        .into_iter().map(|(name, at)| (name.to_string(), at)).collect();
+    let inside = |c: &ctk_scene::Rect| c.width * c.height < r.width * r.height && c.x >= r.x - 0.5 && c.y >= r.y - 0.5
+        && c.x + c.width <= r.x + r.width + 0.5 && c.y + c.height <= r.y + r.height + 0.5;
+    let children: Vec<ctk_scene::Rect> = host.latest_layout().hits.iter().map(|(c, _)| *c).filter(inside).collect();
+    for vertical in [false, true] {
+        let (line, lo, hi) = if vertical { (cx, r.y, r.y + r.height) } else { (cy, r.x, r.x + r.width) };
+        let mut spans: Vec<[f32; 2]> = children.iter().filter(|c| if vertical { c.x <= line && line < c.x + c.width } else { c.y <= line && line < c.y + c.height })
+            .map(|c| if vertical { [c.y, c.y + c.height] } else { [c.x, c.x + c.width] }).collect();
+        spans.sort_by(|p, q| p[0].total_cmp(&q[0]));
+        let mut edge = lo;
+        for span in spans.into_iter().chain([[hi, hi]]) {
+            if span[0] - edge >= 3.0 {
+                let mid = (edge + span[0]) * 0.5;
+                points.push((format!("gap {}@{mid:.0}", if vertical { "y" } else { "x" }), if vertical { [line, mid] } else { [mid, line] }));
+            }
+            edge = edge.max(span[1]);
+        }
+    }
+    points
+}
+
+#[test]
+fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
+    use ClaimDevice::{Finger, Mouse, Pen};
+    use ClaimGesture::{DoubleTap, Drag, Hold, Secondary, Tap};
+    use ClaimScene::{Bubble, Drawer, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
+    use crate::panels::PanelPart as PP;
+    use crate::overlays::OverlayPart as OP;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    let viewport = [1440.0, 720.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+    let base = apply_host_measurements(&mut session, viewport, 1., 1);
+    let workspace = snap_with_n_layers(&base, 40);
+    let mut scenes = vec![(Workspace, workspace.clone(), viewport)];
+    let roomy_viewport = [1440.0, 1100.0];
+    let mut roomy = test_session_with_preset(Platform::Gtk, [1440, 1100], WorkspacePreset::Illustrator);
+    scenes.push((Roomy, apply_host_measurements(&mut roomy, roomy_viewport, 1., 1), roomy_viewport));
+    let palettes = |session: &mut UiSession<DummyRenderer>, vp: [f32; 2]| {
+        let group = session.state().workspace.layout.panel_group(Panel::Palettes).expect("palettes group");
+        session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Palettes }).unwrap();
+        apply_host_measurements(session, vp, 1., 2)
+    };
+    scenes.push((PalettesRoomy, palettes(&mut roomy, roomy_viewport), roomy_viewport));
+    let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
+    for (phase, position) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [700., 360.]), (ContactPhase::Up, [700., 360.])] {
+        session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
+    }
+    scenes.push((Bubble, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 2), 40), viewport));
+    let probe = ClaimRig { scenes: scenes.clone() }.host(Workspace);
+    let icon = probe.latest_layout().hits.iter().find_map(|(_, hit)| match probe.latest_layout().parts.workspace(*hit) {
+        Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, group, panel }) => Some((column, group, panel)),
+        _ => None,
+    });
+    let (column, group, panel) = icon.expect("a collapsed column icon");
+    session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+    session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel } }).unwrap();
+    scenes.push((Drawer, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 3), 40), viewport));
+    session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+    scenes.push((Settings, apply_host_measurements(&mut session, viewport, 1., 4), viewport));
+    let mut tight = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+    scenes.push((Palettes, palettes(&mut tight, viewport), viewport));
+    let rig = ClaimRig { scenes };
+    fn panel_rect(host: &WorkspaceHost, want: impl Fn(&PP) -> bool) -> Option<ctk_scene::Rect> {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.panel(*hit).filter(|(_, p)| want(p)).map(|_| *rect))
+    }
+    fn workspace_rect(host: &WorkspaceHost, want: impl Fn(&crate::workspace::WorkspacePart) -> bool) -> Option<ctk_scene::Rect> {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.workspace(*hit).filter(|p| want(p)).map(|_| *rect))
+    }
+    fn overlay_rect(host: &WorkspaceHost, want: impl Fn(&OP) -> bool) -> Option<ctk_scene::Rect> {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, &want).filter(|ok| *ok).map(|_| *rect))
+    }
+    fn settings_item(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
+        host.latest_layout().find_header_rect(|p| matches!(p, crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Settings, .. }))
+    }
+    fn layer_row(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+            Some((_, PP::LayerRow { id: 101, geometry, .. })) => Some(geometry.at_body(*rect).row),
+            _ => None,
+        })
+    }
+    fn list(key: ScrollAreaKey) -> impl Fn(&WorkspaceHost) -> Option<ctk_scene::Rect> {
+        move |host| panel_rect(host, |p| matches!(p, PP::ScrollArea { key: k, .. } if *k == key))
+    }
+    fn edge_reach(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
+        host.target_rect(TargetQuery::RightColumnEdge).map(|r| ctk_scene::Rect::new(r.x - 12.0, r.y + 40.0, 12.0, r.height - 80.0))
+    }
+    let canvas = |host: &WorkspaceHost| host.latest_layout().resolved.as_ref().map(|r| {
+        let w = r.work_area;
+        ctk_scene::Rect::new(w.x + w.width * 0.3, w.y + w.height * 0.3, w.width * 0.2, w.height * 0.2)
+    });
+    let query = |q: TargetQuery| move |host: &WorkspaceHost| host.target_rect(q);
+    type Find<'a> = Box<dyn Fn(&WorkspaceHost) -> Option<ctk_scene::Rect> + 'a>;
+    type Expect<'a> = Box<dyn Fn(&ClaimSeen) -> bool + 'a>;
+    type Row<'a> = (&'a str, &'a str, ClaimScene, Find<'a>, Vec<ClaimDevice>, ClaimGesture, Expect<'a>);
+    type SharedFind<'a> = std::rc::Rc<dyn Fn(&WorkspaceHost) -> Option<ctk_scene::Rect> + 'a>;
+    let mut rows: Vec<Row> = vec![
+        ("6.1 panel grip drag moves or undocks the group, never scrolls", "workspace.rs:4446", Workspace, Box::new(query(TargetQuery::Grip(Panel::Layers))),
+            vec![Mouse, Pen, Finger], Drag([160.0, 40.0]), Box::new(|s| s.moved_panel() && !s.scrolled)),
+        ("6.1 panel grip long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Grip(Panel::Layers))),
+            vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request() && !s.moved_panel())),
+        ("6.1 panel grip mouse hold opens nothing", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Grip(Panel::Layers))),
+            vec![Mouse], Hold, Box::new(|s| !s.menu_or_request())),
+        ("6.1 panel tab tap selects on release", "workspace_tab_drag.rs:186", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
+            vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
+        ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
+            vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request())),
+        ("6.1 list row mouse drag never scrolls the list", "input.rs:269", Workspace, Box::new(query(TargetQuery::BrushesList)),
+            vec![Mouse], Drag([0.0, -160.0]), Box::new(|s| !s.scrolled && !s.moved_panel())),
+        ("6.1 list row finger and pen vertical drag scrolls the list, never pulls a bubble or moves the panel", "input.rs:258", Workspace, Box::new(query(TargetQuery::BrushesList)),
+            vec![Finger, Pen], Drag([0.0, -160.0]), Box::new(|s| s.scrolled && !s.acted("Bubble") && !s.moved_panel())),
+        ("6.1 slider drag claims, never scrolls or moves the panel", "range_control.rs:181", Workspace, Box::new(query(TargetQuery::SizeSlider)),
+            vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| s.acted("Slider") && !s.scrolled && !s.moved_panel())),
+        ("6.1 layer row mouse vertical drag reorders, never scrolls", "session.rs:7138", Workspace, Box::new(layer_row),
+            vec![Mouse], Drag([0.0, 120.0]), Box::new(|s| !s.scrolled && s.reordered())),
+        ("6.1 layer row finger and pen vertical drag scrolls, never reorders", "layers.rs:660", Workspace, Box::new(layer_row),
+            vec![Finger, Pen], Drag([0.0, -120.0]), Box::new(|s| s.scrolled && !s.reordered())),
+        ("6.1 layer row mouse horizontal drag reveals no swipe actions", "swipe_row.rs:100", Workspace, Box::new(layer_row),
+            vec![Mouse], Drag([-90.0, 0.0]), Box::new(|s| !s.swipe && !s.scrolled)),
+        ("6.1 layer row finger and pen horizontal drag reveals swipe actions", "swipe_row.rs:121", Workspace, Box::new(layer_row),
+            vec![Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| s.swipe && !s.scrolled && !s.reordered())),
+        ("6.1 layer row long press opens its context menu", "layers.rs:907", Workspace, Box::new(layer_row),
+            vec![Mouse, Finger, Pen], Hold, Box::new(|s| s.menu_or_request())),
+        ("6.1 layer row secondary click opens its context menu", "layers.rs:849", Workspace, Box::new(layer_row),
+            vec![Mouse], Secondary, Box::new(|s| s.menu_or_request())),
+        ("6.1 toolbar tile activates on release", "workspace_customization.rs:72", Workspace, Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::ToolbarTile { .. }))),
+            vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
+        ("6.1 column edge drag resizes the column", "edge_grab.rs:130", Workspace, Box::new(query(TargetQuery::RightColumnEdge)),
+            vec![Mouse, Finger, Pen], Drag([-60.0, 0.0]), Box::new(|s| s.acted("Divider") || s.acted("Resize") || s.acted("Width"))),
+        ("6.1 column edge double press resets its width", "workspace.rs:4597", Workspace, Box::new(query(TargetQuery::RightColumnEdge)),
+            vec![Mouse, Finger, Pen], DoubleTap, Box::new(|s| !s.actions.is_empty())),
+        ("6.1 column edge reach a tile into the canvas drags the edge by finger", "edge_grab.rs:147", Workspace, Box::new(edge_reach),
+            vec![Finger], Drag([-60.0, 0.0]), Box::new(|s| s.acted("Divider") || s.acted("Resize") || s.acted("Width"))),
+        ("6.2 header empty region drag moves the window", "workspace.rs:4464", Workspace, Box::new(query(TargetQuery::HeaderDrag)),
+            vec![Mouse, Finger, Pen], Drag([80.0, 0.0]), Box::new(|s| s.window_move)),
+        ("6.2 header item activates on release", "workspace_header.rs:237", Workspace, Box::new(settings_item),
+            vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
+        ("6.2 header item secondary click opens its menu", "workspace_header.rs:268", Workspace, Box::new(settings_item),
+            vec![Mouse], Secondary, Box::new(|s| s.menu_or_request())),
+        ("6.1 tool settings list finger vertical drag scrolls", "input.rs:258", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS)),
+            vec![Finger], Drag([0.0, -100.0]), Box::new(|s| s.scrolled && !s.moved_panel())),
+        ("6.1 tool settings list mouse diagonal drag never scrolls or moves the panel", "input.rs:269", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS)),
+            vec![Mouse], Drag([70.0, -70.0]), Box::new(|s| !s.scrolled && !s.moved_panel())),
+        ("6.1 properties list finger and pen vertical drag scrolls", "input.rs:258", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::PROPERTIES)),
+            vec![Finger, Pen], Drag([0.0, -100.0]), Box::new(|s| s.scrolled && !s.moved_panel())),
+        ("6.1 colour panel drag never moves the panel or scrolls", "workspace.rs:4446", Workspace,
+            Box::new(|h: &WorkspaceHost| workspace_rect(h, |p| matches!(p, crate::workspace::WorkspacePart::GroupBody { panel: Panel::Color, .. }))
+                .map(|r| ctk_scene::Rect::new(r.x, r.y + 40.0, r.width, r.height - 40.0))),
+            vec![Mouse, Finger, Pen], Drag([70.0, 70.0]), Box::new(|s| s.still())),
+        ("6.1 colour wheel drag picks, never moves the panel", "color_wheel.rs", Workspace, Box::new(query(TargetQuery::ColorWheel)),
+            vec![Mouse, Finger, Pen], Drag([30.0, 30.0]), Box::new(|s| s.still())),
+        ("6.3 bubble drag moves the bubble", "bubble.rs", Bubble, Box::new(|h: &WorkspaceHost| h.latest_layout().snapshot.as_ref()
+            .and_then(|snap| snap.bubbles.first().map(|b| b.view.id)).and_then(|id| h.target_rect(TargetQuery::Bubble(id)))
+            .map(|r| { let inset = r.width * 0.15; ctk_scene::Rect::new(r.x + inset, r.y + inset, r.width - 2.0 * inset, r.height - 2.0 * inset) })),
+            vec![Mouse, Finger, Pen], Drag([90.0, 60.0]), Box::new(|s| s.acted("Bubble") && !s.moved_panel())),
+        ("6.4 drawer body drag never moves the drawer's group", "workspace.rs:4446", Drawer, Box::new(|h: &WorkspaceHost| h.target_rect(TargetQuery::Drawer)
+            .map(|r| ctk_scene::Rect::new(r.x, r.y + 40.0, r.width, r.height - 40.0))),
+            vec![Mouse, Finger, Pen], Drag([70.0, 70.0]), Box::new(|s| !s.moved_panel() && !s.window_move)),
+        ("6.5 dialog page row activates on release", "preferences.rs", Settings,
+            Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::Form(FormPart { target: FormTarget::Option(1), item: crate::dialogs::DialogItem::Pages })))),
+            vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
+        ("6.5 dialog body drag never moves the window or a panel", "preferences.rs", Settings, Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::DialogBody))),
+            vec![Mouse, Finger, Pen], Drag([0.0, -120.0]), Box::new(|s| !s.moved_panel() && !s.window_move)),
+        ("6.6 canvas drag never moves a panel, the window or a list", "canvas.rs", Workspace, Box::new(canvas),
+            vec![Mouse, Finger, Pen], Drag([80.0, 60.0]), Box::new(|s| s.still())),
+    ];
+    fn body(panel: Panel) -> impl Fn(&WorkspaceHost) -> Option<ctk_scene::Rect> {
+        move |h| workspace_rect(h, |p| matches!(p, crate::workspace::WorkspacePart::GroupBody { panel: shown, .. } if *shown == panel))
+            .map(|r| ctk_scene::Rect::new(r.x, r.y + 40.0, r.width, r.height - 40.0))
+    }
+    for (panel, tight, roomy) in [(Panel::ToolSettings, Workspace, Roomy), (Panel::Brushes, Workspace, Roomy), (Panel::Layers, Workspace, Roomy),
+        (Panel::Properties, Workspace, Roomy), (Panel::Palettes, Palettes, PalettesRoomy)] {
+        for (scene, state) in [(tight, "scrolling"), (roomy, "fitting")] {
+            for (gesture, how) in [(Drag([0.0, -90.0]), "vertical"), (Drag([90.0, 40.0]), "sideways")] {
+                rows.push((Box::leak(format!("6.8 {panel:?} {state}: a {how} drag in the content never moves the panel or the window").into_boxed_str()),
+                    "workspace.rs:4446", scene, Box::new(body(panel)), vec![Mouse, Finger, Pen], gesture, Box::new(|s| !s.moved_panel() && !s.window_move)));
+            }
+        }
+    }
+    let everywhere: Vec<(&str, ClaimScene, Find)> = vec![
+        ("brushes list", Workspace, Box::new(query(TargetQuery::BrushesList))),
+        ("tool settings list", Workspace, Box::new(list(crate::panel_ctx::scroll_keys::TOOL_SETTINGS))),
+        ("layer row", Workspace, Box::new(layer_row)),
+        ("toolbar tile", Workspace, Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::ToolbarTile { .. })))),
+        ("colour wheel", Workspace, Box::new(query(TargetQuery::ColorWheel))),
+        ("header item", Workspace, Box::new(settings_item)),
+        ("canvas", Workspace, Box::new(canvas)),
+        ("dialog page row", Settings, Box::new(|h: &WorkspaceHost| overlay_rect(h, |p| matches!(p, OP::Form(FormPart { target: FormTarget::Option(1), item: crate::dialogs::DialogItem::Pages }))))),
+    ];
+    for (name, scene, find) in everywhere {
+        let find: SharedFind = std::rc::Rc::from(find);
+        let hold = find.clone();
+        rows.push((Box::leak(format!("6.7 {name}: finger and pen hold never moves a panel, the window or a list").into_boxed_str()), "gesture-audit.md",
+            scene, Box::new(move |h| hold(h)), vec![Finger, Pen], Hold, Box::new(|s| s.still())));
+        rows.push((Box::leak(format!("6.7 {name}: one-finger drag never moves a panel or the window").into_boxed_str()), "gesture-audit.md",
+            scene, Box::new(move |h| find(h)), vec![Finger], Drag([50.0, 50.0]), Box::new(|s| !s.moved_panel() && !s.window_move)));
+    }
+    let mut failures: Vec<String> = Vec::new();
+    for (row, oracle, scene, find, devices, gesture, expect) in &rows {
+        let host = rig.host(*scene);
+        let Some(rect) = find(&host) else { failures.push(format!("{row} ({oracle}): region not mounted")); continue };
+        let points = claim_probe_points(&host, rect);
+        for device in devices {
+            let failed: Vec<(&str, ClaimSeen)> = points.iter().filter_map(|(name, at)| {
+                let seen = rig.run(*scene, *device, *gesture, *at);
+                (!expect(&seen)).then_some((name.as_str(), seen))
+            }).collect();
+            if let Some((_, first)) = failed.first() {
+                let names: Vec<&str> = failed.iter().map(|(name, _)| *name).collect();
+                failures.push(format!("{row} ({oracle}) by {device:?} fails at {names:?}; first: {first:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failing region rows:\n{}", failures.len(), failures.join("\n"));
+}

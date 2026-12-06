@@ -455,16 +455,10 @@ mod tests {
         assert_eq!(tablist.bounds(), Some(ctk::a11y::ak_rect(strip.clip)));
         assert!(tablist.children().contains(&first_tab) && tablist.children().contains(&second_tab));
 
-        let click = host.pointer_event(
-            ContactPhase::Down,
-            PointerButton::Primary,
-            [
-                second_tab_rect.x + second_tab_rect.width * 0.5,
-                second_tab_rect.y + second_tab_rect.height * 0.5,
-            ],
-            vp,
-            410_000_000,
-        );
+        let centre = [second_tab_rect.x + second_tab_rect.width * 0.5, second_tab_rect.y + second_tab_rect.height * 0.5];
+        let press = host.pointer_event(ContactPhase::Down, PointerButton::Primary, centre, vp, 410_000_000);
+        assert!(!press.ui_actions().any(|a| matches!(a, UiAction::SelectPanelTab { .. })));
+        let click = host.pointer_event(ContactPhase::Up, PointerButton::Primary, centre, vp, 420_000_000);
         assert!(click.ui_actions().any(|a| matches!(
             a,
             UiAction::SelectPanelTab { group, panel }
