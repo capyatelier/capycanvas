@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::labeled_node;
-use ctk::{Interaction, PaintCtx, SliderCatalog};
+use ctk::{PaintCtx, SurfaceTone};
 use ctk_scene::{Radii, Rect, TextAlign};
 use layer_ui::{DocumentRequest, Localizer};
 
-use crate::theme::{CapySlider, CapyTheme};
+use crate::theme::CapyTheme;
 
 const PULSE_SPAN: f32 = 0.3;
 
@@ -27,9 +27,9 @@ impl Progress {
         Self { title: request.progress_title(localization), amount }
     }
 
-    pub fn height(theme: &CapyTheme) -> f32 {
+    pub fn height(theme: &CapyTheme, tone: SurfaceTone) -> f32 {
         let m = &theme.metrics;
-        m.typography.body.line_height + m.spacing.sm + theme.slider_style(CapySlider::Labeled, ctk::SurfaceTone::Opaque, Interaction::NONE).track_height
+        m.typography.body.line_height + m.spacing.sm + theme.progress_style(tone).track_height
     }
 
     fn filled_span(&self) -> (f32, f32) {
@@ -44,7 +44,7 @@ impl Progress {
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, node: NodeId) {
         let (m, c) = (&theme.metrics, &theme.palette);
-        let style = theme.slider_style(CapySlider::Labeled, ctx.tone, Interaction::NONE);
+        let style = theme.progress_style(ctx.tone);
         let line = m.typography.body.line_height;
         ctx.declare(Rect::new(rect.x, rect.y, rect.width, line))
             .text(self.title.clone(), m.typography.body, c.text, TextAlign::Start)
@@ -56,7 +56,7 @@ impl Progress {
         let (start, end) = self.filled_span();
         if end > start {
             ctx.declare(Rect::new(track.x + start * track.width, track.y, (end - start) * track.width, track.height))
-                .radii(radii).fill(style.track_filled).finish();
+                .radii(radii).fill(style.fill).finish();
         }
         if ctx.declares_a11y() { ctx.a11y(None, node, || self.accessibility(rect)); }
     }
@@ -97,7 +97,7 @@ mod tests {
     fn mounted_progress_shows_the_request_title_and_determinate_or_pulsing_fill() {
         let theme = CapyTheme::dark_default();
         let localization = Localizer::shared(UiLanguage::English);
-        let rect = Rect::new(10.0, 20.0, 200.0, Progress::height(&theme));
+        let rect = Rect::new(10.0, 20.0, 200.0, Progress::height(&theme, SurfaceTone::Opaque));
         let mounted = |amount| {
             let progress = Progress::for_request(&DocumentRequest::Open, &localization, amount);
             let mut comps = Components::new();

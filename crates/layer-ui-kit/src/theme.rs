@@ -16,6 +16,13 @@ use ctk::{
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, hash_key,
 };
 use ctk_scene::{Color, Rect, ShapeKind};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProgressStyle {
+    pub track_height: f32,
+    pub track_fill: Color,
+    pub fill: Color,
+}
 use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     Bounds, PANEL_CONTENT_INSET, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
@@ -643,6 +650,12 @@ impl CapyTheme {
             include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
         ],
     };
+
+    pub fn progress_style(&self, tone: SurfaceTone) -> ProgressStyle {
+        let c = &self.palette;
+        let track_fill = if tone == SurfaceTone::Opaque { c.text_input_fill } else { c.text.with_alpha(0.12) };
+        ProgressStyle { track_height: 4.0, track_fill, fill: c.accent }
+    }
 
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());

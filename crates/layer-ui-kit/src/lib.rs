@@ -15,7 +15,7 @@ pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass,
     CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, CapySegmented, CapySeparator, CapySlider, CapySurface,
-    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, UI_FONT_PX,
+    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, DRAWER_ANIM_DURATION_NS, ProgressStyle, UI_FONT_PX,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
     platform_tag, rect_to_bounds, selected_if,
 };
