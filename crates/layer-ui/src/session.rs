@@ -120,6 +120,9 @@ mod new_drawing_dialog;
 #[path = "color_editor_dialog.rs"]
 mod color_editor_dialog;
 pub use color_editor_dialog::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView};
+#[path = "palette_prompt.rs"]
+mod palette_prompt;
+pub use palette_prompt::{PalettePromptAction, PalettePromptView};
 pub use new_drawing_dialog::{NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
 #[path = "image_geometry.rs"]
 mod image_geometry;
@@ -352,6 +355,7 @@ pub struct UiSession<R: CanvasRenderer> {
     image_size: Option<image_size::ImageSizeDraft>,
     new_drawing: Option<new_drawing_dialog::NewDrawingDialog>,
     color_editor: Option<color_editor_dialog::ColorEditorDialog>,
+    palette_prompt: Option<palette_prompt::PalettePrompt>,
     new_drawing_order: Option<NewDrawingOrder>,
     frequency_separation: Option<retouch_layers::SeparationDraft>,
     content_bounds: image_geometry::ContentBounds,
@@ -650,6 +654,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             image_size: None,
             new_drawing: None,
             color_editor: None,
+            palette_prompt: None,
             new_drawing_order: None,
             frequency_separation: None,
             content_bounds: Default::default(),
@@ -3826,6 +3831,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(change);
                 }
             }
+            UiAction::PalettePrompt { action } => match self.palette_prompt_action(action)? {
+                Some(action) => return Ok(merge_change(UiChange { regions: HOST, ..UiChange::default() }, self.dispatch(action)?)),
+                None => (HOST, false),
+            },
             UiAction::NewDrawing { action } => {
                 let (changed, saved) = self.new_drawing_action(action)?;
                 save_settings = saved;

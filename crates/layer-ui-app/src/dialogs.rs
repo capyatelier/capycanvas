@@ -3,7 +3,7 @@ use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
-    ColorLibraryAction, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    ColorLibraryAction, PalettePromptAction, PalettePromptView, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -44,6 +44,7 @@ pub enum DialogItem {
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
+    PaletteName,
 }
 
 mod shortcuts;
@@ -77,6 +78,7 @@ pub(crate) enum OpenDialog<'a> {
     Source(&'a SourceDialogView),
     ColorChange(&'a ColorChangeDialogView),
     ProfileManager(&'a ProfileManagerView),
+    PalettePrompt(&'a PalettePromptView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -102,6 +104,7 @@ fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEd
 fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
 fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
 fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
+fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 
 pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true, marked: false } }
 
@@ -113,6 +116,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
         snap.profile_manager.as_deref().map(Self::ProfileManager)
             .or_else(|| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))))
+            .or_else(|| snap.palette_prompt.as_deref().map(Self::PalettePrompt))
             .or_else(|| snap.document.new_drawing.as_ref().map(Self::NewDrawing)).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
@@ -139,7 +143,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
                 view.page_requested).subpage) + u8::from(shortcuts::back(view).is_some()),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
-                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) => 0,
+                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) => 0,
             Self::Export(export) => match export.view.page { ExportDialogPage::Root => 0, ExportDialogPage::SavePreset => 2, _ => 1 },
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
@@ -166,6 +170,7 @@ impl<'a> OpenDialog<'a> {
             Self::Source(view) => ctk::hash_key(("source-edit", view.id)),
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
             Self::ProfileManager(view) => ctk::hash_key(("profile-manager", view.search.is_some())),
+            Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.name.is_some())),
         }
     }
 
@@ -217,6 +222,7 @@ impl<'a> OpenDialog<'a> {
             Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => Vec::new(),
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
+            Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Text(name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
                 .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
@@ -231,7 +237,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => None,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
@@ -257,6 +263,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::ProfileManager(_), DialogEscape::ClearSearch) => Some(saved_profile(SavedProfileAction::Search { query: String::new() })),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
+            (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
         }
     }
 
@@ -308,6 +315,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorChange(view), DialogHeaderAction::Primary) => view.ready.then(|| color_change(view, ColorChangeDialogAction::Apply)),
             (Self::ColorChange(view), _) => Some(color_change(view, ColorChangeDialogAction::Cancel)),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
+            (Self::PalettePrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| palette(PalettePromptAction::Confirm)),
+            (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
         }
     }
 
@@ -461,6 +470,13 @@ impl<'a> OpenDialog<'a> {
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
         if let Self::ColorEditor(view, _) = self { return color_commit(view, item, event).map(color); }
+        if let Self::PalettePrompt(view) = self {
+            return match event {
+                TextFieldEvent::Edited(text) => Some(palette(PalettePromptAction::Name { text: text.clone() })),
+                TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
+                _ => None,
+            }.filter(|_| view.name.is_some());
+        }
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
@@ -563,6 +579,14 @@ impl<'a> OpenDialog<'a> {
             Self::Source(view) => (view.dialog, &*view.title, [0.0; 2], None, source_form(view)),
             Self::ColorChange(view) => (view.dialog, &*view.title, [0.0; 2], None, color_change_form(view)),
             Self::ProfileManager(view) => (view.dialog, &*view.title, view.size, None, profile_manager_form(view, fields)),
+            Self::PalettePrompt(view) => {
+                let mut blocks: Vec<_> = view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PaletteName, label: "", description: "",
+                    control: FormControl::Field { field: fields.field(DialogItem::PaletteName), placeholder: &view.name_label, unit: "", steps: false }, enabled: true }))
+                    .into_iter().collect();
+                blocks.extend((!view.message.is_empty()).then(|| FormBlock::Note(&view.message)));
+                blocks.extend(view.error.as_deref().map(FormBlock::Note));
+                (view.dialog, &*view.title, [0.0; 2], None, Form { blocks })
+            }
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -649,6 +673,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorChange(view), DialogHeaderAction::Primary) => (&view.apply, view.ready, CapyButton::Accent),
             (Self::ColorChange(view), _) => (&view.cancel, true, CapyButton::Standard),
             (Self::ProfileManager(view), _) => (&view.close, !view.busy, CapyButton::Standard),
+            (Self::PalettePrompt(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::PalettePrompt(view), _) => (&view.confirm_label, view.can_confirm, if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
         }
     }
 }

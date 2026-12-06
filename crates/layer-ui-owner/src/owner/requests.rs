@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
-use layer_ui::{ChooserFolder, ColorEditorDialogAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
+use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
@@ -45,6 +45,8 @@ enum ResultKind {
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
     Keymap(Result<Option<String>, String>),
+    Palette(Result<Option<ColorLibraryAction>, String>),
+    Then(Result<FileChoice, ServiceError>, FileJob),
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
@@ -96,6 +98,8 @@ struct PreviewJob {
     revision: u64,
     control: CaptureControl,
 }
+
+type FileJob = Box<dyn FnOnce(Option<FileHandle>) -> ResultKind + Send>;
 
 pub(super) struct SaveDestination {
     location: DocumentLocation,
@@ -155,14 +159,6 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> Chooser {
         filters: vec![FileFilter { name, extensions }],
         folder: document_folder(session),
     } }
-}
-
-fn keymap_request(session: &Session, request: u32) -> Option<Option<String>> {
-    session.state().requests.iter().find(|r| r.id == request).and_then(|r| match &r.kind {
-        HostRequestKind::ExportKeymap { text, .. } => Some(Some(text.clone())),
-        HostRequestKind::ImportKeymap => Some(None),
-        _ => None,
-    })
 }
 
 fn keymap_chooser(session: &Session, name: Option<&str>) -> Chooser {
@@ -584,6 +580,11 @@ impl HostRequests {
         self.choose_into(id, chooser, ResultKind::Picked);
     }
 
+    fn choose_then(&self, id: RequestId, chooser: Chooser, then: impl FnOnce(Option<FileHandle>) -> ResultKind + Send + 'static) {
+        let then: FileJob = Box::new(then);
+        self.choose_into(id, chooser, move |result| ResultKind::Then(result, then));
+    }
+
     fn choose_into(&self, id: RequestId, chooser: Chooser, picked: impl FnOnce(Result<FileChoice, ServiceError>) -> ResultKind + Send + 'static) {
         let (owner, services, platform) = (self.owner.clone(), self.services.clone(), self.platform.clone());
         let Chooser { mut request, folder } = chooser;
@@ -724,6 +725,7 @@ impl HostRequests {
         Ok(())
     }
 
+
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
         let owner = self.owner.clone();
         if !self.worker.submit(move || owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: job() }))) {
@@ -737,7 +739,8 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources, mut prompts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut changes = Vec::new();
         regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
@@ -778,8 +781,15 @@ impl HostRequests {
                     exports.push((id, repeat.clone()));
                     continue;
                 }
-                HostRequestKind::ExportKeymap { name, .. } => self.choose(id, keymap_chooser(session, Some(name))),
-                HostRequestKind::ImportKeymap => self.choose(id, keymap_chooser(session, None)),
+                HostRequestKind::ExportKeymap { name, text } => {
+                    let (text, localization) = (text.clone(), session.localization().clone());
+                    self.choose_then(id, keymap_chooser(session, Some(name)),
+                        move |file| ResultKind::Keymap(file.map_or(Ok(None), |file| keymap_file(&file, Some(text), &localization))));
+                }
+                HostRequestKind::ImportKeymap => {
+                    let localization = session.localization().clone();
+                    self.choose_then(id, keymap_chooser(session, None), move |file| ResultKind::Keymap(file.map_or(Ok(None), |file| keymap_file(&file, None, &localization))));
+                }
                 HostRequestKind::Document { request: DocumentRequest::RasterizeSource { .. } | DocumentRequest::RepairSourceProfile { .. } } => {
                     sources.push(id);
                     continue;
@@ -798,6 +808,21 @@ impl HostRequests {
                     colors.push(req.id);
                     continue;
                 }
+                HostRequestKind::PaletteCommand { command: PaletteCommand::ImportPalette } => {
+                    let fallback = session.localization().text(layer_ui::MessageId::CREATION_PALETTE_IMPORTED);
+                    self.choose_then(id, palette_chooser(session, None), move |file| ResultKind::Palette(file.map_or(Ok(None), |file| import_palette(&file, &fallback))));
+                }
+                HostRequestKind::PaletteCommand { command: PaletteCommand::ExportPalette { id: palette, format } } => {
+                    match session.state().color_library.export_palette(*palette, *format) {
+                        Ok(export) => self.choose_then(id, palette_chooser(session, Some((export.file_name, *format))),
+                            move |file| ResultKind::Action(file.map_or(Ok(()), |file| write_file(&file, &export.bytes)))),
+                        Err(error) => self.submit(id, move || ResultKind::Action(Err(error))),
+                    }
+                }
+                HostRequestKind::PaletteCommand { .. } => {
+                    prompts.push(req.id);
+                    continue;
+                }
                 _ => continue,
             }
             self.running.insert(id, CaptureControl::default());
@@ -813,6 +838,9 @@ impl HostRequests {
         }
         for request in colors {
             regions |= session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } })?.regions;
+        }
+        for request in prompts {
+            regions |= session.dispatch(UiAction::PalettePrompt { action: PalettePromptAction::Open { request } })?.regions;
         }
         for id in new {
             if self.dialogs.insert(id) {
@@ -908,26 +936,6 @@ impl HostRequests {
             return Ok(None);
         };
         let cancelled = job.is_cancelled();
-        if let Some(export) = keymap_request(session, id.request) {
-            let complete = |session: &mut Session, error| session.dispatch(UiAction::CompleteRequest { id: id.request, error });
-            let change = match completion {
-                ResultKind::Picked(Ok(choice)) => match choice.first() {
-                    Some(file) => {
-                        let localization = session.localization().clone();
-                        self.running.insert(id, job);
-                        self.submit(id, move || ResultKind::Keymap(keymap_file(&file, export, &localization)));
-                        return Ok(None);
-                    }
-                    None => complete(session, None),
-                },
-                ResultKind::Keymap(Ok(Some(text))) => session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } })
-                    .and_then(|imported| complete(session, None).map(|done| UiChange { regions: imported.regions | done.regions, ..done })),
-                ResultKind::Keymap(result) => complete(session, result.err()),
-                ResultKind::Picked(Err(error)) => complete(session, Some(String::from(error))),
-                _ => complete(session, Some("File worker stopped".into())),
-            }?;
-            return Ok(selected.then_some(change));
-        }
         let packaging = matches!(self.parked.get(&id), Some(Parked::Package { saving: Some(_), .. }));
         let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
@@ -1045,13 +1053,55 @@ impl HostRequests {
             },
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
-            ResultKind::Dropped(..) | ResultKind::Keymap(_) => session.complete_document_request(id.request, Ok(false)),
+            ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
+            ResultKind::Keymap(Ok(Some(text))) => session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } })
+                .and_then(|imported| session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
+                    .map(|done| UiChange { regions: imported.regions | done.regions, ..done })),
+            ResultKind::Keymap(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) | ResultKind::Profiles(_) => unreachable!("handled before retiring the job"),
+            ResultKind::Palette(Ok(Some(action))) => {
+                let imported = session.dispatch(UiAction::Color { action: ColorAction::Library { action } });
+                session.dispatch(UiAction::CompleteRequest { id: id.request, error: imported.err() })
+            }
+            ResultKind::Palette(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
+            ResultKind::Then(Ok(choice), then) => {
+                self.running.insert(id, job);
+                let file = choice.first();
+                self.submit(id, move || then(file));
+                return Ok(None);
+            }
+            ResultKind::Then(Err(error), _) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error.into()) }),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
+    }
+}
+
+fn palette_chooser(session: &Session, export: Option<(String, layer_ui::PaletteFormat)>) -> Chooser {
+    let copy = layer_ui::NativeCopy::new(session.localization()).palettes;
+    let (mode, title, filter) = match export {
+        Some((name, format)) => (FileChooserMode::Save { name }, copy.export, FileFilter { name: format.label().into(), extensions: vec![format.extension()] }),
+        None => (FileChooserMode::Open { multiple: false }, copy.import, FileFilter { name: copy.title, extensions: layer_ui::PaletteFormat::IMPORT_EXTENSIONS.to_vec() }),
+    };
+    Chooser { folder: None, request: FileChooserRequest { mode, accept_label: title.clone(), title, filters: vec![filter], folder: None } }
+}
+
+fn file_stem(file: &FileHandle) -> &str { file.name().rsplit_once('.').map_or(file.name(), |(stem, _)| stem) }
+
+fn import_palette(file: &FileHandle, fallback: &str) -> Result<Option<ColorLibraryAction>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read().and_then(|input| input.take(ColorLibrary::MAX_IMPORT_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(|e| e.to_string())?;
+    let stem = file_stem(file);
+    ColorLibrary::import_file(&bytes, if stem.is_empty() { fallback } else { stem }).map(Some)
+}
+
+fn write_file(file: &FileHandle, bytes: &[u8]) -> Result<(), String> {
+    match file.local_path() {
+        Some(path) => layer_core::package::session_store::atomic_replace(path, bytes),
+        None => file.write().and_then(|mut output| output.write_all(bytes)).map_err(|e| e.to_string()),
     }
 }
 

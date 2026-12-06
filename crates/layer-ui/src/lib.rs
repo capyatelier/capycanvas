@@ -241,7 +241,7 @@ pub use session::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use session::{ScreenDetails, ScreenState};
 pub use session::{CanvasAnchor, CanvasAnchorChoice, CanvasSizeAction, CanvasSizeUnit, CanvasSizeView, CanvasUnitChoice};
 pub use session::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageSizeView};
-pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
+pub use session::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, PalettePromptAction, PalettePromptView, NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
 pub use session::{FrequencySeparationAction, FrequencySeparationView};
 pub use session::{DocumentSwitch, LayerControls, PreparedWorkspace, ProofMode, UiSession, SelectionBrushOptions, SelectionMenu, SelectionAction, RefineKind, SelectionRefineView, SelectionDisplayOptions, MaskEditingView, SelectionTool, SelectionConstraint, SelectionOptions, SelectionMode};
 pub use settings::{
@@ -1783,6 +1783,7 @@ pub enum UiAction {
     ImageSize { action: ImageSizeAction },
     NewDrawing { action: NewDrawingAction },
     ColorEditor { action: ColorEditorDialogAction },
+    PalettePrompt { action: PalettePromptAction },
     FrequencySeparation { action: FrequencySeparationAction },
     Tonal { action: TonalAction },
     TransformReference { reference: CanvasAnchor },

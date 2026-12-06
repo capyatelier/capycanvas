@@ -12331,3 +12331,43 @@ fn saved_profiles_extend_the_photo_profile_menu_and_the_manager_shows_hides_remo
     publish_dialog(&mut host, &mut session, managed, &mut snap, 17_000_000);
     assert!(snap.profile_manager.is_some());
 }
+
+#[test]
+fn palette_prompts_name_a_new_palette_and_remove_it_through_shared_library_actions() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, HostRequestKind, PaletteCommand, PalettePromptAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    let open = |session: &mut UiSession<DummyRenderer>, command| {
+        session.dispatch(UiAction::PaletteCommand { request: 0, command }).unwrap();
+        let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::PaletteCommand { .. })).unwrap().id;
+        session.dispatch(UiAction::PalettePrompt { action: PalettePromptAction::Open { request } }).unwrap();
+        assert!(session.state().requests.iter().all(|r| r.id != request));
+    };
+    open(&mut session, PaletteCommand::NewPalette);
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let name = dialog_node(D::PaletteName, T::Field);
+    let typed = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Harbour".into())), 1_000_000);
+    publish_dialog(&mut host, &mut session, typed, &mut snap, 2_000_000);
+    assert_eq!(snap.palette_prompt.as_ref().unwrap().name.as_deref(), Some("Harbour"));
+    let saved = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 3_000_000);
+    publish_dialog(&mut host, &mut session, saved, &mut snap, 4_000_000);
+    assert!(snap.palette_prompt.is_none());
+    let harbour = session.state().color_library.palettes.iter().find(|p| p.name == "Harbour").expect("the named palette is created").id;
+
+    open(&mut session, PaletteCommand::RemovePalette { id: harbour });
+    snap = snap_from(&mut session, Some(&snap), 5);
+    host.update_snapshot(snap.clone(), 5_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 5_000_000);
+    assert!(snap.palette_prompt.as_ref().is_some_and(|p| p.destructive && p.message.contains("Harbour")));
+    let at = node_center(&mut host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
+    let removed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 6_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], 6_100_000);
+    publish_dialog(&mut host, &mut session, removed, &mut snap, 7_000_000);
+    assert!(session.state().color_library.palettes.iter().all(|p| p.id != harbour));
+    assert!(snap.palette_prompt.is_none());
+}
