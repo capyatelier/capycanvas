@@ -11,7 +11,7 @@ ctk-runtime = { path = "../ctk-runtime" }
 ctk = { path = "../ctk" }
 ctk-scene = { path = "../ctk-scene" }
 content-input = { path = "../content-input" }
-wgpu = { workspace = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu.workspace = true
 accesskit = "0.25"
 wasm-bindgen = "0.2.128"
 wasm-bindgen-futures = "0.4.78"

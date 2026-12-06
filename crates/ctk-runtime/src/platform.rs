@@ -125,7 +125,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
 }
 
-pub trait GpuBackendFactory: Send + Sync + 'static {
+pub trait GpuBackendFactory: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static {
     fn create_instance(&self) -> wgpu::Instance;
     fn create_headless(&self, instance: &wgpu::Instance) -> Result<GpuContext, String>;
     fn create_for_surface(

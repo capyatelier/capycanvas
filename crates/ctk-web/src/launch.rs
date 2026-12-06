@@ -17,6 +17,7 @@ pub fn report_panics() {
     std::panic::set_hook(Box::new(|info| web_sys::console::error_1(&info.to_string().into())));
 }
 
+#[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
 pub fn launch<App: CtkApp<Action = ()>>(parent_id: &str, title: &str, app: App, gpu: WebGpu) -> Result<(), String> {
     report_panics();
     let config = ShellLaunchConfig { app_id: title.into(), title: title.into(), initial_size: [800, 600], min_size: [1, 1] };
