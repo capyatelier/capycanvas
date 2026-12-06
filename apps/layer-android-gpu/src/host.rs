@@ -37,14 +37,17 @@ impl HostServices for AndroidHostServices {
         platform()
     }
 
-    fn workspaces_dir(&self) -> Option<PathBuf> {
-        Some(self.roots.workspaces())
+    fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
+        layer_ui_owner::HostStore::shared(&self.roots.workspaces()).ok()
     }
 
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
         Ok(Some(self.roots.clone()))
     }
 
+    fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
+        Ok(Some(layer_ui_owner::SettingsStore::file(self.roots.settings())))
+    }
 }
 
 fn pen_device_info(descriptor: &InputDevice) -> Arc<PenDeviceInfo> {

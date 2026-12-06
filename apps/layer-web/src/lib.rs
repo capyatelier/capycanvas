@@ -47,7 +47,7 @@ pub struct WebApp {
     preferences_cache: Option<(u64, JsValue)>,
     tone: hdr::ToneState,
     proof: layer_ui::proof_workflow::ProofView,
-    workspaces: Option<layer_workspace::WorkspaceController<workspaces::BrowserStore>>,
+    workspaces: Option<layer_workspace::WorkspaceController<layer_workspace::BrowserStore>>,
     mobile_browser: bool,
     session: UiSession<AttachedRenderer>,
     documents: layer_ui::DocumentSessions<UiSession<AttachedRenderer>>,

@@ -80,12 +80,16 @@ mod host {
             layer_windows_common::canvas::platform(ctk_win32::qpc_now_ns, thread_cpu_ms)
         }
 
-        fn workspaces_dir(&self) -> Option<PathBuf> {
-            storage::roots().ok().map(|roots| roots.workspaces())
+        fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
+            storage::roots().ok().and_then(|roots| layer_ui_owner::HostStore::shared(&roots.workspaces()).ok())
         }
 
         fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
             storage::roots().map(|roots| Some(roots.clone()))
+        }
+
+        fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
+            storage::roots().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
         }
 
         fn wants_launch_probe(&self) -> bool {

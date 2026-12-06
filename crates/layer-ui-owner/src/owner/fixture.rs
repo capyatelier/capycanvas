@@ -62,8 +62,13 @@ impl HostServices for FixtureServices {
         CanvasPlatform::test()
     }
 
-    fn workspaces_dir(&self) -> Option<PathBuf> {
+    fn workspace_store(&self) -> Option<layer_workspace::HostStore> {
         None
+    }
+
+    fn settings_store(&self) -> Result<Option<layer_host::SettingsStore>, String> {
+        self.1.pass();
+        Ok(self.0.as_ref().map(|roots| layer_host::SettingsStore::file(roots.settings())))
     }
 }
 

@@ -790,9 +790,12 @@ impl HostRequests {
             let services = self.services.clone();
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
-                    let settings = settings.clone();
-                    self.submit(id, move || ResultKind::Action(services.storage_roots()
-                        .and_then(|roots| roots.map_or(Ok(()), |roots| write_settings(&roots.settings(), &settings)))));
+                    let (settings, localization) = (settings.clone(), session.localization().clone());
+                    self.submit(id, move || ResultKind::Action(services.settings_store().and_then(|store| store
+                        .ok_or_else(|| layer_ui::DocumentDeliveryMessage::SavePreferences {
+                            detail: localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string(),
+                        }.message(&localization))?
+                        .write(&settings))));
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
@@ -1194,11 +1197,6 @@ fn write_file(file: &FileHandle, bytes: &[u8]) -> Result<(), String> {
         Some(path) => layer_core::package::session_store::atomic_replace(path, bytes),
         None => file.write().and_then(|mut output| output.write_all(bytes)).map_err(|e| e.to_string()),
     }
-}
-
-pub(super) fn write_settings(path: &Path, settings: &layer_ui::Settings) -> Result<(), String> {
-    serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())
-        .and_then(|bytes| layer_core::package::session_store::atomic_replace(path, &bytes))
 }
 
 fn native_location(file: &FileHandle, localization: &Localizer) -> Result<DocumentLocation, String> {

@@ -39,7 +39,7 @@ use layer_ui::{
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
     TouchPolicy, UiAction, UiChange, UiInput, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
 };
-use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
+use layer_workspace::{HostStore, Owner as WorkspaceOwner, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::ControlFlow;
 #[cfg(test)]
@@ -414,7 +414,7 @@ struct OwnerExit {
 }
 
 fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime::services::PlatformServices) -> (Option<String>, Arc<Localizer>) {
-    let saved = services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
+    let saved = services.settings_store().ok().flatten().and_then(|store| store.read());
     let languages = platform.system_settings().current().languages.clone();
     let preferred: Vec<&str> = languages.iter().map(String::as_str).collect();
     (saved.clone(), layer_ui::launch_localization(saved.as_deref().unwrap_or_default(), &preferred))
@@ -583,7 +583,7 @@ struct OwnerRuntime {
     pending_system_status: Option<layer_ui_kit::components::header::SystemStatus>,
     pending_window_control_order: Option<ctk::WindowControlOrder>,
     session: UiSession<RenderWorker>,
-    workspaces: Option<WorkspaceController<StoreWorker>>,
+    workspaces: Option<WorkspaceController<HostStore>>,
     workspace_wake_pending: Arc<AtomicBool>,
     close_state: WindowCloseState,
     window_close_queued: bool,
@@ -2821,8 +2821,7 @@ impl OwnerRuntime {
         let workspace_wake_pending = Arc::new(AtomicBool::new(false));
         let workspaces = init
             .services
-            .workspaces_dir()
-            .and_then(|directory| StoreWorker::shared(&directory).ok())
+            .workspace_store()
             .map(|store| {
                 let pending = workspace_wake_pending.clone();
                 let wake_tx = owner_tx.clone();
@@ -4390,7 +4389,7 @@ mod tests {
             localization.clone(),
         )
         .unwrap();
-        let store = StoreWorker::shared(&dir).unwrap();
+        let store = HostStore::shared(&dir).unwrap();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mut controller = WorkspaceController::new_owned_localized(
             store,
@@ -5121,7 +5120,8 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, include_bytes!("../../layer-ui/tests/compat/1.0.15/settings-complete.json")).unwrap();
         let localization = Localizer::shared(UiLanguage::English);
-        let released = layer_host::storage::read_saved_settings(&path).unwrap();
+        let store = layer_host::SettingsStore::file(path.clone());
+        let released = store.read().unwrap();
         let mut session = UiSession::from_project_localized(DummyRenderer, layer_ui::new_drawing(64, 64, &localization).unwrap(),
             None, [800, 600], Platform::Gtk, localization.clone()).unwrap();
         session.dispatch(UiAction::RestoreSettings { settings: Box::new(Settings::restore_localized(&released, &localization)) }).unwrap();
@@ -5133,8 +5133,8 @@ mod tests {
         let saved = session.state().requests.iter().rev().find_map(|request| match &request.kind {
             HostRequestKind::SaveSettings { settings } => Some(settings.clone()), _ => None,
         }).expect("a preference edit asks the host to save settings");
-        requests::write_settings(&path, &saved).unwrap();
-        let written = layer_host::storage::read_saved_settings(&path).unwrap();
+        store.write(&saved).unwrap();
+        let written = store.read().unwrap();
         assert_eq!(Settings::restore_localized(&written, &localization), *saved);
         assert_ne!(*saved, Settings::restore_localized(&released, &localization));
         let keys = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap().as_object().unwrap().keys().cloned().collect::<std::collections::BTreeSet<_>>();

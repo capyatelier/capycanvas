@@ -81,14 +81,6 @@ impl StorageRoots {
     pub fn file_dialogs(&self) -> PathBuf {
         self.state.join("file-dialogs")
     }
-    pub fn remembered_folder(&self, folder: layer_ui::ChooserFolder) -> Option<PathBuf> {
-        let bytes = layer_core::package::session_store::read_bounded(&self.file_dialogs().join(folder.key()), REMEMBERED_FOLDER_BYTES).ok()?;
-        folder_from_uri(std::str::from_utf8(&bytes).ok()?).filter(|path| path.is_dir())
-    }
-    pub fn remember_folder(&self, folder: layer_ui::ChooserFolder, chosen: &Path) -> Result<(), String> {
-        let Some(parent) = chosen.parent().filter(|parent| parent.is_absolute()) else { return Ok(()) };
-        layer_core::package::session_store::atomic_replace(&self.file_dialogs().join(folder.key()), folder_uri(parent).as_bytes())
-    }
     /// The latest copied image other apps read; it outlives the process that copied it.
     pub fn clipboard(&self) -> PathBuf {
         self.cache.join("clipboard")
@@ -98,16 +90,42 @@ impl StorageRoots {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl StorageRoots {
+    pub fn remembered_folder(&self, folder: layer_ui::ChooserFolder) -> Option<PathBuf> {
+        let bytes = layer_core::package::session_store::read_bounded(&self.file_dialogs().join(folder.key()), REMEMBERED_FOLDER_BYTES).ok()?;
+        folder_from_uri(std::str::from_utf8(&bytes).ok()?).filter(|path| path.is_dir())
+    }
+    pub fn remember_folder(&self, folder: layer_ui::ChooserFolder, chosen: &Path) -> Result<(), String> {
+        let Some(parent) = chosen.parent().filter(|parent| parent.is_absolute()) else { return Ok(()) };
+        layer_core::package::session_store::atomic_replace(&self.file_dialogs().join(folder.key()), folder_uri(parent).as_bytes())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl StorageRoots {
+    pub fn remembered_folder(&self, _folder: layer_ui::ChooserFolder) -> Option<PathBuf> {
+        None
+    }
+    pub fn remember_folder(&self, _folder: layer_ui::ChooserFolder, _chosen: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 const REMEMBERED_FOLDER_BYTES: u64 = 16384;
+#[cfg(not(target_arch = "wasm32"))]
 const URI_PATH: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}');
 
+#[cfg(not(target_arch = "wasm32"))]
 fn folder_uri(folder: &Path) -> String {
     let text = folder.to_string_lossy().replace('\\', "/");
     let root = if text.starts_with('/') { "file://" } else { "file:///" };
     format!("{root}{}", percent_encoding::utf8_percent_encode(&text, URI_PATH))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn folder_from_uri(uri: &str) -> Option<PathBuf> {
     let rest = uri.trim().strip_prefix("file://")?;
     let path = percent_encoding::percent_decode_str(rest.strip_prefix("localhost").unwrap_or(rest)).decode_utf8().ok()?;
@@ -115,6 +133,7 @@ fn folder_from_uri(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path)).filter(|path| path.is_absolute())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn read_saved_settings(path: &Path) -> Option<String> {
     let bytes = layer_core::package::session_store::read_bounded(path, layer_ui::Settings::MAX_FILE_BYTES as u64).ok()?;
     String::from_utf8(bytes).ok()

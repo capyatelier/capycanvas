@@ -19,6 +19,9 @@ web-time = "1.1.0"
 wgpu.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { version = "0.3", features = ["Storage", "Window"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 

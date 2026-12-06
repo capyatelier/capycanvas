@@ -337,6 +337,13 @@ struct HeadlessHostServices {
     workspaces_dir: Option<PathBuf>,
     storage_roots: Option<layer_ui_owner::StorageRoots>,
     downloads_dir: Option<PathBuf>,
+    settings_path: PathBuf,
+}
+
+impl Drop for HeadlessHostServices {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.settings_path);
+    }
 }
 
 impl HostServices for HeadlessHostServices {
@@ -350,8 +357,12 @@ impl HostServices for HeadlessHostServices {
         layer_linux_common::canvas::platform()
     }
 
-    fn workspaces_dir(&self) -> Option<PathBuf> {
-        self.workspaces_dir.clone()
+    fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
+        self.workspaces_dir.as_deref().and_then(|dir| layer_ui_owner::HostStore::shared(dir).ok())
+    }
+
+    fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
+        Ok(Some(layer_ui_owner::SettingsStore::file(self.settings_path.clone())))
     }
 
     fn storage_roots(&self) -> Result<Option<layer_ui_owner::StorageRoots>, String> {
@@ -541,6 +552,7 @@ impl HeadlessApp {
             workspaces_dir: config.workspaces_dir,
             storage_roots: config.storage_roots,
             downloads_dir: config.downloads_dir,
+            settings_path: std::env::temp_dir().join(format!("capy-headless-settings-{}.json", layer_core::PortableId::random())),
         });
         let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
         let platform_services = platform.services();

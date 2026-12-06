@@ -44,6 +44,14 @@ pub use sqlite::{Clock, SqliteStore};
 mod worker;
 #[cfg(feature = "native")]
 pub use worker::{StoreReply, StoreWorker, validate_database_export_destination};
+#[cfg(feature = "native")]
+pub type HostStore = StoreWorker;
+#[cfg(target_arch = "wasm32")]
+mod browser_transport;
+#[cfg(target_arch = "wasm32")]
+pub use browser_transport::{BrowserStore, workspace_database};
+#[cfg(target_arch = "wasm32")]
+pub type HostStore = BrowserStore;
 
 #[cfg(all(test, feature = "native"))]
 mod compat_tests;

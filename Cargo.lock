@@ -2250,6 +2250,7 @@ dependencies = [
  "pollster",
  "serde",
  "serde_json",
+ "web-sys",
  "web-time",
  "wgpu",
 ]
@@ -2606,6 +2607,7 @@ name = "layer-workspace"
 version = "1.1.0"
 dependencies = [
  "async-channel",
+ "js-sys",
  "layer-core",
  "layer-host",
  "layer-render",
@@ -2614,9 +2616,13 @@ dependencies = [
  "pollster",
  "rusqlite",
  "serde",
+ "serde-wasm-bindgen",
  "serde_json",
  "sha2 0.11.0",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

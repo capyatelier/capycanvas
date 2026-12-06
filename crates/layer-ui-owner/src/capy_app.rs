@@ -284,10 +284,13 @@ pub trait HostServices: Send + Sync + 'static {
         layer_ui::Platform::Gtk
     }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
-    fn workspaces_dir(&self) -> Option<PathBuf>;
+    fn workspace_store(&self) -> Option<layer_workspace::HostStore>;
     fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
+        Ok(None)
+    }
+    fn settings_store(&self) -> Result<Option<layer_host::SettingsStore>, String> {
         Ok(None)
     }
     fn wants_launch_probe(&self) -> bool {

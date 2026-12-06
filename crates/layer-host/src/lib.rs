@@ -31,8 +31,9 @@ pub mod profiles;
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]
 pub mod scene;
+pub mod saved_settings;
+pub use saved_settings::SettingsStore;
 pub mod session_stores;
-#[cfg(not(target_arch="wasm32"))]
 pub mod storage;
 #[cfg(not(target_arch="wasm32"))]
 pub mod tasks;
@@ -49,7 +50,6 @@ use layer_render::CanvasRenderer;
 #[cfg(not(target_arch="wasm32"))]
 use layer_ui::{ContactPhase, PointerButton, PointerKind, UiAction, UiInput, UiSession};
 pub use gpu::{DeviceWatch, GpuContext, RendererOptions, UiColor, admit_adapter, request_device, unsupported_adapter};
-#[cfg(not(target_arch="wasm32"))]
 pub use storage::StorageRoots;
 #[cfg(not(target_arch="wasm32"))]
 pub use frame_rate::CanvasFrameRate;

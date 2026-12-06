@@ -16,6 +16,8 @@ pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;
 pub use layer_host::{StorageRoots, photo_reader::Decoder as PhotoDecoder};
+pub use layer_host::SettingsStore;
+pub use layer_workspace::HostStore;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,

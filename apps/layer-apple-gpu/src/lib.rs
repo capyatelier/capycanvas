@@ -54,14 +54,17 @@ mod host {
             canvas::platform()
         }
 
-        fn workspaces_dir(&self) -> Option<PathBuf> {
-            storage().ok().map(StorageRoots::workspaces)
+        fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
+            storage().ok().and_then(|roots| layer_ui_owner::HostStore::shared(&roots.workspaces()).ok())
         }
 
         fn storage_roots(&self) -> Result<Option<StorageRoots>, String> {
             storage().map(|roots| Some(roots.clone()))
         }
 
+        fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
+            storage().map(|roots| Some(layer_ui_owner::SettingsStore::file(roots.settings())))
+        }
     }
 
     #[cfg(target_os = "ios")]

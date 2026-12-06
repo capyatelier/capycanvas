@@ -91,8 +91,12 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::storage::installation_roots().map(Option::<&_>::cloned)
     }
 
-    fn workspaces_dir(&self) -> Option<PathBuf> {
-        layer_linux_common::storage::workspaces().map(Path::to_path_buf)
+    fn settings_store(&self) -> Result<Option<layer_ui_owner::SettingsStore>, String> {
+        layer_linux_common::storage::installation_roots().map(|roots| roots.map(|r| layer_ui_owner::SettingsStore::file(r.settings())))
+    }
+
+    fn workspace_store(&self) -> Option<layer_ui_owner::HostStore> {
+        layer_linux_common::storage::workspaces().and_then(|dir| layer_ui_owner::HostStore::shared(dir).ok())
     }
 
     fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
