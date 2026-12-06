@@ -2,6 +2,7 @@ pub mod brush_slider;
 pub mod bubble;
 pub mod charts;
 pub mod controls;
+pub mod curve;
 pub mod dock;
 pub mod form;
 pub mod header;

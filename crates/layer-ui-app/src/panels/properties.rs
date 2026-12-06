@@ -7,11 +7,11 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
-    ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction,
+    ContactPhase, ContextMenu, CurveEditorTarget, EffectAction,
     MessageId, Panel, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
 };
+use layer_ui_kit::components::curve::{CurveEditor, curve_contact};
 use layer_ui_kit::components::charts::{
-    CurvePlotSpec, paint_curve_plot,
     visit_property_controls, PropertyPanelLayout, PropertyControlRects, paint_property_toggle,
 };
 use layer_ui_kit::components::controls::{TextRole, ToolNumberStyle};
@@ -26,16 +26,15 @@ use crate::panels::{
     menu_choice, paint_context_menu_button, bind_panel_button, PanelButtonOptions, PanelIcon, paint_panel_icon_button,
 };
 
-struct CurveDrag { layer_id: u64, key: String, epoch: u64, rect: Rect }
+struct CurveDrag { layer_id: u64, key: String, epoch: u64, inset: f32, rect: Rect }
 
 impl CurveDrag {
-    fn contact_msg(&self, phase: ContactPhase, point: [f32; 2]) -> AppIntent {
+    fn contact_msg(&self, phase: ContactPhase, pos: [f32; 2]) -> AppIntent {
         AppIntent::from(UiAction::CurveEditor {
             target: CurveEditorTarget::Effect { layer: self.layer_id, key: self.key.clone() },
-            action: CurveEditorAction::Contact { epoch: self.epoch, phase, point, extent: [self.rect.width.max(1.0), self.rect.height.max(1.0)] },
+            action: curve_contact(self.rect, self.inset, self.epoch, phase, pos),
         })
     }
-    fn local(&self, pos: [f32; 2]) -> [f32; 2] { [pos[0] - self.rect.x, pos[1] - self.rect.y] }
 }
 
 pub struct PropertiesPanel {
@@ -55,16 +54,16 @@ impl PropertiesPanel {
     fn curve_pointer(curve_drag: &mut Option<CurveDrag>, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
-                let Some(PanelPart::CurvePlot { layer_id, key, epoch, .. }) = part else { return None };
-                let d = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, rect };
-                let msg = d.contact_msg(ContactPhase::Down, d.local(event.pos));
+                let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }) = part else { return None };
+                let d = CurveDrag { layer_id: *layer_id, key: key.clone(), epoch: *epoch, inset: *inset, rect };
+                let msg = d.contact_msg(ContactPhase::Down, event.pos);
                 *curve_drag = Some(d);
                 Some(Update::intent(msg).with_capture())
             }
-            PointerPhase::Move => curve_drag.as_ref().map(|d| Update::intent(d.contact_msg(ContactPhase::Move, d.local(event.pos)))),
+            PointerPhase::Move => curve_drag.as_ref().map(|d| Update::intent(d.contact_msg(ContactPhase::Move, event.pos))),
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => curve_drag.take().map(|d| {
                 let ph = if event.phase == PointerPhase::Up { ContactPhase::Up } else { ContactPhase::Cancel };
-                Update::intent(d.contact_msg(ph, d.local(event.pos))).with_release()
+                Update::intent(d.contact_msg(ph, event.pos)).with_release()
             }),
         }
     }
@@ -173,16 +172,13 @@ impl PanelModule for PropertiesPanel {
                     }
                     PropertyKind::Curve => {
                         let plot_r = rects.primary;
-                        let pts: &[[f32; 2]] = match &control.value { EffectValue::Curve(p) => p.as_slice(), _ => &[] };
-                        paint_curve_plot(&mut ctx.paint, ctx.theme, &CurvePlotSpec {
-                            rect: plot_r, points: pts, plot: control.plot.as_slice(),
-                            selected: control.curve.as_ref().and_then(|c| c.selected),
-                            control_polygon: control.curve.as_ref().is_some_and(|c| c.control_polygon),
-                            curve_white: props.curve_white, disabled: !row_enabled,
-                        });
+                        if let Some(view) = control.curve_editor() {
+                            CurveEditor { view: &view, white: props.curve_white, disabled: !row_enabled }.paint(&mut ctx.paint, ctx.theme, plot_r);
+                        }
                         ctx.record(ElementKind::CustomDrawing, plot_r, None);
                         if row_enabled {
-                            let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(), epoch: control.curve.as_ref().map_or(0, |c| c.epoch) };
+                            let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(),
+                                epoch: control.curve.as_ref().map_or(0, |c| c.epoch), inset: control.curve.as_ref().map_or(0.0, |c| c.inset) };
                             if let Some(wr) = ctx.push_part_cursor(plot_r, CursorIcon::Default, part) {
                                 ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
                                 curve_seq += 1;
@@ -214,12 +210,13 @@ impl PanelModule for PropertiesPanel {
 mod tests {
     use ctk::{MouseButton, PointerEvent, PointerPhase, ScrollAreaKey, UpdateOp};
     use super::*;
+    use layer_ui::CurveEditorAction;
 
     #[test]
     fn pointer_leave_cancels_active_curve_drag_instead_of_wedging() {
         let mut panel = PropertiesPanel::new(ScrollAreaKey(3), None);
         let plot_r = Rect::new(10.0, 20.0, 120.0, 124.0);
-        let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4 };
+        let part = PanelPart::CurvePlot { layer_id: 9, key: "rgb".into(), label: "RGB".into(), epoch: 4, inset: 0.0 };
         let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [40.0, 60.0], [400.0, 400.0], 0);
         let u1 = PropertiesPanel::curve_pointer(&mut panel.curve_drag, &down, Some(&part), plot_r).expect("down captured");
         assert!(panel.has_extra_interaction() && u1.ops.iter().any(|op| matches!(op, UpdateOp::Intent(_))));

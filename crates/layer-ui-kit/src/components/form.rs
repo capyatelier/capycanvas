@@ -16,6 +16,7 @@ use super::controls::ToolNumberStyle;
 use super::number_row::{NumberRow, NumberRowLayout, NumberRowMode, resolve_slider_fill_and_text};
 
 use crate::theme::CapyCheckbox;
+use crate::components::curve::CurveEditor;
 use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyClass, CapyMenuButton, CapySegmented, CapyTheme};
 
@@ -117,6 +118,7 @@ pub enum FormBlock<'a, I> {
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
     Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str> },
     Picker { id: I, stage: ColorStage<'a> },
+    Curve { id: I, curve: CurveEditor<'a>, square: bool, readouts: Option<[FormField<'a, I>; 2]>, reset: &'a str },
 }
 
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
@@ -242,6 +244,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y() + m.gap,
             FormBlock::Swatches { chips, add, .. } => (chips.len() + usize::from(add.is_some())).div_ceil(m.chip_columns(width)) as f32 * (m.control + m.gap),
             FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
+            FormBlock::Curve { curve, square, readouts, .. } => curve.height(width, *square) + m.gap + m.control + m.gap
+                + if readouts.is_some() { m.control + m.gap } else { 0.0 },
         }
     }
 
@@ -392,6 +396,34 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, true, MountedFocus::Button,
                             |r| labeled_node(Role::Button, "", *label, Some(r)));
                         Button::new(CapyButton::Standard, cell).icon("list-add-symbolic").state(state).paint(ctx, theme);
+                    }
+                }
+                FormBlock::Curve { id, curve, square, readouts, reset } => {
+                    let height = curve.height(area.width, *square);
+                    let width = if *square { height } else { area.width };
+                    let plot = Rect::new(area.x + (area.width - width) * 0.5, area.y, width, height);
+                    curve.paint(ctx, theme, plot);
+                    bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Surface }, plot, !curve.disabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Canvas, "", &curve.view.controls.help, Some(r)));
+                    let axis = &curve.view.controls.axes[0];
+                    let row = Rect::new(plot.x, plot.max_y() + m.gap, plot.width, m.control);
+                    let reset_width = if curve.view.modified { m.control + m.gap } else { 0.0 };
+                    let text = Rect::new(row.x, row.y + (row.height - m.detail.line_height) * 0.5, row.width - reset_width, m.detail.line_height);
+                    for (label, align) in [(&axis.minimum, TextAlign::Start), (&axis.label, TextAlign::Center), (&axis.maximum, TextAlign::End)] {
+                        ctx.declare(text).text(label.as_str(), m.detail, m.muted, align).max_lines(Some(1)).finish();
+                    }
+                    if curve.view.modified {
+                        let button = Rect::new(row.max_x() - m.control, row.y, m.control, m.control);
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, button, !curve.disabled, MountedFocus::Button,
+                            |r| labeled_node(Role::Button, "", *reset, Some(r)));
+                        Button::new(CapyButton::Standard, button).icon("layer-reset-symbolic").state(state).paint(ctx, theme);
+                    }
+                    if let Some(fields) = readouts {
+                        let width = (row.width - m.gap) * 0.5;
+                        for (index, field) in fields.iter().enumerate() {
+                            let input = Rect::new(row.x + index as f32 * (width + m.gap), row.max_y() + m.gap, width, m.control);
+                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name }, field.name, input, !curve.disabled);
+                        }
                     }
                 }
                 FormBlock::Picker { id, stage } => {
