@@ -1,8 +1,12 @@
+use std::hash::Hash;
 use std::ops::Range;
 
-use ctk_scene::Rect;
+use ctk_scene::{ClipId, Radii, Rect, TransformId};
 
 use super::Size;
+use crate::paint::PaintCtx;
+use crate::style::ListMotion;
+use crate::tree::{StableTransformPool, hash_key};
 
 const VIRTUAL_OVERSCAN_ROWS: usize = 3;
 pub const MAX_POOLED_VISIBLE_ROWS: usize = 41;
@@ -68,4 +72,54 @@ impl VirtualList {
     }
 
     pub fn height(&self) -> f32 { self.total as f32 * self.stride }
+
+    pub fn animate<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, list: impl Hash, motion: ListMotion) -> ListRows {
+        let key = hash_key(("list-rows", list));
+        let total = self.total as f32;
+        let shown = ctx.transition_value((key, "len"), total, Some(motion.shift));
+        ListRows { key, motion: (shown != total).then_some(motion) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListRows { key: u64, motion: Option<ListMotion> }
+
+impl ListRows {
+    pub fn row<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, row: impl Hash, rect: Rect) -> ListRow {
+        let key = hash_key((self.key, row));
+        let (shift, fade) = (self.motion.map(|m| m.shift), self.motion.map(|m| m.fade));
+        let mut entering = |part: &str, transition| match transition {
+            Some(_) => ctx.enter_value((key, part), 0.0, 1.0, transition),
+            None => ctx.transition_value((key, part), 1.0, None),
+        };
+        let (reveal, opacity) = (entering("reveal", shift), entering("opacity", fade));
+        let offset = ctx.transition_value((key, "y"), rect.y, shift) - rect.y;
+        ListRow { rect, offset, reveal, opacity }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListRow { rect: Rect, offset: f32, reveal: f32, opacity: f32 }
+
+impl ListRow {
+    pub fn begin<T, O, K: Eq + Hash>(&self, ctx: &mut PaintCtx<'_, T, O>, pool: &StableTransformPool<K>, key: K) -> ListRowScope {
+        let (transform, clip) = (ctx.transform, ctx.clip);
+        if self.offset != 0.0 {
+            ctx.transform = ctx.alloc_transform(pool, key, [0.0, self.offset], [1.0, 1.0]);
+        }
+        if self.reveal < 1.0 {
+            ctx.clip = Some(ctx.push_clip(clip, Rect { height: self.rect.height * self.reveal, ..self.rect }, Radii::ZERO, ctx.transform));
+        }
+        ListRowScope { transform, clip, start: ctx.command_count(), opacity: self.opacity }
+    }
+}
+
+#[must_use]
+pub struct ListRowScope { transform: TransformId, clip: Option<ClipId>, start: usize, opacity: f32 }
+
+impl ListRowScope {
+    pub fn end<T, O>(self, ctx: &mut PaintCtx<'_, T, O>) {
+        (ctx.transform, ctx.clip) = (self.transform, self.clip);
+        ctx.multiply_alpha_since(self.start, self.opacity);
+    }
 }

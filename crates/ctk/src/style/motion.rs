@@ -163,7 +163,7 @@ pub(crate) trait TransitionResolver {
         transition: Option<Transition>,
         now_ns: u64,
     ) -> Color;
-    fn resolve_value(&self, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
+    fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
 }
 
 #[derive(Clone, Debug)]
@@ -254,9 +254,9 @@ impl<O: Clone> ControlTransitions<O> {
         active
     }
 
-    pub fn resolve_value_for(&mut self, owner: &O, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
+    pub fn resolve_value_for(&mut self, owner: &O, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
         self.key_owners.insert(key, owner.clone());
-        let Some(previous) = self.value_targets.insert(key, target) else { return target };
+        let Some(previous) = self.value_targets.insert(key, target).or(initial) else { return target };
         if previous != target {
             let (from, velocity) = self.values.get(&key).and_then(|motion| motion.state(now_ns)).unwrap_or((previous, 0.0));
             match transition.filter(|_| !self.reduced_motion) {
@@ -332,10 +332,10 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         this.resolve_for(&owner, key, interactive_bits, target, transition, now_ns)
     }
 
-    fn resolve_value(&self, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
+    fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
-        this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), target, transition, now_ns)
+        this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), initial, target, transition, now_ns)
     }
 }
 
@@ -437,21 +437,21 @@ mod tests {
     fn value_transitions_cut_without_a_transition_and_retarget_from_the_current_sample() {
         let mut trs = ControlTransitions::<u32>::new();
         let tr = Transition::new(AnimProp::Translation, Curve::FAST_OUT_SLOW_IN, Duration::from_millis(100));
-        assert_eq!(trs.resolve_value_for(&3, 5, 0.0, Some(tr), 0), 0.0);
-        assert_eq!(trs.resolve_value_for(&3, 5, 40.0, None, 10), 40.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, None, 0.0, Some(tr), 0), 0.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, None, 40.0, None, 10), 40.0);
         assert!(!trs.has_active());
-        assert_eq!(trs.resolve_value_for(&3, 5, 100.0, Some(tr), 20), 40.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, None, 100.0, Some(tr), 20), 40.0);
         let mut bumped = Vec::new();
         assert!(trs.step(70_000_020, |&o| bumped.push(o)));
         assert_eq!(bumped, [3]);
-        let mid = trs.resolve_value_for(&3, 5, 100.0, Some(tr), 70_000_020);
+        let mid = trs.resolve_value_for(&3, 5, None, 100.0, Some(tr), 70_000_020);
         assert!(mid > 40.0 + 60.0 * Curve::FAST_OUT_SLOW_IN.sample(0.69) && mid < 100.0, "{mid}");
-        let back = trs.resolve_value_for(&3, 5, 0.0, Some(tr), 70_000_020);
+        let back = trs.resolve_value_for(&3, 5, None, 0.0, Some(tr), 70_000_020);
         assert_eq!(back, mid);
         assert!(!trs.step(170_000_020, |_| {}));
-        assert_eq!(trs.resolve_value_for(&3, 5, 0.0, Some(tr), 170_000_020), 0.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, None, 0.0, Some(tr), 170_000_020), 0.0);
         trs.set_reduced_motion(true);
-        assert_eq!(trs.resolve_value_for(&3, 5, 1.0, Some(tr), 180_000_000), 1.0);
+        assert_eq!(trs.resolve_value_for(&3, 5, None, 1.0, Some(tr), 180_000_000), 1.0);
         assert!(!trs.has_active());
         assert!((Curve::EASE_OUT_QUAD.sample(0.5) - 0.7713).abs() < 1e-3);
         trs.set_reduced_motion(false);

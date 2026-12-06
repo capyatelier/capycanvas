@@ -295,9 +295,17 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn transition_value(&mut self, key: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
+        self.resolve_value(key, None, target, transition)
+    }
+
+    pub fn enter_value(&mut self, key: impl Hash, from: f32, target: f32, transition: Option<Transition>) -> f32 {
+        self.resolve_value(key, Some(from), target, transition)
+    }
+
+    fn resolve_value(&mut self, key: impl Hash, initial: Option<f32>, target: f32, transition: Option<Transition>) -> f32 {
         let Some(transitions) = self.transitions else { return target };
         self.out.mark_used_interaction();
-        transitions.resolve_value(hash_key(("value", key)), target, transition, self.now_ns)
+        transitions.resolve_value(hash_key(("value", key)), initial, target, transition, self.now_ns)
     }
 
     pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }
@@ -342,6 +350,13 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     ) -> TransformId {
         let offset = slider_thumb_offset(track, vertical, fill);
         self.alloc_transform(pool, key, offset, [1.0, 1.0])
+    }
+
+    pub(crate) fn command_count(&self) -> usize { self.out.list.commands.len() }
+
+    pub(crate) fn multiply_alpha_since(&mut self, start: usize, factor: f32) {
+        if factor >= 1.0 { return; }
+        for cmd in &mut self.out.list.commands[start..] { cmd.multiply_alpha(factor); }
     }
 
     fn paint_position(&self) -> PaintPosition {

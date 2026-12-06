@@ -255,6 +255,10 @@ impl GradientStops {
     pub fn as_slice(&self) -> &[GradientStop] { &self.stops[..usize::from(self.len)] }
     pub const fn len(&self) -> usize { self.len as usize }
     pub const fn is_empty(&self) -> bool { self.len == 0 }
+
+    fn multiply_alpha(&mut self, factor: f32) {
+        for stop in &mut self.stops[..usize::from(self.len)] { stop.color[3] *= factor; }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -268,6 +272,13 @@ impl FillStyle {
     pub const fn linear(start: [f32; 2], end: [f32; 2], stops: GradientStops) -> Self { Self::Linear { start, end, stops } }
     pub const fn radial(center: [f32; 2], radius: f32, stops: GradientStops) -> Self { Self::Radial { center, radius, stops } }
     pub const fn checker(tile_size: f32, color_a: [f32; 4], color_b: [f32; 4]) -> Self { Self::Checker { tile_size, color_a, color_b } }
+
+    fn multiply_alpha(&mut self, factor: f32) {
+        match self {
+            Self::Linear { stops, .. } | Self::Radial { stops, .. } => stops.multiply_alpha(factor),
+            Self::Checker { color_a, color_b, .. } => { color_a[3] *= factor; color_b[3] *= factor; }
+        }
+    }
 
     pub fn linear_angle(angle_rad: f32, stops: GradientStops) -> Self {
         let (dx, dy) = (angle_rad.cos(), angle_rad.sin());
@@ -628,6 +639,23 @@ macro_rules! command_properties {
 }
 
 impl DrawCmd {
+    pub fn multiply_alpha(&mut self, factor: f32) {
+        match self {
+            Self::QuadSdf { fill, border_color, .. } | Self::Popover { fill, border_color, .. }
+            | Self::ConcaveFillet { fill, border_color, .. } => { fill[3] *= factor; border_color[3] *= factor; }
+            Self::GlassPanel { tint, border_color, .. } => { tint[3] *= factor; border_color[3] *= factor; }
+            Self::ShadowSdf { color, .. } | Self::StrokeQuad { color, .. } | Self::RingArc { color, .. }
+            | Self::StepArea { color, .. } | Self::GlyphRun { color, .. } => color[3] *= factor,
+            Self::GlassPath { tint, .. } | Self::GlassArc { tint, .. } | Self::Image { tint, .. } | Self::Icon { tint, .. } => tint[3] *= factor,
+            Self::FillQuad(quad) => { quad.fill.multiply_alpha(factor); quad.border_color[3] *= factor; }
+            Self::TextRun(run) => run.color[3] *= factor,
+            Self::Polyline { vertices, .. } => {
+                *vertices = vertices.iter().map(|v| PolylineVertex { color: [v.color[0], v.color[1], v.color[2], v.color[3] * factor], ..*v }).collect();
+            }
+            Self::Custom(_) => {}
+        }
+    }
+
     fn meta(&self) -> (TransformId, Option<ClipId>, EffectId) {
         let (transform, clip, effect) = command_properties!(self, &);
         (*transform, *clip, *effect)

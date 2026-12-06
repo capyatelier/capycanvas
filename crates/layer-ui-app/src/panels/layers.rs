@@ -34,6 +34,7 @@ use crate::panels::{
     handle_scrollbar_pointer, handle_slider_group_pointer, bind_context_menu, handle_menu_pointer, PanelButtonOptions,
 };
 use crate::popup::active_document_id_str;
+use crate::property_nodes::PropertyTarget;
 use crate::{
     SliderId, inventory::ElementKind,
     panel_ctx::PanelContentContext,
@@ -569,12 +570,17 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
         ctx.declare(None, list_node, || labeled_node(Role::List, "layer-list", snapshot.settings.localization.text(MessageId::WORKSPACE_PANEL_LAYERS).as_ref(), Some(list_vp)));
     }
     let mut rename_box = None;
+    let document = snapshot.document.document_file.epoch;
+    let motion = list.animate(&mut ctx.paint, ("layers", document), m.motion.list());
     ctx.with_scroll(list_vp, list.height(), |ctx, scope| {
         let rows = list.rows(-scope.offset_y, list_vp.height);
         paint_layer_connections_mode(&mut ctx.paint, ctx.theme, list_vp, layers, &snapshot.document.layer_tools.connections,
             rows.start.min(layers.len())..rows.end.min(layers.len()), compact);
         for idx in rows {
             let row_r = list.row(list_vp.width, idx).translate(list_vp.x, list_vp.y);
+            let row_key = layers.get(idx).map(|layer| layer.id);
+            let row_scope = motion.row(&mut ctx.paint, row_key, row_r)
+                .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key((document, row_key))));
             if idx == layers.len() {
                 if let Some(ap) = add_paper {
                     let key = hash_key((11u8, 0u64));
@@ -586,10 +592,10 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                         ctx.push_action_hit(row_r, key, UiAction::Effect { action: ap.action.clone() });
                     }
                 }
+                row_scope.end(&mut ctx.paint);
                 continue;
             }
             let layer = &layers[idx];
-            let document = snapshot.document.document_file.epoch;
             let swipe = LayerSwipePolicy::for_layer(layer, row_r.width);
             let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), swipe_motion(ctx.theme)));
             let tray = SwipeTray::new(row_r, swipe.reveal_width(), offset, layer.swipe_actions.len());
@@ -616,6 +622,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             if let Some(hint) = state.drop_hint && hint.target == layer.id {
                 paint_layer_drop_hint(&mut ctx.paint, ctx.theme, row_r, thumb_r, hint.position);
             }
+            row_scope.end(&mut ctx.paint);
         }
     });
     if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers, opacity_anchor.is_none()); }

@@ -184,7 +184,17 @@ impl MotionTokens {
     pub const fn control_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.ease_out_quad, self.fast) }
 
     pub const fn toggle(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.fast) }
+
+    pub const fn list(self) -> ListMotion {
+        ListMotion {
+            shift: Transition::new(AnimProp::Translation, self.fast_out_slow_in, self.standard),
+            fade: Transition::new(AnimProp::Opacity, self.ease_out, self.fast),
+        }
+    }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListMotion { pub shift: Transition, pub fade: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupMotion {

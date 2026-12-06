@@ -10729,6 +10729,45 @@ fn mounted_control_hover_eases_on_the_fast_state_token_and_reduced_motion_is_ins
 }
 
 #[test]
+fn mounted_layer_insert_shifts_rows_and_reveals_the_new_row_while_hits_stay_put() {
+    let viewport = [1600., 1000.];
+    let shift = layer_ui_kit::CAPY_METRICS.motion.list().shift.duration.as_nanos() as u64;
+    for reduced in [false, true] {
+        let mut session = test_session();
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+        host.build_scene(viewport, 1., Some(true), 0);
+        let old = session.state().layers[0].clone();
+        let list = host.target_rect(TargetQuery::LayersList).unwrap();
+        let label = |built: &crate::host::BuiltScene, text: &str| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if &*run.text == text => Some(world_rect_of_cmd(&built.scene, run.rect, run.transform))
+                .filter(|rect| list.contains([rect.x, rect.y])).map(|rect| (rect.y, run.color[3])),
+            _ => None,
+        }).unwrap();
+        let before = label(&host.build_scene(viewport, 1., Some(true), 1_000_000), &old.label).0;
+        session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        let added = session.state().layers.iter().find(|layer| layer.id != old.id).unwrap().label.clone();
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 2_000_000);
+        let start = host.build_scene(viewport, 1., Some(true), 2_000_000);
+        let hit = host.target_rect(TargetQuery::LayerRow(old.id)).unwrap();
+        let mid = host.build_scene(viewport, 1., Some(true), 2_000_000 + shift / 2);
+        let end = host.build_scene(viewport, 1., Some(true), 2_000_000 + shift);
+        let (after, shown) = (label(&end, &old.label).0, label(&end, &added).1);
+        assert!(after > before && shown > 0. && !end.animating, "the rows settle within the standard token");
+        assert_eq!(host.target_rect(TargetQuery::LayerRow(old.id)), Some(hit), "hit regions take the new layout at once");
+        if reduced {
+            assert!(label(&start, &old.label).0 == after && label(&start, &added).1 == shown && !start.animating);
+        } else {
+            assert_eq!(label(&start, &old.label).0, before, "the shifted row starts where it was");
+            assert_eq!(label(&start, &added).1, 0., "the inserted row fades in from nothing");
+            let moving = label(&mid, &old.label).0;
+            assert!(moving > before && moving < after && mid.animating, "{before} < {moving} < {after}");
+        }
+    }
+}
+
+#[test]
 fn mounted_layer_drop_preview_only_paints_the_current_owner_receipt() {
     let viewport = [1600., 1000.];
     let mut session = test_session();

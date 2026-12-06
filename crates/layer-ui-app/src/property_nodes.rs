@@ -24,4 +24,5 @@ pub(crate) enum PropertyTarget {
     SliderMirror(MountId, SliderId),
     CameraSlider(crate::zoom::CameraField),
     FormSlider(u64),
+    ListRow(MountId, u64),
 }

@@ -18,6 +18,7 @@ use layer_ui_kit::components::controls::paint_panel_menu;
 use super::text_input::PanelTextInput;
 
 use crate::inventory::ElementKind;
+use crate::property_nodes::PropertyTarget;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
     AppIntent, PanelEvent, PanelEventCtx, PanelModule, PanelPart,
@@ -189,10 +190,13 @@ impl PalettesPanel {
                 layer_ui_kit::components::controls::TextRole::CaptionSecondary, ctk_scene::TextAlign::Center);
         }
         let rows = palette_choice_rows(choices.len(), &m);
+        let motion = rows.animate(&mut ctx.paint, ("palettes", self.search.text()), m.motion.list());
         ctx.with_scroll(list.viewport, rows.height(), |ctx, scope| {
             for index in rows.rows(-scope.offset_y, list.viewport.height) {
                 let choice = choices[index];
                 let row = rows.row(list.content.width, index).translate(list.content.x, list.content.y);
+                let row_scope = motion.row(&mut ctx.paint, choice.id, row)
+                    .begin(&mut ctx.paint, ctx.allocator, PropertyTarget::ListRow(ctx.panel_mount, hash_key(("palette", choice.id))));
                 let part = PanelPart::PaletteChoice(choice.id);
                 let node = ctx.button_node(&part.key()).unwrap();
                 let selected = choice.id == library.active;
@@ -203,6 +207,7 @@ impl PalettesPanel {
                 bind_button_target(ctx, row, part, node, &choice.name, PanelButtonOptions {
                     author_id: author.as_deref(), selected: Some(selected), context_menu: true, ..Default::default()
                 });
+                row_scope.end(&mut ctx.paint);
             }
         });
     }

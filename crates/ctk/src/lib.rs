@@ -65,7 +65,7 @@ pub use host::{
 };
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
-    Flex, Grid, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
+    Flex, Grid, ListRow, ListRowScope, ListRows, MAX_POOLED_VISIBLE_ROWS, Main, ScrollExtent, Size, Span, VirtualList, fit_strip,
     place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
@@ -100,7 +100,7 @@ pub use style::{
     ControlTransitions, DefaultButtonClass, DefaultClass, DefaultDialogClass,
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
-    GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
+    GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, ListMotion, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
     MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceTone,
