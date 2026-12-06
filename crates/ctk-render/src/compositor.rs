@@ -1733,8 +1733,10 @@ impl UiRenderer {
                 .clips
                 .resolved(cid, &tx.transforms)
                 .map(|(rect, radii)| {
-                    let moving = tx.clips.get(cid).is_some_and(|node| tx.transforms.is_moving(node.transform));
-                    let cr = if moving { rect.scale(scale) } else { snap_to_pixel_grid(rect.scale(scale)) };
+                    let cr = match tx.clips.get(cid) {
+                        Some(node) => device_pixels(&tx.transforms, node.transform, rect.scale(scale), scale),
+                        None => snap_to_pixel_grid(rect.scale(scale)),
+                    };
                     let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                     let is_int = is_int_rect(cr);
                     let safe_inner = hollow_interior_rect(cr, r, 0.0, false, 1.0, 1.0);
@@ -1889,7 +1891,7 @@ impl UiRenderer {
                 DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, transform, clip, effect } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0. { continue; }
-                    let pixels = |rect| tx.transforms.transform_rect(*transform, rect).scale(scale);
+                    let pixels = |rect| device_rect(&tx.transforms, *transform, rect, scale).scale(scale);
                     let body = pixels(outline.rect);
                     let bounds = pixels(outline.bounds());
                     let Some((clip_rect, clip_radii, px)) = self.prepare_item_clip(cmd_idx, *clip, bounds, bounds.expand(1.), target_extent, damage_cull) else { continue; };
@@ -1915,7 +1917,7 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px);
                 }
                 DrawCmd::StepArea { rect, heights, color, transform, clip, effect } => {
-                    let bounds = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let bounds = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
                     let clip = resolve_cached_clip(&self.resolved_clips, *clip, bounds);
                     let alpha = color[3] * tx.effects.effective_opacity(*effect);
                     if alpha <= 0. { continue; }
@@ -2071,10 +2073,10 @@ impl UiRenderer {
                 }
 
                 DrawCmd::GlassPath { rect, origin, path, tint, transform, clip, effect, .. } => {
-                    let world = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
                     let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
                         cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
-                    let origin = tx.transforms.transform_rect(*transform, Rect::new(origin[0], origin[1], 0., 0.)).scale(scale);
+                    let origin = device_rect(&tx.transforms, *transform, Rect::new(origin[0], origin[1], 0., 0.), scale).scale(scale);
                     let factors = tx.transforms.world_scale(*transform).map(|v| v * scale);
                     let crop = Rect::new(visible.x as f32, visible.y as f32, visible.width as f32, visible.height as f32);
                     let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
@@ -2369,7 +2371,7 @@ impl UiRenderer {
                         continue;
                     }
                     let (off, wscale) = (
-                        tx.transforms.world_offset(*transform),
+                        device_offset(&tx.transforms, *transform, scale),
                         tx.transforms.world_scale(*transform),
                     );
                     let (cx, cy) = (
@@ -2450,7 +2452,7 @@ impl UiRenderer {
                 DrawCmd::Polyline { vertices, closed, transform, clip, effect } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0.0 || vertices.is_empty() { continue; }
-                    let (off, wscale) = (tx.transforms.world_offset(*transform), tx.transforms.world_scale(*transform));
+                    let (off, wscale) = (device_offset(&tx.transforms, *transform, scale), tx.transforms.world_scale(*transform));
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let map_v = |v: ctk_scene::PolylineVertex| {
                         let p = [(v.pos[0] * wscale[0] + off[0]) * scale, (v.pos[1] * wscale[1] + off[1]) * scale];
@@ -2494,7 +2496,7 @@ impl UiRenderer {
                     if opacity <= 0.0 || run.text.is_empty() {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(run.transform, run.rect);
+                    let world = device_rect(&tx.transforms, run.transform, run.rect, scale);
                     let layout_px = world.scale(scale);
                     let run_px = run.rotation.bounds(layout_px);
                     let run_clip = resolve_cached_clip(&self.resolved_clips, run.clip, run_px);
@@ -2563,7 +2565,7 @@ impl UiRenderer {
                     if opacity <= 0.0 || glyphs.is_empty() {
                         continue;
                     }
-                    let offset = tx.transforms.world_offset(*transform);
+                    let offset = device_offset(&tx.transforms, *transform, scale);
                     let wscale = tx.transforms.world_scale(*transform);
                     let Some((clip_rect, clip_radii)) = resolve_cached_clip(
                         &self.resolved_clips,
@@ -2619,7 +2621,7 @@ impl UiRenderer {
                     if opacity <= 0.0 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let world = device_rect(&tx.transforms, *transform, *rect, scale);
                     let mut px_bounds = world.scale(scale);
                     let ink = rotation.bounds(px_bounds);
                     let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, ink);
@@ -2667,7 +2669,7 @@ impl UiRenderer {
                     if opacity <= 0.0 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
+                    let world = device_rect(&tx.transforms, *transform, *rect, scale);
                     let px_bounds = world.scale(scale);
                     let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
                     if matches!(resolved_clip, ResolvedClip::Culled) {
@@ -2702,7 +2704,7 @@ impl UiRenderer {
                     if opacity <= 0.0 || !self.custom_nodes.contains_key(&draw.node) {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(draw.transform, draw.rect);
+                    let world = device_rect(&tx.transforms, draw.transform, draw.rect, scale);
                     let px_bounds = world.scale(scale);
                     let resolved_clip =
                         resolve_cached_clip(&self.resolved_clips, draw.clip, px_bounds);
@@ -3083,9 +3085,40 @@ fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {
 
 const LINE_MAX_PX: f32 = 4.0;
 
+fn motion_shift(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> Option<[f32; 2]> {
+    if !transforms.is_moving(id) {
+        return Some([0.0; 2]);
+    }
+    let mut root = id;
+    for _ in 0..transforms.len() {
+        match transforms.get(root).and_then(|node| node.parent).filter(|&parent| parent != root && transforms.is_moving(parent)) {
+            Some(parent) => root = parent,
+            None => break,
+        }
+    }
+    (transforms.world_scale(root) == [1.0, 1.0]).then(|| transforms.world_offset(root).map(|v| (v * scale).round() - v * scale))
+}
+
+fn device_offset(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> [f32; 2] {
+    let [dx, dy] = motion_shift(transforms, id, scale).unwrap_or_default();
+    let [x, y] = transforms.world_offset(id);
+    [x + dx / scale, y + dy / scale]
+}
+
+fn device_rect(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, rect: Rect, scale: f32) -> Rect {
+    let [dx, dy] = motion_shift(transforms, id, scale).unwrap_or_default();
+    transforms.transform_rect(id, rect).translate(dx / scale, dy / scale)
+}
+
+fn device_pixels(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, pixels: Rect, scale: f32) -> Rect {
+    match motion_shift(transforms, id, scale) {
+        Some([dx, dy]) => snap_to_pixel_grid(pixels.translate(dx, dy)),
+        None => pixels,
+    }
+}
+
 fn surface_pixels(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, rect: Rect, scale: f32) -> Rect {
-    let pixels = transforms.transform_rect(id, rect).scale(scale);
-    if transforms.is_moving(id) { pixels } else { snap_to_pixel_grid(pixels) }
+    device_pixels(transforms, id, transforms.transform_rect(id, rect).scale(scale), scale)
 }
 
 fn snap_to_pixel_grid(r: Rect) -> Rect {
@@ -3641,5 +3674,37 @@ mod corner_mask_tests {
         assert!(!window_corners_intersect(clip, PixelRect::new(200, 200, 400, 300)));
         assert!(!window_corners_intersect(clip, PixelRect::new(200, 0, 400, 40)));
         assert!(!window_corners_intersect(clip, PixelRect::new(0, 200, 40, 400)));
+    }
+}
+
+#[cfg(test)]
+mod motion_snap_tests {
+    use super::*;
+
+    #[test]
+    fn l16_a_dragged_tab_and_body_keep_whole_device_pixels_with_no_uncovered_row_between_them() {
+        let (tab_rect, body_rect) = (Rect::new(0.0, 0.0, 96.0, 30.4), Rect::new(0.0, 0.0, 320.0, 200.0));
+        for scale in [1.0, 1.5, 1.7, 2.0] {
+            let place = |offset: [f32; 2], moving: bool| {
+                let mut transforms = ctk_scene::TransformTree::new();
+                let panel = transforms.push(None, offset, [1.0, 1.0]);
+                transforms.set_moving(panel, moving);
+                let tab = transforms.push(Some(panel), [12.25, 0.0], [1.0, 1.0]);
+                let body = transforms.push(Some(panel), [0.0, 30.4], [1.0, 1.0]);
+                transforms.resolve();
+                (surface_pixels(&transforms, tab, tab_rect, scale), surface_pixels(&transforms, body, body_rect, scale))
+            };
+            let (resting_tab, resting_body) = place([40.0, 60.0], false);
+            for offset in [[40.0, 60.0], [40.13, 60.37], [41.5, 59.5], [43.77, 64.81], [97.31, 10.49]] {
+                let (tab, body) = place(offset, true);
+                for edge in [tab.x, tab.y, tab.max_y(), body.y, body.max_y()] {
+                    assert_eq!(edge.fract(), 0.0, "a moving edge lands on a device row at {scale}x, offset {offset:?}: {tab:?} {body:?}");
+                }
+                assert_eq!(tab.max_y(), body.y, "no row between tab and body at {scale}x, offset {offset:?}");
+                assert_eq!((tab.width, tab.height, body.height), (resting_tab.width, resting_tab.height, resting_body.height),
+                    "a dragged surface keeps its resting device size at {scale}x, offset {offset:?}");
+                assert_eq!(tab.x - body.x, resting_tab.x - resting_body.x, "contents move by one device offset at {scale}x");
+            }
+        }
     }
 }

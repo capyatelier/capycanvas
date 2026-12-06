@@ -1357,14 +1357,14 @@ fn text_clips_and_reflows_inside_narrowing_panel_rect() {
 }
 
 #[test]
-fn surface_edges_meet_on_device_pixels_at_rest_and_keep_subpixel_motion() {
+fn surface_edges_meet_on_device_pixels_at_rest_and_in_motion() {
     let (device, queue) = headless_device();
     let extent = [128u32, 64u32];
     let (tex, view) = create_target(&device, extent);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let mut transforms = TransformTree::new();
-    let moving = transforms.push(Some(TransformId::ROOT), [20.0, 0.0], [1.0, 1.0]);
+    let moving = transforms.push(Some(TransformId::ROOT), [20.0, 0.3], [1.0, 1.0]);
     transforms.set_moving(moving, true);
     transforms.resolve();
     let glass = |rect, transform| DrawCmd::GlassPanel {
@@ -1391,8 +1391,9 @@ fn surface_edges_meet_on_device_pixels_at_rest_and_keep_subpixel_motion() {
     let rest = column(12);
     assert!(rest[..6].iter().all(|&a| a == 0) && rest[6..55].iter().all(|&a| a == 255) && rest[55..].iter().all(|&a| a == 0),
         "resting surfaces must cover whole device pixels with a shared edge at 22.88 px: {rest:?}");
-    let moving_edge = column(44)[22];
-    assert!((200..250).contains(&moving_edge), "a moving surface keeps its 0.88 px subpixel edge: {moving_edge}");
+    let moved = column(44);
+    assert!(moved[..6].iter().all(|&a| a == 0) && moved[6..23].iter().all(|&a| a == 255) && moved[23..].iter().all(|&a| a == 0),
+        "a moving surface moves by a whole device offset and keeps its resting rows: {moved:?}");
     let inked = |alphas: Vec<u8>| alphas.iter().filter(|&&a| a > 0).map(|&a| (a == 255).then_some(1)).collect::<Option<Vec<_>>>().map(|v| v.len());
     for k in 0..offsets.len() as u32 {
         let x0 = (40.0 + 9.0 * k as f32) * 1.6;

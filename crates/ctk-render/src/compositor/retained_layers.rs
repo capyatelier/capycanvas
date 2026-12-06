@@ -98,7 +98,7 @@ impl UiRenderer {
             if layer.start < covered {
                 continue;
             }
-            let [x, y] = tx.transforms.world_offset(layer.transform);
+            let [x, y] = super::device_offset(&tx.transforms, layer.transform, scale);
             let origin = [x * scale, y * scale];
             let state = self.retained_layers.entry(layer.id).or_default();
             let moved = state.origin.is_some_and(|previous| previous != origin);
