@@ -726,7 +726,7 @@ pub fn paint_header_tool_tile<T, O>(
     let base_fill = if spec.state.is_selected() {
         c.header_selection
     } else if spec.drawer_source.is_some() {
-        c.open_tile_glass
+        c.surface
     } else {
         Color::TRANSPARENT
     };
