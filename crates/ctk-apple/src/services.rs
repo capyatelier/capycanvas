@@ -176,7 +176,34 @@ mod apple {
             complete_on_worker(done, move || crate::pasteboard::write(&payload));
         }
 
+        fn open_uri(&self, uri: &str, done: Completion<()>) {
+            let uri = uri.to_owned();
+            dispatch2::DispatchQueue::main().exec_async(move || done(open_link(&uri)));
+        }
+
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+    }
+
+    fn open_link(uri: &str) -> Result<(), ServiceError> {
+        let url = NSURL::URLWithString(&NSString::from_str(uri)).ok_or_else(|| ServiceError::Failed(format!("{uri} is not a link")))?;
+        if open_url(&url) { Ok(()) } else { Err(ServiceError::Failed(format!("The system could not open {uri}"))) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_url(url: &NSURL) -> bool {
+        let Some(class) = AnyClass::get(c"NSWorkspace") else { return false };
+        let workspace: Retained<AnyObject> = unsafe { msg_send![class, sharedWorkspace] };
+        unsafe { msg_send![&*workspace, openURL: url] }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn open_url(url: &NSURL) -> bool {
+        let Some(class) = AnyClass::get(c"UIApplication") else { return false };
+        let application: Retained<AnyObject> = unsafe { msg_send![class, sharedApplication] };
+        let options = objc2_foundation::NSDictionary::<NSString, AnyObject>::new();
+        let completion: Option<&block2::Block<dyn Fn(objc2::runtime::Bool)>> = None;
+        let _: () = unsafe { msg_send![&*application, openURL: url, options: &*options, completionHandler: completion] };
+        true
     }
 
     pub(crate) fn content_types(extensions: &[&str]) -> Retained<NSArray<AnyObject>> {
