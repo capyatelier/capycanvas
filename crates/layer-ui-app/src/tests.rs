@@ -2630,7 +2630,7 @@ fn color_wheel_hdr_arc_and_navigator_interactions() {
             .display_list
             .commands
             .iter()
-            .any(|c| matches!(c, DrawCmd::PunchHole { .. }))
+            .any(|c| matches!(c, DrawCmd::Image { texture_id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID, .. }))
     );
     let nav = host.target_arr(TargetQuery::NavigatorOverview).expect("navigator:overview");
     let nav_center = [nav[0] + nav[2] * 0.5, nav[1] + nav[3] * 0.5];

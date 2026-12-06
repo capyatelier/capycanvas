@@ -132,6 +132,7 @@ pub enum OwnerMsg {
     SetFilterPreviewDemand(FilterPreviewDemand),
     DecodedFilterPreviews { revision: Option<u64>, rows: Vec<DecodedFilterPreview> },
     SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
+    SetNavigator(Option<layer_ui_kit::components::charts::NavigatorOverviewSpec>),
     WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },
     WorkspaceTick,
     SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),

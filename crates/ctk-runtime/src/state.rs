@@ -993,6 +993,8 @@ pub enum CompMsg {
     CanvasReady,
     Lifecycle(Lifecycle),
     SetBackdropSource(Arc<dyn BackdropSource>),
+    SetHostTextures(Arc<dyn crate::platform::HostTextureSource>),
+    HostTexturesChanged,
     PopupScene {
         slot: PopupSlot,
         generation: u64,

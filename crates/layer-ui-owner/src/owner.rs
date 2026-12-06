@@ -4,7 +4,7 @@ use requests::HostRequests;
 
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
+    LaunchProbeInfo, PublishedBackdropSource, PublishedNavigatorSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
 #[cfg(test)]
@@ -603,6 +603,7 @@ struct OwnerRuntime {
     pixel_work: SerialWorker,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
+    navigator: NavigatorRequest,
     recording: crate::stroke_recording::RecordingWork,
     measurement_generation: u64,
     last_measure_style: Option<(OutputScale, bool)>,
@@ -1059,6 +1060,7 @@ impl WorkerSpawnEnv<'_> {
             .send(CompMsg::SetBackdropSource(Arc::new(
                 PublishedBackdropSource(renderer.backdrop_handle()),
             )));
+        let _ = self.comp_tx.send(CompMsg::SetHostTextures(Arc::new(PublishedNavigatorSource(renderer.navigator_handle()))));
         #[cfg(any(test, feature = "test-support"))]
         self.all_stats.lock().unwrap().push(renderer.stats.clone());
         Ok(renderer)
@@ -1069,7 +1071,59 @@ fn parse_tab_id(id: &str) -> Option<u64> {
     id.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
+const NAVIGATOR_RESIZE_INTERVAL_NS: u64 = 150_000_000;
+
+#[derive(Default)]
+struct NavigatorRequest {
+    spec: Option<layer_ui_kit::components::charts::NavigatorOverviewSpec>,
+    shown: Option<[u32; 2]>,
+    resized_ns: u64,
+    forwarded: u64,
+}
+
+impl NavigatorRequest {
+    fn extent(&mut self, now_ns: u64) -> Option<[u32; 2]> {
+        let requested = self.spec?.extent;
+        if self.shown.is_none_or(|shown| shown != requested && now_ns >= self.resized_ns + NAVIGATOR_RESIZE_INTERVAL_NS) {
+            (self.shown, self.resized_ns) = (Some(requested), now_ns);
+        }
+        self.shown
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        self.spec.filter(|spec| self.shown != Some(spec.extent)).map(|_| self.resized_ns + NAVIGATOR_RESIZE_INTERVAL_NS)
+    }
+}
+
 impl OwnerRuntime {
+    fn sync_navigator(&mut self, now_ns: u64) -> Result<(), String> {
+        let extent = self.navigator.extent(now_ns);
+        let scale = self.scale.factor().max(0.5);
+        let state = self.session.state();
+        let document = state.tabs.iter().find(|t| t.active).or_else(|| state.tabs.first()).map(|t| [t.width, t.height]);
+        let target = extent.zip(self.navigator.spec).zip(document).and_then(|((extent, spec), document)| {
+            let [w, h] = extent.map(|side| side as f32);
+            let g = layer_ui::NavigatorGeometry::new(&state.camera, document, [w, h])?;
+            let local = |[x, y]: [f32; 2]| [(x - g.image.x) * w / g.image.width, (y - g.image.y) * h / g.image.height];
+            Some(layer_canvas_host::render_thread::NavigatorTarget { extent, placement: layer_render_wgpu::OverviewPlacement {
+                bounds: [0.0, 0.0, w, h], clip: None, work_area: g.work_area.map(local),
+                outline_linear: spec.outline_linear, scale, opacity: 1.0,
+            } })
+        });
+        self.session.renderer_mut().set_navigator(target).map_err(|e| e.to_string())
+    }
+
+    fn forward_navigator(&mut self, now_ns: u64) -> Option<u64> {
+        let revision = self.session.engine().backend().navigator_handle().lock().ok()?.as_ref().map_or(0, |n| n.revision);
+        if revision != self.navigator.forwarded {
+            self.navigator.forwarded = revision;
+            let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
+        }
+        let deadline = self.navigator.deadline()?;
+        if now_ns >= deadline && let Err(error) = self.sync_navigator(now_ns) { self.surface_host_error(error); }
+        self.navigator.deadline()
+    }
+
     fn now_ns(&self) -> u64 {
         self.shared.now_ns()
     }
@@ -2098,57 +2152,6 @@ impl OwnerRuntime {
         let request = self.chrome.for_canvas();
         let pixels = request.pixels.as_ref();
         let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
-        let overviews_spec = pixels.map_or(&[][..], |pixels| pixels.overviews.as_slice());
-        let overviews: Vec<layer_render_wgpu::OverviewPlacement> = if overviews_spec.is_empty() {
-            Vec::new()
-        } else {
-            let state = self.session.state();
-            let doc_size = state
-                .tabs
-                .iter()
-                .find(|t| t.active)
-                .or_else(|| state.tabs.first())
-                .map(|t| [t.width, t.height]);
-            let sc = self.scale.factor().max(0.5);
-            doc_size.map_or_else(Vec::new, |extent| {
-                overviews_spec
-                    .iter()
-                    .filter(|s| s.opacity > 0.0)
-                    .filter_map(|spec| {
-                        let g = layer_ui::NavigatorGeometry::new(
-                            &state.camera,
-                            extent,
-                            [spec.overview_rect.width, spec.overview_rect.height],
-                        )?;
-                        let img = [
-                            (spec.overview_rect.x + g.image.x) * sc,
-                            (spec.overview_rect.y + g.image.y) * sc,
-                            g.image.width * sc,
-                            g.image.height * sc,
-                        ];
-                        let clip = [
-                            spec.clip_rect.x * sc,
-                            spec.clip_rect.y * sc,
-                            spec.clip_rect.width * sc,
-                            spec.clip_rect.height * sc,
-                        ];
-                        Some(layer_render_wgpu::OverviewPlacement {
-                            bounds: img,
-                            clip: Some(clip),
-                            work_area: g.work_area.map(|[x, y]| {
-                                [
-                                    (spec.overview_rect.x + x) * sc,
-                                    (spec.overview_rect.y + y) * sc,
-                                ]
-                            }),
-                            outline_linear: spec.outline_linear,
-                            opacity: spec.opacity,
-                            scale: sc,
-                        })
-                    })
-                    .collect()
-            })
-        };
         let backdrop_full_cache = pixels.is_some_and(|pixels| pixels.full_cache);
         let backdrop_hold = self.session.hold_canvas_backdrop();
         let blur = pixels.map_or(self.session.state().palette.glass.blur, |pixels| pixels.blur);
@@ -2160,7 +2163,6 @@ impl OwnerRuntime {
         if renderer.chrome != request.revision {
             renderer.backdrops = pixels.map_or_else(Vec::new, |pixels| to_backdrop_regions(&pixels.backdrops));
         }
-        if renderer.overviews != overviews { renderer.overviews = overviews; }
         renderer.backdrop_full_cache = backdrop_full_cache;
         renderer.chrome = request.revision;
     }
@@ -2191,6 +2193,8 @@ impl OwnerRuntime {
             return Ok(());
         }
         renderer.present_frames = true;
+        self.sync_navigator(now_ns)?;
+        let renderer = self.session.renderer_mut();
         if renderer.geometry != Some(geom) {
             renderer.geometry = Some(geom);
         }
@@ -2562,7 +2566,7 @@ impl OwnerRuntime {
             hdr_intensity: state.colors.hdr_intensity(),
             is_float_document: engine.document().composition().color.depth.is_float(),
             color_linear_srgb,
-            overviews_count: engine.backend().overviews.len(),
+            overviews_count: usize::from(engine.backend().navigator_target().is_some()),
             next_presentation_ns,
             frame_period_ns,
             #[cfg(any(test, feature = "test-support"))]
@@ -2706,6 +2710,7 @@ impl OwnerRuntime {
         let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
             PublishedBackdropSource(renderer.backdrop_handle()),
         )));
+        let _ = comp_tx.send(CompMsg::SetHostTextures(Arc::new(PublishedNavigatorSource(renderer.navigator_handle()))));
         #[cfg(any(test, feature = "test-support"))]
         let all_stats = Arc::new(std::sync::Mutex::new(vec![renderer.stats.clone()]));
 
@@ -2816,6 +2821,7 @@ impl OwnerRuntime {
             requests,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
+            navigator: NavigatorRequest::default(),
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform),
             measurement_generation: 0,
             last_measure_style: None,
@@ -3182,6 +3188,11 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::SetWaveform(request) => self.rt.waveform.set(request),
+            OwnerMsg::SetNavigator(spec) => {
+                self.rt.navigator.spec = spec;
+                let now_ns = self.rt.now_ns();
+                if let Err(error) = self.rt.sync_navigator(now_ns) { self.rt.surface_host_error(error); }
+            }
             OwnerMsg::WaveformPrepared { revision, pixels } => self.rt.waveform.prepared(revision, pixels),
             OwnerMsg::ProofPrepared(receipt) => {
                 let owner = self.rt.session.engine().backend().proof_owner;
@@ -3594,6 +3605,7 @@ impl ModelApp for OwnerLoopState {
             }
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
+        if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
         next
     }
 

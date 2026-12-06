@@ -610,41 +610,28 @@ fn maximize_without_input_reaches_quiet() {
 }
 
 #[test]
-fn held_navigator_presents_the_newest_position_without_another_input() {
+fn a_dragged_navigator_carries_its_overview_without_canvas_frames() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1400, 900])).unwrap();
-    let timeout = Duration::from_secs(15);
     headless.wait_ready(Duration::from_secs(30)).expect("ready");
     let app = headless.app();
-    let gate = &app.shared.canvas_geometry;
+    let overview_alpha = || {
+        headless.sync_shell();
+        app.sync_ui();
+        let rect = app.target_rect(TargetQuery::NavigatorOverview).expect("Navigator overview");
+        let (extent, bgra) = headless.readback_main_bgra8().unwrap();
+        let [x, y] = rect_center(rect).map(|v| v as usize);
+        bgra[(y * extent[0] as usize + x) * 4 + 3]
+    };
+    assert!(wait_until(Duration::from_secs(10), || overview_alpha() == 255), "the Navigator composites its overview texture");
     let grip = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Navigator)).expect("Navigator grip"));
     let at = |step: f32| [grip[0] + 20.0 * step, grip[1] + 6.0 * step];
     headless.pointer_press(ctk_headless::MouseButton::Primary, grip);
-    headless.sync_shell();
-    app.sync_ui();
-    assert!(wait_until(timeout, || gate.can_parent_commit()));
-    let first = gate.requested();
-    let before = (headless.presentation().main_presents(), headless.canvas().presents());
-
-    let mut observed = None;
-    assert!(gate.commit_parent_only(|| {
-        headless.pointer_move(at(1.0));
-        assert!(wait_until(timeout, || gate.offered_chrome().is_some_and(|c| c > first.chrome)), "compositor never offered movement");
-        let offered = gate.offered_chrome();
-        for step in [2.0, 3.0] {
-            headless.pointer_move(at(step));
-            headless.sync_shell();
-            app.sync_ui();
-        }
-        observed = Some((offered, gate.offered_chrome(), gate.requested()));
-    }));
-    let (offered, retained, latest) = observed.unwrap();
-    assert!(latest.chrome > offered.unwrap(), "input did not supersede the offered movement");
-    assert_eq!(retained, offered, "offered movement was discarded");
-    assert!(wait_until(timeout, || gate.can_commit(latest) && !gate.requires_commit(latest) && gate.can_parent_commit()),
-        "coalesced movement was not presented without further input");
-    let after = (headless.presentation().main_presents(), headless.canvas().presents());
-    assert!(after.0 >= before.0 + 2 && after.1 >= before.1 + 2, "expected two parent and child frames: {before:?} -> {after:?}");
-    headless.pointer_release(ctk_headless::MouseButton::Primary, at(3.0));
+    for step in [1.0, 2.0] { headless.pointer_move(at(step)); headless.sync_shell(); app.sync_ui(); }
+    let ui = headless.presentation().main_presents();
+    for step in [3.0, 4.0, 5.0, 6.0] { headless.pointer_move(at(step)); headless.sync_shell(); app.sync_ui(); }
+    assert!(wait_until(Duration::from_secs(5), || headless.presentation().main_presents() > ui && overview_alpha() == 255),
+        "the moved Navigator presents its overview at the new position");
+    headless.pointer_release(ctk_headless::MouseButton::Primary, at(6.0));
     headless.close();
 }
 
@@ -2699,8 +2686,10 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
         app.dispatch(UiAction::Customize { action }).unwrap();
     }
     let rail = || { app.sync_ui(); app.target_rect(TargetQuery::Collapsed(Panel::Layers)) };
-    assert!(wait_until(Duration::from_secs(10), || { let before = rail(); std::thread::sleep(Duration::from_millis(50)); before.is_some() && before == rail() }),
-        "the Layers column never settled into its rail");
+    assert!(wait_until(Duration::from_secs(10), || {
+        let samples: Vec<_> = (0..3).map(|_| { std::thread::sleep(Duration::from_millis(100)); rail() }).collect();
+        samples[0].is_some() && samples.windows(2).all(|pair| pair[0] == pair[1])
+    }), "the Layers column never settled into its rail");
     let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
     let icon = rail().unwrap();
     let x = icon[0] + icon[2] * 0.5;

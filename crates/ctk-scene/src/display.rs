@@ -601,12 +601,6 @@ pub enum DrawCmd {
         effect: EffectId,
     },
     Custom(CustomDraw),
-    PunchHole {
-        rect: Rect,
-        transform: TransformId,
-        clip: Option<ClipId>,
-        effect: EffectId,
-    },
 }
 
 macro_rules! command_properties {
@@ -625,8 +619,7 @@ macro_rules! command_properties {
             | Self::Polyline { transform, clip, effect, .. }
             | Self::GlyphRun { transform, clip, effect, .. }
             | Self::Image { transform, clip, effect, .. }
-            | Self::Icon { transform, clip, effect, .. }
-            | Self::PunchHole { transform, clip, effect, .. } => (transform, clip, effect),
+            | Self::Icon { transform, clip, effect, .. } => (transform, clip, effect),
             Self::FillQuad(fill) => ($($borrow)+ fill.transform, $($borrow)+ fill.clip, $($borrow)+ fill.effect),
             Self::TextRun(run) => ($($borrow)+ run.transform, $($borrow)+ run.clip, $($borrow)+ run.effect),
             Self::Custom(draw) => ($($borrow)+ draw.transform, $($borrow)+ draw.clip, $($borrow)+ draw.effect),
@@ -655,8 +648,7 @@ impl DrawCmd {
             | Self::GlassPanel { rect, .. }
             | Self::GlassPath { rect, .. }
             | Self::ConcaveFillet { rect, .. }
-            | Self::Image { rect, .. }
-            | Self::PunchHole { rect, .. } => *rect,
+            | Self::Image { rect, .. } => *rect,
             Self::Popover { outline, .. } => outline.bounds(),
             Self::Icon { rect, .. } => *rect,
             Self::FillQuad(fill) => fill.rect,

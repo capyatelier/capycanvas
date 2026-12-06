@@ -669,12 +669,6 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn custom(&mut self, draw: CustomDraw) { self.out.list.push(DrawCmd::Custom(draw)); }
     pub fn push_cmd(&mut self, cmd: DrawCmd) { self.out.list.push(cmd); }
 
-    pub fn punch_hole(&mut self, rect: Rect) {
-        self.out.list.push(DrawCmd::PunchHole {
-            rect, transform: self.transform, clip: self.clip, effect: self.effect,
-        });
-    }
-
     pub fn glass_surface(
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,

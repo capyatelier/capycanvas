@@ -185,7 +185,6 @@ pub(crate) struct ChromePixels {
     pub full_cache: bool,
     pub surround: [f32; 4],
     pub blur: layer_ui::BlurStyle,
-    pub overviews: Vec<NavigatorOverviewSpec>,
 }
 
 impl ChromePixels {
@@ -195,9 +194,6 @@ impl ChromePixels {
             && self.backdrops.triangles == next.backdrops.triangles
             && self.backdrops.scale == next.backdrops.scale && self.backdrops.rects.len() == next.backdrops.rects.len()
             && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii)
-            && self.overviews.len() == next.overviews.len() && self.overviews.iter().zip(&next.overviews).all(|(a, b)|
-                same_size(a.overview_rect, b.overview_rect) && same_size(a.clip_rect, b.clip_rect)
-                    && a.outline_linear == b.outline_linear && a.opacity == b.opacity)
     }
 }
 
@@ -308,6 +304,16 @@ impl PresentationClock for FrameClockAdapter {
 
     fn observe_target(&self, target: ctk_runtime::pacing::FrameTarget) {
         self.0.observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
+    }
+}
+
+pub struct PublishedNavigatorSource(pub layer_canvas_host::render_thread::NavigatorSlot);
+
+impl ctk_runtime::platform::HostTextureSource for PublishedNavigatorSource {
+    fn latest(&self) -> Vec<ctk_runtime::platform::HostTexture> {
+        self.0.lock().ok().and_then(|slot| slot.clone()).map(|navigator| ctk_runtime::platform::HostTexture {
+            id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID, texture: navigator.texture, revision: navigator.revision,
+        }).into_iter().collect()
     }
 }
 
@@ -707,6 +713,7 @@ pub struct CapyCtkApp {
     pad_token: Option<u64>,
     pad_serial: u64,
     waveform_revision: Option<u64>,
+    navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
     filter_preview_key: Option<String>,
     filter_preview_revision: u64,
@@ -728,6 +735,7 @@ impl CapyCtkApp {
             pad_token: None,
             pad_serial: 0,
             waveform_revision: None,
+            navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
             filter_preview_key: None,
             filter_preview_revision: 0,
@@ -1254,6 +1262,11 @@ impl CtkApp for CapyCtkApp {
                 actions.push(CapyAction(OwnerMsg::SetFilterPreviewDemand(demand)));
             }
         }
+        let navigator = built.panels.navigator_overviews.first().copied();
+        if self.navigator != navigator {
+            self.navigator = navigator;
+            actions.push(CapyAction(OwnerMsg::SetNavigator(navigator)));
+        }
         let waveform_revision = built.panels.waveform_request.as_ref().map(|source| source.revision);
         if self.waveform_revision != waveform_revision {
             self.waveform_revision = waveform_revision;
@@ -1267,7 +1280,6 @@ impl CtkApp for CapyCtkApp {
                 full_cache: built.need_full_cache,
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
-                overviews: built.panels.navigator_overviews,
             }, self.host.has_unbound_glass())
         });
         self.host.bind_glass_receipt(canvas_chrome_revision);
@@ -2919,68 +2931,33 @@ mod tests {
     }
 
     #[test]
-    fn continuous_navigator_drag_presents_an_offered_pair_and_the_final_overview() {
-        use ctk_runtime::state::{CanvasEpoch, CanvasGeometryGate, SurfaceConfigure, test_support};
+    fn dragging_the_navigator_requests_no_canvas_frame_and_keeps_its_overview() {
         ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
         let (_session, snap) = make_test_session_and_snap();
         let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let chrome = Arc::new(CapyChrome::default());
-        let gate = Arc::new(CanvasGeometryGate::default());
-        let cfg = SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([1400, 900]), scale: 1.,
-            resizing: false, input_ns: 0, chrome: Default::default() };
-        gate.request_geometry(cfg.generation, cfg.physical_extent());
-        gate.register_owner(9);
-        gate.set_active(9, true);
-        chrome.bind_gate(gate.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
-        let vp = cfg.logical_size().map(|v| v as f32);
+        let vp = [1400., 900.];
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 1 });
-        let offer = |built: BuiltAppScene<CapyAction>, seq| {
-            let epoch = CanvasEpoch { geometry: cfg.generation, chrome: built.canvas_chrome_revision };
-            test_support::offer_scene(&gate, cfg, epoch, seq, built.scene)
-        };
-        let present = |seq, expected| {
-            let child = chrome.for_canvas();
-            assert_eq!(child.pixels.as_ref().unwrap().overviews[0].overview_rect, expected, "child position for scene {seq}");
-            let epoch = CanvasEpoch { geometry: cfg.generation, chrome: child.revision };
-            assert!(gate.publish_canvas_epoch(9, epoch, cfg.physical_extent(), || Ok(true)).unwrap(), "child {seq}");
-            let parent = test_support::present_published(&gate).expect("matching parent");
-            assert_eq!((parent.canvas_epoch, parent.scene_seq), (epoch, seq));
-        };
-        let latest_rect = || chrome.latest().pixels.as_ref().unwrap().overviews[0].overview_rect;
-        let init = app.build_scene(vp, 1., 1);
-        offer(init, 1);
-        let initial = latest_rect();
-        present(1, initial);
+        let resized = |built: BuiltAppScene<CapyAction>| built.actions.into_iter().find_map(|CapyAction(m)| match m { OwnerMsg::SetNavigator(spec) => Some(spec), _ => None });
+        let navigator = resized(app.build_scene(vp, 1., 1)).flatten();
+        assert!(navigator.is_some_and(|spec| spec.extent[0] > 0 && spec.extent[1] > 0), "the shown Navigator requests its overview");
         let grip = app.host.target_rect(TargetQuery::GroupGrip(layer_ui::Panel::Navigator)).unwrap();
         let at = |step: u64| [grip.x + grip.width * 0.5 + 20. * step as f32, grip.y + grip.height * 0.5 + 6. * step as f32];
-        let mut drag = |phase, step| {
+        let mut drag = |phase, step: u64| {
             let t = (step + 1) * 8_000_000;
             app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t });
             app.build_scene(vp, 1., t)
         };
-        drag(PointerPhase::Down, 0);
-        for first in [1, 4] {
-            let frame = drag(PointerPhase::Move, first);
-            let rect = latest_rect();
-            assert_eq!((rect.x - initial.x, rect.y - initial.y), (20. * first as f32, 6. * first as f32));
-            offer(frame, first + 1);
-            rx.try_iter().for_each(drop);
-            offer(drag(PointerPhase::Move, first + 1), first + 2);
-            let newest = drag(PointerPhase::Move, first + 2);
-            let final_rect = latest_rect();
-            assert_eq!(final_rect.x - rect.x, 40.);
-            assert!(!rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)));
-            present(first + 1, rect);
-            offer(newest, first + 3);
-            present(first + 3, final_rect);
+        for step in 0..3 { drag(if step == 0 { PointerPhase::Down } else { PointerPhase::Move }, step); }
+        rx.try_iter().for_each(drop);
+        let revision = chrome.latest().revision;
+        for step in 3..9 {
+            let overview = resized(drag(PointerPhase::Move, step));
+            assert!(overview.is_none() && chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
+                "moving the Navigator must neither wait on a canvas frame nor re-render its overview (step {step})");
         }
-        let released = drag(PointerPhase::Cancel, 6);
-        assert_eq!(latest_rect(), initial);
-        offer(released, 8);
-        present(8, initial);
-        assert!(gate.can_parent_commit());
     }
 
     #[test]

@@ -38,9 +38,8 @@ pub(super) struct LayerBlit {
     effect: EffectId,
 }
 
-pub(super) fn blit_covers(blits: &[LayerBlit], cmd_idx: usize, cmd: &DrawCmd) -> bool {
-    !matches!(cmd, DrawCmd::PunchHole { .. })
-        && blits.iter().any(|blit| (blit.start..blit.end).contains(&cmd_idx))
+pub(super) fn blit_covers(blits: &[LayerBlit], cmd_idx: usize) -> bool {
+    blits.iter().any(|blit| (blit.start..blit.end).contains(&cmd_idx))
 }
 
 fn samples_backdrop(cmd: &DrawCmd) -> bool {

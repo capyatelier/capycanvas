@@ -1782,86 +1782,46 @@ impl UiRenderer {
         queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
 
         for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
-            if blit_covers(blits, cmd_idx, cmd) {
+            if blit_covers(blits, cmd_idx) {
                 continue;
             }
-            match cmd {
-                DrawCmd::PunchHole {
-                    rect,
-                    transform,
-                    clip,
-                    effect,
-                } => {
-                    if tx.effects.effective_opacity(*effect) <= 0.0 {
-                        continue;
-                    }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let x0 = (world.x * scale).ceil();
-                    let y0 = (world.y * scale).ceil();
-                    let x1 = ((world.x + world.width) * scale).floor();
-                    let y1 = ((world.y + world.height) * scale).floor();
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
-                    let Some(occ) =
-                        resolve_cached_clip(&self.resolved_clips, *clip, snapped)
-                            .clip_inner_box([x0, y0, x1, y1])
-                    else {
-                        continue;
-                    };
-                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
-                        self.occluders.push((cmd_idx, occ));
-                    }
-                }
-                DrawCmd::QuadSdf {
-                    rect,
-                    radii,
-                    shape,
-                    fill,
-                    border_width,
-                    transform,
-                    clip,
-                    effect,
-                    ..
-                } => {
-                    let opacity = tx.effects.effective_opacity(*effect);
-                    if fill[3] * opacity < 0.999 {
-                        continue;
-                    }
-                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
-                    let wscale = tx.transforms.world_scale(*transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
-                    let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
-                    let bw_px = snap_thickness(*border_width * r_scale);
-                    let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
-                    let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
-                        Some([
-                            px_bounds.x.round(),
-                            px_bounds.y.round(),
-                            px_bounds.max_x().round(),
-                            px_bounds.max_y().round(),
-                        ])
-                    } else {
-                        hollow_interior_rect(
-                            px_bounds,
-                            r_px,
-                            bw_px,
-                            *shape == ShapeKind::Circle,
-                            16.0,
-                            512.0,
-                        )
-                    };
-                    let Some(occ) = base.and_then(|b| {
-                        resolve_cached_clip(&self.resolved_clips, *clip, px_bounds).clip_inner_box(b)
-                    }) else {
-                        continue;
-                    };
-                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
-                        self.occluders.push((cmd_idx, occ));
-                    }
-                }
-                _ => {}
+            let DrawCmd::QuadSdf { rect, radii, shape, fill, border_width, transform, clip, effect, .. } = cmd else {
+                continue;
+            };
+            let opacity = tx.effects.effective_opacity(*effect);
+            if fill[3] * opacity < 0.999 {
+                continue;
+            }
+            let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
+            let wscale = tx.transforms.world_scale(*transform);
+            let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+            let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
+            let bw_px = snap_thickness(*border_width * r_scale);
+            let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
+            let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
+                Some([
+                    px_bounds.x.round(),
+                    px_bounds.y.round(),
+                    px_bounds.max_x().round(),
+                    px_bounds.max_y().round(),
+                ])
+            } else {
+                hollow_interior_rect(
+                    px_bounds,
+                    r_px,
+                    bw_px,
+                    *shape == ShapeKind::Circle,
+                    16.0,
+                    512.0,
+                )
+            };
+            let Some(occ) = base.and_then(|b| {
+                resolve_cached_clip(&self.resolved_clips, *clip, px_bounds).clip_inner_box(b)
+            }) else {
+                continue;
+            };
+            if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
+                self.occluders.push((cmd_idx, occ));
             }
         }
 
@@ -1874,7 +1834,7 @@ impl UiRenderer {
             while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
             }
-            if !backdrop_pass && blit_covers(blits, cmd_idx, cmd) {
+            if !backdrop_pass && blit_covers(blits, cmd_idx) {
                 continue;
             }
             match cmd {
@@ -2839,48 +2799,6 @@ impl UiRenderer {
                         );
                     }
                 }
-
-                DrawCmd::PunchHole {
-                    rect,
-                    transform,
-                    clip,
-                    effect,
-                } => {
-                    let opacity = tx.effects.effective_opacity(*effect);
-                    if opacity <= 0.0 {
-                        continue;
-                    }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let x0 = (world.x * scale).ceil();
-                    let y0 = (world.y * scale).ceil();
-                    let x1 = ((world.x + world.width) * scale).floor();
-                    let y1 = ((world.y + world.height) * scale).floor();
-                    if x1 <= x0 || y1 <= y0 {
-                        continue;
-                    }
-                    let snapped = Rect::new(x0, y0, x1 - x0, y1 - y0);
-                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, snapped);
-                    if matches!(resolved_clip, ResolvedClip::Culled) {
-                        continue;
-                    }
-                    let px_rect = snapped.to_pixel_rect(1.0, target_extent);
-                    if let Some(cull) = damage_cull
-                        && px_rect.intersect(cull).is_empty()
-                    {
-                        continue;
-                    }
-                    let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
-                        continue;
-                    };
-                    let start = self.quads.len() as u32;
-                    self.quads.push(QuadInstance {
-                        bounds: snapped.to_array(),
-                        clip_rect,
-                        clip_radii,
-                        ..Default::default()
-                    });
-                    self.push_batch(PipelineKind::PunchHole, 0, start, 1, px_rect);
-                }
             }
         }
 
@@ -2905,7 +2823,7 @@ impl UiRenderer {
         for idx in 0..self.merged_batch_count {
             let batch = &self.merged_batches[idx];
             let (start, count) = match batch.pipeline {
-                PipelineKind::QuadSdf | PipelineKind::QuadHollow | PipelineKind::QuadSolid | PipelineKind::QuadSolidOpaque | PipelineKind::PunchHole => {
+                PipelineKind::QuadSdf | PipelineKind::QuadHollow | PipelineKind::QuadSolid | PipelineKind::QuadSolidOpaque => {
                     self.quads.compact(&batch.slices)
                 }
                 PipelineKind::ShadowSdf => self.shadows.compact(&batch.slices),
@@ -3067,7 +2985,6 @@ impl UiRenderer {
                     PipelineKind::GlassInterior => 6,
                     PipelineKind::Glyph => 7,
                     PipelineKind::Image | PipelineKind::CachedLayer => 8,
-                    PipelineKind::PunchHole => 9,
                     PipelineKind::Fill => 10,
                     PipelineKind::Stroke => 11,
                     PipelineKind::Concave => 12,
@@ -3086,7 +3003,6 @@ impl UiRenderer {
                         6 => Some((&self.pipelines.glass_interior, self.glasses.bind_group(), Some(glass_tex_group))),
                         7 => Some((&self.pipelines.glyph, self.glyphs.bind_group(), Some(&self.glyph_bind_group))),
                         8 => Some((&self.pipelines.image, self.images.bind_group(), None)),
-                        9 => Some((&self.pipelines.punch_hole, self.quads.bind_group(), None)),
                         10 => self.pipelines.lazy(LazyKind::Fill).map(|p| (p, self.fills.bind_group(), None)),
                         11 => self.pipelines.lazy(LazyKind::Stroke).map(|p| (p, self.strokes.bind_group(), None)),
                         12 => self.pipelines.lazy(LazyKind::Concave).map(|p| (p, self.concaves.bind_group(), None)),

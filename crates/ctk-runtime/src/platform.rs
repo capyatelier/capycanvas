@@ -104,6 +104,17 @@ pub trait BackdropSource: Send + Sync + 'static {
     fn latest(&self) -> Option<BackdropFrame>;
 }
 
+#[derive(Clone)]
+pub struct HostTexture {
+    pub id: u64,
+    pub texture: wgpu::Texture,
+    pub revision: u64,
+}
+
+pub trait HostTextureSource: Send + Sync + 'static {
+    fn latest(&self) -> Vec<HostTexture>;
+}
+
 pub struct GpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,

@@ -57,6 +57,28 @@ pub struct PublishedBackdrop {
     pub revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigatorTarget {
+    pub extent: [u32; 2],
+    pub placement: layer_render_wgpu::OverviewPlacement,
+}
+
+#[derive(Clone)]
+pub struct PublishedNavigator {
+    pub texture: wgpu::Texture,
+    pub revision: u64,
+}
+
+pub type NavigatorSlot = Arc<std::sync::Mutex<Option<PublishedNavigator>>>;
+
+struct NavigatorSurface {
+    target: Option<NavigatorTarget>,
+    presenter: Option<ViewportPresenter>,
+    texture: Option<wgpu::Texture>,
+    slot: NavigatorSlot,
+    revision: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SurfaceProbeInfo {
     pub backend: String,
@@ -811,6 +833,7 @@ enum Command {
     RetainAnalyses(Vec<OccurrenceHandle>),
     Snapshot(layer_render::SnapshotRequest, mpsc::Sender<Result<layer_render_wgpu::snapshot::SnapshotJob, String>>),
     ColorSample(layer_render::ColorSampleRequest),
+    Navigator(Option<NavigatorTarget>),
     FilterPreviews(u64, layer_render::FilterPreviewRequest),
     CancelFilterPreviews(u64),
     Frame(Box<Frame>, Option<Presentation>),
@@ -926,6 +949,8 @@ pub struct RenderWorker {
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    navigator: NavigatorSlot,
+    navigator_sent: Option<NavigatorTarget>,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
     latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
     transition: Option<CanvasTransition>,
@@ -1030,6 +1055,13 @@ pub struct RenderWorker {
 impl RenderWorker {
     pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
     pub fn backdrop_handle(&self) -> Arc<std::sync::Mutex<Option<PublishedBackdrop>>> { self.backdrop.clone() }
+    pub fn navigator_handle(&self) -> NavigatorSlot { self.navigator.clone() }
+    pub fn navigator_target(&self) -> Option<NavigatorTarget> { self.navigator_sent }
+    pub fn set_navigator(&mut self, target: Option<NavigatorTarget>) -> Result<(), BackendError> {
+        if self.navigator_sent == target { return Ok(()); }
+        self.navigator_sent = target;
+        self.send(Command::Navigator(target))
+    }
     pub fn surface_probe_info(&self) -> Option<SurfaceProbeInfo> { self.probe_info.lock().ok()?.clone() }
     pub fn set_latency_trace(&self, trace: Option<Arc<crate::latency_trace::LatencyTrace>>) {
         self.latency_trace.set(trace);
@@ -1185,6 +1217,7 @@ impl RenderWorker {
         let worker_chrome = renderer.presented_chrome.clone();
         let finished_chrome = renderer.presented_chrome.clone();
         let worker_backdrop = renderer.backdrop.clone();
+        let worker_navigator = renderer.navigator.clone();
         let worker_probe_info = renderer.probe_info.clone();
         let worker_latency_trace = renderer.latency_trace.clone();
         if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
@@ -1207,7 +1240,7 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, worker_backdrop, color, &localization)?;
+                let mut worker = Worker::new(WorkerHost { platform, parent }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
                 worker.transition = transition;
@@ -1258,6 +1291,8 @@ impl RenderWorker {
             parent: None,
             wake,
             backdrop: Arc::default(),
+            navigator: Arc::default(),
+            navigator_sent: None,
             probe_info: Arc::default(),
             latency_trace: Arc::default(),
             transition: None,
@@ -2176,6 +2211,7 @@ struct Worker {
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    navigator: NavigatorSurface,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
     latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
     backdrop_revision: u64,
@@ -2910,6 +2946,10 @@ impl Worker {
                     if hidden { self.clock.release_presentations(); }
                     self.hidden = hidden;
                 }
+                Command::Navigator(target) => {
+                    self.navigator.target = target;
+                    self.present_navigator()?;
+                }
                 Command::Stop => break,
                 Command::Park(reply) => { park = Some(reply); break; },
             }
@@ -2932,7 +2972,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+        (backdrop, navigator): (Arc<std::sync::Mutex<Option<PublishedBackdrop>>>, NavigatorSlot),
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -3053,6 +3093,7 @@ impl Worker {
             geometry_changed: false,
             wake,
             backdrop,
+            navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
             probe_info: Arc::default(),
             latency_trace: Arc::default(),
             backdrop_revision: 0,
@@ -3263,6 +3304,35 @@ impl Worker {
         if self.chrome.needs_publication(epoch_managed) && self.renderer.has_presentable_frame() {
             self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] Some(queued_frames_at_admission))?;
         }
+        Ok(())
+    }
+    fn present_navigator(&mut self) -> Result<(), String> {
+        let Some(target) = self.navigator.target.filter(|t| t.extent[0] > 0 && t.extent[1] > 0) else { return Ok(()) };
+        if !self.renderer.showing_navigator() { return Ok(()); }
+        if self.navigator.presenter.is_none() {
+            self.navigator.presenter = Some(ViewportPresenter::for_overview_surface(&self.renderer,
+                wgpu::TextureFormat::Rgba8Unorm, layer_render_wgpu::SdrSurfaceColor::Srgb).map_err(error)?);
+        }
+        if self.navigator.texture.as_ref().is_none_or(|t| [t.width(), t.height()] != target.extent) {
+            self.navigator.texture = Some(self.renderer.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("navigator overview"),
+                size: wgpu::Extent3d { width: target.extent[0], height: target.extent[1], depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }));
+        }
+        let (Some(presenter), Some(texture)) = (self.navigator.presenter.as_mut(), self.navigator.texture.as_ref()) else { return Ok(()) };
+        presenter.inherit_proof(&self.renderer, &self.presenter);
+        presenter.set_overviews(&self.renderer, &[target.placement]);
+        if !presenter.pipelines_ready(&self.renderer) || !presenter.needs_overview_present(&self.renderer, target.extent) { return Ok(()); }
+        presenter.present_overviews(&self.renderer, &texture.create_view(&Default::default()), target.extent).map_err(error)?;
+        self.navigator.revision += 1;
+        if let Ok(mut slot) = self.navigator.slot.lock() {
+            *slot = Some(PublishedNavigator { texture: texture.clone(), revision: self.navigator.revision });
+        }
+        self.wake.wake_canvas();
         Ok(())
     }
     fn set_chrome(&mut self, chrome: &ChromePresentation) -> Result<(), String> {
@@ -3642,6 +3712,7 @@ impl Worker {
             }
         });
         if let Ok(mut slot) = self.backdrop.lock() { *slot = published; }
+        self.present_navigator()?;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(2);
@@ -3779,7 +3850,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::default(), status, Arc::default(), color, localization)?))
+            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

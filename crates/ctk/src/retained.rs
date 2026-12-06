@@ -605,8 +605,7 @@ pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::op
     };
     let paint = list.commands.get(range.clone())?.iter().try_fold(Rect::ZERO, |bounds, cmd| {
         match cmd {
-            DrawCmd::PunchHole { .. }
-            | DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
             | DrawCmd::GlassPath { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
             | DrawCmd::GlassArc { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. } => None,
             _ => Some(bounds.union(visible(cmd))),
@@ -736,7 +735,9 @@ mod overlay_surface_tests {
         components.push(Panel { overlaps: false });
         let mut parent = assemble(&mut components, [80., 40.]);
         let cmd = &mut Arc::make_mut(&mut parent.display_list).commands[1];
-        *cmd = DrawCmd::PunchHole { rect: Rect::new(73., 7., 6., 12.), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT };
+        *cmd = DrawCmd::GlassPanel { rect: Rect::new(73., 7., 6., 12.), radii: Radii::ZERO, shape: ctk_scene::ShapeKind::Squircle,
+            tint: [0.; 4], border_color: [0.; 4], border_width: 0., mode: ctk_scene::GlassMode::MovingOwnsBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT };
         let before = parent.clone();
         assert!(components.take_overlay_surface(10, &mut parent).is_none());
         assert_eq!(parent, before);

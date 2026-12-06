@@ -85,9 +85,7 @@ impl PanelRenderOutput {
             if !self.requested_filter_previews.contains(id) { self.requested_filter_previews.push(id.clone()); }
         }
         if let Some(request) = &other.waveform_request { self.waveform_request = Some(request.clone()); }
-        self.navigator_overviews.extend(other.navigator_overviews.iter().map(|ov| NavigatorOverviewSpec {
-            overview_rect: ov.overview_rect.translate(dx, dy), clip_rect: ov.clip_rect.translate(dx, dy), ..*ov
-        }));
+        self.navigator_overviews.extend_from_slice(&other.navigator_overviews);
     }
 }
 #[allow(clippy::too_many_arguments)]

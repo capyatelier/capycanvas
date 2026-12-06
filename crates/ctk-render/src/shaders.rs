@@ -33,7 +33,6 @@ pub(crate) enum PipelineKind {
     QuadHollow,
     QuadSolid,
     QuadSolidOpaque,
-    PunchHole,
     ShadowSdf,
     ShadowBlit,
     Glass,
@@ -1114,38 +1113,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const PUNCH_HOLE_WGSL: &str = r#"
-struct QuadInstance {
-    bounds: vec4<f32>, radii: vec4<f32>, fill: vec4<f32>, border_color: vec4<f32>,
-    clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>, draw_rect: vec4<f32>, aabb_clip: vec4<f32>,
-};
-
-@group(1) @binding(0) var<storage, read> instances: array<QuadInstance>;
-
-struct PunchOut {
-    @builtin(position) position: vec4<f32>,
-    @location(0) clip_p: vec2<f32>,
-    @location(1) @interpolate(flat) clip_packed: vec4<u32>,
-};
-
-@vertex
-fn vs_punch(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> PunchOut {
-    let inst = instances[instance];
-    let pixel = inst.bounds.xy + quad_corner(vertex) * inst.bounds.zw;
-    return PunchOut(
-        pixel_to_ndc(pixel),
-        shape_local(pixel, inst.clip_rect),
-        vec4<u32>(pack_shape(inst.clip_rect, inst.clip_radii), select(0u, 1u, inst.clip_rect.z >= 0.0)),
-    );
-}
-
-@fragment
-fn fs_punch(in: PunchOut) -> @location(0) vec4<f32> {
-    if in.clip_packed.w != 0u && packed_shape_sdf(in.clip_p, in.clip_packed.xyz, false) > 0.0 { discard; }
-    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
-}
-"#;
-
 const WINDOW_CORNER_MASK_WGSL: &str = r#"
 struct Globals {
     viewport_and_blur: vec4<f32>, reproj_linear: vec4<f32>, reproj_offset: vec4<f32>, window_clip: vec4<f32>,
@@ -1665,7 +1632,6 @@ pub(crate) struct UiPipelines {
     pub(crate) quad_sdf: wgpu::RenderPipeline,
     pub(crate) quad_solid: wgpu::RenderPipeline,
     pub(crate) quad_solid_opaque: wgpu::RenderPipeline,
-    pub(crate) punch_hole: wgpu::RenderPipeline,
     pub(crate) scissor_clear: wgpu::RenderPipeline,
     pub(crate) window_corner_mask: wgpu::RenderPipeline,
     lazy: [LazyPipeline; 6],
@@ -1811,8 +1777,6 @@ impl UiPipelines {
             let solid_mod = shader("ui quad_solid", format!("{color}\n{QUAD_SOLID_WGSL}"));
             let quad_solid = make("ui quad_solid", &layout_storage_only, &solid_mod, "vs_solid", "fs_solid", premul);
             let quad_solid_opaque = make("ui quad_solid_opaque", &layout_storage_only, &solid_mod, "vs_solid", "fs_solid", wgpu::BlendState::REPLACE);
-            let punch_mod = shader("ui punch_hole", format!("{prelude}\n{PUNCH_HOLE_WGSL}"));
-            let punch_hole = make("ui punch_hole", &layout_storage_only, &punch_mod, "vs_punch", "fs_punch", wgpu::BlendState::REPLACE);
             let clear_mod = shader("ui scissor_clear", SCISSOR_CLEAR_WGSL.to_owned());
             let scissor_clear = make("ui scissor_clear", &layout_clear, &clear_mod, "vs_clear", "fs_clear", wgpu::BlendState::REPLACE);
             let corner_mod = shader("ui window_corner_mask", WINDOW_CORNER_MASK_WGSL.to_owned());
@@ -1824,7 +1788,7 @@ impl UiPipelines {
             let window_corner_mask = make("ui window_corner_mask", &layout_globals_only, &corner_mod, "vs_window_corner", "fs_window_corner", wgpu::BlendState { color: mul_src_alpha, alpha: mul_src_alpha });
             let img_mod = shader("ui image", format!("{prelude}\n{IMAGE_WGSL}"));
             let image = make("ui image", &layout_textured, &img_mod, "vs_main", "fs_main", premul);
-            (quad_sdf, quad_solid, quad_solid_opaque, punch_hole, scissor_clear, window_corner_mask, image)
+            (quad_sdf, quad_solid, quad_solid_opaque, scissor_clear, window_corner_mask, image)
         };
         let compile_group_b = || {
             let shadow_mod = shader("ui shadow_sdf", format!("{prelude}\n{SHADOW_SDF_WGSL}"));
@@ -1845,7 +1809,7 @@ impl UiPipelines {
         });
         #[cfg(target_arch = "wasm32")]
         let (group_a, group_b) = (compile_group_a(), compile_group_b());
-        let (quad_sdf, quad_solid, quad_solid_opaque, punch_hole, scissor_clear, window_corner_mask, image) = group_a;
+        let (quad_sdf, quad_solid, quad_solid_opaque, scissor_clear, window_corner_mask, image) = group_a;
         let (shadow_mask, glass, glass_interior, glyph) = group_b;
 
         Self {
@@ -1865,7 +1829,6 @@ impl UiPipelines {
             quad_sdf,
             quad_solid,
             quad_solid_opaque,
-            punch_hole,
             scissor_clear,
             window_corner_mask,
             lazy: std::array::from_fn(|_| LazyPipeline::default()),

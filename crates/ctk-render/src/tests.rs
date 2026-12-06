@@ -1403,60 +1403,6 @@ fn surface_edges_meet_on_device_pixels_at_rest_and_keep_subpixel_motion() {
 }
 
 #[test]
-fn punch_hole_clears_alpha_to_zero() {
-    let (device, queue) = headless_device();
-    let extent = [320u32, 160u32];
-    let (tex, view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        SurfaceColorSpace::Srgb,
-        None,
-    );
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-
-    let mut list = DisplayList::new(Size::new(320.0, 160.0), 1.0);
-    list.push(DrawCmd::QuadSdf {
-        rect: Rect::new(16.0, 32.0, 288.0, 96.0),
-        radii: Radii::uniform(12.0),
-        shape: ShapeKind::Squircle,
-        fill: [0.25, 0.28, 0.32, 0.95],
-        border_color: [0.0; 4],
-        border_width: 0.0,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-    });
-    list.push(DrawCmd::PunchHole {
-        rect: Rect::new(64.0, 56.0, 160.0, 48.0),
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-    });
-    let tx = SceneTransaction {
-        display_list: Arc::new(list),
-        transforms: TransformTree::new(),
-        clips: Default::default(),
-        effects: EffectTree::new(),
-        scrolls: ScrollTree::new(),
-        hit_regions: HitTestRegions::default(),
-        dirty_rects: Vec::new(),
-        full_redraw: true,
-    };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-    let px = readback_rgba8(&device, &queue, &tex, extent);
-    for y in 58..102usize {
-        for x in 66..222usize {
-            let p = &px[(y * 320 + x) * 4..][..4];
-            assert_eq!(p, &[0, 0, 0, 0], "PunchHole failed to clear ({x},{y}): {p:?}");
-        }
-    }
-    let outside = &px[(80 * 320 + 32) * 4..][..4];
-    assert!(outside[3] > 200, "surrounding panel alpha erased: {outside:?}");
-}
-
-#[test]
 fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
     let (device, queue) = headless_device();
     struct ShadowCase {

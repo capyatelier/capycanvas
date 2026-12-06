@@ -54,7 +54,7 @@ impl PanelModule for NavigatorPanel {
         let overview_node = ctx.scoped_node(NAVIGATOR_OVERVIEW_NODE_ID);
         let ov_state = ctx.interaction_for(&ov_part, Some(overview_node));
         let geometry = NavigatorGeometry::new(&snapshot.camera, doc_size, [overview_r.width, overview_r.height]);
-        let image = layer_ui_kit::components::charts::NavigatorImage { geometry, clip: ctx.visible_clip(), scale: self.last_scale, visible: ctx.interactive() };
+        let image = layer_ui_kit::components::charts::NavigatorImage { geometry, clip: ctx.visible_clip(), scale: self.last_scale };
         if let Some(overview) = paint_navigator_frame(&mut ctx.paint, ctx.theme, overview_r, ov_state, image) {
             ctx.output.navigator_overviews.push(overview);
         }

@@ -1432,17 +1432,16 @@ pub fn paint_waveform_chart<T, O>(
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavigatorOverviewSpec {
-    pub overview_rect: Rect,
-    pub clip_rect: Rect,
-    pub opacity: f32,
+    pub extent: [u32; 2],
     pub outline_linear: [f32; 3],
 }
+
+pub const NAVIGATOR_TEXTURE_ID: u64 = 0x4e41_5649_4741_544f;
 
 pub struct NavigatorImage {
     pub geometry: Option<layer_ui::NavigatorGeometry>,
     pub clip: Rect,
     pub scale: f32,
-    pub visible: bool,
 }
 
 pub fn paint_navigator_frame<T, O>(
@@ -1457,13 +1456,12 @@ pub fn paint_navigator_frame<T, O>(
             .stroke(theme.palette.accent, 1.5, 0.0, StrokeAlign::Inside)
             .finish();
     }
-    let bounds = crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y);
-    let clip_rect = snap_rect_inward(bounds, image.scale).intersect(image.clip);
-    if clip_rect.is_empty() { return None; }
-    ctx.punch_hole(clip_rect);
+    let bounds = snap_rect_inward(crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y), image.scale);
+    if bounds.intersect(image.clip).is_empty() { return None; }
+    ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
     let [r, g, b, _] = theme.palette.text.0;
     Some(NavigatorOverviewSpec {
-        overview_rect: rect, clip_rect, opacity: if image.visible { 1.0 } else { 0.0 },
+        extent: [bounds.width, bounds.height].map(|side| (side * image.scale).round().max(1.0) as u32),
         outline_linear: [r, g, b].map(layer_core::color::srgb_decode),
     })
 }

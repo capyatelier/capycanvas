@@ -865,6 +865,8 @@ struct CompositorLoop<App: CtkApp> {
     frame_scene: Option<SceneTransaction>,
     latest_frame: Option<Arc<crate::state::Frame>>,
     backdrop_source: Option<Arc<dyn BackdropSource>>,
+    host_textures: Option<Arc<dyn crate::platform::HostTextureSource>>,
+    host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     motion: CompositorMotionState,
     scroll_order: ScrollInputOrder,
     configure: MainConfigureTracker,
@@ -1000,6 +1002,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             frame_scene: None,
             latest_frame: None,
             backdrop_source: None,
+            host_textures: None,
+            host_texture_revisions: HashMap::new(),
             motion: CompositorMotionState::new(),
             scroll_order: ScrollInputOrder::default(),
             configure: MainConfigureTracker::default(),
@@ -1035,6 +1039,26 @@ impl<App: CtkApp> CompositorLoop<App> {
             _instance: instance,
             platform,
         })
+    }
+
+    fn sync_host_textures(&mut self) {
+        let Some(source) = &self.host_textures else { return };
+        let mut changed = Vec::new();
+        for texture in source.latest() {
+            let current = (texture.revision, texture.texture.clone());
+            if self.host_texture_revisions.insert(texture.id, current.clone()) == Some(current) { continue; }
+            let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.driver.renderer.register_texture(&self.device, texture.id, &view);
+            changed.push(texture.id);
+        }
+        let Some(scene) = self.latest_frame.as_ref().map(|frame| &frame.scene).filter(|_| !changed.is_empty()) else { return };
+        let window = ctk_scene::Rect::new(0.0, 0.0, scene.display_list.viewport.width, scene.display_list.viewport.height);
+        let damage = scene.display_list.commands.iter()
+            .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if changed.contains(texture_id)))
+            .map(|cmd| cmd.world_bounds(&scene.transforms).expand(1.0).intersect(window))
+            .filter(|rect| !rect.is_empty());
+        self.pending_damage.dirty_rects.extend(damage);
+        self.dirty = true;
     }
 
     fn process(&mut self, msg: CompMsg) {
@@ -1138,6 +1162,11 @@ impl<App: CtkApp> CompositorLoop<App> {
             CompMsg::SetBackdropSource(source) => {
                 self.backdrop_source = Some(source);
             }
+            CompMsg::SetHostTextures(source) => {
+                self.host_textures = Some(source);
+                self.sync_host_textures();
+            }
+            CompMsg::HostTexturesChanged => self.sync_host_textures(),
             CompMsg::PopupScene {
                 slot,
                 generation,
