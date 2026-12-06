@@ -11,6 +11,24 @@ use crate::widget::range_slider::{RANGE_SLIDER_INSET, RangeSliderOutcome, RangeS
 use crate::widget::text_field::{TextField, TextFieldEvent, TextFieldView};
 
 pub const SCRUB_DRAG_SLOP: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrubDrag {
+    start_y: f32,
+    moved: bool,
+}
+
+impl ScrubDrag {
+    pub fn press(y: f32) -> Self { Self { start_y: y, moved: false } }
+    pub fn moved(&self) -> bool { self.moved }
+    pub fn pixels(&self, y: f32) -> f32 { self.start_y - y }
+
+    pub fn drag(&mut self, y: f32) -> Option<f32> {
+        let pixels = self.pixels(y);
+        self.moved |= pixels.abs() >= SCRUB_DRAG_SLOP;
+        self.moved.then_some(pixels)
+    }
+}
 pub const READOUT_PAD_X: f32 = 6.0;
 
 pub trait NumberFieldPolicy {
@@ -131,7 +149,7 @@ pub enum NumberFieldState {
         last_y: f32,
         current: f64,
         fine: bool,
-        moved: bool,
+        drag: ScrubDrag,
     },
     Editing {
         field: TextField,
@@ -257,7 +275,7 @@ impl NumberFieldState {
                     last_y: event.pos[1],
                     current: current_value,
                     fine: event.modifiers.shift,
-                    moved: false,
+                    drag: ScrubDrag::press(event.pos[1]),
                 };
                 NumberFieldOutcome::Capture
             }
@@ -268,20 +286,17 @@ impl NumberFieldState {
                     last_y,
                     current,
                     fine,
-                    moved,
+                    drag,
                     ..
                 } = self
                 else {
                     return NumberFieldOutcome::Ignored;
                 };
                 let next_fine = event.modifiers.shift;
-                if !*moved {
-                    if (event.pos[1] - *base_y).abs() < SCRUB_DRAG_SLOP {
-                        *fine = next_fine;
-                        *last_y = event.pos[1];
-                        return NumberFieldOutcome::Capture;
-                    }
-                    *moved = true;
+                if drag.drag(event.pos[1]).is_none() {
+                    *fine = next_fine;
+                    *last_y = event.pos[1];
+                    return NumberFieldOutcome::Capture;
                 }
                 if *fine != next_fine {
                     *scrub_origin = *current;
@@ -297,8 +312,8 @@ impl NumberFieldState {
             PointerPhase::Up => {
                 let prev = std::mem::replace(self, Self::Idle);
                 match prev {
-                    Self::Scrubbing { origin, current, moved, .. } => {
-                        if moved {
+                    Self::Scrubbing { origin, current, drag, .. } => {
+                        if drag.moved() {
                             NumberFieldOutcome::Committed(current)
                         } else {
                             self.begin_edit(origin, readout_rect, font_size, scale, policy);

@@ -1826,6 +1826,136 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     assert_eq!(host.interaction(&ToyKey::Button), crate::Interaction::FOCUSED);
 }
 
+fn text_key(keysym: u32, utf8: &str, ctrl: bool, shift: bool) -> crate::KeyPress {
+    crate::KeyPress { keysym, utf8: utf8.into(), modifiers: crate::KeyModifiers { ctrl, shift, ..Default::default() } }
+}
+
+fn typed(field: &mut crate::TextField, text: &str) {
+    for c in text.chars() { let _ = field.key(&text_key(c as u32, &c.to_string(), false, false)); }
+}
+
+fn copied(field: &mut crate::TextField) -> Vec<Effect> { field.key(&text_key(0x63, "", true, false)).effects_vec() }
+
+#[test]
+fn t2_caret_insert_delete_home_end_shift_arrows_and_select_all() {
+    use crate::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_END, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_RIGHT};
+    let mut field = crate::TextField::default();
+    field.open("abc", 13.0, 1.0);
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    typed(&mut field, "d");
+    let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+    typed(&mut field, "x");
+    assert_eq!(field.value(), "xabcd");
+    let _ = field.key(&text_key(KEYSYM_RIGHT, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_BACKSPACE, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_DELETE, "", false, false));
+    assert_eq!(field.value(), "xcd");
+    let _ = field.key(&text_key(KEYSYM_END, "", false, true));
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("cd".into())]);
+    let _ = field.key(&text_key(KEYSYM_LEFT, "", false, true));
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("c".into())]);
+    let _ = field.key(&text_key(0x61, "a", true, false));
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("xcd".into())]);
+}
+
+#[test]
+fn t4_ctrl_arrows_move_and_select_by_word_and_ctrl_backspace_deletes_the_previous_word() {
+    use crate::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_END, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_RIGHT};
+    let mut field = crate::TextField::default();
+    field.open("red green blue", 13.0, 1.0);
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_LEFT, "", true, true));
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("blue".into())]);
+    let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_RIGHT, "", true, false));
+    let _ = field.key(&text_key(KEYSYM_RIGHT, "", true, true));
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText(" green".into())]);
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_LEFT, "", true, false));
+    typed(&mut field, "x");
+    assert_eq!(field.value(), "red green xblue");
+    let _ = field.key(&text_key(KEYSYM_BACKSPACE, "", true, false));
+    assert_eq!(field.value(), "red green blue");
+    let _ = field.key(&text_key(KEYSYM_BACKSPACE, "", true, false));
+    assert_eq!(field.value(), "red blue");
+    let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_DELETE, "", true, false));
+    assert_eq!(field.value(), "blue");
+}
+
+#[test]
+fn t3_pointer_drag_double_click_triple_click_and_shift_click_select() {
+    use crate::{MouseButton, PointerEvent};
+    let mut field = crate::TextField::default();
+    field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+    field.open("red green blue", 13.0, 1.0);
+    let at = |field: &mut crate::TextField, phase, x: f32, ns: u64, shift: bool| {
+        let event = PointerEvent::mouse(MouseButton::Primary, phase, [x, 12.0], [400.0, 24.0], ns)
+            .with_modifiers(crate::KeyModifiers { shift, ..Default::default() });
+        let _ = field.pointer(&event, true);
+    };
+    at(&mut field, PointerPhase::Down, 0.0, 1_000_000_000, false);
+    at(&mut field, PointerPhase::Move, 200.0, 1_010_000_000, false);
+    at(&mut field, PointerPhase::Up, 200.0, 1_020_000_000, false);
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
+    let ms = 1_000_000;
+    at(&mut field, PointerPhase::Down, 40.0, 3_000 * ms, false);
+    at(&mut field, PointerPhase::Up, 40.0, 3_010 * ms, false);
+    at(&mut field, PointerPhase::Down, 40.0, 3_100 * ms, false);
+    at(&mut field, PointerPhase::Up, 40.0, 3_110 * ms, false);
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("green".into())]);
+    at(&mut field, PointerPhase::Down, 40.0, 3_200 * ms, false);
+    at(&mut field, PointerPhase::Up, 40.0, 3_210 * ms, false);
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
+    at(&mut field, PointerPhase::Down, 1.0, 6_000 * ms, false);
+    at(&mut field, PointerPhase::Up, 1.0, 6_010 * ms, false);
+    at(&mut field, PointerPhase::Down, 200.0, 7_000 * ms, true);
+    at(&mut field, PointerPhase::Up, 200.0, 7_010 * ms, true);
+    assert_eq!(copied(&mut field), [Effect::WriteClipboardText("red green blue".into())]);
+}
+
+#[test]
+fn t7_long_text_scrolls_to_reveal_the_caret_and_clips_to_the_field() {
+    use crate::text_edit::{KEYSYM_END, KEYSYM_HOME};
+    use crate::{DefaultClass, DefaultTheme, Interaction, MouseButton, PaintCtx, PointerEvent};
+    let rect = Rect::new(10., 0., 80., 28.);
+    let theme = DefaultTheme::dark();
+    let mut field = crate::TextField::default();
+    field.place(Some(rect));
+    field.open("a long layer name that overflows the field", 13.0, 1.0);
+    let paint = |field: &crate::TextField| {
+        let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([120., 40.], 1.0, false, crate::InteractionSnapshot::empty());
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        crate::TextFieldView { class: DefaultClass, field, rect, state: Interaction::FOCUSED, placeholder: None, invalid: false }.paint(&mut ctx, &theme);
+        let run = out.list.commands.iter().find_map(|c| if let DrawCmd::TextRun(r) = c { Some(r.rect) } else { None }).unwrap();
+        let caret = out.list.commands.iter().filter_map(|c| if let DrawCmd::QuadSdf { rect, .. } = c { Some(*rect) } else { None }).next_back().unwrap();
+        (run, caret)
+    };
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    let (run, caret) = paint(&field);
+    assert!(run.x < rect.x - 100.0, "the run scrolls left to show the end: {run:?}");
+    assert!(caret.x >= rect.x && caret.max_x() <= rect.max_x(), "the caret stays inside the field: {caret:?}");
+    let click = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [caret.x, 14.0], [120., 40.], 1);
+    let _ = field.pointer(&click, true);
+    let _ = field.pointer(&PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [caret.x, 14.0], [120., 40.], 2), true);
+    typed(&mut field, "!");
+    assert_eq!(field.value(), "a long layer name that overflows the field!");
+    let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+    let (run, caret) = paint(&field);
+    assert!(run.x > rect.x && run.x < caret.x + 1.0, "Home scrolls back to the start: {run:?} {caret:?}");
+}
+
+#[test]
+fn l5_scrub_drag_reports_raw_pixels_once_past_the_shared_slop() {
+    let mut drag = crate::ScrubDrag::press(50.0);
+    assert_eq!(drag.drag(50.0 - crate::SCRUB_DRAG_SLOP * 0.5), None);
+    assert!(!drag.moved());
+    assert_eq!(drag.drag(50.0 - crate::SCRUB_DRAG_SLOP), Some(crate::SCRUB_DRAG_SLOP));
+    assert_eq!(drag.drag(52.0), Some(-2.0), "once moved, returning inside the slop keeps scrubbing");
+    assert!(drag.moved());
+    assert_eq!(drag.pixels(40.0), 10.0);
+}
+
 #[test]
 fn text_field_copies_cuts_and_pastes_through_clipboard_effects() {
     use crate::{ImeEvent, KeyModifiers, KeyPress};

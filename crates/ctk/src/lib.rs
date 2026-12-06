@@ -129,7 +129,7 @@ pub use widget::{
     LabeledSliderLayout, LinearNumberPolicy, MenuBar, MenuButton, MenuButtonLayout,
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
-    RangeSliderState, RangeSliderStyle, SCRUB_DRAG_SLOP, ScrollAreaKey, ScrollBinding, Scrollbar,
+    RangeSliderState, RangeSliderStyle, SCRUB_DRAG_SLOP, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
     SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextField,
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };

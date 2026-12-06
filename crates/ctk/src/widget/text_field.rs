@@ -103,12 +103,11 @@ impl TextField {
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         match event.phase {
             PointerPhase::Down if over => {
-                if self.clicks.record((), event.pos, event.now_ns) {
-                    editor.select_word_at(event.pos);
-                } else if event.modifiers.shift {
-                    editor.extend_to_point(event.pos);
-                } else {
-                    editor.move_to_point(event.pos);
+                match self.clicks.record_count((), event.pos, event.now_ns) {
+                    3.. => editor.select_line_at(event.pos),
+                    2 => editor.select_word_at(event.pos),
+                    _ if event.modifiers.shift => editor.extend_to_point(event.pos),
+                    _ => editor.move_to_point(event.pos),
                 }
                 self.selecting = true;
                 let out = self.changed().with_capture();
@@ -250,7 +249,12 @@ impl<C: Copy> TextFieldView<'_, C> {
             Some(hint) => (hint, style.placeholder_color),
             None => (geometry.display_text.as_str(), style.text_color),
         };
-        ctx.declare(line).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
+        if geometry.text_width <= line.width {
+            ctx.declare(line).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
+        } else {
+            let run = Rect::new(line.x - geometry.scroll_x, line.y, geometry.text_width + line.width, line.height);
+            ctx.with_clip(line, Radii::ZERO, |ctx| ctx.declare(run).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish());
+        }
         if let Some(underline) = geometry.preedit_underline {
             ctx.declare(Rect::new(line.x + underline.x, r.max_y() - 3.0, underline.width, underline.height))
                 .radii(Radii::uniform(0.5)).fill(style.preedit_color).finish();

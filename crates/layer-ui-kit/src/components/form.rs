@@ -1231,7 +1231,7 @@ pub enum FormEvent<I> {
     Key { item: I, key: KeyPress },
 }
 
-struct FieldPress<I> { item: I, start: [f32; 2], scrubbing: bool }
+struct FieldPress<I> { item: I, drag: ctk::ScrubDrag }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
@@ -1386,20 +1386,17 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         if event.phase == PointerPhase::Down {
             let (part, _) = pressed.filter(|(part, _)| part.target == FormTarget::Field && self.scrubs.contains(&part.item))?;
             if self.fields.get(&part.item).is_some_and(|field| field.focused_by(focused)) { return None; }
-            self.press = Some(FieldPress { item: part.item, start: event.pos, scrubbing: false });
+            self.press = Some(FieldPress { item: part.item, drag: ctk::ScrubDrag::press(event.pos[1]) });
             return Some(Update::consumed().with_capture());
         }
         let press = self.press.as_mut()?;
-        let pixels = press.start[1] - event.pos[1];
-        let scrub = |item, phase| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
+        let scrub = |item, phase, pixels| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
         match event.phase {
-            PointerPhase::Move => {
-                press.scrubbing |= pixels.abs() >= 4.0;
-                Some(if press.scrubbing { Update::intent(scrub(press.item, PointerPhase::Move)) } else { Update::consumed() })
-            }
+            PointerPhase::Move => Some(press.drag.drag(event.pos[1])
+                .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, PointerPhase::Move, pixels)))),
             PointerPhase::Up | PointerPhase::Cancel => {
                 let press = self.press.take()?;
-                if press.scrubbing { return Some(Update::intent(scrub(press.item, event.phase)).with_release()); }
+                if press.drag.moved() { return Some(Update::intent(scrub(press.item, event.phase, press.drag.pixels(event.pos[1]))).with_release()); }
                 let node = self.fields.get(&press.item).and_then(TextField::node);
                 Some(node.map_or_else(Update::consumed, |node| Update::consumed().with_focus(node)).with_release())
             }
@@ -1608,6 +1605,21 @@ mod tests {
         assert_eq!(host.slider_value(7, 0.1), dragged);
         assert!(host.acknowledge(41));
         assert_eq!(host.slider_value(7, 0.5), 0.5, "once acknowledged the published value wins");
+    }
+
+    #[test]
+    fn l5_form_scrub_starts_at_the_shared_ctk_slop_and_reports_raw_pixels() {
+        let mut host = FormHost::<u8>::default();
+        host.sync((1, 0), [(0, FormValue::Scrub("59"))], None, 13.);
+        let field = Some((FormPart { item: 0, target: FormTarget::Field }, Rect::new(0., 0., 60., 30.)));
+        let primary = |phase, y, now| PointerEvent::mouse(MouseButton::Primary, phase, [10., y], [400., 400.], now);
+        let _ = host.pointer(field, &primary(PointerPhase::Down, 20., 1), None);
+        let still = host.pointer(None, &primary(PointerPhase::Move, 20. - ctk::SCRUB_DRAG_SLOP * 0.5, 2), None);
+        assert!(still.consumed && still.intents_iter().next().is_none());
+        let moved = host.pointer(None, &primary(PointerPhase::Move, 20. - ctk::SCRUB_DRAG_SLOP, 3), None);
+        assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == ctk::SCRUB_DRAG_SLOP));
+        let back = host.pointer(None, &primary(PointerPhase::Move, 21., 4), None);
+        assert!(matches!(back.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == -1.));
     }
 
     #[test]

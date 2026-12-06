@@ -19,7 +19,7 @@ pub use dial::{Dial, DialOutcome, DialState, DialStyle};
 pub use menu_button::{MenuButton, MenuButtonLayout};
 pub use number_field::{
     LinearNumberPolicy, NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle,
-    READOUT_PAD_X, SCRUB_DRAG_SLOP,
+    READOUT_PAD_X, SCRUB_DRAG_SLOP, ScrubDrag,
 };
 pub use range_slider::{
     RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderOutcome, RangeSliderState,

@@ -184,6 +184,15 @@ struct ClickRecord<T> {
     target: T,
     pos: [f32; 2],
     time_ns: u64,
+    count: u32,
+}
+
+impl<T: PartialEq> ClickRecord<T> {
+    fn repeated_by(&self, target: &T, pos: [f32; 2], now_ns: u64, policy: DoubleClickPolicy) -> bool {
+        self.target == *target
+            && now_ns.saturating_sub(self.time_ns) <= policy.interval_ns
+            && (pos[0] - self.pos[0]).hypot(pos[1] - self.pos[1]) <= policy.distance
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -239,13 +248,19 @@ impl<T> DoubleClickTracker<T> {
     where
         T: PartialEq,
     {
-        let is_double = self.last.as_ref().is_some_and(|prev| {
-            prev.target == target
-                && now_ns.saturating_sub(prev.time_ns) <= policy.interval_ns
-                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= policy.distance
-        });
-        self.last = (!is_double).then_some(ClickRecord { target, pos, time_ns: now_ns });
+        let is_double = self.last.as_ref().is_some_and(|prev| prev.repeated_by(&target, pos, now_ns, policy));
+        self.last = (!is_double).then_some(ClickRecord { target, pos, time_ns: now_ns, count: 1 });
         is_double
+    }
+
+    pub fn record_count(&mut self, target: T, pos: [f32; 2], now_ns: u64) -> u32
+    where
+        T: PartialEq,
+    {
+        let policy = DoubleClickPolicy::default();
+        let count = self.last.as_ref().filter(|prev| prev.repeated_by(&target, pos, now_ns, policy)).map_or(1, |prev| prev.count + 1);
+        self.last = Some(ClickRecord { target, pos, time_ns: now_ns, count });
+        count
     }
 }
 

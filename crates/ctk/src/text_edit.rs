@@ -128,11 +128,14 @@ pub struct InlineEditorGeometry {
     pub selection_rects: Vec<Rect>,
     pub caret_rect: Option<Rect>,
     pub preedit_underline: Option<Rect>,
+    pub scroll_x: f32,
+    pub text_width: f32,
 }
 
 pub struct InlineTextEditor {
     pub box_rect: Rect,
     scale: f32,
+    scroll_x: std::cell::Cell<f32>,
     editor: PlainEditor<()>,
     fonts: std::sync::Arc<ResidentFontStore>,
     font_epoch: u64,
@@ -161,7 +164,7 @@ impl InlineTextEditor {
         let font_cx = if font_epoch == 0 { FontContext::new() } else { resident };
         let mut this = Self {
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
-            scale, editor, fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
+            scale, scroll_x: std::cell::Cell::new(0.0), editor, fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
         };
         this.refresh_fonts_for_text();
         this.editor.driver(&mut this.font_cx, &mut this.layout_cx).select_all();
@@ -253,18 +256,20 @@ impl InlineTextEditor {
             }
             KEYSYM_LEFT => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                if key.modifiers.shift {
-                    drv.select_left();
-                } else {
-                    drv.move_left();
+                match (key.modifiers.shift, key.modifiers.ctrl) {
+                    (true, true) => drv.select_word_left(),
+                    (true, false) => drv.select_left(),
+                    (false, true) => drv.move_word_left(),
+                    (false, false) => drv.move_left(),
                 }
             }
             KEYSYM_RIGHT => {
                 let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
-                if key.modifiers.shift {
-                    drv.select_right();
-                } else {
-                    drv.move_right();
+                match (key.modifiers.shift, key.modifiers.ctrl) {
+                    (true, true) => drv.select_word_right(),
+                    (true, false) => drv.select_right(),
+                    (false, true) => drv.move_word_right(),
+                    (false, false) => drv.move_right(),
                 }
             }
             KEYSYM_HOME => {
@@ -341,7 +346,21 @@ impl InlineTextEditor {
     }
 
     fn layout_point(&self, point: [f32; 2]) -> (f32, f32) {
-        ((point[0] - self.box_rect.x) * self.scale, (point[1] - self.box_rect.y).max(0.0) * self.scale)
+        ((point[0] - self.box_rect.x + self.scroll_x.get()) * self.scale, (point[1] - self.box_rect.y).max(0.0) * self.scale)
+    }
+
+    fn text_width(&self) -> f32 {
+        self.editor.try_layout().map_or(0.0, |layout| layout.full_width() / self.scale.max(0.5))
+    }
+
+    fn reveal_caret(&self, width: f32) -> f32 {
+        const CARET_ROOM: f32 = 2.0;
+        let inv_scale = 1.0 / self.scale.max(0.5);
+        let caret = self.editor.cursor_geometry(1.0).map_or(0.0, |bb| bb.x0 as f32 * inv_scale);
+        let max_scroll = (self.text_width() + CARET_ROOM - width).max(0.0);
+        let scroll = self.scroll_x.get().min(caret).max(caret + CARET_ROOM - width).clamp(0.0, max_scroll);
+        self.scroll_x.set(scroll);
+        scroll
     }
 
     pub fn move_to_point(&mut self, point: [f32; 2]) {
@@ -357,6 +376,11 @@ impl InlineTextEditor {
     pub fn select_word_at(&mut self, point: [f32; 2]) {
         let (x, y) = self.layout_point(point);
         self.editor.driver(&mut self.font_cx, &mut self.layout_cx).select_word_at_point(x, y);
+    }
+
+    pub fn select_line_at(&mut self, point: [f32; 2]) {
+        let (x, y) = self.layout_point(point);
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).select_line_at_point(x, y);
     }
 
     pub fn move_to_text_end(&mut self) {
@@ -377,8 +401,9 @@ impl InlineTextEditor {
             .refresh_layout();
         let inv_scale = 1.0 / self.scale.max(0.5);
         let area = self.editor.ime_cursor_area();
-        let x0 = (area.x0 as f32 * inv_scale).clamp(0.0, self.box_rect.width.max(1.0));
-        let x1 = (area.x1 as f32 * inv_scale).clamp(x0, self.box_rect.width.max(1.0));
+        let scroll = self.reveal_caret(self.box_rect.width);
+        let x0 = (area.x0 as f32 * inv_scale - scroll).clamp(0.0, self.box_rect.width.max(1.0));
+        let x1 = (area.x1 as f32 * inv_scale - scroll).clamp(x0, self.box_rect.width.max(1.0));
         let y0 = (area.y0 as f32 * inv_scale).clamp(0.0, self.box_rect.height.max(1.0));
         let y1 = (area.y1 as f32 * inv_scale).clamp(y0, self.box_rect.height.max(1.0));
         let rect = Rect::new(
@@ -406,20 +431,21 @@ impl InlineTextEditor {
         let inv_scale = 1.0 / self.scale.max(0.5);
         let max_w = line.width.max(4.0);
         let box_h = line.height.max(14.0);
+        let scroll_x = self.reveal_caret(max_w);
         let selection_rects: Vec<Rect> = self
             .editor
             .selection_geometry()
             .into_iter()
             .filter_map(|(bb, _)| {
-                let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
-                let w = ((bb.x1 - bb.x0) as f32 * inv_scale).clamp(0.0, max_w - x);
+                let x = (bb.x0 as f32 * inv_scale - scroll_x).clamp(0.0, max_w);
+                let w = (bb.x1 as f32 * inv_scale - scroll_x).clamp(0.0, max_w) - x;
                 let y = (bb.y0 as f32 * inv_scale).clamp(0.0, box_h);
                 let h = ((bb.y1 - bb.y0) as f32 * inv_scale).clamp(10.0, box_h - y);
                 (w > 0.5).then_some(Rect::new(x, y, w, h))
             })
             .collect();
         let caret_rect = self.editor.cursor_geometry(1.5 * self.scale).map(|bb| {
-            let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
+            let x = (bb.x0 as f32 * inv_scale - scroll_x).clamp(0.0, max_w);
             let y = (bb.y0 as f32 * inv_scale).clamp(0.0, (box_h - 10.0).max(0.0));
             let h = ((bb.y1 - bb.y0) as f32 * inv_scale).clamp(12.0, box_h);
             Rect::new(x, y, 1.5, h)
@@ -429,8 +455,8 @@ impl InlineTextEditor {
             let cursor = |index| parley::Cursor::from_byte_index(layout, index,
                 if index == self.raw_text().len() { parley::layout::Affinity::Upstream } else { parley::layout::Affinity::Downstream });
             parley::Selection::new(cursor(range.start), cursor(range.end)).geometry_with(layout, |bb, _| {
-                let x = (bb.x0 as f32 * inv_scale).clamp(0.0, max_w);
-                let right = (bb.x1 as f32 * inv_scale).clamp(x, max_w);
+                let x = (bb.x0 as f32 * inv_scale - scroll_x).clamp(0.0, max_w);
+                let right = (bb.x1 as f32 * inv_scale - scroll_x).clamp(x, max_w);
                 let mark = Rect::new(x, (box_h - 3.0).max(2.0), (right - x).max(1.0), 1.5);
                 preedit_underline = Some(preedit_underline.map_or(mark, |existing| existing.union(mark)));
             });
@@ -440,6 +466,8 @@ impl InlineTextEditor {
             selection_rects,
             caret_rect,
             preedit_underline,
+            scroll_x,
+            text_width: self.text_width(),
         }
     }
 }
