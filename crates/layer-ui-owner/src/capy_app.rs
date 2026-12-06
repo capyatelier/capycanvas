@@ -6,10 +6,7 @@ use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
-use ctk_runtime::router::{
-    ContentEventSink, PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind,
-    RoutedContentEvent,
-};
+use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
 use ctk_runtime::state::{
     ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
@@ -442,73 +439,42 @@ fn to_pointer_button(button: MouseButton) -> PointerButton {
     }
 }
 
-fn to_engine_pen_phase(phase: PenContactPhase) -> PenPhase {
-    match phase {
-        PenContactPhase::Hover => PenPhase::Hover,
-        PenContactPhase::Down => PenPhase::Down,
-        PenContactPhase::Move => PenPhase::Move,
-        PenContactPhase::Up => PenPhase::Up,
-        PenContactPhase::Cancel => PenPhase::Cancel,
-    }
+fn hex_id(id: Option<u16>) -> Option<String> {
+    id.map(|id| format!("{id:04x}"))
 }
 
-fn to_tool_kind(tool: PenToolKind) -> ToolKind {
-    match tool {
-        PenToolKind::Pen => ToolKind::Pen,
-        PenToolKind::Eraser => ToolKind::Eraser,
-    }
-}
-
-pub fn wayland_pen_device_info(desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
-    let name = if desc.name.is_empty() {
-        "Wayland Tablet"
-    } else {
-        desc.name.as_str()
-    };
-    let identity = serde_json::json!([
-        desc.vendor_hex.as_deref(),
-        desc.product_hex.as_deref(),
-        name,
-        desc.hardware_serial,
-        desc.hardware_id_wacom
-    ]);
+pub fn wayland_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
+    let identity = &device.identity;
+    let name = if identity.name.is_empty() { "Wayland Tablet" } else { &identity.name };
+    let key = serde_json::json!([hex_id(identity.vendor), hex_id(identity.product), name, identity.serial, identity.hardware_id]);
     Arc::new(PenDeviceInfo {
-        id: desc.device_id,
-        key: format!("gtk:{identity}"),
+        id: device.id,
+        key: format!("gtk:{key}"),
         label: name.to_owned(),
         native_to_surface: TiltAxes::default(),
     })
 }
 
-pub fn headless_pen_device_info(desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
+pub fn headless_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
     Arc::new(PenDeviceInfo {
-        id: desc.device_id,
+        id: device.id,
         key: "headless:pen".into(),
-        label: if desc.name.is_empty() {
+        label: if device.identity.name.is_empty() {
             "Headless Pen".into()
         } else {
-            desc.name.clone()
+            device.identity.name.to_string()
         },
         native_to_surface: TiltAxes::default(),
     })
 }
 
-pub fn win32_pen_device_info(desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
-    let name = if desc.name.is_empty() {
-        "Windows Pen"
-    } else {
-        desc.name.as_str()
-    };
-    let identity = serde_json::json!([
-        desc.vendor_hex.as_deref(),
-        desc.product_hex.as_deref(),
-        name,
-        desc.hardware_serial,
-        desc.hardware_id_wacom
-    ]);
+pub fn win32_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
+    let identity = &device.identity;
+    let name = if identity.name.is_empty() { "Windows Pen" } else { &identity.name };
+    let key = serde_json::json!([hex_id(identity.vendor), hex_id(identity.product), name, identity.serial, identity.hardware_id]);
     Arc::new(PenDeviceInfo {
-        id: desc.device_id,
-        key: format!("win32:{identity}"),
+        id: device.id,
+        key: format!("win32:{key}"),
         label: name.to_owned(),
         native_to_surface: TiltAxes::default(),
     })
@@ -620,7 +586,7 @@ pub(crate) fn undo_redo_shortcut(
     None
 }
 
-pub type PenInfoResolver = Arc<dyn Fn(&PenDeviceDescriptor) -> Arc<PenDeviceInfo> + Send + Sync>;
+pub type PenInfoResolver = Arc<dyn Fn(&InputDevice) -> Arc<PenDeviceInfo> + Send + Sync>;
 
 pub struct CapyContentSink {
     owner: OwnerSender,
@@ -640,10 +606,10 @@ impl CapyContentSink {
         }
     }
 
-    fn resolve_pen_info(&self, desc: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
+    fn resolve_pen_info(&self, desc: &InputDevice) -> Arc<PenDeviceInfo> {
         let mut cache = self.pen_info_cache.lock().unwrap();
         cache
-            .entry(desc.device_id)
+            .entry(desc.id)
             .or_insert_with(|| (self.pen_info_fn)(desc))
             .clone()
     }
@@ -719,55 +685,9 @@ impl ContentEventSink for CapyContentSink {
                 });
             }
             RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
-            RoutedContentEvent::Pen(sample) => {
-                let info = self.resolve_pen_info(&sample.device);
-                let PenSample {
-                    device,
-                    sequence,
-                    timestamp_ns,
-                    phase,
-                    position_physical,
-                    pressure,
-                    tilt_radians,
-                    twist_radians,
-                    distance,
-                    tool,
-                    has_tilt,
-                    has_rotation,
-                    buttons,
-                } = sample;
-                let mut flag_bits = SampleFlags::PRIMARY.0;
-                if device.indirect_pointer {
-                    flag_bits |= SampleFlags::INDIRECT_POINTER.0;
-                }
-                if has_tilt {
-                    flag_bits |= SampleFlags::MEASURED_TILT.0;
-                }
-                if has_rotation {
-                    flag_bits |= SampleFlags::BARREL_TWIST.0;
-                }
-                let pen_event = PenEvent {
-                    device_id: device.device_id,
-                    sequence,
-                    timestamp_ns,
-                    view_revision: 0,
-                    surface_position: Point {
-                        x: position_physical[0],
-                        y: position_physical[1],
-                    },
-                    pressure,
-                    tilt_radians,
-                    twist_radians,
-                    distance,
-                    phase: to_engine_pen_phase(phase),
-                    tool: to_tool_kind(tool),
-                    flags: SampleFlags(flag_bits),
-                };
-                self.owner.send(OwnerMsg::Pen {
-                    event: pen_event,
-                    info,
-                    buttons,
-                });
+            RoutedContentEvent::Contact { batch, .. } => {
+                let info = self.resolve_pen_info(&batch.device);
+                self.owner.send(OwnerMsg::Contact { batch, info });
             }
             RoutedContentEvent::ContentGeometry { layout } => {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
@@ -1398,6 +1318,18 @@ mod tests {
         ]);
     }
 
+    fn test_pen_device(id: u64, vendor: u16, product: u16, name: &str, serial: u64, hardware_id: u64) -> InputDevice {
+        InputDevice {
+            id,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity { vendor: Some(vendor), product: Some(product), name: name.into(), serial, hardware_id, os_key: None },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: InputDevice::UPRIGHT_TILT,
+        }
+    }
+
     #[test]
     fn still_backdrop_regions_keep_the_glass_corner_shape() {
         let backdrop = |shape| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape };
@@ -1408,30 +1340,14 @@ mod tests {
 
     #[test]
     fn tool_key_matches_gtk_identity_format() {
-        let desc = PenDeviceDescriptor {
-            device_id: 2,
-            vendor_hex: Some("056a".into()),
-            product_hex: Some("1234".into()),
-            name: "CapyCanvas test tablet".into(),
-            hardware_serial: 42,
-            hardware_id_wacom: 7,
-            indirect_pointer: false,
-        };
+        let desc = test_pen_device(2, 0x056a, 0x1234, "CapyCanvas test tablet", 42, 7);
         let info = wayland_pen_device_info(&desc);
         assert_eq!(info.key, r#"gtk:["056a","1234","CapyCanvas test tablet",42,7]"#);
     }
 
     #[test]
     fn win32_pen_device_info_uses_win32_key_format() {
-        let desc = PenDeviceDescriptor {
-            device_id: 3,
-            vendor_hex: Some("045e".into()),
-            product_hex: Some("0999".into()),
-            name: "Surface Slim Pen".into(),
-            hardware_serial: 99,
-            hardware_id_wacom: 0,
-            indirect_pointer: false,
-        };
+        let desc = test_pen_device(3, 0x045e, 0x0999, "Surface Slim Pen", 99, 0);
         let info = win32_pen_device_info(&desc);
         assert_eq!(info.key, r#"win32:["045e","0999","Surface Slim Pen",99,0]"#);
     }
@@ -1504,7 +1420,7 @@ mod tests {
     fn layers_blend_end_to_end_mouse_pen_keyboard_a11y_undo_and_outside_press() {
         use ctk::{KeyModifiers, MouseButton};
         use ctk_runtime::platform::{AccessibilityPlatform, LoopWaker, ShellHandle};
-        use ctk_runtime::router::{InputRouter, InputTimestamp, PenContactPhase, RouterAction, RouterInput};
+        use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput};
         use ctk_runtime::state::{
             CompSender, Delivery, PopupOpenSpec, PopupSlot, PopupSurface, SharedState, ShellCmd,
             ShellUiSender, UiMsg,
@@ -1797,15 +1713,26 @@ mod tests {
         router.set_popup_generation(PopupSlot::Menu, None);
 
         let (_, label_p, _) = &blend_choices[1];
-        assert!(!router.route_pen(7, None, PenContactPhase::Down, bc, mods, None, 100, |_| {}));
-        assert!(!router.route_pen(7, None, PenContactPhase::Up, bc, mods, None, 110, |_| {}));
+        let pen_device = Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0));
+        let pen = |router: &mut InputRouter, surface: Option<PopupSurface>, phase, position: [f32; 2], time_ns| {
+            let sample = content_input::Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
+            let batch = content_input::ContentBatch::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::BatchKind::Real,
+                content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample));
+            let mut to_content = false;
+            router.handle(RouterInput::Contact(ContactInput { surface, batch, scale: 1., modifiers: mods, press_grant: None }), |action| {
+                to_content |= matches!(action, RouterAction::ContentContact { .. });
+            });
+            to_content
+        };
+        assert!(!pen(&mut router, None, PenPhase::Down, bc, 100));
+        assert!(!pen(&mut router, None, PenPhase::Up, bc, 110));
         sync_ui(&ui_tx);
         let spec_p = shell.opened.lock().unwrap().last().cloned().expect("pen opened blend menu");
         router.set_popup_generation(PopupSlot::Menu, Some(spec_p.generation));
         let pop_p = PopupSurface { slot: PopupSlot::Menu, generation: spec_p.generation };
         let click_p = row_point(spec_p.generation, label_p).expect("second available painted blend row");
-        assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Down, click_p, mods, None, 120, |_| {}));
-        assert!(!router.route_pen(7, Some(pop_p), PenContactPhase::Up, click_p, mods, None, 130, |_| {}));
+        assert!(!pen(&mut router, Some(pop_p), PenPhase::Down, click_p, 120));
+        assert!(!pen(&mut router, Some(pop_p), PenPhase::Up, click_p, 130));
         sync_ui(&ui_tx);
         let acts_p = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(acts_p.iter().any(|a| matches!(
@@ -2385,7 +2312,7 @@ mod tests {
         shared.ui.present_frame(&hits_a);
         sync_only();
         let samples = mounted_edge_gesture(&mut router, &mut session, viewport, ink);
-        assert!(samples.iter().all(|(c, _)| matches!(c.route, ctk_runtime::router::ContentTouchRoute::SingleGesture(_))));
+        assert!(samples.iter().all(|(c, _)| matches!(c.route, ctk_runtime::router::ContactRoute::SingleGesture(_))));
         assert_eq!(samples[1].1.edge_cursor, Some("col-resize"));
         assert!(session.layout(viewport).work_area.x > canvas.x + 32.);
         session.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();

@@ -19,7 +19,6 @@ const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
 const META_META_ON: i32 = 0x10000;
-pub(crate) const BUTTON_STYLUS_PRIMARY: i32 = 0x20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Contact {
@@ -131,10 +130,6 @@ mod event {
 
         pub(crate) fn meta_state(&self) -> i32 {
             unsafe { ndk_sys::AMotionEvent_getMetaState(self.ptr()) }
-        }
-
-        pub(crate) fn button_state(&self) -> i32 {
-            unsafe { ndk_sys::AMotionEvent_getButtonState(self.ptr()) }
         }
 
         pub(crate) fn device_id(&self) -> i32 {

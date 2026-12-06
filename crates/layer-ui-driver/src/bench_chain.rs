@@ -1477,55 +1477,32 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
                             label: "Stress Pen".into(),
                             native_to_surface: layer_core::TiltAxes::default(),
                         });
+                        let device = Arc::new(content_input::InputDevice {
+                            id: 99,
+                            class: content_input::DeviceClass::Pen,
+                            identity: content_input::DeviceIdentity { name: "Stress Pen".into(), ..Default::default() },
+                            axes: content_input::Axes::PRESSURE,
+                            features: content_input::DeviceFeatures::default(),
+                            buttons: 1,
+                            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+                        });
+                        let send = |phase, position: [f32; 2], pressure| {
+                            let time_ns = monotonic_ns();
+                            let sample = content_input::Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
+                            let batch = content_input::ContentBatch::new(Arc::clone(&device), 99, content_input::ToolKind::Pen,
+                                content_input::BatchKind::Real, content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample));
+                            owner.send(layer_ui_owner::owner_state::OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+                        };
                         let mut seq = 1u64;
                         let mut phase = layer_engine::PenPhase::Down;
                         while !stop.load(std::sync::atomic::Ordering::Acquire) {
                             let a = seq as f32 * 0.08;
-                            let ev = layer_engine::PenEvent {
-                                device_id: 99,
-                                sequence: seq,
-                                timestamp_ns: monotonic_ns(),
-                                view_revision: 0,
-                                surface_position: layer_core::Point {
-                                    x: cx + rx * a.cos(),
-                                    y: cy + ry * a.sin(),
-                                },
-                                pressure: 0.65,
-                                tilt_radians: [0.0; 2],
-                                twist_radians: 0.0,
-                                distance: 0.0,
-                                phase,
-                                tool: layer_engine::ToolKind::Pen,
-                                flags: layer_engine::SampleFlags::PRIMARY,
-                            };
-                            owner.send(layer_ui_owner::owner_state::OwnerMsg::Pen {
-                                event: ev,
-                                info: Arc::clone(&info),
-                                buttons: Vec::new(),
-                            });
+                            send(phase, [cx + rx * a.cos(), cy + ry * a.sin()], 0.65);
                             phase = layer_engine::PenPhase::Move;
                             seq += 1;
                             std::thread::sleep(Duration::from_millis(8));
                         }
-                        let up = layer_engine::PenEvent {
-                            device_id: 99,
-                            sequence: seq,
-                            timestamp_ns: monotonic_ns(),
-                            view_revision: 0,
-                            surface_position: layer_core::Point { x: cx, y: cy },
-                            pressure: 0.0,
-                            tilt_radians: [0.0; 2],
-                            twist_radians: 0.0,
-                            distance: 0.0,
-                            phase: layer_engine::PenPhase::Up,
-                            tool: layer_engine::ToolKind::Pen,
-                            flags: layer_engine::SampleFlags::PRIMARY,
-                        };
-                        owner.send(layer_ui_owner::owner_state::OwnerMsg::Pen {
-                            event: up,
-                            info,
-                            buttons: Vec::new(),
-                        });
+                        send(layer_engine::PenPhase::Up, [cx, cy], 0.0);
                     }))
                 })
             } else {

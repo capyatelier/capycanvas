@@ -705,6 +705,13 @@ name = "contact-gestures"
 version = "1.1.0"
 
 [[package]]
+name = "content-input"
+version = "1.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -798,6 +805,7 @@ name = "ctk-android"
 version = "1.1.0"
 dependencies = [
  "accesskit",
+ "content-input",
  "ctk",
  "ctk-runtime",
  "ctk-scene",
@@ -834,6 +842,7 @@ name = "ctk-headless"
 version = "1.1.0"
 dependencies = [
  "accesskit",
+ "content-input",
  "ctk",
  "ctk-runtime",
  "ctk-scene",
@@ -862,6 +871,7 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "arc-swap",
+ "content-input",
  "ctk",
  "ctk-render",
  "ctk-scene",
@@ -883,6 +893,7 @@ dependencies = [
  "calloop",
  "calloop-wayland-source",
  "contact-gestures",
+ "content-input",
  "ctk",
  "ctk-runtime",
  "ctk-scene",
@@ -900,6 +911,7 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
+ "content-input",
  "ctk",
  "ctk-runtime",
  "ctk-scene",
@@ -2180,6 +2192,7 @@ name = "layer-engine"
 version = "1.1.0"
 dependencies = [
  "bincode",
+ "content-input",
  "flate2",
  "layer-core",
  "layer-render",
@@ -2367,6 +2380,7 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "async-io",
+ "content-input",
  "ctk",
  "ctk-headless",
  "ctk-render",
@@ -2419,6 +2433,7 @@ version = "1.1.0"
 dependencies = [
  "accesskit",
  "arc-swap",
+ "content-input",
  "ctk",
  "ctk-render",
  "ctk-runtime",

@@ -241,7 +241,7 @@ impl ModelMsg for OwnerMsg {
 
     fn route(&self) -> Route {
         match self {
-            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
+            OwnerMsg::Contact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -591,6 +591,8 @@ struct OwnerRuntime {
     drawing_tabs: DrawingTabStore<RenderWorker>,
     latency_trace: Option<Arc<LatencyTrace>>,
     pending_pen_sequences: Vec<u64>,
+    pen_sequence: u64,
+    painting_pen: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
@@ -2754,6 +2756,8 @@ impl OwnerRuntime {
             drawing_tabs,
             latency_trace,
             pending_pen_sequences: Vec::new(),
+            pen_sequence: 0,
+            painting_pen: None,
             #[cfg(any(test, feature = "test-support"))]
             all_stats,
         };
@@ -2785,17 +2789,41 @@ struct OwnerLoopState {
 }
 
 impl OwnerLoopState {
-    fn handle_pen_msg(
+    fn handle_contact(
         &mut self,
-        msg: OwnerMsg,
+        batch: content_input::ContentBatch,
+        info: &layer_ui::PenDeviceInfo,
         pen_down_arrived: &mut bool,
         immediate_expedite: &mut bool,
     ) {
-        let OwnerMsg::Pen { mut event, info, buttons: _ } = msg else {
-            return;
-        };
-        self.rt.session.register_pen_device(&info);
-        event.view_revision = self.rt.session.state().camera.revision;
+        self.rt.session.register_pen_device(info);
+        if batch.device.features.contains(content_input::DeviceFeatures::PREDICTION) {
+            self.rt.session.set_platform_prediction_available(true);
+        }
+        let view_revision = self.rt.session.state().camera.revision;
+        for sample in batch.samples.as_slice() {
+            self.rt.pen_sequence += 1;
+            let event = PenEvent { view_revision, ..PenEvent::from_sample(&batch, sample, self.rt.pen_sequence) };
+            match batch.kind {
+                content_input::BatchKind::Real => self.handle_pen_event(event, pen_down_arrived, immediate_expedite),
+                content_input::BatchKind::Predicted => {
+                    if self.rt.painting_pen == Some(event.device_id)
+                        && let Some(contact) = self.rt.session.filter_pen_contact(event)
+                    {
+                        let event = self.rt.session.stroke_sample(contact);
+                        self.rt.paint_contact(event);
+                    }
+                }
+                content_input::BatchKind::Correction => {
+                    if let Some(event) = self.rt.session.filter_pen(event) {
+                        self.rt.paint_contact(event);
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_pen_event(&mut self, event: PenEvent, pen_down_arrived: &mut bool, immediate_expedite: &mut bool) {
         let Some(contact) = self.rt.session.filter_pen_contact(event) else {
             return;
         };
@@ -2849,9 +2877,13 @@ impl OwnerLoopState {
                         self.rt.pending_pen_sequences.push(event.sequence);
                     }
                 }
+                self.rt.painting_pen = matches!(event.phase, PenPhase::Down | PenPhase::Move).then_some(event.device_id);
                 self.rt.paint_contact(event);
                 return;
             }
+        }
+        if self.rt.painting_pen == Some(event.device_id) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
+            self.rt.painting_pen = None;
         }
         self.rt.update_cursor();
     }
@@ -3217,7 +3249,7 @@ impl OwnerLoopState {
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
-            OwnerMsg::Pen { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
+            OwnerMsg::Contact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
         }
     }
 
@@ -3262,7 +3294,7 @@ impl ModelApp for OwnerLoopState {
         let mut input = batch.input.into_iter().peekable();
         while let Some(msg) = input.next() {
             match msg {
-                OwnerMsg::Pen { .. } => self.handle_pen_msg(msg, &mut pen_down_arrived, &mut immediate_expedite),
+                OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, &mut pen_down_arrived, &mut immediate_expedite),
                 OwnerMsg::Touch(contact) => {
                     if contact.phase == ContactPhase::Down {
                         self.rt.focus_canvas_if_needed();

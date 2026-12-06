@@ -13,6 +13,7 @@ layer-core = { path = "../layer-core" }
 layer-render = { path = "../layer-render" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
 layer-engine = { path = "../layer-engine" }
+content-input = { path = "../content-input" }
 layer-ui = { path = "../layer-ui" }
 ctk = { path = "../ctk" }
 ctk-scene = { path = "../ctk-scene" }

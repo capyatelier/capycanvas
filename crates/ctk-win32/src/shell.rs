@@ -18,8 +18,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor, PenSample,
-    PenToolKind, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
     ScrollSource,
 };
 use ctk_runtime::state::{
@@ -59,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    NCCALCSIZE_PARAMS, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
@@ -855,10 +854,8 @@ struct ShellState {
     open_paths: Option<(usize, OpenFileHandler)>,
     menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
-    pen_devices: HashMap<usize, Arc<PenDeviceDescriptor>>,
-    pen_sequence: u64,
+    pen_devices: HashMap<usize, Arc<content_input::InputDevice>>,
     pen_down_ids: HashMap<u32, bool>,
-    pen_barrel_ids: HashMap<u32, bool>,
     next_press_gen: u64,
     active_win32_grants: HashMap<u64, (u64, bool)>,
     mouse_primary_grant_gen: Option<u64>,
@@ -1273,20 +1270,20 @@ impl ShellState {
         }
     }
 
-    fn pen_device_for(&mut self, handle: HANDLE) -> Arc<PenDeviceDescriptor> {
+    fn pen_device_for(&mut self, handle: HANDLE) -> Arc<content_input::InputDevice> {
         let key = handle.0 as usize;
         self.pen_devices
             .entry(key)
             .or_insert_with(|| {
                 let id = if key == 0 { 1 } else { key as u64 };
-                Arc::new(PenDeviceDescriptor {
-                    device_id: id,
-                    vendor_hex: None,
-                    product_hex: None,
-                    name: "Windows Pen".into(),
-                    hardware_serial: id,
-                    hardware_id_wacom: 0,
-                    indirect_pointer: false,
+                Arc::new(content_input::InputDevice {
+                    id,
+                    class: content_input::DeviceClass::Pen,
+                    identity: content_input::DeviceIdentity { name: "Windows Pen".into(), serial: id, ..Default::default() },
+                    axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::TWIST.0),
+                    features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
+                    buttons: 2,
+                    tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
                 })
             })
             .clone()
@@ -1331,8 +1328,10 @@ impl ShellState {
         self.sync_content_sink();
         let modifiers = self.cached_modifiers;
         let device = self.pen_device_for(base.sourceDevice);
-        let device_id = device.device_id;
-        let mut actions = Vec::new();
+        let device_id = device.id;
+        let scale = self.scale.max(0.5) as f32;
+        let mut pending: Option<(ContactInput, bool)> = None;
+        let mut leave = None;
 
         for (idx, pen) in entries.iter().rev().enumerate() {
             let is_last = idx + 1 == entries.len();
@@ -1349,122 +1348,99 @@ impl ShellState {
 
             let phase = if is_last && (msg == WM_POINTERCAPTURECHANGED || canceled) {
                 self.pen_down_ids.remove(&pointer_id);
-                PenContactPhase::Cancel
+                PenPhase::Cancel
             } else if is_last && msg == WM_POINTERLEAVE {
                 if !was_down {
-                    self.pen_barrel_ids.remove(&pointer_id);
-                    self.router.pen_leave(device_id, ts, |action| actions.push(action));
-                    for action in actions.drain(..) {
-                        self.dispatch_router_action(action);
-                    }
+                    leave = Some(ts);
                     continue;
                 }
                 self.pen_down_ids.remove(&pointer_id);
-                PenContactPhase::Cancel
+                PenPhase::Cancel
             } else if is_last && msg == WM_POINTERUP {
                 self.pen_down_ids.remove(&pointer_id);
-                PenContactPhase::Up
+                PenPhase::Up
             } else if msg == WM_POINTERDOWN && !was_down && in_contact {
                 self.pen_down_ids.insert(pointer_id, true);
-                PenContactPhase::Down
+                PenPhase::Down
             } else if in_contact {
                 if was_down {
-                    PenContactPhase::Move
+                    PenPhase::Move
                 } else {
                     self.pen_down_ids.insert(pointer_id, true);
-                    PenContactPhase::Down
+                    PenPhase::Down
                 }
             } else if was_down {
                 self.pen_down_ids.remove(&pointer_id);
-                PenContactPhase::Up
+                PenPhase::Up
             } else {
-                PenContactPhase::Hover
+                PenPhase::Hover
             };
 
-            let (popup_surface, routed_pos) = match self.popup_hit(pos_logical) {
-                Some((ps, local)) => (Some(ps), local),
-                None => (None, pos_logical),
+            let (popup_surface, position) = match self.popup_hit(pos_logical) {
+                Some((ps, local)) => (Some(ps), [local[0] * scale, local[1] * scale]),
+                None => (None, pos_phys),
             };
-            let press_grant = if phase == PenContactPhase::Down
+            let press_grant = if phase == PenPhase::Down
                 && popup_surface.is_none()
-                && self.router.hits_ui(routed_pos)
+                && self.router.hits_ui(pos_logical)
             {
                 self.clear_pointer_grant(pointer_id);
                 let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
                 self.pointer_grant_gens.insert(pointer_id, press_gen);
                 Some(grant)
             } else {
-                if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel)
+                if matches!(phase, PenPhase::Up | PenPhase::Cancel)
                     && !self.pointer_grant_gens.is_empty()
                 {
                     self.clear_pointer_grant(pointer_id);
                 }
                 None
             };
-            let deliver_to_content = self.router.route_pen(
-                device_id,
-                popup_surface,
-                phase,
-                routed_pos,
-                modifiers,
-                press_grant,
-                ts,
-                |act| actions.push(act),
-            );
-            for action in actions.drain(..) {
-                self.dispatch_router_action(action);
-            }
-            if deliver_to_content {
-                self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
-                let has_pressure = (pen.penMask & PEN_MASK_PRESSURE) != 0;
-                let has_tilt = (pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0;
-                let has_rotation = (pen.penMask & PEN_MASK_ROTATION) != 0;
-                let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
-                let barrel = (pen.penFlags & PEN_FLAG_BARREL) != 0;
-                let prev_barrel = self.pen_barrel_ids.insert(pointer_id, barrel);
-                let buttons = if prev_barrel.unwrap_or(false) != barrel {
-                    vec![(0x14b, barrel)]
+            let has_pressure = (pen.penMask & PEN_MASK_PRESSURE) != 0;
+            let has_tilt = (pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0;
+            let has_rotation = (pen.penMask & PEN_MASK_ROTATION) != 0;
+            let sample = content_input::Sample {
+                position,
+                pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) {
+                    normalize_pen_pressure(pen.pressure, has_pressure)
                 } else {
-                    Vec::new()
-                };
-                let sample = PenSample {
-                    device: Arc::clone(&device),
-                    sequence: self.pen_sequence,
-                    timestamp_ns: ts,
-                    phase,
-                    position_physical: pos_phys,
-                    pressure: if matches!(phase, PenContactPhase::Down | PenContactPhase::Move) {
-                        normalize_pen_pressure(pen.pressure, has_pressure)
-                    } else {
-                        0.0
-                    },
-                    tilt_radians: if has_tilt {
-                        [tilt_deg_to_rad(pen.tiltX), tilt_deg_to_rad(pen.tiltY)]
-                    } else {
-                        [0.0, 0.0]
-                    },
-                    twist_radians: if has_rotation {
-                        rotation_deg_to_rad(pen.rotation)
-                    } else {
-                        0.0
-                    },
-                    distance: 0.0,
-                    tool: if is_eraser {
-                        PenToolKind::Eraser
-                    } else {
-                        PenToolKind::Pen
-                    },
-                    has_tilt,
-                    has_rotation,
-                    buttons,
-                };
-                if let Some(sink) = &self.content_sink {
-                    self.router.deliver_content_pen(sample, sink.as_ref());
-                }
+                    0.0
+                },
+                tilt: if has_tilt { [tilt_deg_to_rad(pen.tiltX), tilt_deg_to_rad(pen.tiltY)] } else { [0.0, 0.0] },
+                twist: if has_rotation { rotation_deg_to_rad(pen.rotation) } else { 0.0 },
+                distance: 0.0,
+                time_ns: ts,
+                phase,
+                estimate: None,
+            };
+            let hover = phase == PenPhase::Hover;
+            let joins = pending.as_mut().filter(|(contact, pending_hover)| {
+                contact.surface == popup_surface && *pending_hover == hover && phase != PenPhase::Down
+                    && !matches!(contact.batch.last().phase, PenPhase::Up | PenPhase::Cancel)
+            });
+            if let Some((contact, _)) = joins
+                && contact.batch.samples.push(sample).is_ok()
+            {
+                continue;
             }
-            if (is_last && matches!(msg, WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED)) || canceled {
-                self.pen_barrel_ids.remove(&pointer_id);
+            if let Some((contact, _)) = pending.take() {
+                self.route_input(RouterInput::Contact(contact));
             }
+            let is_eraser = (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) != 0;
+            let flags = content_input::SampleFlags(
+                if has_tilt { content_input::SampleFlags::MEASURED_TILT.0 } else { 0 }
+                    | if has_rotation { content_input::SampleFlags::BARREL_TWIST.0 } else { 0 },
+            );
+            let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
+            let batch = content_input::ContentBatch::new(Arc::clone(&device), device_id, tool, content_input::BatchKind::Real, flags, qpc_now_ns(),
+                content_input::SampleRun::new(sample));
+            pending = Some((ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant }, hover));
+        }
+        if let Some((contact, _)) = pending {
+            self.route_input(RouterInput::Contact(contact));
+        }
+        if let Some(time_ns) = leave {
+            self.route_input(RouterInput::ContactLeave { contact: device_id, time_ns });
         }
     }
 
@@ -2190,9 +2166,7 @@ fn spawn_win32_shell_thread(
                     menu_popup: None,
                     tooltip_popup: None,
                     pen_devices: HashMap::new(),
-                    pen_sequence: 0,
                     pen_down_ids: HashMap::new(),
-                    pen_barrel_ids: HashMap::new(),
                     next_press_gen: 0,
                     active_win32_grants: HashMap::new(),
                     mouse_primary_grant_gen: None,

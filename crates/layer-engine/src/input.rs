@@ -9,63 +9,7 @@ use layer_core::{Point, StrokePoint};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-#[derive(serde::Serialize, serde::Deserialize)]
-pub enum PenPhase {
-    Hover,
-    Down,
-    Move,
-    Up,
-    Cancel,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ToolKind {
-    Pen,
-    Eraser,
-    Brush,
-    Pencil,
-    Airbrush,
-    Finger,
-    Mouse,
-    Unknown,
-}
-impl ToolKind {
-    pub const fn is_pen(self) -> bool {
-        matches!(self, Self::Pen | Self::Eraser | Self::Brush | Self::Pencil | Self::Airbrush)
-    }
-    fn pointer_class(self)->u8 {match self {Self::Finger=>0,Self::Mouse=>1,_=>2}}
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(transparent)]
-pub struct SampleFlags(pub u16);
-
-impl SampleFlags {
-    pub const NONE: Self = Self(0);
-    pub const PREDICTED: Self = Self(1 << 0);
-    pub const PRIMARY: Self = Self(1 << 1);
-    pub const UNCLASSIFIED: Self = Self(1 << 2);
-    pub const INVERTED: Self = Self(1 << 3);
-    /// A later correction may replace this real sample. `sequence` is its
-    /// contact-local token until the final correction releases it.
-    pub const ESTIMATED: Self = Self(1 << 4);
-    /// Replace the registered sample with this token; never append a point,
-    /// route a pointer action, or use the correction's delivery-time camera.
-    pub const CORRECTION: Self = Self(1 << 5);
-    /// The host confirmed that this pen controls an indirect, screenless tablet.
-    /// The device is still a pen, with pressure and pose axes.
-    pub const INDIRECT_POINTER: Self = Self(1 << 6);
-    /// `twist_radians` is a measured barrel rotation, not a missing axis.
-    pub const BARREL_TWIST: Self = Self(1 << 7);
-    pub const MEASURED_TILT: Self = Self(1 << 8);
-
-    pub const fn contains(self, flag: Self) -> bool {
-        self.0 & flag.0 != 0
-    }
-}
+pub use content_input::{PenPhase, SampleFlags, ToolKind};
 
 /// Stable C-compatible event written directly by platform adapters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,6 +34,22 @@ pub struct PenEvent {
     pub flags: SampleFlags,
 }
 impl PenEvent {
+    pub fn from_sample(batch: &content_input::ContentBatch, sample: &content_input::Sample, sequence: u64) -> Self {
+        Self {
+            device_id: batch.device.id,
+            sequence: sample.estimate.map_or(sequence, |estimate| estimate.token.get()),
+            timestamp_ns: sample.time_ns,
+            view_revision: batch.view_revision,
+            surface_position: Point { x: sample.position[0], y: sample.position[1] },
+            pressure: sample.pressure,
+            tilt_radians: sample.tilt,
+            twist_radians: sample.twist,
+            distance: sample.distance,
+            phase: sample.phase,
+            tool: batch.tool,
+            flags: batch.sample_flags(sample),
+        }
+    }
     pub fn is_finite(self)->bool {
         [self.surface_position.x,self.surface_position.y,self.pressure,self.tilt_radians[0],self.tilt_radians[1],
             self.twist_radians,self.distance].into_iter().all(f32::is_finite)

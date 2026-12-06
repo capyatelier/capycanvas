@@ -1,6 +1,7 @@
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
 use crate::looper::{FrameClock, FrameRequests, FrameTimeline, Looper};
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
+use content_input::PenPhase;
 use accesskit::TreeUpdate;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, thread_cpu_ms};
@@ -9,8 +10,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind,
-    RoutedContentEvent, RouterAction, RouterInput,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
@@ -21,7 +21,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 
-const BARREL_BUTTON: u32 = 0x14b;
 
 pub struct AndroidEmbeddedSurface {
     pub canvas: Arc<NativeWindow>,
@@ -170,9 +169,7 @@ struct ShellState {
     configure_serial: u32,
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
-    pens: HashMap<i32, Arc<PenDeviceDescriptor>>,
-    pen_sequence: u64,
-    pen_barrels: HashMap<i32, bool>,
+    pens: HashMap<i32, Arc<content_input::InputDevice>>,
     mouse_down: bool,
 }
 
@@ -375,10 +372,7 @@ impl ShellState {
             match motion::tool(event.tool_type(pointer)) {
                 tool @ (Tool::Pen | Tool::Eraser) => {
                     let device = self.pen_device(event.device_id());
-                    let barrel = event.button_state() & motion::BUTTON_STYLUS_PRIMARY != 0;
-                    for sample in &samples {
-                        self.route_pen(&device, id, tool, contact, sample, barrel, modifiers, event.receipt_ns);
-                    }
+                    self.route_pen(&device, tool, contact, &samples, modifiers, event.receipt_ns);
                 }
                 Tool::Finger => {
                     for sample in &samples {
@@ -394,16 +388,16 @@ impl ShellState {
         }
     }
 
-    fn pen_device(&mut self, device_id: i32) -> Arc<PenDeviceDescriptor> {
+    fn pen_device(&mut self, device_id: i32) -> Arc<content_input::InputDevice> {
         Arc::clone(self.pens.entry(device_id).or_insert_with(|| {
-            Arc::new(PenDeviceDescriptor {
-                device_id: u64::from(device_id.unsigned_abs()).max(1),
-                vendor_hex: None,
-                product_hex: None,
-                name: String::new(),
-                hardware_serial: 0,
-                hardware_id_wacom: 0,
-                indirect_pointer: false,
+            Arc::new(content_input::InputDevice {
+                id: u64::from(device_id.unsigned_abs()).max(1),
+                class: content_input::DeviceClass::Pen,
+                identity: content_input::DeviceIdentity::default(),
+                axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::DISTANCE.0),
+                features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
+                buttons: 2,
+                tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
             })
         }))
     }
@@ -411,63 +405,53 @@ impl ShellState {
     #[allow(clippy::too_many_arguments)]
     fn route_pen(
         &mut self,
-        device: &Arc<PenDeviceDescriptor>,
-        pointer_id: i32,
+        device: &Arc<content_input::InputDevice>,
         tool: Tool,
         contact: Contact,
-        sample: &Sample,
-        barrel: bool,
+        samples: &[Sample],
         modifiers: KeyModifiers,
         receipt_ns: u64,
     ) {
-        self.sync_content_sink();
-        let mut actions = Vec::new();
-        let phase = match contact {
-            Contact::Down => PenContactPhase::Down,
-            Contact::Move => PenContactPhase::Move,
-            Contact::Up => PenContactPhase::Up,
-            Contact::Cancel => PenContactPhase::Cancel,
-            Contact::Hover => PenContactPhase::Hover,
-            Contact::Leave => {
-                self.pen_barrels.remove(&pointer_id);
-                self.router.pen_leave(device.device_id, sample.time_ns, |action| actions.push(action));
-                for action in actions {
-                    self.dispatch_router_action(action);
-                }
-                return;
-            }
-        };
-        let position_logical = self.logical(sample.position);
-        let (surface, routed) = self.popup_hit(position_logical).map_or((None, position_logical), |(surface, local)| (Some(surface), local));
-        let deliver = self.router.route_pen(device.device_id, surface, phase, routed, modifiers, None, sample.time_ns.min(receipt_ns), |action| actions.push(action));
-        for action in actions {
-            self.dispatch_router_action(action);
-        }
-        if !deliver {
+        if contact == Contact::Leave {
+            let time_ns = samples.last().map_or(receipt_ns, |sample| sample.time_ns.min(receipt_ns));
+            self.route_input(RouterInput::ContactLeave { contact: device.id, time_ns });
             return;
         }
-        let previous_barrel = self.pen_barrels.insert(pointer_id, barrel).unwrap_or(false);
-        self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
-        let sample = PenSample {
-            device: Arc::clone(device),
-            sequence: self.pen_sequence,
-            timestamp_ns: sample.time_ns.min(receipt_ns),
-            phase,
-            position_physical: sample.position,
-            pressure: if matches!(phase, PenContactPhase::Down | PenContactPhase::Move) { sample.pressure } else { 0.0 },
-            tilt_radians: sample.tilt,
-            twist_radians: 0.0,
-            distance: sample.distance,
-            tool: if tool == Tool::Eraser { PenToolKind::Eraser } else { PenToolKind::Pen },
-            has_tilt: true,
-            has_rotation: false,
-            buttons: if previous_barrel != barrel { vec![(BARREL_BUTTON, barrel)] } else { Vec::new() },
+        let phase = match contact {
+            Contact::Down => PenPhase::Down,
+            Contact::Move => PenPhase::Move,
+            Contact::Up => PenPhase::Up,
+            Contact::Cancel => PenPhase::Cancel,
+            Contact::Hover | Contact::Leave => PenPhase::Hover,
         };
-        if let Some(sink) = &self.content_sink {
-            self.router.deliver_content_pen(sample, sink.as_ref());
-        }
-        if matches!(phase, PenContactPhase::Cancel) {
-            self.pen_barrels.remove(&pointer_id);
+        let last = samples.len().saturating_sub(1);
+        let content: Vec<_> = samples.iter().enumerate().map(|(index, sample)| content_input::Sample {
+            position: sample.position,
+            pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) { sample.pressure } else { 0.0 },
+            tilt: sample.tilt,
+            twist: 0.0,
+            distance: sample.distance,
+            time_ns: sample.time_ns.min(receipt_ns),
+            phase: if index == last || matches!(phase, PenPhase::Hover) { phase } else { PenPhase::Move },
+            estimate: None,
+        }).collect();
+        let tool = if tool == Tool::Eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
+        let scale = self.scale() as f32;
+        for mut run in content_input::SampleRun::runs(&content) {
+            let last = run.as_slice()[run.as_slice().len() - 1];
+            let popup = self.popup_hit(self.logical(last.position));
+            if let Some((_, local)) = popup {
+                let origin = [last.position[0] - local[0] * scale, last.position[1] - local[1] * scale];
+                let moved: Vec<_> = run.as_slice().iter().map(|sample| content_input::Sample {
+                    position: [sample.position[0] - origin[0], sample.position[1] - origin[1]],
+                    ..*sample
+                }).collect();
+                run = content_input::SampleRun::runs(&moved).next().unwrap_or(run);
+            }
+            let batch = content_input::ContentBatch::new(Arc::clone(device), device.id, tool, content_input::BatchKind::Real,
+                content_input::SampleFlags::MEASURED_TILT, receipt_ns, run);
+            let surface = popup.map(|(surface, _)| surface);
+            self.route_input(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers, press_grant: None }));
         }
     }
 
@@ -593,8 +577,6 @@ fn spawn_shell_thread(
                 menu: None,
                 tooltip: None,
                 pens: HashMap::new(),
-                pen_sequence: 0,
-                pen_barrels: HashMap::new(),
                 mouse_down: false,
             };
             state.apply_view(view, ctk_runtime::linux::monotonic_ns());

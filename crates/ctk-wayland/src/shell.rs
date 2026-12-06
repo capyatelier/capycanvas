@@ -16,7 +16,7 @@ use ctk_runtime::platform::{
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, RoutedContentEvent,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction,
     RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, dispatch_content_action,
 };
 use ctk_runtime::state::{
@@ -3800,7 +3800,6 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
             } => {
                 let pressed = btn_state == zwp_tablet_tool_v2::ButtonState::Pressed;
                 if let Some(t) = state.tablet.tools.get_mut(&tid) {
-                    t.buttons.push((button, pressed));
                     t.button_serials.push((button, pressed, serial));
                 }
             }
@@ -3816,10 +3815,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         .find_map(|&(btn, pressed, serial)| {
                             (pressed && (btn == 332 || btn == 273)).then_some(serial)
                         });
-                    if let Some(sample) = committed.sample {
-                        let phase = sample.phase;
+                    if let Some(batch) = committed.batch {
+                        let phase = batch.last().phase;
                         let popup_surface = committed.surface.popup();
-                        if phase == PenContactPhase::Down
+                        if phase == PenPhase::Down
                             && popup_surface.is_none()
                             && state.router.popup_generation(PopupSlot::Menu).is_none()
                             && let (Some(edge), Some(serial)) = (
@@ -3831,7 +3830,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             state.router.capture_pen_for_ui(tool_id);
                             return;
                         }
-                        let press_grant = if phase == PenContactPhase::Down
+                        let press_grant = if phase == PenPhase::Down
                             && popup_surface.is_none()
                             && state.router.popup_generation(PopupSlot::Menu).is_none()
                             && state.router.hits_ui(committed.logical_position)
@@ -3846,20 +3845,14 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                         let mut dismiss = None;
                         let modifiers = state.current_modifiers();
                         let sink = state.content_sink.as_ref();
-                        let deliver_to_content = state.router.route_pen(
-                            tool_id,
-                            popup_surface,
-                            phase,
-                            committed.logical_position,
-                            modifiers,
-                            press_grant,
-                            now,
-                            |action| {
-                                if let Some(surface) = dispatch_content_action(sink, action) {
-                                    dismiss = Some(surface);
-                                }
-                            },
-                        );
+                        let mut deliver_to_content = false;
+                        let contact = ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant };
+                        state.router.handle(RouterInput::Contact(contact), |action| {
+                            deliver_to_content |= matches!(action, RouterAction::ContentContact { .. });
+                            if let Some(surface) = dispatch_content_action(sink, action) {
+                                dismiss = Some(surface);
+                            }
+                        });
                         if let Some(surface) = dismiss {
                             state.close_popup_if_generation(
                                 surface.slot,
@@ -3868,14 +3861,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                                 false,
                             );
                         }
-                        if phase == PenContactPhase::Hover {
+                        if phase == PenPhase::Hover {
                             state.apply_tablet_cursors(conn);
                         }
-                        if deliver_to_content {
-                            if let Some(sink) = &state.content_sink {
-                                state.router.deliver_content_pen(sample, sink.as_ref());
-                            }
-                        } else {
+                        if !deliver_to_content {
                             if let Some(serial) = pen_secondary_serial
                                 && popup_surface.is_none()
                                 && state.try_secondary_click(
@@ -3888,14 +3877,14 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                             {
                                 state.serials.record_pen_secondary(tool_id, serial);
                             }
-                            if matches!(phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                            if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
                                 state.serials.clear_pen_down(tool_id);
                             }
                         }
                     } else if committed.left {
                         state.serials.clear_pen_down(tool_id);
                         let sink = state.content_sink.as_ref();
-                        state.router.pen_leave(tool_id, now, |action| {
+                        state.router.handle(RouterInput::ContactLeave { contact: tool_id, time_ns: now }, |action| {
                             let _ = dispatch_content_action(sink, action);
                         });
                     } else if let Some(serial) = pen_secondary_serial {
@@ -3924,7 +3913,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 if let Some(removed) = state.tablet.tools.remove(&tid) {
                     state.serials.clear_pen_down(removed.device_id);
                     let sink = state.content_sink.as_ref();
-                    state.router.pen_leave(removed.device_id, monotonic_ns(), |action| {
+                    state.router.handle(RouterInput::ContactLeave { contact: removed.device_id, time_ns: monotonic_ns() }, |action| {
                         let _ = dispatch_content_action(sink, action);
                     });
                 }

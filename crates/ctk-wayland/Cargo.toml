@@ -10,6 +10,7 @@ contact-gestures = { path = "../contact-gestures" }
 ctk-scene = { path = "../ctk-scene" }
 ctk = { path = "../ctk" }
 ctk-runtime = { path = "../ctk-runtime" }
+content-input = { path = "../content-input" }
 wgpu.workspace = true
 libc = "0.2"
 wayland-client = { version = "0.31", features = ["system"] }

@@ -49,23 +49,23 @@ pub enum RecordingDelivery { Saved, Cancelled }
 #[derive(Clone, Debug)]
 pub struct CanvasTouch {
     pub id: u64, pub phase: ContactPhase, pub position_physical: [f32; 2], pub time: ctk_runtime::router::InputTimestamp,
-    pub route: ctk_runtime::router::ContentTouchRoute,
+    pub route: ctk_runtime::router::ContactRoute,
 }
 
 impl CanvasTouch {
     pub(crate) fn apply<R: layer_render::CanvasRenderer>(self, session: &mut layer_ui::UiSession<R>, viewport: [f32; 2], scale: f32)
         -> Result<layer_ui::InputReply, String> {
-        use ctk_runtime::router::ContentTouchRoute;
+        use ctk_runtime::router::ContactRoute;
         let Self { id, phase, position_physical, time, route } = self;
         let time_ns = time.event_ns;
         match route {
-            ContentTouchRoute::SingleGesture(revision) => {
+            ContactRoute::SingleGesture(revision) => {
                 let admitted = phase != ContactPhase::Down || session.layout(viewport)
                     .edge_grab_at(position_physical.map(|p| p / scale), layer_ui::PointerKind::Touch, layer_ui::EdgeContact::Free)
                     .is_some_and(|grab| grab.source_revision(session.edge_workspace_revision()) == revision);
                 session.canvas_touch(id, phase, position_physical, viewport, admitted, time_ns)
             }
-            ContentTouchRoute::Direct => session.canvas_touch(id, phase, position_physical, viewport, false, time_ns),
+            ContactRoute::Direct => session.canvas_touch(id, phase, position_physical, viewport, false, time_ns),
         }
     }
 }
@@ -85,10 +85,9 @@ pub enum OwnerMsg {
     HostCompleted(crate::owner::HostCompletion),
     SystemStatus(layer_ui_kit::components::header::SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
-    Pen {
-        event: PenEvent,
+    Contact {
+        batch: content_input::ContentBatch,
         info: Arc<PenDeviceInfo>,
-        buttons: Vec<(u32, bool)>,
     },
     PointerHover(Option<PenEvent>),
     Touch(CanvasTouch),

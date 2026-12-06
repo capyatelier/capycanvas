@@ -1,6 +1,6 @@
 use crate::canvas::{AndroidCanvasParent, platform};
 use ctk_android::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
-use ctk_runtime::router::PenDeviceDescriptor;
+use ctk_runtime::router::InputDevice;
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use layer_canvas_host::platform::CanvasPlatform;
@@ -58,9 +58,9 @@ impl HostServices for AndroidHostServices {
     }
 }
 
-fn pen_device_info(descriptor: &PenDeviceDescriptor) -> Arc<PenDeviceInfo> {
+fn pen_device_info(descriptor: &InputDevice) -> Arc<PenDeviceInfo> {
     Arc::new(PenDeviceInfo {
-        id: descriptor.device_id,
+        id: descriptor.id,
         key: "android:pen".into(),
         label: "Pen".into(),
         native_to_surface: layer_core::TiltAxes::default(),

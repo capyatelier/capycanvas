@@ -18,8 +18,7 @@ use ctk_runtime::platform::{
     RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor,
-    PenSample, PenToolKind, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action,
+    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot,
@@ -137,20 +136,20 @@ fn to_pointer_phase(phase: InputPhase) -> PointerPhase {
     }
 }
 
-fn to_pen_contact_phase(phase: HeadlessPenPhase) -> PenContactPhase {
+fn to_pen_phase(phase: HeadlessPenPhase) -> PenPhase {
     match phase {
-        HeadlessPenPhase::Hover => PenContactPhase::Hover,
-        HeadlessPenPhase::Down => PenContactPhase::Down,
-        HeadlessPenPhase::Move => PenContactPhase::Move,
-        HeadlessPenPhase::Up => PenContactPhase::Up,
-        HeadlessPenPhase::Cancel => PenContactPhase::Cancel,
+        HeadlessPenPhase::Hover => PenPhase::Hover,
+        HeadlessPenPhase::Down => PenPhase::Down,
+        HeadlessPenPhase::Move => PenPhase::Move,
+        HeadlessPenPhase::Up => PenPhase::Up,
+        HeadlessPenPhase::Cancel => PenPhase::Cancel,
     }
 }
 
-fn to_pen_tool(tool: PenTool) -> PenToolKind {
+fn to_pen_tool(tool: PenTool) -> content_input::ToolKind {
     match tool {
-        PenTool::Pen => PenToolKind::Pen,
-        PenTool::Eraser => PenToolKind::Eraser,
+        PenTool::Pen => content_input::ToolKind::Pen,
+        PenTool::Eraser => content_input::ToolKind::Eraser,
     }
 }
 
@@ -596,11 +595,17 @@ struct ShellBridge {
     next_press_serial: u32,
     next_press_gen: u64,
     active_grants: HashMap<u64, (u64, u32, bool)>,
-    pen_sequence: u64,
-    pen_device: Arc<PenDeviceDescriptor>,
+    pen_device: Arc<content_input::InputDevice>,
 }
 
 impl ShellBridge {
+    #[allow(clippy::too_many_arguments)]
+    fn pen_batch(&self, phase: PenPhase, position: [f32; 2], pressure: f32, tilt: [f32; 2], twist: f32, distance: f32, tool: PenTool, now: u64) -> content_input::ContentBatch {
+        let sample = content_input::Sample { position, pressure, tilt, twist, distance, time_ns: now, phase, estimate: None };
+        content_input::ContentBatch::new(Arc::clone(&self.pen_device), self.pen_device.id, to_pen_tool(tool), content_input::BatchKind::Real,
+            content_input::SampleFlags::NONE, now, content_input::SampleRun::new(sample))
+    }
+
     fn issue_grant(&mut self, contact_id: u64) -> PressGrant {
         self.next_press_serial = self.next_press_serial.wrapping_add(1).max(1);
         self.next_press_gen = self.next_press_gen.wrapping_add(1).max(1);
@@ -957,27 +962,19 @@ impl ShellBridge {
                 phase,
                 position_logical,
             } => {
-                let pen_phase = to_pen_contact_phase(phase);
                 let popup_surface = self.window.popup(slot).map(|active| PopupSurface {
                     slot,
                     generation: active.generation,
                 });
                 let mut dismiss = None;
                 let sink = self.content_sink.as_ref();
-                let _ = self.router.route_pen(
-                    self.pen_device.device_id,
-                    popup_surface,
-                    pen_phase,
-                    position_logical,
-                    self.modifiers,
-                    None,
-                    now,
-                    |action| {
-                        if let Some(surface) = dispatch_content_action(sink, action) {
-                            dismiss = Some(surface);
-                        }
-                    },
-                );
+                let batch = self.pen_batch(to_pen_phase(phase), [position_logical[0] * scale, position_logical[1] * scale], 0.5, [0.; 2], 0., 0., PenTool::Pen, now);
+                let contact = ContactInput { surface: popup_surface, batch, scale, modifiers: self.modifiers, press_grant: None };
+                self.router.handle(RouterInput::Contact(contact), |action| {
+                    if let Some(surface) = dispatch_content_action(sink, action) {
+                        dismiss = Some(surface);
+                    }
+                });
                 if let Some(surface) = dismiss {
                     self.close_popup_if_generation(
                         surface.slot,
@@ -1047,32 +1044,25 @@ impl ShellBridge {
                 distance,
                 tool,
             } => {
-                let pen_phase = to_pen_contact_phase(phase);
-                let contact_id = (1u64 << 63) | self.pen_device.device_id;
-                let press_grant = if pen_phase == PenContactPhase::Down {
+                let pen_phase = to_pen_phase(phase);
+                let contact_id = (1u64 << 63) | self.pen_device.id;
+                let press_grant = if pen_phase == PenPhase::Down {
                     Some(self.issue_grant(contact_id))
                 } else {
-                    if matches!(pen_phase, PenContactPhase::Up | PenContactPhase::Cancel) {
+                    if matches!(pen_phase, PenPhase::Up | PenPhase::Cancel) {
                         self.clear_contact_grants(contact_id);
                     }
                     None
                 };
                 let mut dismiss = None;
                 let sink = self.content_sink.as_ref();
-                let deliver_to_content = self.router.route_pen(
-                    self.pen_device.device_id,
-                    None,
-                    pen_phase,
-                    position_logical,
-                    self.modifiers,
-                    press_grant,
-                    now,
-                    |action| {
-                        if let Some(surface) = dispatch_content_action(sink, action) {
-                            dismiss = Some(surface);
-                        }
-                    },
-                );
+                let batch = self.pen_batch(pen_phase, [position_logical[0] * scale, position_logical[1] * scale], pressure, tilt_radians, twist_radians, distance, tool, now);
+                let contact = ContactInput { surface: None, batch, scale, modifiers: self.modifiers, press_grant };
+                self.router.handle(RouterInput::Contact(contact), |action| {
+                    if let Some(surface) = dispatch_content_action(sink, action) {
+                        dismiss = Some(surface);
+                    }
+                });
                 if let Some(surface) = dismiss {
                     self.close_popup_if_generation(
                         surface.slot,
@@ -1080,34 +1070,12 @@ impl ShellBridge {
                         false,
                     );
                 }
-                if deliver_to_content {
-                    self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
-                    let sample = PenSample {
-                        device: self.pen_device.clone(),
-                        sequence: self.pen_sequence,
-                        timestamp_ns: now,
-                        phase: pen_phase,
-                        position_physical: [position_logical[0] * scale, position_logical[1] * scale],
-                        pressure,
-                        tilt_radians,
-                        twist_radians,
-                        distance,
-                        tool: to_pen_tool(tool),
-                        has_tilt: false,
-                        has_rotation: false,
-                        buttons: Vec::new(),
-                    };
-                    if let Some(sink) = &self.content_sink {
-                        self.router.deliver_content_pen(sample, sink.as_ref());
-                    }
-                }
             }
             HeadlessEvent::PenLeave => {
                 let sink = self.content_sink.as_ref();
-                self.router
-                    .pen_leave(self.pen_device.device_id, now, |action| {
-                        let _ = dispatch_content_action(sink, action);
-                    });
+                self.router.handle(RouterInput::ContactLeave { contact: self.pen_device.id, time_ns: now }, |action| {
+                    let _ = dispatch_content_action(sink, action);
+                });
             }
             HeadlessEvent::Scroll {
                 position_logical,
@@ -1199,14 +1167,14 @@ fn run_headless_shell(
     content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
     rx: mpsc::Receiver<ShellMessage>,
 ) {
-    let pen_device = Arc::new(PenDeviceDescriptor {
-        device_id: 2,
-        vendor_hex: None,
-        product_hex: None,
-        name: "Headless Pen".into(),
-        hardware_serial: 0,
-        hardware_id_wacom: 0,
-        indirect_pointer: false,
+    let pen_device = Arc::new(content_input::InputDevice {
+        id: 2,
+        class: content_input::DeviceClass::Pen,
+        identity: content_input::DeviceIdentity { name: "Headless Pen".into(), ..Default::default() },
+        axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0),
+        features: content_input::DeviceFeatures::HOVER,
+        buttons: 1,
+        tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
     });
     let Ok(sink) = content_bind_rx.recv() else {
         return;
@@ -1228,7 +1196,6 @@ fn run_headless_shell(
         next_press_serial: 0,
         next_press_gen: 0,
         active_grants: HashMap::new(),
-        pen_sequence: 0,
         pen_device,
     };
 

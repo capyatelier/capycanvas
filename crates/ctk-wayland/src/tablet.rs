@@ -1,4 +1,4 @@
-use ctk_runtime::router::{PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind};
+use content_input::{Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
@@ -38,7 +38,7 @@ pub(crate) struct TabletMetadata {
 #[derive(Clone, Debug)]
 pub(crate) struct ToolState {
     pub(crate) device_id: u64,
-    tool_type: PenToolKind,
+    tool_type: ToolKind,
     pub(crate) hardware_serial: u64,
     pub(crate) hardware_id_wacom: u64,
     pub(crate) has_pressure: bool,
@@ -58,9 +58,8 @@ pub(crate) struct ToolState {
     pub(crate) tilt_deg: [f32; 2],
     pub(crate) rotation_deg: f32,
     pub(crate) distance: f32,
-    pub(crate) buttons: Vec<(u32, bool)>,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
-    descriptor: Option<Arc<PenDeviceDescriptor>>,
+    device: Option<(Arc<InputDevice>, SampleFlags)>,
 }
 
 impl ToolState {
@@ -71,7 +70,7 @@ impl ToolState {
     fn new(device_id: u64) -> Self {
         Self {
             device_id,
-            tool_type: PenToolKind::Pen,
+            tool_type: ToolKind::Pen,
             hardware_serial: 0,
             hardware_id_wacom: 0,
             has_pressure: false,
@@ -91,41 +90,53 @@ impl ToolState {
             tilt_deg: [0.0, 0.0],
             rotation_deg: 0.0,
             distance: 0.0,
-            buttons: Vec::new(),
             button_serials: Vec::new(),
-            descriptor: None,
+            device: None,
         }
     }
 
     pub(crate) fn set_type(&mut self, kind: zwp_tablet_tool_v2::Type) {
         self.tool_type = match kind {
-            zwp_tablet_tool_v2::Type::Eraser => PenToolKind::Eraser,
-            _ => PenToolKind::Pen,
+            zwp_tablet_tool_v2::Type::Eraser => ToolKind::Eraser,
+            _ => ToolKind::Pen,
         };
     }
 
-    fn ensure_descriptor(&mut self, tablet: Option<&TabletMetadata>) -> Arc<PenDeviceDescriptor> {
-        if let Some(desc) = &self.descriptor {
-            return Arc::clone(desc);
+    fn ensure_device(&mut self, tablet: Option<&TabletMetadata>) -> (Arc<InputDevice>, SampleFlags) {
+        if let Some((device, flags)) = &self.device {
+            return (Arc::clone(device), *flags);
         }
-        let vendor_hex = tablet.and_then(|t| t.vid).map(|v| format!("{v:04x}"));
-        let product_hex = tablet.and_then(|t| t.pid).map(|p| format!("{p:04x}"));
-        let name = tablet
-            .filter(|t| !t.name.is_empty())
-            .map(|t| t.name.clone())
-            .unwrap_or_else(|| "Wayland Tablet".to_owned());
-        let indirect_pointer = tablet.is_some_and(|t| t.indirect_pointer);
-        let desc = Arc::new(PenDeviceDescriptor {
-            device_id: self.device_id,
-            vendor_hex,
-            product_hex,
-            name,
-            hardware_serial: self.hardware_serial,
-            hardware_id_wacom: self.hardware_id_wacom,
-            indirect_pointer,
+        let name = tablet.filter(|t| !t.name.is_empty()).map_or("Wayland Tablet", |t| t.name.as_str());
+        let axes = [(self.has_pressure, Axes::PRESSURE), (self.has_tilt, Axes::TILT), (self.has_rotation, Axes::TWIST), (self.has_distance, Axes::DISTANCE)]
+            .into_iter()
+            .filter(|(present, _)| *present)
+            .fold(Axes::default(), |axes, (_, axis)| Axes(axes.0 | axis.0));
+        let device = Arc::new(InputDevice {
+            id: self.device_id,
+            class: DeviceClass::Pen,
+            identity: DeviceIdentity {
+                vendor: tablet.and_then(|t| t.vid).and_then(|v| u16::try_from(v).ok()),
+                product: tablet.and_then(|t| t.pid).and_then(|p| u16::try_from(p).ok()),
+                name: name.into(),
+                serial: self.hardware_serial,
+                hardware_id: self.hardware_id_wacom,
+                os_key: None,
+            },
+            axes,
+            features: DeviceFeatures::HOVER,
+            buttons: 3,
+            tilt_frame: InputDevice::UPRIGHT_TILT,
         });
-        self.descriptor = Some(Arc::clone(&desc));
-        desc
+        let flags = [
+            (tablet.is_some_and(|t| t.indirect_pointer), SampleFlags::INDIRECT_POINTER),
+            (self.has_tilt, SampleFlags::MEASURED_TILT),
+            (self.has_rotation, SampleFlags::BARREL_TWIST),
+        ]
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .fold(SampleFlags::NONE, |flags, (_, flag)| SampleFlags(flags.0 | flag.0));
+        self.device = Some((Arc::clone(&device), flags));
+        (device, flags)
     }
 }
 
@@ -134,14 +145,13 @@ pub(crate) struct TabletRegistry {
     pub(crate) tablets: HashMap<ObjectId, TabletMetadata>,
     pub(crate) tools: HashMap<ObjectId, ToolState>,
     next_device_id: u64,
-    next_sequence: u64,
 }
 
 pub(crate) struct CommittedPenFrame {
     pub(crate) device_id: u64,
     pub(crate) surface: TabletSurface,
     pub(crate) logical_position: [f32; 2],
-    pub(crate) sample: Option<PenSample>,
+    pub(crate) batch: Option<ContentBatch>,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
     pub(crate) down_serial: Option<u32>,
     pub(crate) left: bool,
@@ -180,36 +190,28 @@ impl TabletRegistry {
     ) -> Option<CommittedPenFrame> {
         let tool = self.tools.get_mut(tool_id)?;
         let device_id = tool.device_id;
-        let device = if let Some(desc) = &tool.descriptor {
-            Arc::clone(desc)
-        } else {
-            let tablet = tool
-                .active_tablet
-                .as_ref()
-                .and_then(|tid| self.tablets.get(tid));
-            tool.ensure_descriptor(tablet)
-        };
-        let buttons = std::mem::take(&mut tool.buttons);
+        let tablet = tool.active_tablet.as_ref().and_then(|tid| self.tablets.get(tid));
+        let (device, flags) = tool.ensure_device(tablet);
         let button_serials = std::mem::take(&mut tool.button_serials);
         let down_serial = tool.pending_down_serial.take();
         let left = tool.pending_leave;
         let phase = if tool.pending_down {
             tool.is_down = true;
-            Some(PenContactPhase::Down)
+            Some(PenPhase::Down)
         } else if tool.pending_up {
             tool.is_down = false;
-            Some(PenContactPhase::Up)
+            Some(PenPhase::Up)
         } else if tool.pending_leave {
             if tool.is_down {
                 tool.is_down = false;
-                Some(PenContactPhase::Cancel)
+                Some(PenPhase::Cancel)
             } else {
                 None
             }
         } else if tool.is_down {
-            Some(PenContactPhase::Move)
+            Some(PenPhase::Move)
         } else if tool.pending_motion || tool.surface.is_active() {
-            Some(PenContactPhase::Hover)
+            Some(PenPhase::Hover)
         } else {
             None
         };
@@ -221,14 +223,9 @@ impl TabletRegistry {
         tool.pending_motion = false;
 
         let logical_position = tool.logical_position;
-        let sample = phase.map(|phase| {
-            self.next_sequence += 1;
-            PenSample {
-                device,
-                sequence: self.next_sequence,
-                timestamp_ns,
-                phase,
-                position_physical: [
+        let batch = phase.map(|phase| {
+            let sample = Sample {
+                position: [
                     (logical_position[0] - content_origin_logical[0]) * scale,
                     (logical_position[1] - content_origin_logical[1]) * scale,
                 ],
@@ -239,24 +236,21 @@ impl TabletRegistry {
                 } else {
                     0.0
                 },
-                tilt_radians: [
-                    tool.tilt_deg[0].to_radians(),
-                    tool.tilt_deg[1].to_radians(),
-                ],
-                twist_radians: tool.rotation_deg.to_radians(),
+                tilt: [tool.tilt_deg[0].to_radians(), tool.tilt_deg[1].to_radians()],
+                twist: tool.rotation_deg.to_radians(),
                 distance: tool.distance,
-                tool: tool.tool_type,
-                has_tilt: tool.has_tilt,
-                has_rotation: tool.has_rotation,
-                buttons,
-            }
+                time_ns: timestamp_ns,
+                phase,
+                estimate: None,
+            };
+            ContentBatch::new(device, device_id, tool.tool_type, BatchKind::Real, flags, timestamp_ns, SampleRun::new(sample))
         });
 
         Some(CommittedPenFrame {
             device_id,
             surface,
             logical_position,
-            sample,
+            batch,
             button_serials,
             down_serial,
             left,
@@ -395,13 +389,13 @@ mod tests {
         }
 
         let warm = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000).unwrap();
-        let warm_sample = warm.sample.unwrap();
-        assert_eq!(warm_sample.phase, PenContactPhase::Down);
+        let warm_batch = warm.batch.unwrap();
+        assert_eq!(warm_batch.last().phase, PenPhase::Down);
         assert_eq!(registry.tools[&tool_id].hover_position(), None);
-        assert_eq!(warm_sample.device.name, "Wacom Intuos Pro");
-        assert_eq!(warm_sample.device.vendor_hex.as_deref(), Some("056a"));
-        assert_eq!(warm_sample.device.product_hex.as_deref(), Some("0357"));
-        let warm_device = Arc::clone(&warm_sample.device);
+        assert_eq!(&*warm_batch.device.identity.name, "Wacom Intuos Pro");
+        assert_eq!((warm_batch.device.identity.vendor, warm_batch.device.identity.product), (Some(0x056a), Some(0x0357)));
+        assert_eq!(warm_batch.last().position, [240.0, 480.0]);
+        let warm_device = Arc::clone(&warm_batch.device);
 
         let (samples_emitted, allocs) = count_heap_allocs(|| {
             let mut emitted = 0usize;
@@ -417,10 +411,9 @@ mod tests {
                     .commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000 + u64::from(step) * 4_000)
                     .unwrap();
                 assert!(frame.button_serials.is_empty());
-                let sample = frame.sample.unwrap();
-                assert_eq!(sample.phase, PenContactPhase::Move);
-                assert!(sample.buttons.is_empty());
-                assert!(Arc::ptr_eq(&sample.device, &warm_device));
+                let batch = frame.batch.unwrap();
+                assert_eq!(batch.last().phase, PenPhase::Move);
+                assert!(Arc::ptr_eq(&batch.device, &warm_device));
                 emitted += 1;
             }
 
@@ -430,10 +423,10 @@ mod tests {
                 tool.pressure = 0.0;
             }
             let up = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000).unwrap();
-            let up_sample = up.sample.unwrap();
-            assert_eq!(up_sample.phase, PenContactPhase::Up);
+            let up_batch = up.batch.unwrap();
+            assert_eq!(up_batch.last().phase, PenPhase::Up);
             assert_eq!(registry.tools[&tool_id].hover_position(), Some(registry.tools[&tool_id].logical_position));
-            assert!(Arc::ptr_eq(&up_sample.device, &warm_device));
+            assert!(Arc::ptr_eq(&up_batch.device, &warm_device));
             emitted += 1;
 
             for step in 1..=16u32 {
@@ -443,9 +436,9 @@ mod tests {
                 let hover = registry
                     .commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000 + u64::from(step) * 4_000)
                     .unwrap();
-                let sample = hover.sample.unwrap();
-                assert_eq!(sample.phase, PenContactPhase::Hover);
-                assert!(Arc::ptr_eq(&sample.device, &warm_device));
+                let batch = hover.batch.unwrap();
+                assert_eq!(batch.last().phase, PenPhase::Hover);
+                assert!(Arc::ptr_eq(&batch.device, &warm_device));
                 emitted += 1;
             }
             emitted

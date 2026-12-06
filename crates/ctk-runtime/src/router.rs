@@ -30,47 +30,15 @@ impl InputTimestamp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PenToolKind {
-    Pen,
-    Eraser,
-}
+pub use content_input::{BatchKind, ContentBatch, InputDevice, PenPhase, Sample};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PenContactPhase {
-    Hover,
-    Down,
-    Move,
-    Up,
-    Cancel,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PenDeviceDescriptor {
-    pub device_id: u64,
-    pub vendor_hex: Option<String>,
-    pub product_hex: Option<String>,
-    pub name: String,
-    pub hardware_serial: u64,
-    pub hardware_id_wacom: u64,
-    pub indirect_pointer: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PenSample {
-    pub device: Arc<PenDeviceDescriptor>,
-    pub sequence: u64,
-    pub timestamp_ns: u64,
-    pub phase: PenContactPhase,
-    pub position_physical: [f32; 2],
-    pub pressure: f32,
-    pub tilt_radians: [f32; 2],
-    pub twist_radians: f32,
-    pub distance: f32,
-    pub tool: PenToolKind,
-    pub has_tilt: bool,
-    pub has_rotation: bool,
-    pub buttons: Vec<(u32, bool)>,
+#[derive(Debug, PartialEq)]
+pub struct ContactInput {
+    pub surface: Option<PopupSurface>,
+    pub batch: ContentBatch,
+    pub scale: f32,
+    pub modifiers: KeyModifiers,
+    pub press_grant: Option<PressGrant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +85,7 @@ pub struct ContentScroll {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RoutedContentEvent {
     Pointer {
         id: u64,
@@ -127,7 +96,7 @@ pub enum RoutedContentEvent {
     },
     PointerHover(Option<([f32; 2], u64)>),
     Touch {
-        route: ContentTouchRoute,
+        route: ContactRoute,
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
@@ -141,7 +110,7 @@ pub enum RoutedContentEvent {
         rotation: f32,
     },
     Scroll(ContentScroll),
-    Pen(PenSample),
+    Contact { batch: ContentBatch, route: ContactRoute },
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },
     RequestClose,
 }
@@ -159,7 +128,13 @@ enum CaptureTarget {
 }
 
 #[derive(Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RouterInput {
+    Contact(ContactInput),
+    ContactLeave {
+        contact: u64,
+        time_ns: u64,
+    },
     PointerEnter {
         surface: Option<PopupSurface>,
         position_logical: [f32; 2],
@@ -237,6 +212,7 @@ pub enum RouterInput {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum RouterAction {
     DismissPopup {
         slot: PopupSlot,
@@ -251,7 +227,7 @@ pub enum RouterAction {
     },
     ContentPointerHover(Option<([f32; 2], u64)>),
     ContentTouch {
-        route: ContentTouchRoute,
+        route: ContactRoute,
         id: u64,
         phase: PointerPhase,
         position_physical: [f32; 2],
@@ -265,10 +241,11 @@ pub enum RouterAction {
         rotation: f32,
     },
     ContentScroll(ContentScroll),
+    ContentContact { batch: ContentBatch, route: ContactRoute },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContentTouchRoute { Direct, SingleGesture(u64) }
+pub enum ContactRoute { Direct, SingleGesture(u64) }
 
 const MOUSE_HOVER: PointerSource = PointerSource::Mouse { button: MouseButton::Primary };
 
@@ -329,14 +306,6 @@ impl InputRouter {
 
     fn leave_content_source(&mut self, source: PointerSource, emit: &mut impl FnMut(RouterAction)) {
         if self.content_hover == Some(source) { self.withdraw_content_hover(emit); }
-    }
-
-    pub fn deliver_content_pen(&self, sample: PenSample, sink: &dyn ContentEventSink) {
-        let ends_hover = sample.phase == PenContactPhase::Up && self.content_hover.is_none();
-        sink.on_content_event(RoutedContentEvent::Pen(sample));
-        if ends_hover {
-            sink.on_content_event(RoutedContentEvent::PointerHover(None));
-        }
     }
 
     pub fn pointer_logical(&self) -> [f32; 2] {
@@ -580,8 +549,8 @@ impl InputRouter {
             ),
             CaptureTarget::Content => emit(RouterAction::ContentTouch {
                 route: match self.content_touch_candidate {
-                    Some((active, revision)) if active == id => ContentTouchRoute::SingleGesture(revision),
-                    _ => ContentTouchRoute::Direct,
+                    Some((active, revision)) if active == id => ContactRoute::SingleGesture(revision),
+                    _ => ContactRoute::Direct,
                 },
                 id,
                 phase,
@@ -601,6 +570,8 @@ impl InputRouter {
 
     pub fn handle(&mut self, input: RouterInput, mut emit: impl FnMut(RouterAction)) {
         match input {
+            RouterInput::Contact(contact) => self.route_contact(contact, &mut emit),
+            RouterInput::ContactLeave { contact, time_ns } => self.pen_leave(contact, time_ns, &mut emit),
             RouterInput::PointerEnter {
                 surface,
                 position_logical,
@@ -1096,11 +1067,45 @@ impl InputRouter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn route_pen(
+    fn route_contact(&mut self, input: ContactInput, emit: &mut impl FnMut(RouterAction)) {
+        let ContactInput { surface, batch, scale, modifiers, press_grant } = input;
+        if batch.validate().is_err() {
+            return;
+        }
+        let tool_id = batch.contact;
+        let scale = scale.max(f32::EPSILON);
+        let logical = |sample: &Sample| [sample.position[0] / scale, sample.position[1] / scale];
+        let (first, last) = (*batch.first(), *batch.last());
+        let deliver = match batch.kind {
+            BatchKind::Real => {
+                let mut deliver = true;
+                if first.phase == PenPhase::Down {
+                    deliver = self.route_pen(tool_id, surface, PenPhase::Down, logical(&first), modifiers, press_grant, first.time_ns, &mut *emit);
+                }
+                if first.phase != PenPhase::Down || batch.samples.as_slice().len() > 1 {
+                    let routed = self.route_pen(tool_id, surface, last.phase, logical(&last), modifiers, None, last.time_ns, &mut *emit);
+                    deliver = routed && deliver;
+                }
+                deliver
+            }
+            BatchKind::Predicted | BatchKind::Correction => surface.is_none() && !self.pen_captures.contains_key(&tool_id),
+        };
+        if !deliver {
+            return;
+        }
+        let ends_hover = last.phase == PenPhase::Up && self.content_hover.is_none();
+        emit(RouterAction::ContentContact { batch, route: ContactRoute::Direct });
+        if ends_hover {
+            emit(RouterAction::ContentPointerHover(None));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_pen(
         &mut self,
         tool_id: u64,
         surface: Option<PopupSurface>,
-        phase: PenContactPhase,
+        phase: PenPhase,
         position_logical: [f32; 2],
         modifiers: KeyModifiers,
         press_grant: Option<PressGrant>,
@@ -1108,7 +1113,7 @@ impl InputRouter {
         mut emit: impl FnMut(RouterAction),
     ) -> bool {
         match phase {
-            PenContactPhase::Move => {
+            PenPhase::Move => {
                 let Some((pos, target)) = self.pen_captures.get_mut(&tool_id) else {
                     return true;
                 };
@@ -1139,19 +1144,19 @@ impl InputRouter {
                 }
                 false
             }
-            PenContactPhase::Up | PenContactPhase::Cancel => {
-                if phase == PenContactPhase::Up && surface.is_none() {
+            PenPhase::Up | PenPhase::Cancel => {
+                if phase == PenPhase::Up && surface.is_none() {
                     self.remember_hover(position_logical, PointerSource::Pen { tool_id }, modifiers);
                 } else {
                     self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
                 }
                 let Some((_, target)) = self.pen_captures.remove(&tool_id) else {
-                    self.content_hover = (phase == PenContactPhase::Up && surface.is_none() && !self.hits_ui(position_logical))
+                    self.content_hover = (phase == PenPhase::Up && surface.is_none() && !self.hits_ui(position_logical))
                         .then_some(PointerSource::Pen { tool_id });
                     return true;
                 };
                 if target == CaptureTarget::Ui {
-                    let contact_phase = if phase == PenContactPhase::Cancel {
+                    let contact_phase = if phase == PenPhase::Cancel {
                         self.pen_over_chrome = false;
                         PointerPhase::Cancel
                     } else {
@@ -1169,7 +1174,7 @@ impl InputRouter {
                 }
                 false
             }
-            PenContactPhase::Down => {
+            PenPhase::Down => {
                 self.content_touch_candidate = None;
                 self.shared.shell.remember_hover(None);
                 if let Some(ps) = surface {
@@ -1229,7 +1234,7 @@ impl InputRouter {
                 }
                 true
             }
-            PenContactPhase::Hover => {
+            PenPhase::Hover => {
                 if self.pen_captures.contains_key(&tool_id) {
                     self.withdraw_content_hover(&mut emit);
                     return false;
@@ -1273,7 +1278,7 @@ impl InputRouter {
         }
     }
 
-    pub fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
+    fn pen_leave(&mut self, tool_id: u64, input_ns: u64, mut emit: impl FnMut(RouterAction)) {
         self.shared.shell.clear_hover_source(PointerSource::Pen { tool_id });
         let was_over_chrome = std::mem::take(&mut self.pen_over_chrome);
         if let Some((last_pos, CaptureTarget::Ui)) = self.pen_captures.remove(&tool_id) {
@@ -1321,6 +1326,7 @@ pub fn dispatch_content_action(
             time_ns,
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
+        RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
         RouterAction::ContentTouch {
             route,
             id,
@@ -1408,22 +1414,69 @@ mod tests {
         fn pen(
             &mut self,
             tool: u64,
-            phase: PenContactPhase,
+            phase: PenPhase,
             pos: [f32; 2],
             ns: u64,
         ) -> (bool, Vec<RouterAction>) {
-            let mut actions = Vec::new();
-            let to_content = self.router.route_pen(
-                tool,
-                None,
-                phase,
-                pos,
-                KeyModifiers::default(),
-                None,
-                ns,
-                |a| actions.push(a),
-            );
-            (to_content, actions)
+            self.pen_on(tool, None, phase, pos, KeyModifiers::default(), None, ns)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn pen_on(
+            &mut self,
+            tool: u64,
+            surface: Option<PopupSurface>,
+            phase: PenPhase,
+            pos: [f32; 2],
+            modifiers: KeyModifiers,
+            press_grant: Option<PressGrant>,
+            ns: u64,
+        ) -> (bool, Vec<RouterAction>) {
+            let batch = test_batch(tool, BatchKind::Real, &[test_sample(phase, pos, ns)]);
+            let actions = self.send(RouterInput::Contact(ContactInput { surface, batch, scale: 1., modifiers, press_grant }));
+            let to_content = actions.iter().any(|action| matches!(action, RouterAction::ContentContact { .. }));
+            let mut routed = Vec::new();
+            let mut after_content = false;
+            for action in actions {
+                let skip = matches!(action, RouterAction::ContentContact { .. })
+                    || (after_content && matches!(action, RouterAction::ContentPointerHover(None)));
+                after_content = matches!(action, RouterAction::ContentContact { .. });
+                if !skip {
+                    routed.push(action);
+                }
+            }
+            (to_content, routed)
+        }
+    }
+
+    fn test_sample(phase: PenPhase, position: [f32; 2], time_ns: u64) -> Sample {
+        Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None }
+    }
+
+    fn test_batch(tool: u64, kind: BatchKind, samples: &[Sample]) -> ContentBatch {
+        let device = Arc::new(InputDevice {
+            id: tool,
+            class: content_input::DeviceClass::Pen,
+            identity: Default::default(),
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::default(),
+            buttons: 1,
+            tilt_frame: InputDevice::UPRIGHT_TILT,
+        });
+        let mut run = content_input::SampleRun::new(samples[0]);
+        for &sample in &samples[1..] {
+            run.push(sample).unwrap();
+        }
+        ContentBatch {
+            device,
+            contact: tool,
+            tool: content_input::ToolKind::Pen,
+            button: content_input::PressButton::Primary,
+            kind,
+            flags: content_input::SampleFlags::NONE,
+            view_revision: 0,
+            received_ns: samples[0].time_ns,
+            samples: run,
         }
     }
 
@@ -1544,15 +1597,15 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
 
         publish(&mut f, 12);
-        assert_eq!(f.pen(9, PenContactPhase::Down, [500.0, 80.0], 40), (true, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 40), (true, vec![]));
         assert!(matches!(f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::TransientDismissed { generation: 12, input_ns: 40 }));
-        assert_eq!(f.pen(9, PenContactPhase::Move, [30.0, 80.0], 41), (true, vec![]));
-        assert_eq!(f.pen(9, PenContactPhase::Up, [30.0, 80.0], 42), (true, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Move, [30.0, 80.0], 41), (true, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Up, [30.0, 80.0], 42), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
-        assert_eq!(f.pen(9, PenContactPhase::Down, [500.0, 80.0], 43), (true, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Down, [500.0, 80.0], 43), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err(), "stale presented generation must not dismiss twice");
-        assert_eq!(f.pen(9, PenContactPhase::Up, [500.0, 80.0], 44), (true, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Up, [500.0, 80.0], 44), (true, vec![]));
     }
 
     #[test]
@@ -1592,12 +1645,12 @@ mod tests {
             f.router.pen_leave(tool, 20, |action| actions.push(action));
             actions
         };
-        assert!(f.pen(7, PenContactPhase::Hover, canvas, 1).0);
+        assert!(f.pen(7, PenPhase::Hover, canvas, 1).0);
         f.send(mouse(canvas));
         assert!(leave_pen(&mut f, 7).is_empty());
         assert_eq!(f.send(RouterInput::PointerLeave { time_ns: 21 }), [RouterAction::ContentPointerHover(None)]);
-        assert!(f.pen(7, PenContactPhase::Hover, canvas, 22).0);
-        assert!(f.pen(8, PenContactPhase::Hover, canvas, 23).0);
+        assert!(f.pen(7, PenPhase::Hover, canvas, 22).0);
+        assert!(f.pen(8, PenPhase::Hover, canvas, 23).0);
         assert!(f.send(RouterInput::PointerLeave { time_ns: 24 }).is_empty());
         assert!(leave_pen(&mut f, 7).is_empty());
         assert_eq!(leave_pen(&mut f, 8), [RouterAction::ContentPointerHover(None)]);
@@ -1652,7 +1705,7 @@ mod tests {
             scale: 1., press_grant: None, time: InputTimestamp::same(1) };
         use PointerPhase::{Down, Move, Up};
         let is_candidate = |actions: Vec<RouterAction>| match actions.as_slice() {
-            [RouterAction::ContentTouch { route, .. }] => *route == ContentTouchRoute::SingleGesture(42),
+            [RouterAction::ContentTouch { route, .. }] => *route == ContactRoute::SingleGesture(42),
             got => panic!("expected one content contact, got {got:?}"),
         };
         assert!(is_candidate(f.send(touch(0, Down, 316.))));
@@ -1666,10 +1719,10 @@ mod tests {
         assert!(is_candidate(f.send(touch(0, Down, 316.))));
         assert!(is_candidate(f.send(touch(0, Up, 350.))));
         assert!(is_candidate(f.send(touch(2, Down, 320.))));
-        assert!(!f.pen(9, PenContactPhase::Down, [64., 150.], 2).0);
+        assert!(!f.pen(9, PenPhase::Down, [64., 150.], 2).0);
         assert!(!is_candidate(f.send(touch(2, Move, 348.))));
         assert!(!is_candidate(f.send(touch(2, Up, 348.))));
-        assert!(!f.pen(9, PenContactPhase::Up, [64., 150.], 3).0);
+        assert!(!f.pen(9, PenPhase::Up, [64., 150.], 3).0);
     }
 
     #[test]
@@ -1915,7 +1968,7 @@ mod tests {
             cancelled,
             vec![RouterAction::ContentTouch {
                 id: content_touch_id,
-                route: ContentTouchRoute::Direct,
+                route: ContactRoute::Direct,
                 phase: PointerPhase::Cancel,
                 position_physical: [750.0, 750.0],
                 time: InputTimestamp::same(120),
@@ -1931,12 +1984,12 @@ mod tests {
             } if id == ui_touch_id
         ));
 
-        assert_eq!(f.pen(2, PenContactPhase::Down, [500.0, 500.0], 200), (true, vec![]));
-        assert_eq!(f.pen(2, PenContactPhase::Move, [50.0, 50.0], 205), (true, vec![]));
-        assert_eq!(f.pen(2, PenContactPhase::Up, [50.0, 50.0], 210), (true, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Down, [500.0, 500.0], 200), (true, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Move, [50.0, 50.0], 205), (true, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Up, [50.0, 50.0], 210), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
 
-        assert_eq!(f.pen(2, PenContactPhase::Down, [50.0, 50.0], 220), (false, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Down, [50.0, 50.0], 220), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
@@ -1946,10 +1999,10 @@ mod tests {
             }
         ));
         assert_eq!(
-            f.pen(2, PenContactPhase::Hover, [500.0, 500.0], 222),
+            f.pen(2, PenPhase::Hover, [500.0, 500.0], 222),
             (false, vec![])
         );
-        assert_eq!(f.pen(2, PenContactPhase::Move, [500.0, 500.0], 225), (false, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Move, [500.0, 500.0], 225), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
@@ -1972,9 +2025,9 @@ mod tests {
             }
         ));
         assert!(f.ui_rx.try_recv().is_err(), "captured Cancel clears hover without a second message");
-        assert_eq!(f.pen(2, PenContactPhase::Hover, [500.0, 500.0], 230), (true, vec![]));
+        assert_eq!(f.pen(2, PenPhase::Hover, [500.0, 500.0], 230), (true, vec![]));
         assert_eq!(
-            f.pen(2, PenContactPhase::Hover, [50.0, 50.0], 235),
+            f.pen(2, PenPhase::Hover, [50.0, 50.0], 235),
             (false, vec![RouterAction::ContentPointerHover(None)])
         );
         assert!(matches!(
@@ -2239,16 +2292,8 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
 
         let mut pen_actions = Vec::new();
-        let to_content = f.router.route_pen(
-            77,
-            Some(menu_surf),
-            PenContactPhase::Hover,
-            [32.0, 64.0],
-            mods,
-            None,
-            40,
-            |a| pen_actions.push(a),
-        );
+        let (to_content, routed) = f.pen_on(77, Some(menu_surf), PenPhase::Hover, [32.0, 64.0], mods, None, 40);
+        pen_actions.extend(routed);
         assert!(!to_content);
         assert!(pen_actions.is_empty(), "popup hover was already withdrawn");
         assert!(matches!(
@@ -2260,16 +2305,8 @@ mod tests {
             }
         ));
         pen_actions.clear();
-        let to_content = f.router.route_pen(
-            77,
-            Some(menu_surf),
-            PenContactPhase::Down,
-            [32.0, 64.0],
-            mods,
-            None,
-            41,
-            |a| pen_actions.push(a),
-        );
+        let (to_content, routed) = f.pen_on(77, Some(menu_surf), PenPhase::Down, [32.0, 64.0], mods, None, 41);
+        pen_actions.extend(routed);
         assert!(!to_content && pen_actions.is_empty());
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
@@ -2281,16 +2318,7 @@ mod tests {
                 input_ns: 41
             }
         ));
-        let to_content = f.router.route_pen(
-            77,
-            Some(menu_surf),
-            PenContactPhase::Up,
-            [32.0, 64.0],
-            mods,
-            None,
-            42,
-            |_| {},
-        );
+        let (to_content, _) = f.pen_on(77, Some(menu_surf), PenPhase::Up, [32.0, 64.0], mods, None, 42);
         assert!(!to_content);
         assert!(f.ui_rx.try_recv().is_err());
 
@@ -2344,7 +2372,7 @@ mod tests {
         assert!(f.ui_rx.try_recv().is_err());
 
         f.router.set_popup_generation(PopupSlot::Menu, Some(22));
-        let (to_content, pen_out) = f.pen(88, PenContactPhase::Down, [450.0, 80.0], 60);
+        let (to_content, pen_out) = f.pen(88, PenPhase::Down, [450.0, 80.0], 60);
         assert!(!to_content);
         assert_eq!(
             pen_out,
@@ -2360,15 +2388,38 @@ mod tests {
                 generation: 22
             }
         ));
-        assert_eq!(f.pen(88, PenContactPhase::Move, [460.0, 90.0], 61), (false, vec![]));
-        assert_eq!(f.pen(88, PenContactPhase::Up, [460.0, 90.0], 62), (false, vec![]));
+        assert_eq!(f.pen(88, PenPhase::Move, [460.0, 90.0], 61), (false, vec![]));
+        assert_eq!(f.pen(88, PenPhase::Up, [460.0, 90.0], 62), (false, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_pen_batch_reaches_content_whole_and_predictions_follow_only_content_contacts() {
+        let mut f = RouterFixture::new();
+        let contact = |batch| RouterInput::Contact(ContactInput { surface: None, batch, scale: 2., modifiers: KeyModifiers::default(), press_grant: None });
+        let real = test_batch(7, BatchKind::Real, &[
+            test_sample(PenPhase::Down, [1200.0, 800.0], 1),
+            test_sample(PenPhase::Move, [1210.0, 800.0], 2),
+            test_sample(PenPhase::Move, [1220.0, 800.0], 3),
+        ]);
+        let actions = f.send(contact(real.clone()));
+        assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch, route: ContactRoute::Direct }] if *batch == real));
+        let predicted = test_batch(7, BatchKind::Predicted, &[test_sample(PenPhase::Move, [1230.0, 800.0], 4)]);
+        assert_eq!(f.send(contact(predicted)).len(), 1);
+        assert!(f.ui_rx.try_recv().is_err());
+
+        let chrome = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 5), test_sample(PenPhase::Move, [250.0, 160.0], 6)]);
+        assert!(f.send(contact(chrome)).is_empty());
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Down, position_logical: [120.0, 80.0], .. }));
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Move, position_logical: [125.0, 80.0], .. }));
+        let ignored = test_batch(9, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 160.0], 7)]);
+        assert!(f.send(contact(ignored)).is_empty());
     }
 
     #[test]
     fn pen_stroke_over_canvas_emits_zero_ui_messages_even_across_chrome() {
         let mut f = RouterFixture::new();
-        let (down_to_content, down_actions) = f.pen(7, PenContactPhase::Down, [600.0, 400.0], 1);
+        let (down_to_content, down_actions) = f.pen(7, PenPhase::Down, [600.0, 400.0], 1);
         assert!(down_to_content && down_actions.is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.comp_rx.try_recv().is_err());
@@ -2376,10 +2427,10 @@ mod tests {
         for i in 0..500u64 {
             let x = if i % 2 == 0 { 600.0 + (i % 100) as f32 } else { 100.0 };
             let (move_to_content, move_actions) =
-                f.pen(7, PenContactPhase::Move, [x, 400.0], 10 + i);
+                f.pen(7, PenPhase::Move, [x, 400.0], 10 + i);
             assert!(move_to_content && move_actions.is_empty());
         }
-        let (up_to_content, up_actions) = f.pen(7, PenContactPhase::Up, [100.0, 400.0], 1000);
+        let (up_to_content, up_actions) = f.pen(7, PenPhase::Up, [100.0, 400.0], 1000);
         assert!(up_to_content && up_actions.is_empty());
         assert!(f.ui_rx.try_recv().is_err());
         assert!(f.comp_rx.try_recv().is_err());
@@ -2392,17 +2443,7 @@ mod tests {
             shift: true,
             ..Default::default()
         };
-        let mut actions = Vec::new();
-        let to_content = f.router.route_pen(
-            99,
-            None,
-            PenContactPhase::Down,
-            [120.0, 80.0],
-            shift,
-            Some(test_grant(777)),
-            10,
-            |a| actions.push(a),
-        );
+        let (to_content, mut actions) = f.pen_on(99, None, PenPhase::Down, [120.0, 80.0], shift, Some(test_grant(777)), 10);
         assert!(!to_content && actions.is_empty());
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
@@ -2417,16 +2458,8 @@ mod tests {
             } if modifiers == shift && g.serial() == Some(777)
         ));
 
-        let to_content = f.router.route_pen(
-            99,
-            None,
-            PenContactPhase::Move,
-            [420.0, 80.0],
-            shift,
-            None,
-            20,
-            |a| actions.push(a),
-        );
+        let (to_content, routed) = f.pen_on(99, None, PenPhase::Move, [420.0, 80.0], shift, None, 20);
+        actions.extend(routed);
         assert!(!to_content && actions.is_empty());
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
@@ -2538,9 +2571,9 @@ mod tests {
             }
         ));
 
-        assert_eq!(f.pen(5, PenContactPhase::Down, corner, 50), (true, vec![]));
-        assert_eq!(f.pen(5, PenContactPhase::Up, corner, 55), (true, vec![]));
-        assert_eq!(f.pen(5, PenContactPhase::Down, center, 60), (false, vec![RouterAction::ContentPointerHover(None)]));
+        assert_eq!(f.pen(5, PenPhase::Down, corner, 50), (true, vec![]));
+        assert_eq!(f.pen(5, PenPhase::Up, corner, 55), (true, vec![]));
+        assert_eq!(f.pen(5, PenPhase::Down, center, 60), (false, vec![RouterAction::ContentPointerHover(None)]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
@@ -2648,7 +2681,7 @@ mod tests {
         ));
         assert!(!f.router.has_pointer_capture());
 
-        assert_eq!(f.pen(9, PenContactPhase::Down, [40.0, 40.0], 60), (false, vec![]));
+        assert_eq!(f.pen(9, PenPhase::Down, [40.0, 40.0], 60), (false, vec![]));
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),
             ShellUiMsg::Pointer {
@@ -2673,14 +2706,14 @@ mod tests {
     #[test]
     fn canvas_latched_pen_crossing_ui_panel_sends_zero_ui_messages() {
         let mut f = RouterFixture::new();
-        assert_eq!(f.pen(5, PenContactPhase::Down, [450.0, 200.0], 10), (true, vec![]));
+        assert_eq!(f.pen(5, PenPhase::Down, [450.0, 200.0], 10), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
         for i in 0..20 {
             let pt = [40.0 + i as f32 * 2.0, 40.0 + i as f32];
-            assert_eq!(f.pen(5, PenContactPhase::Move, pt, 20 + i as u64), (true, vec![]));
+            assert_eq!(f.pen(5, PenPhase::Move, pt, 20 + i as u64), (true, vec![]));
             assert!(f.ui_rx.try_recv().is_err());
         }
-        assert_eq!(f.pen(5, PenContactPhase::Up, [80.0, 60.0], 100), (true, vec![]));
+        assert_eq!(f.pen(5, PenPhase::Up, [80.0, 60.0], 100), (true, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
     }
 }

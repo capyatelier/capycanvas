@@ -12,6 +12,7 @@ test-support = []
 ctk-scene = { path = "../ctk-scene" }
 ctk-render = { path = "../ctk-render" }
 ctk = { path = "../ctk" }
+content-input = { path = "../content-input" }
 wgpu.workspace = true
 arc-swap = "1.9"
 serde = { version = "1", features = ["derive"] }
