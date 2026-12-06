@@ -292,7 +292,8 @@ impl HeaderComponent {
                 let grant = match self.press.as_mut()? {
                     HeaderPress::Tab(drag, grant) => match drag.pointer_move(event.pos, event.now_ns, POLICY_DRAG_SLOP) {
                         DocumentTabDragStep::MovedWindow => grant.take(),
-                        _ => return Some(Update::consumed()),
+                        DocumentTabDragStep::Updated => return Some(Update::consumed().with_rebuild()),
+                        DocumentTabDragStep::Pending => return Some(Update::consumed()),
                     },
                     HeaderPress::Zen(origin, grant) => {
                         if (event.pos[0] - origin[0]).hypot(event.pos[1] - origin[1]) < POLICY_DRAG_SLOP || grant.is_none() {
@@ -816,6 +817,40 @@ mod tests {
         let _ = host.dispatch_pointer(v_down);
         let v_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [t1_pt[0], t1_pt[1] + 16.0], [1400.0, 800.0], mid_ns + 4_000));
         assert!(v_out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))));
+    }
+
+    fn tab_bounds(host: &mut WorkspaceHost, id: &str) -> Rect {
+        let tree = host.build_accessibility_tree();
+        let b = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(id)).unwrap().1.bounds().unwrap();
+        Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    }
+
+    #[test]
+    fn touch_and_pen_tab_drags_repaint_every_move_and_stay_tab_drags_outside_the_strip() {
+        for source in [PointerSource::Touch { id: 9 }, PointerSource::Pen { tool_id: 3 }] {
+            let (mut host, _) = make_host_with_tabs(3);
+            let (tab1, tab3) = (tab_bounds(&mut host, "drawing-tab-tab-1"), tab_bounds(&mut host, "drawing-tab-tab-3"));
+            let ev = |phase, pos: [f32; 2], now_ns| PointerEvent::from_source(source, phase, pos, [1400.0, 800.0], now_ns);
+            let start = [tab1.x + tab1.width * 0.5, tab1.y + tab1.height * 0.5];
+            let _ = host.dispatch_pointer(ev(PointerPhase::Down, start, 1_000).with_press_grant(Some(grant(4))));
+            let mut dragged_x = tab1.x;
+            for step in 1..=6u64 {
+                let now_ns = 1_000 + step * 4_000_000;
+                let moved = host.dispatch_pointer(ev(PointerPhase::Move, [start[0] + 12.0 * step as f32, start[1]], now_ns));
+                assert!(moved.needs_rebuild, "{source:?} move {step} must repaint the dragged tab");
+                let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), now_ns);
+                let x = tab_bounds(&mut host, "drawing-tab-tab-1").x;
+                assert!(x > dragged_x, "{source:?} the dragged tab follows the contact: {x} after {dragged_x}");
+                dragged_x = x;
+            }
+            let below = host.dispatch_pointer(ev(PointerPhase::Move, [start[0] + 80.0, start[1] + 160.0], 40_000_000));
+            assert!(below.needs_rebuild && !below.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
+            let end = [tab3.x + tab3.width * 0.9, start[1]];
+            let _ = host.dispatch_pointer(ev(PointerPhase::Move, end, 50_000_000));
+            let dropped = host.dispatch_pointer(ev(PointerPhase::Up, end, 60_000_000));
+            assert!(dropped.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::ReorderDrawingTab { id, before_id: None }) if id == "tab-1")),
+                "{source:?} leaving the strip and coming back stays a tab reorder");
+        }
     }
 
     #[test]
