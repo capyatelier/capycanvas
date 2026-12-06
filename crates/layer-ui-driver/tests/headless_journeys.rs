@@ -2453,7 +2453,15 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
         })
         .expect("dispatch AutoSelect");
 
-    let after = headless.wait_compiled(Duration::from_secs(120)).expect("compiled and idle after AutoSelect");
+    let start = Instant::now();
+    let after = loop {
+        let query = headless.app().query_owner().unwrap();
+        let quiet = query.frames_idle && !query.compiling_shaders && !query.pending_document_edits;
+        if query.region_cache_prepared || quiet && start.elapsed() >= Duration::from_secs(10) {
+            break query;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
     headless.close();
     assert!(
         after.region_cache_prepared,
