@@ -7,6 +7,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 const PHOTO_WORKSPACE: &str = "builtin:workspace:photographer";
+const UI_CHANGE_MS: u64 = 50;
+const UI_CHANGE_COLORS: [[f32; 4]; 2] = [[0.08, 0.08, 0.1, 1.], [0.1, 0.06, 0.06, 1.]];
 
 fn now() -> u64 {
     glib::monotonic_time() as u64 * 1000
@@ -560,10 +562,16 @@ impl Bench {
         let duration = self.motion_ms(step);
         let zigzag = step["path"] == "zigzag";
         let count = step["contacts"].as_u64().unwrap_or(1).max(1) as usize;
+        let ui_change = self.start_ui_change(step)?;
         let windows = self.contacts(true, duration, count, |p| stroke_pressure(p, duration), |p| {
             let [x, y] = stroke_point(zigzag, p, duration);
             at(x, y)
         });
+        if let Some((source, changes)) = ui_change {
+            source.remove();
+            self.w()?.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] });
+            self.extra().insert("ui_changes".into(), json!(changes.get()));
+        }
         let settled = self.wait_until(step["catch_up_cap_ms"].as_u64().unwrap_or(3000), |_| Ok(true))?;
         self.shown = None;
         self.record["settled_ns"] = json!(settled);
@@ -576,6 +584,23 @@ impl Bench {
             self.record["contacts"].as_array_mut().unwrap().push(json!({ "down_ns": window[0], "up_ns": window[1] }));
         }
         Ok(())
+    }
+    fn start_ui_change(&self, step: &Value) -> Outcome<Option<(glib::SourceId, Rc<std::cell::Cell<u64>>)>> {
+        match step["ui_change"].as_str() {
+            None => Ok(None),
+            Some("color") => {
+                let w = self.w()?;
+                let changes = Rc::new(std::cell::Cell::new(0u64));
+                let counted = changes.clone();
+                let source = glib::timeout_add_local(std::time::Duration::from_millis(UI_CHANGE_MS), move || {
+                    counted.set(counted.get() + 1);
+                    w.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[counted.get() as usize % 2] });
+                    glib::ControlFlow::Continue
+                });
+                Ok(Some((source, changes)))
+            }
+            Some(other) => skip(format!("unknown UI change {other}")),
+        }
     }
     fn command_selected(&self, name: &str) -> Outcome<bool> {
         Ok(self.snapshot()?["commands"].as_array().into_iter().flatten()

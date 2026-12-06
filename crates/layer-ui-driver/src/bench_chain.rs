@@ -41,6 +41,48 @@ fn alias(name: &str) -> &str {
     }
 }
 
+const UI_CHANGE_MS: u64 = 50;
+const UI_CHANGE_COLORS: [[f32; 4]; 2] = [[0.08, 0.08, 0.1, 1.0], [0.1, 0.06, 0.06, 1.0]];
+
+struct UiChange {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<u64>,
+}
+
+impl UiChange {
+    fn start(app: &GpuApp, step: &Value) -> Outcome<Option<Self>> {
+        match step["ui_change"].as_str() {
+            None => Ok(None),
+            Some("color") => {
+                let owner = app.owner.clone();
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stopped = Arc::clone(&stop);
+                let thread = std::thread::spawn(move || {
+                    let mut changes = 0u64;
+                    while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(UI_CHANGE_MS));
+                        changes += 1;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let rgba = UI_CHANGE_COLORS[changes as usize % 2];
+                        owner.send(layer_ui_owner::owner_state::OwnerMsg::Dispatch(UiAction::SetColor { rgba }, tx));
+                        let _ = rx.recv();
+                    }
+                    changes
+                });
+                Ok(Some(Self { stop, thread }))
+            }
+            Some(other) => skip(format!("unknown UI change {other}")),
+        }
+    }
+
+    fn finish(self, app: &GpuApp) -> Outcome<u64> {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let changes = self.thread.join().map_err(|_| Stop::Fail("the UI change thread panicked".into()))?;
+        app.dispatch(UiAction::SetColor { rgba: UI_CHANGE_COLORS[0] }).map_err(Stop::Fail)?;
+        Ok(changes)
+    }
+}
+
 fn guarantee_size(pixels: u64) -> f64 {
     if pixels < 20_000_000 {
         1024.0
@@ -533,6 +575,7 @@ impl Bench {
         let duration = self.motion_ms(step);
         let zigzag = step["path"] == "zigzag";
         let count = step["contacts"].as_u64().unwrap_or(1).max(1) as usize;
+        let ui_change = UiChange::start(self.app()?, step)?;
         let windows = self.contacts(
             true,
             duration,
@@ -544,6 +587,10 @@ impl Bench {
             },
         );
         let ui_presents_after = self.app()?.ui_presents();
+        if let Some(change) = ui_change {
+            let changes = change.finish(self.app()?)?;
+            self.extra().insert("ui_changes".into(), json!(changes));
+        }
         self.extra().insert(
             "ui_presents_during_stroke".into(),
             json!(ui_presents_after.saturating_sub(ui_presents_before)),
