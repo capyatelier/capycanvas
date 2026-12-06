@@ -13,12 +13,12 @@ use ctk_runtime::router::{
     RoutedContentEvent, RouterAction, RouterInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
     ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::{HitTestRegions, Rect, Size};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 
 const BARREL_BUTTON: u32 = 0x14b;
@@ -26,6 +26,7 @@ const BARREL_BUTTON: u32 = 0x14b;
 pub struct AndroidEmbeddedSurface {
     pub canvas: Arc<NativeWindow>,
     pub vsync: Arc<VsyncTimeline>,
+    pub buffer_quarter_turns: Arc<AtomicU32>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
 }
 
@@ -167,6 +168,7 @@ struct ShellState {
     cmd_rx: mpsc::Receiver<ShellCmd>,
     stopped: Arc<AtomicBool>,
     view: ViewState,
+    buffer_quarter_turns: Arc<AtomicU32>,
     configure_serial: u32,
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
@@ -209,7 +211,10 @@ impl ShellState {
 
     fn apply_view(&mut self, view: ViewState, input_ns: u64) {
         let previous = std::mem::replace(&mut self.view, view);
-        if previous.physical != view.physical || previous.density != view.density || previous.visible != view.visible {
+        self.buffer_quarter_turns.store(view.buffer_quarter_turns, Ordering::Release);
+        if previous.physical != view.physical || previous.density != view.density || previous.visible != view.visible
+            || previous.buffer_quarter_turns != view.buffer_quarter_turns
+        {
             self.publish_layout(input_ns);
         }
     }
@@ -234,6 +239,7 @@ impl ShellState {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
             activated: self.view.visible,
             configured: true,
+            buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),
             ..ShellLayout::default()
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
@@ -561,11 +567,13 @@ fn spawn_shell_thread(
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let stopped = Arc::new(AtomicBool::new(false));
             let canvas = host.window(Layer::Canvas);
+            let buffer_quarter_turns = Arc::new(AtomicU32::new(view.buffer_quarter_turns));
             let ready = ShellReady {
                 embedded: AndroidEmbeddedSurface {
                     surface_lease: Arc::clone(&canvas) as Arc<dyn std::any::Any + Send + Sync>,
                     canvas,
                     vsync: timeline,
+                    buffer_quarter_turns: Arc::clone(&buffer_quarter_turns),
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
@@ -582,6 +590,7 @@ fn spawn_shell_thread(
                 cmd_rx,
                 stopped,
                 view: ViewState::default(),
+                buffer_quarter_turns,
                 configure_serial: 0,
                 menu: None,
                 tooltip: None,

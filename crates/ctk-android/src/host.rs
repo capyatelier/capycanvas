@@ -48,6 +48,7 @@ pub(crate) struct ViewState {
     pub(crate) density: f32,
     pub(crate) refresh_hz: f32,
     pub(crate) visible: bool,
+    pub(crate) buffer_quarter_turns: u32,
 }
 
 pub(crate) enum ShellEvent {
@@ -184,6 +185,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     density: jfloat,
     refresh_hz: jfloat,
     visible: jboolean,
+    transform_hint: jint,
 ) {
     let Some(host) = HOST.get() else { return };
     host.update_view(|view| {
@@ -193,7 +195,20 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
         view.density = density;
         view.refresh_hz = refresh_hz;
         view.visible = visible != 0;
+        view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
     });
+}
+
+fn buffer_quarter_turns(transform_hint: jint) -> u32 {
+    const ROTATE_90: jint = 4;
+    const ROTATE_180: jint = 3;
+    const ROTATE_270: jint = 7;
+    match transform_hint {
+        ROTATE_90 => 1,
+        ROTATE_180 => 2,
+        ROTATE_270 => 3,
+        _ => 0,
+    }
 }
 
 #[unsafe(no_mangle)]

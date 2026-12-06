@@ -7,7 +7,7 @@ use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn platform() -> CanvasPlatform {
@@ -42,6 +42,7 @@ pub fn platform() -> CanvasPlatform {
 pub struct AndroidCanvasParent {
     pub window: Arc<NativeWindow>,
     pub vsync: Arc<VsyncTimeline>,
+    pub buffer_quarter_turns: Arc<AtomicU32>,
 }
 
 impl CanvasParent for AndroidCanvasParent {
@@ -49,6 +50,7 @@ impl CanvasParent for AndroidCanvasParent {
         let mut surface = AndroidCanvasSurface {
             window: Arc::clone(&self.window),
             vsync: Arc::clone(&self.vsync),
+            buffer_quarter_turns: Arc::clone(&self.buffer_quarter_turns),
             clock,
             last_geometry: None,
             initial_commit_requested: AtomicBool::new(false),
@@ -64,6 +66,7 @@ impl CanvasParent for AndroidCanvasParent {
 struct AndroidCanvasSurface {
     window: Arc<NativeWindow>,
     vsync: Arc<VsyncTimeline>,
+    buffer_quarter_turns: Arc<AtomicU32>,
     clock: Arc<FrameClock>,
     last_geometry: Option<Geometry>,
     initial_commit_requested: AtomicBool,
@@ -153,6 +156,10 @@ impl CanvasSurface for AndroidCanvasSurface {
 
     fn has_viewport(&self) -> bool {
         false
+    }
+
+    fn buffer_quarter_turns(&self) -> u32 {
+        self.buffer_quarter_turns.load(Ordering::Acquire)
     }
 
     fn geometry(&mut self, geometry: Geometry) -> bool {

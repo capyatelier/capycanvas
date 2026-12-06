@@ -2,6 +2,7 @@ package art.capycanvas.ctk
 
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceControl
@@ -21,6 +22,8 @@ object CtkShell : SurfaceHolder.Callback {
     private var host: SurfaceView? = null
     private var activity: Activity? = null
     private var onFirstSurface: (() -> Unit)? = null
+    private var surfaceSize = intArrayOf(0, 0)
+    private var transformListening = false
 
     fun attach(activity: Activity, onFirstSurface: () -> Unit) {
         this.activity = activity
@@ -91,14 +94,30 @@ object CtkShell : SurfaceHolder.Callback {
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         val view = host ?: return
-        nativeConfigure(width, height, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, true)
+        surfaceSize = intArrayOf(width, height)
+        listenForTransform(view)
+        configure(view, bufferTransformHint(view))
         onFirstSurface?.also { onFirstSurface = null }?.invoke()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         val view = host ?: return
-        nativeConfigure(0, 0, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, false)
+        nativeConfigure(0, 0, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, false, bufferTransformHint(view))
         layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
+    }
+
+    private fun configure(view: SurfaceView, transformHint: Int) {
+        nativeConfigure(surfaceSize[0], surfaceSize[1], view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, true, transformHint)
+    }
+
+    private fun bufferTransformHint(view: SurfaceView): Int =
+        if (Build.VERSION.SDK_INT >= 33) view.rootSurfaceControl?.bufferTransformHint ?: 0 else 0
+
+    private fun listenForTransform(view: SurfaceView) {
+        if (transformListening || Build.VERSION.SDK_INT < 33) return
+        val root = view.rootSurfaceControl ?: return
+        root.addOnBufferTransformHintChangedListener { hint -> if (host === view) configure(view, hint) }
+        transformListening = true
     }
 
     @JvmStatic
@@ -119,6 +138,6 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
-    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, refreshHz: Float, visible: Boolean)
+    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
     @JvmStatic private external fun nativeMotion(event: MotionEvent)
 }
