@@ -812,9 +812,12 @@ where
         let mut ctx = make_ctx(state, scrolls);
         components.route_mounted_pointer(&mut ctx, hits, scrolls, event, hit)
     };
+    let pressed_cursor = components.pressed()
+        .filter(|(owner, target)| current.is_none_or(|(hit, _, _)| (&hit.owner, &hit.target) != (owner, target)))
+        .and_then(|(owner, target)| hits.declared_cursor(owner, target, source)).or(cursor);
     let shell = state.as_mut();
     let follow = matches!(shell.capture_cursor, Some(CaptureCursor::UnderPointer(owner)) if owner.matches_continuation(source));
-    shell.apply_capture_transition(transition, cursor, &mut out);
+    shell.apply_capture_transition(transition, pressed_cursor, &mut out);
     if matches!(transition, CaptureTransition::Started(_, CaptureCursorPolicy::UnderPointer))
         || (follow && matches!(phase, PointerPhase::Move | PointerPhase::Up))
     {

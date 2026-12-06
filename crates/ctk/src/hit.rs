@@ -608,6 +608,15 @@ impl<T, O> OwnedHits<T, O> {
         self.inner.iter().map(|(r, h)| (r, &h.owner, &h.target))
     }
 
+    pub(crate) fn declared_cursor(&self, owner: &O, target: &T, source: crate::PointerSource) -> Option<CursorIcon>
+    where
+        O: PartialEq,
+        T: PartialEq,
+    {
+        self.inner.targets.iter().zip(&self.inner.cursors).rev()
+            .find_map(|(hit, cursor)| (&hit.owner == owner && &hit.target == target).then(|| cursor.for_source(Some(source))))
+    }
+
     pub fn contains_owned_target(&self, owner: &O, target: &T) -> bool
     where
         O: PartialEq,

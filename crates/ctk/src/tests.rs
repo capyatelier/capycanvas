@@ -3063,6 +3063,49 @@ fn pending_directional_claim_drains_each_contact_before_the_next_tap() {
 }
 
 #[test]
+fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
+    use crate::{ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers, WindowShell};
+
+    struct Panel;
+    impl Component for Panel {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn gesture_offers(_: &(), _: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> { Some(GestureOffers::TAP) }
+        fn directional_claim(_: &(), _: &RoutedHit<u8, u8>, _: Rect, _: &PointerEvent) -> Option<DirectionalClaim<Self>> {
+            Some(DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Accepted((RoutedHit { owner: 1, target: 2 }, Rect::new(196., 0., 8., 100.)))) })
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(event, _) if event.phase == PointerPhase::Down => Update::consumed().with_capture(),
+                ComponentInput::Pointer(event, _) if event.phase == PointerPhase::Up => Update::consumed().with_release(),
+                _ => Update::consumed(),
+            }
+        }
+    }
+
+    let mut hits = OwnedHits::new();
+    hits.push_shaped_cursor(Rect::new(0., 0., 196., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, 1);
+    hits.push_shaped_cursor(Rect::new(196., 0., 8., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::ColResize, true, None, 1, 2);
+    for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 }] {
+        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut components = Components::new();
+        components.push(Panel);
+        for (phase, x, ns) in [(PointerPhase::Down, 20., 1_000_000), (PointerPhase::Move, 60., 20_000_000)] {
+            let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
+                PointerEvent::from_source(source, phase, [x, 50.], [400., 100.], ns), |_, _, _, _, _| false, |_, _| ());
+        }
+        assert!(components.has_capture(), "{source:?}");
+        assert_eq!(shell.desired_cursor(), CursorIcon::ColResize, "{source:?}");
+    }
+}
+
+#[test]
 fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_dropping() {
     use crate::{Component, ComponentInput, Components, GestureOffers, Pickup, ReorderDrag, ReorderStep};
 
