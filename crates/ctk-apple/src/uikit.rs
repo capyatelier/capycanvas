@@ -823,6 +823,10 @@ impl NativeWindow for UIKitWindow {
 
     fn start_move(&self) {}
 
+    fn accessibility_view(&self) -> *mut std::ffi::c_void {
+        Retained::as_ptr(&self.view).cast_mut().cast()
+    }
+
     fn close(&self) {
         if let Some(updates) = &self.updates {
             updates.link.setEnabled(false);

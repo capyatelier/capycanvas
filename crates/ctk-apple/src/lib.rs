@@ -1,3 +1,5 @@
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod a11y;
 #[cfg(target_os = "macos")]
 mod appkit;
 #[cfg(target_vendor = "apple")]

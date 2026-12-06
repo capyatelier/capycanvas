@@ -1,3 +1,4 @@
+use crate::a11y::AppleAccessibility;
 use crate::clock::{AppleClock, thread_cpu_ms, uptime_ns};
 use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
 use crate::native::{self, NativeWindow};
@@ -10,7 +11,6 @@ use ctk::{
     WindowInsets, WindowLogical, place_anchored,
 };
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
-use ctk_runtime::shell::InactiveAccessibility;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck,
     RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
@@ -72,7 +72,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {
-        Box::new(|_, _, _| Box::new(InactiveAccessibility))
+        Box::new(|initial, action, activated| Box::new(AppleAccessibility::new(initial, action, activated)))
     }
 
     fn spawn_shell(
@@ -200,6 +200,10 @@ thread_local! {
 
 pub(crate) fn with_state<R>(apply: impl FnOnce(&mut ShellState) -> R) -> Option<R> {
     SHELL.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(apply))
+}
+
+pub(crate) fn accessibility_view() -> Option<*mut c_void> {
+    with_state(|state| state.native.accessibility_view())
 }
 
 fn native_window() -> Option<Rc<dyn NativeWindow>> {

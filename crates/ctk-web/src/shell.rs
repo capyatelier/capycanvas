@@ -1,3 +1,4 @@
+use crate::a11y::WebAccessibility;
 use crate::clock::{event_ns, now_ns};
 use crate::host::{self, FrameLoopHost};
 use ctk_loop::{ExitNotice, ShellJoin};
@@ -11,7 +12,7 @@ use ctk_runtime::platform::{
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
-use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, InactiveAccessibility, PopupPlacement, ShellLink};
+use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupPlacement, ShellLink};
 use ctk_runtime::state::{
     CompSender, FrameTarget, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
@@ -47,10 +48,10 @@ impl Drop for ResizeWatch {
     }
 }
 
-struct Listener {
-    target: web_sys::EventTarget,
-    name: &'static str,
-    closure: Closure<dyn FnMut(web_sys::Event)>,
+pub(crate) struct Listener {
+    pub(crate) target: web_sys::EventTarget,
+    pub(crate) name: &'static str,
+    pub(crate) closure: Closure<dyn FnMut(web_sys::Event)>,
 }
 
 impl Drop for Listener {
@@ -146,7 +147,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {
-        Box::new(|_, _, _| Box::new(InactiveAccessibility))
+        Box::new(|initial, action, activated| Box::new(WebAccessibility::new(initial, action, activated)))
     }
 
     fn spawn_shell(
@@ -250,6 +251,10 @@ fn text_target(document: &web_sys::Document, root: &web_sys::HtmlElement) -> web
     }
     let _ = root.append_child(&text);
     text
+}
+
+pub(crate) fn root_element() -> Option<web_sys::HtmlElement> {
+    SHELL.with(|shell| shell.try_borrow().ok()?.as_ref().map(|shell| shell.root.clone()))
 }
 
 fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {

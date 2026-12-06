@@ -509,6 +509,10 @@ impl NativeWindow for AppKitWindow {
         }
     }
 
+    fn accessibility_view(&self) -> *mut std::ffi::c_void {
+        Retained::as_ptr(&self.view).cast_mut().cast()
+    }
+
     fn close(&self) {
         self.view.show_cursor(CursorIcon::Default);
         self.window.setDelegate(None);
