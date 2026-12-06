@@ -4,7 +4,7 @@ pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction};
 pub use motion::BubbleMotionFrame;
 
 use accesskit::{NodeId, Role};
-use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
+use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, TypeStyle, hash_key};
 use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
     Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
@@ -162,7 +162,7 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
-    stamp_texture: Option<(u64, f32)>,
+    textures: BubbleTextures,
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
@@ -173,15 +173,22 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
 ) -> BubblePaintResult {
     let glass = GlassState { include_in_backdrops: glass.include_in_backdrops && state.targetable, ..glass };
     ctx.with_interactive(ctx.interactive && state.targetable, |ctx|
-        paint_bubble_parts(ctx, theme, bubble, stamp_texture, brush_swatch, wheel_display, state, motion, glass, a11y, hit))
+        paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, glass, a11y, hit))
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BubbleTextures { pub stamp: Option<(u64, f32)>, pub layer: Option<u64> }
+
+const LAYER_THUMBNAIL: f32 = 46.0;
+const LAYER_THUMBNAIL_RADIUS: f32 = 13.0;
+const COUNT_BADGE_HEIGHT: f32 = 22.0;
 
 #[allow(clippy::too_many_arguments)]
 fn paint_bubble_parts<T: PartialEq + Clone, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
-    stamp_texture: Option<(u64, f32)>,
+    textures: BubbleTextures,
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
@@ -413,6 +420,25 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
                     sweep: std::f32::consts::PI - angle * 2., thickness: (arc.width + 6.) * scale }, idle_cursor, hit(BubblePart::Intensity { id }));
             }
         }
+    } else if bubble.view.kind == BubbleKind::Layers {
+        let thumb = square_at([0.0; 2], LAYER_THUMBNAIL * scale);
+        let thumb_radii = Radii::uniform(LAYER_THUMBNAIL_RADIUS * scale);
+        let tile = ctx.declare(thumb).shape(shape).radii(thumb_radii).fill(Color::WHITE.with_alpha(alpha))
+            .border(Border::new(Color::rgba(0.5, 0.5, 0.5, 0.28 * alpha), 1.0));
+        match textures.layer {
+            Some(texture) => { tile.image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE.with_alpha(alpha)).finish(); }
+            None => { tile.finish(); }
+        }
+        let label = bubble.view.layers.to_string();
+        let text = TypeStyle { weight: 600.0, ..m.typography.body };
+        let (at, size) = layer_ui::count_badge([ctx.measure_text(&label, text, None).width.ceil(), COUNT_BADGE_HEIGHT]);
+        let badge = Rect::new((at[0] - size[0] * 0.5) * scale, (at[1] - size[1] * 0.5) * scale, size[0] * scale, size[1] * scale);
+        let badge_radii = Radii::uniform(badge.height * 0.5);
+        let badge_tint = mul_alpha(theme.surface_style(CapySurface::BubbleFace, ctx.tone).tint, alpha);
+        ctx.declare(badge).shape(ShapeKind::Circle).radii(badge_radii).glass(badge_tint, mode)
+            .border(face_style.border).finish();
+        ctx.declare(badge).text(label, text, c.text.with_alpha(alpha), TextAlign::Center).max_lines(Some(1)).finish();
+        bounds = bounds.union(badge);
     } else if !bubble.view.icon.is_empty() {
         let icon_sz = (m.icon.xl * scale).min(fw - 10.0 * scale).max(m.icon.chevron);
         let icon_center = if bubble.view.preview.is_some() { [0.0, -6.0 * scale] } else { [0.0, 0.0] };
@@ -562,7 +588,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         bounds = bounds.union(pill);
     }
 
-    if let (Some(stamp), Some((texture_id, extent))) = (bubble.view.stamp, stamp_texture) {
+    if let (Some(stamp), Some((texture_id, extent))) = (bubble.view.stamp, textures.stamp) {
         let [sw, sh] = stamp.size.map(|side| side * extent * scale);
         let [scx, scy] = sp(stamp.center);
         let stamp_rect = Rect::new(scx - sw * 0.5, scy - sh * 0.5, sw, sh);
@@ -720,7 +746,7 @@ mod tests {
                 ctx,
                 &theme,
                 &bubble,
-                None,
+                BubbleTextures::default(),
                 |_| None,
                 (0., SdrRendition::default()),
                 state,
@@ -776,7 +802,7 @@ mod tests {
             preview: None, selected: false, shown: false, enabled: true, tag: layer_ui::Bounds::default() }];
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
             homing: false, lift_scale: 1.0, opacity: 1.0, targetable: true };
-        let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, None, |_| None, (0., SdrRendition::default()),
+        let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()),
             state, &BubbleMotionFrame::still(&bubble), GlassState::new(GlassMode::StillContentBlur, true), None, test_hit));
         let tag = Rect::new(-30., -100., 60., 26.);
         assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
@@ -805,7 +831,7 @@ mod tests {
                 ctx,
                 &theme,
                 &bubble,
-                None,
+                BubbleTextures::default(),
                 |_| None,
                 (0., SdrRendition::default()),
                 homing_state,
@@ -835,7 +861,7 @@ mod tests {
                 ctx,
                 &theme,
                 &bubble,
-                None,
+                BubbleTextures::default(),
                 |_| None,
                 (0., SdrRendition::default()),
                 lifted_state,

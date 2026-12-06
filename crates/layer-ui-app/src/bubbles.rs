@@ -6,7 +6,7 @@ use layer_ui::{
 };
 use layer_ui_kit::{
     components::bubble::{
-        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, paint_bubble,
+        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
     },
     components::surface::GlassState,
 };
@@ -156,7 +156,7 @@ impl BubbleComponent {
     pub(crate) fn build(&mut self, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
         let Some(snap) = ctx.frame().snapshot else { return; };
         let Some(bubble) = snap.bubbles.iter().find(|b| b.view.id == self.id) else { return; };
-        if bubble.view.card.is_some() {
+        if bubble.view.card.is_some() || bubble.view.kind == layer_ui::BubbleKind::Layers {
             **self.panel_output.get_or_insert_with(Box::default) = PanelRenderOutput::default();
         } else {
             self.panel_output = None;
@@ -173,7 +173,15 @@ pub(crate) fn bubble_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     s.bubbles.interaction.placement_for(id, &snap.bubble_placements).center
 }
 
-fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, output: Option<&mut PanelRenderOutput>) {
+fn layer_thumbnail(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, output: Option<&mut PanelRenderOutput>) -> Option<u64> {
+    let layer = bubble.view.layer.filter(|_| bubble.view.card.is_none())?;
+    let revision = snap.document.layers.iter().find(|current| current.id == layer)?.paint_revision;
+    let cached = ctx.state().panels.shared.layer_thumbnails.get(&(layer, false)).copied();
+    if let Some(output) = output.filter(|_| cached.is_none_or(|(cached, _)| cached != revision)) { output.requested_thumbnails.push((layer, revision, false)); }
+    cached.map(|(_, texture)| texture)
+}
+
+fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>, mut output: Option<&mut PanelRenderOutput>) {
     let id = bubble.view.id;
     let (f, s) = (ctx.frame(), ctx.state());
     let tx = s.allocator.id_for(PropertyTarget::Bubble(id));
@@ -188,7 +196,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
         visual.lifted || visual.homing || interaction.motion_ids().any(|active| active == id));
     let mut parts = crate::targets::MountedParts::take_bubble(&s.parts_builder, mount);
     out.set_root_transform(tx);
-    let stamp = s.bubbles.stamp_textures.get(&id).copied();
+    let textures = BubbleTextures { stamp: s.bubbles.stamp_textures.get(&id).copied(), layer: layer_thumbnail(snap, bubble, ctx, output.as_deref_mut()) };
     let swatch = |p| s.panels.shared.brush_swatch(p);
     let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.preview_sdr, snap.display_headroom), snap.sdr_rendition);
     let res = out.with_transform(tx, |out| {
@@ -196,7 +204,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
             out,
             &f.theme,
             bubble,
-            stamp,
+            textures,
             swatch,
             wheel_display,
             visual,
@@ -400,6 +408,44 @@ mod tests {
             for action in update.into_ui_actions() { session.dispatch(action.clone()).unwrap(); }
         }
         assert_eq!(session.state().brush.preset, brush);
+    }
+
+    #[test]
+    fn layers_bubble_face_shows_the_layer_thumbnail_and_the_layer_count_like_gtk() {
+        use layer_ui::{LayerAction, Panel};
+        use ctk_scene::DrawCmd;
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let control = ToolbarControl::Panel { panel: Panel::Layers };
+        layout.insert_tools(Panel::Toolbar, None, &[control]).unwrap();
+        let grab = layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| t.control == control)?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        }).expect("layers bubble tile");
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        for _ in 0..2 { session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap(); }
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        let mut folded = (*snap(&mut session, None, 1)).clone();
+        let bubble = std::sync::Arc::make_mut(&mut folded.bubbles).iter_mut().find(|b| b.view.id == id).unwrap();
+        bubble.view.card = None;
+        let view = bubble.view.clone();
+        assert!(view.layers >= 3, "{} layers", view.layers);
+        let layer = view.layer.expect("the face shows the current layer");
+        let mut host = WorkspaceHost::new();
+        let s0 = std::sync::Arc::new(folded);
+        host.update_snapshot(s0.clone(), 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        let revision = s0.document.layers.iter().find(|current| current.id == layer).unwrap().paint_revision;
+        assert!(built.panels.requested_thumbnails.contains(&(layer, revision, false)), "the face asks for its layer thumbnail");
+        assert!(host.set_layer_thumbnail(layer, false, revision, 0x5151));
+        let built = host.build_scene(vp, 1., Some(true), 2);
+        let commands = &built.scene.display_list.commands;
+        assert!(commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 0x5151, .. })), "the face paints the thumbnail");
+        let count = view.layers.to_string();
+        assert!(commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if *run.text == *count)), "the face shows the layer count {count}");
     }
 
     #[test]
