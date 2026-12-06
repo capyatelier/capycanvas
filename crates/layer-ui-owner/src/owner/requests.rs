@@ -34,6 +34,8 @@ enum ResultKind {
     Dropped(Vec<FileHandle>, Option<layer_core::Point>),
     ExportSource(Result<(DocumentExport, ExportPresets), String>),
     PackageSaved(Result<(), String>),
+    SourcePrepared(Result<SourcePrepared, String>),
+    SourceCompared(Result<(Pixels, Pixels), String>, u64),
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
@@ -48,6 +50,40 @@ struct ExportOrder {
     context: Option<ContextCapture>,
     recipe: ExportRecipe,
     remember: Option<(ExportPresets, ExportPresets)>,
+}
+
+pub(super) struct SourcePrepared {
+    workflow: Box<layer_ui::SourceWorkflow>,
+    description: Option<String>,
+    image: Arc<layer_core::color::source::SourceImage>,
+    clipped: u64,
+}
+
+struct SourceEdit {
+    workflow: Box<layer_ui::SourceWorkflow>,
+    gpu: SnapshotGpu,
+    rasterize: bool,
+}
+
+fn prepare_source(mut workflow: layer_ui::SourceWorkflow, context: Option<ContextCapture>, profile: Option<layer_core::color::ColorProfile>,
+    cancelled: &AtomicBool,
+) -> Result<SourcePrepared, String> {
+    if let Some(context) = context { workflow.context = pollster::block_on(context.resolve())?; }
+    let description = layer_color::profile_description_optional(&workflow.original.interpretation.profile)?;
+    let profile = workflow.resolve_profile(profile)?;
+    let (image, clipped) = workflow.prepare(profile, layer_color::photo::PhotoMemoryBudget::conversion_encode_limit(), || cancelled.load(Ordering::Relaxed))?;
+    Ok(SourcePrepared { workflow: Box::new(workflow), description, image, clipped })
+}
+
+fn compare_documents(gpu: &SnapshotGpu, documents: [&layer_core::Document; 2], context: &layer_core::authored::EvaluationContext, control: &CaptureControl,
+) -> Result<(Pixels, Pixels), String> {
+    let [before, after] = documents.map(|document| {
+        let mut renderer = gpu.capture(layer_host::tasks::capture_document_at(document, context.clone()), control.clone()).map_err(|e| e.to_string())?;
+        let (preview, _) = renderer.preview_document_with_coverage(layer_ui::color_comparison::RASTER_BOUNDS, layer_core::color::RgbSpace::Srgb, 1.)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(comparison_rgba(&preview))
+    });
+    Ok((before?, after?))
 }
 
 struct PreviewJob {
@@ -275,6 +311,7 @@ pub(super) struct HostRequests {
     dialogs: HashSet<RequestId>,
     exports: HashMap<RequestId, ExportOrder>,
     parked: HashMap<RequestId, Parked>,
+    sources: HashMap<RequestId, SourceEdit>,
     preview: Option<PreviewJob>,
     before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
@@ -285,7 +322,7 @@ pub(super) struct HostRequests {
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
-            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), preview: None, before: None,
+            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
@@ -413,6 +450,67 @@ impl HostRequests {
             },
             (None, _) => Ok(0),
         }
+    }
+
+    fn source_step(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
+        let Some(edit) = self.sources.get(&id) else {
+            let workflow = layer_ui::SourceWorkflow::begin(session, id.request)?;
+            let context = session.engine().backend().capture_context()?;
+            let rasterize = workflow.rasterize();
+            self.sources.insert(id, SourceEdit { workflow: Box::new(workflow.clone()), gpu: session.engine().backend().snapshot_gpu()?, rasterize });
+            let job = CaptureControl::default();
+            self.running.insert(id, job.clone());
+            self.submit(id, move || ResultKind::SourcePrepared(prepare_source(workflow, Some(context), None, job.cancellation_flag())));
+            return Ok(0);
+        };
+        match session.take_source_decision(id.request) {
+            Some(layer_ui::SourceDecision::Profile(profile)) => {
+                let workflow = (*edit.workflow).clone();
+                let job = CaptureControl::default();
+                self.running.insert(id, job.clone());
+                self.submit(id, move || ResultKind::SourcePrepared(prepare_source(workflow, None, Some(profile), job.cancellation_flag())));
+                Ok(0)
+            }
+            Some(layer_ui::SourceDecision::Apply) => {
+                let SourceEdit { mut workflow, gpu, .. } = self.sources.remove(&id).ok_or("No source edit is open")?;
+                let current = gpu.same_device(&session.engine().backend().snapshot_gpu()?);
+                workflow.commit(session, false, current)?;
+                Ok(session.complete_document_request(id.request, Ok(true))?.regions)
+            }
+            Some(layer_ui::SourceDecision::Cancel) => {
+                self.sources.remove(&id);
+                Ok(session.complete_document_request(id.request, Ok(false))?.regions)
+            }
+            None => Ok(0),
+        }
+    }
+
+    fn source_prepared(&mut self, id: RequestId, session: &mut Session, prepared: SourcePrepared, job: CaptureControl) -> Result<UiChange, String> {
+        let SourcePrepared { mut workflow, description, image, clipped } = prepared;
+        let edit = self.sources.get_mut(&id).ok_or("No source edit is open")?;
+        let change = match session.source_dialog() {
+            Some(_) => UiChange::default(),
+            None => session.begin_source_dialog(id.request, workflow.adds_layer(), &workflow.original.interpretation, description)?,
+        };
+        let current = edit.gpu.same_device(&session.engine().backend().snapshot_gpu()?);
+        let candidate = workflow.preview(session, image, job.is_cancelled(), current)?;
+        let (gpu, project, context) = (edit.gpu.clone(), workflow.project.clone(), workflow.context.clone());
+        edit.workflow = workflow;
+        self.running.insert(id, job.clone());
+        self.submit(id, move || ResultKind::SourceCompared(compare_documents(&gpu, [&project, &candidate], &context, &job), clipped));
+        Ok(change)
+    }
+
+    fn source_compared(&mut self, id: RequestId, session: &mut Session, images: Result<(Pixels, Pixels), String>, clipped: u64) -> Result<UiChange, String> {
+        let edit = self.sources.get_mut(&id).ok_or("No source edit is open")?;
+        let result = images.and_then(|(before, after)| {
+            for (texture_id, ([width, height], rgba)) in [0, 1].map(|index| layer_ui_app::TextureNamespace::Comparison.texture(index)).into_iter().zip([before, after]) {
+                let _ = self.comp.send(CompMsg::UploadTexture { key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id,
+                    sub_id: u64::from(id.request), revision: clipped }, pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba });
+            }
+            edit.workflow.comparison_completed()
+        });
+        session.source_dialog_prepared(id.request, edit.rasterize.then_some(clipped > 0), result.err())
     }
 
     fn save_package(&mut self, id: RequestId, session: &mut Session, choice: Result<FileChoice, ServiceError>) -> Result<UiChange, String> {
@@ -605,7 +703,7 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
@@ -646,6 +744,10 @@ impl HostRequests {
                 }
                 HostRequestKind::ExportKeymap { name, .. } => self.choose(id, keymap_chooser(session, Some(name))),
                 HostRequestKind::ImportKeymap => self.choose(id, keymap_chooser(session, None)),
+                HostRequestKind::Document { request: DocumentRequest::RasterizeSource { .. } | DocumentRequest::RepairSourceProfile { .. } } => {
+                    sources.push(id);
+                    continue;
+                }
                 HostRequestKind::SoftProofSetup => {
                     proofs.push(id.request);
                     continue;
@@ -681,6 +783,16 @@ impl HostRequests {
             }
         }
         for id in copies { self.copy(session, id); }
+        self.sources.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
+        for id in sources {
+            regions |= match self.source_step(id, session) {
+                Ok(regions) => regions,
+                Err(error) => {
+                    self.sources.remove(&id);
+                    session.complete_document_request(id.request, Err(error))?.regions
+                }
+            };
+        }
         for id in parked {
             if let Some(decision) = session.take_import_decision(id.request) { regions |= self.resume(id, decision, session)?; }
         }
@@ -774,6 +886,14 @@ impl HostRequests {
                 self.parked.insert(id, Parked::Images { images, rest, context, job });
                 change
             }
+            ResultKind::SourcePrepared(Ok(prepared)) => match self.source_prepared(id, session, prepared, job) {
+                Ok(change) => Ok(change),
+                Err(error) if session.source_dialog().is_some() => session.source_dialog_prepared(id.request, None, Some(error)),
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::SourcePrepared(Err(error)) if session.source_dialog().is_some() => session.source_dialog_prepared(id.request, None, Some(error)),
+            ResultKind::SourcePrepared(Err(error)) => session.complete_document_request(id.request, Err(error)),
+            ResultKind::SourceCompared(images, clipped) => self.source_compared(id, session, images, clipped),
             ResultKind::PackageSaved(saved) => {
                 if let Err(error) = saved { session.set_host_error(Some(error)); }
                 self.reprompt_package(id, session)

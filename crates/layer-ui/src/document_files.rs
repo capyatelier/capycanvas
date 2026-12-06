@@ -431,10 +431,11 @@ pub(super) struct DocumentFiles {
     export_dialog: Option<(u32, ExportDialogState)>,
     properties: Option<(u32, crate::InspectedDocumentInfo)>,
     import_prompt: Option<crate::import_prompt::ImportPrompt>,
+    source_dialog: Option<crate::source_dialog::SourceDialog>,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
@@ -838,6 +839,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.import_prompt = Some(crate::import_prompt::ImportPrompt::Package { request: id, view, decision: None });
         Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
     }
+    pub fn begin_source_dialog(&mut self, id: u32, baked: bool, source: &layer_core::color::source::SourceInterpretation, description: Option<String>,
+    ) -> Result<UiChange, String> {
+        let rasterize = match self.document_request(id)? {
+            DocumentRequest::RasterizeSource { .. } => true,
+            DocumentRequest::RepairSourceProfile { .. } => false,
+            _ => return Err(FileFailure::UnknownRequest.message(self.localization())),
+        };
+        let composition = self.engine.document().composition();
+        let shape = (composition.color, composition.size);
+        self.files.source_dialog = Some(crate::source_dialog::SourceDialog::new(id, rasterize, baked, shape, source, description, self.localization()));
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn source_dialog_prepared(&mut self, id: u32, clipped: Option<bool>, error: Option<String>) -> Result<UiChange, String> {
+        self.files.source_dialog.as_mut().filter(|dialog| dialog.request() == id).ok_or("No source dialog is open")?.prepared(clipped, error);
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn source_dialog(&self) -> Option<crate::SourceDialogView> {
+        self.files.source_dialog.as_ref().filter(|dialog| !dialog.decided()).map(|dialog| dialog.view(self.localization()))
+    }
+    pub fn take_source_decision(&mut self, id: u32) -> Option<crate::SourceDecision> {
+        self.files.source_dialog.as_mut().filter(|dialog| dialog.request() == id)?.take_decision()
+    }
+    pub(super) fn source_dialog_action(&mut self, id: u32, action: crate::SourceDialogAction) -> Result<u32, String> {
+        self.files.source_dialog.as_mut().filter(|dialog| dialog.request() == id).ok_or("No source dialog is open")?.act(action)?;
+        Ok(regions::HOST)
+    }
     pub fn import_prompt(&self) -> Option<crate::ImportPromptView> {
         self.files.import_prompt.as_ref().filter(|prompt| !prompt.decided()).map(|prompt| prompt.view(self.localization()))
     }
@@ -963,6 +990,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.export_dialog=None;
         self.files.properties = None;
         self.files.import_prompt = None;
+        self.files.source_dialog = None;
         self.files.pending_copy = None;
         self.state.requests.retain(|r| r.id != id);
         let success = result == Ok(true);

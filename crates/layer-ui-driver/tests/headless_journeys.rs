@@ -1639,6 +1639,44 @@ fn untagged_jpeg(path: &std::path::Path) {
 }
 
 #[test]
+fn repairing_and_rasterizing_a_photo_source_compare_before_they_apply() {
+    use ctk_runtime::services::FileChoice;
+    use layer_ui::{SourceDialogAction, SourceDialogView};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("source-edit");
+    let photo = directory.join("Source photo.jpg");
+    untagged_jpeg(&photo);
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&photo)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    assert!(settled(&|s| s.document.tabs.iter().any(|tab| tab.title.starts_with("Source photo")) && s.host.requests.is_empty()), "the photo opens");
+    let ready = |s: &layer_ui::UiSnapshot| s.source_dialog.as_deref().is_some_and(|view: &SourceDialogView| view.ready);
+    for command in [CommandId::RepairSourceProfile, CommandId::RasterizeSource] {
+        app.dispatch(UiAction::Invoke { command }).unwrap();
+        assert!(settled(&ready), "{command:?} compares before it applies");
+        let view = snapshot().source_dialog.clone().unwrap();
+        if let Some((_, choices, _)) = &view.profile {
+            let index = choices.iter().position(|name| name.contains("Display P3")).unwrap();
+            app.dispatch(UiAction::SourceDialog { id: view.id, action: SourceDialogAction::Pick { index } }).unwrap();
+            assert!(settled(&|s| ready(s) && s.source_dialog.as_ref().and_then(|v| v.profile.as_ref()).is_some_and(|(_, _, selected)| *selected == index)),
+                "a new profile compares again");
+        }
+        app.dispatch(UiAction::SourceDialog { id: view.id, action: SourceDialogAction::Apply }).unwrap();
+        assert!(settled(&|s| s.source_dialog.is_none() && s.host.requests.is_empty() && s.host.host_error.is_none()), "{command:?} applies");
+    }
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn opening_an_untagged_photo_asks_for_its_profile_when_settings_ask() {
     use ctk_runtime::services::FileChoice;
     use layer_ui::{ImportPromptAction, ImportPromptView};

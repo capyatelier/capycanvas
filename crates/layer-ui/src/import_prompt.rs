@@ -46,7 +46,7 @@ impl ImportPromptView {
     }
 }
 
-fn profile_channels(channels: SourceChannels) -> ProfileChannels {
+pub(crate) fn profile_channels(channels: SourceChannels) -> ProfileChannels {
     match channels {
         SourceChannels::Rgb | SourceChannels::Rgba => ProfileChannels::Rgb,
         SourceChannels::Gray | SourceChannels::GrayAlpha => ProfileChannels::Gray,

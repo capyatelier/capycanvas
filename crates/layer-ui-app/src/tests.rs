@@ -11504,3 +11504,34 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
     publish_dialog(&mut host, &mut session, exported, &mut snap, 5_000_000);
     assert_eq!(session.take_import_decision(id), Some(ImportDecision::Package(PackageAction::ExportPreview)));
 }
+
+#[test]
+fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, SourceDialogAction, SourceDialogView};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    let show = |host: &mut WorkspaceHost, ready: bool, t: u64| {
+        let mut shown = (*snap).clone();
+        shown.source_dialog = Some(Arc::new(SourceDialogView {
+            id: 9, dialog: layer_ui::DialogIntent::alert_editor(Some(layer_ui::DialogPrimary::Action), true), title: "Repair".into(), body: "Body".into(),
+            explanation: None, current: Some(("Current".into(), "sRGB".into())), profile: Some(("Profile".into(), vec!["sRGB".into(), "Display P3".into()], 0)),
+            labels: ["Before".into(), "After".into()], extent: [4, 3], ready, error: None, apply: "Apply".into(), cancel: "Cancel".into(),
+        }));
+        host.update_snapshot(Arc::new(shown), t);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+    };
+    show(&mut host, false, 0);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::SourceProfile, T::Activate)));
+    let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 1_000_000);
+    assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
+    show(&mut host, true, 2_000_000);
+    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 3_000_000);
+    assert!(applied.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Apply }));
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_000_000);
+    assert!(escaped.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Cancel }));
+}
