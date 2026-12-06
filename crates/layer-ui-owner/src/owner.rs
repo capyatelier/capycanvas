@@ -4510,6 +4510,47 @@ mod tests {
     }
 
     #[test]
+    fn tab_with_canvas_focus_reaches_the_shared_zen_shortcut() {
+        use ctk_runtime::ui::{AppEvent, AppInput, CtkApp, OutcomeOp};
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        for platform in [Platform::Gtk, Platform::Windows] {
+            let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], platform,
+                Localizer::shared(UiLanguage::English)).unwrap();
+            let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+            let sink = crate::capy_app::CapyActionSink::new(owner.clone());
+            let mut app = crate::capy_app::CapyCtkApp::new(
+                Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+            let change = UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), change, 0).publish_session(&mut session, change, 0);
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+            let _ = app.build_scene([1200., 800.], 1., 0);
+            let _ = app.handle_input(AppInput::ContentFocus { now_ns: 1 });
+            while inbox.try_recv().is_ok() {}
+            let tab = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_TAB, utf8: String::new(), modifiers: Default::default() };
+            let zen = |session: &UiSession<DummyRenderer>| session.command(layer_ui::CommandId::ZenMode).selected;
+            assert!(!zen(&session));
+            for (time, expected) in [(2, true), (3, false)] {
+                let outcome = app.handle_input(AppInput::Key { key: tab.clone().into(), input_ns: time, now_ns: time });
+                for op in outcome.ops {
+                    if let OutcomeOp::Action(action) = op {
+                        ctk_runtime::state::ActionSink::send_action(&sink, action);
+                    }
+                }
+                let forwarded = inbox.try_iter().find_map(|msg| match msg {
+                    OwnerMsg::Key { key, .. } => Some(key),
+                    _ => None,
+                }).expect("Tab with canvas focus is forwarded to the shared shortcut map");
+                assert!(dispatch_session_key(&mut session, &forwarded, platform).unwrap().1);
+                assert_eq!(zen(&session), expected, "{platform:?}");
+            }
+        }
+    }
+
+    #[test]
     fn windows_shortcuts_execute_through_shared_session_without_sticky_modifiers() {
         let localization = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(

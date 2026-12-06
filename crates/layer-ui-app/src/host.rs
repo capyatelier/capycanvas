@@ -4,7 +4,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use accesskit::{ActionRequest, NodeId, TreeUpdate};
-use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
+use ctk::text_edit::KEYSYM_ESCAPE;
 use ctk::{
     ComponentInput, Components, CompositorMotionState, Effect, EventOutcome,
     ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress,
@@ -894,7 +894,6 @@ impl WorkspaceHost {
                 consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
             };
         }
-        let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
         let context_menu = ctk::text_edit::context_menu_key(key);
         if (context_menu || crate::panels::activation_key(key))
             && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| !e.takes_text)
@@ -909,14 +908,14 @@ impl WorkspaceHost {
                 return self.finish_outcome(win, now_ns);
             }
         }
-        let tab = plain && matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB);
+        let traversal = ctk::focus::traversal_direction(key);
         let search = !self.components.focus().control_takes_key(key)
             && key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
             && matches!((key.modifiers.shift, key.keysym), (false, 0x6b | 0x4b) | (true, 0x70 | 0x50));
-        if !tab && !search { return UiEventOutcome::default(); }
+        if traversal.is_none() && !search { return UiEventOutcome::default(); }
         let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);
-        let update = if tab {
-            let (node, lost) = self.components.traverse_focus(&mut ctx, key.modifiers.shift || key.keysym == KEYSYM_ISO_LEFT_TAB);
+        let update = if let Some(backwards) = traversal {
+            let (node, lost) = self.components.traverse_focus(&mut ctx, backwards);
             if node.is_none() { return UiEventOutcome::default(); }
             lost
         } else {

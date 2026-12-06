@@ -3,7 +3,13 @@ use std::hash::Hash;
 use accesskit::NodeId;
 
 use crate::mount::{MountId, MountRegistry};
-use crate::text_edit::{activation_key, KeyPress};
+use crate::text_edit::{activation_key, KeyPress, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB};
+
+pub fn traversal_direction(key: &KeyPress) -> Option<bool> {
+    let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
+    (plain && matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB))
+        .then_some(key.modifiers.shift || key.keysym == KEYSYM_ISO_LEFT_TAB)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct FocusScopeId(pub u64);
@@ -281,10 +287,11 @@ impl FocusManager {
             .filter(|entry| trap_scope.is_none_or(|scope_id| entry.scope == scope_id))
             .map(|entry| entry.node)
             .collect();
-        if candidates.is_empty() {
+        let current = self.focused.and_then(|cur| candidates.iter().position(|&id| id == cur));
+        if candidates.is_empty() || (current.is_none() && trap_scope.is_none()) {
             return None;
         }
-        let next = match self.focused.and_then(|cur| candidates.iter().position(|&id| id == cur)) {
+        let next = match current {
             Some(idx) if backwards => candidates[(idx + candidates.len() - 1) % candidates.len()],
             Some(idx) => candidates[(idx + 1) % candidates.len()],
             None if backwards => *candidates.last().unwrap(),
@@ -401,6 +408,34 @@ mod tests {
         let restored = fm.pop_scope(FocusScopeKind::MenuCascade, &mounts);
         assert_eq!(restored, Some(opener_node));
         assert_eq!(fm.focused(), Some(opener_node));
+    }
+
+    #[test]
+    fn tab_moves_focus_from_a_focused_control_or_inside_a_dialog_and_otherwise_stays_a_shortcut() {
+        let mut mounts = MountRegistry::new();
+        let (panel, dialog) = (mounts.mount(&"panel"), mounts.mount(&"dialog"));
+        let entry = |node, mount, scope, takes_text| FocusEntry { node: NodeId(node), mount, part_key: node, scope, takes_text, takes_space: !takes_text };
+        let mut fm = FocusManager::new();
+        for node in [10, 11] { fm.register(entry(node, panel, FocusScopeId::ROOT, false)); }
+        let tab = KeyPress { keysym: KEYSYM_TAB, utf8: String::new(), modifiers: KeyModifiers::default() };
+        let shift_tab = KeyPress { modifiers: KeyModifiers { shift: true, ..Default::default() }, ..tab.clone() };
+        let ctrl_tab = KeyPress { modifiers: KeyModifiers { ctrl: true, ..Default::default() }, ..tab.clone() };
+        assert_eq!([&tab, &shift_tab, &ctrl_tab].map(traversal_direction), [Some(false), Some(true), None]);
+
+        let canvas = NodeId(8);
+        for focus in [None, Some(canvas)] {
+            fm.set_focus(focus, FocusModality::Pointer);
+            assert_eq!(fm.peek_traverse(false), None, "Tab from {focus:?} belongs to the shortcut map");
+        }
+        fm.set_focus(Some(NodeId(10)), FocusModality::Keyboard);
+        assert_eq!(fm.traverse(false), Some(NodeId(11)));
+
+        let scope = fm.push_scope(FocusScopeKind::ModalDialog, Some((panel, NodeId(11))));
+        for node in [20, 21] { fm.register(entry(node, dialog, scope, true)); }
+        fm.set_focus(Some(canvas), FocusModality::Pointer);
+        assert_eq!(fm.traverse(false), Some(NodeId(20)), "a dialog takes Tab even before a field has focus");
+        assert_eq!(fm.traverse(false), Some(NodeId(21)));
+        assert_eq!(fm.traverse(true), Some(NodeId(20)));
     }
 
     #[test]

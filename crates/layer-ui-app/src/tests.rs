@@ -6845,12 +6845,19 @@ fn focus_tab_at_off_rename_blur_preedit_escape_tab_switch_and_update_order() {
         utf8: String::new(),
         modifiers: KeyModifiers::default(),
     };
-    let _ = host.key_event(&tab_key, 2_000_000);
+    let _ = host.focus_canvas(1_500_000);
+    let canvas_tab = host.key_event(&tab_key, 1_600_000);
+    assert!(!canvas_tab.consumed, "Tab with canvas focus belongs to the shortcut map");
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
+    let first_control = host.focus_entries()[0].node;
+    let _ = host.apply_accessibility_action(accesskit::ActionRequest {
+        action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: first_control, data: None,
+    }, 2_000_000);
     let mut current = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
     let close = host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).expect("window close");
     let close_center = ctk_scene::Rect::new(close.x + close.width * 0.5, close.y + close.height * 0.5, 0., 0.);
     let mut saw_close_focus = false;
-    let first = host.focused_a11y_node().expect("initial Tab selects a registered node");
+    let first = host.focused_a11y_node().expect("a focused control starts traversal");
     let mut seen = std::collections::HashSet::from([first]);
     let mut saw_header_exit = false;
     let mut saw_layers_tab = false;
@@ -8497,9 +8504,8 @@ fn a11y_popup_activation_pops_menu_focus_scope_with_and_without_opener() {
     let shortcut_a2 = host.key_event(&key_a, 14_000_000);
     assert!(!shortcut_a2.consumed && shortcut_a2.ui_actions().next().is_none());
     let tab_after2 = host.key_event(&key_tab, 15_000_000);
-    assert!(tab_after2.consumed, "Tab must traverse live controls after AT completes an openerless menu");
-    assert_ne!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
-    assert!(host.focused_a11y_node().is_some());
+    assert!(!tab_after2.consumed, "Tab with canvas focus after an openerless menu belongs to the shortcut map");
+    assert_eq!(host.focused_a11y_node(), Some(crate::a11y::DRAWING_CANVAS_NODE_ID));
 }
 
 #[test]
