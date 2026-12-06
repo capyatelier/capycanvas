@@ -1,6 +1,6 @@
 use std::hash::{Hash, Hasher};
 
-use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
+use crate::dispatch::{DoubleClickPolicy, DoubleClickTracker, PointerEvent, PointerPhase, PointerSource};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::WindowControlsCatalog;
@@ -77,6 +77,7 @@ pub struct WindowChromeState {
     pub fullscreen: bool,
     pub outer_corner_radius: f32,
     pub capabilities: WindowCapabilities,
+    pub double_click: DoubleClickPolicy,
 }
 
 impl Hash for WindowChromeState {
@@ -94,6 +95,7 @@ impl Default for WindowChromeState {
             maximized: false, fullscreen: false,
             outer_corner_radius: FLOATING_WINDOW_CORNER_RADIUS,
             capabilities: WindowCapabilities::default(),
+            double_click: DoubleClickPolicy::default(),
         }
     }
 }
@@ -107,7 +109,11 @@ impl WindowChromeState {
         } else {
             FLOATING_WINDOW_CORNER_RADIUS
         };
-        Self { maximized, fullscreen, outer_corner_radius, capabilities }
+        Self { maximized, fullscreen, outer_corner_radius, capabilities, double_click: DoubleClickPolicy::default() }
+    }
+
+    pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {
+        Self { double_click, ..self }
     }
 
     pub fn has_button(self, button: WindowControlButton) -> bool {
@@ -336,6 +342,7 @@ impl WindowChromeInteraction {
             || self.chrome.capabilities != chrome.capabilities
             || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
         if changed { self.chrome = chrome; }
+        self.chrome.double_click = chrome.double_click;
         changed
     }
 
@@ -343,11 +350,12 @@ impl WindowChromeInteraction {
 
     pub fn drag_region_down(
         &mut self,
+        source: PointerSource,
         pos: [f32; 2],
-        now_ns: u64,
+        device_ns: u64,
         grant: Option<PressGrant>,
     ) -> Option<WindowCommand> {
-        if self.drag_click.record((), pos, now_ns) {
+        if self.drag_click.record_with((), pos, device_ns, self.chrome.double_click.for_source(source)) {
             self.pending_move = None;
             (!self.chrome.fullscreen && self.chrome.capabilities.maximize)
                 .then_some(WindowCommand::ToggleMaximize)
@@ -389,7 +397,7 @@ impl WindowChromeInteraction {
             PointerPhase::Down if is_drag_region => {
                 let grant = event.take_press_grant();
                 let has_grant = grant.is_some();
-                Some(match self.drag_region_down(event.pos, event.now_ns, grant) {
+                Some(match self.drag_region_down(event.source, event.pos, event.device_ns, grant) {
                     Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild(),
                     None if has_grant => Update::consumed().with_capture(),
                     None => Update::consumed(),
@@ -430,6 +438,31 @@ impl WindowChromeInteraction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MOUSE: PointerSource = PointerSource::Mouse { button: crate::dispatch::MouseButton::Primary };
+
+    #[test]
+    fn title_double_click_follows_the_platform_click_time_and_distance() {
+        let windows = DoubleClickPolicy { interval_ns: 500_000_000, distance: 2.0 };
+        let mut chrome = WindowChromeInteraction::new();
+        chrome.set_chrome(WindowChromeState::default().with_double_click(windows));
+        let press = |chrome: &mut WindowChromeInteraction, source, pos, device_ms: u64| {
+            let event = PointerEvent::from_source(source, PointerPhase::Down, pos, [800.0, 600.0], 0)
+                .with_device_ns(device_ms * 1_000_000);
+            let update = chrome.handle_pointer::<()>(true, None, &event, Interaction::default()).unwrap();
+            chrome.drag_region_up();
+            update.first_window_command() == Some(&WindowCommand::ToggleMaximize)
+        };
+        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 1_000));
+        assert!(press(&mut chrome, MOUSE, [401.0, 21.0], 1_450), "a click 450 ms later is a double-click on Windows");
+        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 3_000));
+        assert!(!press(&mut chrome, MOUSE, [403.0, 20.0], 3_100), "the mouse must stay inside the system distance");
+        let touch = PointerSource::Touch { id: 4 };
+        assert!(!press(&mut chrome, touch, [400.0, 20.0], 5_000));
+        assert!(press(&mut chrome, touch, [406.0, 20.0], 5_300), "a finger keeps the toolkit contact tolerance");
+        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 7_000));
+        assert!(!press(&mut chrome, MOUSE, [400.0, 20.0], 7_600));
+    }
 
     const SMALL_METRICS: WindowControlMetrics = WindowControlMetrics {
         tile: 36.0,
@@ -632,7 +665,7 @@ mod tests {
         };
         let mut chrome = WindowChromeInteraction::new();
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000, Some(grant(7))), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000, Some(grant(7))), None);
         assert_eq!(chrome.drag_region_move([402.0, 20.0]), Some(None));
         assert_eq!(
             chrome.drag_region_move([406.0, 20.0]),
@@ -640,14 +673,14 @@ mod tests {
         );
         assert!(!chrome.drag_region_up());
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 2_000_000, None), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 2_000_000, None), None);
         assert_eq!(chrome.drag_region_move([420.0, 20.0]), None);
         assert!(!chrome.drag_region_up());
 
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 400_000_000, Some(grant(8))), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 400_000_000, Some(grant(8))), None);
         assert!(chrome.drag_region_up());
         assert_eq!(
-            chrome.drag_region_down([401.0, 21.0], 500_000_000, Some(grant(9))),
+            chrome.drag_region_down(MOUSE, [401.0, 21.0], 500_000_000, Some(grant(9))),
             Some(WindowCommand::ToggleMaximize)
         );
 
@@ -669,10 +702,10 @@ mod tests {
             },
         ));
         assert_eq!(chrome.drag_region_secondary_click([420.0, 18.0]), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 500_000_000, Some(grant(10))), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 500_000_000, Some(grant(10))), None);
         assert!(chrome.drag_region_up());
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 600_000_000, Some(grant(11))), None);
-        assert_eq!(chrome.drag_region_down([400.0, 20.0], 1_000_000_000, Some(grant(12))), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 600_000_000, Some(grant(11))), None);
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000_000, Some(grant(12))), None);
         assert!(chrome.cancel());
         assert!(!chrome.cancel());
     }

@@ -3,7 +3,7 @@ use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
 use arc_swap::ArcSwap;
 use ctk::{
-    CompositorMotionState, DirectScrollTarget, ImeCursorState, ImeEvent,
+    CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
     KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
     ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
 };
@@ -100,6 +100,7 @@ pub struct ShellLayout {
     pub fullscreen: bool,
     pub tiled: TiledEdges,
     pub capabilities: WindowCapabilities,
+    pub double_click: DoubleClickPolicy,
     pub activated: bool,
     pub configured: bool,
 }
@@ -116,6 +117,7 @@ impl ShellLayout {
             self.tiled,
             self.capabilities,
         )
+        .with_double_click(self.double_click)
     }
 
     pub fn outer_corner_radius(&self) -> f32 {
@@ -134,6 +136,7 @@ impl Default for ShellLayout {
             fullscreen: false,
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities::default(),
+            double_click: DoubleClickPolicy::default(),
             activated: false,
             configured: false,
         }

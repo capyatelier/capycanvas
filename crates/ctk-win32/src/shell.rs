@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use ctk::{
-    ImeCursorState, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
+    DoubleClickPolicy, ImeCursorState, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
     PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect};
@@ -44,7 +44,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    GetDoubleClickTime, GetKeyboardState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
     ToUnicode, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
@@ -60,8 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
+    SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
@@ -223,6 +223,15 @@ fn resize_frame_insets(dpi: u32) -> FramelessInsets {
     FramelessInsets {
         side: unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) } + pad,
         bottom: unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) } + pad,
+    }
+}
+
+fn system_double_click(scale: f64) -> DoubleClickPolicy {
+    let dpi = (scale * 96.0).round() as u32;
+    let extent = unsafe { GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi).max(GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi)) };
+    DoubleClickPolicy {
+        interval_ns: u64::from(unsafe { GetDoubleClickTime() }) * 1_000_000,
+        distance: extent as f32 * 0.5 / scale.max(0.5) as f32,
     }
 }
 
@@ -887,6 +896,21 @@ impl ShellState {
         true
     }
 
+    fn yield_pointer_to_system_move(&mut self, grant: PressGrant) -> bool {
+        if !self.consume_win32_grant(grant) {
+            return false;
+        }
+        self.mouse_buttons_down = 0;
+        if let Some(press_gen) = self.mouse_primary_grant_gen.take() {
+            self.active_win32_grants.remove(&press_gen);
+        }
+        let (touch_slots, _) = self.router.cancel_ui_captures(qpc_now_ns());
+        for slot in touch_slots {
+            self.clear_pointer_grant(slot as u32);
+        }
+        true
+    }
+
     fn clear_pointer_grant(&mut self, pointer_id: u32) {
         if let Some(press_gen) = self.pointer_grant_gens.remove(&pointer_id) {
             self.active_win32_grants.remove(&press_gen);
@@ -1039,6 +1063,7 @@ impl ShellState {
             fullscreen: fullscreen_style(window_style(self.hwnd)),
             tiled: TiledEdges::default(),
             capabilities: caps,
+            double_click: system_double_click(self.scale),
             activated: previous.activated,
             configured: true,
         };
@@ -1188,7 +1213,7 @@ impl ShellState {
                     }
                 }
                 ShellCmd::StartMove(grant) => {
-                    if cell.borrow_mut().consume_win32_grant(grant) {
+                    if cell.borrow_mut().yield_pointer_to_system_move(grant) {
                         let _ = unsafe { ReleaseCapture() };
                         let _ = unsafe {
                             SendMessageW(

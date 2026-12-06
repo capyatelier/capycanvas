@@ -186,11 +186,31 @@ struct ClickRecord<T> {
     time_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DoubleClickPolicy {
+    pub interval_ns: u64,
+    pub distance: f32,
+}
+
+impl Default for DoubleClickPolicy {
+    fn default() -> Self {
+        Self { interval_ns: DEFAULT_DOUBLE_CLICK_NS, distance: DEFAULT_DOUBLE_CLICK_DIST }
+    }
+}
+
+impl DoubleClickPolicy {
+    pub fn for_source(self, source: PointerSource) -> Self {
+        match source {
+            PointerSource::Mouse { .. } => self,
+            PointerSource::Touch { .. } | PointerSource::Pen { .. } =>
+                Self { distance: self.distance.max(DEFAULT_DOUBLE_CLICK_DIST), ..self },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DoubleClickTracker<T = ()> {
     last: Option<ClickRecord<T>>,
-    max_interval_ns: u64,
-    max_distance: f32,
 }
 
 impl<T> Default for DoubleClickTracker<T> {
@@ -201,11 +221,7 @@ impl<T> Default for DoubleClickTracker<T> {
 
 impl<T> DoubleClickTracker<T> {
     pub const fn new() -> Self {
-        Self {
-            last: None,
-            max_interval_ns: DEFAULT_DOUBLE_CLICK_NS,
-            max_distance: DEFAULT_DOUBLE_CLICK_DIST,
-        }
+        Self { last: None }
     }
 
     pub fn clear(&mut self) {
@@ -216,10 +232,17 @@ impl<T> DoubleClickTracker<T> {
     where
         T: PartialEq,
     {
+        self.record_with(target, pos, now_ns, DoubleClickPolicy::default())
+    }
+
+    pub fn record_with(&mut self, target: T, pos: [f32; 2], now_ns: u64, policy: DoubleClickPolicy) -> bool
+    where
+        T: PartialEq,
+    {
         let is_double = self.last.as_ref().is_some_and(|prev| {
             prev.target == target
-                && now_ns.saturating_sub(prev.time_ns) <= self.max_interval_ns
-                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= self.max_distance
+                && now_ns.saturating_sub(prev.time_ns) <= policy.interval_ns
+                && (pos[0] - prev.pos[0]).hypot(pos[1] - prev.pos[1]) <= policy.distance
         });
         self.last = (!is_double).then_some(ClickRecord { target, pos, time_ns: now_ns });
         is_double

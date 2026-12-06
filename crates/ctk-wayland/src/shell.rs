@@ -2033,6 +2033,7 @@ impl ShellState {
             fullscreen: self.pending_fullscreen,
             tiled: self.pending_tiled,
             capabilities: self.pending_capabilities,
+            double_click: ctk::DoubleClickPolicy::default(),
             activated: self.pending_activated,
             configured,
         }));

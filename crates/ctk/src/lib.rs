@@ -38,7 +38,7 @@ pub use coords::{
 };
 pub use dispatch::{
     CaptureCursorPolicy, CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
-    DoubleClickTracker, Effect, MouseButton, OptimisticDrag,
+    DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, OptimisticDrag,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{

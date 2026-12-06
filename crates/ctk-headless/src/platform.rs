@@ -681,6 +681,7 @@ impl ShellBridge {
             fullscreen: self.window.fullscreen(),
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities::default(),
+            double_click: ctk::DoubleClickPolicy::default(),
             activated: self.window.activated,
             configured: self.window.configured,
         }));
