@@ -14146,8 +14146,11 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse], Drag([0.0, -160.0]), Box::new(|s| !s.scrolled && !s.moved_panel())),
         ("6.1 list row finger and pen vertical drag scrolls the list, never pulls a bubble or moves the panel", "input.rs:258", Workspace, Box::new(query(TargetQuery::BrushesList)),
             vec![Finger, Pen], Drag([0.0, -160.0]), Box::new(|s| s.scrolled && !s.acted("Bubble") && !s.moved_panel())),
-        ("6.1 list scrollbar mouse drag scrolls the list", "input.rs:202", Workspace,
-            Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))),
+        ("6.1 list scrollbar thumb mouse drag scrolls the list", "input.rs:202", Workspace,
+            Box::new(|h: &WorkspaceHost| h.latest_layout().hits.iter().find_map(|(_, hit)| match h.latest_layout().parts.panel(*hit) {
+                Some((_, PP::Scrollbar { key, track })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(track.thumb(h.scroll_offset(key))),
+                _ => None,
+            })),
             vec![Mouse], Drag([0.0, 40.0]), Box::new(|s| s.scrolled && !s.moved_panel())),
         ("6.1 list scrollbar is no target for finger and pen: a hold opens the row's menu", "input.rs:205", Workspace,
             Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))
