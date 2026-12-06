@@ -1329,8 +1329,7 @@ pub(crate) mod gpu_tests {
         renderer.register_icons(crate::icons::capy_icons());
         let mut driver = CompositorDriver::new(&device, &queue, renderer);
         if let Some(output) = output {
-            driver.composition.set_working_space(ctk_render::ChromeWorkingSpace::Rec2100Pq);
-            driver.composition.set_output(output);
+            driver.composition.set_color_policy(ctk_render::ChromeWorkingSpace::Rec2100Pq, output);
         }
         driver.render(&device, &queue, &view, extent, 0, None, Some(tx));
         readback_bytes(&device, &queue, &tex, extent, 4)

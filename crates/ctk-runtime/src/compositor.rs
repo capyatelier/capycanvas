@@ -434,14 +434,11 @@ impl SurfaceOutput {
     fn update(&mut self, composition: &mut ctk_render::SurfaceComposition, space: ctk_render::ChromeWorkingSpace,
         preferred: Option<crate::platform::PreferredOutput>,
     ) -> bool {
-        let mut changed = composition.set_working_space(space);
-        if self.srgb.is_some() {
-            let id = preferred.as_ref().map(|p| p.identity);
-            changed |= self.preferred.as_ref().map(|p| p.identity) != id;
-            changed |= composition.set_output(preferred.as_ref().map(|p| p.encoding).unwrap_or_default());
-            self.preferred = preferred;
-        }
-        changed
+        let preferred = preferred.filter(|p| self.srgb.is_some() && space.encodes(p.encoding));
+        let description_changed = self.preferred.as_ref().map(|p| p.identity) != preferred.as_ref().map(|p| p.identity);
+        let encoding = preferred.as_ref().map(|p| p.encoding).unwrap_or_default();
+        self.preferred = preferred;
+        composition.set_color_policy(space, encoding) || description_changed
     }
 
     fn describe(&mut self) {
@@ -1567,8 +1564,9 @@ mod tests {
         color.describe();
         assert!(!color.update(&mut surface, Rec2100Pq, Some(preferred(2))));
         color.describe();
-        assert!(color.update(&mut surface, Srgb, None));
+        assert!(color.update(&mut surface, Srgb, Some(preferred(3))));
         color.describe();
+        assert!(!color.update(&mut surface, Srgb, None));
         let mut fallback = SurfaceOutput::default();
         assert_eq!(fallback.swapchain_space(), wgpu::SurfaceColorSpace::Srgb);
         fallback.update(&mut surface, Rec2100Pq, Some(preferred(3)));

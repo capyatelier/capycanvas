@@ -1764,7 +1764,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
     assert_eq!(driver.renderer.estimated_gpu_bytes(), bytes_after_two);
 
     for space in [crate::ChromeWorkingSpace::Rec2100Pq, crate::ChromeWorkingSpace::Srgb] {
-        driver.composition.set_working_space(space);
+        driver.composition.set_color_policy(space, Default::default());
         let tx = make_scene(14, [0.25, 0.50, 0.75], [0.25, 0.50, 0.75]);
         driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
         let pixels = readback_rgba8(&device, &queue, &tex, extent);
@@ -2263,8 +2263,7 @@ fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha
         tx
     };
     let mut check = |space, output, tx: &SceneTransaction, age, full, expected: [[u8; 4]; 3]| {
-        driver.composition.set_working_space(space);
-        driver.composition.set_output(output);
+        driver.composition.set_color_policy(space, output);
         let profile = driver.render(&device, &queue, &view, extent, age, None, Some(tx));
         assert_eq!(profile.full_redraw, full);
         let pixels = readback_rgba8(&device, &queue, &tex, extent);
@@ -2302,7 +2301,7 @@ fn glass_composes_real_p3_samples_in_each_surface_working_space() {
         mode: GlassMode::MovingOwnsBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
     let tx = empty_tx(list, ClipTree::new());
     for space in [crate::ChromeWorkingSpace::Srgb, crate::ChromeWorkingSpace::Rec2100Pq] {
-        driver.composition.set_working_space(space);
+        driver.composition.set_color_policy(space, Default::default());
         driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
         let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
         assert!(got.iter().zip([209, 147, 0, 255]).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?}: {got:?}");

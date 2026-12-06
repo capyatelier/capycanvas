@@ -20,6 +20,12 @@ pub struct ChromeOutput {
     pub transfer: OutputTransfer,
 }
 
+impl ChromeWorkingSpace {
+    pub fn encodes(self, output: ChromeOutput) -> bool {
+        self == Self::Rec2100Pq || output == ChromeOutput::default()
+    }
+}
+
 pub struct SurfaceComposition {
     format: wgpu::TextureFormat,
     space: ChromeWorkingSpace,
@@ -33,16 +39,10 @@ impl SurfaceComposition {
         Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), resolve: None, changed: false }
     }
 
-    pub fn set_working_space(&mut self, space: ChromeWorkingSpace) -> bool {
-        if self.space == space { return false; }
+    pub fn set_color_policy(&mut self, space: ChromeWorkingSpace, output: ChromeOutput) -> bool {
+        let output = if space.encodes(output) { output } else { ChromeOutput::default() };
+        if self.space == space && self.output == output { return false; }
         self.space = space;
-        self.changed = true;
-        if space == ChromeWorkingSpace::Srgb { self.resolve = None; }
-        true
-    }
-
-    pub fn set_output(&mut self, output: ChromeOutput) -> bool {
-        if self.output == output { return false; }
         self.output = output;
         self.resolve = None;
         self.changed = true;
