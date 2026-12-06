@@ -2,30 +2,10 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PackageKind {
-    WorkspaceBackup,
-    Toolbar,
-}
-impl PackageKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WorkspaceBackup => "Workspace Backup",
-            Self::Toolbar => "Saved Toolbar",
-        }
-    }
-    pub fn extension(self) -> &'static str {
-        match self {
-            Self::WorkspaceBackup => "capyworkspace",
-            Self::Toolbar => "capytoolbar",
-        }
-    }
-    pub fn for_entity(entity: &Entity) -> Self {
-        match entity.metadata.kind {
-            ItemKind::Workspace => Self::WorkspaceBackup,
-            ItemKind::Toolbar => Self::Toolbar,
-        }
+fn package_kind(entity: &Entity) -> PackageKind {
+    match entity.metadata.kind {
+        ItemKind::Workspace => PackageKind::WorkspaceBackup,
+        ItemKind::Toolbar => PackageKind::Toolbar,
     }
 }
 
@@ -60,7 +40,7 @@ pub fn export_package_localized(entity: &Entity, localization: &layer_ui::Locali
     let bytes = serde_json::to_vec(&Package {
         format: "capycanvas-workspace".into(),
         version: 3,
-        kind: PackageKind::for_entity(entity),
+        kind: package_kind(entity),
         metadata,
         content,
         working: entity.working.clone(),
@@ -138,7 +118,7 @@ pub fn import_package(bytes: &[u8], expected: PackageKind, now: u64) -> Result<E
         content,
         working: package.working,
     };
-    if PackageKind::for_entity(&entity) != expected {
+    if package_kind(&entity) != expected {
         return Err(StoreError::invalid(
             "The package contents do not match its type.",
         ));

@@ -1219,6 +1219,17 @@ impl OwnerRuntime {
         if snap.workspace_switcher_options.as_deref() != options {
             snap.workspace_switcher_options = options.cloned().map(Arc::new);
         }
+        let manager = self.workspaces.as_ref().map(|workspace| &workspace.view).filter(|view| view.dialog_open());
+        if snap.workspace_manager.as_deref() != manager {
+            snap.workspace_manager = manager.cloned().map(Arc::new);
+        }
+    }
+
+    fn workspace_presentation_stale(&self) -> bool {
+        let Some(view) = self.workspaces.as_ref().map(|workspace| &workspace.view) else { return false };
+        self.snapshot.workspace_manager.as_deref() != Some(view).filter(|view| view.dialog_open())
+            || self.snapshot.workspace_switcher_menu.as_deref() != Some(&view.switcher_menu)
+            || self.snapshot.workspace_switcher_options.as_deref() != Some(&view.switcher_options)
     }
 
     fn sync_window_title(&mut self) {
@@ -1760,6 +1771,7 @@ impl OwnerRuntime {
     }
 
     fn apply_workspace_change(&mut self, mut change: UiChange) -> bool {
+        if self.workspace_presentation_stale() { change.regions |= layer_ui::regions::HOST; }
         if change.regions == 0 && !change.needs_present() {
             return false;
         }

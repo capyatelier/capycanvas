@@ -4,6 +4,7 @@ use std::sync::Arc;
 use accesskit::NodeId;
 use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, ScrollHitOffset};
 use ctk_scene::Rect;
+use layer_ui_kit::components::form::{FormPart, FormTarget};
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui::{
     ApplicationMenu, Axis, ColorAction, ContextTarget, DrawerAnchor, HeaderItem, Localizer, MessageId,
@@ -11,7 +12,7 @@ use layer_ui::{
 };
 
 use crate::{
-    SliderId, bubbles::BubblePart, header::HeaderPart,
+    SliderId, bubbles::BubblePart, dialogs::DialogItem, header::HeaderPart,
     hit::{ComponentKey, SceneHits, TargetQuery}, host::{HostState, LayoutTree}, overlays::OverlayPart,
     panel_ctx::scroll_keys, panels::{PanelPart, PanelPartKey},
     workspace::WorkspacePart,
@@ -136,6 +137,9 @@ impl ScenePartTables {
             Part::Bubble(part) => (C::Bubble { id: part.id() }, true),
             Part::Panel(panel, P::ToolbarTile { tile_id, .. }) => (C::Tile { panel, tile: *tile_id }, true),
             Part::Panel(panel, P::Slider { id: SliderId::ToolbarSize(tile) | SliderId::ToolbarStrength(tile), .. }) => (C::Tile { panel, tile: *tile }, false),
+            Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: FormTarget::Option(row) | FormTarget::Grip(row) }))
+                if snap.workspace_manager.as_ref().is_some_and(|view| view.page == Some(layer_ui::ManagerPage::Workspaces) && view.prompt.is_none()) =>
+                (C::WorkspaceRow { row: *row as u32 }, true),
             _ => return None,
         })
     }

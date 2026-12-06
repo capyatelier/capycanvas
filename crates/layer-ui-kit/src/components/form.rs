@@ -15,7 +15,7 @@ use crate::theme::CapyCheckbox;
 use crate::{CapyButton, CapyClass, CapyMenuButton, CapySegmented, CapyTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FormTarget { Activate, Option(usize), Step(i8), Field }
+pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
@@ -62,6 +62,10 @@ pub struct FormEntry<'a> {
     pub enabled: bool,
 }
 
+pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: bool, pub enabled: bool }
+
+pub struct FormOrdered<'a> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: Option<&'a str> }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileSize { Preview, Large, Medium, Small }
 
@@ -77,6 +81,7 @@ pub enum FormBlock<'a, I> {
     Row(FormRow<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
+    Ordered { id: I, rows: Vec<FormOrdered<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
 }
@@ -166,6 +171,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Note(text) => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
             FormBlock::Row(row) => self.row_height(ctx, theme, row, width),
             FormBlock::List { entries, .. } | FormBlock::Checks { entries, .. } => entries.iter().map(|e| m.entry_height(e)).sum(),
+            FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.entry_height(&row.entry)).sum(),
             FormBlock::Tiles { entries, size, .. } => {
                 let columns = m.tile_columns(width, size.min_width());
                 let rows = entries.len().div_ceil(columns) as f32;
@@ -204,7 +210,47 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         top = cell.max_y();
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| if checks { check_node(entry, r) } else { choice_node(Role::Tab, entry, r) });
-                        paint_entry(ctx, theme, &m, entry, cell, state, checks);
+                        paint_entry(ctx, theme, &m, entry, cell, state, if checks { Trailing::Check } else { Trailing::Reserve(0.0) });
+                    }
+                }
+                FormBlock::Ordered { id, rows } => {
+                    let mut top = area.y;
+                    for (index, row) in rows.iter().enumerate() {
+                        let cell = Rect::new(area.x, top, area.width, m.entry_height(&row.entry));
+                        top = cell.max_y();
+                        let part = |target| FormPart { item: *id, target };
+                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
+                            MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
+                        let slots = usize::from(row.toggle.is_some()) + usize::from(row.grip.is_some());
+                        paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve((m.control + m.gap) * slots as f32));
+                        let mut right = cell.max_x() - m.pad;
+                        let mut slot = || {
+                            right -= m.control;
+                            let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, m.control, m.control);
+                            right -= m.gap;
+                            r
+                        };
+                        if let Some(label) = row.grip {
+                            let r = slot();
+                            let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)));
+                            MountedControl { hit, spec: MountedFocus::Button.control(node, CursorIcon::Grab), shape: MountedHitShape::Rect }
+                                .bind(ctx, binding.owner, r, binding.clip);
+                            if ctx.declares_a11y() {
+                                ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", label, Some(r)));
+                            }
+                            let size = theme.metrics.icon.md;
+                            ctx.declare(Rect::new(r.x + (r.width - size) * 0.5, r.y + (r.height - size) * 0.5, size, size))
+                                .icon("layer-grip-symbolic", m.muted, Some(size)).finish();
+                        }
+                        if let Some(toggle) = &row.toggle {
+                            let r = slot();
+                            let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
+                                let mut node = labeled_node(Role::Switch, "", toggle.label, Some(r));
+                                node.set_toggled(toggled(toggle.on));
+                                node
+                            });
+                            Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on)).paint(ctx, theme);
+                        }
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {
@@ -385,12 +431,16 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
     (theme.state_tint(base, state, 0.08, 0.16), border)
 }
 
-fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, check: bool) {
+#[derive(Clone, Copy)]
+enum Trailing { Check, Reserve(f32) }
+
+fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, trailing: Trailing) {
+    let (check, reserved) = match trailing { Trailing::Check => (true, 0.0), Trailing::Reserve(width) => (false, width) };
     let (fill, border) = selection(theme, entry.selected && !check, state);
     ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.ink } else { m.muted };
     let mut x = cell.x + m.pad;
-    let mut right = cell.max_x() - m.pad;
+    let mut right = cell.max_x() - m.pad - reserved;
     if check {
         let size = theme.metrics.icon.md;
         right -= size;
@@ -450,6 +500,7 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
 #[derive(Clone, Copy, Debug)]
 pub enum FormValue<'a> {
     Text(&'a str),
+    Draft(&'a str),
     Search(&'a str),
     Number(&'a NumericControl, f64),
 }
@@ -494,8 +545,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let mut live = Vec::new();
         for (id, value) in values {
             live.push(id);
+            let draft = matches!(value, FormValue::Draft(_));
             let (kind, text) = match value {
-                FormValue::Text(text) => (TextFieldKind::Text, text.to_owned()),
+                FormValue::Text(text) | FormValue::Draft(text) => (TextFieldKind::Text, text.to_owned()),
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
                 FormValue::Number(control, value) => {
                     self.numbers.insert(id, (control.clone(), value));
@@ -503,7 +555,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 }
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
-            if !field.is_open() || (!field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
+            if !field.is_open() || (!draft && !field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
         }
         self.fields.retain(|id, _| live.contains(id));
     }

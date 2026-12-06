@@ -1,4 +1,5 @@
 use super::*;
+use serde::Serialize;
 use layer_host::{NativeHost, StorageRoots};
 use layer_ui::{ExportPresets, Localizer, Settings, UiLanguage};
 use std::{collections::BTreeMap, path::Path, sync::mpsc, time::{Duration, Instant}};

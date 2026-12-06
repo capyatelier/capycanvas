@@ -1,28 +1,17 @@
 //! Application-level switcher preferences never claim or edit a workspace.
 use crate::WorkspaceRefusal;
 use super::*;
-use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SwitcherEdit {
-    Show { id: String, visible: bool },
-    Toggle { id: String },
-    Move { id: String, before: Option<String> },
-}
-
-impl SwitcherEdit {
-    pub(crate) fn apply_order(&self, ids: &mut Vec<String>) -> Result<bool> {
-        let Self::Move { id, before } = self else { return Ok(false); };
-        if !ids.contains(id) || before.as_ref().is_some_and(|target| !ids.contains(target)) {
-            return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ThisWorkspaceIsNoLongerAvailable));
-        }
-        if before.as_ref() == Some(id) { return Ok(false); }
-        ids.retain(|candidate| candidate != id);
-        let index = before.as_ref().and_then(|target| ids.iter().position(|candidate| candidate == target)).unwrap_or(ids.len());
-        ids.insert(index, id.clone());
-        Ok(true)
+pub(crate) fn apply_switcher_order(edit: &SwitcherEdit, ids: &mut Vec<String>) -> Result<bool> {
+    let SwitcherEdit::Move { id, before } = edit else { return Ok(false); };
+    if !ids.contains(id) || before.as_ref().is_some_and(|target| !ids.contains(target)) {
+        return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ThisWorkspaceIsNoLongerAvailable));
     }
+    if before.as_ref() == Some(id) { return Ok(false); }
+    ids.retain(|candidate| candidate != id);
+    let index = before.as_ref().and_then(|target| ids.iter().position(|candidate| candidate == target)).unwrap_or(ids.len());
+    ids.insert(index, id.clone());
+    Ok(true)
 }
 
 pub(crate) fn validate_ids(ids: &[String]) -> Result<()> {
@@ -155,7 +144,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             edit @ SwitcherEdit::Move { .. } => {
                 let expected = self.state.borrow().workspace_order.clone();
                 let mut ids = self.workspace_ids();
-                if !edit.apply_order(&mut ids)? { return Ok(()); }
+                if !apply_switcher_order(&edit, &mut ids)? { return Ok(()); }
                 StoreRequest::UpdateWorkspaceOrder { expected, ids }
             }
         };

@@ -1011,5 +1011,4 @@ pub(crate) use recovery::InterruptedChange;
 
 #[path = "manager_switcher.rs"]
 mod switcher;
-pub use switcher::SwitcherEdit;
-pub(crate) use switcher::{readable_ids, validate_ids as validate_switcher_ids, with_created_pins};
+pub(crate) use switcher::{apply_switcher_order, readable_ids, validate_ids as validate_switcher_ids, with_created_pins};

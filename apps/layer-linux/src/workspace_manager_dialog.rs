@@ -451,14 +451,13 @@ impl ManagerUi {
         self.footer.set_visible(compact);
         self.create.set_visible(page == ManagerPage::Workspaces);
         self.list_actions.set_visible(page == ManagerPage::Workspaces);
-        self.dialog
-            .set_content_width(if compact { 460 } else { 780 });
-        self.dialog
-            .set_content_height(if compact { 500 } else { 600 });
+        let [width, height] = if compact { layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE } else { layer_ui::WORKSPACE_TOOLBARS_DIALOG_SIZE };
+        self.dialog.set_content_width(width as i32);
+        self.dialog.set_content_height(height as i32);
         self.tabs.set_visible(toolbar);
         while let Some(child) = self.tabs.first_child() { self.tabs.remove(&child); }
         if toolbar {
-            for tab in [ManagerPage::ThisWorkspace, ManagerPage::ToolbarLibrary] {
+            for tab in layer_ui::ManagerCopy::TOOLBAR_PAGES {
                 let button = gtk::ToggleButton::with_label(&tab.label(&w.localization()));
                 button.set_active(tab == page);
                 button.connect_clicked(glib::clone!(

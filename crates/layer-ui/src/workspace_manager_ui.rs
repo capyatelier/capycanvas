@@ -17,6 +17,7 @@ pub enum WorkspaceCommand {
     SaveToolbar { panel: Panel },
     NewToolbar { group: Option<u32> },
     ReadLayout,
+    Input { input: crate::WorkspaceInput },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceChoice {

@@ -12,7 +12,6 @@ use layer_ui::{
     CustomizationAction, DockLayout, HostRequestKind, LayoutChange, LayoutRead, LayoutRevision, Panel, PanelConfig, Platform,
     PreparedWorkspace, UiAction, UiChange, UiSession, WorkspaceCommand, regions,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -111,140 +110,6 @@ impl<T> Task<T> {
             Poll::Pending => None,
         }
     }
-}
-/// Another window owns this workspace; the host brings that window forward.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct FocusTarget {
-    pub id: String,
-    pub owner: String,
-}
-#[derive(Clone, Serialize, Default)]
-pub struct WorkspaceView {
-    pub dialog: Option<layer_ui::DialogIntent>,
-    pub details_requested: bool,
-    pub status: Option<ManagerStatus>,
-    pub ready: bool,
-    pub busy: bool,
-    pub loading: bool,
-    pub dirty: bool,
-    pub saving: bool,
-    pub retry: bool,
-    pub owner_lost: bool,
-    pub closing: bool,
-    pub closed: bool,
-    pub id: Option<String>,
-    pub name: String,
-    pub owner: String,
-    pub page: Option<ManagerPage>,
-    pub title: String,
-    pub intro: String,
-    pub query: String,
-    pub rows: Vec<WorkspaceRow>,
-    pub selected: Option<String>,
-    pub details: Option<ManagerDetails>,
-    pub primary: String,
-    pub enabled: bool,
-    #[serde(serialize_with = "serialize_prompt")]
-    pub prompt: Option<ManagerPrompt>,
-    pub prompt_action: Option<ManagerAction>,
-    pub error: Option<String>,
-    pub interrupted: usize,
-    pub focus_window: Option<FocusTarget>,
-    /// Persistently pinned choices, used by the manager's visibility controls.
-    pub switcher: Vec<WorkspaceRow>,
-    /// Header choices, including the current workspace when it is unpinned.
-    pub switcher_display: Vec<WorkspaceRow>,
-    pub switcher_options_label: String,
-    pub switcher_options: layer_ui::ContextMenu,
-    pub switcher_menu: layer_ui::ContextMenu,
-    pub order: Vec<String>,
-    pub switcher_busy: bool,
-    pub switcher_error: Option<String>,
-    pub switcher_revision: u64,
-}
-fn serialize_prompt<S: serde::Serializer>(prompt: &Option<ManagerPrompt>, serializer: S) -> std::result::Result<S::Ok,S::Error> {
-    #[derive(Serialize)]
-    struct View<'a> { dialog: layer_ui::DialogIntent, #[serde(flatten)] prompt: &'a ManagerPrompt }
-    prompt.as_ref().map(|prompt| View { dialog:prompt.dialog_intent(),prompt }).serialize(serializer)
-}
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ManagerStatus { pub text: String, pub error: bool, pub retry: bool, pub action: Option<ManagerButton> }
-impl WorkspaceView {
-    fn present_status(&mut self, localization: &layer_ui::Localizer) {
-        let action=if self.error.is_some() { Some(ManagerAction::SaveAsNew) }
-            else if self.interrupted>0 && !self.busy { Some(ManagerAction::RecoverInterrupted) } else { None };
-        self.status=(self.error.is_some() || action.is_some()).then(|| {
-            let text=self.error.clone().unwrap_or_else(|| action.as_ref().map_or_else(String::new,
-                |action| format!("{} · {}",self.interrupted,action.label(localization))));
-            ManagerStatus {text,error:self.error.is_some(),retry:self.error.is_some(),
-                action:action.map(|action| ManagerButton {label:action.label(localization),action,enabled:true,primary:false})}
-        });
-    }
-    pub fn needs_attention(&self) -> bool {
-        self.error.is_some() || self.prompt.is_some() || self.status.as_ref().is_some_and(|status| status.action.is_some())
-    }
-}
-#[derive(Clone, Copy, Debug, Serialize)]
-pub struct ManagerLayout { pub toolbar: bool, pub single_pane: bool, pub subpage: bool }
-impl WorkspaceView {
-    pub fn dialog_layout(&self, page: bool) -> ManagerLayout {
-        let toolbar=self.page.is_some_and(ManagerPage::toolbar);
-        let single_pane=toolbar && page;
-        ManagerLayout { toolbar,single_pane,subpage:single_pane && self.details_requested }
-    }
-}
-#[derive(Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkspaceInput {
-    OpenDetails,
-    PageList,
-    Open {
-        page: ManagerPage,
-    },
-    Select {
-        id: Option<String>,
-    },
-    Search {
-        query: String,
-    },
-    Cancel,
-    Dismiss,
-    Confirm,
-    Form {
-        action: ManagerAction,
-    },
-    Action {
-        action: ManagerAction,
-    },
-    Submit {
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        choice: Option<String>,
-    },
-    Switch {
-        id: String,
-    },
-    EditSwitcher {
-        edit: SwitcherEdit,
-    },
-    RefreshSwitcher,
-    Focus,
-    Retry,
-    Suspend,
-    Close,
-    Resume,
-    DiscardClose,
-    Detach,
-    FocusFailed {
-        error: String,
-    },
-    Import {
-        text: String,
-        kind: PackageKind,
-    },
 }
 struct Install {
     config: PanelConfig,
@@ -749,7 +614,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.view.name = m.active_name().unwrap_or_default();
         self.view.order = m.workspace_ids();
         for edit in self.preference_edit.iter().chain(&self.preference_edits) {
-            let _ = edit.apply_order(&mut self.view.order);
+            let _ = apply_switcher_order(edit, &mut self.view.order);
         }
         let items = m.items();
         let active = self.view.id.clone();
@@ -772,6 +637,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.view.switcher = switcher_rows(m.switcher_ids_in(&self.view.order));
         self.view.switcher_display = switcher_rows(m.switcher_display_ids_in(&self.view.order));
         self.view.present_switcher_menus(&self.localization, switcher_rows(self.view.order.clone()));
+        self.view.copy = layer_ui::ManagerCopy::new(&self.localization);
         let page = self.view.page;
         self.view.dialog=page.map(ManagerPage::dialog);
         let (title, intro) = match page {
@@ -993,7 +859,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 | WorkspaceInput::RefreshSwitcher
                 | WorkspaceInput::EditSwitcher { .. }
                 | WorkspaceInput::Search { .. }
-                | WorkspaceInput::OpenDetails | WorkspaceInput::PageList
+                | WorkspaceInput::OpenDetails | WorkspaceInput::PageList | WorkspaceInput::Choose { .. }
                 | WorkspaceInput::FocusFailed { .. }
         ) && (self.view.ready || !matches!(input, WorkspaceInput::Close))
         {
@@ -1026,6 +892,11 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             },
             WorkspaceInput::OpenDetails => { self.view.details_requested=self.view.page.is_some_and(ManagerPage::toolbar); }
             WorkspaceInput::PageList => { self.view.details_requested=false; }
+            WorkspaceInput::Choose { choice } => {
+                if let Some(prompt) = self.view.prompt.as_mut().filter(|prompt| prompt.choices.iter().any(|c| c.id == choice)) {
+                    prompt.selected = Some(choice);
+                }
+            }
             WorkspaceInput::Search { query } => {
                 if self.view.page.is_some() && self.view.prompt.is_none() {
                     self.view.query = query;
@@ -1611,6 +1482,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 form(ManagerAction::NewToolbar(group))
             }
             WorkspaceCommand::ReadLayout => return Ok(None),
+            WorkspaceCommand::Input { input } => input,
         }))
     }
     /// Complete each host workspace request once and run it as controller input.

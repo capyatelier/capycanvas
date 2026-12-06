@@ -742,6 +742,30 @@ fn switcher_menu_toggles_saved_visibility_without_opening_or_editing_a_workspace
 }
 
 #[test]
+fn manager_inputs_routed_as_ui_actions_drive_the_manager_row_menu_and_prompt_choice() {
+    let mut f = Fixture::new();
+    let send = |f: &mut Fixture, input: WorkspaceInput| {
+        f.action(serde_json::to_value(layer_ui::workspace_input_action(input)).unwrap());
+        f.pump();
+    };
+    send(&mut f, WorkspaceInput::Open { page: ManagerPage::Workspaces });
+    assert_eq!(f.controller.view.page, Some(ManagerPage::Workspaces));
+    let order = f.controller.view.order.clone();
+    let menu = f.controller.view.row_menu(0, &f.controller.localization().clone()).unwrap();
+    let down = menu.sections.last().unwrap()[1].action.clone().unwrap();
+    f.action(serde_json::to_value(down).unwrap());
+    f.pump();
+    assert_eq!(f.controller.view.order[..2], [order[1].clone(), order[0].clone()]);
+    send(&mut f, WorkspaceInput::Open { page: ManagerPage::ThisWorkspace });
+    send(&mut f, WorkspaceInput::Form { action: ManagerAction::NewToolbar(None) });
+    let choice = f.controller.view.prompt.as_ref().unwrap().choices.last().unwrap().id.clone();
+    send(&mut f, WorkspaceInput::Choose { choice: choice.clone() });
+    assert_eq!(f.controller.view.prompt.as_ref().unwrap().selected.as_ref(), Some(&choice));
+    send(&mut f, WorkspaceInput::Choose { choice: "missing".into() });
+    assert_eq!(f.controller.view.prompt.as_ref().unwrap().selected.as_ref(), Some(&choice));
+}
+
+#[test]
 fn switcher_menu_preserves_confirmed_checks_during_pending_and_failed_writes() {
     let mut f = Fixture::new();
     let id = f.controller.view.switcher[0].id.clone();

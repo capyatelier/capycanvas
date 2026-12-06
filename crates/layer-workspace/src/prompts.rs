@@ -1,62 +1,7 @@
 //! Host-independent forms for workspace/library operations. Hosts own focus,
 //! controls and file pickers; names, descriptions and source choices live here.
 use crate::*;
-use serde::Serialize;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct ManagerChoice {
-    pub id: String,
-    pub label: String,
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct ManagerPrompt {
-    pub title: String,
-    pub message: String,
-    pub confirm: String,
-    pub cancel: Option<String>,
-    pub destructive: bool,
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub choice_label: Option<String>,
-    pub choices: Vec<ManagerChoice>,
-    pub selected: Option<String>,
-}
-impl ManagerPrompt {
-    pub fn dialog_intent(&self) -> layer_ui::DialogIntent {
-        if self.name.is_some() || self.description.is_some() || !self.choices.is_empty() {
-            layer_ui::DialogIntent::alert_editor(Some(layer_ui::DialogPrimary::Action), false)
-        } else { layer_ui::DialogIntent::alert() }
-    }
-    pub fn confirm(
-        title: impl Into<String>,
-        message: impl Into<String>,
-        confirm: impl Into<String>,
-    ) -> Self {
-        Self {
-            title: title.into(),
-            message: message.into(),
-            confirm: confirm.into(),
-            cancel: None,
-            destructive: false,
-            name: None,
-            description: None,
-            choice_label: None,
-            choices: Vec::new(),
-            selected: None,
-        }
-    }
-    fn choices(
-        mut self,
-        label: impl Into<String>,
-        choices: Vec<ManagerChoice>,
-        selected: Option<String>,
-    ) -> Self {
-        self.selected = selected.or_else(|| choices.first().map(|c| c.id.clone()));
-        self.choice_label = Some(label.into());
-        self.choices = choices;
-        self
-    }
-}
 pub fn recover_prompt(localization: &layer_ui::Localizer, changes: Vec<(String, String)>) -> Result<ManagerPrompt, StoreError> {
     let choices = changes
         .into_iter()

@@ -198,6 +198,7 @@ pub struct UiSnapshot {
     toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
+    pub workspace_manager: Option<Arc<crate::WorkspaceView>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
     tool_menus: Arc<[(crate::DrawerAnchor, crate::ContextMenu)]>,
     pub tool_picker: Option<Arc<crate::ToolPickerView>>,
@@ -289,6 +290,7 @@ impl UiSnapshot {
             T::ColorSlot { .. } | T::ColorWheel => Some(self.color_menu_context.map_or_else(unavailable, |context| context.menu(target, &settings.localization))),
             T::Bubble { id } => Some(self.bubble_menus.iter().find(|(bubble, _)| *bubble == id).map(|(_, menu)| menu.clone()).ok_or_else(String::new)),
             T::BubblePalettes { .. } => Some(unavailable()),
+            T::WorkspaceRow { row } => Some(self.workspace_manager.as_ref().and_then(|view| view.row_menu(row as usize, &settings.localization)).ok_or_else(String::new)),
             _ => None,
         }).ok()
     }
@@ -296,7 +298,7 @@ impl UiSnapshot {
     pub fn context_menu_changed(&self, previous: &Self) -> bool {
         !Arc::ptr_eq(&self.layout, &previous.layout) || !Arc::ptr_eq(&self.customization, &previous.customization)
             || !Arc::ptr_eq(&self.tool_menus, &previous.tool_menus) || !Arc::ptr_eq(&self.bubble_menus, &previous.bubble_menus)
-            || self.color_menu_changed(previous)
+            || self.color_menu_changed(previous) || self.workspace_manager != previous.workspace_manager
     }
 
     pub(crate) fn color_menu_changed(&self, previous: &Self) -> bool {
@@ -467,6 +469,7 @@ impl UiSnapshot {
             toolbar_tiles: Self::resolve_toolbar_tiles(state),
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
+            workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
             tool_picker: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None,
@@ -676,6 +679,7 @@ impl UiSnapshot {
             } else { self.toolbar_tiles.clone() },
             workspace_switcher_menu: self.workspace_switcher_menu.clone(),
             workspace_switcher_options: self.workspace_switcher_options.clone(),
+            workspace_manager: self.workspace_manager.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             tool_menus: self.tool_menus.clone(),
             tool_picker: self.tool_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),

@@ -547,6 +547,7 @@ pub enum ContextTarget {
     BubblePalettes { id: u32 },
     ColorSlot { slot: crate::ColorSlot },
     ColorWheel,
+    WorkspaceRow { row: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -878,7 +879,8 @@ impl DockLayout {
     pub(crate) fn context_menu_localized_on(&self, target: ContextTarget, platform: Platform, localization: &Localizer) -> Result<ContextMenu, String> {
         let entry = ContextMenuItem::edit;
         let (title, sections) = match target {
-            ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel => {
+            ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel
+                | ContextTarget::WorkspaceRow { .. } => {
                 return Err("Tool variations require session state".into());
             }
             ContextTarget::Header { id } => {

@@ -172,7 +172,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Press(node), _) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
         (FormEvent::Escape(_), None) => overlay_click(ctx, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID).unwrap_or_else(Update::consumed),
         (_, None) => Update::consumed(),
-        (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event)),
+        (FormEvent::Text(item, event), Some(dialog)) => action(dialog.commit(item, &event, &state.dialogs)),
         (FormEvent::Number(item, value), Some(dialog)) => action(dialog.number(item, value)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
     })
@@ -214,8 +214,12 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return Update::consumed() };
     let node = OverlayPart::Form(part).node();
     if let Some(step) = state.dialogs.step(part) { return form_update(ctx, Update::intent(step)); }
-    let update = match dialog.activate(part, single_pane(state)) {
+    let update = match dialog.activate(part, single_pane(state), &state.dialogs) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
+        Some(Activation::Sequence(actions)) => actions.into_iter().fold(Update::consumed(), |mut update, action| {
+            update.push_intent(AppIntent::from(action));
+            update
+        }),
         Some(Activation::Menu(model)) => {
             let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
             let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));

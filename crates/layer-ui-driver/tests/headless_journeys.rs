@@ -1492,6 +1492,34 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
 }
 
 #[test]
+fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
+    use layer_ui::{ManagerAction, ManagerPage, WorkspaceCommand, WorkspaceInput, workspace_input_action};
+    let workspaces_dir = unique_workspaces_dir("workspace-manager");
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 820]).with_workspaces_dir(workspaces_dir.clone()))
+        .expect("launch headless app");
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    assert!(wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
+    let settled = |done: &dyn Fn(Option<&layer_ui::WorkspaceView>) -> bool| wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s.workspace_manager.as_deref()))
+    });
+    app.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage }).unwrap();
+    assert!(settled(&|view| view.is_some_and(|v| v.page == Some(ManagerPage::Workspaces) && !v.rows.is_empty() && !v.busy)),
+        "Manage publishes the manager with its rows");
+    let rows = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().workspace_manager.as_ref().unwrap().rows.len();
+    app.dispatch(workspace_input_action(WorkspaceInput::Form { action: ManagerAction::New })).unwrap();
+    assert!(settled(&|view| view.is_some_and(|v| v.prompt.as_ref().is_some_and(|p| p.name.is_some()))), "New opens the name prompt");
+    app.dispatch(workspace_input_action(WorkspaceInput::Submit { name: "Harbor Inks".into(), description: Some(String::new()), choice: None })).unwrap();
+    assert!(settled(&|view| view.is_some_and(|v| v.prompt.is_none() && !v.busy && v.rows.len() == rows + 1 && v.name == "Harbor Inks")),
+        "the named workspace is created, switched to and listed");
+    app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();
+    assert!(settled(&|view| view.is_none()), "Dismiss closes the manager");
+    headless.close();
+    let _ = std::fs::remove_dir_all(&workspaces_dir);
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(

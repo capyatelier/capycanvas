@@ -2,8 +2,9 @@
 //! Hosts provide asynchronous transport, lifecycle events and native controls.
 mod manager;
 mod presentation;
-mod switcher_presentation;
 pub use presentation::*;
+pub use layer_ui::{FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
+    ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};
 mod prompts;
 pub use prompts::*;
 mod history_presentation;

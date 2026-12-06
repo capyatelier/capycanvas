@@ -3308,7 +3308,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. }
             | UiAction::DragDivider { phase: ContactPhase::Cancel, .. }
             | UiAction::ResizeFloating { phase: ContactPhase::Cancel, .. });
-        if self.workspace_transition && !continuing_effect_gesture && !action.is_host_report() && !canceling_workspace_gesture {
+        let manager_input = matches!(&action, UiAction::WorkspaceManager { command: WorkspaceCommand::Input { .. } });
+        if self.workspace_transition && !continuing_effect_gesture && !action.is_host_report() && !canceling_workspace_gesture && !manager_input {
             return Err("A workspace change is in progress".into());
         }
         use regions::*;
