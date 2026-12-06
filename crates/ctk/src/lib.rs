@@ -134,7 +134,7 @@ pub use widget::{
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{
-    EdgeInsets, FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
+    CornerRadii, EdgeInsets, FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,
     WindowChromeInteraction, WindowChromeState, WindowCommand,
     WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder,
     WindowControls, WindowInsets, concentric_window_radii,

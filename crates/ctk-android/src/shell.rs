@@ -15,7 +15,7 @@ use ctk_runtime::platform::{
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput,
+    ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
@@ -195,8 +195,8 @@ struct ShellState {
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
-    mouse_down: bool,
     ime: ImeComposer,
+    mouse_buttons: i32,
     services: Arc<AndroidServices>,
 }
 
@@ -227,9 +227,7 @@ impl ShellState {
     fn apply_view(&mut self, view: ViewState, input_ns: u64) {
         let previous = std::mem::replace(&mut self.view, view);
         self.buffer_quarter_turns.store(view.buffer_quarter_turns, Ordering::Release);
-        if previous.physical != view.physical || previous.density != view.density || previous.visible != view.visible
-            || previous.buffer_quarter_turns != view.buffer_quarter_turns
-        {
+        if previous != view {
             self.publish_layout(input_ns);
         }
     }
@@ -255,6 +253,7 @@ impl ShellState {
             activated: self.view.visible,
             configured: true,
             buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),
+            insets: crate::insets::window_insets(self.view.keyboard_px, self.view.corners_px, self.scale()),
             ..ShellLayout::default()
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
@@ -380,6 +379,7 @@ impl ShellState {
                     self.route_input(RouterInput::Drop(input));
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
+                ShellEvent::Back => self.content.request_close(&self.shared),
                 ShellEvent::Lifecycle(state) => ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx),
             }
         }
@@ -389,19 +389,27 @@ impl ShellState {
         let action = event.action();
         let flags = event.flags();
         let modifiers = motion::modifiers(event.meta_state());
+        if let Some(motion) = motion::wheel(action, event.scroll_axes()) {
+            if let Some(sample) = event.samples(0, Contact::Hover).last() {
+                self.route_wheel(motion, sample, modifiers);
+            }
+            return;
+        }
         for pointer in 0..event.pointer_count() {
-            let Some(contact) = motion::contact(action, flags, pointer) else { continue };
-            match motion::tool(event.tool_type(pointer)) {
-                tool @ (Tool::Pen | Tool::Eraser) => {
+            let tool = motion::tool(event.tool_type(pointer));
+            let contact = if tool == Tool::Mouse { motion::mouse_contact(action, flags, pointer) } else { motion::contact(action, flags, pointer) };
+            let Some(contact) = contact else { continue };
+            match tool {
+                Tool::Pen | Tool::Eraser => {
                     let device = self.pen_device(event.device_id(), event.prediction_available);
                     self.route_pen(&device, tool, contact, &event.samples(pointer, contact), event.predicted, modifiers, event.receipt_ns);
                 }
                 Tool::Mouse => {
                     if let Some(sample) = event.samples(pointer, contact).last() {
-                        self.route_mouse(contact, sample, modifiers);
+                        self.route_mouse(contact, motion::mouse_buttons(contact, event.button_state()), sample, modifiers);
                     }
                 }
-                Tool::Finger => {}
+                Tool::Finger | Tool::Palm => {}
             }
         }
         let pointers = (0..event.pointer_count()).map(|pointer| (event.pointer_id(pointer), event.tool_type(pointer)));
@@ -493,7 +501,14 @@ impl ShellState {
         TouchInput { slot: pointer_id, surface, phase, position_logical: Some(position), press_grant: None, time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns) }
     }
 
-    fn route_mouse(&mut self, contact: Contact, sample: &Sample, modifiers: KeyModifiers) {
+    fn route_wheel(&mut self, motion: ScrollMotion, sample: &Sample, modifiers: KeyModifiers) {
+        let position_logical = self.logical(sample.position);
+        let (surface, position) = self.popup_hit(position_logical).map_or((None, position_logical), |(surface, local)| (Some(surface), local));
+        let scale = self.scale() as f32;
+        self.route_input(RouterInput::Scroll { surface, position_logical: Some(position), scale, motion, modifiers, time_ns: sample.time_ns });
+    }
+
+    fn route_mouse(&mut self, contact: Contact, buttons: i32, sample: &Sample, modifiers: KeyModifiers) {
         let position_logical = self.logical(sample.position);
         let scale = self.scale() as f32;
         let time = InputTimestamp::same(sample.time_ns);
@@ -502,26 +517,19 @@ impl ShellState {
             return;
         }
         self.route_input(RouterInput::PointerMove { position_logical, scale, modifiers, time });
-        let pressed = match contact {
-            Contact::Down => true,
-            Contact::Up | Contact::Cancel => false,
-            Contact::Move | Contact::Hover | Contact::Leave => return,
-        };
-        if pressed == self.mouse_down {
-            return;
+        for (button, pressed) in motion::button_changes(std::mem::replace(&mut self.mouse_buttons, buttons), buttons) {
+            if pressed && button == MouseButton::Primary && let Some((popup, local)) = self.popup_hit(position_logical) {
+                self.route_input(RouterInput::PopupPointerClick {
+                    slot: popup.slot,
+                    generation: popup.generation,
+                    source: ctk::PointerSource::Mouse { button },
+                    position_logical: local,
+                    time_ns: sample.time_ns,
+                });
+                continue;
+            }
+            self.route_input(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant: None, time });
         }
-        self.mouse_down = pressed;
-        if pressed && let Some((popup, local)) = self.popup_hit(position_logical) {
-            self.route_input(RouterInput::PopupPointerClick {
-                slot: popup.slot,
-                generation: popup.generation,
-                source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-                position_logical: local,
-                time_ns: sample.time_ns,
-            });
-            return;
-        }
-        self.route_input(RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale, modifiers, press_grant: None, time });
     }
 }
 
@@ -587,8 +595,8 @@ fn spawn_shell_thread(
                 menu: None,
                 tooltip: None,
                 pens: HashMap::new(),
-                mouse_down: false,
                 ime: ImeComposer::default(),
+                mouse_buttons: 0,
                 services,
             };
             state.apply_view(view, ctk_runtime::linux::monotonic_ns());

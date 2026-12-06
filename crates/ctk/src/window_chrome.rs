@@ -80,6 +80,19 @@ impl Hash for EdgeInsets {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CornerRadii { pub top_left: f32, pub top_right: f32, pub bottom_right: f32, pub bottom_left: f32 }
+
+impl CornerRadii {
+    pub const fn to_array(self) -> [f32; 4] { [self.top_left, self.top_right, self.bottom_right, self.bottom_left] }
+}
+
+impl Hash for CornerRadii {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.to_array().map(f32::to_bits).hash(state);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub struct WindowInsets {
     pub safe_area: EdgeInsets,
@@ -87,6 +100,7 @@ pub struct WindowInsets {
     pub system_bars: EdgeInsets,
     pub keyboard: EdgeInsets,
     pub system_gestures: EdgeInsets,
+    pub corners: CornerRadii,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

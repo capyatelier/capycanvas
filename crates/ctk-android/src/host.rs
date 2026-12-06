@@ -57,6 +57,8 @@ pub(crate) struct ViewState {
     pub(crate) refresh_hz: f32,
     pub(crate) visible: bool,
     pub(crate) buffer_quarter_turns: u32,
+    pub(crate) keyboard_px: f32,
+    pub(crate) corners_px: [f32; 4],
 }
 
 pub(crate) enum ShellEvent {
@@ -67,6 +69,7 @@ pub(crate) enum ShellEvent {
     Key(ctk::KeyEvent),
     Locales,
     Lifecycle(ctk_runtime::lifecycle::Lifecycle),
+    Back,
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -531,6 +534,35 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLifecycle(_: JNIEn
     crate::jni_entry((), || {
         if let (Some(host), Some(state)) = (HOST.get(), crate::lifecycle::from_activity(callback)) {
             host.post(ShellEvent::Lifecycle(state));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
+    _: JNIEnv,
+    _: JClass,
+    keyboard: jfloat,
+    top_left: jfloat,
+    top_right: jfloat,
+    bottom_right: jfloat,
+    bottom_left: jfloat,
+) {
+    crate::jni_entry((), || {
+        if let Some(host) = HOST.get() {
+            host.update_view(|view| {
+                view.keyboard_px = keyboard;
+                view.corners_px = [top_left, top_right, bottom_right, bottom_left];
+            });
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeBack(_: JNIEnv, _: JClass) {
+    crate::jni_entry((), || {
+        if let Some(host) = HOST.get() {
+            host.post(ShellEvent::Back);
         }
     })
 }

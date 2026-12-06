@@ -74,11 +74,12 @@ pub(crate) fn metrics(state: &HostState, snap: &UiSnapshot) -> Option<UiAction> 
     let insets = chrome.insets;
     let phone = &snap.layout.phone;
     let [safe, bars] = [insets.safe_area, insets.system_bars].map(edges);
-    let next = (native, counts, edges(insets.cutout), std::array::from_fn(|side| safe[side].max(bars[side])), !chrome.fullscreen, insets.keyboard.bottom);
+    let next = (native, counts, edges(insets.cutout), std::array::from_fn(|side| safe[side].max(bars[side])), !chrome.fullscreen, insets.keyboard.bottom,
+        insets.corners.to_array());
     let action = UiAction::Phone { action: PhoneAction::Metrics {
-        native, native_counts: counts, insets: next.2, corners: phone.corners, safe_area: next.3, movable: next.4, keyboard: next.5,
+        native, native_counts: counts, insets: next.2, corners: next.6, safe_area: next.3, movable: next.4, keyboard: next.5,
     } };
-    (next != (phone.native, phone.native_counts, phone.insets, phone.safe_area, phone.movable, phone.keyboard)).then_some(action)
+    (next != (phone.native, phone.native_counts, phone.insets, phone.safe_area, phone.movable, phone.keyboard, phone.corners)).then_some(action)
 }
 
 impl PhoneComponent {

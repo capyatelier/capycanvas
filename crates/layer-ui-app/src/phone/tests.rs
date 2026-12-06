@@ -357,6 +357,15 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
 }
 
 #[test]
+fn mob_7_rounded_display_corners_and_the_keyboard_reach_the_phone_layout() {
+    let corners = ctk::CornerRadii { top_left: 40., top_right: 40., bottom_right: 32., bottom_left: 32. };
+    let keyboard = ctk::EdgeInsets { bottom: 300., ..Default::default() };
+    let phone = Phone::new(PHONES[0], ctk::WindowInsets { corners, keyboard, ..iphone_portrait() });
+    let state = &phone.session.state().phone;
+    assert_eq!((state.corners, state.keyboard), ([40., 40., 32., 32.], 300.));
+}
+
+#[test]
 fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
     for viewport in PHONES {
         let mut phone = Phone::new(viewport, iphone_portrait());

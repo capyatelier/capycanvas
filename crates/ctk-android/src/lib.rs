@@ -3,6 +3,7 @@
 mod a11y;
 mod drag;
 mod ime;
+mod insets;
 mod lifecycle;
 mod motion;
 mod pacing;

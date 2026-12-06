@@ -19,6 +19,7 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.MotionPredictor
+import android.view.RoundedCorner
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
@@ -36,6 +37,7 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.FrameLayout
+import android.window.OnBackInvokedDispatcher
 
 object CtkShell : SurfaceHolder.Callback {
     private val layerNames = arrayOf("ctk-canvas", "ctk-ui", "ctk-menu", "ctk-tooltip")
@@ -114,6 +116,9 @@ object CtkShell : SurfaceHolder.Callback {
                 view.layoutParams = (view.layoutParams as FrameLayout.LayoutParams).apply {
                     setMargins(safe.left, safe.top, safe.right, safe.bottom)
                 }
+                val keyboard = (insets.getInsets(WindowInsets.Type.ime()).bottom - safe.bottom).coerceAtLeast(0)
+                val corners = roundedCorners(activity, insets, safe)
+                nativeInsets(keyboard.toFloat(), corners[0], corners[1], corners[2], corners[3])
                 WindowInsets.CONSUMED
             }
         })
@@ -123,12 +128,43 @@ object CtkShell : SurfaceHolder.Callback {
             attributes = attributes.apply {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
-            insetsController?.apply {
-                hide(WindowInsets.Type.systemBars())
-                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
+        }
+        hideSystemBars(activity)
+        if (Build.VERSION.SDK_INT >= 33) {
+            activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { nativeBack() }
         }
     }
+
+    private fun hideSystemBars(activity: Activity) {
+        activity.window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    private val cornerPositions = intArrayOf(RoundedCorner.POSITION_TOP_LEFT, RoundedCorner.POSITION_TOP_RIGHT,
+        RoundedCorner.POSITION_BOTTOM_RIGHT, RoundedCorner.POSITION_BOTTOM_LEFT)
+
+    private fun roundedCorners(activity: Activity, insets: WindowInsets, safe: android.graphics.Insets): FloatArray {
+        val window = activity.windowManager.currentWindowMetrics.bounds
+        val (left, top) = safe.left to safe.top
+        val (right, bottom) = (window.width() - safe.right) to (window.height() - safe.bottom)
+        return FloatArray(cornerPositions.size) { index ->
+            val position = cornerPositions[index]
+            val corner = insets.getRoundedCorner(position) ?: return@FloatArray 0f
+            val leftSide = position == RoundedCorner.POSITION_TOP_LEFT || position == RoundedCorner.POSITION_BOTTOM_LEFT
+            val topSide = position == RoundedCorner.POSITION_TOP_LEFT || position == RoundedCorner.POSITION_TOP_RIGHT
+            val x = if (leftSide) corner.center.x - left else right - corner.center.x
+            val y = if (topSide) corner.center.y - top else bottom - corner.center.y
+            if (x in 0..corner.radius && y in 0..corner.radius) corner.radius.toFloat() else 0f
+        }
+    }
+
+    fun focusChanged(activity: Activity, focused: Boolean) {
+        if (focused) hideSystemBars(activity)
+    }
+
+    fun back() = nativeBack()
 
     private class InputView(context: Context) : SurfaceView(context) {
         private var predictor: MotionPredictor? = null
@@ -254,6 +290,7 @@ object CtkShell : SurfaceHolder.Callback {
         if (existing == null) {
             layers = created
             nativeAttach(Array(created.size) { Surface(created[it]) })
+            activity?.window?.decorView?.requestApplyInsets()
         }
     }
 
@@ -457,4 +494,6 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(callback: Int)
+    @JvmStatic private external fun nativeInsets(keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
+    @JvmStatic private external fun nativeBack()
 }

@@ -45,6 +45,14 @@ class GpuActivity : Activity() {
         if (!CtkShell.activityResult(this, requestCode, resultCode, data)) super.onActivityResult(requestCode, resultCode, data)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        CtkShell.focusChanged(this, hasFocus)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() = CtkShell.back()
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         CtkShell.configurationChanged()

@@ -1,4 +1,5 @@
-use ctk::KeyModifiers;
+use ctk::{KeyModifiers, MouseButton};
+use ctk_runtime::router::ScrollMotion;
 
 const ACTION_MASK: i32 = 0xff;
 const ACTION_POINTER_INDEX_SHIFT: i32 = 8;
@@ -9,12 +10,19 @@ const ACTION_CANCEL: i32 = 3;
 const ACTION_POINTER_DOWN: i32 = 5;
 const ACTION_POINTER_UP: i32 = 6;
 const ACTION_HOVER_MOVE: i32 = 7;
+const ACTION_SCROLL: i32 = 8;
 const ACTION_HOVER_ENTER: i32 = 9;
 const ACTION_HOVER_EXIT: i32 = 10;
+const ACTION_BUTTON_PRESS: i32 = 11;
+const ACTION_BUTTON_RELEASE: i32 = 12;
 const FLAG_CANCELED: i32 = 0x20;
 const TOOL_TYPE_STYLUS: i32 = 2;
 const TOOL_TYPE_MOUSE: i32 = 3;
 const TOOL_TYPE_ERASER: i32 = 4;
+const TOOL_TYPE_PALM: i32 = 5;
+const MOUSE_BUTTONS: [(i32, MouseButton); 5] = [
+    (0x01, MouseButton::Primary), (0x02, MouseButton::Secondary), (0x04, MouseButton::Middle), (0x08, MouseButton::Other), (0x10, MouseButton::Other),
+];
 const META_SHIFT_ON: i32 = 0x1;
 const META_ALT_ON: i32 = 0x2;
 const META_CTRL_ON: i32 = 0x1000;
@@ -36,6 +44,7 @@ pub(crate) enum Tool {
     Pen,
     Eraser,
     Mouse,
+    Palm,
 }
 
 pub(crate) fn contact(action: i32, flags: i32, pointer: usize) -> Option<Contact> {
@@ -52,6 +61,26 @@ pub(crate) fn contact(action: i32, flags: i32, pointer: usize) -> Option<Contact
     }
 }
 
+pub(crate) fn mouse_contact(action: i32, flags: i32, pointer: usize) -> Option<Contact> {
+    contact(action, flags, pointer).or(matches!(action & ACTION_MASK, ACTION_BUTTON_PRESS | ACTION_BUTTON_RELEASE).then_some(Contact::Move))
+}
+
+pub(crate) fn mouse_buttons(contact: Contact, button_state: i32) -> i32 {
+    match contact {
+        Contact::Down if button_state & 0x1f == 0 => 0x01,
+        Contact::Cancel | Contact::Leave => 0,
+        _ => button_state & 0x1f,
+    }
+}
+
+pub(crate) fn button_changes(previous: i32, current: i32) -> Vec<(MouseButton, bool)> {
+    MOUSE_BUTTONS.iter().filter(|(bit, _)| (previous ^ current) & bit != 0).map(|&(bit, button)| (button, current & bit != 0)).collect()
+}
+
+pub(crate) fn wheel(action: i32, [horizontal, vertical]: [f32; 2]) -> Option<ScrollMotion> {
+    (action & ACTION_MASK == ACTION_SCROLL).then(|| ScrollMotion::wheel([(horizontal * 120.0).round() as i32, (-vertical * 120.0).round() as i32]))
+}
+
 pub(crate) fn finger_samples(
     action: i32,
     flags: i32,
@@ -60,16 +89,23 @@ pub(crate) fn finger_samples(
 ) -> Vec<(i32, ctk::PointerPhase, Sample)> {
     let mut fingers = Vec::new();
     for (pointer, (id, tool_type)) in pointers.into_iter().enumerate() {
-        if tool(tool_type) != Tool::Finger { continue; }
+        let palm = match tool(tool_type) {
+            Tool::Finger => false,
+            Tool::Palm => true,
+            Tool::Pen | Tool::Eraser | Tool::Mouse => continue,
+        };
         let Some(contact) = contact(action, flags, pointer) else { continue };
         let phase = match contact {
+            Contact::Hover | Contact::Leave => continue,
+            _ if palm => ctk::PointerPhase::Cancel,
             Contact::Down => ctk::PointerPhase::Down,
             Contact::Move => ctk::PointerPhase::Move,
             Contact::Up => ctk::PointerPhase::Up,
             Contact::Cancel => ctk::PointerPhase::Cancel,
-            Contact::Hover | Contact::Leave => continue,
         };
-        fingers.extend(samples(pointer, contact).into_iter().map(|sample| (id, phase, sample)));
+        let samples = samples(pointer, contact);
+        let samples = if palm { &samples[samples.len().saturating_sub(1)..] } else { &samples[..] };
+        fingers.extend(samples.iter().map(|&sample| (id, phase, sample)));
     }
     fingers
 }
@@ -79,6 +115,7 @@ pub(crate) fn tool(tool_type: i32) -> Tool {
         TOOL_TYPE_STYLUS => Tool::Pen,
         TOOL_TYPE_ERASER => Tool::Eraser,
         TOOL_TYPE_MOUSE => Tool::Mouse,
+        TOOL_TYPE_PALM => Tool::Palm,
         _ => Tool::Finger,
     }
 }
@@ -118,6 +155,8 @@ mod event {
     const AXIS_DISTANCE: i32 = 24;
     const AXIS_TILT: i32 = 25;
     const AXIS_ORIENTATION: i32 = 8;
+    const AXIS_VSCROLL: i32 = 9;
+    const AXIS_HSCROLL: i32 = 10;
 
     pub(crate) struct MotionEvent {
         raw: NonNull<ndk_sys::AInputEvent>,
@@ -154,6 +193,14 @@ mod event {
 
         pub(crate) fn meta_state(&self) -> i32 {
             unsafe { ndk_sys::AMotionEvent_getMetaState(self.ptr()) }
+        }
+
+        pub(crate) fn button_state(&self) -> i32 {
+            unsafe { ndk_sys::AMotionEvent_getButtonState(self.ptr()) }
+        }
+
+        pub(crate) fn scroll_axes(&self) -> [f32; 2] {
+            [AXIS_HSCROLL, AXIS_VSCROLL].map(|axis| unsafe { ndk_sys::AMotionEvent_getAxisValue(self.ptr(), axis, 0) })
         }
 
         pub(crate) fn device_id(&self) -> i32 {
@@ -234,6 +281,23 @@ mod tests {
         let pointer_down = ACTION_POINTER_DOWN | (1 << ACTION_POINTER_INDEX_SHIFT);
         let down = finger_samples(pointer_down, 0, [(7, 1), (9, 1)], |pointer, _| vec![at(100. * pointer as f32, 12)]);
         assert_eq!(down.iter().map(|&(slot, phase, _)| (slot, phase)).collect::<Vec<_>>(), [(9, ctk::PointerPhase::Down)]);
+    }
+
+    #[test]
+    fn mob_5_a_palm_cancels_its_contact_and_mouse_wheels_and_buttons_convert() {
+        let at = |ms: u64| Sample { position: [5., 6.], pressure: 1., tilt: [0.; 2], distance: 0., time_ns: ms * 1_000_000 };
+        let palm = finger_samples(ACTION_MOVE, 0, [(7, 1), (8, TOOL_TYPE_PALM)], |_, _| vec![at(1), at(2)]);
+        assert_eq!(palm.iter().map(|&(slot, phase, sample)| (slot, phase, sample.time_ns)).collect::<Vec<_>>(),
+            [(7, ctk::PointerPhase::Move, 1_000_000), (7, ctk::PointerPhase::Move, 2_000_000), (8, ctk::PointerPhase::Cancel, 2_000_000)]);
+        assert_eq!(wheel(ACTION_SCROLL, [0.0, 1.0]), Some(ScrollMotion::wheel([0, -120])), "a wheel turned away scrolls up");
+        assert_eq!(wheel(ACTION_SCROLL, [-0.5, 0.0]), Some(ScrollMotion::wheel([-60, 0])));
+        assert_eq!(wheel(ACTION_HOVER_MOVE, [0.0, 1.0]), None);
+        assert_eq!(mouse_contact(ACTION_BUTTON_PRESS, 0, 0), Some(Contact::Move));
+        assert_eq!(mouse_buttons(Contact::Down, 0), 0x01, "a press without a reported button is the primary button");
+        assert_eq!(mouse_buttons(Contact::Move, 0x03), 0x03);
+        assert_eq!(mouse_buttons(Contact::Cancel, 0x02), 0);
+        assert_eq!(button_changes(0x01, 0x03), [(MouseButton::Secondary, true)]);
+        assert_eq!(button_changes(0x05, 0x00), [(MouseButton::Primary, false), (MouseButton::Middle, false)]);
     }
 
     #[test]
