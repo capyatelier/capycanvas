@@ -25,4 +25,6 @@ pub(crate) enum PropertyTarget {
     CameraSlider(crate::zoom::CameraField),
     FormSlider(u64),
     ListRow(MountId, u64),
+    Surface(accesskit::NodeId),
+    DialogPage,
 }

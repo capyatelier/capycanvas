@@ -14,7 +14,7 @@ pub use defaults::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass,
 };
-pub use motion::{ControlTransitions, Lerp, RetainedTweens, StyleTweens};
+pub use motion::{ControlTransitions, Lerp, RetainedTweens, StyleTweens, SurfaceFrame};
 pub use text_measure::{
     BuildMeasureCtx, CachedTextMeasurer, ParleyTextMeasurer, TextMeasureCache, estimate_text_width,
     with_shared_measurer,
@@ -191,10 +191,23 @@ impl MotionTokens {
             fade: Transition::new(AnimProp::Opacity, self.ease_out, self.fast),
         }
     }
+
+    fn surface(self, scale: f32, [x, y]: [f32; 2], duration: Duration) -> SurfaceMotion {
+        let offset = [x * self.enter_offset, y * self.enter_offset];
+        SurfaceMotion { from: SurfaceFrame { opacity: 0.0, scale, offset }, enter: Transition::new(AnimProp::Opacity, self.ease_out, duration) }
+    }
+
+    pub fn dialog(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.emphasized) }
+    pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized) }
+    pub fn page(self, forward: bool) -> SurfaceMotion { self.surface(1.0, [if forward { 1.0 } else { 0.0 }, 0.0], self.standard) }
+    pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ListMotion { pub shift: Transition, pub fade: Transition }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PopupMotion {
@@ -426,7 +439,7 @@ pub trait TooltipCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogStyle {
-    pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
+    pub motion: MotionTokens, pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
     pub shape: ShapeKind, pub shadows: [BoxShadow; 3], pub highlight: Color,
     pub heading_color: Color, pub heading: TypeStyle, pub body_color: Color, pub body: TypeStyle,
     pub gap: f32, pub response_height: f32, pub close_icon: &'static str, pub close_fill: Color,

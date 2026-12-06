@@ -589,6 +589,7 @@ impl<'a> OpenDialog<'a> {
             title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
+            page: ctk::DialogPage { key: self.page_key(single_pane), forward: self.subpage(single_pane), transform: pool.id_for(PropertyTarget::DialogPage) },
         }
     }
 

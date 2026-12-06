@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::hash::Hash;
 
 use accesskit::{NodeId, Role};
-use ctk_scene::{Color, Radii, Rect, TextAlign};
+use ctk_scene::{Color, Radii, Rect, TextAlign, TransformId};
 
 use crate::a11y::{
     action_button, ak_rect, container_node, labeled_button, labeled_node, set_click_enabled,
@@ -102,6 +102,26 @@ impl DialogFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogMotion {
+    pub transform: TransformId,
+    pub sheet: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DialogPage {
+    pub key: u64,
+    pub forward: bool,
+    pub transform: TransformId,
+}
+
+impl DialogPage {
+    pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, rect: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R) -> R {
+        let frame = ctx.surface_frame(("page", self.key), style.motion.page(self.forward));
+        ctx.with_surface(frame, self.transform, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], f)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogSlot {
     Header,
     Body,
@@ -123,6 +143,7 @@ pub struct DialogSurface<'a, C, T, O> {
     pub scrim: T,
     pub card: T,
     pub owner: O,
+    pub motion: DialogMotion,
 }
 
 impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
@@ -134,35 +155,39 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
     ) {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
+        let motion = if self.motion.sheet { style.motion.sheet([0.0, 1.0]) } else { style.motion.dialog() };
+        let frame = ctx.surface_frame(self.dialog, motion);
         if self.modal {
             if style.scrim.0[3] > 0.0 {
-                ctx.declare(screen).fill(style.scrim).finish();
+                ctx.with_opacity(frame.opacity, |ctx| ctx.declare(screen).fill(style.scrim).finish());
             }
             ctx.hit_unconditional(screen, self.scrim);
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
-        ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
-        ctx.declare(card)
-            .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
-            .finish();
-        ctx.hit_unconditional(card, self.card);
-        let mut slots = |ctx: &mut PaintCtx<'_, T, O>| {
-            if header.height > 0.0 { slot(ctx, &style, DialogSlot::Header, header); }
-            if body.height > 0.0 {
-                let content = Rect::new(body.x, body.y, body.width, body.height + body_overflow);
-                ctx.with_clip(body, Radii::ZERO, |ctx| slot(ctx, &style, DialogSlot::Body, content));
+        let (pivot, modal) = ([card.x + card.width * 0.5, card.y + card.height * 0.5], self.modal);
+        ctx.with_surface(frame, self.motion.transform, pivot, |ctx| {
+            ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
+            ctx.declare(card)
+                .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
+                .finish();
+            ctx.hit_unconditional(card, self.card);
+            let mut slots = |ctx: &mut PaintCtx<'_, T, O>| {
+                if header.height > 0.0 { slot(ctx, &style, DialogSlot::Header, header); }
+                if body.height > 0.0 {
+                    let content = Rect::new(body.x, body.y, body.width, body.height + body_overflow);
+                    ctx.with_clip(body, Radii::ZERO, |ctx| slot(ctx, &style, DialogSlot::Body, content));
+                }
+                if footer.height > 0.0 { slot(ctx, &style, DialogSlot::Footer, footer); }
+            };
+            if modal {
+                ctx.with_modal_focus(ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus }, slots);
+            } else {
+                slots(ctx);
             }
-            if footer.height > 0.0 { slot(ctx, &style, DialogSlot::Footer, footer); }
-        };
-        if self.modal {
-            ctx.with_modal_focus(ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus }, slots);
-        } else {
-            slots(ctx);
-        }
-        if style.highlight.0[3] > 0.0 {
-            ctx.declare(card).radius(style.radius).shape(style.shape).border(Border::new(style.highlight, 1.0)).finish();
-        }
-        let modal = self.modal;
+            if style.highlight.0[3] > 0.0 {
+                ctx.declare(card).radius(style.radius).shape(style.shape).border(Border::new(style.highlight, 1.0)).finish();
+            }
+        });
         ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
             let mut node = container_node(self.role, self.author, self.label, ak_rect(card), Vec::new());
             if modal { node.set_modal(); }
@@ -449,6 +474,7 @@ pub struct SearchDialog<'a, C, O> {
     pub input_hit: LocalHit,
     pub close_hit: LocalHit,
     pub owner: O,
+    pub transform: TransformId,
     pub ids: SearchDialogIds<'a>,
 }
 
@@ -474,6 +500,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
             author: ids.dialog_author, label: self.dialog_title, description: "",
             parent: ids.parent, dialog: ids.dialog, initial_focus: ids.input, modal: true,
             scrim: self.scrim, card: self.card, owner: self.owner,
+            motion: DialogMotion { transform: self.transform, sheet: false },
         };
         surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
             DialogSlot::Header => self.paint_bar(ctx, theme, style, rect),
@@ -604,7 +631,7 @@ mod tests {
         DialogSurface {
             class: DefaultDialogClass::Modal, viewport, layout, role: Role::AlertDialog, author: "", label: "Save?",
             description: "Unsaved changes", parent: NodeId(1), dialog: NodeId(10), initial_focus: NodeId(12), modal: true,
-            scrim: hit(1), card: hit(2), owner: 7,
+            scrim: hit(1), card: hit(2), owner: 7, motion: DialogMotion { transform: TransformId::ROOT, sheet: false },
         }.paint(&mut ctx, &theme, |ctx, style, slot, rect| alert.paint(ctx, &theme, style, slot, rect));
         let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();
         assert_eq!(keys, [1, 2, 3, 4]);
@@ -630,7 +657,7 @@ mod tests {
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
             row_h: 32.0, field: &search_field, unit: "px", detail: "Zooms the canvas in", empty: "No matches", dialog_title: "Search", input_label: "Query",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
-            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7,
+            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
             ids: SearchDialogIds {
                 parent: NodeId(1), dialog: NodeId(30), input: NodeId(31), run: NodeId(32),
                 close: NodeId(33), results: NodeId(34),

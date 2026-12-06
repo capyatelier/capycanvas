@@ -592,6 +592,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let mut target = SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
+        effects: &mut ctk_scene::EffectTree::new(),
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
@@ -1009,6 +1010,7 @@ fn splice_toy_scene(
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
+        effects: &mut ctk_scene::EffectTree::new(),
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
@@ -1581,6 +1583,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
+            effects: &mut ctk_scene::EffectTree::new(),
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
@@ -1651,6 +1654,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
+            effects: &mut ctk_scene::EffectTree::new(),
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
@@ -1726,6 +1730,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
+        effects: &mut ctk_scene::EffectTree::new(),
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,

@@ -75,7 +75,7 @@ pub use motion::{
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
     AlertContent, AlertWidths, ChoiceIndicator, DialogAlign, DialogFrame, DialogHeaderBar, DialogHeaderButton,
-    DialogKey, DialogLayout, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
+    DialogKey, DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
     PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
@@ -103,7 +103,7 @@ pub use style::{
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, ListMotion, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
     MenuCatalog, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow,
-    SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceTone,
+    SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceFrame, SurfaceMotion, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,
     ToastStyle, ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, estimate_text_width,

@@ -92,6 +92,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     now_ns: u64,
     last_control_key: Option<(u64, u8)>,
     focus_scope: crate::FocusScopeId,
+    entering: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -173,7 +174,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true,
             scroll: None, measurer: None, mounts: None,
-            transitions: None, now_ns: 0, last_control_key: None, focus_scope: crate::FocusScopeId::ROOT,
+            transitions: None, now_ns: 0, last_control_key: None, focus_scope: crate::FocusScopeId::ROOT, entering: false,
         }
     }
 
@@ -208,7 +209,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             tone: self.tone, interactive: self.interactive,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
-            focus_scope: self.focus_scope,
+            focus_scope: self.focus_scope, entering: self.entering,
         }
     }
 
@@ -306,6 +307,32 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let Some(transitions) = self.transitions else { return target };
         self.out.mark_used_interaction();
         transitions.resolve_value(hash_key(("value", key)), initial, target, transition, self.now_ns)
+    }
+
+    pub fn surface_frame(&mut self, key: impl Hash, motion: crate::SurfaceMotion) -> crate::SurfaceFrame {
+        let Some(transitions) = self.transitions else { return crate::SurfaceFrame::SETTLED };
+        self.out.mark_used_interaction();
+        let motion = if self.entering { crate::SurfaceMotion { from: crate::SurfaceFrame::SETTLED, ..motion } } else { motion };
+        transitions.resolve_surface(hash_key(("surface", key)), motion, self.now_ns)
+    }
+
+    pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
+        if opacity >= 1.0 { return f(self); }
+        let effect = EffectId::local(self.out.effects.len());
+        self.out.effects.push((self.effect, opacity));
+        self.with_effect(effect, f)
+    }
+
+    pub fn with_surface<R>(
+        &mut self, frame: crate::SurfaceFrame, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if frame == crate::SurfaceFrame::SETTLED { return f(self); }
+        let (translation, scale) = frame.transform(pivot);
+        self.out.transforms.push(SubtreeTransform { id: transform, parent: Some(self.transform), translation, scale });
+        let entering = std::mem::replace(&mut self.entering, true);
+        let result = self.with_opacity(frame.opacity, |ctx| ctx.with_transform(transform, f));
+        self.entering = entering;
+        result
     }
 
     pub fn set_root_transform(&mut self, id: TransformId) { self.out.set_root_transform(id); }

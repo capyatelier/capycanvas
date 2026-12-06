@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectTree, Rect, RetainedLayer,
+    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, Rect, RetainedLayer,
     SceneExtract, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
@@ -98,6 +98,7 @@ pub fn rect_bits(r: Rect) -> [u32; 4] {
 pub struct SpliceOffsets {
     hit_base: usize,
     pub(crate) clip: ClipOffset,
+    effect: EffectOffset,
     pub scroll: ScrollOffset,
 }
 
@@ -116,6 +117,7 @@ pub struct RetainedSubtree<T, O> {
     commands: Vec<DrawCmd>,
     layers: Vec<RetainedLayer>,
     clips: Vec<ClipNode>,
+    effects: Vec<(EffectId, f32)>,
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
     pub(crate) hits: Vec<HitEntry<T>>,
@@ -141,7 +143,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
     fn default() -> Self {
         Self {
             revision: 0, root_transform: None,
-            commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
+            commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -173,6 +175,7 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
 pub struct SubtreeBuilder<T, O> {
     pub list: DisplayList,
     pub clips: ClipTree,
+    pub(crate) effects: Vec<(EffectId, f32)>,
     pub scrolls: ScrollTree,
     pub hits: HitRegistry<T>,
     hit_owners: Vec<O>,
@@ -202,7 +205,7 @@ impl<T, O> SubtreeBuilder<T, O> {
     ) -> Self {
         Self {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
-            clips: ClipTree::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
+            clips: ClipTree::new(), effects: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -371,7 +374,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         }
         RetainedSubtree {
             revision, root_transform, commands: self.list.commands, layers: self.list.layers,
-            clips: self.clips.nodes().to_vec(), scrolls: self.scrolls.nodes().to_vec(),
+            clips: self.clips.nodes().to_vec(), effects: self.effects, scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms, hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, distinct_hit_owners,
             still_backdrops: self.still_backdrops,
@@ -387,6 +390,7 @@ impl<T, O> SubtreeBuilder<T, O> {
 pub struct SubtreeSpliceTarget<'a, T, O> {
     pub transforms: &'a mut TransformTree,
     pub clips: &'a mut ClipTree,
+    pub effects: &'a mut EffectTree,
     pub scrolls: &'a mut ScrollTree,
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
@@ -417,7 +421,7 @@ impl<T, O> SceneAssembly<T, O> {
 
     pub fn splice_target(&mut self) -> SubtreeSpliceTarget<'_, T, O> {
         SubtreeSpliceTarget {
-            transforms: &mut self.transforms, clips: &mut self.clips, scrolls: &mut self.scrolls,
+            transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
             list: &mut self.list, hits: &mut self.hits, still_backdrops: &mut self.still_backdrops,
         }
     }
@@ -529,8 +533,9 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         if let Some(root) = self.root_transform { target.transforms.set_moving(root, moving); }
         let clip = target.clips.splice(&self.clips);
+        let effect = target.effects.splice(&self.effects);
         let scroll = target.scrolls.splice(&self.scrolls);
-        let offsets = SpliceOffsets { clip, scroll, hit_base: target.hits.len() };
+        let offsets = SpliceOffsets { clip, effect, scroll, hit_base: target.hits.len() };
         let mut start = PaintPosition::default();
         let mut fallback_owner = fallback_owner;
         for range in &self.overlays {
@@ -564,7 +569,7 @@ impl<T, O> RetainedSubtree<T, O> {
     ) where T: Clone, O: Clone {
         let (first, base) = (items.start.commands, target.list.commands.len());
         for cmd in &self.commands[first..items.end.commands] {
-            target.list.push(rebase_draw_cmd_clip(cmd, offsets.clip));
+            target.list.push(rebase_draw_cmd(cmd, offsets));
         }
         for (ordinal, layer) in self.layers.iter().enumerate()
             .filter(|(_, layer)| layer.start >= first && layer.end <= items.end.commands)
@@ -572,7 +577,7 @@ impl<T, O> RetainedSubtree<T, O> {
             target.list.layers.push(RetainedLayer {
                 id: crate::hash_key((layer.transform, ordinal)),
                 start: base + layer.start - first, end: base + layer.end - first,
-                clip: layer.clip.map(|id| offsets.clip.rebase(id)), ..*layer
+                clip: layer.clip.map(|id| offsets.clip.rebase(id)), effect: offsets.effect.rebase(layer.effect), ..*layer
             });
         }
         let hits = items.start.hits..items.end.hits;
@@ -587,11 +592,11 @@ impl<T, O> RetainedSubtree<T, O> {
     }
 }
 
-fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
-    if clip_offset.is_zero() { return cmd.clone(); }
+fn rebase_draw_cmd(cmd: &DrawCmd, offsets: SpliceOffsets) -> DrawCmd {
     let mut copy = cmd.clone();
-    let clip = copy.properties_mut().1;
-    *clip = clip.map(|id| clip_offset.rebase(id));
+    let (_, clip, effect) = copy.properties_mut();
+    *clip = clip.map(|id| offsets.clip.rebase(id));
+    *effect = offsets.effect.rebase(*effect);
     copy
 }
 

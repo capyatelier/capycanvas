@@ -334,6 +334,18 @@ pub struct EffectId(u32);
 
 impl EffectId {
     pub const ROOT: Self = Self(0);
+    const LOCAL: u32 = 1 << 31;
+
+    pub const fn local(index: usize) -> Self { Self(Self::LOCAL | index as u32) }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EffectOffset(u32);
+
+impl EffectOffset {
+    pub const fn rebase(self, id: EffectId) -> EffectId {
+        if id.0 & EffectId::LOCAL == 0 { id } else { EffectId(self.0 + (id.0 & !EffectId::LOCAL)) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -377,6 +389,12 @@ impl EffectTree {
     }
 
     pub fn get(&self, id: EffectId) -> Option<&EffectNode> { self.nodes.get(id.0 as usize) }
+
+    pub fn splice(&mut self, local: &[(EffectId, f32)]) -> EffectOffset {
+        let offset = EffectOffset(self.nodes.len() as u32);
+        for &(parent, opacity) in local { self.push(Some(offset.rebase(parent)), opacity); }
+        offset
+    }
 
     pub fn set_opacity(&mut self, id: EffectId, opacity: f32) {
         if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.opacity = opacity.clamp(0.0, 1.0); }

@@ -771,6 +771,7 @@ impl<C: Component> Components<C> {
         for (key, translation, offsets) in overlays {
             self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone(), &mut self.surface_ranges);
         }
+        self.transitions.borrow_mut().retain_painted(|owner| self.caches.get(owner).is_some_and(|cache| cache.last_visible));
         let before_modal = self.focus.focused();
         if self.focus.sync_modal(modal, &self.mounts) {
             if self.focus.focused().is_none() {

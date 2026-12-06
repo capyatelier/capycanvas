@@ -1329,6 +1329,7 @@ impl WorkspaceHost {
         self.components.mounts().get(key).map_or(0, |m| self.state.layout.parts.a11y_len(m))
     }
     #[cfg(test)] pub(crate) fn submitted_inputs_len(&self) -> usize { self.inputs.submitted_count() }
+    #[cfg(test)] pub(crate) fn surface_transform(&self, target: crate::property_nodes::PropertyTarget) -> ctk_scene::TransformId { self.state.allocator.id_for(target) }
     #[cfg(test)] pub(crate) fn focus_entries(&self) -> &[ctk::FocusEntry] { self.components.focus().entries() }
     #[cfg(test)] pub(crate) fn focused_render_owner(&self) -> Option<ComponentKey> { self.components.focused_render_owner() }
     #[cfg(test)] pub(crate) fn header_revision(&self) -> u64 { self.components.revision(&ComponentKey::Header).unwrap_or(0) }

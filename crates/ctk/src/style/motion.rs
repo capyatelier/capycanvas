@@ -1,11 +1,11 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use ctk_scene::Color;
 
 use crate::anim::Transition;
-use crate::style::{Border, FocusRing, Shadow};
+use crate::style::{Border, FocusRing, Shadow, SurfaceMotion};
 
 pub trait Lerp: Copy {
     fn lerp(self, other: Self, t: f32) -> Self;
@@ -40,6 +40,26 @@ impl Lerp for Shadow {
             color: self.color.lerp(other.color, t),
             offset: [self.offset[0].lerp(other.offset[0], t), self.offset[1].lerp(other.offset[1], t)],
             blur_radius: self.blur_radius.lerp(other.blur_radius, t),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceFrame { pub opacity: f32, pub scale: f32, pub offset: [f32; 2] }
+
+impl SurfaceFrame {
+    pub const SETTLED: Self = Self { opacity: 1.0, scale: 1.0, offset: [0.0, 0.0] };
+
+    pub fn transform(self, pivot: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+        ([0, 1].map(|axis| pivot[axis] * (1.0 - self.scale) + self.offset[axis]), [self.scale; 2])
+    }
+}
+
+impl Lerp for SurfaceFrame {
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            opacity: self.opacity.lerp(other.opacity, t), scale: self.scale.lerp(other.scale, t),
+            offset: [0, 1].map(|axis| self.offset[axis].lerp(other.offset[axis], t)),
         }
     }
 }
@@ -164,6 +184,7 @@ pub(crate) trait TransitionResolver {
         now_ns: u64,
     ) -> Color;
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
+    fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
 }
 
 #[derive(Clone, Debug)]
@@ -172,6 +193,9 @@ pub struct ControlTransitions<O> {
     last_targets: HashMap<u64, (Color, u8)>,
     values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
+    surfaces: StyleTweens<u64, SurfaceFrame>,
+    painted: HashMap<u64, O>,
+    previously_painted: HashSet<u64>,
     key_owners: HashMap<u64, O>,
     active_owners: HashMap<u64, O>,
     current_owner: Option<O>,
@@ -186,6 +210,9 @@ impl<O> Default for ControlTransitions<O> {
             last_targets: HashMap::new(),
             values: HashMap::new(),
             value_targets: HashMap::new(),
+            surfaces: StyleTweens::new(),
+            painted: HashMap::new(),
+            previously_painted: HashSet::new(),
             key_owners: HashMap::new(),
             active_owners: HashMap::new(),
             current_owner: None,
@@ -197,8 +224,8 @@ impl<O> Default for ControlTransitions<O> {
 
 impl<O: Clone> ControlTransitions<O> {
     pub fn new() -> Self { Self::default() }
-    pub fn has_active(&self) -> bool { !self.tweens.is_empty() || !self.values.is_empty() }
-    pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() }
+    pub fn has_active(&self) -> bool { !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty() }
+    pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() + self.surfaces.len() }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
@@ -206,6 +233,7 @@ impl<O: Clone> ControlTransitions<O> {
         if reduced {
             self.tweens.clear();
             self.values.clear();
+            self.surfaces.clear();
             self.active_owners.clear();
         }
     }
@@ -222,11 +250,32 @@ impl<O: Clone> ControlTransitions<O> {
         }
     }
 
-    pub(crate) fn set_current_owner(&mut self, owner: Option<O>) {
+    pub(crate) fn set_current_owner(&mut self, owner: Option<O>) where O: PartialEq {
+        for key in self.previously_painted.drain() {
+            self.surfaces.remove(&key);
+            self.active_owners.remove(&key);
+        }
+        if let Some(owner) = &owner {
+            self.painted.retain(|key, painter| painter != owner || !self.previously_painted.insert(*key));
+        }
         self.current_owner = owner;
     }
 
+    pub(crate) fn retain_painted(&mut self, mut keep: impl FnMut(&O) -> bool) {
+        let surfaces = &mut self.surfaces;
+        self.painted.retain(|key, owner| keep(owner) || { surfaces.remove(key); false });
+    }
+
+    pub fn resolve_surface_for(&mut self, owner: &O, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {
+        if self.painted.insert(key, owner.clone()).is_none() && !self.previously_painted.remove(&key) {
+            self.surfaces.start(key, motion.from, SurfaceFrame::SETTLED, motion.enter, now_ns, self.reduced_motion);
+        }
+        if self.surfaces.contains_key(&key) { self.active_owners.insert(key, owner.clone()); }
+        self.surfaces.sample(&key, SurfaceFrame::SETTLED, now_ns)
+    }
+
     pub fn retain_owners(&mut self, mut keep: impl FnMut(&O) -> bool) {
+        self.retain_painted(&mut keep);
         self.key_owners.retain(|key, owner| {
             if keep(owner) {
                 true
@@ -249,8 +298,8 @@ impl<O: Clone> ControlTransitions<O> {
             bump_owner(owner);
         }
         self.values.retain(|_, motion| motion.state(now_ns).is_some());
-        let active = self.tweens.step(now_ns) | !self.values.is_empty();
-        self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key));
+        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns);
+        self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key));
         active
     }
 
@@ -336,6 +385,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
         this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), initial, target, transition, now_ns)
+    }
+
+    fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return SurfaceFrame::SETTLED };
+        this.resolve_surface_for(&owner, crate::tree::hash_key((&owner, key)), motion, now_ns)
     }
 }
 
@@ -456,10 +511,10 @@ mod tests {
         assert!((Curve::EASE_OUT_QUAD.sample(0.5) - 0.7713).abs() < 1e-3);
         trs.set_reduced_motion(false);
         let spring = Transition::spring(AnimProp::Translation, Curve::critical_spring(15.0));
-        assert_eq!((trs.resolve_value_for(&4, 6, 72.0, Some(spring), 0), trs.resolve_value_for(&4, 6, 0.0, Some(spring), 0)), (72.0, 72.0));
-        let early = trs.resolve_value_for(&4, 6, 0.0, Some(spring), 50_000_000);
+        assert_eq!((trs.resolve_value_for(&4, 6, None, 72.0, Some(spring), 0), trs.resolve_value_for(&4, 6, None, 0.0, Some(spring), 0)), (72.0, 72.0));
+        let early = trs.resolve_value_for(&4, 6, None, 0.0, Some(spring), 50_000_000);
         assert!((early - 72.0 * 1.75 * (-0.75f32).exp()).abs() < 1e-3, "{early}");
-        assert_eq!(trs.resolve_value_for(&4, 6, 72.0, Some(spring), 50_000_000), early);
-        assert!(trs.resolve_value_for(&4, 6, 72.0, Some(spring), 60_000_000) < early, "a retarget keeps the spring's velocity");
+        assert_eq!(trs.resolve_value_for(&4, 6, None, 72.0, Some(spring), 50_000_000), early);
+        assert!(trs.resolve_value_for(&4, 6, None, 72.0, Some(spring), 60_000_000) < early, "a retarget keeps the spring's velocity");
     }
 }

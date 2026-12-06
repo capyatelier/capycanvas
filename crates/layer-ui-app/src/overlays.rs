@@ -15,6 +15,7 @@ use crate::{
     a11y, hit::ComponentKey,
     host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
     panels::{AppIntent, PanelPart, SessionCommand}, popup::{AppPopupKey, MenuSource, active_document_id_str, menu_sections},
+    property_nodes::PropertyTarget,
     retained::CapyPaintCtx,
     scene::CapyComponent,
 };
@@ -57,9 +58,10 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
+    let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(),
         file_drop: file_drop.as_deref(), placement: base_notice,
-        bar, presentation, has_more, open_menu };
+        bar, presentation, has_more, open_menu, notice_transform };
     let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
@@ -154,7 +156,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar));
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
-    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, page, progress };
+    let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
+    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, page, progress, transforms: &transforms };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     out.end_overlay(overlay);

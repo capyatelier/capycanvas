@@ -5834,6 +5834,7 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     let mut h = A11yHarness::windows();
     h.host.set_accessibility_active(false);
     h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
+    h.time_ns += layer_ui_kit::CAPY_METRICS.motion.emphasized.as_nanos() as u64;
     let state = h.host.ime_state();
     assert!(state.enabled && !state.cursor_rect.is_empty());
     let t = h.tick();
@@ -11072,6 +11073,135 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
     assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
     assert!(matches!(escaped.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
+}
+
+fn surface_motion(host: &WorkspaceHost, built: &crate::BuiltScene, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {
+    let (scene, surface) = (&built.scene, host.surface_transform(target.clone()));
+    let under = |mut id: TransformId| loop {
+        if id == surface { break true; }
+        match scene.transforms.get(id).and_then(|node| node.parent) { Some(parent) => id = parent, None => break false }
+    };
+    scene.display_list.commands.iter().find(|cmd| under(cmd.transform())).map(|cmd| {
+        (scene.effects.effective_opacity(cmd.effect()), scene.transforms.world_scale(surface)[0], scene.transforms.world_offset(surface))
+    })
+}
+
+fn surface_motion_at(host: &mut WorkspaceHost, t: u64, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+    surface_motion(host, &built, target)
+}
+
+#[test]
+fn dialogs_fade_and_scale_in_with_live_input_then_settle_and_open_instantly_under_reduced_motion() {
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui_kit::components::header::ids::{PROGRESS_CANCEL_NODE_ID, PROGRESS_DIALOG_NODE_ID};
+    let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let idle = snap_from(&mut session, None, 1);
+    let mut saving = (*idle).clone();
+    saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
+    let saving = Arc::new(saving);
+    let show = |host: &mut WorkspaceHost, snap: &Arc<UiSnapshot>, t: u64| {
+        host.update_snapshot(snap.clone(), t);
+        host.build_scene(viewport, 1.0, Some(true), t)
+    };
+    show(&mut host, &idle, 0);
+    let dialog = PropertyTarget::Surface(PROGRESS_DIALOG_NODE_ID);
+    let opened = show(&mut host, &saving, 10 * ms);
+    assert!(opened.animating);
+    assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
+    let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
+    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, 10 * ms + 1);
+    assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
+    let emphasized = motion.emphasized.as_nanos() as u64;
+    let (opacity, scale, _) = surface_motion_at(&mut host, 10 * ms + emphasized / 2, &dialog).unwrap();
+    assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.enter_scale && scale < 1.0, "{opacity} {scale}");
+    assert_eq!(surface_motion_at(&mut host, 10 * ms + emphasized, &dialog), None);
+    let closed = show(&mut host, &idle, 20 * ms);
+    assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
+    assert_eq!(surface_motion(&host, &closed, &dialog), None);
+    host.set_reduced_motion(true);
+    let reduced = show(&mut host, &saving, 30 * ms);
+    assert_eq!(surface_motion(&host, &reduced, &dialog), None);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == PROGRESS_DIALOG_NODE_ID));
+}
+
+#[test]
+fn dialog_pages_fade_in_on_switch_without_replaying_the_dialog_entrance_and_switch_instantly_under_reduced_motion() {
+    use crate::dialogs::DialogItem as D;
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui_kit::components::form::FormTarget as T;
+    use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;
+    let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let opening = host.build_scene(viewport, 1.0, Some(true), 0);
+    let (dialog, page) = (PropertyTarget::Surface(PAGE_DIALOG_NODE_ID), PropertyTarget::DialogPage);
+    assert!(surface_motion(&host, &opening, &dialog).is_some());
+    assert_eq!(surface_motion(&host, &opening, &page), None, "the first page enters with its dialog");
+    let opened = motion.emphasized.as_nanos() as u64;
+    host.build_scene(viewport, 1.0, Some(true), opened);
+    let standard = motion.standard.as_nanos() as u64;
+    let mut switch_page = |host: &mut WorkspaceHost, t: u64| {
+        let view = session.preferences().unwrap();
+        let next = view.pages.iter().position(|p| p.id != view.page).unwrap();
+        let at = node_center(host, dialog_node(D::Pages, T::Option(next)));
+        let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, t);
+        publish_dialog(host, &mut session, pressed, &mut snap, t + 1);
+        host.build_scene(viewport, 1.0, Some(true), t + 1)
+    };
+    let switched = switch_page(&mut host, opened + ms);
+    assert_eq!(surface_motion(&host, &switched, &page), Some((0.0, 1.0, [0.0, 0.0])));
+    assert_eq!(surface_motion(&host, &switched, &dialog), None);
+    let (opacity, ..) = surface_motion_at(&mut host, opened + ms + 1 + standard / 2, &page).unwrap();
+    assert!(opacity > 0.5 && opacity < 1.0, "{opacity}");
+    assert_eq!(surface_motion_at(&mut host, opened + ms + 1 + standard, &page), None);
+    host.set_reduced_motion(true);
+    let reduced = switch_page(&mut host, opened + 10 * ms);
+    assert_eq!(surface_motion(&host, &reduced, &page), None);
+}
+
+#[test]
+fn canvas_notices_fade_and_rise_in_with_live_actions_then_settle_and_show_instantly_under_reduced_motion() {
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui::{Notice, NoticeAction, NoticeActionId};
+    use layer_ui_kit::components::header::ids::CANVAS_NOTICE_NODE_ID;
+    let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let idle = snap_from(&mut session, None, 1);
+    host.update_snapshot(idle.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let show = |host: &mut WorkspaceHost, id: u64, t: u64| {
+        let mut next = (*idle).clone();
+        let undo = NoticeAction { id: NoticeActionId::Undo, label: "Undo".into(), enabled: true, accent: true, reason: None };
+        Arc::make_mut(&mut next.host).notice = Some(Notice { id, name: "Saved".into(), text: "Saved copy".into(), actions: vec![undo] });
+        host.update_snapshot(Arc::new(next), t);
+        host.build_scene(viewport, 1.0, Some(true), t)
+    };
+    let notice = PropertyTarget::Surface(CANVAS_NOTICE_NODE_ID);
+    let shown = show(&mut host, 1, 10 * ms);
+    assert!(shown.animating);
+    assert_eq!(surface_motion(&host, &shown, &notice), Some((0.0, 1.0, [0.0, motion.enter_offset])));
+    let action = crate::overlays::OverlayPart::NoticeAction { notice_id: 1, action_id: NoticeActionId::Undo, enabled: true }.node().unwrap();
+    let at = node_center(&mut host, action);
+    host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 10 * ms + 1);
+    let clicked = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 10 * ms + 2);
+    assert!(clicked.ui_actions().any(|a| matches!(a, UiAction::Notice { id: 1, action: Some(NoticeActionId::Undo), .. })), "input never waits for the entrance");
+    let standard = motion.standard.as_nanos() as u64;
+    let (opacity, _, [_, offset]) = surface_motion_at(&mut host, 10 * ms + standard / 2, &notice).unwrap();
+    assert!(opacity > 0.5 && opacity < 1.0 && offset > 0.0 && offset < motion.enter_offset, "{opacity} {offset}");
+    assert_eq!(surface_motion_at(&mut host, 10 * ms + standard, &notice), None);
+    host.set_reduced_motion(true);
+    let reduced = show(&mut host, 2, 20 * ms);
+    assert_eq!(surface_motion(&host, &reduced, &notice), None);
 }
 
 fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {

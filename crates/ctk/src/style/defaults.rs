@@ -424,7 +424,7 @@ impl DialogCatalog for DefaultTheme {
             c.control_fill
         };
         DialogStyle {
-            scrim: if class == DefaultDialogClass::Search { Color::TRANSPARENT } else { c.scrim },
+            motion: t.motion, scrim: if class == DefaultDialogClass::Search { Color::TRANSPARENT } else { c.scrim },
             surface_fill: c.surface, surface_border: b_std, radius: 16.0, shape: ShapeKind::Squircle, shadows: [BoxShadow::NONE; 3], highlight: Color::TRANSPARENT,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },
             body_color: c.secondary_text, body: Self::regular_sized(12.5, 16.0),
