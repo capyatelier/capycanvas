@@ -429,6 +429,8 @@ fn menu_action(snap: &UiSnapshot, route: &layer_ui::PhoneMenuRoute, part: PhoneM
         }
         PhoneMenuPart::Close(position) => Some(row(position)?.close.as_ref()?.action.clone()),
         PhoneMenuPart::Switcher => Some(view.switcher.as_ref()?.action.clone()),
+        PhoneMenuPart::SwitcherChoice(index) => view.switcher.as_ref()?.choices.get(index)?.action.clone(),
+        PhoneMenuPart::SwitcherOptions => view.switcher.as_ref()?.options.action.clone(),
         PhoneMenuPart::Page | PhoneMenuPart::Outside => None,
     }
 }

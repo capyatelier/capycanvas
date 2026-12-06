@@ -8,7 +8,7 @@ use ctk::{ChoiceIndicator, DialogScroll, DialogScrollArea, InlineMenu, LocalHit,
 use ctk_scene::IconId;
 use layer_ui::{DrawerPlacement, PhoneLayout, PhoneMenuGeometry, PhoneMenuHit, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
 use crate::components::controls::paint_separator;
-use crate::components::surface::{DrawerSurfaceGeometry, drawer_surface_clipped};
+use crate::components::surface::{DrawerSurfaceGeometry, drawer_surface_clipped, header_pill};
 use crate::{CapyMenu, CapySeparator, bounds_to_rect};
 
 pub const PHONE_MENU_NODE_ID: NodeId = NodeId(80_650);
@@ -17,7 +17,7 @@ const BACK_ICON: &str = "go-previous-symbolic";
 const CLOSE_ICON: &str = "window-close-symbolic";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PhoneMenuPart { Strip(usize), Back, Row([usize; 2]), Close([usize; 2]), Switcher, Page, Outside }
+pub enum PhoneMenuPart { Strip(usize), Back, Row([usize; 2]), Close([usize; 2]), Switcher, SwitcherChoice(usize), SwitcherOptions, Page, Outside }
 
 impl PhoneMenuPart {
     pub fn key(&self) -> u64 { hash_key(("phone-menu", *self)) }
@@ -29,10 +29,46 @@ impl PhoneMenuPart {
             Self::Row(p) => PhoneMenuHit::Row(position(p)),
             Self::Close(p) => PhoneMenuHit::Close(position(p)),
             Self::Switcher => PhoneMenuHit::Switcher,
+            Self::SwitcherChoice(index) => PhoneMenuHit::SwitcherChoice(index as u32),
+            Self::SwitcherOptions => PhoneMenuHit::SwitcherOptions,
             Self::Page | Self::Outside => return None,
         })
     }
     pub fn node(&self) -> NodeId { ctk::a11y::keyed_node(PHONE_MENU_PART_BASE, self.key()) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, controls: &mut ChromeMount<O, PhoneMenuPart>, owner: O, children: &mut Vec<NodeId>,
+    switcher: &layer_ui::PhoneMenuSwitcher, row: Rect, glass: GlassState, live: bool,
+) {
+    let m = &theme.metrics;
+    let state = if live {
+        controls.button(PhoneMenuPart::Switcher, true).bind(out, owner, row, ButtonParent::Children(children), || {
+            let mut node = Node::new(Role::MenuItem);
+            node.set_label(switcher.label.as_str());
+            node.set_bounds(ak_rect(row));
+            node
+        })
+    } else { Interaction::NONE };
+    let style = ctk::MenuCatalog::menu_style(theme, CapyMenu::Context, out.tone, state);
+    let arrow = Rect::new(row.max_x() - style.item_pad_x - style.icon_size, row.y + (row.height - style.icon_size) * 0.5, style.icon_size, style.icon_size);
+    out.declare(arrow).icon(style.submenu_icon, style.submenu_color, None).finish();
+    let choices: Vec<_> = switcher.choices.iter().enumerate().map(|(index, choice)| layer_ui::WorkspaceChoice { id: index.to_string(), name: choice.label.clone() }).collect();
+    let width = header_workspace_switcher_width(choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)), true, m).min(row.width);
+    let height = (m.control_height + 2. * m.spacing.pad_compact).min(row.height);
+    let well = Rect::new(row.x + (row.width - width) * 0.5, row.y + (row.height - height) * 0.5, width, height);
+    header_pill(out, theme, CapySurface::HeaderWorkspaces, well, Radii::uniform(height * 0.5), glass);
+    let active_idx = switcher.choices.iter().position(|choice| choice.selected == Some(true));
+    let spec = WorkspaceSwitcherSpec { rect: well, compact: false, choices: &choices, active_idx, ready: true, fallback_title: &switcher.label, has_options: true };
+    paint_workspace_switcher(out, theme, &spec, |out, target, rect| {
+        let (part, node) = match target {
+            WorkspaceSwitcherTarget::Choice(index) => (PhoneMenuPart::SwitcherChoice(index), ctk::a11y::toggle_button(format!("phone-menu-switch-{index}"), choices[index].name.as_str(), rect, active_idx == Some(index), true)),
+            _ => (PhoneMenuPart::SwitcherOptions, ctk::a11y::labeled_button("phone-menu-switcher-options", switcher.options.label.as_str(), rect)),
+        };
+        if !live { return Interaction::NONE; }
+        controls.button(part, true).bind(out, owner, rect, ButtonParent::Children(children), || node)
+    });
 }
 
 pub fn phone_menu_parts(view: &PhoneMenuView, route: &PhoneMenuRoute) -> Vec<PhoneMenuPart> {
@@ -142,8 +178,9 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         }
         paint_separator(out, theme, origin(geometry.separator), CapySeparator::Divider);
         let Some(current) = page(content.view, content.route) else { return };
-        let (sections, parts) = page_rows(content.view, current);
-        let menu = InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style);
+        let (sections, mut parts) = page_rows(content.view, current);
+        let mut menu = InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style);
+        let switcher_row = parts.iter().position(|part| *part == PhoneMenuPart::Switcher).map(|index| { parts.remove(index); menu.rows.remove(index) });
         let swiping = content.reveal > 0.;
         let parent = content.parent.and_then(|route| page(content.view, route)).filter(|_| swiping).map(|parent| {
             let (sections, _) = page_rows(content.view, parent);
@@ -154,7 +191,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
             |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Context, &style, [0., 0.], |_| Interaction::NONE) },
             |out, offset| content.scroll.paint(out, theme, area, page_hit, |out, _| {
-                let mut states = vec![Interaction::NONE; menu.rows.len()];
+                let mut states = vec![Interaction::NONE; menu.rows.iter().map(|row| row.index + 1).max().unwrap_or(0)];
                 for (row, &part) in menu.rows.iter().zip(&parts) {
                     if row.heading || swiping { continue; }
                     let close = match part {
@@ -183,6 +220,9 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                     }
                 }
                 menu.paint(out, theme, CapyMenu::Context, &style, offset, |index| states[index]);
+                if let (Some(switcher), Some(row)) = (&content.view.switcher, &switcher_row) {
+                    paint_menu_switcher(out, theme, &mut controls, owner, &mut children, switcher, row.rect.translate(offset[0], offset[1]), glass, !swiping);
+                }
             }));
     });
     });

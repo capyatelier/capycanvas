@@ -290,6 +290,10 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
     for viewport in PHONES {
         let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
+        let switcher = ["sketch", "paint"].map(|id| layer_ui::WorkspaceChoice { id: id.into(), name: id.into() }).to_vec();
+        phone.session.configure_workspace_manager(layer_ui::ManagedWorkspace { id: "sketch".into(), name: "sketch".into(),
+            baseline: phone.session.state().workspace.layout.clone(), choices: vec![], switcher }).unwrap();
+        phone.publish();
         let layout = phone.layout();
         let actions = phone.tap(center(layout.capy));
         phone.apply(actions);
@@ -298,6 +302,14 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
         let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
             .find_map(|(position, row)| row.target.clone().filter(|route| route.page == Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File))).map(|route| (position, route)))
             .expect("the main page lists File");
+        let switcher = view.switcher.as_ref().expect("the main page carries the workspace switcher");
+        let other = switcher.choices.iter().position(|choice| choice.selected != Some(true)).unwrap();
+        let [choice, options, row] = [M::SwitcherChoice(other), M::SwitcherOptions, M::Switcher].map(|part| menu_rect(&phone, part).expect("the switcher sits inline"));
+        assert!((menu_rect(&phone, M::Row([0, 0])).unwrap().y - row.max_y()).abs() < 1., "{viewport:?}: the switcher row keeps its own slot right above the drawing row");
+        let inside = |r: ctk_scene::Rect| r.x >= row.x && r.max_x() <= row.max_x() && r.y >= row.y && r.max_y() <= row.max_y();
+        assert!(inside(choice) && inside(options) && options.max_x() < row.max_x() - row.width * 0.1, "{viewport:?}: the switcher sits inside its row, clear of the chevron");
+        assert_eq!(phone.tap([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]), [switcher.choices[other].action.clone().unwrap()]);
+        assert_eq!(phone.tap([options.x + options.width * 0.5, options.y + options.height * 0.5]), [switcher.options.action.clone().unwrap()]);
         let menu = menu_rect(&phone, M::Page).expect("the menu is presented");
         let strip = menu_rect(&phone, M::Strip(0)).unwrap();
         assert!(menu.max_y() <= layout.capy.y && (strip.y - menu.y) > menu.height * 0.5, "{viewport:?}: the strip sits beside the Capy bar: {strip:?} in {menu:?}");
