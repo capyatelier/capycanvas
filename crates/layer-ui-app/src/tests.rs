@@ -11754,6 +11754,8 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     let tree = host.build_accessibility_tree();
     let named = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).and_then(|(_, node)| node.label());
     assert_eq!(named, Some(&*session.export_dialog().unwrap().view.copy.title), "a subpage keeps the dialog's name");
+    let close = dialog_node(D::Header(DialogHeaderAction::Close), T::Activate);
+    assert!(tree.nodes.iter().any(|(node, n)| *node == close && n.bounds().is_some()), "a subpage keeps GTK's close button");
 
     let at = node_center(&mut host, dialog_node(D::ExportFit, T::Option(1)));
     let fit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);

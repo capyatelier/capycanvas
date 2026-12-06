@@ -634,7 +634,7 @@ impl<'a> OpenDialog<'a> {
             }
         };
         let mut header = intent.header(self.subpage(single_pane));
-        if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
+        if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = Some(DialogHeaderAction::Close); }
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
