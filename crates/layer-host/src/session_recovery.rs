@@ -4,7 +4,7 @@ use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_st
     import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
 use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest,
     SessionReadError, SessionRecovery, SessionRestore, SessionStamp};
-use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::{Duration, UNIX_EPOCH}};
 
 const SET_ASIDE: &str = "preserved-";
 
@@ -75,7 +75,7 @@ pub trait SessionStorage {
 
 pub type Claim<O> = Arc<dyn Fn(&Path) -> Result<Option<O>, String> + Send + Sync>;
 
-struct NativeRoot { packed: PathBuf, layout: SessionLayout }
+struct NativeRoot { packed: PathBuf, registry: PathBuf, layout: SessionLayout }
 
 impl NativeRoot {
     fn gate(&self) -> Result<OwnerLock, String> {
@@ -90,38 +90,79 @@ impl NativeRoot {
     }
 }
 
-struct NativeWindow<O> { root: Arc<NativeRoot>, key: String, manifest: PathBuf, stores: PathBuf, unflushed: AtomicBool, _owner: O }
+static UNCONFIRMED: std::sync::Mutex<BTreeMap<(PathBuf, String), BTreeSet<String>>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn unconfirmed_lists() -> std::sync::MutexGuard<'static, BTreeMap<(PathBuf, String), BTreeSet<String>>> {
+    UNCONFIRMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn confirm_list(registry: &Path, key: &str, unconfirmed: Option<BTreeSet<String>>) {
+    let mut lists = unconfirmed_lists();
+    let list = (registry.to_path_buf(), key.to_owned());
+    match unconfirmed {
+        Some(named) => lists.entry(list).or_default().extend(named),
+        None => { lists.remove(&list); }
+    }
+}
+
+fn named(manifest: Option<&SessionManifest>) -> BTreeSet<String> {
+    manifest.into_iter().flat_map(|manifest| manifest.drawings.iter().map(|drawing| drawing.key.clone())).collect()
+}
+
+struct NativeWindow<O> { root: Arc<NativeRoot>, key: String, manifest: PathBuf, stores: PathBuf, _owner: O }
+
+struct Deletion { _gate: Option<OwnerLock>, roots: BTreeSet<String> }
+
+impl Deletion {
+    fn allows(&self, drawing: &str) -> Result<(), String> {
+        if self.roots.contains(drawing) { Err("A saved drawing list still names this drawing".into()) } else { Ok(()) }
+    }
+}
 
 impl<O> NativeWindow<O> {
-    fn roots(&self) -> Result<(Option<OwnerLock>, BTreeSet<String>), String> {
-        if self.unflushed.load(Ordering::Acquire) { return Err("The window's saved list is not flushed yet, so its drawings are kept".into()); }
+    fn admit_deletion(&self) -> Result<Deletion, String> {
+        let NativeRoot { packed, registry, layout } = &*self.root;
         let gate = self.root.shared_gate()?;
         let unknown = |path: &Path, cause: &str| format!("Drawings that {} may name are kept: {cause}", path.display());
+        let unconfirmed = unconfirmed_lists();
+        let mut roots = unconfirmed.iter()
+            .filter(|((root, key), _)| root == registry && (!layout.per_window || key == &self.key))
+            .flat_map(|(_, named)| named.iter().cloned()).collect::<BTreeSet<_>>();
         let mut lists = Vec::new();
-        for entry in std::fs::read_dir(&self.stores).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let (path, name) = (entry.path(), entry.file_name());
-            let label = name.to_string_lossy();
-            if label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
-            if self.root.layout.per_window || Path::new(&name).extension() != Some(OsStr::new("json")) { continue; }
-            if !entry.file_type().map_err(|error| unknown(&path, &error.to_string()))?.is_file() { return Err(unknown(&path, "the list is not a file")); }
-            lists.push(path);
+        let folders = if layout.per_window { vec![self.stores.as_path()] } else { packed.parent().into_iter().chain([packed.as_path()]).collect() };
+        for folder in folders {
+            for entry in std::fs::read_dir(folder).map_err(|error| unknown(folder, &error.to_string()))? {
+                let entry = entry.map_err(|error| unknown(folder, &error.to_string()))?;
+                let (path, name) = (entry.path(), entry.file_name());
+                let label = name.to_string_lossy();
+                if folder == packed.as_path() && label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
+                if layout.per_window || Path::new(&name).extension() != Some(OsStr::new("json")) || label.starts_with(SET_ASIDE) { continue; }
+                if !entry.file_type().map_err(|error| unknown(&path, &error.to_string()))?.is_file() { return Err(unknown(&path, "the list is not a file")); }
+                lists.push(path);
+            }
         }
-        if self.root.layout.per_window && listed_file(&self.manifest).map_err(|error| unknown(&self.manifest, &error))? { lists.push(self.manifest.clone()); }
-        let mut roots = BTreeSet::new();
+        if layout.per_window {
+            for entry in std::fs::read_dir(&self.stores).map_err(|error| unknown(&self.stores, &error.to_string()))? {
+                let path = entry.map_err(|error| unknown(&self.stores, &error.to_string()))?.path();
+                let label = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                if label.starts_with(SET_ASIDE) && !label.ends_with(".lock") { return Err(unknown(&path, "the list was set aside")); }
+            }
+            if listed_file(&self.manifest).map_err(|error| unknown(&self.manifest, &error))? { lists.push(self.manifest.clone()); }
+        }
         for list in lists {
             let saved = SessionManifest::read(&list).map_err(|error| unknown(&list, &error.to_string()))?;
             roots.extend(saved.into_iter().flat_map(|saved| saved.drawings).map(|drawing| drawing.key));
         }
-        Ok((gate, roots))
+        drop(unconfirmed);
+        Ok(Deletion { _gate: gate, roots })
     }
 }
 
 impl<O: Send + Sync> WindowLease for NativeWindow<O> {
     fn admit_retirement(&self, drawing: &str) -> Result<Box<dyn Send>, String> {
-        let (gate, roots) = self.roots()?;
-        if roots.contains(drawing) { return Err("A saved drawing list still names this drawing".into()); }
-        Ok(Box::new(gate))
+        let deletion = self.admit_deletion()?;
+        deletion.allows(drawing)?;
+        Ok(Box::new(deletion._gate))
     }
 }
 
@@ -141,7 +182,8 @@ impl<O> NativeSessionStorage<O> {
     pub fn with_claim(sessions: &Path, layout: SessionLayout, claim: Claim<O>) -> Result<Self, String> {
         let (packed, skipped) = import_session_directories_waiting(sessions, layout.manifest, layout.lock, |path| claim(path))?;
         create_directory(&packed)?;
-        Ok(Self { root: Arc::new(NativeRoot { packed, layout }), claim, skipped })
+        let registry = std::fs::canonicalize(&packed).map_err(|error| error.to_string())?;
+        Ok(Self { root: Arc::new(NativeRoot { packed, registry, layout }), claim, skipped })
     }
 
     pub fn packed(&self) -> &Path { &self.root.packed }
@@ -156,15 +198,31 @@ impl<O> NativeSessionStorage<O> {
     }
 
     fn lease(&self, key: &str, owner: O) -> NativeLease<O> {
-        let NativeRoot { packed, layout } = &*self.root;
+        let NativeRoot { packed, layout, .. } = &*self.root;
         NativeLease(Arc::new(NativeWindow {
-            root: self.root.clone(), key: key.to_owned(), manifest: layout.manifest_path(packed, key), stores: layout.stores_path(packed, key), unflushed: AtomicBool::new(false), _owner: owner,
+            root: self.root.clone(), key: key.to_owned(), manifest: layout.manifest_path(packed, key), stores: layout.stores_path(packed, key), _owner: owner,
         }))
     }
 
     fn quarantine(&self, window: &NativeWindow<O>, keep: &BTreeSet<String>) -> Result<PathBuf, String> {
         if !self.root.layout.per_window { return set_aside_listed(&window.manifest); }
         set_aside_window(&window.stores, &window.manifest, self.root.packed.parent().ok_or("Saved sessions have no folder")?, keep)
+    }
+
+    fn publish_with(&self, lease: &NativeLease<O>, manifest: &SessionManifest, replace: impl FnOnce(&SessionManifest, &Path) -> Result<(), AtomicReplaceError>) -> Result<(), AtomicReplaceError> {
+        let window = self.owns(lease)?;
+        let _gate = self.root.shared_gate()?;
+        let previous = if listed_file(&window.manifest)? { SessionManifest::read(&window.manifest) } else { Ok(None) };
+        if let Err(SessionReadError::Invalid(error)) = &previous {
+            confirm_list(&self.root.registry, &window.key, Some(named(Some(manifest))));
+            let kept = self.quarantine(window, &named(Some(manifest)))?;
+            return Err(format!("{error}\nThe saved drawing list was set aside at {}", kept.display()).into());
+        }
+        let unconfirmed = named(previous.as_ref().ok().and_then(Option::as_ref)).into_iter().chain(named(Some(manifest))).collect();
+        confirm_list(&self.root.registry, &window.key, Some(unconfirmed));
+        let published = replace(manifest, &window.manifest);
+        if published.is_ok() { confirm_list(&self.root.registry, &window.key, None); }
+        published
     }
 
     fn store(&self, lease: &NativeLease<O>, drawing: &str) -> Result<PathBuf, String> {
@@ -178,7 +236,14 @@ fn set_aside_window(window: &Path, list: &Path, outside: &Path, keep: &BTreeSet<
     create_directory(&folder)?;
     for entry in std::fs::read_dir(window).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() || entry.file_name().to_str().is_some_and(|name| keep.contains(name)) { continue; }
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        if entry.file_name().to_str().is_some_and(|name| keep.contains(name)) {
+            match std::fs::remove_file(entry.path().join(".retiring")) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+                _ => sync_directory(&entry.path())?,
+            }
+            continue;
+        }
         std::fs::rename(entry.path(), folder.join(entry.file_name())).map_err(|e| e.to_string())?;
     }
     let kept = folder.join(format!("{SET_ASIDE}{}", list.file_name().and_then(OsStr::to_str).ok_or("A saved window list has no name")?));
@@ -208,7 +273,7 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 
     fn windows(&self, scan: &NativeScan) -> Result<Vec<String>, String> {
         self.scanned(scan)?;
-        let NativeRoot { packed, layout } = &*self.root;
+        let NativeRoot { packed, layout, .. } = &*self.root;
         let mut windows = Vec::new();
         for entry in std::fs::read_dir(packed).map_err(|e| e.to_string())? {
             let Some(key) = layout.window_key(&entry.map_err(|e| e.to_string())?) else { continue };
@@ -229,7 +294,7 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 
     fn create(&self, key: &str) -> Result<Self::Lease, String> {
         check_window_name(key)?;
-        let NativeRoot { packed, layout } = &*self.root;
+        let NativeRoot { packed, layout, .. } = &*self.root;
         if layout.per_window { create_directory(&layout.stores_path(packed, key))?; }
         let owner = (self.claim)(&layout.lock_path(packed, key))?.ok_or("Session storage is already open")?;
         Ok(self.lease(key, owner))
@@ -254,19 +319,7 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
     }
 
     fn publish(&self, lease: &Self::Lease, manifest: &SessionManifest) -> Result<(), AtomicReplaceError> {
-        let window = self.owns(lease)?;
-        let _gate = self.root.shared_gate()?;
-        if listed_file(&window.manifest)? && let Err(SessionReadError::Invalid(error)) = SessionManifest::read(&window.manifest) {
-            let kept = self.quarantine(window, &manifest.drawings.iter().map(|drawing| drawing.key.clone()).collect())?;
-            return Err(format!("{error}\nThe saved drawing list was set aside at {}", kept.display()).into());
-        }
-        let published = manifest.publish_checked(&window.manifest);
-        match &published {
-            Ok(()) => window.unflushed.store(false, Ordering::Release),
-            Err(failure) if failure.published => window.unflushed.store(true, Ordering::Release),
-            Err(_) => {}
-        }
-        published
+        self.publish_with(lease, manifest, |manifest, path| manifest.publish_checked(path))
     }
 
     fn stores(&self, lease: &Self::Lease) -> Result<SessionStores, String> {
@@ -276,8 +329,8 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
 
     fn collect(&self, lease: &Self::Lease, live: &BTreeSet<String>, cancel: &AtomicBool) -> Result<usize, String> {
         let window = self.owns(lease)?;
-        let (_gate, mut roots) = window.roots()?;
-        roots.extend(live.iter().cloned());
+        let deletion = window.admit_deletion()?;
+        let roots = deletion.roots.iter().chain(live).cloned().collect();
         Ok(pollster::block_on(collect_unreferenced_stores(&window.stores, &roots, cancel)))
     }
 
@@ -417,7 +470,7 @@ impl<S: SessionStorage> RecoveryWindow<S> {
     pub fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> {
         let drawing = self.recovery.arm(ticket)?;
         let binding = Self::binding(ticket);
-        self.stores.adopt(binding, &drawing.key)?;
+        self.stores.adopt_listed(binding, &drawing.key)?;
         match self.stores.restore(binding, ProjectLimits::for_import())?.wait_on_worker()? {
             StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Restored { drawing, restore, recovered: self.unclean || recovered_previous }),
             StoreResult::Restored { session: None, .. } => Err("Saved drawing has no complete checkpoint".into()),
@@ -454,8 +507,13 @@ impl<S: SessionStorage> RecoveryWindow<S> {
 
     pub fn checkpoint(&mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Result<(), String> {
         let mut captured = BTreeSet::new();
-        if captures.iter().any(|capture| !live.iter().any(|drawing| drawing.key == capture.drawing.key) || !captured.insert(capture.drawing.key.as_str())) {
+        if captures.iter().any(|capture| !live.contains(&capture.drawing) || !captured.insert(capture.drawing.key.as_str())) {
             return Err("Each capture must be of a different live drawing".into());
+        }
+        let bound = self.stores.bindings();
+        let store_of = |drawing: &SessionDrawing| bound.iter().find(|(id, store)| *id == drawing.id && store.key() == drawing.key).map(|(_, store)| store);
+        if live.iter().any(|drawing| store_of(drawing).is_none()) {
+            return Err("A drawing is saved only into the store this window gave it".into());
         }
         if !self.durable || live.iter().any(|drawing| !self.member(&drawing.key)) {
             let mut staged = self.recovery.clone();
@@ -465,9 +523,9 @@ impl<S: SessionStorage> RecoveryWindow<S> {
         let mut saved = BTreeSet::new();
         for Capture { drawing, capture, stamp, prepare } in captures {
             if !self.member(&drawing.key) { return Err("A drawing is captured only after its window lists it".into()); }
-            let binding = self.stores.adopt(drawing.id, &drawing.key)?;
+            let binding = store_of(&drawing).ok_or("A drawing is saved only into the store this window gave it")?;
             let current = self.stores.is_current(drawing.id, &stamp)
-                || matches!(self.stores.checkpoint_bound(&binding, capture, stamp, true, prepare)?.wait_on_worker()?, StoreResult::Checkpoint(_));
+                || matches!(self.stores.checkpoint_bound(binding, capture, stamp, true, prepare)?.wait_on_worker()?, StoreResult::Checkpoint(_));
             if current { saved.insert(drawing.key); }
         }
         if clean_exit && live.iter().any(|drawing| !saved.contains(&drawing.key)) {
@@ -488,6 +546,9 @@ impl<S: SessionStorage> RecoveryWindow<S> {
     }
 
     fn remove(&mut self, candidate: SessionRecovery, key: &str) -> Result<(), String> {
+        if !matches!(self.stores.withdraw_retirement(key)?.wait_on_worker()?, StoreResult::RetirementWithdrawn) {
+            return Err("The drawing's copy is still being written; close it again".into());
+        }
         if self.accept(candidate)? {
             self.retire(key);
             self.collect();

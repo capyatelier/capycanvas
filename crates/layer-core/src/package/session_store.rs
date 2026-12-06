@@ -743,18 +743,26 @@ impl SessionStore {
         resources.verify_pending().await?;Ok(session)
     }
 
-    pub fn guard_retirement(&mut self,guard:RetirementGuard) {self.retirement=Some(guard);}
+    pub fn guard_retirement(&mut self,guard:RetirementGuard)->Result<(),String> {
+        if self.retirement.is_some() {return Err("This drawing store already answers to its window".into());}
+        self.retirement=Some(guard);Ok(())
+    }
+    fn admit_retirement(&self)->Result<Option<Box<dyn Send>>,String> {self.retirement.as_ref().map(|guard|guard()).transpose()}
     pub async fn retire(&mut self)->Result<(),String> {
-        let _admitted=self.retirement.as_ref().map(|guard|guard()).transpose()?;
+        let _admitted=self.admit_retirement()?;
         self.validate_layout().await?;
         if !io::marker(&*self._owner.io,".retired").await? {io::create(&*self._owner.io,".retired",b"",&AtomicBool::new(false)).await?;}
         for name in [".retiring","head.0","head.1","head.json"] {super::storage_budget::remove(&*self._owner.io,name).await?;}
         self.head=None;self.loaded=None;self.programs.clear();self.compaction=None;self.compaction_fallback=None;self.compaction_refusal=None;self.collect_garbage().await
     }
     pub async fn prepare_retirement(&mut self)->Result<(),String> {
+        let _admitted=self.admit_retirement()?;
         if io::marker(&*self._owner.io,".retired").await? {return Err("This drawing's session copy was retired".into());}
         if !io::marker(&*self._owner.io,".retiring").await? {io::create(&*self._owner.io,".retiring",b"retiring\n",&AtomicBool::new(false)).await?;}
         Ok(())
+    }
+    pub async fn withdraw_retirement(&mut self)->Result<(),String> {
+        super::storage_budget::remove(&*self._owner.io,".retiring").await
     }
     pub async fn collect_garbage(&mut self) -> Result<(), String> {
         self.validate_layout().await?;

@@ -13,7 +13,7 @@ pub type StoreExecutor=Arc<dyn Fn(StoreWork)+Send+Sync>;
 #[cfg(target_arch="wasm32")]
 pub type StoreExecutor=Arc<dyn Fn(StoreWork)>;
 
-pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool},RetirementPrepared,Retired,Superseded}
+pub enum StoreResult {PackageCopy {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,progress:bool},Checkpoint(PortableId),Imported(Result<PortableId,layer_core::package::session_store::ImportFailure>),Durable(usize),StorageReady(bool),Restored {session:Option<Box<layer_ui::SessionRestore>>,recovered_previous:bool},RetirementPrepared,RetirementWithdrawn,Retired,Superseded}
 #[derive(Default)]
 struct ReplyState {result:Option<Result<StoreResult,String>>,waker:Option<Waker>,completion:Option<StoreCompletion>}
 #[derive(Clone,Default)]
@@ -45,7 +45,7 @@ impl std::future::Future for StoreReply {
     }
 }
 pub type CapturePreparation=Box<dyn FnOnce(&mut SessionCapture)->Result<(),String>+Send>;
-enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,Retire}
+enum Work {Package {inventory:Arc<RetainedTiles>,copy:Option<layer_core::package::session_store::PackageCopy>,priority:CopyPriority},Checkpoint {capture:Box<SessionCapture>,stamp:SessionStamp,forced:bool,prepare:Option<CapturePreparation>},Pressure(Vec<RetainedTiles>),Import {expected:Option<PortableId>,metadata:Arc<[u8]>,resources:BTreeMap<PortableId,layer_core::package::ImmutableBacking>},ImportTiles {tiles:RetainedTiles,_reservation:Option<layer_core::MemoryReservation>},Compact,SampleStorage,Restore(ProjectLimits),PrepareRetirement,WithdrawRetirement,Retire}
 struct Request {work:Work,replies:Vec<StoreReply>}
 impl Request {
     fn finish(self,result:Result<StoreResult,String>) {
@@ -53,7 +53,7 @@ impl Request {
         for (index,reply) in self.replies.into_iter().enumerate() {
             let value=if index+1==count {result.take().unwrap()}else {match result.as_ref().unwrap() {
                 Ok(StoreResult::Imported(result))=>Ok(StoreResult::Imported(result.clone())),Ok(StoreResult::Checkpoint(id))=>Ok(StoreResult::Checkpoint(*id)),Ok(StoreResult::Durable(bytes))=>Ok(StoreResult::Durable(*bytes)),
-                Ok(StoreResult::StorageReady(ready))=>Ok(StoreResult::StorageReady(*ready)),Ok(StoreResult::RetirementPrepared)=>Ok(StoreResult::RetirementPrepared),Ok(StoreResult::Retired)=>Ok(StoreResult::Retired),Ok(StoreResult::Superseded)=>Ok(StoreResult::Superseded),Err(error)=>Err(error.clone()),
+                Ok(StoreResult::StorageReady(ready))=>Ok(StoreResult::StorageReady(*ready)),Ok(StoreResult::RetirementPrepared)=>Ok(StoreResult::RetirementPrepared),Ok(StoreResult::RetirementWithdrawn)=>Ok(StoreResult::RetirementWithdrawn),Ok(StoreResult::Retired)=>Ok(StoreResult::Retired),Ok(StoreResult::Superseded)=>Ok(StoreResult::Superseded),Err(error)=>Err(error.clone()),
                 Ok(StoreResult::Restored {..}|StoreResult::PackageCopy {..})=>unreachable!(),
             }};reply.finish(value);
         }
@@ -82,7 +82,7 @@ impl Pending {
             },
             Work::ImportTiles {..}|Work::SampleStorage|Work::Restore(_)|Work::Import {..}=>self.restores.push_back(request),
             Work::Package {..}|Work::Compact=>{if let Some(previous)=self.compaction.replace(request) {return vec![previous];}},
-            Work::PrepareRetirement=>self.preparations.push_back(request),
+            Work::PrepareRetirement|Work::WithdrawRetirement=>self.preparations.push_back(request),
             Work::Retire=>{
                 if let Some(previous)=self.retire.take() {request.replies.extend(previous.replies);}
                 self.retire=Some(request);
@@ -106,6 +106,7 @@ impl State {
 struct Inner {
     assets:layer_ui::AssetStore,resolver:std::sync::OnceLock<layer_ui::AssetResolver>,root:PathBuf,opener:Arc<LeasedOpener>,clock:fn()->u64,activity:CompactionActivity,state:Mutex<State>,execute:StoreExecutor,wake:Mutex<Arc<dyn Fn()+Send+Sync>>,pressure:Mutex<Option<(layer_ui::StoragePressure,u64)>>,trims:Mutex<TrimRequests>,
 }
+const LEASED_KEY:&str="A window's drawings get their stores from the window";
 pub trait WindowLease:Send+Sync {
     fn admit_retirement(&self,drawing:&str)->Result<Box<dyn Send>,String>;
 }
@@ -117,7 +118,7 @@ impl StoreOpener for LeasedOpener {
             let mut store=self.opener.open(path,retirement).await?;
             if let (Some(store),Some(lease))=(store.as_mut(),self.lease.get()) {
                 let (lease,drawing)=(lease.clone(),path.file_name().and_then(|name|name.to_str()).ok_or("Invalid drawing store path")?.to_owned());
-                store.guard_retirement(Arc::new(move||lease.admit_retirement(&drawing)));
+                store.guard_retirement(Arc::new(move||lease.admit_retirement(&drawing)))?;
             }
             Ok(store)
         })
@@ -137,6 +138,7 @@ impl SessionStores {
         stores.0.resolver.set(stores.create_asset_resolver()).unwrap_or_else(|_|unreachable!());
         stores.0.assets.attach(stores.asset_resolver()).expect("new store registration");stores
     }
+    fn leased(&self)->bool {self.0.opener.lease.get().is_some()}
     pub fn holding(self,lease:Arc<dyn WindowLease>)->Result<Self,String> {
         self.0.opener.lease.set(lease).map_err(|_|"Drawing storage already holds a window lease")?;Ok(self)
     }
@@ -148,6 +150,7 @@ impl SessionStores {
             if key.is_some_and(|key|key!=current) {return Err("Drawing storage identity changed".into());}
             return Ok(state.drawings[current].binding.clone());
         }
+        if key.is_some() && self.leased() {return Err(LEASED_KEY.into());}
         let binding=DrawingStore::with_opener(&self.0.root,key,self.0.opener.clone())?;
         let key=binding.key().to_owned();
         if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
@@ -207,9 +210,14 @@ impl SessionStores {
         if let Some(previous)=state.aliases.insert(to,key) {state.forget(&previous);}
     }
     pub fn adopt(&self,id:u64,key:&str)->Result<DrawingStore,String> {
+        if self.leased() {return Err(LEASED_KEY.into());}
+        self.adopt_listed(id,key)
+    }
+    pub(crate) fn adopt_listed(&self,id:u64,key:&str)->Result<DrawingStore,String> {
         let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
         self.adopt_binding(id,binding)?;
-        self.bind(id,Some(key))
+        let state=self.0.state.lock().unwrap();
+        Ok(state.drawings[&state.aliases[&id]].binding.clone())
     }
     pub fn observe(&self,id:u64,stamp:SessionStamp,now_ms:u64,immediate:bool)->Result<bool,String> {
         self.bind(id,None)?;
@@ -300,7 +308,7 @@ impl SessionStores {
     pub fn retire_bound(&self,binding:&DrawingStore)->Result<StoreReply,String> {self.request_key(binding.key(),Work::Retire)}
     pub fn adopt_binding(&self,id:u64,binding:DrawingStore)->Result<(),String> {
         if binding.path().parent()!=Some(self.0.root.as_path()) {return Err("Drawing store belongs to another session root".into());}
-        if self.0.opener.lease.get().is_some() && !std::ptr::addr_eq(Arc::as_ptr(binding.opener()),Arc::as_ptr(&self.0.opener)) {return Err("Drawing store was opened outside this window's session".into());}
+        if self.leased() && !std::ptr::addr_eq(Arc::as_ptr(binding.opener()),Arc::as_ptr(&self.0.opener)) {return Err("Drawing store was opened outside this window's session".into());}
         let mut state=self.0.state.lock().unwrap();let key=binding.key().to_owned();
         if state.drawings.len()>=layer_ui::session_recovery::MAX_SESSION_DRAWINGS && !state.drawings.contains_key(&key) {return Err("Too many session drawings".into());}
         state.drawings.entry(key.clone()).or_insert_with(||Drawing::new(binding));
@@ -313,6 +321,7 @@ impl SessionStores {
     pub fn restore(&self,id:u64,limits:ProjectLimits)->Result<StoreReply,String> {self.request(id,Work::Restore(limits))}
     pub fn retire(&self,id:u64)->Result<StoreReply,String> {self.request(id,Work::Retire)}
     pub fn prepare_retirement(&self,key:&str)->Result<StoreReply,String> {self.request_copy(key,Work::PrepareRetirement)}
+    pub fn withdraw_retirement(&self,key:&str)->Result<StoreReply,String> {self.request_copy(key,Work::WithdrawRetirement)}
     pub fn retire_copy(&self,key:&str)->Result<StoreReply,String> {self.request_copy(key,Work::Retire)}
     fn request_copy(&self,key:&str,work:Work)->Result<StoreReply,String> {
         let binding=DrawingStore::with_opener(&self.0.root,Some(key),self.0.opener.clone())?;
@@ -477,7 +486,7 @@ impl DrawingWork {
             if rejected {return Err(layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into());}
             if let Work::Checkpoint {capture,prepare,..}=&mut request.work && let Some(prepare)=prepare.take() {prepare(capture)?;}
             let sampling=matches!(request.work,Work::SampleStorage);
-            let retirement=matches!(request.work,Work::PrepareRetirement|Work::Retire);let preparing_retirement=matches!(request.work,Work::PrepareRetirement);
+            let retirement=match request.work {Work::PrepareRetirement=>Some(StoreResult::RetirementPrepared),Work::WithdrawRetirement=>Some(StoreResult::RetirementWithdrawn),Work::Retire=>Some(StoreResult::Retired),_=>None};
             let operation=async |store:&mut layer_core::package::session_store::SessionStore|match &mut request.work {
                 Work::Package {inventory,copy,priority}=>{
                     let mut copy=match copy.take() {Some(copy)=>copy,None=>layer_core::package::session_store::PackageCopy::new(inventory).await?};
@@ -509,14 +518,14 @@ impl DrawingWork {
                     Ok(StoreResult::Restored {session,recovered_previous:store.recovered_previous()})
                 },
                 Work::PrepareRetirement=>store.prepare_retirement().await.map(|()|StoreResult::RetirementPrepared),
+                Work::WithdrawRetirement=>store.withdraw_retirement().await.map(|()|StoreResult::RetirementWithdrawn),
                 Work::Retire=>store.retire().await.map(|()|StoreResult::Retired),
             };
             if sampling {
                 let facts=self.binding.storage_facts().await?;
                 Ok(StoreResult::StorageReady(blocked.as_ref().map_or_else(||facts.available_bytes.is_some_and(|available|available>0),|refusal|refusal.allows(&facts))))
             }
-            else if retirement {
-                let missing=if preparing_retirement {StoreResult::RetirementPrepared}else {StoreResult::Retired};
+            else if let Some(missing)=retirement {
                 Ok(self.binding.with_retirement_store(operation).await?.unwrap_or(missing))
             }else {self.binding.with_store(operation).await}
         };
