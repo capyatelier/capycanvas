@@ -370,6 +370,7 @@ impl CompositorMotionState {
                         AnimProp::Scale => scene.transforms.set_scale(id, anim.value),
                         AnimProp::Translation | AnimProp::Opacity => scene.transforms.set_translation(id, anim.value),
                     }
+                    scene.transforms.set_moving(id, active);
                     touched_transforms.push(id);
                     outcome.changed = true;
                 }
@@ -395,6 +396,7 @@ impl CompositorMotionState {
                 scene
                     .transforms
                     .set_translation(fling.transform, [0.0, -fling.offset_y]);
+                scene.transforms.set_moving(fling.transform, active);
                 if let Some(node) = scene.scrolls.get_mut(fling.scroll_id) {
                     node.offset.base = [0.0, fling.offset_y];
                     node.offset.active_delta = [0.0, 0.0];
@@ -424,6 +426,7 @@ impl CompositorMotionState {
                     outcome.dirty_rects.push(prev);
                 }
                 scene.transforms.set_translation(id, [0.0, -y]);
+                scene.transforms.set_moving(id, true);
                 touched_transforms.push(id);
                 outcome.changed = true;
             }

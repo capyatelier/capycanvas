@@ -1310,6 +1310,52 @@ fn text_clips_and_reflows_inside_narrowing_panel_rect() {
 }
 
 #[test]
+fn surface_edges_meet_on_device_pixels_at_rest_and_keep_subpixel_motion() {
+    let (device, queue) = headless_device();
+    let extent = [128u32, 64u32];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut transforms = TransformTree::new();
+    let moving = transforms.push(Some(TransformId::ROOT), [20.0, 0.0], [1.0, 1.0]);
+    transforms.set_moving(moving, true);
+    transforms.resolve();
+    let glass = |rect, transform| DrawCmd::GlassPanel {
+        rect, radii: Radii::ZERO, shape: ShapeKind::Squircle, tint: [0.9, 0.9, 0.9, 1.0], border_color: [0.0; 4],
+        border_width: 0.0, mode: GlassMode::StillContentBlur, transform, clip: None, effect: EffectId::ROOT,
+    };
+    let quad = |rect, fill, border_width| DrawCmd::QuadSdf {
+        rect, radii: Radii::ZERO, shape: ShapeKind::Squircle, fill, border_color: [1.0; 4], border_width,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    };
+    let offsets = [0.0, 0.2, 0.45, 0.7];
+    let mut list = DisplayList::new(Size::new(80.0, 40.0), 1.6);
+    list.push(glass(Rect::new(2.0, 4.0, 12.0, 10.3), TransformId::ROOT));
+    list.push(glass(Rect::new(2.0, 14.3, 12.0, 20.0), TransformId::ROOT));
+    list.push(glass(Rect::new(2.0, 4.0, 12.0, 10.3), moving));
+    for (k, offset) in offsets.iter().enumerate() {
+        list.push(quad(Rect::new(40.0 + 9.0 * k as f32 + offset, 4.0, 6.0, 28.0), [0.0; 4], 1.0));
+        list.push(quad(Rect::new(40.0 + 9.0 * k as f32, 35.0 + offset, 6.0, 1.0), [1.0; 4], 0.0));
+    }
+    let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    let column = |x: u32| (0..extent[1]).map(|y| px_at(&px, extent[0], x, y)[3]).collect::<Vec<_>>();
+    let rest = column(12);
+    assert!(rest[..6].iter().all(|&a| a == 0) && rest[6..55].iter().all(|&a| a == 255) && rest[55..].iter().all(|&a| a == 0),
+        "resting surfaces must cover whole device pixels with a shared edge at 22.88 px: {rest:?}");
+    let moving_edge = column(44)[22];
+    assert!((200..250).contains(&moving_edge), "a moving surface keeps its 0.88 px subpixel edge: {moving_edge}");
+    let inked = |alphas: Vec<u8>| alphas.iter().filter(|&&a| a > 0).map(|&a| (a == 255).then_some(1)).collect::<Option<Vec<_>>>().map(|v| v.len());
+    for k in 0..offsets.len() as u32 {
+        let x0 = (40.0 + 9.0 * k as f32) * 1.6;
+        let border = inked((x0 as u32 - 2..x0 as u32 + 6).map(|x| px_at(&px, extent[0], x, 24)[3]).collect());
+        let line = inked((52..64).map(|y| px_at(&px, extent[0], x0 as u32 + 4, y)[3]).collect());
+        assert_eq!((border, line), (Some(2), Some(2)), "a 1.6 px border and line at offset {} must each fill two whole pixels", offsets[k as usize]);
+    }
+}
+
+#[test]
 fn punch_hole_clears_alpha_to_zero() {
     let (device, queue) = headless_device();
     let extent = [320u32, 160u32];

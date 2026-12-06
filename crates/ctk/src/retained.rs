@@ -155,13 +155,14 @@ pub(crate) struct SubtreeCache<K, T, O> {
     pub(crate) key: Option<K>,
     pub(crate) last_visible: bool,
     pub(crate) last_translation: [f32; 2],
+    pub(crate) rest_translation: [f32; 2],
     pub(crate) subtree: RetainedSubtree<T, O>,
 }
 
 impl<K, T, O> Default for SubtreeCache<K, T, O> {
     fn default() -> Self {
         Self {
-            key: None, last_visible: false, last_translation: [0.0, 0.0],
+            key: None, last_visible: false, last_translation: [0.0, 0.0], rest_translation: [0.0, 0.0],
             subtree: RetainedSubtree::default(),
         }
     }
@@ -502,7 +503,7 @@ impl<T, O> RetainedSubtree<T, O> {
     }
 
     pub(crate) fn splice_into(
-        &self, live_translation: [f32; 2], target: &mut SubtreeSpliceTarget<'_, T, O>,
+        &self, live_translation: [f32; 2], moving: bool, target: &mut SubtreeSpliceTarget<'_, T, O>,
         fallback_owner: impl FnMut(&T) -> O,
     ) -> SpliceOffsets
     where
@@ -514,6 +515,7 @@ impl<T, O> RetainedSubtree<T, O> {
                 if Some(st.id) == self.root_transform { live_translation } else { st.translation };
             target.transforms.set_node(st.id, st.parent, translation, st.scale);
         }
+        if let Some(root) = self.root_transform { target.transforms.set_moving(root, moving); }
         let clip = target.clips.splice(&self.clips);
         let scroll = target.scrolls.splice(&self.scrolls);
         let offsets = SpliceOffsets { clip, scroll, hit_base: target.hits.len() };

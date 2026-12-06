@@ -595,7 +595,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         hits: &mut hits,
         still_backdrops: &mut still_backdrops,
     };
-    let offsets = subtree.splice_into([100.0, 50.0], &mut target, |_| Owner::PanelB);
+    let offsets = subtree.splice_into([100.0, 50.0], false, &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
     assert!(!offsets.scroll.is_zero());
 
@@ -1058,7 +1058,9 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     let sl_rev0 = host.revision(&ToyKey::Slider).unwrap();
 
     ctx.button_offset = [50.0, 20.0];
-    let (transforms1, list1, hits1) = splice_toy_scene(&mut host, &ctx);
+    let (mut transforms1, list1, hits1) = splice_toy_scene(&mut host, &ctx);
+    transforms1.resolve();
+    assert!(!transforms1.is_moving(btn_tx), "a component placed without a contact is at rest");
     assert_eq!(list1.commands.len(), 2);
     assert_eq!(host.revision(&ToyKey::Button), Some(btn_rev0));
     assert_eq!(host.revision(&ToyKey::Slider), Some(sl_rev0));
@@ -1115,6 +1117,14 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
         PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [95.0, 70.0], [400.0, 300.0], 4),
     );
     assert_eq!(move_sl.intents_vec(), vec![ToyMsg::Dragged(95.0)]);
+    let dragged_moving = |host: &mut crate::Components<ToyComponent>, ctx: &ToyCtx<'_>| {
+        let (mut transforms, _, _) = splice_toy_scene(host, ctx);
+        transforms.resolve();
+        transforms.is_moving(btn_tx)
+    };
+    assert!(!dragged_moving(&mut host, &ctx), "a held contact alone does not unsnap components it does not move");
+    ctx.button_offset = [62.5, 20.0];
+    assert!(dragged_moving(&mut host, &ctx), "a component displaced during a contact drag keeps subpixel motion");
 
     let up_sl = host.route_pointer(
         &mut ctx,
@@ -1123,6 +1133,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     );
     assert!(up_sl.consumed);
     assert!(!host.has_capture());
+    assert!(!dragged_moving(&mut host, &ctx), "releasing the contact lands the component on the pixel grid");
 
     let tree0 = host.build_accessibility(
         &ctx,

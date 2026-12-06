@@ -824,7 +824,7 @@ mod tests {
 
         let subtree = builder.finish_owned(1, 0u32);
         let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [320.0, 36.0], 1.0, 0.0);
-        subtree.splice_into([0.0, 0.0], &mut assembly.splice_target(), |_| 0u32);
+        subtree.splice_into([0.0, 0.0], false, &mut assembly.splice_target(), |_| 0u32);
         let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
         assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grab));
@@ -915,7 +915,7 @@ mod tests {
         assert_eq!(grip_r, Rect::new(140.0, 6.0, 20.0, 24.0));
         let subtree = builder.finish_owned(1, 0u32);
         let mut assembly = crate::SceneAssembly::new(ctk_scene::TransformTree::new(), [160.0, 36.0], 1.0, 0.0);
-        subtree.splice_into([0.0, 0.0], &mut assembly.splice_target(), |_| 0u32);
+        subtree.splice_into([0.0, 0.0], false, &mut assembly.splice_target(), |_| 0u32);
         let pt = [grip_r.x + grip_r.width * 0.5, grip_r.y + grip_r.height * 0.5];
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
         assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grabbing));

@@ -706,7 +706,10 @@ impl<C: Component> Components<C> {
             if !component.visible(ctx) { continue; }
             let key = component.key();
             let translation = component.translation(ctx);
+            let contact = self.dispatcher.has_capture();
             let cache = self.caches.entry(key.clone()).or_default();
+            let dragged = contact && translation != cache.rest_translation;
+            if !contact { cache.rest_translation = translation; }
             let interaction_changed = cache.key.as_ref().is_some_and(|input| input.interaction.iter()
                 .any(|(owner, revision)| interaction.owner_rev(owner) != *revision));
             cache.last_visible = true;
@@ -756,7 +759,7 @@ impl<C: Component> Components<C> {
                 let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
                 focus_owners.insert(entry.node, (key.clone(), event_owner));
             });
-            let offsets = subtree.splice_into(translation, target, |_| key.clone());
+            let offsets = subtree.splice_into(translation, dragged, target, |_| key.clone());
             if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
             if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
             on_spliced(&*component, subtree, translation);

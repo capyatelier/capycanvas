@@ -1698,7 +1698,8 @@ impl UiRenderer {
                 .clips
                 .resolved(cid, &tx.transforms)
                 .map(|(rect, radii)| {
-                    let cr = rect.scale(scale);
+                    let moving = tx.clips.get(cid).is_some_and(|node| tx.transforms.is_moving(node.transform));
+                    let cr = if moving { rect.scale(scale) } else { snap_to_pixel_grid(rect.scale(scale)) };
                     let r = radii.scale(scale).clamped(cr.width, cr.height).0;
                     let is_int = is_int_rect(cr);
                     let safe_inner = hollow_interior_rect(cr, r, 0.0, false, 1.0, 1.0);
@@ -1790,12 +1791,11 @@ impl UiRenderer {
                     if fill[3] * opacity < 0.999 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let px_bounds = world.scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
-                    let bw_px = *border_width * r_scale;
+                    let bw_px = snap_thickness(*border_width * r_scale);
                     let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
                     let base = if max_r <= 0.0 && bw_px <= 0.0 && is_int_rect(px_bounds) {
                         Some([
@@ -1842,12 +1842,11 @@ impl UiRenderer {
                     {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let px_bounds = world.scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
-                    let bw_px = *border_width * r_scale;
+                    let bw_px = snap_thickness(*border_width * r_scale);
                     let Some(occ) = hollow_interior_rect(
                         px_bounds,
                         r_px,
@@ -1888,8 +1887,7 @@ impl UiRenderer {
                     if opacity <= 0.0 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let px_bounds = world.scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
                     if matches!(resolved_clip, ResolvedClip::Culled) {
                         continue;
@@ -1897,7 +1895,7 @@ impl UiRenderer {
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).0;
-                    let bw_px = *border_width * r_scale;
+                    let bw_px = snap_thickness(*border_width * r_scale);
                     let fill_rgba = [fill[0], fill[1], fill[2], fill[3] * opacity];
                     let border_rgba = [
                         border_color[0],
@@ -1988,10 +1986,9 @@ impl UiRenderer {
                     if eff_alpha <= 0.0 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
-                    let px_bounds = world.scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let blur_px = blur_radius.max(0.0) * r_scale;
                     let blur_reach = shadow_spread_px(blur_px, eff_alpha, cutoff);
                     if blur_reach <= 0.0 {
@@ -2066,7 +2063,7 @@ impl UiRenderer {
                     };
                     let (cutout_rect, cutout_radii, cutout_is_circle) = match cutout {
                         Some(c) => {
-                            let cw = tx.transforms.transform_rect(*transform, c.rect).scale(scale);
+                            let cw = surface_pixels(&tx.transforms, *transform, c.rect, scale);
                             let cr = c.radii.scale(r_scale).0;
                             (cw.to_array(), cr, c.shape == ShapeKind::Circle)
                         }
@@ -2141,8 +2138,7 @@ impl UiRenderer {
                     if opacity <= 0.0 {
                         continue;
                     }
-                    let world = tx.transforms.transform_rect(*transform, *rect);
-                    let px_bounds = world.scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
                     if matches!(resolved_clip, ResolvedClip::Culled) {
                         continue;
@@ -2150,7 +2146,7 @@ impl UiRenderer {
                     let wscale = tx.transforms.world_scale(*transform);
                     let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
                     let r_px = radii.scale(r_scale).0;
-                    let bw_px = *border_width * r_scale;
+                    let bw_px = snap_thickness(*border_width * r_scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
                     let sample_backdrop = matches!(mode, GlassMode::MovingOwnsBlur) && has_backdrop;
@@ -2287,7 +2283,7 @@ impl UiRenderer {
 
                 DrawCmd::FillQuad(fill) => {
                     let opacity = tx.effects.effective_opacity(fill.effect);
-                    let px_bounds = tx.transforms.transform_rect(fill.transform, fill.rect).scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, fill.transform, fill.rect, scale);
                     if opacity <= 0.0 || px_bounds.is_empty() { continue; }
                     let Some((clip_rect, clip_radii, px_rect)) =
                         self.prepare_item_clip(cmd_idx, fill.clip, px_bounds, px_bounds.expand(1.5), target_extent, damage_cull)
@@ -2329,7 +2325,7 @@ impl UiRenderer {
                         clip_radii,
                         border_color: scale_alpha(fill.border_color, opacity),
                         fill_params,
-                        params: [kind, stop_count, fill.border_width.max(0.0) * r_scale, f32::from(fill.shape == ShapeKind::Circle)],
+                        params: [kind, stop_count, snap_thickness(fill.border_width.max(0.0) * r_scale), f32::from(fill.shape == ShapeKind::Circle)],
                         stop_offsets_0,
                         stop_offsets_1,
                         stop_colors,
@@ -2339,10 +2335,10 @@ impl UiRenderer {
 
                 DrawCmd::StrokeQuad { rect, radii, shape, color, width, offset, align, transform, clip, effect } => {
                     let color_rgba = scale_alpha(*color, tx.effects.effective_opacity(*effect));
-                    let px_bounds = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     if color_rgba[3] <= 0.0 || *width <= 0.0 || px_bounds.is_empty() { continue; }
                     let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
-                    let (w_px, off_px) = (width.max(0.0) * r_scale, *offset * r_scale);
+                    let (w_px, off_px) = (snap_thickness(width.max(0.0) * r_scale), *offset * r_scale);
                     let (d_lo, d_hi) = match align {
                         StrokeAlign::Inside => (off_px - w_px, off_px),
                         StrokeAlign::Center => (off_px - w_px * 0.5, off_px + w_px * 0.5),
@@ -2466,8 +2462,8 @@ impl UiRenderer {
                     let opacity = tx.effects.effective_opacity(*effect);
                     let (fill_rgba, border_rgba) = (scale_alpha(*fill, opacity), scale_alpha(*border_color, opacity));
                     let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
-                    let bw_px = border_width.max(0.0) * r_scale;
-                    let px_bounds = tx.transforms.transform_rect(*transform, *rect).scale(scale);
+                    let bw_px = snap_thickness(border_width.max(0.0) * r_scale);
+                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     if opacity <= 0.0 || (fill_rgba[3] <= 0.0 && (bw_px <= 0.0 || border_rgba[3] <= 0.0)) || px_bounds.is_empty() {
                         continue;
                     }
@@ -3156,6 +3152,25 @@ impl UiRenderer {
 fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {
     [c[0], c[1], c[2], c[3] * opacity]
 }
+
+const LINE_MAX_PX: f32 = 4.0;
+
+fn surface_pixels(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, rect: Rect, scale: f32) -> Rect {
+    let pixels = transforms.transform_rect(id, rect).scale(scale);
+    if transforms.is_moving(id) { pixels } else { snap_to_pixel_grid(pixels) }
+}
+
+fn snap_to_pixel_grid(r: Rect) -> Rect {
+    let snap = |start: f32, extent: f32| match extent {
+        e if e < 1.0 => (start, extent),
+        e if e < LINE_MAX_PX => (start.round(), e.round()),
+        _ => (start.round(), (start + extent).round() - start.round()),
+    };
+    let ((x, width), (y, height)) = (snap(r.x, r.width), snap(r.y, r.height));
+    Rect::new(x, y, width, height)
+}
+
+fn snap_thickness(px: f32) -> f32 { if px < 1.0 { px } else { px.round() } }
 
 fn avg_world_scale(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> f32 {
     let w = transforms.world_scale(id);

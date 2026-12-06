@@ -54,7 +54,9 @@ pub struct TransformNode {
     pub parent: Option<TransformId>,
     pub translation: [f32; 2],
     pub scale: [f32; 2],
+    moving: bool,
     world_offset: [f32; 2],
+    world_moving: bool,
 }
 
 impl Default for TransformNode {
@@ -63,7 +65,7 @@ impl Default for TransformNode {
 
 impl TransformNode {
     const fn identity() -> Self {
-        Self { parent: None, translation: [0.0, 0.0], scale: [1.0, 1.0], world_offset: [0.0, 0.0] }
+        Self { parent: None, translation: [0.0, 0.0], scale: [1.0, 1.0], moving: false, world_offset: [0.0, 0.0], world_moving: false }
     }
 }
 
@@ -98,7 +100,7 @@ impl TransformTree {
 
     pub fn push(&mut self, parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2]) -> TransformId {
         let id = TransformId(self.nodes.len() as u32);
-        self.nodes.push(TransformNode { parent, translation, scale, world_offset: translation });
+        self.nodes.push(TransformNode { parent, translation, scale, world_offset: translation, ..TransformNode::identity() });
         self.world_scales.push(scale);
         id
     }
@@ -114,6 +116,10 @@ impl TransformTree {
         if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.scale = scale; }
     }
 
+    pub fn set_moving(&mut self, id: TransformId, moving: bool) {
+        if let Some(node) = self.nodes.get_mut(id.0 as usize) { node.moving = moving; }
+    }
+
     pub fn set_node(&mut self, id: TransformId, parent: Option<TransformId>, translation: [f32; 2], scale: [f32; 2]) {
         while self.nodes.len() <= id.0 as usize {
             self.push(None, [0.0, 0.0], [1.0, 1.0]);
@@ -124,12 +130,15 @@ impl TransformTree {
         node.scale = scale;
     }
 
-    fn apply_parent(&mut self, index: usize, parent_offset: [f32; 2], parent_scale: [f32; 2]) {
+    fn apply_parent(&mut self, index: usize, parent: Option<usize>) {
+        let (parent_offset, parent_scale, parent_moving) = parent
+            .map_or(([0.0, 0.0], [1.0, 1.0], false), |p| (self.nodes[p].world_offset, self.world_scales[p], self.nodes[p].world_moving));
         let node = &mut self.nodes[index];
         node.world_offset = [
             parent_offset[0] + node.translation[0] * parent_scale[0],
             parent_offset[1] + node.translation[1] * parent_scale[1],
         ];
+        node.world_moving = parent_moving || node.moving;
         self.world_scales[index] = [parent_scale[0] * node.scale[0], parent_scale[1] * node.scale[1]];
     }
 
@@ -138,10 +147,7 @@ impl TransformTree {
         self.world_scales.resize(count, [1.0, 1.0]);
         if self.nodes.iter().enumerate().all(|(i, n)| n.parent.is_none_or(|p| (p.0 as usize) < i)) {
             for i in 0..count {
-                let (po, ps) = self.nodes[i]
-                    .parent
-                    .map_or(([0.0, 0.0], [1.0, 1.0]), |p| (self.nodes[p.0 as usize].world_offset, self.world_scales[p.0 as usize]));
-                self.apply_parent(i, po, ps);
+                self.apply_parent(i, self.nodes[i].parent.map(|p| p.0 as usize));
             }
             return;
         }
@@ -157,20 +163,24 @@ impl TransformTree {
     fn resolve_index(&mut self, index: usize, state: &mut [u8]) {
         if state[index] != 0 { return; }
         state[index] = 1;
-        let (po, ps) = match self.nodes[index].parent {
+        let parent = match self.nodes[index].parent {
             Some(pid) if (pid.0 as usize) < self.nodes.len() && pid.0 as usize != index => {
                 let pi = pid.0 as usize;
                 self.resolve_index(pi, state);
-                (self.nodes[pi].world_offset, self.world_scales[pi])
+                Some(pi)
             }
-            _ => ([0.0, 0.0], [1.0, 1.0]),
+            _ => None,
         };
-        self.apply_parent(index, po, ps);
+        self.apply_parent(index, parent);
         state[index] = 2;
     }
 
     pub fn world_offset(&self, id: TransformId) -> [f32; 2] {
         self.nodes.get(id.0 as usize).map_or([0.0, 0.0], |n| n.world_offset)
+    }
+
+    pub fn is_moving(&self, id: TransformId) -> bool {
+        self.nodes.get(id.0 as usize).is_some_and(|n| n.world_moving)
     }
 
     pub fn world_scale(&self, id: TransformId) -> [f32; 2] {
