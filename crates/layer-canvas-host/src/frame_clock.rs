@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 const PRESENTATION_BOUND_PERIODS: u64 = 4;
+const QUEUED_INK_FRAMES: usize = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -96,33 +97,36 @@ impl FrameClock {
         }
         match self.present_timing() {
             PresentTiming::OnArrival => Some(true),
-            PresentTiming::VsyncOnArrival => {
-                if !self.update_ready.load(Ordering::SeqCst) {
-                    self.update_wanted.store(true, Ordering::SeqCst);
-                }
-                Some(self.update_ready.load(Ordering::SeqCst))
-            }
+            PresentTiming::VsyncOnArrival => Some(self.update_due()),
             PresentTiming::Vsync | PresentTiming::Immediate => None,
         }
+    }
+    fn update_due(&self) -> bool {
+        if !self.update_ready.load(Ordering::SeqCst) {
+            self.update_wanted.store(true, Ordering::SeqCst);
+        }
+        self.update_ready.load(Ordering::SeqCst)
     }
     pub fn frame_submitted(&self) {
         self.update_ready.store(false, Ordering::SeqCst);
     }
-    pub fn presenting(&self, now_ns: u64) -> u64 {
-        if !self.holds_until_presented() {
+    pub fn presenting(&self, now_ns: u64, ink: bool) -> u64 {
+        if !self.holds_until_presented() || !ink {
             return 0;
         }
         let presentation = self.next_presentation.fetch_add(1, Ordering::Relaxed) + 1;
         self.presentations.lock().unwrap().push_back((presentation, now_ns));
         presentation
     }
+    pub fn frame_slots(&self, frames_in_flight: usize) -> usize {
+        if self.holds_until_presented() { 1 } else { frames_in_flight }
+    }
     pub fn admits_frame(&self, in_flight: usize, frames_in_flight: usize, now_ns: u64) -> bool {
-        if self.holds_until_presented() {
-            self.expire_presentations(now_ns);
-            in_flight == 0 && !self.presentation_pending()
-        } else {
-            in_flight < frames_in_flight
+        if !self.holds_until_presented() {
+            return in_flight < frames_in_flight;
         }
+        self.expire_presentations(now_ns);
+        in_flight == 0 && self.presentations.lock().unwrap().len() <= QUEUED_INK_FRAMES && self.update_due()
     }
     pub fn presentation_pending(&self) -> bool {
         !self.presentations.lock().unwrap().is_empty()
@@ -135,13 +139,13 @@ impl FrameClock {
         self.release(|_| true);
     }
     fn release(&self, done: impl Fn(&(u64, u64)) -> bool) {
-        let emptied = {
+        let admitted = {
             let mut presentations = self.presentations.lock().unwrap();
             let before = presentations.len();
             presentations.retain(|presentation| !done(presentation));
-            presentations.is_empty() && before > 0
+            presentations.len() < before && presentations.len() <= QUEUED_INK_FRAMES
         };
-        if emptied {
+        if admitted {
             self.wake();
         }
     }
@@ -477,52 +481,74 @@ mod clock_tests {
         clock.set_present_timing(PresentTiming::Immediate);
         assert_eq!(clock.aim(300 * period + 1_000_000, None, true), (FrameAim::default(), 300 * period + 1_000_000));
     }
-    #[test]
-    fn input_at_240_hz_renders_once_per_120_hz_update_and_holds_each_frame_until_presented() {
+    fn fifo_glass_latencies(ink: bool, slow_frame: Option<usize>) -> Vec<u64> {
         use std::cmp::Reverse;
-        use std::collections::{BTreeMap, BinaryHeap};
+        use std::collections::BinaryHeap;
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-        enum Event { Batch, Tick, Published, Presented(u64, u64) }
+        enum Step { Sample, Tick, Grid, HandedOff(usize), Presented(u64, u64) }
         let period: u64 = 8_333_333;
         let clock = FrameClock::default();
         clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::RetainedOnArrival));
-        let mut events = BinaryHeap::new();
-        for sample in 0..240 {
-            let real = sample * 4_166_667 + 100_000;
-            events.extend([Reverse((real, Event::Batch)), Reverse((real + 50_000, Event::Batch))]);
-        }
-        events.extend((0..=120).map(|update| Reverse((update * period + 500_000, Event::Tick))));
-        let (mut fresh, mut in_flight, mut outstanding) = (false, 0, 0);
-        let mut presents = BTreeMap::new();
-        while let Some(Reverse((now, event))) = events.pop() {
-            match event {
-                Event::Batch => fresh = true,
-                Event::Tick => clock.tick(now.div_ceil(period) * period, now.div_ceil(period) * period, period),
-                Event::Published => {
-                    let presentation = clock.presenting(now);
-                    in_flight -= 1;
-                    let vblank = now.div_ceil(period) * period;
-                    events.push(Reverse((vblank + 200_000, Event::Presented(vblank, presentation))));
+        let mut steps = BinaryHeap::new();
+        for refresh in 0..240 {
+            let vblank = refresh * period;
+            steps.push(Reverse((vblank + 500_000, Step::Tick)));
+            if ink {
+                for sample in [vblank + 100_000, vblank + 4_266_667] {
+                    steps.extend([Reverse((sample, Step::Sample)), Reverse((sample + 50_000, Step::Sample))]);
                 }
-                Event::Presented(vblank, presentation) => {
-                    *presents.entry(vblank).or_insert(0) += 1;
-                    outstanding -= 1;
-                    clock.presented(vblank, period, &FrameFeedback { target_ns: vblank, stroke: None, presentation });
+            } else {
+                steps.push(Reverse((vblank + 2_000_000, Step::Grid)));
+            }
+        }
+        let (mut wanted, mut newest, mut in_flight, mut last_glass) = (false, 0, false, 0);
+        let (mut frames, mut latencies) = (Vec::new(), Vec::new());
+        while let Some(Reverse((now, step))) = steps.pop() {
+            match step {
+                Step::Sample | Step::Grid => (wanted, newest) = (true, now.max(newest)),
+                Step::Tick => clock.tick(now.div_ceil(period) * period, now.div_ceil(period) * period, period),
+                Step::HandedOff(frame) => {
+                    in_flight = false;
+                    let presentation = clock.presenting(now, ink);
+                    let glass = (now.div_ceil(period) * period + period).max(last_glass + period);
+                    last_glass = glass;
+                    latencies.push(glass - frames[frame]);
+                    steps.push(Reverse((glass + 300_000, Step::Presented(glass, presentation))));
+                }
+                Step::Presented(glass, presentation) => {
+                    clock.presented(glass, period, &FrameFeedback { target_ns: glass, stroke: None, presentation });
                 }
             }
-            if clock.input_frame(fresh) == Some(true) && clock.admits_frame(in_flight, 2, now) {
+            let due = !ink || clock.input_frame(wanted) == Some(true);
+            if wanted && due && !in_flight && clock.admits_frame(0, 2, now) {
                 clock.frame_submitted();
-                (fresh, in_flight, outstanding) = (false, in_flight + 1, outstanding + 1);
-                assert_eq!(outstanding, 1, "a frame starts only after the previous one reached the glass");
-                events.push(Reverse((now + 3_000_000, Event::Published)));
+                (wanted, in_flight) = (false, true);
+                let draw = if slow_frame == Some(frames.len()) { 12_000_000 } else { 3_000_000 };
+                steps.push(Reverse((now + draw, Step::HandedOff(frames.len()))));
+                frames.push(newest);
             }
         }
-        assert_eq!(presents.keys().copied().collect::<Vec<_>>(), (1..=121).map(|vblank| vblank * period).collect::<Vec<_>>(),
-            "every refresh shows exactly one frame: {presents:?}");
-        assert!(presents.values().all(|&count| count == 1));
+        latencies
     }
     #[test]
-    fn a_frame_whose_presented_callback_never_comes_releases_the_gate_within_four_refreshes() {
+    fn ink_renders_every_update_one_frame_behind_the_glass_and_recovers_from_a_slow_frame() {
+        let period = 8_333_333;
+        let steady = fifo_glass_latencies(true, None);
+        assert!(steady.len() >= 238, "ink keeps the full refresh rate while frames wait two refreshes for the glass: {}", steady.len());
+        let fastest = *steady[4..].iter().min().unwrap();
+        assert!(steady[4..].iter().all(|&latency| latency < fastest + period), "ink never queues a second frame: {steady:?}");
+        let slowed = fifo_glass_latencies(true, Some(60));
+        assert!(slowed[70..].iter().all(|&latency| latency < fastest + period), "a slow frame does not leave the queue deeper: {:?}", &slowed[56..80]);
+        assert!(slowed.len() >= 236);
+    }
+    #[test]
+    fn navigation_renders_every_refresh_without_waiting_for_presented_feedback() {
+        let latencies = fifo_glass_latencies(false, None);
+        assert!(latencies.len() >= 238, "one navigation frame per refresh: {}", latencies.len());
+        assert!(latencies[4..].windows(2).all(|pair| pair[0] == pair[1]), "every navigation frame keeps the grid phase: {latencies:?}");
+    }
+    #[test]
+    fn ink_frames_whose_presented_callback_never_comes_release_the_gate_within_four_refreshes() {
         let clock = FrameClock::default();
         let period: u64 = 8_333_333;
         clock.set_present_timing(PresentTiming::for_surface(wgpu::PresentMode::Fifo, InkPresentation::RetainedOnArrival));
@@ -531,19 +557,20 @@ mod clock_tests {
         let counter = Arc::clone(&wakes);
         clock.set_wake(Arc::new(move || { counter.fetch_add(1, Ordering::Relaxed); }));
         let start = 10 * period;
-        let lost = clock.presenting(start);
-        assert!(!clock.admits_frame(0, 2, start + 3 * period), "a frame on its way to the glass holds the next one");
+        clock.tick(start, start, period);
+        assert_eq!(clock.presenting(start, false), 0, "navigation frames never wait for the glass");
+        let lost = clock.presenting(start, true);
+        assert!(clock.admits_frame(0, 2, start), "one ink frame may wait behind the displayed one");
+        clock.presenting(start + period, true);
+        assert!(!clock.admits_frame(0, 2, start + 3 * period), "a second waiting ink frame holds the next one");
         assert!(clock.admits_frame(0, 2, start + 4 * period), "a lost callback releases the gate within four refreshes");
         assert_eq!(wakes.load(Ordering::Relaxed), 1, "the release wakes the owner");
-        let next = clock.presenting(start + 4 * period);
         clock.presented(start + 5 * period, period, &FrameFeedback { presentation: lost, ..FrameFeedback::default() });
-        assert!(!clock.admits_frame(0, 2, start + 5 * period), "a late callback for the released frame leaves the next one outstanding");
-        clock.discarded(&FrameFeedback { presentation: next, ..FrameFeedback::default() });
-        assert!(clock.admits_frame(0, 2, start + 5 * period));
-        clock.presenting(start + 6 * period);
-        clock.presenting(start + 6 * period);
+        clock.presenting(start + 5 * period, true);
+        clock.presenting(start + 5 * period, true);
+        assert!(!clock.admits_frame(0, 2, start + 5 * period));
         clock.release_presentations();
-        assert!(clock.admits_frame(0, 2, start + 6 * period), "teardown releases every outstanding frame");
-        assert_eq!(wakes.load(Ordering::Relaxed), 3);
+        assert!(clock.admits_frame(0, 2, start + 5 * period), "teardown releases every waiting frame");
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
     }
 }

@@ -3147,7 +3147,7 @@ impl Worker {
         demand
     }
     fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {
-        let frames_in_flight = self.platform.frames_in_flight;
+        let frames_in_flight = self.clock.frame_slots(self.platform.frames_in_flight);
         if self.platform.release_after_gpu {
             if admitted > 1 {
                 count.fetch_sub(admitted - 1, Ordering::AcqRel);
@@ -3653,7 +3653,8 @@ impl Worker {
             self.child.launch_frame(completion);
             true
         } else { false };
-        let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)()), ..FrameFeedback::new(aim) };
+        let ink = self.presented_view.is_none_or(|presented| presented == camera);
+        let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
         let ready = feedback.stroke.as_ref().map(|stroke| stroke.ready_ns.clone());
         #[cfg(any(test, feature = "test-support"))]
         self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
