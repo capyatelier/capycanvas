@@ -459,8 +459,9 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
     let initial = page.end.as_ref().or(page.start.as_ref()).map_or(dialog, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
     let owner = controls.owner;
+    let label = page.side.as_ref().filter(|side| side.kind == PaneKind::Sidebar).map_or(page.title, |side| side.title);
     DialogSurface {
-        class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.title, description: "",
+        class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "page-dialog", label, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, theme) });

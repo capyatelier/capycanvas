@@ -11346,6 +11346,9 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
     let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.preferences().unwrap().page, view.pages[page].id);
+    let tree = host.build_accessibility_tree();
+    let named = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).and_then(|(_, node)| node.label());
+    assert_eq!(named, Some(view.title.as_str()), "the dialog keeps its own name on every page");
 
     let switch = dialog_node(D::Preference(id), T::Activate);
     for step in 1..=20 {
