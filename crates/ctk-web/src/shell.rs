@@ -1,0 +1,553 @@
+use crate::clock::{WebClock, event_ns, now_ns};
+use crate::host::{self, Detached, FrameLoopHost, FrameWaker};
+use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
+use ctk::{KeyModifiers, MouseButton, PointerPhase};
+use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::platform::{
+    AccessibilityFactory, CompositorPlatform, FormFactor, LoopHost, LoopWaker, RuntimeClock, RuntimePlatform, ShellHandle,
+    ShellLaunchConfig, ShellReady, SpawnedShell,
+};
+use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
+use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, InactiveAccessibility, PopupPlacement, ShellLink};
+use ctk_runtime::state::{
+    CompSender, FrameTarget, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+};
+use ctk::{TiledEdges, WindowCapabilities};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(extends = web_sys::PointerEvent)]
+    type PreciseEvent;
+    #[wasm_bindgen(method, getter, js_name = offsetX)]
+    fn offset_x(this: &PreciseEvent) -> f64;
+    #[wasm_bindgen(method, getter, js_name = offsetY)]
+    fn offset_y(this: &PreciseEvent) -> f64;
+    #[wasm_bindgen(method, js_name = getPredictedEvents)]
+    fn predicted_events(this: &PreciseEvent) -> js_sys::Array;
+}
+
+const LAYERS: [&str; 4] = ["content", "ui", "menu", "tooltip"];
+
+type ResizeWatch = (web_sys::ResizeObserver, Closure<dyn FnMut(js_sys::Array)>);
+
+thread_local! {
+    static SHELL: RefCell<Option<WebShell>> = const { RefCell::new(None) };
+    static COMMANDS: RefCell<VecDeque<ShellCmd>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub struct WebPlatform {
+    parent_id: String,
+}
+
+impl WebPlatform {
+    pub fn new(parent_id: impl Into<String>) -> Self {
+        Self { parent_id: parent_id.into() }
+    }
+}
+
+pub struct WebEmbedded;
+
+impl WebEmbedded {
+    pub fn content_canvas(&self) -> Option<web_sys::HtmlCanvasElement> {
+        SHELL.with(|shell| shell.borrow().as_ref().map(|shell| shell.layers[0].clone()))
+    }
+}
+
+struct WebShell {
+    root: web_sys::HtmlElement,
+    layers: [web_sys::HtmlCanvasElement; 4],
+    input: InWindowShell,
+    scale: f64,
+    physical: [u32; 2],
+    serial: u32,
+    pen: Arc<InputDevice>,
+    cursors: ctk::CursorDecision,
+    cursor_device: ctk::CursorDevice,
+    _listeners: Vec<Closure<dyn FnMut(web_sys::Event)>>,
+    _resize: Option<ResizeWatch>,
+}
+
+impl RuntimePlatform<WebEmbedded> for WebPlatform {
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::new(WebClock)
+    }
+
+    fn loop_host(&self) -> Arc<dyn LoopHost> {
+        Arc::new(FrameLoopHost)
+    }
+
+    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
+        Ok(Arc::new(FrameWaker))
+    }
+
+    fn accessibility_factory(&self) -> AccessibilityFactory {
+        Box::new(|_, _, _| Box::new(InactiveAccessibility))
+    }
+
+    fn spawn_shell(
+        self: Box<Self>,
+        config: ShellLaunchConfig,
+        shared: Arc<RuntimeCore>,
+        comp_tx: CompSender,
+        ui_tx: ShellUiSender,
+    ) -> Result<SpawnedShell<WebEmbedded>, String> {
+        let document = web_sys::window().and_then(|window| window.document()).ok_or("No document")?;
+        let root: web_sys::HtmlElement = document
+            .get_element_by_id(&self.parent_id)
+            .ok_or_else(|| format!("No element #{}", self.parent_id))?
+            .dyn_into()
+            .map_err(|_| "The shell parent is not an HTML element")?;
+        document.set_title(&config.title);
+        let style = root.style();
+        for (name, value) in [("position", "relative"), ("overflow", "hidden"), ("touch-action", "none"), ("user-select", "none")] {
+            let _ = style.set_property(name, value);
+        }
+        let layers = LAYERS.map(|name| layer(&document, &root, name));
+        let (link, bind) = ShellLink::new(shared, comp_tx, ui_tx);
+        let frame_gate = Arc::new(FrameCallbackGate::default());
+        let pen = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0),
+            DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::HOVER.0 | DeviceFeatures::ERASER.0), 2));
+        let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
+        SHELL.with(|shell| *shell.borrow_mut() = Some(WebShell {
+            root: root.clone(),
+            layers,
+            input: InWindowShell::new(link),
+            scale,
+            physical: [0, 0],
+            serial: 0,
+            pen,
+            cursors: ctk::CursorDecision::uniform(ctk_scene::CursorIcon::Default),
+            cursor_device: ctk::CursorDevice::Pointer,
+            _listeners: listen(&root, &document),
+            _resize: observe_resize(&root),
+        }));
+        with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
+        let gate = frame_gate.clone();
+        host::set_shell_hooks(
+            Box::new(move |time_ns, period_ns| {
+                with_shell(|shell| {
+                    let target = FrameTarget { expected_present_ns: time_ns + period_ns, deadline_ns: time_ns + period_ns / 2, period_ns };
+                    gate.tick(&shell.input.link.core, &shell.input.link.comp_tx, target);
+                });
+            }),
+            Box::new(|| {
+                with_shell(WebShell::drain_commands);
+            }),
+        );
+        Ok((
+            ShellReady {
+                embedded: WebEmbedded,
+                compositor: Box::new(WebCompositor { frame_gate }),
+                shell: Arc::new(WebShellHandle),
+                services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+                initial_scale: scale,
+                form_factor: FormFactor::Desktop,
+            },
+            bind,
+            Box::new(Detached),
+        ))
+    }
+}
+
+fn layer(document: &web_sys::Document, root: &web_sys::HtmlElement, name: &str) -> web_sys::HtmlCanvasElement {
+    let canvas: web_sys::HtmlCanvasElement = document.create_element("canvas").expect("canvas").unchecked_into();
+    canvas.set_class_name(&format!("ctk-{name}"));
+    let style = canvas.style();
+    for (property, value) in [("position", "absolute"), ("left", "0"), ("top", "0"), ("pointer-events", "none")] {
+        let _ = style.set_property(property, value);
+    }
+    let _ = style.set_property("display", if matches!(name, "content" | "ui") { "block" } else { "none" });
+    let _ = root.append_child(&canvas);
+    canvas
+}
+
+fn with_shell<R>(work: impl FnOnce(&mut WebShell) -> R) -> Option<R> {
+    SHELL.with(|shell| shell.try_borrow_mut().ok()?.as_mut().map(work))
+}
+
+fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document) -> Vec<Closure<dyn FnMut(web_sys::Event)>> {
+    let window = web_sys::window().expect("window");
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_passive(false);
+    let mut listeners = Vec::new();
+    let mut on = |target: &web_sys::EventTarget, name: &str, handler: fn(&mut WebShell, web_sys::Event)| {
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+            with_shell(|shell| handler(shell, event));
+        });
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(name, closure.as_ref().unchecked_ref(), &options);
+        listeners.push(closure);
+    };
+    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
+        on(root, name, WebShell::pointer);
+    }
+    on(root, "wheel", WebShell::wheel);
+    on(root, "contextmenu", |_, event| event.prevent_default());
+    on(&window, "focus", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(true)));
+    on(&window, "blur", |shell, _| shell.input.link.ui_tx.send(ShellUiMsg::WindowFocus(false)));
+    on(document, "visibilitychange", |shell, _| shell.visibility());
+    on(document, "freeze", |shell, _| shell.lifecycle(Lifecycle::Suspended));
+    on(document, "resume", |shell, _| shell.visibility());
+    listeners
+}
+
+fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
+    let closure = Closure::<dyn FnMut(js_sys::Array)>::new(|entries: js_sys::Array| {
+        let Ok(entry) = entries.get(0).dyn_into::<web_sys::ResizeObserverEntry>() else { return };
+        let rect = entry.content_rect();
+        let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
+        let device = entry.device_pixel_content_box_size().get(0).dyn_into::<web_sys::ResizeObserverSize>().ok();
+        let physical = device.map_or([(rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32], |size| {
+            [size.inline_size().round() as u32, size.block_size().round() as u32]
+        });
+        with_shell(|shell| shell.resize_physical(physical, scale));
+    });
+    let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref()).ok()?;
+    let options = web_sys::ResizeObserverOptions::new();
+    options.set_box(web_sys::ResizeObserverBoxOptions::DevicePixelContentBox);
+    observer.observe_with_options(root, &options);
+    Some((observer, closure))
+}
+
+impl WebShell {
+    fn resize(&mut self, logical_width: u32, logical_height: u32, scale: f64) {
+        self.resize_physical([(f64::from(logical_width) * scale).round() as u32, (f64::from(logical_height) * scale).round() as u32], scale);
+    }
+
+    fn resize_physical(&mut self, physical: [u32; 2], scale: f64) {
+        let physical = physical.map(|n| n.max(1));
+        if physical == self.physical && scale == self.scale {
+            return;
+        }
+        self.physical = physical;
+        self.scale = scale;
+        for canvas in &self.layers[..2] {
+            canvas.set_width(physical[0]);
+            canvas.set_height(physical[1]);
+            let style = canvas.style();
+            let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
+            let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
+        }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let layout = ShellLayout {
+            size: SurfaceSize::Physical(physical),
+            scale,
+            refresh_hz: 1_000_000_000.0 / host::period_ns() as f64,
+            maximized: true,
+            fullscreen: false,
+            tiled: TiledEdges::default(),
+            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
+            activated: web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.has_focus().unwrap_or(true)),
+            configured: true,
+            ..ShellLayout::default()
+        };
+        self.input.link.publish_layout(layout, self.serial, false, now_ns());
+    }
+
+    fn visibility(&mut self) {
+        let visible = web_sys::window()
+            .and_then(|window| window.document())
+            .is_none_or(|document| document.visibility_state() == web_sys::VisibilityState::Visible);
+        self.lifecycle(if visible { Lifecycle::Active } else { Lifecycle::Hidden });
+    }
+
+    fn lifecycle(&mut self, state: Lifecycle) {
+        let link = &self.input.link;
+        PlatformEvent::Lifecycle(state).publish(&link.core, &link.comp_tx, &link.ui_tx);
+        host::set_visible(state.presents());
+    }
+
+    fn pointer(&mut self, event: web_sys::Event) {
+        let Ok(event) = event.dyn_into::<web_sys::PointerEvent>() else { return };
+        let kind = event.type_();
+        let device = match event.pointer_type().as_str() {
+            "mouse" => Some(ctk::CursorDevice::Pointer),
+            "pen" => Some(ctk::CursorDevice::Pen(self.pen.id)),
+            _ => None,
+        };
+        if let Some(device) = device.filter(|device| *device != self.cursor_device) {
+            self.cursor_device = device;
+            self.apply_cursor();
+        }
+        match event.pointer_type().as_str() {
+            "mouse" => self.mouse(&kind, &event),
+            "pen" => self.pen(&kind, &event),
+            _ => self.touch(&kind, &event),
+        }
+    }
+
+    fn apply_cursor(&mut self) {
+        let icon = self.cursors.for_device(self.cursor_device);
+        let _ = self.root.style().set_property("cursor", icon.css_name());
+        *self.input.link.core.telemetry.current_cursor.lock().unwrap() = icon;
+    }
+
+    fn mouse(&mut self, kind: &str, event: &web_sys::PointerEvent) {
+        let position = logical(event);
+        let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(event), event_ns(event.time_stamp()));
+        let closed = match kind {
+            "pointermove" => self.input.mouse_move(position, scale, modifiers, time_ns),
+            "pointerdown" | "pointerup" => {
+                let pressed = kind == "pointerdown";
+                if pressed {
+                    let _ = self.root.set_pointer_capture(event.pointer_id());
+                }
+                let button = match event.button() {
+                    1 => MouseButton::Middle,
+                    2 => MouseButton::Secondary,
+                    0 => MouseButton::Primary,
+                    _ => MouseButton::Other,
+                };
+                self.input.mouse_button(button, pressed, position, scale, modifiers, time_ns)
+            }
+            "pointerleave" => self.input.route(RouterInput::PointerLeave { time_ns }),
+            _ => Vec::new(),
+        };
+        self.hide_popups(closed);
+    }
+
+    fn touch(&mut self, kind: &str, event: &web_sys::PointerEvent) {
+        let phase = match kind {
+            "pointerdown" => PointerPhase::Down,
+            "pointermove" => PointerPhase::Move,
+            "pointerup" => PointerPhase::Up,
+            "pointercancel" => PointerPhase::Cancel,
+            _ => return,
+        };
+        let receipt_ns = now_ns();
+        let mut closed = Vec::new();
+        for sample in samples(event, phase == PointerPhase::Move) {
+            let time = InputTimestamp::new(event_ns(sample.time_stamp()).min(receipt_ns), receipt_ns);
+            closed.extend(self.input.touch(event.pointer_id(), phase, logical(&sample), self.scale as f32, time));
+        }
+        closed.extend(self.input.touch_frame());
+        self.hide_popups(closed);
+    }
+
+    fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
+        let receipt_ns = now_ns();
+        let contact = u64::from(event.pointer_id().unsigned_abs()).max(1);
+        let pressed = event.buttons() & 1 != 0;
+        let phase = match kind {
+            "pointerdown" => {
+                let _ = self.root.set_pointer_capture(event.pointer_id());
+                PenPhase::Down
+            }
+            "pointermove" if pressed => PenPhase::Move,
+            "pointermove" => PenPhase::Hover,
+            "pointerup" => PenPhase::Up,
+            "pointercancel" => PenPhase::Cancel,
+            _ => {
+                let closed = self.input.route(RouterInput::ContactLeave { contact, time_ns: event_ns(event.time_stamp()) });
+                return self.hide_popups(closed);
+            }
+        };
+        let eraser = event.buttons() & 32 != 0;
+        let tool = if eraser { ToolKind::Eraser } else { ToolKind::Pen };
+        let flags = SampleFlags(SampleFlags::MEASURED_TILT.0 | if eraser { SampleFlags::INVERTED.0 } else { 0 });
+        let real: Vec<Sample> = samples(event, phase == PenPhase::Move || phase == PenPhase::Hover)
+            .iter()
+            .map(|sample| self.pen_sample(sample, PenPhase::Move, receipt_ns))
+            .collect();
+        let mut closed = self.route_pen(contact, tool, flags, BatchKind::Real, with_phase(real, phase), modifiers(event), receipt_ns);
+        if phase == PenPhase::Move {
+            let predicted: Vec<Sample> = event.unchecked_ref::<PreciseEvent>().predicted_events().iter()
+                .filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok())
+                .map(|sample| self.pen_sample(&sample, PenPhase::Move, receipt_ns))
+                .collect();
+            closed.extend(self.route_pen(contact, tool, flags, BatchKind::Predicted, predicted, modifiers(event), receipt_ns));
+        }
+        self.hide_popups(closed);
+    }
+
+    fn pen_sample(&self, event: &web_sys::PointerEvent, phase: PenPhase, receipt_ns: u64) -> Sample {
+        let [x, y] = logical(event);
+        let scale = self.scale as f32;
+        Sample {
+            position: [x * scale, y * scale],
+            pressure: event.pressure(),
+            tilt: [(event.tilt_x() as f32).to_radians(), (event.tilt_y() as f32).to_radians()],
+            twist: (event.twist() as f32).to_radians(),
+            distance: 0.0,
+            time_ns: event_ns(event.time_stamp()).min(receipt_ns),
+            phase,
+            estimate: None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_pen(&mut self, contact: u64, tool: ToolKind, flags: SampleFlags, kind: BatchKind, samples: Vec<Sample>,
+        modifiers: KeyModifiers, receipt_ns: u64) -> Vec<PopupSlot> {
+        let mut closed = Vec::new();
+        for run in SampleRun::runs(&samples) {
+            let batch = ContentBatch::new(Arc::clone(&self.pen), contact, tool, kind, flags, receipt_ns, run);
+            closed.extend(self.input.route(RouterInput::Contact(ContactInput {
+                surface: None,
+                batch,
+                scale: self.scale as f32,
+                modifiers,
+                press_grant: None,
+            })));
+        }
+        closed
+    }
+
+    fn wheel(&mut self, event: web_sys::Event) {
+        let Ok(event) = event.dyn_into::<web_sys::WheelEvent>() else { return };
+        event.prevent_default();
+        let delta = [event.delta_x() as f32, event.delta_y() as f32];
+        let motion = match event.delta_mode() {
+            web_sys::WheelEvent::DOM_DELTA_LINE => ScrollMotion::wheel(delta.map(|lines| (lines * 40.0).round() as i32)),
+            web_sys::WheelEvent::DOM_DELTA_PAGE => ScrollMotion::wheel(delta.map(|pages| (pages * 120.0 * 3.0).round() as i32)),
+            _ => ScrollMotion::pixels(ScrollSource::Wheel, delta),
+        };
+        let position = [event.offset_x() as f32, event.offset_y() as f32];
+        let modifiers = KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() };
+        let closed = self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
+        self.hide_popups(closed);
+    }
+
+    fn drain_commands(&mut self) {
+        self.input.link.sync_sink();
+        while let Some(command) = COMMANDS.with(|commands| commands.borrow_mut().pop_front()) {
+            match command {
+                ShellCmd::OpenPopup(spec) => {
+                    let slot = spec.slot;
+                    let placement = self.input.open_popup(spec, self.scale);
+                    self.place_popup(slot, Some(placement));
+                }
+                ShellCmd::ClosePopup { slot, generation } => {
+                    if self.input.close_popup(slot, Some(generation), false) {
+                        self.place_popup(slot, None);
+                    }
+                }
+                ShellCmd::SetCursor(decision) => {
+                    self.cursors = decision;
+                    self.apply_cursor();
+                }
+                ShellCmd::SetTitle(title) => {
+                    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+                        document.set_title(&title);
+                    }
+                }
+                ShellCmd::RequestClose => self.input.link.request_close(),
+                _ => {}
+            }
+        }
+    }
+
+    fn hide_popups(&mut self, closed: Vec<PopupSlot>) {
+        for slot in closed {
+            self.place_popup(slot, None);
+        }
+    }
+
+    fn place_popup(&self, slot: PopupSlot, placement: Option<PopupPlacement>) {
+        let canvas = &self.layers[match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 }];
+        let style = canvas.style();
+        let Some(placement) = placement else {
+            let _ = style.set_property("display", "none");
+            return;
+        };
+        let rect = placement.rect_logical;
+        canvas.set_width(placement.extent_physical[0].max(1));
+        canvas.set_height(placement.extent_physical[1].max(1));
+        for (property, value) in [("left", rect.x), ("top", rect.y), ("width", rect.width), ("height", rect.height)] {
+            let _ = style.set_property(property, &format!("{value}px"));
+        }
+        let _ = style.set_property("display", "block");
+    }
+}
+
+fn logical(event: &web_sys::PointerEvent) -> [f32; 2] {
+    let precise: &PreciseEvent = event.unchecked_ref();
+    [precise.offset_x() as f32, precise.offset_y() as f32]
+}
+
+fn modifiers(event: &web_sys::PointerEvent) -> KeyModifiers {
+    KeyModifiers { ctrl: event.ctrl_key(), shift: event.shift_key(), alt: event.alt_key(), logo: event.meta_key() }
+}
+
+fn samples(event: &web_sys::PointerEvent, coalesced: bool) -> Vec<web_sys::PointerEvent> {
+    let history: Vec<_> = if coalesced {
+        event.get_coalesced_events().iter().filter_map(|value| value.dyn_into::<web_sys::PointerEvent>().ok()).collect()
+    } else {
+        Vec::new()
+    };
+    if history.is_empty() { vec![event.clone()] } else { history }
+}
+
+fn with_phase(mut samples: Vec<Sample>, phase: PenPhase) -> Vec<Sample> {
+    let last = samples.len().saturating_sub(1);
+    for (index, sample) in samples.iter_mut().enumerate() {
+        sample.phase = if index == last || phase == PenPhase::Hover { phase } else { PenPhase::Move };
+        sample.pressure = sample.gated_pressure();
+    }
+    samples
+}
+
+struct WebShellHandle;
+
+impl ShellHandle for WebShellHandle {
+    fn send(&self, cmd: ShellCmd) {
+        COMMANDS.with(|commands| commands.borrow_mut().push_back(cmd));
+        host::wake();
+    }
+
+    fn stop(&self) {}
+}
+
+struct WebCompositor {
+    frame_gate: Arc<FrameCallbackGate>,
+}
+
+impl WebCompositor {
+    fn surface(instance: &wgpu::Instance, layer: usize) -> Result<wgpu::Surface<'static>, String> {
+        let canvas = SHELL.with(|shell| shell.borrow().as_ref().map(|shell| shell.layers[layer].clone())).ok_or("The web shell is gone")?;
+        instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(|error| error.to_string())
+    }
+}
+
+impl CompositorPlatform for WebCompositor {
+    fn create_main_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        Self::surface(instance, 1)
+    }
+
+    fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
+        Self::surface(instance, match slot { PopupSlot::Menu => 2, PopupSlot::Tooltip => 3 })
+    }
+
+    fn crops_swapchain(&self) -> bool {
+        false
+    }
+
+    fn prefers_first_surface_format(&self) -> bool {
+        true
+    }
+
+    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
+
+    fn request_main_frame_callback(&self) {
+        if self.frame_gate.request() {
+            host::request_frame();
+        }
+    }
+
+    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
+        false
+    }
+
+    fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
+
+    fn request_popup_presentation_feedback(&self, _slot: PopupSlot, _seq: u64) -> bool {
+        false
+    }
+
+    fn commit_main_only(&self) {}
+
+    fn flush(&self) {}
+}

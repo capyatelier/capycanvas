@@ -62,7 +62,7 @@ impl HostRequests {
                 edit.job = Some((revision, control.clone()));
                 let (gpu, job) = (edit.gpu.clone(), (edit.workflow.original.clone(), edit.workflow.context.clone(), plan));
                 let owner = self.owner.clone();
-                let _ = self.previews.submit(move || {
+                let _ = self.previews.run(move || {
                     let result = compare(&gpu, job, &control);
                     owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Color(ColorResult::Compared(revision, result)) }));
                 });

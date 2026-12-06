@@ -1,3 +1,6 @@
+mod frame;
+
+pub use frame::FrameScheduler;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
@@ -117,7 +120,10 @@ pub trait LoopBody: 'static {
 
 pub const RUN_AGAIN: Option<u64> = Some(0);
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type LoopStart = Box<dyn FnOnce() -> Option<Box<dyn LoopBody>> + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type LoopStart = Box<dyn FnOnce() -> Option<Box<dyn LoopBody>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoopRole {
@@ -127,9 +133,40 @@ pub enum LoopRole {
     Canvas,
 }
 
+impl LoopRole {
+    pub const ALL: [Self; 4] = [Self::Ui, Self::Owner, Self::Compositor, Self::Canvas];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+pub type Job = Box<dyn FnOnce() + Send>;
+
+pub trait JobRunner: Send + Sync + 'static {
+    fn submit(&self, job: Job) -> bool;
+}
+
+pub type JobLane = Arc<dyn JobRunner>;
+
+impl dyn JobRunner {
+    pub fn run(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        self.submit(Box::new(job))
+    }
+}
+
 pub trait LoopHost: Send + Sync + 'static {
     fn waker(&self, clock: Arc<dyn RuntimeClock>) -> Arc<dyn LoopWaker>;
     fn start(&self, role: LoopRole, start: LoopStart, waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String>;
+    fn job_lane(&self, name: &str) -> Result<JobLane, String>;
+}
+
+struct ThreadLane(Mutex<mpsc::Sender<Job>>);
+
+impl JobRunner for ThreadLane {
+    fn submit(&self, job: Job) -> bool {
+        self.0.lock().unwrap().send(job).is_ok()
+    }
 }
 
 pub fn run(body: &mut dyn LoopBody, waker: &dyn LoopWaker) {
@@ -148,6 +185,25 @@ impl LoopHost for ThreadLoopHost {
         Arc::new(CondvarWaker::new(clock))
     }
 
+    fn job_lane(&self, name: &str) -> Result<JobLane, String> {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(ThreadLane(Mutex::new(tx))))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start(&self, _role: LoopRole, _start: LoopStart, _waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
+        Err("This platform runs loops without threads".into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn start(&self, role: LoopRole, start: LoopStart, waker: Arc<dyn LoopWaker>) -> Result<Box<dyn ShellJoin>, String> {
         let name = match role {
             LoopRole::Ui => "ctk-ui",
@@ -191,6 +247,24 @@ mod tests {
             self.seen.send((name, self.renders)).unwrap();
             (self.renders == 1).then_some(0)
         }
+    }
+
+    #[test]
+    fn a_thread_lane_runs_jobs_in_order_off_the_submitter_and_ends_with_its_last_handle() {
+        let lane = ThreadLoopHost.job_lane("lane-test").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let submitter = std::thread::current().id();
+        for index in 0..3 {
+            let tx = tx.clone();
+            assert!(lane.submit(Box::new(move || tx.send((index, std::thread::current().id())).unwrap())));
+        }
+        drop((lane, tx));
+        for index in 0..3 {
+            let (received, thread) = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(received, index);
+            assert_ne!(thread, submitter);
+        }
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(1)), Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 
     #[test]

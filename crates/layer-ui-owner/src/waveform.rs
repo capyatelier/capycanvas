@@ -1,6 +1,7 @@
+use ctk_runtime::platform::JobLane;
 use crate::{
     capy_app::{waveform_key, waveform_pool},
-    owner::OwnerSender, owner_state::OwnerMsg, worker::SerialWorker,
+    owner::OwnerSender, owner_state::OwnerMsg,
 };
 use ctk_runtime::state::CompMsg;
 use layer_ui::snapshot::WaveformRequest;
@@ -37,11 +38,11 @@ impl WaveformUpload {
         }
     }
 
-    pub fn poll(&mut self, idle: bool, worker: &SerialWorker) -> Option<CompMsg> {
+    pub fn poll(&mut self, idle: bool, worker: &JobLane) -> Option<CompMsg> {
         if !idle { return None; }
         if !self.running && let Some(source) = self.queued.take() {
             let owner = self.owner.clone();
-            self.running = worker.submit(move || {
+            self.running = worker.run(move || {
                 owner.send(OwnerMsg::WaveformPrepared { revision: source.revision, pixels: source.pixels() });
             });
         }

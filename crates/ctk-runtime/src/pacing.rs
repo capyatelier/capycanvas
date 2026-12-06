@@ -28,7 +28,7 @@ pub trait PresentationClock: Send + Sync + 'static {
 }
 
 #[derive(Default)]
-pub(crate) struct NullPresentationClock;
+pub struct NullPresentationClock;
 
 impl PresentationClock for NullPresentationClock {
     fn refresh(&self) -> Option<u64> {

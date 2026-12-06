@@ -2,7 +2,8 @@ use crate::capy_app::{brush_stamp_key, brush_stamp_pool, brush_swatch_key, brush
 use layer_ui_app::TextureNamespace;
 use crate::owner::OwnerSender;
 use crate::owner_state::{BrushPixelsReady, OwnerMsg};
-use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
+use crate::pixel_work::premultiply_rgba8;
+use ctk_runtime::platform::JobLane;
 use ctk_runtime::state::{CompMsg, TextureKey, TexturePoolSpec};
 use layer_render::CanvasRenderer;
 use layer_ui::{BrushStamp, SWATCH_FRAME, Theme, UiSession};
@@ -55,7 +56,7 @@ impl PreviewSlot {
 }
 
 pub(crate) struct BrushTextureUploads {
-    worker: SerialWorker,
+    worker: JobLane,
     owner: OwnerSender,
     next_ticket: u64,
     swatches: HashMap<u32, u64>,
@@ -63,7 +64,7 @@ pub(crate) struct BrushTextureUploads {
 }
 
 impl BrushTextureUploads {
-    pub fn new(worker: SerialWorker, owner: OwnerSender) -> Self {
+    pub fn new(worker: JobLane, owner: OwnerSender) -> Self {
         Self { worker, owner, next_ticket: 0, swatches: HashMap::new(), previews: Default::default() }
     }
 
@@ -88,7 +89,7 @@ impl BrushTextureUploads {
         self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
         let ticket = self.next_ticket;
         let owner = self.owner.clone();
-        self.worker.submit(move || {
+        self.worker.run(move || {
             owner.send(OwnerMsg::BrushPixelsReady(BrushPixelsReady { ticket, key, pool, width, height, rgba: pixels() }));
         }).then_some(ticket)
     }
@@ -224,7 +225,7 @@ mod tests {
     #[test]
     fn bundled_brush_uploads_match_every_shipped_theme_image_pixel_for_pixel() {
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
-        let mut uploads = BrushTextureUploads::new(SerialWorker::new("capy-pixels").unwrap(), owner);
+        let mut uploads = BrushTextureUploads::new(crate::test_job_lane(), owner);
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/brush-previews");
         for id in layer_ui::brush_ids() {
             uploads.queue_bundled_swatch(id, None);
@@ -257,7 +258,7 @@ mod tests {
 
     #[test]
     fn preview_worker_keeps_only_latest_geometry_and_discards_cancelled_receipts() {
-        let worker = SerialWorker::new("capy-pixels").unwrap();
+        let worker = crate::test_job_lane();
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(worker, owner);
         let toolbar = PreviewSource::Toolbar;

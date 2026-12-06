@@ -252,6 +252,18 @@ pub struct TouchInput {
     pub time: InputTimestamp,
 }
 
+pub struct InWindowMenu {
+    pub generation: u64,
+    pub rect: ctk_scene::Rect,
+    pub input_region: Option<ctk_scene::HitTestRegions>,
+}
+
+impl InWindowMenu {
+    fn local(&self, position: [f32; 2]) -> [f32; 2] {
+        Point::<WindowLogical>::from_array(position).to_popup_local(self.rect).to_array()
+    }
+}
+
 impl RouterInput {
     pub fn touch_frame(scale: f32, mut contacts: Vec<TouchInput>) -> Option<Self> {
         contacts.sort_by_key(|contact| contact.time.event_ns);
@@ -283,6 +295,7 @@ pub struct InputRouter {
     next_touch_id: u64,
     pending_touch: Vec<TouchInput>,
     pending_touch_scale: f32,
+    in_window_menu: Option<InWindowMenu>,
     content_touch_candidate: Option<(u64, u64)>,
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
@@ -312,6 +325,7 @@ impl InputRouter {
             next_touch_id: 1,
             pending_touch: Vec::new(),
             pending_touch_scale: 1.0,
+            in_window_menu: None,
             content_touch_candidate: None,
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
@@ -368,6 +382,26 @@ impl InputRouter {
 
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {
         self.shared.ui.pin_presented_scene_at(pos)
+    }
+
+    pub fn place_in_window_menu(&mut self, menu: Option<InWindowMenu>) {
+        self.in_window_menu = menu;
+    }
+
+    pub fn in_window_menu_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
+        let menu = self.in_window_menu.as_ref().filter(|menu| menu.rect.contains(position))?;
+        let local = menu.local(position);
+        if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) {
+            return None;
+        }
+        Some((PopupSurface { slot: PopupSlot::Menu, generation: menu.generation }, local))
+    }
+
+    fn in_window_local(&self, target: CaptureTarget, position: [f32; 2]) -> [f32; 2] {
+        match (target, self.in_window_menu.as_ref()) {
+            (CaptureTarget::Popup(surface), Some(menu)) if surface.slot == PopupSlot::Menu && surface.generation == menu.generation => menu.local(position),
+            _ => position,
+        }
     }
 
     fn dismisses_menu_at(&self, pos: [f32; 2]) -> bool {
@@ -611,7 +645,11 @@ impl InputRouter {
     fn route_touch(&mut self, contact: TouchInput, scale: f32, content: &mut Vec<ContentTouch>, emit: &mut impl FnMut(RouterAction)) {
         let TouchInput { slot, surface, phase, position_logical, press_grant, time } = contact;
         match (phase, position_logical.filter(|[x, y]| x.is_finite() && y.is_finite())) {
-            (PointerPhase::Down, Some(pos)) => {
+            (PointerPhase::Down, Some(window_pos)) => {
+                let (surface, pos) = match surface {
+                    Some(surface) => (Some(surface), window_pos),
+                    None => self.in_window_menu_hit(window_pos).map_or((None, window_pos), |(surface, local)| (Some(surface), local)),
+                };
                 self.withdraw_content_hover(emit);
                 self.shared.shell.remember_hover(None);
                 let contact_id = self.next_touch_id;
@@ -670,6 +708,8 @@ impl InputRouter {
                 );
             }
             (PointerPhase::Move, Some(pos)) => {
+                let Some(&(_, _, target)) = self.touch_contacts.get(&slot) else { return };
+                let pos = self.in_window_local(target, pos);
                 let Some((contact_id, stored_pos, target)) = self.touch_contacts.get_mut(&slot)
                 else {
                     return;
@@ -693,7 +733,7 @@ impl InputRouter {
                 else {
                     return;
                 };
-                let pos = position.unwrap_or(last_pos);
+                let pos = position.map_or(last_pos, |position| self.in_window_local(target, position));
                 self.deliver_touch(
                     target, contact_id, phase, pos, scale, None, None, time, content,
                 );

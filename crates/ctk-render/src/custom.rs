@@ -51,9 +51,6 @@ impl PrewarmQueue {
         self.tasks.push(Box::new(task));
     }
 
-    #[cfg(target_arch = "wasm32")]
-    fn push(&mut self, _task: impl FnOnce() + 'static) {}
-
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn spawn(self) -> PrewarmHandle {
         if self.tasks.is_empty() {
@@ -72,7 +69,7 @@ impl PrewarmQueue {
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn spawn(self) -> PrewarmHandle {
+    pub(crate) fn spawn(self) -> PrewarmHandle {
         PrewarmHandle {}
     }
 }

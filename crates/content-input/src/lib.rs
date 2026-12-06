@@ -79,6 +79,12 @@ pub struct Sample {
     pub estimate: Option<Estimate>,
 }
 
+impl Sample {
+    pub fn gated_pressure(&self) -> f32 {
+        if matches!(self.phase, PenPhase::Down | PenPhase::Move) { self.pressure } else { 0.0 }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchKind {
     Real,
@@ -188,6 +194,10 @@ pub struct InputDevice {
 
 impl InputDevice {
     pub const UPRIGHT_TILT: [[f32; 2]; 2] = [[1., 0.], [0., 1.]];
+
+    pub fn pen(id: u64, axes: Axes, features: DeviceFeatures, buttons: u8) -> Self {
+        Self { id, class: DeviceClass::Pen, identity: DeviceIdentity::default(), axes, features, buttons, tilt_frame: Self::UPRIGHT_TILT }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

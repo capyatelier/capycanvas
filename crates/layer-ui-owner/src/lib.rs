@@ -6,7 +6,6 @@ mod filter_previews;
 mod tile_images;
 mod waveform;
 mod pixel_work;
-mod worker;
 mod proof_work;
 mod stroke_recording;
 mod brush_textures;
@@ -26,3 +25,9 @@ pub use owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 pub use owner_state::{
     OwnerMsg, OwnerQuery, dark_theme_from_env, dark_theme_override_from_env,
 };
+
+#[cfg(test)]
+pub(crate) fn test_job_lane() -> ctk_runtime::platform::JobLane {
+    use ctk_runtime::platform::LoopHost;
+    ctk_runtime::platform::ThreadLoopHost.job_lane("capy-pixels").unwrap()
+}

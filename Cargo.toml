@@ -11,6 +11,7 @@ members = [
     "crates/contact-gestures",
     "crates/content-input",
     "crates/ctk-loop",
+    "crates/ctk-web",
     "crates/ctk-scene",
     "crates/ctk-render",
     "crates/ctk",

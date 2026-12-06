@@ -5,7 +5,8 @@ use layer_core::color::ProofRecipe;
 use layer_render::CanvasRenderer;
 use layer_ui::{ColorFeatureError, UiChange, UiSession, proof_panel::{PrintProofEdit, PrintProofRevision, PrintProofSettings, PrintProofView}, proof_workflow::{ProofPreparation, ProofView}};
 
-use crate::{OwnerMsg, OwnerSender, worker::SerialWorker};
+use crate::{OwnerMsg, OwnerSender};
+use ctk_runtime::platform::JobLane;
 
 struct Job {
     owner: u64,
@@ -14,7 +15,7 @@ struct Job {
 }
 
 pub(crate) struct ProofWork {
-    worker: SerialWorker,
+    worker: JobLane,
     sender: OwnerSender,
     owner: Option<u64>,
     epoch: u64,
@@ -32,7 +33,7 @@ pub(crate) struct ProofWork {
 }
 
 impl ProofWork {
-    pub(crate) fn new(worker: SerialWorker, sender: OwnerSender, library: Option<std::path::PathBuf>) -> Self {
+    pub(crate) fn new(worker: JobLane, sender: OwnerSender, library: Option<std::path::PathBuf>) -> Self {
         Self { worker, sender, library, owner: None, epoch: 0, saved: None, draft: Default::default(), view: Default::default(),
             active: None, queued: None, serial: 0, uploaded: None, upload_serial: 0, revision: 0, error: None }
     }
@@ -107,7 +108,7 @@ impl ProofWork {
         let worker_cancelled = cancelled.clone();
         let sender = self.sender.clone();
         let library = self.library.clone();
-        if self.worker.submit(move || {
+        if self.worker.run(move || {
             let result = job.preparation.build(|| worker_cancelled.load(Ordering::Acquire)).and_then(|lut| {
                 let preserved = job.preparation.replaced().is_some();
                 layer_host::profiles::preserve_replaced_proof(library.as_deref(), job.preparation.replaced(), &job.preparation.recipe)?;
@@ -193,7 +194,7 @@ impl ProofWork {
             match renderer.set_proof(lut, enabled, gamut) {
                 Ok(rx) => {
                     let sender = self.sender.clone();
-                    if !self.worker.submit(move || {
+                    if !self.worker.run(move || {
                         let result = rx.recv().unwrap_or_else(|_| Err("Proof GPU publication stopped".into()));
                         sender.send(OwnerMsg::ProofUploaded { owner, serial, result });
                     }) {

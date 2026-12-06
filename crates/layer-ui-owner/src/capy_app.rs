@@ -3238,7 +3238,7 @@ mod tests {
         let sink = CapyActionSink::new(owner.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner.clone(), Arc::new(CapyChrome::default()));
         let mut upload = crate::waveform::WaveformUpload::new(owner);
-        let worker = crate::worker::SerialWorker::new("capy-pixels").unwrap();
+        let worker = crate::test_job_lane();
         let mut show = |snapshot: &UiSnapshot| {
             let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snapshot.clone()), now_ns: 0 });
             for action in app.build_scene([1400., 900.], 1., 0).actions {

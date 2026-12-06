@@ -917,6 +917,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctk-web"
+version = "1.1.0"
+dependencies = [
+ "accesskit",
+ "content-input",
+ "ctk",
+ "ctk-loop",
+ "ctk-runtime",
+ "ctk-scene",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+]
+
+[[package]]
 name = "ctk-win32"
 version = "1.1.0"
 dependencies = [

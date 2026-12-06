@@ -1,6 +1,6 @@
 use super::{DrawingTabStore, OwnerSender};
-use crate::{HostServices, OwnerMsg, worker::SerialWorker};
-use ctk_runtime::platform::ShellHandle;
+use crate::{HostServices, OwnerMsg};
+use ctk_runtime::platform::{JobLane, LoopHost, ShellHandle};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
@@ -319,8 +319,8 @@ fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> 
 }
 
 pub(super) struct HostRequests {
-    worker: SerialWorker,
-    previews: SerialWorker,
+    worker: JobLane,
+    previews: JobLane,
     owner: OwnerSender,
     comp: CompSender,
     services: Arc<dyn HostServices>,
@@ -343,8 +343,8 @@ pub(super) struct HostRequests {
 }
 
 impl HostRequests {
-    pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
+    pub(super) fn new(host: &dyn LoopHost, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
+        Ok(Self { worker: host.job_lane("capy-file-requests")?, previews: host.job_lane("capy-export-previews")?, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false })
     }
@@ -383,7 +383,7 @@ impl HostRequests {
         let (owner, services, fallback) = (self.owner.clone(), self.services.clone(), origin.clone());
         let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
         self.opening += 1;
-        if !self.worker.submit(move || {
+        if !self.worker.run(move || {
             let result = job(services.as_ref(), control.cancellation_flag());
             owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
         }) {
@@ -695,7 +695,7 @@ impl HostRequests {
         let before = self.before.filter(|(shown, _)| *shown == id).map(|(_, transparent)| transparent);
         self.preview = Some(PreviewJob { id, revision, control: control.clone() });
         let owner = self.owner.clone();
-        let _ = self.previews.submit(move || {
+        let _ = self.previews.run(move || {
             let images = render_comparison(&gpu, source.capture, &recipe, &control, before.is_none()).map(|(pixels, transparent, after)| {
                 let preview = ExportDialogPreview { ready: !after.range_blocked, transparent: transparent.or(before.flatten()), range_exceeded: after.range_blocked };
                 (pixels, comparison_rgba(after.sdr_base.as_ref().unwrap_or(&after.after)), preview)
@@ -744,7 +744,7 @@ impl HostRequests {
 
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
         let owner = self.owner.clone();
-        if !self.worker.submit(move || owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: job() }))) {
+        if !self.worker.run(move || owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: job() }))) {
             self.owner.send(OwnerMsg::HostCompleted(HostCompletion {
                 id, result: ResultKind::Stopped,
             }));

@@ -1,6 +1,7 @@
 use crate::capy_app::{CapyUiEvent, CapyUiSender, filter_preview_key, filter_preview_pool};
 use crate::owner::OwnerSender;
-use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
+use crate::pixel_work::premultiply_rgba8;
+use ctk_runtime::platform::JobLane;
 use crate::owner_state::{DecodedFilterPreview, FilterPreviewDemand, OwnerMsg};
 use ctk_runtime::state::{CompMsg, Delivery, UiMsg};
 use layer_canvas_host::display_color::ViewColor;
@@ -37,7 +38,7 @@ fn split_atlas(atlas: FilterPreviewImage, space: RgbSpace) -> Vec<DecodedFilterP
 
 pub(crate) struct FilterPreviewUpload {
     owner: OwnerSender,
-    worker: SerialWorker,
+    worker: JobLane,
     demand: FilterPreviewDemand,
     key: Option<String>,
     revision: u64,
@@ -52,7 +53,7 @@ pub(crate) struct FilterPreviewUpload {
 }
 
 impl FilterPreviewUpload {
-    pub fn new(owner: OwnerSender, worker: SerialWorker) -> Self {
+    pub fn new(owner: OwnerSender, worker: JobLane) -> Self {
         Self {
             owner, worker, demand: FilterPreviewDemand::default(), key: None, revision: 0,
             retained: Vec::new(), bundled_pending: HashSet::new(),
@@ -110,7 +111,7 @@ impl FilterPreviewUpload {
                 self.decoding_bundled = true;
                 self.bundled_pending.extend(missing.iter().cloned());
                 let owner = self.owner.clone();
-                let _ = self.worker.submit(move || {
+                let _ = self.worker.run(move || {
                     owner.send(OwnerMsg::DecodedFilterPreviews { revision: None, rows: decode_bundled(missing) });
                 });
             }
@@ -141,7 +142,7 @@ impl FilterPreviewUpload {
             let revision = self.revision;
             self.decoding_custom = Some(revision);
             let space = self.view_color.map_or(RgbSpace::Srgb, ViewColor::space);
-            let _ = self.worker.submit(move || {
+            let _ = self.worker.run(move || {
                 owner.send(OwnerMsg::DecodedFilterPreviews { revision: Some(revision), rows: split_atlas(atlas, space) });
             });
         }

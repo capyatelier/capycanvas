@@ -1,7 +1,7 @@
 use crate::capy_app::{tile_image_key, tile_image_pool};
 use crate::owner::OwnerSender;
 use crate::owner_state::OwnerMsg;
-use crate::worker::SerialWorker;
+use ctk_runtime::platform::JobLane;
 use ctk_runtime::state::CompMsg;
 use layer_render::CanvasRenderer;
 use layer_ui::UiSession;
@@ -10,13 +10,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) struct TileImages {
-    worker: SerialWorker,
+    worker: JobLane,
     owner: OwnerSender,
     uploaded: HashSet<u64>,
 }
 
 impl TileImages {
-    pub fn new(worker: SerialWorker, owner: OwnerSender) -> Self { Self { worker, owner, uploaded: HashSet::new() } }
+    pub fn new(worker: JobLane, owner: OwnerSender) -> Self { Self { worker, owner, uploaded: HashSet::new() } }
 
     pub fn poll<R: CanvasRenderer>(&mut self, session: &UiSession<R>) {
         let mut shown: Vec<(TileImage, Arc<str>, u32)> = session.shown_paper_ids().into_iter()
@@ -35,7 +35,7 @@ impl TileImages {
             };
             let Some(preview) = preview.filter(|preview| preview.len() == (side * side) as usize) else { continue };
             let owner = self.owner.clone();
-            let submitted = self.worker.submit(move || {
+            let submitted = self.worker.run(move || {
                 let rgba = preview.iter().flat_map(|&value| match kind {
                     TileImage::BrushTip => [value; 4],
                     TileImage::Paper | TileImage::BrushTexture => [value, value, value, 255],

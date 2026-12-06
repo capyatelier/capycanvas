@@ -522,7 +522,7 @@ impl PooledPopupState {
                 let wgpu_surface = platform.create_popup_surface(instance, slot)?;
                 configure_hal_ui_surface(&wgpu_surface);
                 let caps = wgpu_surface.get_capabilities(adapter);
-                let format = pick_surface_format(&caps);
+                let format = pick_surface_format(&caps, platform.prefers_first_surface_format());
                 let alpha_mode = pick_alpha_mode(&caps);
                 let present_mode = pick_present_mode(SurfaceRole::Popup, &caps);
                 (
@@ -815,7 +815,7 @@ fn configure_hal_ui_surface(surface: &wgpu::Surface<'_>) {
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
 fn configure_hal_ui_surface(_surface: &wgpu::Surface<'_>) {}
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
@@ -825,7 +825,7 @@ fn pre_rotate_hal_ui_surface(surface: &wgpu::Surface<'_>, clockwise_quarter_turn
     }
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
 fn pre_rotate_hal_ui_surface(_surface: &wgpu::Surface<'_>, _clockwise_quarter_turns: u32) {}
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
@@ -833,7 +833,7 @@ fn time_hal_ui_present(surface: &wgpu::Surface<'_>, seq: u64) -> bool {
     u32::try_from(seq).is_ok_and(|id| unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| hal.time_next_present(id)))
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
 fn time_hal_ui_present(_surface: &wgpu::Surface<'_>, _seq: u64) -> bool {
     false
 }
@@ -847,23 +847,23 @@ fn past_hal_ui_presentations(surface: &wgpu::Surface<'_>) -> Vec<crate::pacing::
     })
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_arch = "wasm32"))]
 fn past_hal_ui_presentations(_surface: &wgpu::Surface<'_>) -> Vec<crate::pacing::PresentedFrame> {
     Vec::new()
 }
 
-fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
-    for candidate in [
+fn pick_surface_format(caps: &wgpu::SurfaceCapabilities, prefer_first: bool) -> wgpu::TextureFormat {
+    const CANDIDATES: [wgpu::TextureFormat; 4] = [
         wgpu::TextureFormat::Bgra8Unorm,
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Bgra8UnormSrgb,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-    ] {
-        if caps.formats.contains(&candidate) {
-            return candidate;
-        }
-    }
-    caps.formats[0]
+    ];
+    let preferred = caps.formats.first().filter(|format| prefer_first && CANDIDATES.contains(format));
+    preferred
+        .or_else(|| CANDIDATES.iter().find(|candidate| caps.formats.contains(candidate)))
+        .copied()
+        .unwrap_or(caps.formats[0])
 }
 
 fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
@@ -976,7 +976,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 configure_hal_ui_surface(&wgpu_surface);
                 let gpu = gpu_factory.create_for_surface(&instance, &wgpu_surface)?;
                 let caps = wgpu_surface.get_capabilities(&gpu.adapter);
-                let format = pick_surface_format(&caps);
+                let format = pick_surface_format(&caps, platform.prefers_first_surface_format());
                 let alpha_mode = pick_alpha_mode(&caps);
                 let present_mode = pick_present_mode(SurfaceRole::MainWindow, &caps);
                 (

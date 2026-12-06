@@ -13,7 +13,7 @@ use crate::capy_app::{
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
 use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSource};
 use crate::filter_previews::FilterPreviewUpload;
-use crate::worker::SerialWorker;
+use ctk_runtime::platform::JobLane;
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
 };
@@ -509,11 +509,11 @@ impl ThumbnailUploadQueue {
         Some(entry)
     }
 
-    fn prepare(&self, worker: &SerialWorker, image: layer_render::ReadbackImage, space: layer_core::color::RgbSpace) {
+    fn prepare(&self, worker: &JobLane, image: layer_render::ReadbackImage, space: layer_core::color::RgbSpace) {
         let request = image.request_id;
         if self.pending.contains_key(&request) {
             let owner = self.owner.clone();
-            worker.submit(move || owner.send(OwnerMsg::LayerThumbnailReady {
+            worker.run(move || owner.send(OwnerMsg::LayerThumbnailReady {
                 request, pixels: crate::pixel_work::thumbnail_pixels(image, space),
             }));
         }
@@ -625,7 +625,7 @@ struct OwnerRuntime {
     filter_previews: FilterPreviewUpload,
     tile_images: crate::tile_images::TileImages,
     requests: HostRequests,
-    pixel_work: SerialWorker,
+    pixel_work: JobLane,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
     navigator: NavigatorRequest,
@@ -2894,8 +2894,8 @@ impl OwnerRuntime {
         let initial_snapshot = UiSnapshot::from_state(session.state(), initial_change, 0)
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
-        let pixel_work = SerialWorker::new("capy-pixels")?;
-        let requests = HostRequests::new(owner_tx.clone(), comp_tx.clone(), init.services.clone(), init.platform.clone())?;
+        let pixel_work = init.loop_host.job_lane("capy-pixels")?;
+        let requests = HostRequests::new(init.loop_host.as_ref(), owner_tx.clone(), comp_tx.clone(), init.services.clone(), init.platform.clone())?;
         let mut rt = Self {
             loop_host: init.loop_host.clone(),
             parent: init.parent,
@@ -4282,7 +4282,7 @@ mod tests {
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (sender, rx) = owner_channel(Arc::new(NoopWaker));
-        let mut work = crate::proof_work::ProofWork::new(SerialWorker::new("capy-pixels").unwrap(), sender, None);
+        let mut work = crate::proof_work::ProofWork::new(crate::test_job_lane(), sender, None);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();
@@ -5589,7 +5589,7 @@ mod tests {
         let tip = view.tip_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.id.clone(), well.preview_size))).expect("the brush shows tips");
         let texture = view.texture_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.preview_key.clone(), well.preview_size))).expect("the brush shows textures");
         let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
-        let mut images = crate::tile_images::TileImages::new(SerialWorker::new("capy-pixels").unwrap(), owner);
+        let mut images = crate::tile_images::TileImages::new(crate::test_job_lane(), owner);
         images.poll(&session);
         let uploads: Vec<_> = (0..view.tip_well.as_ref().unwrap().tiles.len() + view.texture_well.as_ref().unwrap().tiles.len()).map(|_| {
             let OwnerMsg::TileImageReady(upload) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("a finished tile upload") };
@@ -6001,7 +6001,7 @@ mod tests {
         assert!(queue.deferred.is_empty());
 
         let space = layer_core::color::RgbSpace::DisplayP3;
-        let worker = SerialWorker::new("capy-pixels").unwrap();
+        let worker = crate::test_job_lane();
         queue.prepare(&worker, layer_render::ReadbackImage {
             request_id: req1, width: 1, height: 2, stride: 8,
             bytes: vec![200, 150, 50, 87, 255, 0, 255, 255, 123, 66, 40, 0],
@@ -6234,7 +6234,7 @@ mod tests {
         let (b1, b2) = (duplicate(), duplicate());
         assert!(b1 >= layer_ui::OWN_BRUSH_FIRST && b1 != b2);
 
-        let worker = SerialWorker::new("capy-pixels").unwrap();
+        let worker = crate::test_job_lane();
         let (pixel_owner, rx) = owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(worker.clone(), pixel_owner);
         let next_upload = |uploads: &mut BrushTextureUploads| {
@@ -6408,7 +6408,7 @@ mod tests {
         session.frame(1_000_000, 1_000_000).unwrap();
         assert!(session.filter_previews_idle());
         let (decode_owner, decoded_rx) = owner_channel(Arc::new(NoopWaker));
-        let mut filters = FilterPreviewUpload::new(decode_owner, SerialWorker::new("capy-pixels").unwrap());
+        let mut filters = FilterPreviewUpload::new(decode_owner, crate::test_job_lane());
         let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
             .expect("default catalog includes a bundled preview").id.clone();
         let (ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();

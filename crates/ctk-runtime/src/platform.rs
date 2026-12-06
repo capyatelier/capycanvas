@@ -6,7 +6,7 @@ use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
-    CondvarWaker, LoopBody, LoopHost, LoopRole, LoopStart, LoopWaker, RuntimeClock, ShellJoin,
+    CondvarWaker, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopRole, LoopStart, LoopWaker, RuntimeClock, ShellJoin,
     StdMonotonicClock, ThreadLoopHost,
 };
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
@@ -55,6 +55,9 @@ pub trait CompositorPlatform: Send + 'static {
     ) -> Result<wgpu::Surface<'static>, String>;
     fn crops_swapchain(&self) -> bool {
         true
+    }
+    fn prefers_first_surface_format(&self) -> bool {
+        false
     }
     fn set_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
     fn finish_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
