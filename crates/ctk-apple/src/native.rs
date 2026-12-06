@@ -22,7 +22,7 @@ pub(crate) trait NativeWindow {
 pub(crate) struct OpenedWindow {
     pub(crate) native: Rc<dyn NativeWindow>,
     pub(crate) host_layer: Retained<CALayer>,
-    pub(crate) link: Retained<CADisplayLink>,
+    pub(crate) link: Option<Retained<CADisplayLink>>,
     pub(crate) screen_extent: Option<[u32; 2]>,
     pub(crate) screen_ppi: Option<f32>,
 }

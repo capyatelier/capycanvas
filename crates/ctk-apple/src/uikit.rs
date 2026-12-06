@@ -1,28 +1,28 @@
 use crate::clock::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
-use crate::vsync::VsyncTarget;
+use crate::vsync::{FALLBACK_PERIOD_NS, Vsync, VsyncTarget};
 use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::ShellLaunchConfig;
-use ctk_runtime::state::ShellCmd;
+use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::CGRect;
 use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSSet, NSString};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_ui_kit::{
     UIApplication, UIApplicationDelegate, UIEvent, UIResponder, UIScene, UISceneConnectionOptions,
-    UISceneDelegate, UISceneSession, UITouch, UITraitEnvironment, UIView, UIViewController,
-    UIWindow, UIWindowScene, UIWindowSceneDelegate,
+    UISceneDelegate, UISceneSession, UITouch, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
+    UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
@@ -136,9 +136,54 @@ impl ImmersiveController {
     }
 }
 
+struct UpdateIvars {
+    vsync: Arc<Vsync>,
+    refresh: RefCell<RefreshEstimate>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleUpdateTarget"]
+    #[ivars = UpdateIvars]
+    struct UpdateTarget;
+
+    impl UpdateTarget {
+        #[unsafe(method(update:))]
+        fn update(&self, link: &UIUpdateLink) {
+            let Some(info) = link.currentUpdateInfo() else { return };
+            let expected_present_ns = seconds_to_ns(info.estimatedPresentationTime());
+            let period_ns = self.ivars().refresh.borrow_mut().observe(expected_present_ns).unwrap_or(FALLBACK_PERIOD_NS);
+            let deadline_ns = seconds_to_ns(info.completionDeadlineTime()).min(expected_present_ns);
+            self.ivars().vsync.frame(FrameTarget { expected_present_ns, deadline_ns, period_ns });
+        }
+    }
+);
+
+struct ImmediateUpdates {
+    link: Retained<UIUpdateLink>,
+    _target: Retained<UpdateTarget>,
+}
+
+impl ImmediateUpdates {
+    fn start(mtm: MainThreadMarker, view: &UIView, range: CAFrameRateRange, vsync: &Arc<Vsync>) -> Self {
+        let target = UpdateTarget::alloc(mtm).set_ivars(UpdateIvars { vsync: Arc::clone(vsync), refresh: RefCell::default() });
+        let target: Retained<UpdateTarget> = unsafe { msg_send![super(target), init] };
+        let link = UIUpdateLink::updateLinkForView(view);
+        link.setPreferredFrameRateRange(range);
+        link.setWantsImmediatePresentation(true);
+        link.setWantsLowLatencyEventDispatch(true);
+        unsafe { link.addActionToPhase_target_selector(&UIUpdateActionPhase::afterEventDispatch(mtm), &target, sel!(update:)) };
+        link.setRequiresContinuousUpdates(true);
+        link.setEnabled(true);
+        Self { link, _target: target }
+    }
+}
+
 struct UIKitWindow {
     window: Retained<UIWindow>,
     view: Retained<CtkView>,
+    updates: Option<ImmediateUpdates>,
 }
 
 impl NativeWindow for UIKitWindow {
@@ -170,6 +215,9 @@ impl NativeWindow for UIKitWindow {
     fn start_move(&self) {}
 
     fn close(&self) {
+        if let Some(updates) = &self.updates {
+            updates.link.setEnabled(false);
+        }
         self.window.setHidden(true);
     }
 }
@@ -178,7 +226,7 @@ thread_local! {
     static SCENE: RefCell<Option<Retained<UIWindowScene>>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, target: &VsyncTarget) -> Result<OpenedWindow, String> {
+pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vsync: &Arc<Vsync>) -> Result<OpenedWindow, String> {
     let scene = SCENE.with(|scene| scene.borrow().clone()).ok_or("No window scene is connected")?;
     let window = UIWindow::initWithWindowScene(UIWindow::alloc(mtm), &scene);
     let bounds = window.bounds();
@@ -189,15 +237,22 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, ta
     window.setRootViewController(Some(&controller));
     window.makeKeyAndVisible();
     let host_layer = view.layer();
-    let target: &AnyObject = target;
-    let link: Retained<CADisplayLink> = unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(tick:)) };
     let screen = scene.screen();
     let maximum = screen.maximumFramesPerSecond() as f32;
-    link.setPreferredFrameRateRange(CAFrameRateRange { minimum: maximum.min(60.0), maximum, preferred: maximum });
+    let range = CAFrameRateRange { minimum: maximum.min(60.0), maximum, preferred: maximum };
+    let (link, updates) = if available!(ios = 18.0) {
+        (None, Some(ImmediateUpdates::start(mtm, &view, range, vsync)))
+    } else {
+        let target = VsyncTarget::new(Arc::clone(vsync));
+        let target: &AnyObject = &target;
+        let link: Retained<CADisplayLink> = unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(tick:)) };
+        link.setPreferredFrameRateRange(range);
+        (Some(link), None)
+    };
     let (screen_bounds, scale) = (screen.bounds(), screen.scale());
     let extent = [(screen_bounds.size.width * scale).round() as u32, (screen_bounds.size.height * scale).round() as u32];
     Ok(OpenedWindow {
-        native: Rc::new(UIKitWindow { window, view }),
+        native: Rc::new(UIKitWindow { window, view, updates }),
         host_layer,
         link,
         screen_extent: Some(extent),

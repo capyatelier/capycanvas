@@ -58,6 +58,27 @@ pub(crate) fn next_latch_slot(
     Some((target, target.saturating_sub(lead_ns)))
 }
 
+const RECENT_REFRESH_INTERVALS: usize = 8;
+
+#[derive(Default)]
+pub struct RefreshEstimate {
+    last_presentation_ns: u64,
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl RefreshEstimate {
+    pub fn observe(&mut self, presentation_ns: u64) -> Option<u64> {
+        let interval = presentation_ns.saturating_sub(std::mem::replace(&mut self.last_presentation_ns, presentation_ns));
+        if (1_000_000..=100_000_000).contains(&interval) {
+            if self.recent.len() == RECENT_REFRESH_INTERVALS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(interval);
+        }
+        self.recent.iter().copied().min()
+    }
+}
+
 #[derive(Default)]
 pub struct UiLatchPacer {
     period_ns: u64,
@@ -184,6 +205,24 @@ impl PresentationClock for TestPresentationClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refresh_estimate_ignores_skipped_updates_and_follows_rate_changes() {
+        let (fast, slow) = (8_333_333, 16_666_667);
+        let mut estimate = RefreshEstimate::default();
+        let mut presentation = 1_000_000_000;
+        assert_eq!(estimate.observe(presentation), None);
+        for frames in [1, 2, 1, 3] {
+            presentation += frames * fast;
+            assert_eq!(estimate.observe(presentation), Some(fast));
+        }
+        for _ in 0..RECENT_REFRESH_INTERVALS {
+            presentation += slow;
+            estimate.observe(presentation);
+        }
+        assert_eq!(estimate.observe(presentation + slow), Some(slow));
+        assert_eq!(estimate.observe(presentation + 5_000_000_000), Some(slow));
+    }
 
     #[test]
     fn latch_lead_widens_on_misses_and_recovers_down_while_active() {

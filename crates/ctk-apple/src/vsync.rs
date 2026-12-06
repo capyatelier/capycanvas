@@ -9,7 +9,7 @@ use objc2_foundation::{NSDefaultRunLoopMode, NSRunLoop};
 use objc2_quartz_core::CADisplayLink;
 use std::sync::{Arc, Mutex};
 
-const FALLBACK_PERIOD_NS: u64 = 16_666_667;
+pub(crate) const FALLBACK_PERIOD_NS: u64 = 16_666_667;
 
 #[derive(Default)]
 pub struct DisplayTiming {
@@ -40,12 +40,13 @@ pub(crate) struct Vsync {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     requests: Mutex<Requests>,
+    exit: Mutex<Option<ShellExitNotice>>,
     pub(crate) timing: Arc<DisplayTiming>,
 }
 
 impl Vsync {
     pub(crate) fn new(shared: Arc<RuntimeCore>, comp_tx: CompSender) -> Arc<Self> {
-        Arc::new(Self { shared, comp_tx, requests: Mutex::default(), timing: Arc::default() })
+        Arc::new(Self { shared, comp_tx, requests: Mutex::default(), exit: Mutex::default(), timing: Arc::default() })
     }
 
     pub(crate) fn request_frame_callback(&self) {
@@ -54,6 +55,7 @@ impl Vsync {
 
     pub(crate) fn stop(&self) {
         self.requests.lock().unwrap().stopped = true;
+        self.exit.lock().unwrap().take();
     }
 
     fn running(&self) -> bool {
@@ -64,7 +66,10 @@ impl Vsync {
         let period_ns = seconds_to_ns(link.targetTimestamp() - link.timestamp());
         let period_ns = if (1_000_000..=100_000_000).contains(&period_ns) { period_ns } else { FALLBACK_PERIOD_NS };
         let expected_present_ns = seconds_to_ns(link.targetTimestamp());
-        let target = FrameTarget { expected_present_ns, deadline_ns: expected_present_ns, period_ns };
+        self.frame(FrameTarget { expected_present_ns, deadline_ns: expected_present_ns, period_ns });
+    }
+
+    pub(crate) fn frame(&self, target: FrameTarget) {
         *self.timing.target.lock().unwrap() = Some(target);
         self.shared.record_frame_target(target);
         let frame_callback = {
@@ -115,7 +120,11 @@ impl DetachedLink {
     }
 }
 
-pub(crate) fn spawn(vsync: Arc<Vsync>, link: DetachedLink, exit: ShellExitNotice) -> Result<(), String> {
+pub(crate) fn spawn(vsync: Arc<Vsync>, link: Option<DetachedLink>, exit: ShellExitNotice) -> Result<(), String> {
+    let Some(link) = link else {
+        *vsync.exit.lock().unwrap() = Some(exit);
+        return Ok(());
+    };
     std::thread::Builder::new()
         .name("ctk-apple-vsync".into())
         .spawn(move || {

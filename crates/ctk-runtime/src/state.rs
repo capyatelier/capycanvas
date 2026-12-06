@@ -1,4 +1,4 @@
-pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, UiLatchPacer};
+pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};

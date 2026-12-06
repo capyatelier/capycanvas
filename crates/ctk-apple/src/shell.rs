@@ -150,22 +150,21 @@ struct OpenedShell {
     layers: LayerHandles,
     feedback: [Arc<PresentationFeedback>; 4],
     canvas_lease: CanvasLayerLease,
-    link: vsync::DetachedLink,
+    link: Option<vsync::DetachedLink>,
     scale: f64,
     screen_extent: Option<[u32; 2]>,
     screen_ppi: Option<f32>,
 }
 
 fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: ShellParts) -> Result<OpenedShell, String> {
-    let target = vsync::VsyncTarget::new(Arc::clone(&parts.vsync));
-    let window = native::open_window(mtm, &config, &target)?;
+    let window = native::open_window(mtm, &config, &parts.vsync)?;
     let scale = window.native.scale();
     let layers = LayerTree::new(&window.host_layer, scale);
     let opened = OpenedShell {
         layers: layers.handles(),
         feedback: layers.feedback(),
         canvas_lease: layers.canvas_lease(),
-        link: vsync::DetachedLink(window.link),
+        link: window.link.map(vsync::DetachedLink),
         scale,
         screen_extent: window.screen_extent,
         screen_ppi: window.screen_ppi,

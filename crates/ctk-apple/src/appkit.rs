@@ -1,7 +1,7 @@
 use crate::clock::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
-use crate::vsync::VsyncTarget;
+use crate::vsync::{Vsync, VsyncTarget};
 use ctk::{DoubleClickPolicy, KeyModifiers, MouseButton, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
@@ -19,6 +19,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
@@ -342,7 +343,7 @@ impl NativeWindow for AppKitWindow {
     }
 }
 
-pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, target: &VsyncTarget) -> Result<OpenedWindow, String> {
+pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsync: &Arc<Vsync>) -> Result<OpenedWindow, String> {
     let size = config.initial_size.map(|n| f64::from(n.max(1)));
     let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(size[0], size[1]));
     let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
@@ -366,7 +367,8 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, tar
     };
     view.addTrackingArea(&area);
     let host_layer = view.layer().ok_or("The AppKit view has no backing layer")?;
-    let link = unsafe { view.displayLinkWithTarget_selector(target, sel!(tick:)) };
+    let target = VsyncTarget::new(Arc::clone(vsync));
+    let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
     let screen_extent = window.screen().map(|screen| {
         let frame = screen.frame();
         let scale = screen.backingScaleFactor();
@@ -379,7 +381,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, tar
     Ok(OpenedWindow {
         native: Rc::new(AppKitWindow { window, view }),
         host_layer,
-        link,
+        link: Some(link),
         screen_extent,
         screen_ppi: None,
     })
