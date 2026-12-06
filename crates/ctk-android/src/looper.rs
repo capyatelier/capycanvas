@@ -1,35 +1,37 @@
 use crate::host::Wake;
-use ctk_runtime::state::{CompMsg, CompSender, PopupSlot, RuntimeCore};
+use ctk_runtime::pacing::FrameTarget;
+use ctk_runtime::state::{CompMsg, CompSender, RuntimeCore};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 const DEFAULT_PERIOD_NS: u64 = 16_666_667;
 
-pub struct VsyncTimeline {
-    vsync_ns: AtomicU64,
+pub struct FrameTimeline {
+    expected_present_ns: AtomicU64,
+    deadline_ns: AtomicU64,
     period_ns: AtomicU64,
 }
 
-impl Default for VsyncTimeline {
+impl Default for FrameTimeline {
     fn default() -> Self {
-        Self { vsync_ns: AtomicU64::new(0), period_ns: AtomicU64::new(DEFAULT_PERIOD_NS) }
+        Self { expected_present_ns: AtomicU64::new(0), deadline_ns: AtomicU64::new(0), period_ns: AtomicU64::new(DEFAULT_PERIOD_NS) }
     }
 }
 
-impl VsyncTimeline {
-    pub fn period_ns(&self) -> u64 {
-        self.period_ns.load(Ordering::Acquire)
+impl FrameTimeline {
+    pub fn target(&self) -> Option<FrameTarget> {
+        let expected_present_ns = self.expected_present_ns.load(Ordering::Acquire);
+        (expected_present_ns > 0).then(|| FrameTarget {
+            expected_present_ns,
+            deadline_ns: self.deadline_ns.load(Ordering::Acquire),
+            period_ns: self.period_ns(),
+        })
     }
 
-    pub fn latest_vsync_ns(&self, now_ns: u64) -> u64 {
-        let vsync = self.vsync_ns.load(Ordering::Acquire);
-        let period = self.period_ns().max(1);
-        if vsync == 0 || vsync > now_ns {
-            return vsync.min(now_ns);
-        }
-        vsync + (now_ns - vsync) / period * period
+    fn period_ns(&self) -> u64 {
+        self.period_ns.load(Ordering::Acquire)
     }
 
     fn set_period(&self, period_ns: u64) {
@@ -38,8 +40,9 @@ impl VsyncTimeline {
         }
     }
 
-    fn observe(&self, vsync_ns: u64) {
-        self.vsync_ns.store(vsync_ns, Ordering::Release);
+    fn observe(&self, target: FrameTarget) {
+        self.deadline_ns.store(target.deadline_ns, Ordering::Release);
+        self.expected_present_ns.store(target.expected_present_ns, Ordering::Release);
     }
 }
 
@@ -72,41 +75,56 @@ impl Drop for Looper {
     }
 }
 
-#[derive(Default)]
-struct Requests {
-    frame: bool,
-    main: Vec<u64>,
-    popups: Vec<u64>,
-}
-
 pub(crate) struct FrameRequests {
     looper: Arc<Looper>,
-    pending: Mutex<Requests>,
+    frame: AtomicBool,
 }
 
 impl FrameRequests {
     pub(crate) fn new(looper: Arc<Looper>) -> Self {
-        Self { looper, pending: Mutex::default() }
+        Self { looper, frame: AtomicBool::new(false) }
     }
 
     pub(crate) fn frame(&self) {
-        self.pending.lock().unwrap().frame = true;
+        self.frame.store(true, Ordering::Release);
         self.looper.wake();
     }
+}
 
-    pub(crate) fn presentation(&self, slot: Option<PopupSlot>, seq: u64) {
-        let mut pending = self.pending.lock().unwrap();
-        match slot {
-            None => pending.main.push(seq),
-            Some(_) => pending.popups.push(seq),
+type VsyncCallback = unsafe extern "C" fn(*const c_void, *mut c_void);
+type PostVsyncCallback = unsafe extern "C" fn(*mut ndk_sys::AChoreographer, VsyncCallback, *mut c_void) -> i32;
+type PreferredTimeline = unsafe extern "C" fn(*const c_void) -> usize;
+type TimelineNanos = unsafe extern "C" fn(*const c_void, usize) -> i64;
+
+struct FrameTimelineApi {
+    post_vsync_callback: PostVsyncCallback,
+    preferred_index: PreferredTimeline,
+    expected_present: TimelineNanos,
+    deadline: TimelineNanos,
+}
+
+impl FrameTimelineApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<FrameTimelineApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let symbol = |name: &std::ffi::CStr| NonNull::new(libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()));
+            Some(Self {
+                post_vsync_callback: std::mem::transmute::<NonNull<c_void>, PostVsyncCallback>(symbol(c"AChoreographer_postVsyncCallback")?),
+                preferred_index: std::mem::transmute::<NonNull<c_void>, PreferredTimeline>(symbol(c"AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex")?),
+                expected_present: std::mem::transmute::<NonNull<c_void>, TimelineNanos>(symbol(c"AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos")?),
+                deadline: std::mem::transmute::<NonNull<c_void>, TimelineNanos>(symbol(c"AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos")?),
+            })
+        })
+        .as_ref()
+    }
+
+    fn target(&self, data: *const c_void, period_ns: u64) -> FrameTarget {
+        let index = unsafe { (self.preferred_index)(data) };
+        FrameTarget {
+            expected_present_ns: unsafe { (self.expected_present)(data, index) }.max(0) as u64,
+            deadline_ns: unsafe { (self.deadline)(data, index) }.max(0) as u64,
+            period_ns,
         }
-        drop(pending);
-        self.looper.wake();
-    }
-
-    fn wanted(&self) -> bool {
-        let pending = self.pending.lock().unwrap();
-        pending.frame || !pending.main.is_empty() || !pending.popups.is_empty()
     }
 }
 
@@ -115,7 +133,7 @@ pub(crate) struct FrameClock {
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     requests: Arc<FrameRequests>,
-    timeline: Arc<VsyncTimeline>,
+    timeline: Arc<FrameTimeline>,
     posted: AtomicBool,
 }
 
@@ -124,7 +142,7 @@ impl FrameClock {
         shared: Arc<RuntimeCore>,
         comp_tx: CompSender,
         requests: Arc<FrameRequests>,
-        timeline: Arc<VsyncTimeline>,
+        timeline: Arc<FrameTimeline>,
         refresh_hz: f32,
     ) -> Result<Box<Self>, String> {
         let choreographer = NonNull::new(unsafe { ndk_sys::AChoreographer_getInstance() }).ok_or("AChoreographer is unavailable")?;
@@ -144,25 +162,26 @@ impl FrameClock {
     }
 
     fn post(&self) {
-        if !self.posted.swap(true, Ordering::AcqRel) {
-            unsafe { ndk_sys::AChoreographer_postFrameCallback64(self.choreographer.as_ptr(), Some(on_frame), self.data()) };
+        if self.posted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        match FrameTimelineApi::get() {
+            Some(api) => unsafe { (api.post_vsync_callback)(self.choreographer.as_ptr(), on_vsync, self.data()); },
+            None => unsafe { ndk_sys::AChoreographer_postFrameCallback64(self.choreographer.as_ptr(), Some(on_frame), self.data()); },
         }
     }
 
     pub(crate) fn service(&self, visible: bool) {
-        if visible && self.requests.wanted() {
+        if visible && self.requests.frame.load(Ordering::Acquire) {
             self.post();
         }
     }
 
-    fn on_frame(&self, frame_time_ns: u64) {
+    fn on_target(&self, target: FrameTarget) {
         self.posted.store(false, Ordering::Release);
-        self.timeline.observe(frame_time_ns);
-        let requests = std::mem::take(&mut *self.requests.pending.lock().unwrap());
-        let presented = |seq| ctk_runtime::state::PresentedFrame { seq, presented_ns: frame_time_ns };
-        self.shared.record_vblank(frame_time_ns, self.timeline.period_ns());
-        self.shared.record_presented(self.timeline.period_ns(), requests.main.into_iter().map(presented), requests.popups.into_iter().map(presented));
-        if requests.frame {
+        self.timeline.observe(target);
+        self.shared.record_frame_target(target);
+        if self.requests.frame.swap(false, Ordering::AcqRel) {
             let _ = self.comp_tx.send(CompMsg::FrameCallbackDone);
         }
     }
@@ -176,9 +195,17 @@ impl Drop for FrameClock {
     }
 }
 
+unsafe extern "C" fn on_vsync(data: *const c_void, clock: *mut c_void) {
+    let clock = unsafe { &*clock.cast::<FrameClock>() };
+    let Some(api) = FrameTimelineApi::get() else { return };
+    clock.on_target(api.target(data, clock.timeline.period_ns()));
+}
+
 unsafe extern "C" fn on_frame(frame_time_ns: i64, data: *mut c_void) {
     let clock = unsafe { &*data.cast::<FrameClock>() };
-    clock.on_frame(frame_time_ns.max(0) as u64);
+    let period_ns = clock.timeline.period_ns();
+    let frame_time_ns = frame_time_ns.max(0) as u64;
+    clock.on_target(FrameTarget { expected_present_ns: frame_time_ns + 2 * period_ns, deadline_ns: frame_time_ns + period_ns, period_ns });
 }
 
 unsafe extern "C" fn on_refresh_rate(period_ns: i64, data: *mut c_void) {

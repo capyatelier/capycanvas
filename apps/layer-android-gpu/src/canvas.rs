@@ -1,4 +1,4 @@
-use ctk_android::{NativeWindow, VsyncTimeline};
+use ctk_android::{FrameTimeline, NativeWindow};
 use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
@@ -41,46 +41,43 @@ pub fn platform() -> CanvasPlatform {
 
 pub struct AndroidCanvasParent {
     pub window: Arc<NativeWindow>,
-    pub vsync: Arc<VsyncTimeline>,
+    pub frame_timeline: Arc<FrameTimeline>,
     pub buffer_quarter_turns: Arc<AtomicU32>,
 }
 
 impl CanvasParent for AndroidCanvasParent {
     fn create_surface(&self, clock: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
-        let mut surface = AndroidCanvasSurface {
+        let surface = AndroidCanvasSurface {
             window: Arc::clone(&self.window),
-            vsync: Arc::clone(&self.vsync),
+            frame_timeline: Arc::clone(&self.frame_timeline),
             buffer_quarter_turns: Arc::clone(&self.buffer_quarter_turns),
             clock,
             last_geometry: None,
             initial_commit_requested: AtomicBool::new(false),
             initial_applied: false,
             pending_launch: Mutex::new(VecDeque::new()),
-            pending_feedback: VecDeque::new(),
         };
-        surface.observe_vsync(monotonic_ns());
+        surface.observe_target();
         Ok(Box::new(surface))
     }
 }
 
 struct AndroidCanvasSurface {
     window: Arc<NativeWindow>,
-    vsync: Arc<VsyncTimeline>,
+    frame_timeline: Arc<FrameTimeline>,
     buffer_quarter_turns: Arc<AtomicU32>,
     clock: Arc<FrameClock>,
     last_geometry: Option<Geometry>,
     initial_commit_requested: AtomicBool,
     initial_applied: bool,
     pending_launch: Mutex<VecDeque<Arc<LaunchCompletion>>>,
-    pending_feedback: VecDeque<StrokeFrame>,
 }
 
 impl AndroidCanvasSurface {
-    fn observe_vsync(&mut self, now_ns: u64) -> (u64, u64) {
-        let period_ns = self.vsync.period_ns();
-        let vsync_ns = self.vsync.latest_vsync_ns(now_ns);
-        self.clock.observe(if vsync_ns > 0 { vsync_ns } else { now_ns }, period_ns);
-        (vsync_ns, period_ns)
+    fn observe_target(&self) {
+        if let Some(target) = self.frame_timeline.target() {
+            self.clock.observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
+        }
     }
 }
 
@@ -106,21 +103,12 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn dispatch(&mut self) -> Result<(), String> {
-        let now_ns = monotonic_ns();
-        let (vsync_ns, period_ns) = self.observe_vsync(now_ns);
+        self.observe_target();
         if self.initial_commit_requested.swap(false, Ordering::AcqRel) {
             self.initial_applied = true;
         }
         for completion in self.pending_launch.lock().unwrap().drain(..) {
             completion.parent_committed();
-        }
-        while let Some(stroke) = self.pending_feedback.front() {
-            let ready_ns = stroke.ready_ns.load(Ordering::Acquire);
-            if ready_ns == 0 || (vsync_ns <= ready_ns && now_ns.saturating_sub(ready_ns) < period_ns) {
-                break;
-            }
-            self.clock.presented(vsync_ns.max(ready_ns), period_ns, Some(stroke));
-            self.pending_feedback.pop_front();
         }
         Ok(())
     }
@@ -138,7 +126,7 @@ impl CanvasSurface for AndroidCanvasSurface {
     }
 
     fn feedback_pending(&self) -> bool {
-        !self.pending_feedback.is_empty()
+        false
     }
 
     fn watching_display(&self) -> bool {
@@ -151,7 +139,7 @@ impl CanvasSurface for AndroidCanvasSurface {
 
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
         self.clock = clock;
-        self.observe_vsync(monotonic_ns());
+        self.observe_target();
     }
 
     fn has_viewport(&self) -> bool {
@@ -174,9 +162,7 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.pending_launch.lock().unwrap().push_back(completion);
     }
 
-    fn feedback(&mut self, _id: u64, stroke: Option<StrokeFrame>) {
-        self.pending_feedback.extend(stroke);
-    }
+    fn feedback(&mut self, _id: u64, _stroke: Option<StrokeFrame>) {}
 
     fn set_viewport_crop(&mut self, _physical: [u32; 2], _scale: OutputScale) {}
 }

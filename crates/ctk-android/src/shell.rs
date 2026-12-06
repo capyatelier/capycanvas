@@ -1,5 +1,5 @@
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
-use crate::looper::{FrameClock, FrameRequests, Looper, VsyncTimeline};
+use crate::looper::{FrameClock, FrameRequests, FrameTimeline, Looper};
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use accesskit::TreeUpdate;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
@@ -25,7 +25,7 @@ const BARREL_BUTTON: u32 = 0x14b;
 
 pub struct AndroidEmbeddedSurface {
     pub canvas: Arc<NativeWindow>,
-    pub vsync: Arc<VsyncTimeline>,
+    pub frame_timeline: Arc<FrameTimeline>,
     pub buffer_quarter_turns: Arc<AtomicU32>,
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
 }
@@ -121,16 +121,14 @@ impl CompositorPlatform for AndroidCompositorPlatform {
         self.requests.frame();
     }
 
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
-        self.requests.presentation(None, seq);
-        true
+    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
+        false
     }
 
     fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
 
-    fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
-        self.requests.presentation(Some(slot), seq);
-        true
+    fn request_popup_presentation_feedback(&self, _slot: PopupSlot, _seq: u64) -> bool {
+        false
     }
 
     fn commit_main_only(&self) {}
@@ -554,7 +552,7 @@ fn spawn_shell_thread(
                 }
             };
             let requests = Arc::new(FrameRequests::new(Arc::clone(&looper)));
-            let timeline = Arc::new(VsyncTimeline::default());
+            let timeline = Arc::new(FrameTimeline::default());
             let view = host.connect(looper.clone());
             let clock = match FrameClock::new(Arc::clone(&shared), comp_tx.clone(), Arc::clone(&requests), Arc::clone(&timeline), view.refresh_hz) {
                 Ok(clock) => clock,
@@ -572,7 +570,7 @@ fn spawn_shell_thread(
                 embedded: AndroidEmbeddedSurface {
                     surface_lease: Arc::clone(&canvas) as Arc<dyn std::any::Any + Send + Sync>,
                     canvas,
-                    vsync: timeline,
+                    frame_timeline: timeline,
                     buffer_quarter_turns: Arc::clone(&buffer_quarter_turns),
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),

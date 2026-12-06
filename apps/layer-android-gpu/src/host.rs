@@ -75,7 +75,7 @@ fn run(roots: StorageRoots) {
         Box::new(AndroidRuntimePlatform),
         |embedded: AndroidEmbeddedSurface| {
             Ok(CanvasHostInit {
-                parent: Arc::new(AndroidCanvasParent { window: embedded.canvas, vsync: embedded.vsync, buffer_quarter_turns: embedded.buffer_quarter_turns }),
+                parent: Arc::new(AndroidCanvasParent { window: embedded.canvas, frame_timeline: embedded.frame_timeline, buffer_quarter_turns: embedded.buffer_quarter_turns }),
                 surface_lease: embedded.surface_lease,
                 screen: None,
                 pen_info_fn: Arc::new(pen_device_info),

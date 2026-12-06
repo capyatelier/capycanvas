@@ -12,6 +12,6 @@ mod shell;
 #[cfg(target_os = "android")]
 pub use host::NativeWindow;
 #[cfg(target_os = "android")]
-pub use looper::VsyncTimeline;
+pub use looper::FrameTimeline;
 #[cfg(target_os = "android")]
 pub use shell::{AndroidEmbeddedSurface, AndroidRuntimePlatform};

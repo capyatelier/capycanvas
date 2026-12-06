@@ -802,6 +802,7 @@ dependencies = [
  "ctk-runtime",
  "ctk-scene",
  "jni",
+ "libc",
  "ndk-sys",
  "raw-window-handle",
  "wgpu",
