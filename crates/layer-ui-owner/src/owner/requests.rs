@@ -1,6 +1,6 @@
 use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg};
-use ctk_runtime::platform::{JobLane, LoopHost, Outcome, ShellHandle};
+use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
@@ -379,7 +379,7 @@ impl HostRequests {
         self.load(origin, move |services, cancelled| read_open(file, services.photo_decoder(), policy, &localization, cancelled, ask));
     }
 
-    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + Send + 'static) {
+    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + MaybeSend + 'static) {
         let (owner, services) = (self.owner.clone(), self.services.clone());
         let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
         self.opening += 1;
@@ -748,8 +748,7 @@ impl HostRequests {
         Ok(())
     }
 
-
-    fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
+    fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + MaybeSend + 'static) {
         let owner = self.owner.clone();
         let control = self.running.get(&id).cloned();
         self.worker.request(move || control.as_ref().is_some_and(CaptureControl::is_cancelled), job, move |outcome| {

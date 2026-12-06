@@ -45,7 +45,7 @@ use std::ops::ControlFlow;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn wall_now_ms() -> u64 {
@@ -292,38 +292,73 @@ impl ModelMsg for OwnerMsg {
     }
 }
 
-struct OwnerWakeHost {
+enum OwnerSignal {
+    Local(Box<dyn FnOnce() + Send>),
+    Committed(u64, ctk_runtime::state::CanvasEpoch),
+    Offered(u64),
+}
+
+struct OwnerSignals {
     waker: Arc<dyn LoopWaker>,
-    owner: OwnerSender,
-    comp_tx: CompSender,
+    queued: Mutex<Vec<OwnerSignal>>,
+    workspace: AtomicBool,
+}
+
+impl OwnerSignals {
+    fn push(&self, signal: OwnerSignal) {
+        self.queued.lock().unwrap().push(signal);
+        self.waker.wake();
+    }
+
+    fn workspace_due(&self) {
+        if !self.workspace.swap(true, Ordering::AcqRel) {
+            self.waker.wake();
+        }
+    }
+
+    fn take(&self) -> Vec<OwnerMsg> {
+        let mut msgs: Vec<_> = std::mem::take(&mut *self.queued.lock().unwrap()).into_iter().map(|signal| match signal {
+            OwnerSignal::Local(work) => OwnerMsg::LocalWork(work),
+            OwnerSignal::Committed(owner, epoch) => OwnerMsg::CanvasCommitted { owner, epoch },
+            OwnerSignal::Offered(owner) => OwnerMsg::CanvasFrameOffered { owner },
+        }).collect();
+        if self.workspace.load(Ordering::Acquire) {
+            msgs.push(OwnerMsg::WorkspaceTick);
+        }
+        msgs
+    }
+}
+
+struct OwnerWakeHost {
+    signals: Arc<OwnerSignals>,
     geometry_gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
 
 impl WakeHost for OwnerWakeHost {
     fn wake_canvas(&self) {
-        self.waker.wake();
+        self.signals.waker.wake();
     }
 
     fn chrome_ready(&self, _owner: u64) {
-        self.waker.wake();
+        self.signals.waker.wake();
     }
 
     fn brush_stamp(&self, _owner: u64) {
-        self.waker.wake();
+        self.signals.waker.wake();
     }
 
     fn request_parent_commit(&self) {
-        let _ = self.comp_tx.send(CompMsg::ParentCommitOnly);
+        self.geometry_gate.request_parent_commit();
     }
 
     fn publish_canvas_epoch(&self, owner: u64, geometry: u64, chrome: u64, extent: [u32; 2], publish: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
         let published = self.geometry_gate.publish_canvas_epoch(owner, ctk_runtime::state::CanvasEpoch { geometry, chrome }, extent, publish)?;
-        if published { let _ = self.comp_tx.send(CompMsg::CanvasReady); }
+        if published { self.geometry_gate.canvas_ready(); }
         Ok(published)
     }
 
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
-        self.owner.send(OwnerMsg::LocalWork(work));
+        self.signals.push(OwnerSignal::Local(work));
     }
 }
 
@@ -374,23 +409,18 @@ pub fn start_owner_loop(
     ui_tx: CapyUiSender,
     comp_tx: CompSender,
 ) -> Result<Box<dyn ShellJoin>, String> {
-    let release_owner = owner.clone();
+    let signals = Arc::new(OwnerSignals { waker: slot.waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
     let end_gate = shared.canvas_geometry.clone();
-    let end_comp = comp_tx.clone();
-    shared.canvas_geometry.set_commit_sink(Arc::new(move |owner, epoch| release_owner.send(OwnerMsg::CanvasCommitted { owner, epoch })));
-    let offer_owner = owner.clone();
-    shared.canvas_geometry.set_offer_sink(Arc::new(move |owner| offer_owner.send(OwnerMsg::CanvasFrameOffered { owner })));
-    let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
-        waker: slot.waker.clone(),
-        owner: owner.clone(),
-        comp_tx: comp_tx.clone(),
-        geometry_gate: Arc::clone(&shared.canvas_geometry),
-    });
+    let committed = signals.clone();
+    shared.canvas_geometry.set_commit_sink(Arc::new(move |owner, epoch| committed.push(OwnerSignal::Committed(owner, epoch))));
+    let offered = signals.clone();
+    shared.canvas_geometry.set_offer_sink(Arc::new(move |owner| offered.push(OwnerSignal::Offered(owner))));
+    let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
     let inbox_waker = slot.waker.clone();
     slot.start(Box::new(move || {
-        let exit = OwnerExit { gate: end_gate, comp_tx: end_comp };
+        let exit = OwnerExit { gate: end_gate };
         let inbox = Inbox::new(rx, inbox_waker);
-        match OwnerRuntime::start(init, shared, owner, wake, ui_tx, comp_tx) {
+        match OwnerRuntime::start(init, shared, owner, wake, signals, ui_tx, comp_tx) {
             Ok(rt) => Some(Box::new(ModelLoop::new(OwnerLoopState {
                 rt,
                 pace: FramePaceState::default(),
@@ -410,7 +440,6 @@ pub fn start_owner_loop(
 
 struct OwnerExit {
     gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
-    comp_tx: CompSender,
 }
 
 fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime::services::PlatformServices) -> (Option<String>, Arc<Localizer>) {
@@ -423,7 +452,7 @@ fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime
 impl Drop for OwnerExit {
     fn drop(&mut self) {
         self.gate.register_owner(0);
-        let _ = self.comp_tx.send(CompMsg::CanvasReady);
+        self.gate.canvas_ready();
     }
 }
 
@@ -584,7 +613,7 @@ struct OwnerRuntime {
     pending_window_control_order: Option<ctk::WindowControlOrder>,
     session: UiSession<RenderWorker>,
     workspaces: Option<WorkspaceController<HostStore>>,
-    workspace_wake_pending: Arc<AtomicBool>,
+    signals: Arc<OwnerSignals>,
     close_state: WindowCloseState,
     window_close_queued: bool,
     queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
@@ -1026,10 +1055,9 @@ fn configure_incoming_session(
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
     geometry: &ctk_runtime::state::CanvasGeometryGate,
-    comp_tx: &CompSender,
 ) -> (Option<CanvasTransition>, StartGate) {
     geometry.register_owner(0);
-    let _ = comp_tx.send(CompMsg::CanvasReady);
+    geometry.canvas_ready();
     let transition = session
         .engine()
         .backend()
@@ -1567,7 +1595,7 @@ impl OwnerRuntime {
         let visible = matches!(status.state(), ChromeState::Visible(_, _)) && status.accepting();
         let active = visible && !self.session.rendering_suspended() && self.session.state().host_error.is_none();
         if self.shared.canvas_geometry.set_active(owner, active) {
-            let _ = self.comp_tx.send(CompMsg::CanvasReady);
+            self.shared.canvas_geometry.canvas_ready();
         }
     }
 
@@ -1654,7 +1682,7 @@ impl OwnerRuntime {
                     session,
                     tid,
                     |active, color| {
-                        let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                        let retired = retire_session_for_switch(active, &geometry);
                         env.spawn(color, retired)
                     },
                     |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -1899,7 +1927,7 @@ impl OwnerRuntime {
     }
 
     fn tick_workspaces(&mut self) -> bool {
-        self.workspace_wake_pending.store(false, Ordering::Release);
+        self.signals.workspace.store(false, Ordering::Release);
         let Some(controller) = self.workspaces.as_mut() else {
             return false;
         };
@@ -2368,7 +2396,7 @@ impl OwnerRuntime {
     }
 
     fn retire_for_switch(&mut self) -> (Option<CanvasTransition>, StartGate) {
-        retire_session_for_switch(&mut self.session, &self.shared.canvas_geometry, &self.comp_tx)
+        retire_session_for_switch(&mut self.session, &self.shared.canvas_geometry)
     }
 
     fn spawn_worker_for_color(
@@ -2494,7 +2522,7 @@ impl OwnerRuntime {
             &mut self.session,
             target_id,
             |active, color| {
-                let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                let retired = retire_session_for_switch(active, &geometry);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2523,7 +2551,7 @@ impl OwnerRuntime {
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
-                let retired = retire_session_for_switch(active, &geometry, env.comp_tx);
+                let retired = retire_session_for_switch(active, &geometry);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2762,6 +2790,7 @@ impl OwnerRuntime {
         shared: Arc<SharedState>,
         owner_tx: OwnerSender,
         wake: Arc<dyn WakeHost>,
+        signals: Arc<OwnerSignals>,
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Self, String> {
@@ -2778,14 +2807,16 @@ impl OwnerRuntime {
             localization.clone(),
             None,
         )?;
-        Self::with_renderer(init, shared, owner_tx, wake, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
+        Self::with_renderer(init, shared, owner_tx, wake, signals, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_renderer(
         init: OwnerInit,
         shared: Arc<SharedState>,
         owner_tx: OwnerSender,
         wake: Arc<dyn WakeHost>,
+        signals: Arc<OwnerSignals>,
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
         (renderer, startup_doc, localization, saved_settings): (RenderWorker, layer_core::Document, Arc<Localizer>, Option<String>),
@@ -2818,18 +2849,12 @@ impl OwnerRuntime {
             });
         }
         session.renderer_mut().finish_startup_catalog()?;
-        let workspace_wake_pending = Arc::new(AtomicBool::new(false));
         let workspaces = init
             .services
             .workspace_store()
             .map(|store| {
-                let pending = workspace_wake_pending.clone();
-                let wake_tx = owner_tx.clone();
-                let ws_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    if !pending.swap(true, Ordering::AcqRel) {
-                        wake_tx.send(OwnerMsg::WorkspaceTick);
-                    }
-                });
+                let due = signals.clone();
+                let ws_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || due.workspace_due());
                 WorkspaceController::new_owned_localized(
                     store, platform, WorkspaceOwner::fresh(), wall_now_ms(),
                     localization.clone(), ws_wake,
@@ -2879,7 +2904,7 @@ impl OwnerRuntime {
             shared,
             session,
             workspaces,
-            workspace_wake_pending,
+            signals,
             close_state: WindowCloseState::Open,
             window_close_queued: false,
             queued_opens: std::collections::VecDeque::new(),
@@ -3536,34 +3561,60 @@ impl OwnerLoopState {
     }
 }
 
+trait TurnHandler {
+    fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>);
+    fn other(&mut self, msg: OwnerMsg);
+}
+
+fn run_turn(handler: &mut impl TurnHandler, batch: Batch<OwnerMsg>, signals: &OwnerSignals) {
+    let mut input = batch.input.into_iter().peekable();
+    while let Some(msg) = input.next() {
+        handler.input(msg, input.peek());
+    }
+    for msg in batch.queued.into_iter().chain(signals.take()) {
+        handler.other(msg);
+    }
+}
+
+struct OwnerTurn<'a> {
+    state: &'a mut OwnerLoopState,
+    immediate_expedite: bool,
+    pen_down_arrived: bool,
+}
+
+impl TurnHandler for OwnerTurn<'_> {
+    fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>) {
+        match msg {
+            OwnerMsg::Contact { batch, info } => self.state.handle_contact(batch, &info, &mut self.pen_down_arrived, &mut self.immediate_expedite),
+            OwnerMsg::PenSurfaceContact { batch, info } => pen_surface_contact(&mut self.state.rt.session, &mut self.state.rt.pen_sequence, &batch, &info),
+            OwnerMsg::Touch(contacts) => {
+                for contact in contacts {
+                    if !self.state.rt.workspace_admits(&contact.phase) { continue; }
+                    if contact.phase == ContactPhase::Down {
+                        self.state.rt.focus_canvas_if_needed();
+                    }
+                    self.state.rt.handle_touch(contact);
+                }
+            }
+            OwnerMsg::PointerHover(_) if matches!(next, Some(OwnerMsg::PointerHover(_))) => {}
+            msg => self.state.handle_other_msg(msg, &mut self.immediate_expedite),
+        }
+    }
+
+    fn other(&mut self, msg: OwnerMsg) {
+        self.state.handle_other_msg(msg, &mut self.immediate_expedite);
+    }
+}
+
 impl ModelApp for OwnerLoopState {
     type Msg = OwnerMsg;
 
     fn handle(&mut self, batch: Batch<OwnerMsg>, _: &mut Inbox<OwnerMsg>) -> ControlFlow<()> {
-        let mut immediate_expedite = false;
         let was_active_stroke = self.rt.session.engine().has_active_stroke();
-        let mut pen_down_arrived = false;
-        let mut input = batch.input.into_iter().peekable();
-        while let Some(msg) = input.next() {
-            match msg {
-                OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, &mut pen_down_arrived, &mut immediate_expedite),
-                OwnerMsg::PenSurfaceContact { batch, info } => pen_surface_contact(&mut self.rt.session, &mut self.rt.pen_sequence, &batch, &info),
-                OwnerMsg::Touch(contacts) => {
-                    for contact in contacts {
-                        if !self.rt.workspace_admits(&contact.phase) { continue; }
-                        if contact.phase == ContactPhase::Down {
-                            self.rt.focus_canvas_if_needed();
-                        }
-                        self.rt.handle_touch(contact);
-                    }
-                }
-                OwnerMsg::PointerHover(_) if matches!(input.peek(), Some(OwnerMsg::PointerHover(_))) => {}
-                msg => self.handle_other_msg(msg, &mut immediate_expedite),
-            }
-        }
-        for msg in batch.queued {
-            self.handle_other_msg(msg, &mut immediate_expedite);
-        }
+        let signals = self.rt.signals.clone();
+        let mut turn = OwnerTurn { state: self, immediate_expedite: false, pen_down_arrived: false };
+        run_turn(&mut turn, batch, &signals);
+        let OwnerTurn { immediate_expedite, pen_down_arrived, .. } = turn;
         self.tick = TickFlags {
             immediate_expedite,
             idle_pen_down: pen_down_arrived && !was_active_stroke,
@@ -3752,7 +3803,7 @@ impl ModelApp for OwnerLoopState {
             }
             now_ns.saturating_add(CANVAS_RETIREMENT_LIMIT_NS)
         });
-        while let Some(msg) = inbox.next_pending() {
+        for msg in self.rt.signals.take().into_iter().chain(std::iter::from_fn(|| inbox.next_pending())) {
             if let OwnerMsg::LocalWork(work) = msg {
                 work();
             }
@@ -4128,6 +4179,29 @@ mod tests {
         owner.turn();
         assert_eq!(owner.worker.take_launch_requests().into_iter().flatten().count(), 1, "that frame requests the launch frame");
         owner.settle(64);
+    }
+
+    #[test]
+    fn input_already_queued_is_handled_before_canvas_and_workspace_signals_of_the_same_turn() {
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        struct Recorder(Vec<&'static str>);
+        impl TurnHandler for Recorder {
+            fn input(&mut self, _msg: OwnerMsg, _next: Option<&OwnerMsg>) { self.0.push("input"); }
+            fn other(&mut self, msg: OwnerMsg) {
+                self.0.push(match msg {
+                    OwnerMsg::CanvasFrameOffered { .. } => "offered",
+                    OwnerMsg::WorkspaceTick => "workspace",
+                    _ => "queued",
+                });
+            }
+        }
+        let signals = OwnerSignals { waker: Arc::new(NoopWaker), queued: Mutex::default(), workspace: AtomicBool::new(false) };
+        signals.workspace_due();
+        signals.push(OwnerSignal::Offered(1));
+        let mut recorder = Recorder(Vec::new());
+        run_turn(&mut recorder, Batch { input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
+        assert_eq!(recorder.0, ["input", "input", "offered", "workspace"]);
     }
 
     #[test]

@@ -1180,10 +1180,6 @@ impl<App: CtkApp> CompositorLoop<App> {
                     let _ = self.ui_tx.send(UiMsg::AnimationTick);
                 }
             }
-            CompMsg::CanvasReady => {},
-            CompMsg::ParentCommitOnly => {
-                self.parent_commit_only = true;
-            }
             CompMsg::SetBackdropSource(source) => {
                 self.backdrop_source = Some(source);
             }
@@ -1253,6 +1249,10 @@ impl<App: CtkApp> CompositorLoop<App> {
 impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     fn handle(&mut self) -> Handled {
         let mut handled = Handled::Idle;
+        if let Some(parent_commit) = self.shared.canvas_geometry.take_signals() {
+            self.parent_commit_only |= parent_commit;
+            handled = Handled::Changed;
+        }
         loop {
             match self.rx.try_recv() {
                 Ok(CompMsg::Lifecycle(state)) => {

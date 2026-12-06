@@ -52,6 +52,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let comp_slot = loop_host.register(COMPOSITOR_STAGE, "ctk-comp")?;
         let a11y_factory = platform.accessibility_factory();
         let shared = Arc::new(SharedState::with_clocks(loop_host.clock(), ui_clock));
+        shared.canvas_geometry.set_compositor_waker(comp_slot.waker.clone());
         shared.shell.layout.store(Arc::new(ShellLayout {
             size: crate::state::SurfaceSize::Logical(config.initial_size),
             ..Default::default()

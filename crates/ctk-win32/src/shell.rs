@@ -1174,7 +1174,7 @@ impl ShellState {
         if !self.shared.canvas_geometry.try_commit_parent_only(|| {
             let _ = self.dcomp.lock().unwrap().commit_if_dirty();
         }) {
-            let _ = self.comp_tx.send(CompMsg::ParentCommitOnly);
+            self.shared.canvas_geometry.request_parent_commit();
         }
     }
 

@@ -108,12 +108,8 @@ impl OwnerFixture {
         let ui_tx = ChannelSender::new(ui_tx, waker.clone());
         let (comp_tx, comp) = mpsc::channel();
         let comp_tx = ChannelSender::new(comp_tx, waker.clone());
-        let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost {
-            waker: waker.clone(),
-            owner: owner.clone(),
-            comp_tx: comp_tx.clone(),
-            geometry_gate: Arc::clone(&shared.canvas_geometry),
-        });
+        let signals = Arc::new(OwnerSignals { waker: waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
+        let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
         let services = FixtureServices(storage, Arc::clone(&gate));
         let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
@@ -134,7 +130,7 @@ impl OwnerFixture {
             non_canvas_focus: Arc::default(),
             chrome: Arc::default(),
         };
-        let rt = OwnerRuntime::with_renderer(init, shared.clone(), owner.clone(), wake, ui_tx, comp_tx.clone(),
+        let rt = OwnerRuntime::with_renderer(init, shared.clone(), owner.clone(), wake, signals, ui_tx, comp_tx,
             (renderer, startup_doc, localization, saved_settings)).unwrap();
         let state = OwnerLoopState {
             rt,
@@ -143,7 +139,7 @@ impl OwnerFixture {
             next_stats_sample_ns: 0,
             tick: TickFlags::default(),
             closing_until: None,
-            _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry), comp_tx },
+            _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
         Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, _ui: ui, _comp: comp }
     }

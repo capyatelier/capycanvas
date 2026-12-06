@@ -124,7 +124,7 @@ pub struct HostTexture {
     pub revision: u64,
 }
 
-pub trait HostTextureSource: Send + Sync + 'static {
+pub trait HostTextureSource: MaybeSend + MaybeSync + 'static {
     fn latest(&self) -> Vec<HostTexture>;
 }
 

@@ -1,6 +1,9 @@
 use layer_color::photo::{DecodeLimits, DecodedPhoto};
+#[cfg(not(target_arch = "wasm32"))]
 use layer_core::{ProjectLimits, temp_files};
-use std::{fs::File, io::{BufReader, Read, Seek, SeekFrom, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{io::SeekFrom, sync::Arc};
+use std::{fs::File, io::{BufReader, Read, Seek, Write}, sync::atomic::{AtomicBool, Ordering}};
 
 pub const HELPER: &str = if cfg!(windows) { "capy-photo-reader.exe" } else { "capy-photo-reader" };
 
@@ -42,6 +45,7 @@ pub fn limits(arguments: &[String]) -> Result<DecodeLimits, String> {
         dimension: u32::try_from(number(dimension)?).map_err(|e| e.to_string())? })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode(mut input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool, run: impl FnOnce(&PhotoJob) -> Result<bool, String>) -> Result<DecodedPhoto, String> {
     active(cancelled)?;
     let directory = temp_files::directory()?;

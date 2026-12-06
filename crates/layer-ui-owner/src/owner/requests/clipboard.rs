@@ -1,6 +1,7 @@
 use super::{HostCompletion, HostRequests, OpenBatch, OpenOrigin, RequestId, ResultKind, Session};
 use crate::OwnerMsg;
-use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, FileHandle, ServiceError};
+use ctk_runtime::platform::MaybeSend;
+use ctk_runtime::services::{AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileHandle, ServiceError};
 use layer_ui::{DocumentDeliveryMessage, DocumentRequest, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -49,7 +50,8 @@ pub(super) fn read_images(mut images: layer_ui::ImageImportBatch, sources: Vec<I
 }
 
 impl HostRequests {
-    fn clip_completion<T: Send + 'static>(&self, id: RequestId, result: impl FnOnce(T) -> ClipResult + Send + 'static) -> Box<dyn FnOnce(T) + Send> {
+    fn clip_completion<T: MaybeSend + 'static>(&self, id: RequestId, result: impl FnOnce(Result<T, ServiceError>) -> ClipResult + MaybeSend + 'static)
+        -> Completion<T> {
         let owner = self.owner.clone();
         Box::new(move |value| owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Clip(result(value)) })))
     }

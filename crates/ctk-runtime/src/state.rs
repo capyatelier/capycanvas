@@ -1,7 +1,7 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{BackdropSource, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::platform::{BackdropSource, LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
 use arc_swap::ArcSwap;
@@ -211,7 +211,12 @@ pub struct CanvasGeometryGate {
     transaction: Mutex<()>,
     commit_sink: Mutex<Option<CanvasCommitSink>>,
     offer_sink: Mutex<Option<CanvasOfferSink>>,
+    compositor: Mutex<Option<Arc<dyn LoopWaker>>>,
+    signals: AtomicU8,
 }
+
+const CANVAS_READY: u8 = 1;
+const PARENT_COMMIT: u8 = 2;
 
 pub(crate) struct ParentFrameCommit<'a> {
     gate: &'a CanvasGeometryGate,
@@ -264,6 +269,30 @@ impl CanvasGeometryGate {
     }
 
     pub fn set_offer_sink(&self, sink: CanvasOfferSink) { *self.offer_sink.lock().unwrap() = Some(sink); }
+
+    pub(crate) fn set_compositor_waker(&self, waker: Arc<dyn LoopWaker>) {
+        *self.compositor.lock().unwrap() = Some(waker);
+    }
+
+    pub fn canvas_ready(&self) {
+        self.signal(CANVAS_READY);
+    }
+
+    pub fn request_parent_commit(&self) {
+        self.signal(PARENT_COMMIT);
+    }
+
+    fn signal(&self, signal: u8) {
+        self.signals.fetch_or(signal, Ordering::AcqRel);
+        if let Some(waker) = self.compositor.lock().unwrap().as_ref() {
+            waker.wake();
+        }
+    }
+
+    pub(crate) fn take_signals(&self) -> Option<bool> {
+        let signals = self.signals.swap(0, Ordering::AcqRel);
+        (signals != 0).then_some(signals & PARENT_COMMIT != 0)
+    }
 
     pub fn request_geometry(&self, geometry: u64, extent: [u32; 2]) {
         self.update(|state| {
@@ -1005,8 +1034,6 @@ pub enum CompMsg {
     StartScrollFling(ScrollFlingAnim),
     CancelScrollFling(ScrollAreaKey),
     FrameCallbackDone,
-    ParentCommitOnly,
-    CanvasReady,
     Lifecycle(Lifecycle),
     SetBackdropSource(Arc<dyn BackdropSource>),
     SetHostTextures(Arc<dyn crate::platform::HostTextureSource>),
