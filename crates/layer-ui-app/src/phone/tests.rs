@@ -413,3 +413,22 @@ fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_h
     let reopened = fading(&mut phone);
     assert!(closing > 0.1 && reopened >= closing * 0.9, "a reopen continues from the closing opacity: {closing} {reopened}");
 }
+
+#[test]
+fn capy_joins_its_open_menu_and_its_drawer_with_the_bridge_corners() {
+    let joined = |phone: &mut Phone| {
+        let capy = phone.layout().capy;
+        phone.now += 1_000_000_000;
+        let scene = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
+        scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, radii, .. }
+            if (rect.x - capy.x).abs() < 0.5 && (rect.y - capy.y).abs() < 0.5 && (rect.width - capy.width).abs() < 0.5
+                && radii.0[0] == 0. && radii.0[1] == 0. && radii.0[2] > 0. && radii.0[3] > 0.))
+    };
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    assert!(!joined(&mut phone), "a closed Capy keeps its round button");
+    let actions = phone.tap(center(phone.layout().capy));
+    phone.apply(actions);
+    assert!(joined(&mut phone), "Capy squares the corners facing its open menu");
+    phone.apply([UiAction::Phone { action: PhoneAction::Panel { panel: layer_ui::Panel::Layers } }]);
+    assert!(phone.session.state().customization.drawer.is_some() && joined(&mut phone), "and those facing a drawer opened from it");
+}

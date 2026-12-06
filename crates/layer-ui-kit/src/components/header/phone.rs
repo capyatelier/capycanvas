@@ -59,6 +59,7 @@ pub struct PhoneBarContent<'a> {
     pub sliders: [PhoneSlider<'a>; 2],
     pub capy_icon: &'static str,
     pub drawer: Option<(Option<u32>, DrawerSource)>,
+    pub capy_source: Option<DrawerSource>,
     pub color_pair: Option<ColorPair>,
     pub chrome: WindowChromeState,
     pub window_control_order: WindowControlOrder,
@@ -102,7 +103,9 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     for chip in layout.chips {
         let rect = bounds_to_rect(chip);
         if rect.is_empty() { continue; }
-        let radii = ctk::connected_radii(rect.width.min(rect.height) * 0.5, content.drawer.map_or([false; 4], |(_, source)| source.corners(chip)));
+        let joined = content.drawer.map(|(_, source)| source).into_iter().chain(content.capy_source)
+            .fold([false; 4], |joined, source| std::array::from_fn(|corner| joined[corner] || source.corners(chip)[corner]));
+        let radii = ctk::connected_radii(rect.width.min(rect.height) * 0.5, joined);
         header_pill(out, theme, CapySurface::HeaderBar, rect, radii, glass);
         out.record_damage(rect);
         painted = painted.union(rect);
@@ -149,7 +152,13 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     if !capy.is_empty() {
         let state = out.with_hit_parent(bar_of(capy), |out| controls.button(PhonePart::Capy, true).bind(out, owner, bounds_to_rect(layout.capy_target),
             ButtonParent::Children(&mut children), || toggle_button("phone-capy", content.view.capy.as_ref(), capy, false, true)));
-        paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, GlassState::STILL);
+        match content.capy_source {
+            Some(source) => paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                rect: capy, glyph: ControlGlyph::Symbol(content.capy_icon), icon_size: layout.capy_icon, state,
+                drawer_source: Some(source), group_marker_content: None,
+            }),
+            None => paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, GlassState::STILL),
+        }
     }
     let window_controls = WindowControls {
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,

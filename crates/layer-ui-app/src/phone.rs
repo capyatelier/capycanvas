@@ -114,8 +114,11 @@ impl PhoneComponent {
         });
         let color_pair = view.tools.iter().any(|v| v.resolved_control == layer_ui::ToolbarControl::Color)
             .then(|| crate::panels::color::color_pair(snap, f.optimistic_sdr));
+        let capy_source = f.drawers.iter().find(|d| d.anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy }).and_then(|d| d.source())
+            .or_else(|| menu_open(snap).then(|| menu_frame(snap, layout, f.viewport, &f.theme)).flatten()
+                .map(|frame| layer_ui::DrawerSource { anchor: frame.placement.anchor, direction: frame.placement.direction }));
         let content = PhoneBarContent {
-            layout, view, tools: &tools, lifted: held.and_then(PhoneBarContact::lifted), sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, color_pair,
+            layout, view, tools: &tools, lifted: held.and_then(PhoneBarContact::lifted), sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, capy_source, color_pair,
             chrome: f.chrome, window_control_order: f.window_control_order, loc,
         };
         let (mode, backdrop) = state.glass.surface_state(GlassSurfaceId::Header, false);
