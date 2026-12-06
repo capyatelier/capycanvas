@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 pub fn assert_maximize_reaches_quiet(app: &GpuApp) {
     let deadline = Duration::from_secs(15);
     app.wait_configured(deadline).expect("initial configure");
+    let launched = Instant::now();
+    while app.target_rect(layer_ui_app::TargetQuery::LaunchCover).is_some() {
+        assert!(launched.elapsed() < deadline, "the launch cover never revealed the workspace");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let before = app.ui_presents();
     let scene = app.shared.ui.presented_scene_seq();
     app.maximize();

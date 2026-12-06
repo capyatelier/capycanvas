@@ -242,6 +242,7 @@ mod tests {
         let prepared = PreparedWorkspace::new(capture).unwrap();
         let _ = session.adopt_workspace(prepared).unwrap();
         let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
         session
     }
 
@@ -313,6 +314,7 @@ mod tests {
             layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
         doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
         let mut session = UiSession::new(StubRenderer { color: doc.composition().color }, doc, [1600, 1000], Platform::Gtk).unwrap();
+        session.set_host_attention(true);
         let grab = color_tile(&mut session);
         let id = spawn_bubble(&mut session, grab, [720., 450.]);
         let snap0 = snap(&mut session, None, 1);

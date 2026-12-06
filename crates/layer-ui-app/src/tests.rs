@@ -163,6 +163,7 @@ pub(super) fn test_session_with_preset(platform: Platform, viewport: [u32; 2], p
     let prepared = PreparedWorkspace::new(capture).unwrap();
     let _ = session.adopt_workspace(prepared).unwrap();
     let _ = session.finish_workspace_startup();
+    session.set_host_attention(true);
     session
 }
 
@@ -327,6 +328,68 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
         .commands
         .iter()
         .any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::MovingOwnsBlur, .. })));
+}
+
+#[test]
+fn launch_cover_shows_the_chosen_capy_then_the_delayed_caption_and_bypasses_or_reveals() {
+    use layer_ui::{LAUNCH_CAPTION_DELAY_MS, LAUNCH_REVEAL_MS, LaunchView};
+    const MS: u64 = 1_000_000;
+    const COVERING: LaunchView = LaunchView { visible: true, finished: false, revealing: false, frame: None };
+    let viewport = [1200.0, 800.0];
+    let mut session = test_session();
+    let mut snap = snapshot_of(&mut session);
+    snap.launch = COVERING;
+    Arc::make_mut(&mut snap.settings).settings.zen_icon = layer_ui::ZenIcon::Sleeping;
+    let mark = layer_ui::ZenIcon::Sleeping.launch_mark();
+    let caption = layer_ui::bootstrap_view(&snap.settings.localization).launch_caption;
+    let capy = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::Icon { icon, rect, .. } if icon.as_str() == mark.icon && rect.width > 100.0 => Some(*rect),
+        _ => None,
+    });
+    let captioned = |built: &crate::BuiltScene| built.scene.text_runs_in_view().any(|(run, _)| *run.text == *caption);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::new(snap.clone()), 0);
+    let start = 1_000;
+    let first = host.build_scene(viewport, 1.0, Some(false), start);
+    let size = layer_ui::launch_mark_size(viewport);
+    assert_eq!(capy(&first), Some(ctk_scene::Rect::new((viewport[0] - size) * 0.5, (viewport[1] - size) * 0.5, size, size)));
+    assert!(!captioned(&first) && !first.animating);
+    let zen = host.target_rect(TargetQuery::Zen).expect("the workspace stays mounted under the cover");
+    let at = [zen.x + zen.width * 0.5, zen.y + zen.height * 0.5];
+    let click = |host: &mut WorkspaceHost, t: u64| {
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, t);
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, t + MS);
+        assert!(down.consumed);
+        down.ui_actions().chain(up.ui_actions()).any(|a| matches!(a, UiAction::Invoke { command: CommandId::ZenMode }))
+    };
+    let _ = host.pointer_hover(Some(at), start + MS);
+    host.tick_timers(start + MS + ctk::TOOLTIP_DELAY_NS);
+    assert!(host.active_tooltip_popup().is_none(), "nothing under the cover shows a tooltip");
+    assert_eq!(host.hit_probe(&[at])[0].as_deref().map(|hit| hit.contains("LaunchCover")), Some(true));
+    assert!(!click(&mut host, start + 2 * MS), "a click on the cover reaches nothing beneath it");
+    let due = host.next_timer_ns().expect("caption deadline");
+    assert_eq!(due, start + LAUNCH_CAPTION_DELAY_MS * MS);
+    assert!(host.tick_timers(due).needs_rebuild);
+    assert!(host.build_scene(viewport, 1.0, Some(false), due).animating);
+    assert!(captioned(&host.build_scene(viewport, 1.0, Some(false), due + 200 * MS)));
+    assert_eq!(host.next_timer_ns(), None);
+
+    let reveal = due + 1_000 * MS;
+    snap.launch = LaunchView { visible: false, finished: true, revealing: true, frame: None };
+    host.update_snapshot(Arc::new(snap.clone()), reveal);
+    assert!(capy(&host.build_scene(viewport, 1.0, Some(false), reveal)).is_some());
+    assert!(click(&mut host, reveal + MS), "the same click lands once the reveal starts");
+    let midway = host.build_scene(viewport, 1.0, Some(false), reveal + LAUNCH_REVEAL_MS * MS / 2);
+    assert!(capy(&midway).is_some() && midway.animating);
+    assert!(capy(&host.build_scene(viewport, 1.0, Some(false), reveal + LAUNCH_REVEAL_MS * MS)).is_none());
+
+    let mut host = WorkspaceHost::new();
+    snap.launch = LaunchView { visible: false, finished: false, revealing: false, frame: None };
+    host.update_snapshot(Arc::new(snap.clone()), 0);
+    assert!(capy(&host.build_scene(viewport, 1.0, Some(false), start)).is_none(), "a blocked launch drops the cover at once");
+    snap.launch = COVERING;
+    host.update_snapshot(Arc::new(snap), start + MS);
+    assert!(capy(&host.build_scene(viewport, 1.0, Some(false), start + MS)).is_some(), "the unfinished launch covers again");
 }
 
 #[test]

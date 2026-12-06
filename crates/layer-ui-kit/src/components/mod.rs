@@ -6,6 +6,7 @@ pub mod curve;
 pub mod dock;
 pub mod form;
 pub mod header;
+pub mod launch;
 pub mod layer_row;
 pub mod menu;
 pub mod number_row;

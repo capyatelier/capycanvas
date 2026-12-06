@@ -365,6 +365,7 @@ mod tests {
         let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
         session.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
         let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
         session
     }
 

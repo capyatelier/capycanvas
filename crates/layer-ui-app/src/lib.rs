@@ -11,6 +11,7 @@ mod header;
 mod hit;
 mod host;
 mod inventory;
+mod launch;
 mod overlays;
 mod panel_ctx;
 mod panels;

@@ -124,6 +124,7 @@ pub(crate) struct HostState {
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
+    pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState,
     pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
@@ -158,7 +159,7 @@ impl HostState {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
-        self.has_layout_motion() || self.popups.is_animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
+        self.has_layout_motion() || self.popups.is_animating() || self.launch.animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
             || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
 
@@ -174,6 +175,7 @@ impl HostState {
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
+            launch: Default::default(),
             canvas_camera_moving: false, workspace_close_recovery_open: false,
             command_search: SearchDialogState::default(),
             tool_clicks: Default::default(),
@@ -267,7 +269,8 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
     pub(crate) chrome: WindowChromeState,
-    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
+    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool,
+    pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
     pub(crate) want_inventory: bool, pub(crate) scrollbars: Option<ctk::widget::ScrollbarPresentation>,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
@@ -491,6 +494,7 @@ impl WorkspaceHost {
         self.state.next_timer_ns(&self.components).into_iter()
             .chain(self.state.canvas_bar_reveal.map(|(_, _, due)| due))
             .chain(self.state.notice_deadline.map(|(_, due)| due))
+            .chain(self.state.launch.caption_due())
             .chain(self.focused_held_key().and_then(ctk::HeldKey::deadline)).min()
     }
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> { self.state.retained_hover() }
@@ -766,6 +770,7 @@ impl WorkspaceHost {
             self.state.canvas_bar_reveal = None;
             win.ops.push(UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(UiAction::RevealCanvasBar { context, hold }))));
         }
+        win.needs_rebuild |= self.state.launch.tick(now_ns);
         if let Some((id, due)) = self.state.notice_deadline
             && now_ns >= due
         {

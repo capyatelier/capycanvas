@@ -1,0 +1,115 @@
+use ctk::{MotionTokens, PaintCtx, TypeStyle, with_shared_measurer};
+use ctk_scene::{CursorIcon, Rect, TextAlign, TextMeasureRequest, TextStyle};
+use layer_ui::{
+    LAUNCH_CAPTION_DELAY_MS, LAUNCH_CAPTION_GAP, LAUNCH_CAPTION_SIZE, LAUNCH_REVEAL_MS, LaunchMark, LaunchView, launch_mark_size,
+};
+
+use crate::CapyTheme;
+
+pub struct LaunchCover<'a, T> {
+    pub mark: Option<LaunchMark>,
+    pub caption: &'a str,
+    pub caption_opacity: f32,
+    pub input: Option<T>,
+}
+
+pub struct LaunchCoverLayout {
+    pub mark: Rect,
+    pub caption: Rect,
+}
+
+impl<T: Clone> LaunchCover<'_, T> {
+    pub fn layout(&self, theme: &CapyTheme, [width, height]: [f32; 2]) -> LaunchCoverLayout {
+        let size = launch_mark_size([width, height]);
+        let mark = Rect::new(((width - size) * 0.5).round(), ((height - size) * 0.5).round(), size, size);
+        let ink_bottom = self.mark.map_or(0.5, |mark| mark.ink_bottom);
+        let top = (height * 0.5 + size * (ink_bottom - 0.5) + LAUNCH_CAPTION_GAP).round();
+        let room = (width - LAUNCH_CAPTION_GAP * 2.0).max(1.0);
+        let text = with_shared_measurer(|cached| cached.measure(
+            TextMeasureRequest::new(self.caption, TextStyle::from(Self::caption_style(theme))).with_max_width(Some(room))));
+        LaunchCoverLayout { mark, caption: Rect::new(LAUNCH_CAPTION_GAP, top, room, text.height.min((height - top).max(0.0))) }
+    }
+
+    fn caption_style(theme: &CapyTheme) -> TypeStyle {
+        let body = theme.metrics.typography.body;
+        TypeStyle { size: LAUNCH_CAPTION_SIZE, line_height: body.line_height * LAUNCH_CAPTION_SIZE / body.size, ..body }
+    }
+
+    pub fn paint<O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, viewport: [f32; 2]) -> LaunchCoverLayout {
+        let layout = self.layout(theme, viewport);
+        ctx.declare(Rect::from_size(viewport)).fill(theme.palette.surround).finish();
+        if let Some(input) = self.input.clone() {
+            ctx.hit_unconditional_cursor(Rect::from_size(viewport), CursorIcon::Default, input);
+        }
+        if let Some(mark) = self.mark {
+            ctx.declare(layout.mark).icon(mark.icon, theme.palette.text, Some(layout.mark.width)).finish();
+        }
+        if self.caption_opacity > 0.0 && !layout.caption.is_empty() {
+            let color = theme.palette.secondary_text.with_alpha(theme.palette.secondary_text.0[3] * self.caption_opacity);
+            ctx.declare(layout.caption).text(self.caption, Self::caption_style(theme), color, TextAlign::Center).finish();
+        }
+        layout
+    }
+}
+
+const MS: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LaunchTimeline {
+    started_ns: Option<u64>,
+    caption_ns: Option<u64>,
+    reveal_ns: Option<u64>,
+    fading: bool,
+    done: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LaunchFrame {
+    pub opacity: f32,
+    pub caption_opacity: f32,
+    pub takes_input: bool,
+}
+
+fn progress(start: Option<u64>, duration_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
+    let start = start?;
+    Some(if reduced || duration_ns == 0 { 1.0 } else { (now_ns.saturating_sub(start) as f32 / duration_ns as f32).min(1.0) })
+}
+
+impl LaunchTimeline {
+    pub fn sync(&mut self, view: LaunchView, now_ns: u64) {
+        if view.visible {
+            (self.reveal_ns, self.done) = (None, false);
+        } else if !view.finished || !view.revealing {
+            self.done = true;
+        } else if !self.done {
+            self.reveal_ns.get_or_insert(now_ns);
+        }
+    }
+
+    pub fn covers(&self) -> bool { !self.done }
+
+    pub fn animating(&self) -> bool { self.covers() && self.fading }
+
+    pub fn caption_due(&self) -> Option<u64> {
+        self.started_ns.filter(|_| self.caption_ns.is_none() && self.covers()).map(|start| start + LAUNCH_CAPTION_DELAY_MS * MS)
+    }
+
+    pub fn tick(&mut self, now_ns: u64) -> bool {
+        let due = self.caption_due().is_some_and(|due| now_ns >= due);
+        if due { self.caption_ns = Some(now_ns); }
+        due
+    }
+
+    pub fn frame(&mut self, motion: &MotionTokens, now_ns: u64, reduced: bool) -> Option<LaunchFrame> {
+        self.started_ns.get_or_insert(now_ns);
+        let reveal = progress(self.reveal_ns, LAUNCH_REVEAL_MS * MS, now_ns, reduced);
+        let caption = progress(self.caption_ns, motion.standard.as_nanos() as u64, now_ns, reduced);
+        self.done |= reveal == Some(1.0);
+        self.fading = reveal.is_some() || caption.is_some_and(|t| t < 1.0);
+        self.covers().then(|| LaunchFrame {
+            opacity: reveal.map_or(1.0, |t| 1.0 - motion.ease_out.sample(t)),
+            caption_opacity: caption.map_or(0.0, |t| motion.ease_out.sample(t)),
+            takes_input: reveal.is_none(),
+        })
+    }
+}

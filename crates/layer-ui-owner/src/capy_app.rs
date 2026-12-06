@@ -1584,6 +1584,7 @@ mod tests {
             Localizer::shared(UiLanguage::English),
         )
         .unwrap();
+        session.set_host_attention(true);
         let layout = WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
         let capture = WorkspaceCapture::from_template(&layout).unwrap();
         let prepared = PreparedWorkspace::new(capture).unwrap();
@@ -2047,6 +2048,7 @@ mod tests {
             Localizer::shared(UiLanguage::English),
         )
         .unwrap();
+        session.set_host_attention(true);
         let layout = preset.layout(platform);
         let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
         let _ = session.adopt_workspace(prepared).unwrap();
@@ -2848,6 +2850,7 @@ mod tests {
             layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
         )
         .unwrap();
+        session.set_host_attention(true);
         let layout = layer_ui::WorkspacePreset::initial(layer_ui::Platform::Gtk, false)
             .layout(layer_ui::Platform::Gtk);
         let prepared = layer_ui::PreparedWorkspace::new(
@@ -2891,6 +2894,7 @@ mod tests {
             layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
         )
         .unwrap();
+        session.set_host_attention(true);
         let _ = session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
         assert!(session.state().document_file.modified);
 

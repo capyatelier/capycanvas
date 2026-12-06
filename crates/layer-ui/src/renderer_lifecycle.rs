@@ -67,6 +67,10 @@ pub struct LaunchView {
     pub frame: Option<u64>,
 }
 
+impl LaunchView {
+    pub const SETTLED: Self = Self { visible: false, finished: true, revealing: false, frame: None };
+}
+
 /// Accepted layer-preview requests of one drawing. After a renderer
 /// replacement, unfinished requests are submitted again under their original
 /// ids before new ones.

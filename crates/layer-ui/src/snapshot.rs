@@ -192,6 +192,7 @@ pub struct UiSnapshot {
     stats_observation: Option<StatsObservation>,
     stats_revision: u64,
     pub recording_button: RecordingButton,
+    pub launch: crate::LaunchView,
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub zoom_menu: Option<Arc<crate::ZoomMenu>>,
     pub header_items: Arc<[crate::HeaderItemView]>,
@@ -473,6 +474,7 @@ impl UiSnapshot {
             ),
             stats: Arc::new(None), stats_observation: None, stats_revision: 0,
             recording_button: RecordingButton::default(),
+            launch: crate::LaunchView::SETTLED,
             application_menus: Arc::from([]),
             zoom_menu: None,
             header_items: Arc::from([]),
@@ -682,6 +684,7 @@ impl UiSnapshot {
             },
             stats: Arc::clone(&self.stats), stats_observation: self.stats_observation, stats_revision: self.stats_revision,
             recording_button: self.recording_button,
+            launch: self.launch,
             application_menus: Arc::clone(&self.application_menus),
             zoom_menu: self.zoom_menu.clone(),
             header_items: self.header_items.clone(),
@@ -725,6 +728,7 @@ impl UiSnapshot {
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
         next.edge_workspace_revision = session.edge_workspace_revision();
+        next.launch = session.launch_state(crate::LaunchReadiness::default());
         let mask = change.regions;
         let next_ws_id = session.managed_workspace.as_ref().map(|w| w.id.as_str());
         let next_ws_switcher = session

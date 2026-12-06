@@ -335,6 +335,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::Menu(m) => menu(m),
         Q::PopupMenu => state.popups.top_menu().map(|pm| pm.placed_rect(vp)),
         Q::PopupTooltip => state.popups.tooltip().map(|pm| pm.placed_rect(vp)),
+        Q::LaunchCover => state.launch.covers().then_some(vp),
         Q::LayerBlend => fp(&|pt| matches!(pt, PP::LayerBlendButton { .. })),
         Q::LayerRenameInput => fp(&|pt| matches!(pt, PP::LayerRenameInput { .. })),
         Q::SizeSlider => fp(&|pt| matches!(

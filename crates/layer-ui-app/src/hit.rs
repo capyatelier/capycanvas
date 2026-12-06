@@ -23,6 +23,7 @@ impl DrawerId {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetQuery {
+    LaunchCover,
     WindowControl(WindowControlButton),
     HeaderDrag,
     CloseConfirm(CloseDecision),
@@ -81,6 +82,7 @@ pub(crate) enum ComponentKey {
     Calibration,
     Popups,
     Panel(PanelSlot, Panel),
+    Launch,
 }
 
 pub(crate) type SceneHits = OwnedHits<LocalHit, ComponentKey>;

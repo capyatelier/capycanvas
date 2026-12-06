@@ -258,6 +258,7 @@ mod tests {
         let prepared = PreparedWorkspace::new(capture).unwrap();
         let _ = session.adopt_workspace(prepared).unwrap();
         let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
         session
     }
 

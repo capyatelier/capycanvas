@@ -34,7 +34,7 @@ use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 pub(crate) enum CapyComponent {
     Header(Box<HeaderComponent>), Phone(Box<crate::phone::PhoneComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
     Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Popups,
-    Panel(PanelSlot, Panel),
+    Panel(PanelSlot, Panel), Launch,
 }
 
 impl CapyComponent {
@@ -54,7 +54,7 @@ impl CapyComponent {
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
             K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Calibration => Self::Calibration, K::Popups => Self::Popups,
-            K::Panel(slot, panel) => Self::Panel(slot, panel),
+            K::Panel(slot, panel) => Self::Panel(slot, panel), K::Launch => Self::Launch,
         }
     }
 }
@@ -140,7 +140,7 @@ impl Component for CapyComponent {
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
             Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Calibration => K::Calibration, Self::Popups => K::Popups,
-            Self::Panel(slot, p) => K::Panel(*slot, *p),
+            Self::Panel(slot, p) => K::Panel(*slot, *p), Self::Launch => K::Launch,
         }
     }
     fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
@@ -156,6 +156,7 @@ impl Component for CapyComponent {
             Self::Calibration => crate::calibration::visible(ctx),
             Self::Popups => popups_overlay_visible(ctx),
             Self::Panel(_, _) => false,
+            Self::Launch => crate::launch::launch_cover_visible(ctx),
         }
     }
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -184,6 +185,7 @@ impl Component for CapyComponent {
             Self::Calibration => crate::calibration::build(inputs, out),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(_, _) => {}
+            Self::Launch => crate::launch::build_launch_cover(inputs, out),
         }
     }
     #[cfg(debug_assertions)]
@@ -273,6 +275,7 @@ impl CapyComponent {
                 BubblesController::handle_gesture_in(ctx.state_mut(), &layout, gesture, hit_target, viewport)
             }
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
+            (Self::Launch, _) => Update::consumed(),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
@@ -370,6 +373,7 @@ pub(crate) fn update_snapshot(
 ) -> bool {
     let had_snapshot = state.snapshot.is_some();
     if !had_snapshot { state.pending_full_redraw = true; }
+    state.launch.sync(next.launch, now_ns);
     state.platform = next.settings.platform;
     let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
     state.shell.set_reduced_motion(reduced_motion);
@@ -482,6 +486,9 @@ pub(crate) fn build_scene_inner(
         motion_settled = true;
     }
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
+    let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
+    let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
+    let launch = launch.map(|frame| (launch_effect, frame));
     damage.begin_frame();
 
     if state.popups.open_menu_key().is_some() && state.layout.theme.as_ref() != Some(&theme) {
@@ -560,7 +567,7 @@ pub(crate) fn build_scene_inner(
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
+        zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
@@ -625,6 +632,7 @@ pub(crate) fn build_scene_inner(
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits(),
+        launch.map(|(_, frame)| frame.opacity.to_bits()),
     ));
     let (mut scene, hits, still_backdrops) = assembly.finalize(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
@@ -700,7 +708,7 @@ pub(crate) fn build_scene_inner(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups]
+    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
@@ -725,5 +733,6 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     for key in state.panels.tearing_choice_mounts() {
         if !keys.contains(&key) { keys.push(key); }
     }
+    keys.push(ComponentKey::Launch);
     keys
 }

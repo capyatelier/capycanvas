@@ -795,6 +795,7 @@ impl HeadlessApp {
                     && !query.workspace_busy
                     && !query.pending_document_edits
                     && self.app.target_rect(TargetQuery::MainMenu).is_some()
+                    && self.app.target_rect(TargetQuery::LaunchCover).is_none()
                 {
                     if self.presentation().mode() == PresentationMode::Manual {
                         self.tick_vblank();

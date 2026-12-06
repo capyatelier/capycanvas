@@ -37,6 +37,7 @@ pub enum OverlayPart<A, I = ()> {
     DialogBody,
     ProgressCancel { job: u64 },
     ToolbarPromptAction { confirm: bool },
+    LaunchCover,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
     pub fn node(&self) -> Option<NodeId> {
@@ -79,6 +80,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::DialogBody => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
             Self::ToolbarPromptAction { confirm } => hash_key((16u8, *confirm)),
+            Self::LaunchCover => hash_key(17u8),
         }
     }
 }
