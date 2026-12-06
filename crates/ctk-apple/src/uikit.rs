@@ -8,7 +8,7 @@ use content_input::PenPhase;
 use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
-use ctk_runtime::platform::ShellLaunchConfig;
+use ctk_runtime::platform::{FormFactor, ShellLaunchConfig};
 use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
@@ -376,6 +376,25 @@ struct UIKitWindow {
     updates: Option<ImmediateUpdates>,
 }
 
+impl UIKitWindow {
+    fn cutout(&self, safe_area: EdgeInsets) -> EdgeInsets {
+        let Some(scene) = self.window.windowScene() else { return safe_area };
+        let bounds = scene.screen().bounds();
+        if FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) != FormFactor::Phone { return safe_area; }
+        let orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
+        match orientation {
+            PORTRAIT_UPSIDE_DOWN => EdgeInsets { bottom: safe_area.bottom, ..EdgeInsets::default() },
+            LANDSCAPE_RIGHT => EdgeInsets { left: safe_area.left, ..EdgeInsets::default() },
+            LANDSCAPE_LEFT => EdgeInsets { right: safe_area.right, ..EdgeInsets::default() },
+            _ => EdgeInsets { top: safe_area.top, ..EdgeInsets::default() },
+        }
+    }
+}
+
+const PORTRAIT_UPSIDE_DOWN: isize = 2;
+const LANDSCAPE_RIGHT: isize = 3;
+const LANDSCAPE_LEFT: isize = 4;
+
 impl NativeWindow for UIKitWindow {
     fn logical_size(&self) -> [f64; 2] {
         let bounds = self.view.bounds();
@@ -389,8 +408,9 @@ impl NativeWindow for UIKitWindow {
     fn window_state(&self) -> WindowState {
         let safe = self.view.safeAreaInsets();
         let edges = |top: f64, right: f64, bottom: f64, left: f64| EdgeInsets { top: top as f32, right: right as f32, bottom: bottom as f32, left: left as f32 };
+        let safe_area = edges(safe.top, safe.right, safe.bottom, safe.left);
         WindowState {
-            insets: WindowInsets { safe_area: edges(safe.top, safe.right, safe.bottom, safe.left), ..WindowInsets::default() },
+            insets: WindowInsets { safe_area, cutout: self.cutout(safe_area), ..WindowInsets::default() },
             maximized: false,
             fullscreen: true,
             tiled: NATIVE_FRAME,
@@ -447,7 +467,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
         link,
         screen_extent: Some(extent),
         screen_ppi: None,
-        form_factor: ctk_runtime::platform::FormFactor::from_smallest_display_width(screen_bounds.size.width.min(screen_bounds.size.height) as f32),
+        form_factor: FormFactor::from_smallest_display_width(screen_bounds.size.width.min(screen_bounds.size.height) as f32),
     })
 }
 

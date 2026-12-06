@@ -83,6 +83,7 @@ impl Hash for EdgeInsets {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub struct WindowInsets {
     pub safe_area: EdgeInsets,
+    pub cutout: EdgeInsets,
     pub system_bars: EdgeInsets,
     pub keyboard: EdgeInsets,
     pub system_gestures: EdgeInsets,

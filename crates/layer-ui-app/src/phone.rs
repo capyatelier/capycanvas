@@ -71,9 +71,8 @@ pub(crate) fn metrics(state: &mut HostState, snap: &UiSnapshot) -> Option<UiActi
     let edges = |e: ctk::EdgeInsets| [e.left, e.top, e.right, e.bottom];
     let insets = chrome.insets;
     let phone = &snap.layout.phone;
-    let safe = edges(insets.safe_area);
-    let bars = edges(insets.system_bars);
-    let next = (native, counts, safe, std::array::from_fn(|side| safe[side].max(bars[side])), !chrome.fullscreen, insets.keyboard.bottom);
+    let [safe, bars] = [insets.safe_area, insets.system_bars].map(edges);
+    let next = (native, counts, edges(insets.cutout), std::array::from_fn(|side| safe[side].max(bars[side])), !chrome.fullscreen, insets.keyboard.bottom);
     let action = UiAction::Phone { action: PhoneAction::Metrics {
         native, native_counts: counts, insets: next.2, corners: phone.corners, safe_area: next.3, movable: next.4, keyboard: next.5,
     } };

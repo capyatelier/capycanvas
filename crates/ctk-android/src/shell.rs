@@ -229,7 +229,7 @@ impl ShellState {
             scale: self.scale(),
             refresh_hz: f64::from(self.view.refresh_hz).max(1.0),
             maximized: true,
-            fullscreen: false,
+            fullscreen: true,
             tiled: TiledEdges::default(),
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
             activated: self.view.visible,

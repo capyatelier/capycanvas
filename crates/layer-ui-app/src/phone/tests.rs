@@ -18,12 +18,12 @@ pub(super) struct Phone {
 }
 
 impl Phone {
-    pub fn new(viewport: [f32; 2], insets: ctk::EdgeInsets) -> Self {
+    pub fn new(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
         let mut session = test_session_with_preset(Platform::Gtk, viewport.map(|v| v as u32), WorkspacePreset::Painter);
         let snap = apply_host_measurements(&mut session, viewport, 1., 1);
         let mut host = WorkspaceHost::new();
         let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
-        chrome.insets.safe_area = insets;
+        chrome.insets = insets;
         host.set_window_chrome(chrome);
         host.update_snapshot(snap.clone(), 0);
         let mut phone = Self { session, host, snap, viewport, seq: 2, now: 0 };
@@ -75,21 +75,30 @@ impl Phone {
     }
 }
 
+pub(super) fn iphone_portrait() -> ctk::WindowInsets {
+    ctk::WindowInsets {
+        safe_area: ctk::EdgeInsets { top: 47., bottom: 34., ..Default::default() },
+        cutout: ctk::EdgeInsets { top: 47., ..Default::default() },
+        ..Default::default()
+    }
+}
+
 pub(super) fn center(rect: Bounds) -> [f32; 2] { [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5] }
 
 fn to_bounds(rect: ctk_scene::Rect) -> Bounds { Bounds { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
 
 #[test]
 fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared_actions() {
-    let insets = ctk::EdgeInsets { top: 47., right: 0., bottom: 34., left: 0. };
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, insets);
-        assert_eq!(phone.session.state().phone.insets, [0., 47., 0., 34.], "{viewport:?}: the shell's safe area reaches the shared layout");
+        let mut phone = Phone::new(viewport, iphone_portrait());
+        assert_eq!(phone.session.state().phone.insets, [0., 47., 0., 0.], "{viewport:?}: the bars clear only the camera side");
+        assert_eq!(phone.session.state().phone.safe_area, [0., 47., 0., 34.], "{viewport:?}: pages keep the whole safe area");
         let layout = phone.layout();
         assert_eq!(layout.edge, layer_ui::Edge::Top);
         let presented = phone.host.latest_layout().resolved.as_ref().and_then(|r| r.phone.clone()).unwrap();
         assert_eq!(presented.bars, layout.bars);
-        assert!(layout.bars[0].y >= 47. && layout.bars[1].y + layout.bars[1].height <= viewport[1] - 34.);
+        assert!(layout.bars[0].y >= 47. && (layout.bars[1].y + layout.bars[1].height - (viewport[1] - 8.)).abs() < 0.5,
+            "{viewport:?}: the Capy bar sits over the home indicator like the native host's: {:?}", layout.bars[1]);
         let hits = phone.host.latest_layout();
         assert!(hits.hits.iter().all(|(_, hit)| hits.parts.header(*hit).is_none()), "the title bar yields to the phone bars");
         let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
@@ -119,7 +128,7 @@ fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared
 
 #[test]
 fn phone_sliders_scrub_the_brush_and_stretch_over_two_tiles() {
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     let size = layout.size;
     let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
@@ -148,7 +157,7 @@ fn touch(phone: &mut Phone, phase: ContactPhase, point: [f32; 2], after: u64) ->
 #[test]
 fn holding_a_phone_tile_opens_its_menu_and_dragging_on_moves_it_once() {
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
         let layout = phone.layout();
         let order = |phone: &Phone| phone.session.state().workspace.layout.phone.clone().unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
         let before = order(&phone);
@@ -174,7 +183,7 @@ fn holding_a_phone_tile_opens_its_menu_and_dragging_on_moves_it_once() {
 
 #[test]
 fn holding_capy_and_dropping_it_on_the_toolbar_swaps_the_bars() {
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     let mut actions = touch(&mut phone, ContactPhase::Down, center(layout.capy), 1_000_000);
     let due = phone.host.next_timer_ns().expect("Capy has a hold deadline");
@@ -192,7 +201,7 @@ fn holding_capy_and_dropping_it_on_the_toolbar_swaps_the_bars() {
 #[test]
 fn phone_drawers_open_from_their_tile_along_the_bar() {
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
         let layout = phone.layout();
         let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
         let index = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
@@ -217,7 +226,7 @@ fn phone_drawers_open_from_their_tile_along_the_bar() {
 fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_still_activates() {
     use ctk::{PressAuthority, PressGrant};
     use crate::AppOutputOp;
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     for (index, start) in [center(layout.tools[1]), center(layout.capy), center(layout.settings)].into_iter().enumerate() {
         let serial = 20 + index as u32;
@@ -240,7 +249,7 @@ fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_st
 
 #[test]
 fn crossing_the_phone_line_closes_menus_whose_openers_move() {
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     touch(&mut phone, ContactPhase::Down, center(layout.tools[1]), 1_000_000);
     let due = phone.host.next_timer_ns().unwrap();
@@ -280,7 +289,7 @@ fn menu_rect(phone: &Phone, part: layer_ui_kit::components::header::phone_menu::
 fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy() {
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
         let layout = phone.layout();
         let actions = phone.tap(center(layout.capy));
         phone.apply(actions);
@@ -324,7 +333,7 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
 #[test]
 fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::EdgeInsets { top: 47., right: 0., bottom: 34., left: 0. });
+        let mut phone = Phone::new(viewport, iphone_portrait());
         phone.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
         assert!(phone.snap.tool_picker.is_some());
         phone.now += 1_000_000_000;
@@ -340,7 +349,7 @@ fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
 #[test]
 fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pages() {
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     let actions = phone.tap(center(layout.capy));
     phone.apply(actions);
@@ -370,7 +379,7 @@ fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pag
 #[test]
 fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_hits() {
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     let actions = phone.tap(center(layout.capy));
     phone.apply(actions);
