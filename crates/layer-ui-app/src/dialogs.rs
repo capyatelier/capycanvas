@@ -4,7 +4,7 @@ use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorRoute, ColorEditorTarget, ColorScrubSpeed,
-    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -200,7 +200,9 @@ impl<'a> OpenDialog<'a> {
                 .chain(shortcuts::field_values(view))
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
-                        PreferenceKind::Number { control, value } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
+                        PreferenceKind::Number { control, value } if row.visible && control.kind != NumericKind::Slider =>
+                            Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
+                        PreferenceKind::Swatches { custom, editing: true, .. } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Text(custom))),
                         _ => None,
                     })).collect(),
             Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
@@ -694,6 +696,11 @@ impl<'a> OpenDialog<'a> {
         match (*self, item) {
             (Self::Refine(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
             (Self::Separation(view), DialogItem::Radius) => Some((&view.numeric, view.radius)),
+            (Self::Preferences(view), DialogItem::Preference(id)) => view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
+                .find_map(|row| match &row.kind {
+                    PreferenceKind::Number { control, value } if row.id == id && control.kind == NumericKind::Slider => Some((control, *value)),
+                    _ => None,
+                }),
             _ => None,
         }
     }
@@ -1282,7 +1289,9 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     }).collect()));
                     FormControl::Value("")
                 }
-                PreferenceKind::Number { .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: "", steps: true },
+                PreferenceKind::Number { control, value } if control.kind == NumericKind::Slider =>
+                    FormControl::Slider { numeric: control, value: fields.slider_value(id, *value) },
+                PreferenceKind::Number { control, .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: &control.unit, steps: true },
                 PreferenceKind::Info { value } => FormControl::Value(value),
                 PreferenceKind::Link { label, .. } => FormControl::Value(label),
                 PreferenceKind::Action { label, .. } => FormControl::Action(label),

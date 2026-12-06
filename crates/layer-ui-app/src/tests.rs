@@ -13147,3 +13147,15 @@ fn p2_zen_icon_choices_are_icon_toggles() {
         assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == choice.icon() && rect.width == 48.0)), "{choice:?} icon");
     }
 }
+
+#[test]
+fn p3_p4_numeric_preferences_use_their_kind_and_show_their_unit() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Input);
+    for (id, readout) in [(PreferenceId::PredictionHorizon, "16 ms"), (PreferenceId::PanSpeed, "1 ×"), (PreferenceId::ZoomSpeed, "1 ×")] {
+        let slider = dialog.node(dialog_node(D::Preference(id), T::Slider));
+        assert_eq!((slider.role(), slider.value()), (accesskit::Role::Slider, Some(readout)), "{id:?} is a slider with its unit like GTK's NumberControl");
+    }
+}
