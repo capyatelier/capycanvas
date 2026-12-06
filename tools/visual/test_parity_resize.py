@@ -30,19 +30,11 @@ class WindowSizes(unittest.TestCase):
         self.assertEqual(single["steps"], [{"name": "cold-1200x900", "size": [1200, 900]}])
         self.assertNotIn("window-sizes", parity.FULL_STATES)
 
-    def test_private_compositor_auto_maximize_stays_off_where_the_fixture_sizes_the_window(self):
+    def test_only_live_corner_drag_disables_private_compositor_auto_maximize(self):
         with tempfile.TemporaryDirectory() as d:
             base = Path(d)
-            cases = [
-                (host, mode, plan, disabled)
-                for host in ("gtk", "gpu")
-                for mode, plan, disabled in (
-                    ("cold", next(resize.plans(2, "cold")), False),
-                    ("live", next(resize.plans(2, "live")), True),
-                    ("states", None, host == "gpu"),
-                )
-            ]
-            for host, mode, plan, disabled in cases:
+            for mode in ("cold", "live"):
+                plan = next(resize.plans(2, mode))
                 env = {}
                 with patch.object(parity, "build_isolated_env", return_value=env), patch.object(
                     parity, "_short_capture_tmp", return_value=None
@@ -51,14 +43,14 @@ class WindowSizes(unittest.TestCase):
                 ) as run:
                     run.return_value.returncode = 0
                     parity._capture_arm(
-                        host,
+                        "gtk",
                         "light",
-                        *(plan["initial"] if plan else (1440, 900)),
+                        *plan["initial"],
                         2,
                         [],
                         None,
                         base,
-                        base / host / mode,
+                        base / mode,
                         base,
                         base,
                         None,
@@ -68,11 +60,10 @@ class WindowSizes(unittest.TestCase):
                         True,
                         window_plan=plan
                     )
-                self.assertEqual(env.get("LAYER_MOTION_AUTO_MAXIMIZE"), "0" if disabled else None, (host, mode))
-                if plan:
-                    self.assertEqual(
-                        env["LAYER_MOTION_VIEWPORT"], "x".join(str(v * 2) for v in plan["monitor"])
-                    )
+                self.assertEqual(env.get("LAYER_MOTION_AUTO_MAXIMIZE"), "0" if mode == "live" else None)
+                self.assertEqual(
+                    env["LAYER_MOTION_VIEWPORT"], "x".join(str(v * 2) for v in plan["monitor"])
+                )
 
     def test_comparison_requires_native_input_order_actual_window_frame_and_round_trip(self):
         with tempfile.TemporaryDirectory() as d:

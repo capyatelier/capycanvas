@@ -814,8 +814,6 @@ def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir
         if window_plan["name"] == "live":
             env["LAYER_MOTION_AUTO_MAXIMIZE"] = "0"
         env["LAYER_MOTION_VIEWPORT"] = "x".join(str(v * scale) for v in window_plan["monitor"])
-    elif host == "gpu":
-        env["LAYER_MOTION_AUTO_MAXIMIZE"] = "0"
     session_tmp = session_dir / "tmp"
     ephemeral_tmp = _short_capture_tmp(session_tmp, f"p-{host[0]}{theme[0]}-")
     runtime_tmp = ephemeral_tmp or session_tmp
