@@ -3,7 +3,7 @@ use crate::{HostServices, OwnerMsg, worker::SerialWorker};
 use ctk_runtime::platform::ShellHandle;
 use layer_render::CanvasRenderer;
 use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, UiAction, UiChange, UiSession};
-use std::{collections::HashSet, path::{Path, PathBuf}, sync::{Arc, atomic::AtomicBool}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RequestId {
@@ -64,13 +64,13 @@ pub struct OpenedPath {
 pub(super) struct HostRequests {
     worker: SerialWorker,
     owner: OwnerSender,
-    running: HashSet<RequestId>,
+    running: HashMap<RequestId, Arc<AtomicBool>>,
     opening: usize,
 }
 
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, running: HashSet::new(), opening: 0 })
+        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, running: HashMap::new(), opening: 0 })
     }
 
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
@@ -110,7 +110,7 @@ impl HostRequests {
         let regions = super::service_fullscreen_requests(session, shell)?;
         for req in &session.state().requests {
             let id = RequestId { tab, drawing: session.engine().document().owner, request: req.id };
-            if self.running.contains(&id) { continue; }
+            if self.running.contains_key(&id) { continue; }
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
                     let settings = settings.clone();
@@ -132,18 +132,22 @@ impl HostRequests {
                 }
                 _ => continue,
             }
-            self.running.insert(id);
+            self.running.insert(id, Arc::default());
         }
         Ok(regions)
     }
 
-    fn save(&self, session: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>, id: RequestId, destination: SaveDestination) {
+    pub(super) fn cancel(&self, tab: u64, drawing: u64, request: u32) -> bool {
+        self.running.get(&RequestId { tab, drawing, request }).inspect(|job| job.store(true, Ordering::Relaxed)).is_some()
+    }
+
+    fn save(&self, session: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>, id: RequestId, destination: SaveDestination, job: Arc<AtomicBool>) {
         let capture = CapturedSave::new(session, id.request, destination).and_then(|save| {
             let renderer = session.engine().backend();
             Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
         });
         self.submit(id, move || ResultKind::Saved(capture.and_then(|(save, context, gpu)| {
-            save.write(|capture, cancelled| {
+            save.write(&job, |capture, cancelled| {
                 context.install(capture)?;
                 Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
             })
@@ -155,7 +159,7 @@ impl HostRequests {
         active: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
-        if !self.running.remove(&id) { return Ok(None); }
+        let Some(job) = self.running.remove(&id) else { return Ok(None) };
         let selected = id.tab == tabs.selected();
         let session = if selected { active } else {
             let Some(session) = tabs.entries.get_mut(&id.tab).and_then(|tab| tab.parked.as_deref_mut()) else { return Ok(None) };
@@ -165,13 +169,13 @@ impl HostRequests {
             return Ok(None);
         }
         let result = match completion.result {
-            ResultKind::Chosen(Ok(Some(destination))) => {
-                self.running.insert(id);
-                self.save(session, id, destination);
+            ResultKind::Chosen(Ok(Some(destination))) if !job.load(Ordering::Relaxed) => {
+                self.running.insert(id, job.clone());
+                self.save(session, id, destination, job);
                 return Ok(None);
             }
             ResultKind::Chosen(result) => session.complete_document_request(id.request, result.map(|_| false)),
-            ResultKind::Saved(result) => finish_save(session, id.request, result),
+            ResultKind::Saved(result) => finish_save(session, id.request, result, &job),
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
@@ -205,21 +209,21 @@ impl CapturedSave {
         Ok(Self { project, path, location, expectation, localization: session.localization().clone() })
     }
 
-    pub(super) fn write(mut self, prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
+    pub(super) fn write(mut self, cancelled: &AtomicBool, prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
         -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
     ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
         let path = &self.path;
         if !path.is_absolute() { return Err(self.localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()); }
-        let cancelled = AtomicBool::new(false);
-        let preview = prepare(&mut self.project, &cancelled)?;
-        let package = layer_core::package::codec::PreparedPackage::prepare(&self.project, preview, &cancelled)?;
+        let preview = prepare(&mut self.project, cancelled)?;
+        let package = layer_core::package::codec::PreparedPackage::prepare(&self.project, preview, cancelled)?;
         let mut fingerprint = None;
         layer_core::package::session_store::atomic_publish(path, |file| {
             let mut writer = layer_ui::FingerprintWriter::new(file);
-            package.write(&mut writer, &cancelled)?;
+            package.write(&mut writer, cancelled)?;
             fingerprint = Some(writer.finish());
             Ok(())
         }, || {
+            if cancelled.load(Ordering::Relaxed) { return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string()); }
             if let Some(expected) = &self.expectation {
                 let observed = DestinationFingerprint::observe_path(path, expected.fingerprint.as_ref());
                 if !expected.matches(observed.as_ref()) {
@@ -233,7 +237,7 @@ impl CapturedSave {
 }
 
 pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32,
-    result: Result<(DocumentLocation, DestinationFingerprint), String>,
+    result: Result<(DocumentLocation, DestinationFingerprint), String>, cancelled: &AtomicBool,
 ) -> Result<UiChange, String> {
     match result {
         Ok((location, fingerprint)) => {
@@ -241,6 +245,7 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
             session.record_destination_fingerprint(&location, fingerprint)?;
             Ok(change)
         }
+        Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),
         Err(error) => session.complete_document_request(id, Err(error)),
     }
 }

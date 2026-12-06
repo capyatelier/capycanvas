@@ -148,6 +148,7 @@ pub enum OwnerMsg {
     RespondWorkspaceCloseRecovery {
         discard: bool,
     },
+    CancelRequest(u32),
     Key {
         key: ctk::KeyPress,
         input_ns: u64,

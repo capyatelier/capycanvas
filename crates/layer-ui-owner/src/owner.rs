@@ -3148,6 +3148,9 @@ impl OwnerLoopState {
                 self.rt.respond_workspace_close_recovery(discard);
                 *immediate_expedite = true;
             }
+            OwnerMsg::CancelRequest(id) => {
+                self.rt.requests.cancel(self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner, id);
+            }
             OwnerMsg::Key { key, input_ns: _ } => {
                 if self.rt.handle_key(&key, inbox) {
                     *immediate_expedite = true;
@@ -4636,6 +4639,37 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_an_in_flight_save_reaches_its_writer_and_keeps_the_saved_checkpoint() {
+        use std::sync::atomic::Ordering;
+        let dir = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
+            .join(format!("capy-cancel-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cancel.capy");
+        std::fs::write(&path, b"saved").unwrap();
+        let localization = Localizer::shared(UiLanguage::English);
+        let location = DocumentLocation { uri: format!("file://{}", path.display()), name: "cancel.capy".into() };
+        let mut session = UiSession::from_project_localized(DummyRenderer, layer_ui::new_drawing(64, 64, &localization).unwrap(),
+            Some(location), [800, 600], Platform::Gtk, localization).unwrap();
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap();
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
+        let is_save = |r: &layer_ui::HostRequest| matches!(r.kind, layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } });
+        let id = session.state().requests.iter().find(|r| is_save(r)).unwrap().id;
+        let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
+        let job = AtomicBool::new(false);
+        let result = requests::CapturedSave::new(&mut session, id, destination).and_then(|save| save.write(&job, |_, cancelled| {
+            cancelled.store(true, Ordering::Relaxed);
+            Ok(None)
+        }));
+        assert!(result.is_err(), "the writer stops on the job's own token");
+        requests::finish_save(&mut session, id, result, &job).unwrap();
+        assert!(!session.state().requests.iter().any(is_save));
+        assert!(session.state().document_file.modified, "a cancelled save never advances the saved checkpoint");
+        assert!(session.state().host_error.is_none(), "cancellation is not a failure");
+        assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn capy_package_detection_and_open_loads_saved_drawing_and_fingerprint() {
         let base = std::env::var_os("TMPDIR")
             .map(PathBuf::from)
@@ -5932,9 +5966,10 @@ mod tests {
                 let expected = session.save_destination_expectation().unwrap();
                 assert_eq!(expected.location, location);
                 let destination = requests::SaveDestination::existing(expected);
+                let job = AtomicBool::new(false);
                 let result = requests::CapturedSave::new(session, id, destination)
-                    .and_then(|save| save.write(|_, _| Ok(None)));
-                requests::finish_save(session, id, result).unwrap();
+                    .and_then(|save| save.write(&job, |_, _| Ok(None)));
+                requests::finish_save(session, id, result, &job).unwrap();
             } else {
                 session.complete_document_request(id, Ok(false)).unwrap();
             }

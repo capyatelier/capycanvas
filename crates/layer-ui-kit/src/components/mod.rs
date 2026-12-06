@@ -8,6 +8,7 @@ pub mod layer_row;
 pub mod menu;
 pub mod number_row;
 pub mod panel_layout;
+pub mod progress;
 pub mod surface;
 
 #[derive(
