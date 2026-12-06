@@ -697,6 +697,8 @@ struct OwnerRuntime {
     pen_sequence: u64,
     painting_pen: Option<u64>,
     recovery: Option<recovery::OwnerRecovery>,
+    pen_side_button: Option<layer_ui::PenButton>,
+    system: Arc<ctk_runtime::services::SystemSettings>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
@@ -2393,7 +2395,23 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn unfocused_input(&mut self, input: layer_ui::UiInput) {
+    fn sync_pen_side_button(&mut self, button: content_input::PressButton) {
+        let held = match button {
+            content_input::PressButton::Primary => None,
+            content_input::PressButton::Middle => Some(layer_ui::PenButton::Primary),
+            content_input::PressButton::Secondary => Some(layer_ui::PenButton::Secondary),
+            content_input::PressButton::Other => Some(layer_ui::PenButton::Tertiary),
+        };
+        if held == self.pen_side_button { return; }
+        if let Some(button) = std::mem::replace(&mut self.pen_side_button, held) {
+            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: false });
+        }
+        if let Some(button) = held {
+            self.apply_input(layer_ui::UiInput::PenButton { button, pressed: true });
+        }
+    }
+
+    fn apply_input(&mut self, input: layer_ui::UiInput) {
         if let Ok(reply) = self.session.input(input) && (reply.change.regions != 0 || reply.change.needs_present()) {
             self.action_seq += 1;
             self.publish_snapshot(reply.change, SnapshotSource::Action);
@@ -2814,7 +2832,7 @@ impl OwnerRuntime {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
         if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) { return; }
         if phase == ContactPhase::Down {
-            let _ = self.session.set_touch_policy(TouchPolicy::logical(self.scale.factor()));
+            let _ = self.session.set_touch_policy(TouchPolicy::system(self.system.long_press_ms, self.system.drag_threshold, self.scale.factor()));
         }
         let viewport = self.logical_viewport();
         let Ok(reply) = contact.apply(&mut self.session, viewport, self.scale.factor()) else { return };
@@ -3004,6 +3022,7 @@ impl OwnerRuntime {
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             navigator: NavigatorRequest::default(),
+            system: init.platform.system_settings().current(),
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform, file_work),
             measurement_generation: 0,
             last_measure_style: None,
@@ -3022,6 +3041,7 @@ impl OwnerRuntime {
             pen_sequence: 0,
             painting_pen: None,
             recovery: None,
+            pen_side_button: None,
             #[cfg(any(test, feature = "test-support"))]
             all_stats,
         };
@@ -3071,6 +3091,7 @@ impl OwnerLoopState {
         immediate_expedite: &mut bool,
     ) {
         self.rt.session.register_pen_device(info);
+        if batch.kind == content_input::BatchKind::Real { self.rt.sync_pen_side_button(batch.button); }
         if batch.device.features.contains(content_input::DeviceFeatures::PREDICTION) {
             self.rt.session.set_platform_prediction_available(true);
         }
@@ -3360,6 +3381,7 @@ impl OwnerLoopState {
             OwnerMsg::SystemSettings(settings) => {
                 let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
+                self.rt.system = settings;
             }
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
@@ -3550,8 +3572,8 @@ impl OwnerLoopState {
                     *immediate_expedite = true;
                 }
             }
-            OwnerMsg::ReleaseKeys => self.rt.unfocused_input(layer_ui::UiInput::ReleaseKeys),
-            OwnerMsg::Blur => self.rt.unfocused_input(layer_ui::UiInput::Blur),
+            OwnerMsg::ReleaseKeys => self.rt.apply_input(layer_ui::UiInput::ReleaseKeys),
+            OwnerMsg::Blur => self.rt.apply_input(layer_ui::UiInput::Blur),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
@@ -6004,6 +6026,50 @@ mod tests {
         assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
         images.poll(&session);
         assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "each tile uploads once");
+    }
+
+    #[test]
+    fn act_t_a_touch_takes_the_desktop_drag_threshold() {
+        use ctk_runtime::router::{ContactRoute, InputTimestamp};
+        let system = ctk_runtime::services::SystemSettings { drag_threshold: Some(20), ..Default::default() };
+        let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, system);
+        owner.turn();
+        let touch = crate::owner_state::CanvasTouch { id: 1, phase: ContactPhase::Down, position_physical: [600., 400.],
+            time: InputTimestamp { event_ns: 1, receipt_ns: 1 }, route: ContactRoute::Direct };
+        owner.send(OwnerMsg::Touch(vec![touch]));
+        owner.turn();
+        assert_eq!(owner.session().touch_policy(), layer_ui::TouchPolicy { tap_ms: 500, slop: 20. });
+    }
+
+    #[test]
+    fn act_p_a_held_pen_side_button_runs_its_bound_hold_action_until_release() {
+        use layer_ui::{CommandId, PreferenceAction};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        for action in [UiAction::Invoke { command: CommandId::KeyboardShortcuts },
+            UiAction::Preferences { action: PreferenceAction::OpenActionPicker { trigger: "pen.button.primary".into() } },
+            UiAction::Preferences { action: PreferenceAction::ChooseAction { id: "hold.eyedropper".into() } },
+            UiAction::CloseSettings] {
+            owner.dispatch(action);
+            owner.turn();
+        }
+        let device = Arc::new(content_input::InputDevice {
+            id: 4, class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity { vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None },
+            axes: content_input::Axes::PRESSURE, features: content_input::DeviceFeatures::HOVER, buttons: 2, tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let info = Arc::new(crate::capy_app::headless_pen_device_info(&device));
+        let mut hover = |button, time_ns| {
+            let sample = content_input::Sample { position: [600., 400.], pressure: 0., tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase: PenPhase::Hover, estimate: None };
+            let batch = content_input::ContentBatch { button, ..content_input::ContentBatch::new(Arc::clone(&device), 4, content_input::ToolKind::Pen,
+                content_input::BatchKind::Real, content_input::SampleFlags::NONE, time_ns, content_input::SampleRun::new(sample)) };
+            owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&info) });
+            owner.turn();
+            owner.session().command(CommandId::Eyedropper).selected
+        };
+        assert!(!hover(content_input::PressButton::Primary, 1_000_000));
+        assert!(hover(content_input::PressButton::Middle, 2_000_000), "holding the lower side button samples colour");
+        assert!(!hover(content_input::PressButton::Primary, 3_000_000), "releasing it returns to the brush");
     }
 
     #[test]

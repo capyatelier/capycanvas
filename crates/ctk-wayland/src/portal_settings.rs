@@ -9,6 +9,7 @@ use crate::file_chooser::{DESKTOP, PATH};
 
 const APPEARANCE: &str = "org.freedesktop.appearance";
 const INTERFACE: &str = "org.gnome.desktop.interface";
+const MOUSE: &str = "org.gnome.desktop.peripherals.mouse";
 
 pub(crate) fn follow(source: Weak<SystemSettingsSource>) {
     let _ = std::thread::Builder::new().name("ctk-portal-settings".into()).spawn(move || {
@@ -20,7 +21,7 @@ async fn listen(source: &Weak<SystemSettingsSource>) -> zbus::Result<()> {
     let connection = Connection::session().await?;
     let portal = Proxy::new(&connection, DESKTOP, PATH, "org.freedesktop.portal.Settings").await?;
     let mut changes = portal.receive_signal("SettingChanged").await?;
-    let all: HashMap<String, HashMap<String, OwnedValue>> = portal.call("ReadAll", &(vec![APPEARANCE, INTERFACE],)).await?;
+    let all: HashMap<String, HashMap<String, OwnedValue>> = portal.call("ReadAll", &(vec![APPEARANCE, INTERFACE, MOUSE],)).await?;
     let initial = all.iter().flat_map(|(namespace, values)| values.iter().map(move |(key, value)| (namespace.as_str(), key.as_str(), &**value)));
     if !publish(source, initial) { return Ok(()); }
     while let Some(change) = changes.next().await {
@@ -45,6 +46,7 @@ pub(crate) fn apply_portal_setting(settings: &mut SystemSettings, namespace: &st
         (APPEARANCE, "contrast", Value::U32(contrast)) => settings.high_contrast = *contrast == 1,
         (INTERFACE, "enable-animations", Value::Bool(enabled)) => settings.reduced_motion = !enabled,
         (INTERFACE, "text-scaling-factor", Value::F64(factor)) if factor.is_finite() => settings.text_scale = factor.clamp(0.5, 3.0) as f32,
+        (MOUSE, "drag-threshold", Value::I32(pixels)) => settings.drag_threshold = u32::try_from(*pixels).ok().filter(|&pixels| pixels > 0),
         _ => {}
     }
 }
@@ -74,6 +76,12 @@ mod tests {
         let mut settings = SystemSettings::default();
         apply_portal_setting(&mut settings, namespace, key, &value);
         settings
+    }
+
+    #[test]
+    fn act_t_the_desktop_drag_threshold_reaches_the_touch_policy_settings() {
+        assert_eq!(applied(MOUSE, "drag-threshold", Value::I32(14)).drag_threshold, Some(14));
+        assert_eq!(applied(MOUSE, "drag-threshold", Value::I32(0)).drag_threshold, None);
     }
 
     #[test]
@@ -111,7 +119,7 @@ mod tests {
     #[zbus::interface(name = "org.freedesktop.portal.Settings")]
     impl Portal {
         fn read_all(&self, namespaces: Vec<String>) -> HashMap<String, HashMap<String, OwnedValue>> {
-            assert_eq!(namespaces, [APPEARANCE, INTERFACE]);
+            assert_eq!(namespaces, [APPEARANCE, INTERFACE, MOUSE]);
             HashMap::from([(APPEARANCE.to_owned(), HashMap::from([("color-scheme".to_owned(), OwnedValue::from(1u32))]))])
         }
 

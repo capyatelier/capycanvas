@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
+    NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
@@ -1557,8 +1557,9 @@ impl ShellState {
                     | if has_rotation { content_input::SampleFlags::BARREL_TWIST.0 } else { 0 },
             );
             let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
-            let batch = content_input::ContentBatch::new(Arc::clone(&device), device_id, tool, content_input::BatchKind::Real, flags, qpc_now_ns(),
-                content_input::SampleRun::new(sample));
+            let button = if (pen.penFlags & PEN_FLAG_BARREL) != 0 { content_input::PressButton::Middle } else { content_input::PressButton::Primary };
+            let batch = content_input::ContentBatch { button, ..content_input::ContentBatch::new(Arc::clone(&device), device_id, tool, content_input::BatchKind::Real, flags, qpc_now_ns(),
+                content_input::SampleRun::new(sample)) };
             pending = Some((ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant }, hover));
         }
         if let Some((contact, _)) = pending {

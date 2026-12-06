@@ -558,10 +558,11 @@ pub fn install(workspace: &Rc<Workspace>) {
             let scale = workspace.area.scale_factor() as f32;
             if phase == PenPhase::Down {
                 let settings = gtk::Settings::for_display(&workspace.area.display());
-                workspace.set_touch_policy(TouchPolicy {
-                    tap_ms: settings.gtk_long_press_time().max(1),
-                    slop: settings.gtk_dnd_drag_threshold().max(1) as f32 * scale,
-                });
+                workspace.set_touch_policy(TouchPolicy::system(
+                    Some(settings.gtk_long_press_time()),
+                    u32::try_from(settings.gtk_dnd_drag_threshold()).ok(),
+                    scale,
+                ));
             }
             let time_ns = input.timestamp(event.time());
             let reply = workspace.interact(UiInput::Pointer {

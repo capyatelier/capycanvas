@@ -94,6 +94,13 @@ impl TouchPolicy {
         let policy = contact_gestures::Policy::logical(scale);
         Self { slop: policy.slop, tap_ms: policy.tap_ms }
     }
+    pub fn system(long_press_ms: Option<u32>, drag_threshold: Option<u32>, scale: f32) -> Self {
+        let fallback = Self::logical(scale);
+        Self {
+            tap_ms: long_press_ms.map_or(fallback.tap_ms, |ms| ms.max(1)),
+            slop: drag_threshold.map_or(fallback.slop, |px| px.max(1) as f32 * scale),
+        }
+    }
 }
 impl From<TouchPolicy> for contact_gestures::Policy {
     fn from(policy: TouchPolicy) -> Self { Self { tap_ms: policy.tap_ms, slop: policy.slop } }

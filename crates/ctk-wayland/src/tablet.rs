@@ -1,4 +1,4 @@
-use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
+use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, PressButton, Sample, SampleFlags, SampleRun, ToolKind};
 use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
@@ -59,7 +59,17 @@ pub(crate) struct ToolState {
     pub(crate) rotation_deg: f32,
     pub(crate) distance: f32,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
+    held_button: PressButton,
     device: Option<(Arc<InputDevice>, SampleFlags)>,
+}
+
+fn barrel_button(code: u32) -> Option<PressButton> {
+    match code {
+        0x14b => Some(PressButton::Middle),
+        0x14c => Some(PressButton::Secondary),
+        0x149 => Some(PressButton::Other),
+        _ => None,
+    }
 }
 
 impl ToolState {
@@ -91,6 +101,7 @@ impl ToolState {
             rotation_deg: 0.0,
             distance: 0.0,
             button_serials: Vec::new(),
+            held_button: PressButton::Primary,
             device: None,
         }
     }
@@ -191,6 +202,13 @@ impl TabletRegistry {
         let tablet = tool.active_tablet.as_ref().and_then(|tid| self.tablets.get(tid));
         let (device, flags) = tool.ensure_device(tablet);
         let button_serials = std::mem::take(&mut tool.button_serials);
+        for &(code, pressed, _) in &button_serials {
+            match barrel_button(code) {
+                Some(button) if pressed => tool.held_button = button,
+                Some(button) if tool.held_button == button => tool.held_button = PressButton::Primary,
+                _ => {}
+            }
+        }
         let down_serial = tool.pending_down_serial.take();
         let left = tool.pending_leave;
         let phase = if tool.pending_down {
@@ -241,7 +259,7 @@ impl TabletRegistry {
                 phase,
                 estimate: None,
             };
-            ContentBatch::new(device, device_id, tool.tool_type, BatchKind::Real, flags, timestamp_ns, SampleRun::new(sample))
+            ContentBatch { button: tool.held_button, ..ContentBatch::new(device, device_id, tool.tool_type, BatchKind::Real, flags, timestamp_ns, SampleRun::new(sample)) }
         });
 
         Some(CommittedPenFrame {
@@ -347,6 +365,29 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         assert!(indirect);
+    }
+
+    #[test]
+    fn act_p_barrel_buttons_ride_on_pen_frames_until_released() {
+        let (socket, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<DummyWaylandState>();
+        let tool_id = conn.display().sync(&queue.handle(), ()).id();
+        let mut registry = TabletRegistry::default();
+        registry.register_tool(tool_id.clone());
+        registry.tools.get_mut(&tool_id).unwrap().surface = TabletSurface::Toplevel;
+        let mut frame = |buttons: &[(u32, bool)]| {
+            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            tool.button_serials.extend(buttons.iter().map(|&(code, pressed)| (code, pressed, 1)));
+            tool.pending_motion = true;
+            registry.commit_frame(&tool_id, [0.0, 0.0], 1.0, 1, 1).unwrap().batch.unwrap().button
+        };
+        assert_eq!(frame(&[]), PressButton::Primary);
+        assert_eq!(frame(&[(0x14b, true)]), PressButton::Middle, "the lower side button");
+        assert_eq!(frame(&[]), PressButton::Middle, "held across frames");
+        assert_eq!(frame(&[(0x14b, false), (0x14c, true)]), PressButton::Secondary, "the upper side button");
+        assert_eq!(frame(&[(0x14c, false)]), PressButton::Primary);
+        assert_eq!(frame(&[(0x110, true)]), PressButton::Primary, "the tip is not a side button");
     }
 
     #[test]
