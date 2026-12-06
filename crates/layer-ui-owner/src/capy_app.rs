@@ -587,11 +587,12 @@ pub(crate) fn undo_redo_shortcut(
 }
 
 pub type PenInfoResolver = Arc<dyn Fn(&InputDevice) -> Arc<PenDeviceInfo> + Send + Sync>;
+type ResolvedPen = (Arc<InputDevice>, Arc<PenDeviceInfo>);
 
 pub struct CapyContentSink {
     owner: OwnerSender,
     pen_info_fn: PenInfoResolver,
-    pen_info_cache: Mutex<std::collections::HashMap<u64, Arc<PenDeviceInfo>>>,
+    pen_info_cache: Mutex<std::collections::HashMap<u64, ResolvedPen>>,
 }
 
 impl CapyContentSink {
@@ -606,12 +607,16 @@ impl CapyContentSink {
         }
     }
 
-    fn resolve_pen_info(&self, desc: &InputDevice) -> Arc<PenDeviceInfo> {
+    fn resolve_pen_info(&self, device: &Arc<InputDevice>) -> Arc<PenDeviceInfo> {
         let mut cache = self.pen_info_cache.lock().unwrap();
-        cache
-            .entry(desc.id)
-            .or_insert_with(|| (self.pen_info_fn)(desc))
-            .clone()
+        match cache.get(&device.id) {
+            Some((known, info)) if known == device => Arc::clone(info),
+            _ => {
+                let info = (self.pen_info_fn)(device);
+                cache.insert(device.id, (Arc::clone(device), Arc::clone(&info)));
+                info
+            }
+        }
     }
 }
 
@@ -1363,6 +1368,24 @@ mod tests {
         let desc = test_pen_device(3, 0x045e, 0x0999, "Surface Slim Pen", 99, 0);
         let info = win32_pen_device_info(&desc);
         assert_eq!(info.key, r#"win32:["045e","0999","Surface Slim Pen",99,0]"#);
+    }
+
+    #[test]
+    fn a_turned_pen_device_reaches_the_owner_with_its_new_tilt_frame() {
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink = CapyContentSink::new(owner, Arc::new(|device: &InputDevice| Arc::new(PenDeviceInfo {
+            native_to_surface: TiltAxes::aligned(device.tilt_frame), ..(*headless_pen_device_info(device)).clone() })));
+        let upright = Arc::new(test_pen_device(4, 0, 0, "Pencil", 0, 0));
+        let turned = Arc::new(InputDevice { tilt_frame: [[0., 1.], [-1., 0.]], ..InputDevice::clone(&upright) });
+        let sample = content_input::Sample { position: [1., 1.], pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns: 1,
+            phase: PenPhase::Hover, estimate: None };
+        for (device, swap) in [(&upright, false), (&upright, false), (&turned, true)] {
+            let batch = content_input::ContentBatch::new(Arc::clone(device), 4, content_input::ToolKind::Pen, content_input::BatchKind::Real,
+                content_input::SampleFlags::NONE, 1, content_input::SampleRun::new(sample));
+            sink.on_content_event(RoutedContentEvent::Contact { batch, route: ctk_runtime::router::ContactRoute::Direct });
+            let Ok(OwnerMsg::Contact { info, .. }) = inbox.try_recv() else { panic!("expected a pen contact") };
+            assert_eq!(info.native_to_surface.swap, swap);
+        }
     }
 
     #[test]

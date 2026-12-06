@@ -1,8 +1,11 @@
-use crate::clock::seconds_to_ns;
+use crate::clock::{seconds_to_ns, uptime_ns};
 use crate::native::{NativeWindow, OpenedWindow};
+use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::vsync::{FALLBACK_PERIOD_NS, Vsync, VsyncTarget};
+use content_input::PenPhase;
 use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
+use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::ShellLaunchConfig;
 use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
@@ -11,12 +14,13 @@ use objc2::Message;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
-use objc2_core_foundation::CGRect;
-use objc2_foundation::{NSDictionary, NSObject, NSObjectProtocol, NSSet, NSString};
+use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use objc2_ui_kit::{
-    UIApplication, UIApplicationDelegate, UIEvent, UIResponder, UIScene, UISceneConnectionOptions,
-    UISceneDelegate, UISceneSession, UITouch, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
+    UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
+    UIHoverGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
+    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
 };
 use std::cell::{Cell, RefCell};
@@ -28,6 +32,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct ViewIvars {
     slots: RefCell<HashMap<usize, i32>>,
     next_slot: Cell<i32>,
+    pencil: RefCell<PencilInput>,
 }
 
 define_class!(
@@ -69,6 +74,53 @@ define_class!(
         fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
             self.route(touches, event, PointerPhase::Cancel);
         }
+
+        #[unsafe(method(touchesEstimatedPropertiesUpdated:))]
+        fn touches_estimated_properties_updated(&self, touches: &NSSet<UITouch>) {
+            let received_ns = uptime_ns();
+            let mut pencil = self.ivars().pencil.borrow_mut();
+            for touch in touches.iter() {
+                if let Some(batch) = pencil.update(&self.pencil_touch(&touch), received_ns) {
+                    with_state(|state| state.contact(batch));
+                }
+            }
+        }
+
+        #[unsafe(method(pencilHovered:))]
+        fn pencil_hovered(&self, recognizer: &UIHoverGestureRecognizer) {
+            let received_ns = uptime_ns();
+            let mut pencil = self.ivars().pencil.borrow_mut();
+            if pencil.drawing() {
+                return;
+            }
+            let state = recognizer.state();
+            if state == UIGestureRecognizerState::Ended || state == UIGestureRecognizerState::Cancelled {
+                let contact = pencil.contact();
+                with_state(|state| state.route(RouterInput::ContactLeave { contact, time_ns: received_ns }));
+                return;
+            }
+            if state != UIGestureRecognizerState::Began && state != UIGestureRecognizerState::Changed {
+                return;
+            }
+            let Some(scale) = with_state(|state| f64::from(state.scale())) else { return };
+            if let Some(frame) = self.tilt_frame() {
+                pencil.align(frame);
+            }
+            let point = recognizer.locationInView(Some(self));
+            let rolls = recognizer.respondsToSelector(sel!(rollAngle));
+            let hover = PencilTouch {
+                location: [point.x, point.y],
+                altitude: recognizer.altitudeAngle(),
+                azimuth: recognizer.azimuthAngleInView(Some(self)),
+                roll: if rolls { recognizer.rollAngle() } else { 0. },
+                distance: recognizer.zOffset() as f32,
+                time_ns: received_ns,
+                ..PencilTouch::default()
+            };
+            if let Some(batch) = pencil.hover(&hover, scale, received_ns) {
+                with_state(|state| state.contact(batch));
+            }
+        }
     }
 
     unsafe impl NSObjectProtocol for CtkView {}
@@ -77,7 +129,61 @@ define_class!(
 impl CtkView {
     fn new(mtm: MainThreadMarker, frame: CGRect) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(ViewIvars::default());
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        let target: &AnyObject = &view;
+        let hover = unsafe { UIHoverGestureRecognizer::initWithTarget_action(UIHoverGestureRecognizer::alloc(mtm), Some(target), Some(sel!(pencilHovered:))) };
+        hover.setAllowedTouchTypes(&NSArray::from_retained_slice(&[NSNumber::new_isize(UITouchType::Pencil.0)]));
+        view.addGestureRecognizer(&hover);
+        view
+    }
+
+    fn tilt_frame(&self) -> Option<[[f32; 2]; 2]> {
+        let native = self.window()?.windowScene()?.screen().fixedCoordinateSpace();
+        let origin = self.convertPoint_fromCoordinateSpace(CGPoint::new(0., 0.), &native);
+        let axis = |x, y| {
+            let point = self.convertPoint_fromCoordinateSpace(CGPoint::new(x, y), &native);
+            [(point.x - origin.x) as f32, (point.y - origin.y) as f32]
+        };
+        Some([axis(1., 0.), axis(0., 1.)])
+    }
+
+    fn pencil_touch(&self, touch: &UITouch) -> PencilTouch {
+        let point = touch.preciseLocationInView(Some(self));
+        let observed = PencilTouch {
+            location: [point.x, point.y],
+            pressure: pencil::pressure(touch.force(), touch.maximumPossibleForce()),
+            altitude: touch.altitudeAngle(),
+            azimuth: touch.azimuthAngleInView(Some(self)),
+            time_ns: seconds_to_ns(touch.timestamp()),
+            update: touch.estimationUpdateIndex().map(|index| index.unsignedLongLongValue()),
+            estimated: touch.estimatedProperties().0 as u8,
+            expecting: touch.estimatedPropertiesExpectingUpdates().0 as u8,
+            ..PencilTouch::default()
+        };
+        PencilTouch { roll: if observed.rolls() { touch.rollAngle() } else { 0. }, ..observed }
+    }
+
+    fn route_pencil(&self, touch: &UITouch, event: Option<&UIEvent>, phase: PointerPhase) {
+        let phase = match phase {
+            PointerPhase::Down => PenPhase::Down,
+            PointerPhase::Move => PenPhase::Move,
+            PointerPhase::Up => PenPhase::Up,
+            PointerPhase::Cancel | PointerPhase::Leave => PenPhase::Cancel,
+        };
+        let Some(scale) = with_state(|state| f64::from(state.scale())) else { return };
+        let observe = |touches: Option<Retained<NSArray<UITouch>>>| touches.map(|touches| touches.iter().map(|touch| self.pencil_touch(&touch)).collect::<Vec<_>>());
+        let coalesced = observe(event.and_then(|event| event.coalescedTouchesForTouch(touch)))
+            .filter(|touches| !touches.is_empty())
+            .unwrap_or_else(|| vec![self.pencil_touch(touch)]);
+        let predicted = observe(event.and_then(|event| event.predictedTouchesForTouch(touch))).unwrap_or_default();
+        let mut pencil = self.ivars().pencil.borrow_mut();
+        if phase == PenPhase::Down && let Some(frame) = self.tilt_frame() {
+            pencil.align(frame);
+        }
+        let key = touch as *const UITouch as usize;
+        pencil.touches(key, phase, &coalesced, &predicted, scale, uptime_ns(), |batch| {
+            with_state(|state| state.contact(batch));
+        });
     }
 
     fn slot(&self, touch: &UITouch, phase: PointerPhase) -> i32 {
@@ -96,6 +202,10 @@ impl CtkView {
 
     fn route(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>, phase: PointerPhase) {
         for touch in touches.iter() {
+            if touch.r#type() == UITouchType::Pencil {
+                self.route_pencil(&touch, event, phase);
+                continue;
+            }
             let slot = self.slot(&touch, phase);
             let coalesced = (phase == PointerPhase::Move)
                 .then(|| event.and_then(|event| event.coalescedTouchesForTouch(&touch)))

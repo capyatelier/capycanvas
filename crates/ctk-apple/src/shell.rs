@@ -17,6 +17,10 @@ use ctk_runtime::platform::{
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput,
 };
+#[cfg(target_os = "ios")]
+use content_input::{ContentBatch, Sample, SampleRun};
+#[cfg(target_os = "ios")]
+use ctk_runtime::router::ContactInput;
 use ctk_runtime::state::{
     CanvasGeometryGate, CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
     ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
@@ -443,7 +447,7 @@ impl ShellState {
         }
     }
 
-    fn route(&mut self, input: RouterInput) {
+    pub(crate) fn route(&mut self, input: RouterInput) {
         let mut actions = Vec::new();
         self.router.handle(input, |action| actions.push(action));
         for action in actions {
@@ -631,6 +635,21 @@ impl ShellState {
 
 #[cfg(target_os = "ios")]
 impl ShellState {
+    pub(crate) fn contact(&mut self, mut batch: ContentBatch) {
+        let scale = self.scale();
+        let [x, y] = batch.last().position;
+        let popup = self.popup_hit([x / scale, y / scale]);
+        if let Some((_, [local_x, local_y])) = popup {
+            let origin = [x - local_x * scale, y - local_y * scale];
+            let moved: Vec<_> = batch.samples.as_slice().iter()
+                .map(|sample| Sample { position: [sample.position[0] - origin[0], sample.position[1] - origin[1]], ..*sample })
+                .collect();
+            batch.samples = SampleRun::runs(&moved).next().unwrap_or(batch.samples);
+        }
+        let surface = popup.map(|(surface, _)| surface);
+        self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: ctk::KeyModifiers::default(), press_grant: None }));
+    }
+
     pub(crate) fn touch(&mut self, slot: i32, phase: ctk::PointerPhase, position: [f32; 2], time_ns: u64) {
         let scale = self.scale();
         let popup = if phase == ctk::PointerPhase::Down {

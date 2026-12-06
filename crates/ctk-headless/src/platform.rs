@@ -1077,6 +1077,9 @@ impl ShellBridge {
                     );
                 }
             }
+            HeadlessEvent::Contact(batch) => {
+                self.route_input(RouterInput::Contact(ContactInput { surface: None, batch: *batch, scale, modifiers: self.modifiers, press_grant: None }));
+            }
             HeadlessEvent::Delayed { by_ns, event } => {
                 self.handle_event(*event, InputTimestamp::new(now.saturating_sub(by_ns), time.receipt_ns));
             }

@@ -2193,3 +2193,40 @@ fn coalesced_finger_samples_paint_with_their_device_times() {
     }).collect();
     assert!(finger.windows(3).any(|window| window == coalesced), "touches delivered together keep their device times: {finger:?}");
 }
+
+#[test]
+fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
+    use content_input::{Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample, SampleFlags, SampleRun, ToolKind};
+    use layer_engine::recording::{Event, Record};
+    use std::sync::Arc;
+    let device = Arc::new(InputDevice { id: 9, class: DeviceClass::Pen, identity: Default::default(), axes: Axes::PRESSURE,
+        features: DeviceFeatures::ESTIMATES, buttons: 0, tilt_frame: InputDevice::UPRIGHT_TILT });
+    let estimate = |more_expected| Some(Estimate { token: std::num::NonZeroU64::MIN, more_expected });
+    let pencil = |kind, phase, position, pressure, time_ns, estimate| HeadlessEvent::Contact(Box::new(ContentBatch::new(Arc::clone(&device), 9,
+        ToolKind::Pen, kind, SampleFlags::NONE, time_ns, SampleRun::new(Sample { position, pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate }))));
+    let records = recorded_strokes("pencil-estimates", |headless, at| {
+        let timeout = Duration::from_secs(10);
+        let start = headless.clock().now_ns();
+        let before = headless.app().query_owner().unwrap().document_revision;
+        headless.inject(pencil(BatchKind::Real, PenPhase::Down, at(0.3, 0.4), 0.15, start, estimate(true)));
+        headless.inject(pencil(BatchKind::Correction, PenPhase::Down, at(0.3, 0.4), 0.85, start, estimate(false)));
+        for step in 1..=4u64 {
+            let time_ns = headless.advance_ms(4);
+            let phase = if step == 4 { PenPhase::Up } else { PenPhase::Move };
+            headless.inject(pencil(BatchKind::Real, phase, at(0.3 + 0.05 * step as f64, 0.4), 0.85, time_ns, None));
+        }
+        headless.sync_shell();
+        assert!(wait_until(timeout, || headless.app().query_owner().is_ok_and(|q| q.document_revision > before && q.frames_idle)));
+        let painted = headless.wait_idle(timeout).unwrap().document_revision;
+        headless.inject(pencil(BatchKind::Correction, PenPhase::Down, at(0.3, 0.4), 0.05, start, estimate(false)));
+        headless.sync_shell();
+        assert_eq!(headless.wait_idle(timeout).unwrap().document_revision, painted, "an update after the stroke commits changes nothing");
+    });
+    let corrections = records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.flags.contains(SampleFlags::CORRECTION))).count();
+    assert_eq!(corrections, 2, "both updates reach the engine");
+    let samples: Vec<_> = records.iter().filter_map(|record| match record { Record::Predictor(Event::Sample(point)) => Some(point.3), _ => None }).collect();
+    let replaced: Vec<_> = records.iter().filter_map(|record| match record { Record::Predictor(Event::Replace(index, point)) => Some((*index, point.3)), _ => None }).collect();
+    assert_eq!(replaced.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0], "only the timely update replaces the estimated sample");
+    assert!(replaced[0].1 > samples[0] && (replaced[0].1 - samples[1]).abs() < 1e-6,
+        "the update gives the first sample the pressure direct input would: {replaced:?} {samples:?}");
+}

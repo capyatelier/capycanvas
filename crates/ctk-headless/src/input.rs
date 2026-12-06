@@ -119,6 +119,7 @@ pub enum HeadlessEvent {
         tool: PenTool,
     },
     PenLeave,
+    Contact(Box<content_input::ContentBatch>),
     Delayed {
         by_ns: u64,
         event: Box<HeadlessEvent>,

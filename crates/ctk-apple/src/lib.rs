@@ -8,6 +8,8 @@ mod layers;
 mod menu_bar;
 #[cfg(target_vendor = "apple")]
 mod native;
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+mod pencil;
 #[cfg(target_vendor = "apple")]
 mod presented;
 #[cfg(target_vendor = "apple")]

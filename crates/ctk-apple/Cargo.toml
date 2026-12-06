@@ -5,6 +5,9 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[dependencies]
+content-input = { path = "../content-input" }
+
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ctk-scene = { path = "../ctk-scene" }
 ctk = { path = "../ctk" }
@@ -17,11 +20,11 @@ block2 = "0.6.2"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "MTLDrawable"] }
 dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFRunLoop", "CFDate"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSDictionary", "NSSet", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSGeometry", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSDictionary", "NSSet", "NSString", "NSValue"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-metal", "CABase", "CADisplayLink", "CAFrameRateRange", "CALayer", "CAMetalLayer", "CATransaction"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTrackingArea", "NSView", "NSWindow"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UIEvent", "UIGeometry", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "UITouch", "UITraitCollection", "UIUpdateActionPhase", "UIUpdateInfo", "UIUpdateLink", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "UIApplication", "UIEvent", "UIGeometry", "UIGestureRecognizer", "UIHoverGestureRecognizer", "UIResponder", "UIScene", "UISceneOptions", "UISceneSession", "UIScreen", "UITouch", "UITraitCollection", "UIUpdateActionPhase", "UIUpdateInfo", "UIUpdateLink", "UIView", "UIViewController", "UIWindow", "UIWindowScene"] }

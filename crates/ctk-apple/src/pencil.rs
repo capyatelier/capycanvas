@@ -1,0 +1,303 @@
+use content_input::{
+    Axes, BatchKind, ContentBatch, DeviceClass, DeviceFeatures, DeviceIdentity, Estimate, InputDevice, PenPhase, Sample,
+    SampleFlags, SampleRun, ToolKind,
+};
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+pub(crate) const FORCE: u8 = 1 << 0;
+pub(crate) const AZIMUTH: u8 = 1 << 1;
+pub(crate) const ALTITUDE: u8 = 1 << 2;
+pub(crate) const LOCATION: u8 = 1 << 3;
+pub(crate) const ROLL: u8 = 1 << 4;
+
+const PENCIL_DEVICE: u64 = 1;
+const PENDING_CAPACITY: usize = 4096;
+
+pub(crate) fn pressure(force: f64, maximum: f64) -> f32 {
+    if maximum > 0. { (force / maximum) as f32 } else { 1. }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PencilTouch {
+    pub(crate) location: [f64; 2],
+    pub(crate) pressure: f32,
+    pub(crate) altitude: f64,
+    pub(crate) azimuth: f64,
+    pub(crate) roll: f64,
+    pub(crate) distance: f32,
+    pub(crate) time_ns: u64,
+    pub(crate) update: Option<u64>,
+    pub(crate) estimated: u8,
+    pub(crate) expecting: u8,
+}
+
+impl PencilTouch {
+    pub(crate) fn rolls(&self) -> bool {
+        (self.estimated | self.expecting) & ROLL != 0
+    }
+
+    fn sample(&self, scale: f64, phase: PenPhase) -> Sample {
+        let (lean, upright) = (self.altitude.cos(), self.altitude.sin());
+        Sample {
+            position: self.location.map(|value| (value * scale) as f32),
+            pressure: self.pressure,
+            tilt: [(lean * self.azimuth.cos()).atan2(upright) as f32, (lean * self.azimuth.sin()).atan2(upright) as f32],
+            twist: self.roll as f32,
+            distance: self.distance,
+            time_ns: self.time_ns,
+            phase,
+            estimate: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    contact: u64,
+    token: NonZeroU64,
+    scale: f64,
+    flags: SampleFlags,
+    sample: Sample,
+    expecting: u8,
+}
+
+impl Pending {
+    fn estimate(&self) -> Estimate {
+        Estimate { token: self.token, more_expected: self.expecting != 0 }
+    }
+
+    fn merge(&mut self, update: &PencilTouch) {
+        let observed = update.sample(self.scale, self.sample.phase);
+        if self.expecting & FORCE != 0 {
+            self.sample.pressure = observed.pressure;
+        }
+        if self.expecting & (AZIMUTH | ALTITUDE) != 0 {
+            self.sample.tilt = observed.tilt;
+        }
+        if self.expecting & LOCATION != 0 {
+            self.sample.position = observed.position;
+        }
+        if self.expecting & ROLL != 0 {
+            self.sample.twist = observed.twist;
+        }
+        self.expecting &= update.expecting;
+    }
+}
+
+#[derive(Default)]
+struct Estimates {
+    pending: HashMap<u64, Pending>,
+    issued: u64,
+}
+
+impl Estimates {
+    fn capture(&mut self, touch: &PencilTouch, contact: &Contact, scale: f64, sample: Sample) -> (Option<Estimate>, Option<Pending>) {
+        let Some(key) = touch.update else { return (None, None) };
+        if self.pending.get(&key).is_some_and(|pending| pending.contact == contact.serial)
+            && let Some(update) = self.correct(key, touch)
+        {
+            return ((update.expecting != 0).then(|| update.estimate()), Some(update));
+        }
+        if touch.expecting == 0 {
+            return (None, None);
+        }
+        let mut released = self.pending.remove(&key);
+        if self.pending.len() >= PENDING_CAPACITY
+            && let Some(oldest) = self.pending.iter().min_by_key(|(_, pending)| pending.token).map(|(key, _)| *key)
+        {
+            released = self.pending.remove(&oldest);
+        }
+        let token = NonZeroU64::MIN.saturating_add(self.issued);
+        self.issued += 1;
+        let pending = Pending { contact: contact.serial, token, scale, flags: contact.flags, sample, expecting: touch.expecting };
+        self.pending.insert(key, pending);
+        (Some(pending.estimate()), released.map(|released| Pending { expecting: 0, ..released }))
+    }
+
+    fn correct(&mut self, key: u64, update: &PencilTouch) -> Option<Pending> {
+        let pending = self.pending.get_mut(&key)?;
+        pending.merge(update);
+        let corrected = *pending;
+        if corrected.expecting == 0 {
+            self.pending.remove(&key);
+        }
+        Some(corrected)
+    }
+}
+
+struct Contact {
+    serial: u64,
+    flags: SampleFlags,
+    last_ns: Option<u64>,
+}
+
+pub(crate) struct PencilInput {
+    device: Arc<InputDevice>,
+    contacts: HashMap<usize, Contact>,
+    serials: u64,
+    estimates: Estimates,
+}
+
+impl Default for PencilInput {
+    fn default() -> Self {
+        let device = InputDevice {
+            id: PENCIL_DEVICE,
+            class: DeviceClass::Pen,
+            identity: DeviceIdentity::default(),
+            axes: Axes(Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0 | Axes::DISTANCE.0),
+            features: DeviceFeatures(
+                DeviceFeatures::HISTORY.0 | DeviceFeatures::PREDICTION.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0,
+            ),
+            buttons: 0,
+            tilt_frame: InputDevice::UPRIGHT_TILT,
+        };
+        Self { device: Arc::new(device), contacts: HashMap::new(), serials: 0, estimates: Estimates::default() }
+    }
+}
+
+impl PencilInput {
+    pub(crate) fn contact(&self) -> u64 {
+        self.device.id
+    }
+
+    pub(crate) fn drawing(&self) -> bool {
+        !self.contacts.is_empty()
+    }
+
+    pub(crate) fn align(&mut self, tilt_frame: [[f32; 2]; 2]) {
+        if self.device.tilt_frame != tilt_frame {
+            self.device = Arc::new(InputDevice { tilt_frame, ..InputDevice::clone(&self.device) });
+        }
+    }
+
+    fn batch(&self, kind: BatchKind, flags: SampleFlags, received_ns: u64, samples: SampleRun) -> ContentBatch {
+        ContentBatch::new(Arc::clone(&self.device), self.device.id, ToolKind::Pen, kind, flags, received_ns, samples)
+    }
+
+    fn correction(&self, pending: &Pending, received_ns: u64) -> ContentBatch {
+        let sample = Sample { estimate: Some(pending.estimate()), ..pending.sample };
+        self.batch(BatchKind::Correction, pending.flags, received_ns, SampleRun::new(sample))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn touches(&mut self, key: usize, phase: PenPhase, coalesced: &[PencilTouch], predicted: &[PencilTouch], scale: f64,
+        received_ns: u64, mut emit: impl FnMut(ContentBatch)) {
+        let Some(first) = coalesced.first() else { return };
+        if phase == PenPhase::Down {
+            self.serials += 1;
+            let twist = if first.rolls() { SampleFlags::BARREL_TWIST.0 } else { 0 };
+            self.contacts.insert(key, Contact { serial: self.serials, flags: SampleFlags(SampleFlags::MEASURED_TILT.0 | twist), last_ns: None });
+        }
+        let Some(mut contact) = self.contacts.remove(&key) else { return };
+        let terminal = matches!(phase, PenPhase::Up | PenPhase::Cancel);
+        let mut real = Vec::with_capacity(coalesced.len());
+        for (index, touch) in coalesced.iter().enumerate() {
+            let last = terminal && index + 1 == coalesced.len();
+            if !last && contact.last_ns.is_some_and(|newest| touch.time_ns <= newest) {
+                continue;
+            }
+            let sample_phase = if last { phase } else if contact.last_ns.is_none() { PenPhase::Down } else { PenPhase::Move };
+            let mut sample = touch.sample(scale, sample_phase);
+            sample.time_ns = sample.time_ns.max(contact.last_ns.unwrap_or(0));
+            let (estimate, released) = self.estimates.capture(touch, &contact, scale, sample);
+            if let Some(released) = released {
+                emit(self.correction(&released, received_ns));
+            }
+            contact.last_ns = Some(sample.time_ns);
+            real.push(Sample { estimate, ..sample });
+        }
+        for run in SampleRun::runs(&real) {
+            emit(self.batch(BatchKind::Real, contact.flags, received_ns, run));
+        }
+        if terminal {
+            if phase == PenPhase::Cancel {
+                self.estimates.pending.retain(|_, pending| pending.contact != contact.serial);
+            }
+            return;
+        }
+        let ahead: Vec<_> = predicted.iter().map(|touch| touch.sample(scale, PenPhase::Move)).collect();
+        for run in SampleRun::runs(&ahead) {
+            emit(self.batch(BatchKind::Predicted, contact.flags, received_ns, run));
+        }
+        self.contacts.insert(key, contact);
+    }
+
+    pub(crate) fn update(&mut self, touch: &PencilTouch, received_ns: u64) -> Option<ContentBatch> {
+        let corrected = self.estimates.correct(touch.update?, touch)?;
+        Some(self.correction(&corrected, received_ns))
+    }
+
+    pub(crate) fn hover(&self, touch: &PencilTouch, scale: f64, received_ns: u64) -> Option<ContentBatch> {
+        let sample = touch.sample(scale, PenPhase::Hover);
+        (!self.drawing()).then(|| self.batch(BatchKind::Real, SampleFlags::MEASURED_TILT, received_ns, SampleRun::new(sample)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::FRAC_PI_4;
+
+    fn touch(x: f64, time_ns: u64, update: Option<u64>, expecting: u8) -> PencilTouch {
+        PencilTouch { location: [x, 20.], pressure: 0.25, altitude: FRAC_PI_4, time_ns, update, estimated: expecting, expecting, ..Default::default() }
+    }
+
+    fn send(pencil: &mut PencilInput, phase: PenPhase, coalesced: &[PencilTouch], predicted: &[PencilTouch]) -> Vec<ContentBatch> {
+        let mut batches = Vec::new();
+        pencil.touches(7, phase, coalesced, predicted, 2., 99, |batch| batches.push(batch));
+        assert!(batches.iter().all(|batch| batch.validate().is_ok() && batch.device.id == pencil.contact()));
+        batches
+    }
+
+    type Shape = (BatchKind, Vec<(PenPhase, Option<(u64, bool)>)>);
+
+    fn shape(batches: &[ContentBatch]) -> Vec<Shape> {
+        batches.iter().map(|batch| (batch.kind, batch.samples.as_slice().iter()
+            .map(|sample| (sample.phase, sample.estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)))).collect())).collect()
+    }
+
+    #[test]
+    fn uikit_pencil_touches_become_real_predicted_and_correction_batches_keyed_by_estimate_tokens() {
+        use BatchKind::{Correction, Predicted, Real};
+        use PenPhase::{Down, Move, Up};
+        let mut pencil = PencilInput::default();
+        let features = pencil.device.features;
+        assert!(features.contains(DeviceFeatures::PREDICTION) && features.contains(DeviceFeatures::ESTIMATES));
+        assert_eq!(pencil.device.axes.0 & (Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0), Axes::PRESSURE.0 | Axes::TILT.0 | Axes::TWIST.0);
+        let down = send(&mut pencil, Down, &[touch(10., 1_000, Some(40), FORCE | ROLL)], &[touch(12., 9_000, None, 0)]);
+        assert_eq!(shape(&down), [(Real, vec![(Down, Some((1, true)))]), (Predicted, vec![(Move, None)])]);
+        assert!(down[0].flags.contains(SampleFlags::BARREL_TWIST) && down[0].flags.contains(SampleFlags::MEASURED_TILT));
+        assert_eq!((down[0].first().position, down[0].first().tilt, down[0].first().time_ns), ([20., 40.], [FRAC_PI_4 as f32, 0.], 1_000));
+        assert!(pencil.hover(&touch(0., 1_500, None, 0), 2., 99).is_none(), "an active Pencil contact suppresses hover");
+
+        let history: Vec<_> = (0..10).map(|step| touch(11. + step as f64, 1_000 + step * 100, (step == 4).then_some(41), FORCE * u8::from(step == 4))).collect();
+        let moved = send(&mut pencil, Move, &history, &[]);
+        assert_eq!(moved.iter().map(|batch| (batch.kind, batch.samples.as_slice().len())).collect::<Vec<_>>(), [(Real, 8), (Real, 1)],
+            "a redelivered sample is skipped and nine new ones split into runs of eight");
+        assert_eq!(moved[0].samples.as_slice()[3].estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)), Some((2, true)));
+
+        let partial = pencil.update(&PencilTouch { pressure: 0.75, location: [500., 500.], ..touch(0., 7_000, Some(40), ROLL) }, 120).unwrap();
+        assert_eq!(shape(std::slice::from_ref(&partial)), [(Correction, vec![(Down, Some((1, true)))])]);
+        assert_eq!((partial.first().pressure, partial.first().position, partial.first().time_ns), (0.75, [20., 40.], 1_000),
+            "an update changes only the properties still expected and keeps the observation's time and phase");
+        let last = pencil.update(&PencilTouch { roll: 1.5, ..touch(0., 7_100, Some(40), 0) }, 121).unwrap();
+        assert_eq!((last.first().estimate.unwrap().more_expected, last.first().twist, last.first().pressure), (false, 1.5, 0.75));
+        assert!(pencil.update(&touch(0., 7_200, Some(40), 0), 122).is_none(), "a resolved update index is retired");
+
+        let lifted = send(&mut pencil, Up, &[touch(15., 1_400, Some(41), FORCE)], &[touch(16., 9_000, None, 0)]);
+        assert_eq!(shape(&lifted), [(Correction, vec![(Move, Some((2, true)))]), (Real, vec![(Up, Some((2, true)))])],
+            "a redelivered estimate corrects its sample and the lift keeps its token");
+        assert_eq!(lifted[1].first().time_ns, 1_900, "the lift never precedes the newest sample");
+        let late = pencil.update(&touch(15., 9_500, Some(41), 0), 130).unwrap();
+        assert_eq!(shape(&[late]), [(Correction, vec![(Move, Some((2, false)))])], "updates after the lift still reach the stroke");
+
+        let hover = pencil.hover(&PencilTouch { pressure: 0., distance: 0.4, ..touch(30., 20_000, None, 0) }, 2., 140).unwrap();
+        assert_eq!((hover.first().phase, hover.first().distance, hover.first().position), (PenPhase::Hover, 0.4, [60., 40.]));
+        send(&mut pencil, Down, &[touch(10., 30_000, Some(50), FORCE)], &[]);
+        send(&mut pencil, PenPhase::Cancel, &[touch(10., 30_100, None, 0)], &[]);
+        assert!(pencil.update(&touch(10., 30_200, Some(50), 0), 150).is_none(), "a cancelled contact drops its pending estimates");
+        assert!(!pencil.drawing());
+    }
+}

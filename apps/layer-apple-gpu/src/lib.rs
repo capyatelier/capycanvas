@@ -72,6 +72,19 @@ mod host {
         }
     }
 
+    #[cfg(target_os = "ios")]
+    fn pen_device_info(device: &content_input::InputDevice) -> Arc<layer_ui::PenDeviceInfo> {
+        Arc::new(layer_ui::PenDeviceInfo {
+            id: device.id,
+            key: "apple:pencil".into(),
+            label: String::new(),
+            native_to_surface: layer_core::TiltAxes::aligned(device.tilt_frame),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    use layer_ui_owner::headless_pen_device_info as pen_device_info;
+
     pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
         let app = GpuApp::launch_with_platform(
             app_id,
@@ -87,7 +100,7 @@ mod host {
                         extent,
                         ppi: embedded.screen_ppi.map(|ppi| ppi.round().max(1.0) as u32),
                     }),
-                    pen_info_fn: Arc::new(layer_ui_owner::headless_pen_device_info),
+                    pen_info_fn: Arc::new(pen_device_info),
                 })
             },
         )?;

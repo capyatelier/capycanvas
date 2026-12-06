@@ -94,6 +94,11 @@ impl TiltAxes {
     pub fn in_frame(self, native_to_surface: Self) -> Self {
         native_to_surface.compose(self).compose(native_to_surface.inverse())
     }
+    pub fn aligned([native_x, native_y]: [[f32; 2]; 2]) -> Self {
+        let swap = native_x[1].abs() > native_x[0].abs();
+        Self { swap, reverse_horizontal: if swap { native_y[0] < 0. } else { native_x[0] < 0. },
+            reverse_vertical: if swap { native_x[1] < 0. } else { native_y[1] < 0. } }
+    }
     pub fn quarter_turns(turns: u8) -> Self {
         Self::from_matrix(match turns%4 { 0=>[[1,0],[0,1]],1=>[[0,-1],[1,0]],2=>[[-1,0],[0,-1]],_=>[[0,1],[-1,0]] })
     }
