@@ -442,6 +442,22 @@ mod tests {
     }
 
     #[test]
+    fn a_category_press_released_after_moving_away_activates_nothing() {
+        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
+        let row = m.hit(D::ShortcutCategories, FormTarget::Option(1)).unwrap();
+        let center = [row.x + row.width * 0.5, row.y + row.height * 0.5];
+        for (label, release) in [("far away", [center[0] + 400.0, center[1]]), ("past the drag threshold on the row", [center[0] + 12.0, center[1]])] {
+            let mut actions: Vec<UiAction> = Vec::new();
+            for (phase, at) in [(ContactPhase::Down, center), (ContactPhase::Move, release), (ContactPhase::Up, release)] {
+                m.t += 1_000_000;
+                actions.extend(m.host.pointer_event(phase, PointerButton::Primary, at, VIEWPORT, m.t).into_ui_actions());
+            }
+            assert!(actions.is_empty(), "a press released {label} activates nothing: {actions:?}");
+        }
+    }
+
+    #[test]
     fn modifier_key_page_opens_its_per_tool_editor_and_the_action_picker() {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let index = m.view().shortcut_page.categories.iter().position(|c| c.id == MODIFIER_SECTION).unwrap();

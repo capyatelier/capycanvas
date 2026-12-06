@@ -283,7 +283,7 @@ impl CapyComponent {
             }
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Launch, _) => Update::consumed(),
-            (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
+            (Self::Popups, I::Pointer(ev, inter)) => handle_popups_pointer(ctx, down_hit, hit_target, ev, inter.contains(ctk::Interaction::HOVER)),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::Scroll(scroll)) => ctx.state_mut().dialogs.wheel(scroll.delta[1]).flat_map(|_| Update::consumed()),

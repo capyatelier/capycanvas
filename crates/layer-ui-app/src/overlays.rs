@@ -166,7 +166,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 }
 
 pub(crate) fn handle_popups_pointer(
-    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
+    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent, over_pressed: bool,
 ) -> Update<AppIntent> {
     let over_input = ev.phase == PointerPhase::Down
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
@@ -188,10 +188,11 @@ pub(crate) fn handle_popups_pointer(
     if let Some(slide) = slide { return form_update(ctx, slide); }
     let focused = ctx.focused();
     let form = ctx.state_mut().dialogs.pointer(pressed, ev, focused);
-    let mut update = form_update(ctx, form);
-    if update.consumed || ev.phase != PointerPhase::Down { return update; }
-    update.merge(hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx, p, h))).unwrap_or_else(Update::ignored));
-    update
+    let update = form_update(ctx, form);
+    let Some(part) = pressed_part.filter(|_| !update.consumed) else { return update };
+    let activation = || ctx.parts().with_overlay(part, |p| popup_part_update(ctx, p, part)).unwrap_or_else(Update::ignored);
+    if ev.phase == PointerPhase::Down && !activation().consumed { return update; }
+    ctk::button_pointer_update(ev.phase, over_pressed, activation)
 }
 
 fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent) -> Option<Update<FormEvent<DialogItem>>> {

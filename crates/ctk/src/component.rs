@@ -155,12 +155,13 @@ type ComponentCache<C> = SubtreeCache<CacheInputs<C>, <C as Component>::Target, 
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: Option<(K, T)>,
+    press_travel: Option<([f32; 2], bool)>,
     owner_revs: HashMap<K, u64>,
 }
 
 impl<K, T> Default for InteractionState<K, T> {
     fn default() -> Self {
-        Self { hovered: None, pressed: None, owner_revs: HashMap::new() }
+        Self { hovered: None, pressed: None, press_travel: None, owner_revs: HashMap::new() }
     }
 }
 
@@ -230,7 +231,14 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 
     fn take_pressed(&mut self) -> Option<(K, T)> {
+        self.press_travel = None;
         Self::take_slot(&mut self.pressed, &mut self.owner_revs)
+    }
+
+    fn stays_within_press_slop(&mut self, at: [f32; 2]) -> bool {
+        let Some((origin, strayed)) = self.press_travel.as_mut() else { return true };
+        *strayed |= (at[0] - origin[0]).hypot(at[1] - origin[1]) > crate::DEFAULT_DRAG_SLOP;
+        !*strayed
     }
 
     fn take_pressed_routed(&mut self) -> Option<RoutedHit<T, K>> {
@@ -950,12 +958,14 @@ impl<C: Component> Components<C> {
                         let pair = hit_ref.map(|(r, _)| (r.owner.clone(), r.target.clone()));
                         interaction.sync_hover(is_touch, pair.clone());
                         interaction.set_pressed(pair);
+                        interaction.press_travel = Some((ev.pos, false));
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
                         let state = Interaction::PRESSED.with(Interaction::HOVER, !is_touch);
                         entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state))
                     }
                     PointerPhase::Move | PointerPhase::Up => {
+                        let stayed = interaction.stays_within_press_slop(ev.pos);
                         let over = interaction.pressed.as_ref().is_some_and(|(pk, pt)| {
                             hit_ref.is_some_and(|(r, _)| r.owner == *pk && r.target == *pt)
                         });
@@ -970,7 +980,7 @@ impl<C: Component> Components<C> {
                                 RoutedHit { owner: k.clone(), target: t.clone() }
                             })
                         };
-                        let hovered = if is_up { over } else { over && !is_touch };
+                        let hovered = if is_up { over && stayed } else { over && !is_touch };
                         let state = Interaction::PRESSED.with(Interaction::HOVER, hovered);
                         entries[idx].handle(
                             ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(ev, state),

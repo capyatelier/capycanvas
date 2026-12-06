@@ -70,6 +70,13 @@ impl WorkspaceHost {
         let button = match button { PointerButton::Primary => ctk::MouseButton::Primary, PointerButton::Pan => ctk::MouseButton::Middle, PointerButton::Other => ctk::MouseButton::Other };
         self.contact(ctk::PointerSource::Mouse { button }, phase, pos, vp, now)
     }
+    pub(super) fn pointer_click(&mut self, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
+        let mut down = self.pointer_event(ContactPhase::Down, PointerButton::Primary, pos, vp, now);
+        let up = self.pointer_event(ContactPhase::Up, PointerButton::Primary, pos, vp, now + 1);
+        down.merge_changes(&up);
+        down.ops.extend(up.ops);
+        down
+    }
     pub(super) fn touch_event(&mut self, id: u64, phase: ContactPhase, pos: [f32; 2], vp: [f32; 2], now: u64) -> crate::UiEventOutcome {
         self.contact(ctk::PointerSource::Touch { id }, phase, pos, vp, now)
     }
@@ -4961,28 +4968,19 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         .expect("close-confirm:save");
     let center = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
 
-    let cancel_out = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        center(cancel_rect),
+    let cancel_out = host.pointer_click(center(cancel_rect),
         viewport,
         2_000_000,
     );
     assert!(matches!(cancel_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Cancel));
 
-    let discard_out = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        center(discard_rect),
+    let discard_out = host.pointer_click(center(discard_rect),
         viewport,
         3_000_000,
     );
     assert!(matches!(discard_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Discard));
 
-    let save_out = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        center(save_rect),
+    let save_out = host.pointer_click(center(save_rect),
         viewport,
         3_500_000,
     );
@@ -5063,18 +5061,12 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
     let discard_ws_rect = host
         .target_arr(TargetQuery::WorkspaceClose { discard: true })
         .expect("workspace-close:discard");
-    let keep_out = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        center(keep_rect),
+    let keep_out = host.pointer_click(center(keep_rect),
         viewport,
         6_100_000,
     );
     assert!(matches!(keep_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
-    let discard_ws_out = host.pointer_event(
-        ContactPhase::Down,
-        PointerButton::Primary,
-        center(discard_ws_rect),
+    let discard_ws_out = host.pointer_click(center(discard_ws_rect),
         viewport,
         6_200_000,
     );
@@ -6034,8 +6026,10 @@ fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
     h.host.build_scene(h.viewport, 1.0, Some(true), t);
     let keep = h.host.target_rect(TargetQuery::WorkspaceClose { discard: false }).unwrap();
     let card = h.pointer(ContactPhase::Down, [keep.x + 2.0, keep.y - 4.0]);
-    assert!(card.consumed && card.ops.is_empty(), "a press inside the card belongs to the card");
-    assert!(matches!(h.pointer(ContactPhase::Down, [2.0, h.viewport[1] - 2.0]).ops.as_slice(),
+    let released = h.pointer(ContactPhase::Up, [keep.x + 2.0, keep.y - 4.0]);
+    assert!(card.consumed && card.ops.is_empty() && released.ops.is_empty(), "a press inside the card belongs to the card");
+    let _ = h.pointer(ContactPhase::Down, [2.0, h.viewport[1] - 2.0]);
+    assert!(matches!(h.pointer(ContactPhase::Up, [2.0, h.viewport[1] - 2.0]).ops.as_slice(),
         [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
 }
 
@@ -11393,8 +11387,7 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
     let landscape = session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape;
     let option = dialog_node(D::Orientation, T::Option(usize::from(!landscape)));
     let at = node_center(&mut host, option);
-    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], 1_100_000);
+    let down = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, down, &mut snap, 2_000_000);
     assert_ne!(session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape, landscape);
 
@@ -11480,7 +11473,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
         .expect("a preferences page with a switch");
 
     let at = node_center(&mut host, dialog_node(D::Pages, T::Option(page)));
-    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let opened = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.preferences().unwrap().page, view.pages[page].id);
     let tree = host.build_accessibility_tree();
@@ -11494,7 +11487,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
         host.build_scene([1200.0, 900.0], 1.0, Some(true), 2_000_000 + step);
     }
     let at = node_center(&mut host, switch);
-    let toggled = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    let toggled = host.pointer_click(at, [1200.0, 900.0], 3_000_000);
     publish_dialog(&mut host, &mut session, toggled, &mut snap, 4_000_000);
     let now = session.preferences().unwrap().pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows)
         .find(|row| row.id == id).map(|row| matches!(row.kind, PreferenceKind::Switch { active } if active)).unwrap();
@@ -11511,7 +11504,7 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
     host.update_snapshot(Arc::new(saving), 7_000_000);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 7_000_000);
     let cancel = node_center(&mut host, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID);
-    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, [1200.0, 900.0], 8_000_000);
+    let pressed = host.pointer_click(cancel, [1200.0, 900.0], 8_000_000);
     assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
     assert!(matches!(escaped.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
@@ -11555,8 +11548,9 @@ fn dialogs_fade_and_scale_in_with_live_input_then_settle_and_open_instantly_unde
     assert!(opened.animating);
     assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
     let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
-    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, 10 * ms + 1);
-    assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, 10 * ms + 1);
+    let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, cancel, viewport, 10 * ms + 2);
+    assert!(matches!(released.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
     let emphasized = motion.emphasized.as_nanos() as u64;
     let (opacity, scale, _) = surface_motion_at(&mut host, 10 * ms + emphasized / 2, &dialog).unwrap();
     assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.enter_scale && scale < 1.0, "{opacity} {scale}");
@@ -11922,7 +11916,7 @@ fn ex_8_export_save_preset_is_an_alert_over_the_presets_page_and_enter_saves() {
     let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 3_000_000);
     assert!(entered.ui_actions().any(|a| *a == UiAction::ExportDialog { id, action: ExportDialogAction::SavePreset }), "Enter saves the named preset");
     let cancel = node_center(&mut host, dialog_node(D::PromptHeader(DialogHeaderAction::Cancel), T::Activate));
-    let cancelled = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, [1200.0, 900.0], 4_000_000);
+    let cancelled = host.pointer_click(cancel, [1200.0, 900.0], 4_000_000);
     assert!(cancelled.ui_actions().any(|a| *a == UiAction::ExportDialog { id, action: ExportDialogAction::PresetCancel }));
 }
 
@@ -11944,7 +11938,7 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
 
     let at = node_center(&mut host, dialog_node(D::ExportPage(0), T::Activate));
-    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let opened = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Size);
     let tree = host.build_accessibility_tree();
@@ -11954,7 +11948,7 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     assert!(tree.nodes.iter().any(|(node, n)| *node == close && n.bounds().is_some()), "a subpage keeps GTK's close button");
 
     let at = node_center(&mut host, dialog_node(D::ExportFit, T::Activate));
-    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    let opened = host.pointer_click(at, [1200.0, 900.0], 3_000_000);
     assert!(opened.popup_changed && host.active_menu_popup().is_some(), "Size is a combo row like GTK's");
     let fit_label = session.export_dialog().unwrap().view.copy.fit_bounds.to_string();
     let item = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
@@ -11975,7 +11969,7 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
 
     let export = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let at = node_center(&mut host, export);
-    let confirmed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 11_000_000);
+    let confirmed = host.pointer_click(at, [1200.0, 900.0], 11_000_000);
     assert!(confirmed.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: true }));
     publish_dialog(&mut host, &mut session, confirmed, &mut snap, 12_000_000);
     assert!(session.export_dialog_confirmed(id), "the owner picks up the confirmed recipe for its chooser");
@@ -12005,7 +11999,7 @@ fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_re
 
     let done = dialog_node(D::Header(DialogHeaderAction::Close), T::Activate);
     let at = node_center(&mut host, done);
-    let closed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let closed = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     assert!(closed.ui_actions().any(|a| *a == UiAction::RespondDocumentProperties { id, appearance: false }));
     publish_dialog(&mut host, &mut session, closed, &mut snap, 2_000_000);
     assert!(snap.document_properties.is_none());
@@ -12511,7 +12505,7 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::InterpretProfile, T::Activate)));
     let at = node_center(&mut host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
-    let used = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let used = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     assert!(used.ui_actions().any(|a| *a == UiAction::ImportPrompt { id, action: ImportPromptAction::Use }));
     publish_dialog(&mut host, &mut session, used, &mut snap, 2_000_000);
     assert!(snap.import_prompt.is_none());
@@ -12530,7 +12524,7 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
     assert!([copy, export].iter().all(|r| (r.width - close.width).abs() < 1.0 && ((r.y - close.y).abs() < 1.0 || (r.x - close.x).abs() < 1.0)),
         "PK-1: like GTK, Copy and Export are alert responses beside Close");
     assert_eq!(host.focused_a11y_node(), Some(dialog_node(D::Header(DialogHeaderAction::Close), T::Activate)), "focus starts on Close, not an extra response");
-    let exported = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
+    let exported = host.pointer_click(at, [1200.0, 900.0], 4_000_000);
     publish_dialog(&mut host, &mut session, exported, &mut snap, 5_000_000);
     assert_eq!(session.take_import_decision(id), Some(ImportDecision::Package(PackageAction::ExportPreview)));
 }
@@ -12560,11 +12554,11 @@ fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready(
         "ALERT-1: focus never starts on a disabled Apply");
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let at = node_center(&mut host, apply);
-    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let early = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
     show(&mut host, true, 2_000_000);
     let at = node_center(&mut host, apply);
-    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    let applied = host.pointer_click(at, [1200.0, 900.0], 3_000_000);
     assert!(applied.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Apply }));
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_000_000);
     assert!(escaped.ui_actions().any(|a| *a == UiAction::SourceDialog { id: 9, action: SourceDialogAction::Cancel }));
@@ -12703,7 +12697,7 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     assert!(!tree.nodes.iter().any(|(_, node)| node.role() == Role::Label && node.label() == Some(&*body)), "and is not repeated in the form");
 
     let at = node_center(&mut host, dialog_node(D::Space, T::Activate));
-    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let opened = host.pointer_click(at, [1200.0, 900.0], 1_000_000);
     assert!(opened.popup_changed && host.active_menu_popup().is_some());
     let p3 = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
         (node.role() == Role::MenuItemRadio && node.label().is_some_and(|label| label == "Display P3")).then_some(*id)).expect("Display P3 menu item");
@@ -12715,12 +12709,12 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
 
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let at = node_center(&mut host, apply);
-    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
+    let early = host.pointer_click(at, [1200.0, 900.0], 4_000_000);
     assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
     session.color_change_prepared(id, revision, Ok(false)).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
     let at = node_center(&mut host, apply);
-    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 6_000_000);
+    let applied = host.pointer_click(at, [1200.0, 900.0], 6_000_000);
     assert!(applied.ui_actions().any(|a| *a == UiAction::ColorChangeDialog { id, action: ColorChangeDialogAction::Apply }));
     publish_dialog(&mut host, &mut session, applied, &mut snap, 7_000_000);
     assert!(snap.color_change_dialog.is_none());
@@ -12742,7 +12736,7 @@ fn saved_profiles_extend_the_photo_profile_menu_and_the_manager_shows_hides_remo
     };
     let tap = |host: &mut WorkspaceHost, item, target, t| {
         let at = node_center(host, dialog_node(item, target));
-        host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t)
+        host.pointer_click(at, [1200.0, 900.0], t)
     };
     let mut session = test_session();
     let profile = SavedProfile { id: "a".repeat(64), name: "Studio printer".into(), channels: Some(ProfileChannels::Rgb), visible: true, issue: None };
@@ -12826,8 +12820,7 @@ fn palette_prompts_name_a_new_palette_and_remove_it_through_shared_library_actio
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 5_000_000);
     assert!(snap.palette_prompt.as_ref().is_some_and(|p| p.destructive && p.message.contains("Harbour")));
     let at = node_center(&mut host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate));
-    let removed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 6_000_000);
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], 6_100_000);
+    let removed = host.pointer_click(at, [1200.0, 900.0], 6_000_000);
     publish_dialog(&mut host, &mut session, removed, &mut snap, 7_000_000);
     assert!(session.state().color_library.palettes.iter().all(|p| p.id != harbour));
     assert!(snap.palette_prompt.is_none());
@@ -12911,8 +12904,7 @@ fn color_editor_copies_steps_scrubs_and_flags_the_refused_field() {
     host.build_scene(viewport, 1.0, Some(true), 0);
     let hex = snap.color_editor.as_ref().unwrap().editor.hex.clone();
     let at = node_center(&mut host, dialog_node(D::ColorHex, T::Activate));
-    let copied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000);
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 1_050_000);
+    let copied = host.pointer_click(at, viewport, 1_000_000);
     assert!(copied.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if *text == hex)));
 
     let red = dialog_node(D::ColorValue(0, 0), T::Field);
@@ -13482,7 +13474,7 @@ fn p5_about_links_open_their_site() {
     let link = dialog_node(D::Preference(PreferenceId::Website), T::Activate);
     assert_eq!(dialog.node(link).role(), accesskit::Role::Link);
     let at = node_center(&mut dialog.host, link);
-    let out = dialog.host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], dialog.t + 1);
+    let out = dialog.host.pointer_click(at, [1200.0, 900.0], dialog.t + 1);
     assert!(out.ui_actions().any(|a| *a == UiAction::Invoke { command: CommandId::Website }));
 }
 
