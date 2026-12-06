@@ -1236,6 +1236,12 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 PreferenceKind::Switch { active } => FormControl::Switch(*active),
                 PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. } =>
                     FormControl::Menu(options.get(*selected as usize).map_or("", String::as_str)),
+                PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Circles { alphas }, .. } => {
+                    chips = Some((SwatchLayout::Inline, options.iter().zip(alphas).enumerate().map(|(index, (label, alphas))| FormChip {
+                        swatch: FormSwatch::glass(*alphas), label, selected: index == *selected as usize, icon: None, ink: None,
+                    }).collect()));
+                    FormControl::Value("")
+                }
                 PreferenceKind::Choice { options, selected, .. } => {
                     tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry { selected: index == *selected as usize, ..entry(label) }).collect());
                     FormControl::Value("")
@@ -1243,7 +1249,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 PreferenceKind::Swatches { swatches, selected, inline, .. } => {
                     let layout = if *inline { SwatchLayout::Inline } else { SwatchLayout::Below };
                     chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
-                        swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None }, FormSwatch::hex),
+                        swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None }, FormSwatch::hex),
                         label: &swatch.label, selected: index == *selected as usize, icon: swatch.icon.as_deref(),
                         ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)),
                     }).collect()));

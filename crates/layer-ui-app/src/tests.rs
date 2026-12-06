@@ -11652,6 +11652,29 @@ fn dismissed_canvas_notices_fade_out_on_the_fast_tier_without_taking_input_and_v
     assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + fast), area));
 }
 
+#[test]
+fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, PreferenceKind, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let circle = |index| tree.nodes.iter().find(|(node, _)| *node == dialog_node(D::Preference(PreferenceId::Transparency), T::Option(index))).and_then(|(_, node)| node.bounds()).expect("transparency circle");
+    let [first, second] = [circle(0), circle(1)];
+    assert_eq!((first.width(), first.height()), (28.0, 28.0), "each level is a 28 px circle like GTK's transparency choice");
+    assert_eq!(first.y0, second.y0, "the circles sit in one row");
+    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(2)), &mut snap, 1_000_000);
+    let selected = session.preferences().unwrap().pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
+        .find(|row| row.id == PreferenceId::Transparency).and_then(|row| match row.kind { PreferenceKind::Choice { selected, .. } => Some(selected), _ => None });
+    assert_eq!(selected, Some(2));
+}
+
 fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
     let at = node_center(host, node);
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);

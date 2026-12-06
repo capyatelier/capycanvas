@@ -8,7 +8,7 @@ use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
 use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DialogScroll, DoubleClickTracker, Interaction, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
-use ctk_scene::{Color, CursorIcon, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
+use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
 
 use layer_ui::{NumericControl, NumericOperation};
 
@@ -72,16 +72,18 @@ impl<I> FormRow<'_, I> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FormSwatch { pub color: Color, pub aspect: Option<f32> }
+pub struct FormSwatch { pub color: Color, pub aspect: Option<f32>, pub glass: Option<[f32; 2]> }
 
 impl FormSwatch {
     pub fn rgb(color: layer_core::color::RgbColor, aspect: Option<f32>) -> Self {
         let [r, g, b, _] = color.rgba.map(f64::from);
         let [r, g, b] = color.space.convert(layer_core::color::RgbSpace::Srgb, [r, g, b]).map(|v| v as f32);
-        Self { color: Color::rgba(r, g, b, color.rgba[3]), aspect }
+        Self { color: Color::rgba(r, g, b, color.rgba[3]), aspect, glass: None }
     }
 
-    pub fn hex(hex: layer_color::HexColor) -> Self { Self { color: crate::color_from_hex(hex, 1.0), aspect: None } }
+    pub fn hex(hex: layer_color::HexColor) -> Self { Self { color: crate::color_from_hex(hex, 1.0), aspect: None, glass: None } }
+
+    pub fn glass(alphas: [f32; 2]) -> Self { Self { color: Color::TRANSPARENT, aspect: None, glass: Some(alphas) } }
 }
 
 pub struct FormChip<'a> { pub swatch: FormSwatch, pub label: &'a str, pub selected: bool, pub icon: Option<&'a str>, pub ink: Option<Color> }
@@ -1056,8 +1058,12 @@ fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &
     let f = &theme.metrics.form;
     let round = Radii::uniform(cell.width * 0.5);
     let ring = Border::new(c.text.with_alpha(f.swatch_ring_opacity), 1.0);
-    let fill = if chip.swatch.color.0[3] > 0.0 { chip.swatch.color } else { c.text.with_alpha(f.swatch_empty_opacity) };
-    ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(fill, state, 0.08, 0.16)).border(ring).finish();
+    if let Some(alphas) = chip.swatch.glass {
+        paint_glass_preview(ctx, theme, cell, alphas[usize::from(c.dark)], state);
+    } else {
+        let fill = if chip.swatch.color.0[3] > 0.0 { chip.swatch.color } else { c.text.with_alpha(f.swatch_empty_opacity) };
+        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(fill, state, 0.08, 0.16)).border(ring).finish();
+    }
     if chip.selected || state.is_focused() {
         let outline = cell.expand(f.swatch_outline[0] + f.swatch_outline[1]);
         ctx.declare(outline).radii(Radii::uniform(outline.width * 0.5)).shape(ShapeKind::Circle).border(Border::new(c.text, f.swatch_outline[1])).finish();
@@ -1069,6 +1075,28 @@ fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &
         ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), chip.ink.unwrap_or(c.text), Some(size)).finish();
     }
 }
+
+fn paint_glass_preview<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, cell: Rect, alpha: f32, state: Interaction) {
+    let round = Radii::uniform(cell.width * 0.5);
+    let see_through = alpha < 1.0;
+    if see_through {
+        let [light, shade] = layer_ui::TRANSPARENCY_CHECKER.map(|gray| Color::from_rgb_u8(gray.0, 1.0).0);
+        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill_style(FillStyle::checker(cell.width / GLASS_CHECKS, light, shade)).finish();
+    }
+    let tint = GLASS_TINT[usize::from(theme.palette.dark)];
+    ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(Color::rgba(tint, tint, tint, alpha)).finish();
+    if see_through {
+        let sheen = GradientStops::two([1.0, 1.0, 1.0, (GLASS_SHEEN[0] + GLASS_SHEEN[1] * (1.0 - alpha)).min(1.0)], [1.0, 1.0, 1.0, 0.0]);
+        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill_style(FillStyle::radial(GLASS_SHEEN_CENTER, 0.5, sheen)).finish();
+    }
+    ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(Border::new(GLASS_RING, 1.0)).finish();
+}
+
+const GLASS_CHECKS: f32 = 4.0;
+const GLASS_TINT: [f32; 2] = [0.8, 0.55];
+const GLASS_SHEEN: [f32; 2] = [0.25, 1.2];
+const GLASS_SHEEN_CENTER: [f32; 2] = [0.32, 0.26];
+const GLASS_RING: Color = Color::rgba(0.5, 0.5, 0.5, 0.45);
 
 fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction) {
     let c = &theme.palette;
@@ -1453,7 +1481,7 @@ mod tests {
             FormBlock::Inline(vec![inline(7, "Pixels", FormControl::Menu("Pixels")), inline(8, "Relative", FormControl::Check(false))]),
             FormBlock::Note("Current size"),
         ] };
-        let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None }, label: "", selected, icon: None, ink: None };
+        let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None, glass: None }, label: "", selected, icon: None, ink: None };
         let swatches = Form { blocks: vec![
             row(9, "Dark theme base color", FormControl::Value("")),
             FormBlock::Swatches { id: 9, chips: (0..4).map(|i| chip(i == 2)).collect(), add: None, layout: SwatchLayout::Inline },
