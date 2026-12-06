@@ -323,20 +323,22 @@ impl WorkerWait {
         let mut yielded = false;
         std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await
     }
-    async fn receive<T>(&self, receiver: &mpsc::Receiver<T>, demand: FrameDemand) -> Result<T, mpsc::RecvTimeoutError> {
+    async fn receive<T>(&self, receiver: &mpsc::Receiver<T>, demand: FrameDemand, report: &FrameReport) -> Result<T, mpsc::RecvTimeoutError> {
         loop {
-            let deadline_ns = match receiver.try_recv() {
+            let sent = report.sent.load(Ordering::Acquire);
+            match receiver.try_recv() {
                 Ok(command) => return Ok(command),
                 Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvTimeoutError::Disconnected),
-                Err(mpsc::TryRecvError::Empty) => match demand {
-                    FrameDemand::Animate | FrameDemand::Work => return Err(mpsc::RecvTimeoutError::Timeout),
-                    FrameDemand::WaitUntil(deadline) => {
-                        let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-                        if remaining.is_zero() { return Err(mpsc::RecvTimeoutError::Timeout); }
-                        Some((self.now_ns)().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
-                    }
-                    FrameDemand::Wait => None,
-                },
+                Err(mpsc::TryRecvError::Empty) => report.handled.store(sent, Ordering::Release),
+            }
+            let deadline_ns = match demand {
+                FrameDemand::Animate | FrameDemand::Work => return Err(mpsc::RecvTimeoutError::Timeout),
+                FrameDemand::WaitUntil(deadline) => {
+                    let remaining = deadline.saturating_duration_since(web_time::Instant::now());
+                    if remaining.is_zero() { return Err(mpsc::RecvTimeoutError::Timeout); }
+                    Some((self.now_ns)().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+                }
+                FrameDemand::Wait => None,
             };
             self.until(deadline_ns).await;
         }
@@ -881,6 +883,8 @@ struct FrameReport {
     showing_drawing: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
+    sent: AtomicU64,
+    handled: AtomicU64,
     wet: std::sync::Mutex<layer_render::WetStatus>,
 }
 #[derive(Clone, Copy)]
@@ -1404,7 +1408,9 @@ impl RenderWorker {
     fn send(&self, command: Command) -> Result<(), BackendError> {
         self.commands
             .send(command)
-            .map_err(|_| BackendError("GPU worker stopped"))
+            .map_err(|_| BackendError("GPU worker stopped"))?;
+        self.report.sent.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
     pub fn finish_startup_catalog(&self) -> Result<(), String> {
         self.send(Command::FinishStartupCatalog).map_err(error)
@@ -1560,7 +1566,8 @@ impl RenderWorker {
         self.in_flight.load(Ordering::Acquire) == 0
     }
     pub fn frames_idle(&self) -> bool {
-        self.frames_drawn()
+        self.report.handled.load(Ordering::Acquire) == self.report.sent.load(Ordering::Acquire)
+            && self.frames_drawn()
             && !self.has_pending_submission()
             && !self.report.pending_work.load(Ordering::Acquire)
             && self.report.settled.load(Ordering::Acquire)
@@ -2587,7 +2594,7 @@ impl Worker {
                     };
                     let demand = [worker, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
                         .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
-                    wait.receive(receiver, demand).await
+                    wait.receive(receiver, demand, report).await
                 }
             };
             let mut command = match next {

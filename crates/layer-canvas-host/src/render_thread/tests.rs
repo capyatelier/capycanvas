@@ -152,17 +152,18 @@ fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() 
     assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
     assert_eq!(FrameDemand::WaitUntil(soon).sooner(FrameDemand::Work), FrameDemand::Work);
     let wait = WorkerWait::new(crate::platform::test_now_ns);
+    let report = FrameReport::default();
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<u8, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
-    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::Work))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
-    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(web_time::Instant::now())))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
+    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::Work, &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
+    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(web_time::Instant::now()), &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
     let before = crate::platform::test_now_ns();
-    let mut waiting = std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(soon + Duration::from_secs(1))));
+    let mut waiting = std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(soon + Duration::from_secs(1)), &report));
     assert!(poll(waiting.as_mut()).is_pending());
     assert!(wait.deadline_ns.get().is_some_and(|deadline| deadline > before + 900_000_000 && deadline <= crate::platform::test_now_ns() + 1_005_000_000));
     commands.send(7u8).unwrap();
     assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(7))));
-    let mut idle = std::pin::pin!(wait.receive(&receiver, FrameDemand::Wait));
+    let mut idle = std::pin::pin!(wait.receive(&receiver, FrameDemand::Wait, &report));
     assert!(poll(idle.as_mut()).is_pending());
     assert_eq!(wait.deadline_ns.get(), None);
     assert!(poll(idle.as_mut()).is_pending());
@@ -1781,6 +1782,26 @@ fn frames_idle_waits_for_worker_settled_pending_work_and_settling_submission() {
     assert!(!worker.frames_idle(), "worker with an in-flight frame is not idle");
     worker.in_flight.store(0, Ordering::Release);
     assert!(worker.frames_idle());
+}
+
+#[test]
+fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
+    let (worker, commands, _chrome, _reply) = channels(Default::default());
+    worker.report.settled.store(true, Ordering::Release);
+    worker.send(Command::Wake).unwrap();
+    assert!(!worker.frames_idle(), "a command the worker has not handled keeps it busy");
+    let wait = WorkerWait::new(crate::platform::test_now_ns);
+    let receive = |demand| {
+        let receive = std::pin::pin!(wait.receive(&commands, demand, &worker.report));
+        match std::future::Future::poll(receive, &mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            Poll::Ready(received) => received.is_ok(),
+            Poll::Pending => panic!("a working receive never waits"),
+        }
+    };
+    assert!(receive(FrameDemand::Work));
+    assert!(!worker.frames_idle(), "a command being handled keeps the worker busy");
+    assert!(!receive(FrameDemand::Work));
+    assert!(worker.frames_idle(), "an empty queue after handling makes the worker idle");
 }
 
 #[test]
