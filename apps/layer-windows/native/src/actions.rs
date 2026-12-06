@@ -176,7 +176,8 @@ mod tests {
             let requests = serde_json::to_value(&host.session.state().requests).unwrap();
             for language in UiLanguage::ALL {
                 host.set_localization(Localizer::shared(language));
-                assert_eq!(host.session.state().host_error, Some(reason.message(host.session.localization())));
+                assert_eq!(host.session.state().notice.as_ref().map(|notice| notice.text.clone()), Some(reason.message(host.session.localization())));
+                assert_eq!(host.session.state().host_error, None);
                 assert_eq!(host.session.engine().document(), &document);
                 assert_eq!(host.session.engine().checkpoint(), checkpoint);
                 assert_eq!(host.session.state().workspace, workspace);

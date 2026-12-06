@@ -88,18 +88,102 @@ impl Smoke {
         self.input.perform(json!(events));
     }
 
+    fn press(&mut self, mouse: bool, point: [f64; 2]) {
+        if mouse {
+            self.input.perform(json!([{ "point": point }, { "wait_ms": 40 }, { "down": true }, { "wait_ms": 40 }, { "down": false }]));
+        } else {
+            self.tap(point);
+        }
+    }
+
+    fn header_parts(&self, row: f64, kind: &str) -> Vec<(String, [f64; 2])> {
+        let width = self.app.layout().logical_size()[0] as f32;
+        let probes: Vec<_> = (0..(width / 2.0) as usize).map(|i| [i as f32 * 2.0, row as f32]).collect();
+        let mut parts: Vec<(String, [f64; 2])> = Vec::new();
+        for label in self.app.query_hits(probes).into_iter().flatten().filter(|label| label.contains(kind)) {
+            let Some((part, rect)) = label.rsplit_once('[') else { continue };
+            let rect: Vec<f32> = rect.trim_end_matches(']').split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let id = part.split('"').nth(1).unwrap_or_default().to_string();
+            if rect.len() == 4 && !parts.iter().any(|(known, _)| *known == id) {
+                parts.push((id, center([rect[0], rect[1], rect[2], rect[3]])));
+            }
+        }
+        parts
+    }
+
+    fn choice(&self, row: f64, id: &str) -> [f64; 2] {
+        self.header_parts(row, "WorkspaceSwitch").into_iter().find(|(known, _)| known == id).unwrap_or_else(|| panic!("workspace choice {id}")).1
+    }
+
+    fn header_switcher(&mut self, outside: [f64; 2]) {
+        let row = self.target(TargetQuery::Menu(ApplicationMenu::View))[1];
+        let [(_, options)] = self.header_parts(row, "WorkspaceOptions")[..] else { panic!("one workspace options button") };
+        let choices = self.header_parts(row, "WorkspaceSwitch");
+        assert!(choices.len() >= 2, "two workspace choices: {choices:?}");
+        let view = self.target(TargetQuery::Menu(ApplicationMenu::View));
+        let file = self.target(TargetQuery::Menu(ApplicationMenu::File));
+        for (mouse, device) in [(true, "mouse"), (false, "finger")] {
+            let home = self.query().workspace_id.expect("an active workspace");
+            let away = choices.iter().map(|(id, _)| id.clone()).find(|id| *id != home).unwrap();
+            for id in [&away, &home] {
+                let at = self.choice(row, id);
+                self.press(mouse, at);
+                self.lands(&format!("a {device} press on workspace choice {id} switches to it"), |app| app.query_owner().is_ok_and(|q| q.workspace_id.as_deref() == Some(id.as_str())));
+                self.settle();
+            }
+            for (name, owner) in [("workspace options", options), ("View menu", view)] {
+                self.press(mouse, owner);
+                self.lands(&format!("a {device} press on the {name} button opens its menu"), GpuApp::menu_popup_mapped);
+                self.settle();
+                self.press(mouse, owner);
+                self.lands(&format!("a {device} press on the {name} button closes its menu"), |app| !app.menu_popup_mapped());
+                self.settle();
+                self.press(mouse, owner);
+                self.lands(&format!("a {device} press on the {name} button opens its menu again"), GpuApp::menu_popup_mapped);
+                self.settle();
+                self.press(mouse, outside);
+                self.lands(&format!("a {device} press outside closes the {name} menu"), |app| !app.menu_popup_mapped());
+                self.settle();
+            }
+            self.press(mouse, options);
+            self.lands(&format!("a {device} press opens the workspace options again"), GpuApp::menu_popup_mapped);
+            self.settle();
+            let (id, at) = (&away, self.choice(row, &away));
+            self.press(mouse, at);
+            self.lands(&format!("a {device} press on workspace choice {id} beside the open options menu closes it"), |app| !app.menu_popup_mapped());
+            self.settle();
+            self.press(mouse, at);
+            self.lands(&format!("the next {device} press on workspace choice {id} switches to it"), |app| app.query_owner().is_ok_and(|q| q.workspace_id.as_deref() == Some(id.as_str())));
+            self.settle();
+            if mouse {
+                self.press(mouse, file);
+                self.lands("a mouse press on File opens it", GpuApp::menu_popup_mapped);
+                self.settle();
+                self.press(mouse, view);
+                self.lands("a mouse press on View after hovering it from the open File menu closes the menu", |app| !app.menu_popup_mapped());
+                self.settle();
+            }
+            let at = self.choice(row, &home);
+            self.press(mouse, at);
+            self.lands(&format!("a {device} press switches back to workspace {home}"), |app| app.query_owner().is_ok_and(|q| q.workspace_id.as_deref() == Some(home.as_str())));
+            self.settle();
+        }
+    }
+
     fn bubbles(&self) -> Vec<Value> {
         self.query().placement_json[3]["bubbles"].as_array().cloned().unwrap_or_default()
     }
 }
 
 pub fn run_native_touch_delivery(launch_app: AppLauncher) {
+    let storage = std::env::var_os("CAPY_STORAGE_DIR").expect("a private storage folder");
+    std::fs::create_dir_all(layer_ui_owner::StorageRoots::within(storage.as_ref()).workspaces()).unwrap();
     let app = launch_app("art.capycanvas.TouchDelivery", [1400, 900]).unwrap();
     app.wait_configured(Duration::from_secs(30)).unwrap();
     app.maximize();
     let mut smoke = Smoke { app, input: RemoteInput::new().settle_ms(0).timeout_secs(30) };
     let ready = Instant::now();
-    while !smoke.app.query_owner().is_ok_and(|q| q.startup_complete && q.frames_rendered > 0 && q.workspace_ready && !q.workspace_busy) {
+    while !smoke.app.query_owner().is_ok_and(|q| q.startup_complete && q.frames_rendered > 0 && q.workspace_ready && q.workspace_id.is_some() && !q.workspace_busy) {
         assert!(ready.elapsed() < Duration::from_secs(60), "startup");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -128,6 +212,8 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     smoke.tap(smoke.target(TargetQuery::PopupRow("Zoom in")));
     smoke.lands("the Zoom in menu row zooms in, not the row pressed before", |app| app.query_owner().is_ok_and(|q| q.camera_zoom > zoom) && !app.menu_popup_mapped());
     smoke.settle();
+
+    smoke.header_switcher(canvas(0.5, 0.5));
 
     let color = smoke.query().color_linear_srgb;
     smoke.tap(smoke.target(TargetQuery::ColorSwap));

@@ -1490,7 +1490,7 @@ impl OwnerRuntime {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
             }
-            Err(error) => self.session.set_host_error(Some(error)),
+            Err(error) => self.session.raise_request_failure(error),
         }
     }
 
@@ -5226,8 +5226,7 @@ mod tests {
         session.dispatch(UiAction::Invoke { command: CommandId::NewWindow }).unwrap();
         service_window_requests(&mut session, &NoShell, &tabs, &owner).unwrap();
         assert!(session.state().requests.is_empty());
-        assert_eq!(session.state().host_error.as_deref(),
-            Some(layer_ui::DocumentHostError::NewWindowUnavailable.message(session.localization()).as_str()));
+        assert_eq!(session.state().host_error, None, "an unavailable new window is a notice, not a canvas failure");
     }
 
     #[test]
@@ -5464,17 +5463,17 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_settings_save_is_reported_and_the_next_successful_save_clears_it() {
+    fn a_failed_settings_save_raises_a_notice_and_leaves_the_canvas_live() {
         use layer_ui::Theme;
         let (dir, roots, mut owner) = settings_fixture();
         std::fs::write(&roots.config, b"a file where the settings folder belongs").unwrap();
         owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
         owner.finish_host_requests(|_| {});
-        assert!(owner.host_error().is_some(), "a settings save that cannot write is reported");
+        assert_eq!((owner.pending_requests(), owner.host_error()), (0, None), "a failed save is a notice, not a canvas failure");
+        assert!(!owner.canvas_stopped());
         std::fs::remove_file(&roots.config).unwrap();
         owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) });
         owner.finish_host_requests(|_| {});
-        assert_eq!(owner.host_error(), None, "the next successful save clears the report");
         assert_eq!(saved_theme(&roots), Some(Theme::Light));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5528,7 +5527,7 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Website });
         owner.finish_host_requests(|_| {});
         assert_eq!(owner.pending_requests(), 0);
-        assert!(owner.host_error().is_some());
+        assert_eq!(owner.host_error(), None, "a link that cannot open is a notice, not a canvas failure");
     }
 
     #[test]

@@ -1300,4 +1300,183 @@ mod tests {
         assert!(mid[1] < -100.0 && mid[1] > -150.0);
         assert!((end[1] + 150.0).abs() < 0.01);
     }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Device { Mouse, Finger }
+
+    struct TriggerRig { host: WorkspaceHost, viewport: [f32; 2], regions: ctk_scene::HitTestRegions, ns: u64, seq: u64 }
+
+    impl TriggerRig {
+        fn new(snap: &UiSnapshot, width: f32) -> Self {
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(Arc::new(snap.clone()), 0);
+            let mut rig = Self { host, viewport: [width, 800.0], regions: ctk_scene::HitTestRegions::default(), ns: 1_000_000, seq: 0 };
+            rig.frame(None);
+            rig
+        }
+        fn frame(&mut self, sample: Option<([f32; 2], PointerSource, ctk::KeyModifiers)>) {
+            self.ns += 1_000_000;
+            let _ = self.host.presented_hover(sample, self.ns);
+            self.regions = self.host.build_scene(self.viewport, 1.0, Some(true), self.ns).scene.hit_regions;
+            self.seq += 1;
+            self.host.record_submitted_scene(self.seq);
+            self.host.ack_scene_presented(self.seq);
+        }
+        fn at(&self, part: &HeaderPart) -> [f32; 2] {
+            let r = self.host.latest_layout().find_header_rect(|p| p == part).unwrap_or_else(|| panic!("{part:?} is mounted"));
+            let at = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            assert!(self.regions.opaque_at(at) && self.regions.window_part_at(at).is_none(), "{part:?} is presented chrome that takes the press");
+            at
+        }
+        fn open(&self) -> Option<AppPopupKey> {
+            self.host.active_menu_popup().and_then(|m| match &m.kind { ctk::PopupKind::Menu { menu, .. } => Some(menu.clone()), _ => None })
+        }
+        fn hover(&mut self, pos: [f32; 2]) {
+            let (source, modifiers) = (PointerSource::Mouse { button: MouseButton::Primary }, ctk::KeyModifiers::default());
+            self.ns += 1_000_000;
+            let _ = self.host.pointer_hover_with(Some(pos), Some(source), modifiers, self.ns);
+            self.frame(Some((pos, source, modifiers)));
+        }
+        fn press(&mut self, device: Device, pos: [f32; 2]) -> Vec<AppOutputOp> {
+            let mouse = (pos, PointerSource::Mouse { button: MouseButton::Primary }, ctk::KeyModifiers::default());
+            let sample = (device == Device::Mouse).then_some(mouse);
+            if device == Device::Mouse { self.hover(pos); }
+            if self.open().is_some() && !self.regions.popup_trigger_at(pos) {
+                self.host.close_menu_popup();
+                self.frame(sample);
+                return Vec::new();
+            }
+            let mut ops = Vec::new();
+            for phase in [PointerPhase::Down, PointerPhase::Up] {
+                self.ns += 1_000_000;
+                let event = match device {
+                    Device::Mouse => PointerEvent::mouse(MouseButton::Primary, phase, pos, self.viewport, self.ns),
+                    Device::Finger => PointerEvent::touch(7, phase, pos, self.viewport, self.ns),
+                };
+                ops.extend(self.host.dispatch_pointer_for_scene(event, self.seq, None).ops);
+                self.frame(sample);
+            }
+            ops
+        }
+        fn select(&mut self, device: Device, row: Rect) -> Vec<AppOutputOp> {
+            let at = self.host.menu_row_center(row);
+            self.ns += 1_000_000;
+            let ops = match device {
+                Device::Mouse => self.host.popup_pointer_click(at).ops,
+                Device::Finger => {
+                    let mut ops = self.host.popup_touch(9, PointerPhase::Down, at, self.ns).ops;
+                    ops.extend(self.host.popup_touch(9, PointerPhase::Up, at, self.ns + 1).ops);
+                    ops
+                }
+            };
+            self.frame(None);
+            ops
+        }
+    }
+
+    #[test]
+    fn every_header_popup_trigger_and_segmented_control_opens_switches_selects_and_closes_by_mouse_and_finger() {
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let layout = Arc::make_mut(&mut snap.layout);
+        layout.workspace_ready = true;
+        layout.workspace_switcher = (0..2).map(|i| layer_ui::WorkspaceChoice { id: format!("ws-{i}"), name: format!("Space {i}") }).collect();
+        layout.workspace_id = Some("ws-0".into());
+        let ws_id = layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Workspaces).unwrap().id;
+        let show = |id: &str| UiAction::WorkspaceManager { command: WorkspaceCommand::ShowInSwitcher { id: id.into(), visible: true } };
+        let menu = |title: &str, item: &str, action: UiAction| Some(Arc::new(layer_ui::ContextMenu {
+            title: title.into(), sections: vec![vec![layer_ui::ContextMenuItem::command(item, action)]],
+        }));
+        snap.workspace_switcher_menu = menu("Workspaces", "Space 2", show("ws-2"));
+        snap.workspace_switcher_options = menu("Workspace options", "Space 3", show("ws-3"));
+        let labels: Vec<_> = (1..=10).map(|id| layer_ui::DocumentTabLabel {
+            id, title: format!("Drawing {id}"), location: String::new(), uri: None, export_uri: None, modified: false,
+        }).collect();
+        Arc::make_mut(&mut snap.document).tabs = labels.iter().map(|label| DocumentTab {
+            id: label.id.to_string(), title: label.title.clone(), active: label.id == 1, modified: false, location: String::new(), width: 1024, height: 768,
+        }).collect();
+        snap.drawing_selector_menu = Some(Arc::new(layer_ui::DrawingSelector::new(
+            &labels, 1, &session.command(CommandId::NewDocument), session.localization(),
+        ).context_menu()));
+        let compact_at = |compact: bool| (500..1600).step_by(20).map(|w| w as f32).find(|w| {
+            let geom = resolve_header_geometry(&snap, *w);
+            geom.items.iter().any(|item| item.id == ws_id) && geom.compact.contains(&ws_id) == compact
+        }).unwrap();
+        let (wide, narrow) = (compact_at(false), compact_at(true));
+        let tab_id = snap.layout.workspace.layout.header.entries().find(|e| e.item == HeaderItem::DocumentTitle).unwrap().id;
+        let is_ui = |want: UiAction| move |op: &AppOutputOp, _: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want);
+        let same_ui = |op: &AppOutputOp, row: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if a == row);
+        let select_tab = |op: &AppOutputOp, _: &UiAction| matches!(op, AppOutputOp::Action(SessionCommand::SelectDrawingTab(id)) if id == "2");
+        type Expect<'a> = Box<dyn Fn(&AppOutputOp, &UiAction) -> bool + 'a>;
+        type Case<'a> = (&'a str, f32, HeaderPart, Option<(HeaderPart, AppPopupKey)>, AppPopupKey, Expect<'a>);
+        let cases: Vec<Case> = vec![
+            ("application menus", wide, HeaderPart::MenuButton(ApplicationMenu::File),
+                Some((HeaderPart::MenuButton(ApplicationMenu::Edit), AppPopupKey::Application(ApplicationMenu::Edit))),
+                AppPopupKey::Application(ApplicationMenu::File), Box::new(same_ui)),
+            ("workspace options", wide, HeaderPart::WorkspaceOptions, None, AppPopupKey::WorkspaceOptions, Box::new(is_ui(show("ws-3")))),
+            ("compact workspace switcher", narrow, HeaderPart::WorkspaceCompact, None, AppPopupKey::WorkspaceSwitcher, Box::new(is_ui(show("ws-2")))),
+            ("drawing tab menu", wide, HeaderPart::DrawingTabCompact { id: tab_id }, None, AppPopupKey::DrawingSelector, Box::new(select_tab)),
+        ];
+        let outside = [wide * 0.5, 500.0];
+        for device in [Device::Mouse, Device::Finger] {
+            for (name, width, owner, sibling, key, expect) in &cases {
+                let case = format!("{name} by {device:?}");
+                let mut rig = TriggerRig::new(&snap, *width);
+                let at = rig.at(owner);
+                rig.press(device, at);
+                assert_eq!(rig.open().as_ref(), Some(key), "{case}: a press on the owner opens its menu");
+                if let Some((sibling, sibling_key)) = sibling {
+                    let sibling_at = rig.at(sibling);
+                    if device == Device::Mouse {
+                        rig.hover(sibling_at);
+                        assert_eq!(rig.open().as_ref(), Some(sibling_key), "{case}: hovering a menubar sibling switches");
+                        rig.press(device, sibling_at);
+                        assert_eq!(rig.open(), None, "{case}: a press on the hover-switched sibling closes it");
+                    } else {
+                        rig.press(device, sibling_at);
+                        assert_eq!(rig.open().as_ref(), Some(sibling_key), "{case}: a press on a sibling switches");
+                    }
+                    rig.press(device, at);
+                    assert_eq!(rig.open().as_ref(), Some(key), "{case}: a press on the owner from its sibling opens it again");
+                }
+                let rows = rig.host.active_menu_popup().unwrap().items.iter()
+                    .filter_map(|row| row.enabled.then(|| row.action.clone().map(|a| (row.rect, a))).flatten()).collect::<Vec<_>>();
+                let (row, action) = rows.iter().find(|(_, a)| !matches!(a, UiAction::Phone { action: layer_ui::PhoneAction::Drawing { close: true, .. } }) && match key {
+                    AppPopupKey::DrawingSelector => matches!(a, UiAction::Phone { action: layer_ui::PhoneAction::Drawing { id: 2, .. } }),
+                    _ => true,
+                }).cloned().unwrap_or_else(|| panic!("{case}: an actionable row"));
+                let ops = rig.select(device, row);
+                assert!(ops.iter().any(|op| expect(op, &action)), "{case}: selecting {action:?} sends its command, got {ops:?}");
+                if rig.open().is_none() { rig.press(device, at); }
+                assert_eq!(rig.open().as_ref(), Some(key), "{case}: the owner reopens after a selection");
+                rig.press(device, at);
+                assert_eq!(rig.open(), None, "{case}: a press on the owner closes its menu");
+                rig.press(device, at);
+                assert_eq!(rig.open().as_ref(), Some(key), "{case}: the owner reopens after it closed its menu");
+                let ops = rig.press(device, outside);
+                assert_eq!(rig.open(), None, "{case}: a press outside closes the menu");
+                assert!(ops.iter().all(|op| matches!(op, AppOutputOp::Action(SessionCommand::Chrome { .. }))), "{case}: the outside press only closes, got {ops:?}");
+                rig.press(device, at);
+                assert_eq!(rig.open().as_ref(), Some(key), "{case}: the owner reopens after an outside press");
+            }
+            let mut rig = TriggerRig::new(&snap, wide);
+            for id in ["ws-1", "ws-0"] {
+                let at = rig.at(&HeaderPart::WorkspaceSwitch { id: id.into() });
+                let ops = rig.press(device, at);
+                let want = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: id.into() } };
+                assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want)),
+                    "workspace choice {id} by {device:?} switches, got {ops:?}");
+            }
+            let options = rig.at(&HeaderPart::WorkspaceOptions);
+            rig.press(device, options);
+            assert_eq!(rig.open(), Some(AppPopupKey::WorkspaceOptions));
+            let choice = rig.at(&HeaderPart::WorkspaceSwitch { id: "ws-1".into() });
+            rig.press(device, choice);
+            assert_eq!(rig.open(), None, "a workspace choice pressed by {device:?} beside the open options menu closes it");
+            let ops = rig.press(device, choice);
+            let want = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: "ws-1".into() } };
+            assert!(ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(a)) if *a == want)),
+                "the next {device:?} press on a workspace choice switches, got {ops:?}");
+        }
+    }
 }

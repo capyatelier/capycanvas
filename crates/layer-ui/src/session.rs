@@ -4721,13 +4721,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::CompleteRequest { id, error } => {
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
-                self.set_host_error(error);
+                if let Some(error) = error { self.raise_request_failure(error); }
                 (HOST, false)
             }
             UiAction::CompleteRequestFailure { id, reason } => {
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
-                self.set_host_error_copy(Some(DocumentHostErrorCopy::HostRequest(reason)));
+                self.raise_message_notice(reason.message_id());
                 (HOST, false)
             }
             UiAction::CloseSettings => {
@@ -20312,7 +20312,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s.state.requests.len(), 2);
-        assert_eq!(s.state.host_error.as_deref(), Some("Window unavailable"));
+        assert_eq!(s.state.notice.as_ref().map(|notice| notice.text.as_str()), Some("Window unavailable"));
+        assert_eq!(s.state.host_error, None);
         assert!(
             s.dispatch(UiAction::CompleteRequest {
                 id: first,

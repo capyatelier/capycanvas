@@ -43,17 +43,20 @@ impl DocumentIdleReason {
 #[serde(rename_all = "snake_case")]
 pub enum HostRequestFailure { ActionFailed, KeymapTooLarge }
 impl HostRequestFailure {
-    pub fn message(self, localization: &Localizer) -> String {
-        localization.text(match self {
+    pub fn message_id(self) -> MessageId {
+        match self {
             Self::ActionFailed => MessageId::COMMON_ACTION_FAILED,
             Self::KeymapTooLarge => MessageId::DOCUMENTS_DELIVERY_KEYMAP_TOO_LARGE,
-        }).to_string()
+        }
+    }
+    pub fn message(self, localization: &Localizer) -> String {
+        localization.text(self.message_id()).to_string()
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "reason", rename_all = "snake_case")]
-pub enum DocumentHostErrorCopy { Document(DocumentHostError), Delivery(crate::DocumentDeliveryMessage), Transport(crate::DocumentTransportRefusal), HostRequest(HostRequestFailure), Color(crate::ColorFeatureError), Proof(crate::ColorFeatureError), Profile(crate::ColorFeatureError), Preset(crate::ColorFeatureError), ExportPreferences(crate::ColorFeatureError) }
+pub enum DocumentHostErrorCopy { Document(DocumentHostError), Delivery(crate::DocumentDeliveryMessage), Transport(crate::DocumentTransportRefusal), Color(crate::ColorFeatureError), Proof(crate::ColorFeatureError), Profile(crate::ColorFeatureError), Preset(crate::ColorFeatureError), ExportPreferences(crate::ColorFeatureError) }
 impl DocumentHostErrorCopy {
     pub fn message(&self, localization: &Localizer) -> String {
         match self {
@@ -61,7 +64,6 @@ impl DocumentHostErrorCopy {
             Self::Proof(reason) => reason.proof_message(localization),
             Self::Delivery(reason) => reason.message(localization),
             Self::Transport(reason) => reason.message(localization).to_string(),
-            Self::HostRequest(reason) => reason.message(localization),
             Self::ExportPreferences(reason) => crate::DocumentDeliveryMessage::ExportPreferences { detail: reason.preset_message(localization) }.message(localization),
             Self::Color(crate::ColorFeatureError::Diagnostic(detail)) | Self::Profile(crate::ColorFeatureError::Diagnostic(detail)) | Self::Preset(crate::ColorFeatureError::Diagnostic(detail)) => detail.clone(),
             Self::Color(reason) => reason.message(localization),
@@ -1296,8 +1298,8 @@ mod localization_tests {
             assert!(session.dispatch(action).is_err());
             for language in UiLanguage::ALL {
                 session.set_localization(Localizer::shared(language));
-                assert_eq!(session.state.host_error, Some(reason.message(session.localization())));
-                assert_eq!(session.files.host_error_copy, Some(DocumentHostErrorCopy::HostRequest(reason)));
+                assert_eq!(session.state.notice.as_ref().map(|notice| notice.text.clone()), Some(reason.message(session.localization())));
+                assert_eq!(session.state.host_error, None);
                 assert_eq!(session.engine.document(), &document);
                 assert_eq!(session.engine.checkpoint(), checkpoint);
                 assert_eq!(serde_json::to_value(&session.state.document_file).unwrap(), files);
@@ -1318,8 +1320,8 @@ mod localization_tests {
         session.dispatch(UiAction::CompleteRequest { id, error:Some(literal.into()) }).unwrap();
         for language in UiLanguage::ALL {
             session.set_localization(Localizer::shared(language));
-            assert_eq!(session.state.host_error.as_deref(), Some(literal));
-            assert!(session.files.host_error_copy.is_none());
+            assert_eq!(session.state.notice.as_ref().map(|notice| notice.text.as_str()), Some(literal));
+            assert_eq!(session.state.host_error, None);
             assert_eq!(session.engine.document(), &document);
             assert_eq!(session.engine.checkpoint(), checkpoint);
         }
@@ -1426,7 +1428,7 @@ mod localization_tests {
             assert_eq!(serde_json::from_value::<DocumentHostErrorCopy>(encoded).unwrap(),reason);
             session.request_document(DocumentRequest::Open).unwrap();let request=session.files.pending.as_ref().unwrap().0;
             session.complete_document_request_failed(request,reason.clone()).unwrap();
-            assert!(session.complete_document_request_failed(request,DocumentHostErrorCopy::HostRequest(HostRequestFailure::ActionFailed)).is_err());
+            assert!(session.complete_document_request_failed(request,reason.clone()).is_err());
             assert_eq!(session.files.host_error_copy,Some(reason.clone()));
             for language in UiLanguage::ALL {
                 session.set_localization(Localizer::shared(language));

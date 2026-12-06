@@ -3,6 +3,7 @@ use std::time::Duration;
 use ctk_wayland::{Claim, SingleInstance};
 
 fn main() {
+    layer_linux_common::storage::open_installed_app_folders();
     let Some(launch) = layer_ui_owner::launch_args(std::env::args().skip(1)) else { std::process::exit(1) };
     let files = launch.files;
     let opens = layer_ui_owner::ForwardedOpens::default();

@@ -242,6 +242,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(NoticeCopy::Message(message));
     }
 
+    pub fn raise_request_failure(&mut self, error: String) {
+        match refusal_message(&error) {
+            Some(message) => self.raise_message_notice(message),
+            None => self.raise_notice(error, Vec::new()),
+        }
+    }
+
     pub fn last_notice_id(&self) -> u64 {
         self.notices.last_id
     }

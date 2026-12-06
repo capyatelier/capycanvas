@@ -10,8 +10,6 @@ pub const APP_ID: &str = if cfg!(feature = "release-identity") {
 };
 const FOLDER: &str = if cfg!(feature = "release-identity") { "capycanvas" } else { "capycanvas-devel" };
 
-/// Test builds store nothing unless `CAPY_STORAGE_DIR` names a private folder;
-/// without one they keep only anonymous temporary files in the system folder.
 fn xdg_dir(env: impl Fn(&str) -> Option<OsString>, key: &str, fallback: &str) -> Result<PathBuf, String> {
     if let Some(value) = env(key).map(PathBuf::from).filter(|p| p.is_absolute()) { return Ok(value); }
     let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
@@ -44,10 +42,16 @@ fn downloads_in(env: impl Fn(&str) -> Option<OsString>, read: impl Fn(&std::path
     Some(configured.unwrap_or_else(|| home.join("Downloads")))
 }
 
+static INSTALLED_APP: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+pub fn open_installed_app_folders() {
+    let _ = INSTALLED_APP.set(());
+}
+
 pub fn installation_roots() -> Result<Option<&'static StorageRoots>, String> {
     static ROOTS: std::sync::OnceLock<Result<Option<StorageRoots>, String>> = std::sync::OnceLock::new();
     ROOTS.get_or_init(|| {
-        if cfg!(any(test, feature = "test-support")) && std::env::var_os(layer_host::storage::STORAGE_OVERRIDE).is_none() {
+        if INSTALLED_APP.get().is_none() && std::env::var_os(layer_host::storage::STORAGE_OVERRIDE).is_none() {
             layer_core::temp_files::set_directory(std::env::temp_dir())?;
             return Ok(None);
         }
@@ -56,9 +60,8 @@ pub fn installation_roots() -> Result<Option<&'static StorageRoots>, String> {
     }).as_ref().map(Option::as_ref).map_err(Clone::clone)
 }
 
-/// Test builds use workspaces and sessions only when the test created their folders.
 fn active(path: std::path::PathBuf) -> Option<std::path::PathBuf> {
-    (!cfg!(any(test, feature = "test-support")) || path.exists()).then_some(path)
+    (INSTALLED_APP.get().is_some() || path.exists()).then_some(path)
 }
 pub fn workspaces() -> Option<&'static std::path::Path> {
     static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
