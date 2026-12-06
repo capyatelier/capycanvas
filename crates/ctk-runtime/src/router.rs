@@ -2531,6 +2531,27 @@ mod tests {
     }
 
     #[test]
+    fn pen_side_buttons_pressed_before_or_during_a_canvas_stroke_keep_it_one_content_contact() {
+        use content_input::PressButton;
+        let contact = |batch| RouterInput::Contact(ContactInput { surface: None, batch, scale: 1., modifiers: KeyModifiers::default(), press_grant: None });
+        for button in [PressButton::Middle, PressButton::Secondary, PressButton::Other] {
+            for held_before in [false, true] {
+                let mut f = RouterFixture::new();
+                let stroke = [(PenPhase::Down, [600.0, 400.0]), (PenPhase::Move, [650.0, 420.0]), (PenPhase::Move, [700.0, 400.0]), (PenPhase::Up, [700.0, 400.0])];
+                for (index, (phase, position)) in stroke.into_iter().enumerate() {
+                    let mut batch = test_batch(7, BatchKind::Real, &[test_sample(phase, position, 1 + index as u64)]);
+                    if held_before || index == 2 { batch.button = button; }
+                    let actions = f.send(contact(batch.clone()));
+                    assert!(matches!(actions.as_slice(), [RouterAction::ContentContact { batch: routed, route: ContactRoute::Direct }] if *routed == batch),
+                        "{button:?} held_before={held_before} {phase:?}: {actions:?}");
+                }
+                assert!(f.ui_rx.try_recv().is_err(), "side buttons never reach the UI during a canvas stroke");
+                assert!(f.comp_rx.try_recv().is_err(), "side buttons never move the canvas");
+            }
+        }
+    }
+
+    #[test]
     fn pen_stroke_over_canvas_emits_zero_ui_messages_even_across_chrome() {
         let mut f = RouterFixture::new();
         let (down_to_content, down_actions) = f.pen(7, PenPhase::Down, [600.0, 400.0], 1);
