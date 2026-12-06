@@ -1,14 +1,18 @@
 use std::time::Duration;
 
-use ctk::{AnimProp, Curve, Interaction, PaintCtx, Transition};
+use ctk::{AnimProp, Curve, Interaction, PaintCtx, SwipeMotion, Transition};
 use ctk_scene::{Color, Radii, Rect, TextAlign, TextTruncate};
 use layer_ui::PANEL_CONTROL_METRICS;
 
 use super::layer_row::mix_opaque;
 use crate::theme::CapyTheme;
 
-pub const SWIPE_SETTLE: Transition = Transition::new(AnimProp::Translation, Curve::FAST_OUT_SLOW_IN,
-    Duration::from_millis(PANEL_CONTROL_METRICS.layer_swipe_settle_ms as u64));
+pub fn swipe_motion(theme: &CapyTheme) -> SwipeMotion {
+    SwipeMotion {
+        reveal: Transition::new(AnimProp::Translation, Curve::FAST_OUT_SLOW_IN, Duration::from_millis(PANEL_CONTROL_METRICS.layer_swipe_settle_ms as u64)),
+        pull: Transition::spring(AnimProp::Translation, theme.metrics.motion.spring_soft),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SwipeTone { Neutral, Strong, Destructive }

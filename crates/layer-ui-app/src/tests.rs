@@ -10609,6 +10609,58 @@ fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_
 }
 
 #[test]
+fn mounted_layer_right_swipe_follows_the_finger_caps_and_springs_back_without_overshoot() {
+    let viewport = [1600., 1000.];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    let mut seq = 0;
+    let mut present = |host: &mut WorkspaceHost, t| {
+        host.build_scene(viewport, 1., Some(true), t);
+        seq += 1;
+        host.record_submitted_scene(seq);
+        host.ack_scene_presented(seq);
+    };
+    present(&mut host, 0);
+    let row = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((_, PanelPart::LayerRow { geometry, right_swipe: Some(LayerAction::ToggleAlphaLock { .. }), .. })) => Some(geometry.at_body(*rect).row),
+        _ => None,
+    });
+    let original = row(&host).expect("mounted row with an alpha-lock right swipe");
+    let start = [original.x + original.width * 0.5, original.y + original.height * 0.5];
+    let shift = |host: &WorkspaceHost| row(host).unwrap().x - original.x;
+    let cap = layer_ui::PANEL_CONTROL_METRICS.layer_swipe_action_width;
+    let ctk::Curve::Spring { stiffness, .. } = layer_ui_kit::CAPY_METRICS.motion.spring_soft else { panic!("spring token") };
+    let omega = stiffness.sqrt();
+    assert!(host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000).consumed);
+    host.touch_event(1, ContactPhase::Move, [start[0] + 40., start[1]], viewport, 2_000_000);
+    present(&mut host, 2_000_000);
+    assert_eq!(shift(&host), 40., "the row follows the finger 1:1");
+    host.touch_event(1, ContactPhase::Move, [start[0] + 200., start[1]], viewport, 3_000_000);
+    present(&mut host, 3_000_000);
+    assert_eq!(shift(&host), cap, "the pull stops hard at one action width");
+    let up = host.touch_event(1, ContactPhase::Up, [start[0] + 200., start[1]], viewport, 4_000_000);
+    let toggles: Vec<_> = up.ui_actions().cloned().collect();
+    assert!(matches!(toggles.as_slice(), [UiAction::Layer { action: LayerAction::ToggleAlphaLock { .. } }]), "{toggles:?}");
+    for action in toggles { session.dispatch(action).unwrap(); }
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 4_000_000);
+    let (mut previous, mut settled) = (cap, None);
+    for frame in 0..=120u64 {
+        let elapsed = frame * 8_000_000;
+        present(&mut host, 4_000_000 + elapsed);
+        let current = shift(&host);
+        assert!(current <= previous && current >= 0., "the return is monotonic without overshoot at {elapsed} ns: {current} after {previous}");
+        let t = elapsed as f32 * 1e-9;
+        if current > 0. { assert!((current - cap * (1. + omega * t) * (-omega * t).exp()).abs() < 0.05, "critically damped from rest at the cap at {elapsed} ns"); }
+        if settled.is_none() && !host.has_active_transitions() { settled = Some((t, current)); }
+        previous = current;
+    }
+    let (t, rest) = settled.expect("the spring settles");
+    assert!(rest == 0. && t <= 9. / omega, "settles at {t} s within the token's 9/omega");
+}
+
+#[test]
 fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_squircle() {
     let viewport = [1600., 1000.];
     let mut session = test_session();

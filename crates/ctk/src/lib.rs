@@ -107,7 +107,7 @@ pub use style::{
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, estimate_text_width,
     with_shared_measurer,
 };
-pub use swipe::{SwipeReveal, swipe_progress};
+pub use swipe::{SwipeMotion, SwipeReveal, swipe_progress};
 pub use text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
     HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, KeyRepeat,

@@ -8,6 +8,9 @@ const REST_EPSILON: f32 = 0.1;
 
 fn snapped(offset: f32) -> f32 { if offset.abs() <= REST_EPSILON { 0.0 } else { offset } }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeMotion { pub reveal: Transition, pub pull: Transition }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SwipeReveal<K> {
     open: Option<(K, f32)>,
@@ -54,10 +57,12 @@ impl<K: Clone + PartialEq + Hash> SwipeReveal<K> {
         stale && self.close()
     }
 
-    pub fn presented<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, key: &K, settle: Transition) -> f32 {
+    pub fn presented<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, key: &K, motion: SwipeMotion) -> f32 {
         let tracking = self.tracking && self.open_key() == Some(key);
-        let offset = ctx.transition_value(("swipe-reveal", key), self.offset(key), (!tracking).then_some(settle));
         let mut painted = self.painted.borrow_mut();
+        let pulled = painted.iter().any(|(painted, offset)| painted == key && *offset < 0.0);
+        let settle = if pulled { motion.pull } else { motion.reveal };
+        let offset = ctx.transition_value(("swipe-reveal", key), self.offset(key), (!tracking).then_some(settle));
         painted.retain(|(painted, _)| painted != key);
         if offset != 0.0 { painted.push((key.clone(), offset)); }
         offset
