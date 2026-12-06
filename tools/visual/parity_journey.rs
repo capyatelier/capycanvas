@@ -220,8 +220,14 @@ fn run_recipe(
         }
         if kind == "key" {
             if target == "fullscreen" { perform(&fullscreen()); continue; }
-            let key = match target { "select-all" => 0x61, "close-document" => 0x77, _ => panic!("invalid parity shortcut {target}") };
-            perform(&[Event::Key(0xffe3, true), Event::Key(key, true), Event::Key(key, false), Event::Key(0xffe3, false), Event::Wait(400)]);
+            let (key, shift) = match target { "select-all" => (0x61, false), "close-document" => (0x77, false), "preferences" => (0x2c, false),
+                "new-document" => (0x6e, false), "export" => (0x65, true), _ => panic!("invalid parity shortcut {target}") };
+            let modifiers: &[u32] = if shift { &[0xffe3, 0xffe1] } else { &[0xffe3] };
+            let mut keys: Vec<Event> = modifiers.iter().map(|&m| Event::Key(m, true)).collect();
+            keys.extend([Event::Key(key, true), Event::Key(key, false)]);
+            keys.extend(modifiers.iter().rev().map(|&m| Event::Key(m, false)));
+            keys.push(Event::Wait(400));
+            perform(&keys);
             continue;
         }
         if kind == "collapse-open" {

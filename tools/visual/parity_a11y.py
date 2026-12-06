@@ -236,6 +236,10 @@ def select_node(nodes, query_kind):
                  and (("checkable" in (n.get("states") or []) and rect_contains_point(n["window_bounds"], point))
                       if point is not None else _named(n, "Open individual panels"))]
         return _node_result(nodes[0]) if len(nodes) == 1 else {"found": False}
+    if query_kind.startswith("dialog:"):
+        title = query_kind.split(":", 1)[1].casefold()
+        node = next((n for n in visible if normalize_role(n.get("role")) in ("dialog", "alert") and (n.get("name") or "").casefold().startswith(title)), None)
+        return _node_result(node) if node else {"found": False}
     if query_kind.startswith("author-id:"):
         author_id = query_kind.split(":", 1)[1]
         matches = [node for node in visible if node.get("id") == author_id]

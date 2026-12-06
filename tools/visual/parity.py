@@ -276,6 +276,9 @@ for spec in (
     journey_state("p3", "document-tab-hover", "previous-document-tab", "hover", setup="open-second:"),
     journey_state("p3", "document-tab-press", "previous-document-tab", "press", setup="open-second:"),
     journey_state("p3", "press-header-tool", "header-zen", "press", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "preferences-dialog", "dialog:Preferences", "view", setup="key:preferences", cleanup="escape", cursor="none"),
+    journey_state("dialogs", "new-drawing-dialog", "dialog:New", "view", setup="key:new-document", cleanup="escape", cursor="none"),
+    journey_state("dialogs", "export-dialog", "dialog:Export", "view", setup="key:export", cleanup="escape", cursor="none"),
     journey_state("p4", "hover-tab", "tab:Layers", "hover", cursor="default"),
     journey_state("p4", "press-tab", "tab:Layers", "press", cursor="default"),
     journey_state("p4", "cursor-panel-edge", "dock-right-edge", "hover", cursor="col-resize"),
@@ -314,7 +317,7 @@ for slug, tab, marker in (
     STATE_SPECS[spec.name] = spec
 
 STATE_GROUPS = {"layers": tuple(DEFAULT_STATES) + ("hovered-layer-row", "pressed-layer-row")}
-for group in ("p3", "p4", "p5", "p6"):
+for group in ("p3", "p4", "p5", "p6", "dialogs"):
     STATE_GROUPS[group] = tuple(spec.name for spec in STATE_SPECS.values() if spec.group == group)
 
 
