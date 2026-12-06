@@ -154,5 +154,6 @@ pub enum HeadlessEvent {
         rotation: ctk_runtime::state::DisplayRotation,
     },
     Platform(ctk_runtime::lifecycle::PlatformEvent),
+    Drop(ctk_runtime::services::DropInput),
     CloseWindow,
 }

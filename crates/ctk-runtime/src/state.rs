@@ -2,6 +2,7 @@ pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshE
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::services::DropInput;
 use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
@@ -1094,6 +1095,10 @@ pub enum ShellUiMsg {
         ime: ImeEvent,
         input_ns: u64,
     },
+    Drop {
+        input: DropInput,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
+    },
     WindowFocus(bool),
     Platform(PlatformEvent),
     Scroll {
@@ -1214,6 +1219,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
                 UiMsg::TransientDismissed { generation, input_ns },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
+            ShellUiMsg::Drop { input, presentation } => UiMsg::Drop { input, presentation },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
             ShellUiMsg::Platform(event) => UiMsg::Platform(event),
             ShellUiMsg::Scroll {
@@ -1292,6 +1298,10 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
     PasteText {
         node: accesskit::NodeId,
         text: String,
+    },
+    Drop {
+        input: DropInput,
+        presentation: Option<Arc<PresentedHitSnapshot>>,
     },
     WindowFocus(bool),
     Platform(PlatformEvent),

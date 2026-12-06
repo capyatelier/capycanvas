@@ -26,6 +26,7 @@ enum ResultKind {
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
     Clip(clipboard::ClipResult),
+    Dropped(Vec<FileHandle>, Option<layer_core::Point>),
 }
 
 pub(super) struct SaveDestination {
@@ -134,13 +135,18 @@ pub(super) struct HostRequests {
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
     next_job: u64,
+    drops: HashMap<RequestId, (Vec<FileHandle>, Option<layer_core::Point>)>,
     opening: usize,
 }
 
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, platform, running: HashMap::new(),
-            progress: HashMap::new(), dialogs: HashSet::new(), next_job: 0, opening: 0 })
+            progress: HashMap::new(), dialogs: HashSet::new(), next_job: 0, drops: HashMap::new(), opening: 0 })
+    }
+
+    pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, files: Vec<FileHandle>, center: Option<layer_core::Point>) {
+        self.drops.insert(RequestId { tab, drawing, request }, (files, center));
     }
 
     pub(super) fn progress(&self, tab: u64) -> Option<Arc<RequestProgress>> {
@@ -251,7 +257,11 @@ impl HostRequests {
                         None => self.choose(id, chooser),
                     }
                 }
-                HostRequestKind::Document { request: request @ DocumentRequest::Open } => self.choose(id, document_chooser(request, session)),
+                HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
+                    Some((files, center)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center) })),
+                    None if matches!(request, DocumentRequest::Open) => self.choose(id, document_chooser(request, session)),
+                    None => continue,
+                },
                 HostRequestKind::Document { request: DocumentRequest::New } => {
                     new.push(id);
                     continue;
@@ -309,6 +319,7 @@ impl HostRequests {
         let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
         let cancelled = job.load(Ordering::Relaxed);
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
+        let placing = matches!(session.document_request(id.request), Ok(DocumentRequest::Place));
         let result = match completion.result {
             ResultKind::Reused(Some(destination), _) if !cancelled => {
                 self.running.insert(id, job.clone());
@@ -334,7 +345,15 @@ impl HostRequests {
                 },
                 None => session.complete_document_request(id.request, Ok(false)),
             },
-            ResultKind::Picked(Ok(FileChoice::Selected(files))) if !cancelled => {
+            ResultKind::Dropped(files, center) if placing && !cancelled => match session.image_placement_context(center, None) {
+                Ok(context) => {
+                    self.running.insert(id, job);
+                    self.import_images(id, files.into_iter().map(clipboard::ImageSource::File).collect(), session, context);
+                    return Ok(None);
+                }
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::Picked(Ok(FileChoice::Selected(files))) | ResultKind::Dropped(files, _) if !cancelled => {
                 let mut rest = files.into_iter();
                 match rest.next() {
                     Some(file) => {
@@ -355,6 +374,7 @@ impl HostRequests {
             },
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
+            ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
         }?;

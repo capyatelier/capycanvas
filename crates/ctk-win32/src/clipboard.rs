@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 
 use ctk_runtime::services::{AppData, DataKinds, DataPayload, FileHandle, ServiceError};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, S_OK};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -45,6 +45,12 @@ fn bytes(data: &IDataObject, format: u16) -> Option<Vec<u8>> {
 pub(crate) fn available(app: Option<&'static str>) -> DataKinds {
     formats(app).into_iter()
         .filter(|(_, format)| format.is_some_and(|format| unsafe { IsClipboardFormatAvailable(u32::from(format)) }.is_ok()))
+        .fold(DataKinds::empty(), |kinds, (kind, _)| kinds | kind)
+}
+
+pub(crate) fn kinds(data: &IDataObject, app: Option<&'static str>) -> DataKinds {
+    formats(app).into_iter()
+        .filter(|(_, format)| format.is_some_and(|format| unsafe { data.QueryGetData(&request(format)) } == S_OK))
         .fold(DataKinds::empty(), |kinds, (kind, _)| kinds | kind)
 }
 

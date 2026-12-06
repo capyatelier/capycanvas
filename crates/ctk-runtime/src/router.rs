@@ -1,4 +1,5 @@
 use crate::state::PopupGesture;
+use crate::services::{DropInput, DropPhase};
 use crate::state::{
     CompMsg, CompSender, GesturePhase, PointerHoverSample, PopupSlot, PopupSurface, RuntimeCore,
     ShellUiMsg, ShellUiSender,
@@ -209,6 +210,7 @@ pub enum RouterInput {
         ime: ImeEvent,
         time_ns: u64,
     },
+    Drop(DropInput),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1062,6 +1064,11 @@ impl InputRouter {
                     ime,
                     input_ns: time_ns,
                 });
+            }
+            RouterInput::Drop(input) => {
+                let presentation = (input.phase == DropPhase::Drop && input.surface.is_none())
+                    .then(|| self.hit_ui_scene(input.position_logical)).flatten();
+                self.ui_tx.send(ShellUiMsg::Drop { input, presentation });
             }
         }
     }

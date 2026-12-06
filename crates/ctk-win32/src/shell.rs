@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
@@ -2021,7 +2021,7 @@ fn spawn_win32_shell_thread(
         .name("ctk-win32-shell".into())
         .spawn(move || {
             let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+            let com_ok = unsafe { OleInitialize(None) }.is_ok();
 
             let init = (|| -> Result<(Rc<RefCell<ShellState>>, ShellReady<Win32EmbeddedSurface>), String> {
                 let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -2181,6 +2181,7 @@ fn spawn_win32_shell_thread(
                     );
                 }
 
+                let _ = unsafe { RegisterDragDrop(hwnd, &IDropTarget::from(drop_target::DropTarget::new(hwnd))) };
                 let ready = ShellReady {
                     embedded,
                     compositor,
@@ -2199,7 +2200,7 @@ fn spawn_win32_shell_thread(
                     if ready_tx.send(Ok(ready)).is_err() {
                         let _ = unsafe { DestroyWindow(hwnd) };
                         if com_ok {
-                            unsafe { CoUninitialize() };
+                            unsafe { OleUninitialize() };
                         }
                         return;
                     }
@@ -2208,7 +2209,7 @@ fn spawn_win32_shell_thread(
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
                     if com_ok {
-                        unsafe { CoUninitialize() };
+                        unsafe { OleUninitialize() };
                     }
                     return;
                 }
@@ -2222,11 +2223,12 @@ fn spawn_win32_shell_thread(
 
             let hwnd = state.borrow().hwnd;
             unsafe {
+                let _ = RevokeDragDrop(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             drop(state);
             if com_ok {
-                unsafe { CoUninitialize() };
+                unsafe { OleUninitialize() };
             }
         })
         .map_err(|e| format!("spawn ctk-win32-shell failed: {e}"))?;
@@ -2237,6 +2239,7 @@ fn spawn_win32_shell_thread(
     Ok((ready, content_bind_tx, Box::new(thread)))
 }
 
+mod drop_target;
 #[cfg(test)]
 mod native_tests;
 

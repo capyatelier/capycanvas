@@ -7,12 +7,13 @@ use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
+use ctk_runtime::services::{DropInput, DropPhase};
 use ctk_runtime::state::{
     ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
 use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, BuiltAppScene, CtkApp,
-    InputOutcome, NotifyOutcome,
+    InputOutcome, NotifyOutcome, OutcomeOp,
 };
 use ctk_scene::{CursorIcon, Rect, SceneTransaction, ShapeKind};
 use layer_canvas_host::frame_clock::FrameClock;
@@ -959,6 +960,15 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dismiss_transient(Some(generation));
                 self.convert_outcome(out, now_ns)
             }
+            AppInput::Drop { input: DropInput { phase: DropPhase::Drop, position_logical, payload: Some(payload), .. }, presentation, .. }
+                if !payload.files.is_empty() => InputOutcome {
+                    ops: vec![OutcomeOp::Action(CapyAction(OwnerMsg::FileDrop {
+                        files: payload.files, position_logical: presentation.is_none().then_some(position_logical),
+                    }))],
+                    consumed: true,
+                    ..InputOutcome::default()
+                },
+            AppInput::Drop { .. } => InputOutcome::default(),
             AppInput::ContentFocus { now_ns } => {
                 let out = self.host.focus_canvas(now_ns);
                 self.convert_outcome(out, now_ns)

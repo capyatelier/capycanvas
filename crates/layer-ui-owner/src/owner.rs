@@ -1883,6 +1883,17 @@ impl OwnerRuntime {
         Ok(())
     }
 
+    fn drop_files(&mut self, files: Vec<ctk_runtime::services::FileHandle>, center: Option<layer_core::Point>) -> Result<UiChange, String> {
+        if self.close_state != WindowCloseState::Open || self.window_close_queued {
+            return Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.localization).to_string());
+        }
+        let drawings = files.iter().map(|file| layer_ui::ImportIntent::is_drawing_path(std::path::Path::new(file.name())));
+        let intent = layer_ui::ImportIntent::for_drop(drawings, false).map_err(|refusal| refusal.message(&self.localization).to_string())?;
+        let (request, change) = self.session.request_file_drop(intent)?;
+        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, files, center);
+        Ok(change)
+    }
+
     fn open_workspace_close_recovery(&mut self) {
         if self.close_state == WindowCloseState::AwaitingWorkspaceRecovery {
             return;
@@ -3155,6 +3166,18 @@ impl OwnerLoopState {
                 } else {
                     let _ = reply.send(Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string()));
                 }
+            }
+            OwnerMsg::FileDrop { files, position_logical } => {
+                let scale = self.rt.scale.factor();
+                let center = position_logical.map(|[x, y]| layer_core::Point { x: x * scale, y: y * scale });
+                match self.rt.drop_files(files, center) {
+                    Ok(change) => {
+                        self.rt.action_seq += 1;
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                    }
+                    Err(error) => self.rt.surface_host_error(error),
+                }
+                *immediate_expedite = true;
             }
             OwnerMsg::OpenedPath(opened) => {
                 let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);

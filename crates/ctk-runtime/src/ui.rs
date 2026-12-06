@@ -2,7 +2,7 @@ use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
-use crate::services::{ClipboardSource, DataKinds, DataPayload, PlatformServices};
+use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
     PopupSlot, SharedState, ShellCmd, TextureKey, UiMsg,
@@ -98,6 +98,11 @@ pub enum AppInput {
     PasteText {
         node: accesskit::NodeId,
         text: String,
+        now_ns: u64,
+    },
+    Drop {
+        input: DropInput,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         now_ns: u64,
     },
     PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64, now_ns: u64 },
@@ -900,6 +905,10 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
             }
             UiMsg::PasteText { node, text } => DispatchedMsg::input(AppInput::PasteText { node, text, now_ns: now }, 0),
+            UiMsg::Drop { input, presentation } => {
+                let (input_ns, scene_seq) = (input.time_ns, presentation.as_ref().map_or(0, |receipt| receipt.scene_seq));
+                DispatchedMsg::pinned_input(AppInput::Drop { input, presentation, now_ns: now }, input_ns, scene_seq)
+            }
             UiMsg::WindowFocus(focused) => {
                 self.a11y.set_focused(focused);
                 DispatchedMsg::input(AppInput::WindowFocus { focused, now_ns: now }, 0)
@@ -1651,7 +1660,7 @@ mod tests {
                     self.ime_enabled = true;
                     ("ime", InputOutcome::default())
                 }
-                AppInput::PasteText { .. } => ("paste", InputOutcome::default()),
+                AppInput::PasteText { .. } | AppInput::Drop { .. } => ("transfer", InputOutcome::default()),
                 AppInput::PopupGesture { .. } => ("popup_gesture", InputOutcome::default()),
                 AppInput::PopupMotion { .. } => {
                     self.popup_content_rev += 1;

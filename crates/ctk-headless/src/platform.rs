@@ -934,6 +934,7 @@ impl ShellBridge {
             HeadlessEvent::PointerLeave => {
                 self.route_input(RouterInput::PointerLeave { time_ns: now });
             }
+            HeadlessEvent::Drop(input) => self.route_input(RouterInput::Drop(input)),
             HeadlessEvent::PopupPointerMove {
                 slot,
                 position_logical,

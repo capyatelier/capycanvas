@@ -1408,6 +1408,43 @@ fn copy_publishes_to_the_platform_clipboard_and_paste_reads_own_and_external_ima
 }
 
 #[test]
+fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
+    use ctk_runtime::services::{DataKinds, DataPayload, DropInput, DropPhase};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("file-drop");
+    let photo = directory.join("Dropped photo.png");
+    std::fs::write(&photo, include_bytes!("../../layer-render-wgpu/src/fixtures/fill-pencil-references.png")).unwrap();
+    let drawing = directory.join("Dropped drawing.capy");
+    std::fs::write(&drawing, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
+    let app = headless.app();
+    let canvas = rect_center(headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32));
+    let drop = |file: &std::path::Path, landed: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
+        headless.inject(HeadlessEvent::Drop(DropInput {
+            phase: DropPhase::Drop, surface: None, position_logical: canvas, kinds: DataKinds::FILES,
+            payload: Some(DataPayload { files: vec![FileHandle::local(file)], ..DataPayload::default() }),
+            time_ns: headless.clock().now_ns(),
+        }));
+        assert!(wait_until(Duration::from_secs(20), || {
+            headless.advance_frame();
+            app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
+                landed(s) && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
+            })
+        }), "the drop of {} lands without an error", file.display());
+    };
+
+    drop(&photo, &|s| s.document.layers.len() == layers + 1);
+    assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len(), layers + 1, "a dropped photo is placed as a layer");
+    drop(&drawing, &|s| s.document.tabs.len() == 2);
+    let snapshot = app.shared.model.snapshot.load_full();
+    let location = snapshot.as_ref().as_ref().unwrap().document.document_file.location.clone();
+    assert_eq!(location.map(|location| location.name), Some("Dropped drawing.capy".to_owned()), "a dropped drawing opens beside the current one");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(

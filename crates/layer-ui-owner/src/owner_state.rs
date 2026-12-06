@@ -136,6 +136,7 @@ pub enum OwnerMsg {
     SwitchWorkspace(String, mpsc::Sender<Result<(), String>>),
     OpenedPath(Box<crate::owner::OpenedPath>),
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
+    FileDrop { files: Vec<ctk_runtime::services::FileHandle>, position_logical: Option<[f32; 2]> },
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,

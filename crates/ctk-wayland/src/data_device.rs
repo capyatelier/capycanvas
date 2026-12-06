@@ -1,15 +1,18 @@
 use std::collections::HashMap;
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::AsFd;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ctk_runtime::services::{AppData, DataKinds, DataPayload, FileHandle, ServiceError};
+use ctk_runtime::linux::monotonic_ns;
+use ctk_runtime::router::RouterInput;
+use ctk_runtime::services::{AppData, DataKinds, DataPayload, DropInput, DropPhase, FileHandle, ServiceError};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
-use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_seat::WlSeat;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
 
 use super::ShellState;
 use crate::services::DataRequest;
@@ -19,8 +22,13 @@ const PNG_TYPE: &str = "image/png";
 const URI_LIST_TYPE: &str = "text/uri-list";
 const TRANSFER_LIMIT: u64 = 512 << 20;
 
+fn drop_kinds() -> DataKinds { DataKinds::FILES | DataKinds::PNG | DataKinds::TEXT }
+
 #[derive(Default)]
-pub(super) struct OfferTypes(Mutex<Vec<String>>);
+pub(super) struct OfferState {
+    types: Mutex<Vec<String>>,
+    action: AtomicU32,
+}
 
 pub(super) struct SourceData(HashMap<String, Arc<[u8]>>);
 
@@ -69,7 +77,20 @@ fn read_payload(pipes: Vec<(DataKinds, PipeReader)>, app: Option<&'static str>) 
 }
 
 fn types(offer: &WlDataOffer) -> Vec<String> {
-    offer.data::<OfferTypes>().map_or_else(Vec::new, |types| types.0.lock().unwrap().clone())
+    offer.data::<OfferState>().map_or_else(Vec::new, |state| state.types.lock().unwrap().clone())
+}
+
+struct Drag {
+    offer: WlDataOffer,
+    kinds: DataKinds,
+    position: [f32; 2],
+    accepted: bool,
+}
+
+impl Drag {
+    fn input(&self, phase: DropPhase, payload: Option<DataPayload>) -> DropInput {
+        DropInput { phase, surface: None, position_logical: self.position, kinds: self.kinds, payload, time_ns: monotonic_ns() }
+    }
 }
 
 pub(super) struct DataDevice {
@@ -77,13 +98,45 @@ pub(super) struct DataDevice {
     device: WlDataDevice,
     selection: Option<WlDataOffer>,
     source: Option<WlDataSource>,
+    drag: Option<Drag>,
     app: Option<&'static str>,
 }
 
 impl DataDevice {
     pub(super) fn new(manager: WlDataDeviceManager, seat: &WlSeat, qh: &QueueHandle<ShellState>) -> Self {
         let device = manager.get_data_device(seat, qh, ());
-        Self { manager, device, selection: None, source: None, app: None }
+        Self { manager, device, selection: None, source: None, drag: None, app: None }
+    }
+
+    fn enter(&mut self, serial: u32, main: bool, position: [f32; 2], offer: WlDataOffer) -> Option<DropInput> {
+        if let Some(previous) = self.drag.take() { previous.offer.destroy(); }
+        let types = types(&offer);
+        let accepted = offered(&types, drop_kinds(), None).into_iter().next().filter(|_| main).map(|(_, media_type)| media_type);
+        offer.accept(serial, accepted.clone());
+        if !main {
+            offer.destroy();
+            return None;
+        }
+        if accepted.is_some() && offer.version() >= 3 { offer.set_actions(DndAction::Copy, DndAction::Copy); }
+        let drag = Drag { offer, kinds: offered_kinds(&types, None).intersection(drop_kinds()), position, accepted: accepted.is_some() };
+        let input = drag.input(DropPhase::Enter, None);
+        self.drag = Some(drag);
+        Some(input)
+    }
+
+    fn drop(&mut self, services: Arc<crate::services::WaylandServices>, conn: &Connection) -> Option<DropInput> {
+        let drag = self.drag.take()?;
+        let pipes = drag.accepted.then(|| self.receive(&drag.offer, drop_kinds()).ok()).flatten();
+        let Some(pipes) = pipes else {
+            drag.offer.destroy();
+            return Some(drag.input(DropPhase::Leave, None));
+        };
+        let _ = conn.flush();
+        let _ = std::thread::Builder::new().name("ctk-drop-read".into()).spawn(move || {
+            let input = drag.input(DropPhase::Drop, read_payload(pipes, None).ok().flatten());
+            services.dropped(drag.offer, input);
+        });
+        None
     }
 
     fn receive(&self, offer: &WlDataOffer, accept: DataKinds) -> std::io::Result<Vec<(DataKinds, PipeReader)>> {
@@ -107,6 +160,13 @@ impl DataDevice {
 impl ShellState {
     pub(super) fn serve_data(&mut self, request: DataRequest, conn: &Connection) {
         match request {
+            DataRequest::Dropped { offer, input } => {
+                if offer.version() >= 3 && offer.data::<OfferState>().is_some_and(|state| state.action.load(Ordering::Acquire) != 0) {
+                    offer.finish();
+                }
+                offer.destroy();
+                self.route_input(RouterInput::Drop(input), conn);
+            }
             DataRequest::Read { accept, done } => {
                 let Some(data) = self.data.as_ref() else { return done(Err(ServiceError::Unsupported)) };
                 let Some(offer) = data.selection.as_ref() else { return done(Ok(None)) };
@@ -136,23 +196,45 @@ impl ShellState {
 }
 
 impl Dispatch<WlDataDevice, ()> for ShellState {
-    fn event(state: &mut Self, _: &WlDataDevice, event: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, _: &WlDataDevice, event: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
+        let main_surface = state.surface.clone();
+        let services = state.services.clone();
         let Some(data) = state.data.as_mut() else { return };
-        if let wl_data_device::Event::Selection { id } = event {
-            if let Some(previous) = std::mem::replace(&mut data.selection, id) { previous.destroy(); }
-            let kinds = data.selection.as_ref().map_or(DataKinds::empty(), |offer| offered_kinds(&types(offer), data.app));
-            state.services.selection_changed(kinds);
-        }
+        let routed = match event {
+            wl_data_device::Event::Selection { id } => {
+                if let Some(previous) = std::mem::replace(&mut data.selection, id) { previous.destroy(); }
+                let kinds = data.selection.as_ref().map_or(DataKinds::empty(), |offer| offered_kinds(&types(offer), data.app));
+                services.selection_changed(kinds);
+                None
+            }
+            wl_data_device::Event::Enter { serial, surface, x, y, id: Some(offer) } =>
+                data.enter(serial, surface == main_surface, [x as f32, y as f32], offer),
+            wl_data_device::Event::Motion { x, y, .. } => data.drag.as_mut().map(|drag| {
+                drag.position = [x as f32, y as f32];
+                drag.input(DropPhase::Move, None)
+            }),
+            wl_data_device::Event::Leave => data.drag.take().map(|drag| {
+                drag.offer.destroy();
+                drag.input(DropPhase::Leave, None)
+            }),
+            wl_data_device::Event::Drop => data.drop(services, conn),
+            _ => None,
+        };
+        if let Some(input) = routed { state.route_input(RouterInput::Drop(input), conn); }
     }
 
     wayland_client::event_created_child!(ShellState, WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferTypes::default()),
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferState::default()),
     ]);
 }
 
-impl Dispatch<WlDataOffer, OfferTypes> for ShellState {
-    fn event(_: &mut Self, _: &WlDataOffer, event: wl_data_offer::Event, types: &OfferTypes, _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_data_offer::Event::Offer { mime_type } = event { types.0.lock().unwrap().push(mime_type); }
+impl Dispatch<WlDataOffer, OfferState> for ShellState {
+    fn event(_: &mut Self, _: &WlDataOffer, event: wl_data_offer::Event, offer: &OfferState, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => offer.types.lock().unwrap().push(mime_type),
+            wl_data_offer::Event::Action { dnd_action: WEnum::Value(action) } => offer.action.store(action.bits(), Ordering::Release),
+            _ => {}
+        }
     }
 }
 

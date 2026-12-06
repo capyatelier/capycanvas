@@ -117,13 +117,19 @@ impl HostRequests {
             }
             ClipResult::Imported(images, context) => {
                 let images = images?;
-                if mode == PasteMode::NewImage {
-                    let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
-                    self.load(OpenOrigin::Request(OpenBatch::single(id)),
-                        move |_| layer_ui::clipboard_document(images, policy, &localization).map(|document| (document, None, None)));
-                    return Ok(None);
+                match session.document_request(id.request)? {
+                    DocumentRequest::Paste { mode: PasteMode::NewImage } => {
+                        let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
+                        self.load(OpenOrigin::Request(OpenBatch::single(id)),
+                            move |_| layer_ui::clipboard_document(images, policy, &localization).map(|document| (document, None, None)));
+                        return Ok(None);
+                    }
+                    DocumentRequest::Paste { .. } => session.paste_layer_sources(images, mode, &context)?,
+                    _ => {
+                        session.validate_image_placement(&context)?;
+                        session.place_layer_sources(images, context.center, context.destination)?;
+                    }
                 }
-                session.paste_layer_sources(images, mode, &context)?;
                 Ok(Some(true))
             }
         }
