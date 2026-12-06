@@ -28,11 +28,14 @@ pub struct FormPart<I> { pub item: I, pub target: FormTarget }
 
 pub struct FormOption<'a> { pub label: &'a str, pub icon: Option<&'static str>, pub selected: bool }
 
+pub struct FormAction<'a> { pub label: &'a str, pub icon: &'static str, pub text: bool, pub enabled: bool }
+
 pub enum FormControl<'a, I> {
     Switch(bool),
     Options(Vec<FormOption<'a>>),
     Menu(&'a str),
     Action(&'a str),
+    Actions(Vec<FormAction<'a>>),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
     Value(&'a str),
@@ -279,12 +282,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let span = match &row.control {
             FormControl::Switch(_) if m.panel => theme.metrics.prop_toggle_width,
             FormControl::Switch(_) => m.f.switch_size[0],
-            FormControl::Options(options) => options.iter().map(|o| text(o.label) + m.pad * 2.0).sum::<f32>().max(m.control * options.len() as f32),
+            FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
+                .max(m.control * options.len() as f32),
             FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::ChoiceField, ctx.tone,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::Action(label) => theme.button_natural_width(CapyButton::Raised, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
-            FormControl::Field { .. } if row.label.is_empty() => f32::MAX,
+            FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
+            FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.control } + m.gap).sum::<f32>() - m.gap,
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
             FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
@@ -781,6 +786,16 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 Button::new(if m.panel { CapyButton::Standard } else { CapyButton::Raised }, control).label(label).state(state).paint(ctx, theme);
+            }
+            FormControl::Actions(actions) => {
+                let width = (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32;
+                for (index, action) in actions.iter().enumerate() {
+                    let cell = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
+                    let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && action.enabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Button, "", action.label, Some(r)));
+                    let button = Button::new(CapyButton::Standard, cell).icon(action.icon).state(state);
+                    if action.text { button.label(action.label) } else { button }.paint(ctx, theme);
+                }
             }
             FormControl::Field { field, placeholder, unit, steps } => {
                 let step = if *steps { m.f.field_height + m.gap } else { 0.0 };

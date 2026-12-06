@@ -31,6 +31,34 @@ pub struct CurveEditor<'a> {
     pub view: &'a CurveEditorView,
     pub white: Option<f32>,
     pub disabled: bool,
+    pub directions: Option<CurveDirections>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CurveDirections {
+    pub input: Option<[f32; 2]>,
+    pub adjusted: Option<[f32; 2]>,
+}
+
+impl CurveDirections {
+    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+        let c = &theme.palette;
+        let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let radius = rect.width.min(rect.height) * 0.5 - 5.0;
+        ctx.declare(circle_rect(center[0], center[1], radius)).shape(ShapeKind::Circle).radius(radius)
+            .stroke(c.text.with_alpha(0.18), 1.0, 0.0, StrokeAlign::Center).finish();
+        for (vector, color, width) in [(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.accent, 2.5)] {
+            let Some([x, y]) = vector else { continue };
+            let tip = [center[0] + x * radius, center[1] + y * radius];
+            ctx.polyline(vec![PolylineVertex::new(center, width, color.0), PolylineVertex::new(tip, width, color.0)], false);
+            let length = (x * radius).hypot(y * radius);
+            if length > 3.0 {
+                let (ux, uy) = (x * radius / length, y * radius / length);
+                let head = |side: f32| PolylineVertex::new([tip[0] - ux * 6.0 - uy * 3.0 * side, tip[1] - uy * 6.0 + ux * 3.0 * side], width, color.0);
+                ctx.polyline(vec![head(1.0), PolylineVertex::new(tip, width, color.0), head(-1.0)], false);
+            }
+        }
+    }
 }
 
 impl CurveEditor<'_> {
@@ -105,6 +133,7 @@ impl CurveEditor<'_> {
             let pos = to_xy(marker);
             ctx.declare(circle_rect(pos[0], pos[1], 5.0)).shape(ShapeKind::Circle).radius(5.0).stroke(c.text.with_alpha(0.8), 1.5, 0.0, StrokeAlign::Center).finish();
         }
+        if let Some(directions) = self.directions { directions.paint(ctx, theme, inner); }
         let handle_stroke = if self.disabled { c.secondary_text.with_alpha(0.5) } else { c.text };
         for (idx, &p) in view.points.iter().enumerate() {
             let pos = to_xy(p);

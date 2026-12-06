@@ -12477,3 +12477,64 @@ fn color_editor_copies_steps_scrubs_and_flags_the_refused_field() {
     let node = tree.nodes.iter().find(|(id, _)| *id == green).map(|(_, node)| node).unwrap();
     assert_eq!(node.invalid(), Some(accesskit::Invalid::True));
 }
+
+#[test]
+fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_applies_and_tilt_flips_axes() {
+    use crate::calibration::CalibrationItem as C;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{CurveEditorAction, CurveEditorTarget, PressureCalibrationAction, TiltCalibrationAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Calibration(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    let before = session.state().settings.pressure_curve.clone();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    open_calibration(&mut host, &mut session, &mut snap, CommandId::PenPressure, 1_000_000);
+
+    let lighter = click_actions(&mut host, node(C::Sensitivity, T::Option(1)), 2_000_000);
+    assert!(lighter.contains(&UiAction::PressureCalibration { action: PressureCalibrationAction::Sensitivity { lighter: true } }), "{lighter:?}");
+    for action in lighter { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
+
+    let tree = host.build_accessibility_tree();
+    let plot = tree.nodes.iter().find(|(n, _)| *n == node(C::Curve, T::Surface)).and_then(|(_, n)| n.bounds()).expect("the curve is mounted");
+    let at = [((plot.x0 + plot.x1) * 0.5) as f32, ((plot.y0 + plot.y1) * 0.5) as f32];
+    let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 4_000_000).into_ui_actions().collect();
+    drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 4_100_000).into_ui_actions());
+    drag.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 4_200_000).into_ui_actions());
+    assert!(drag.iter().any(|a| matches!(a, UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action: CurveEditorAction::Contact { .. } })), "{drag:?}");
+    for action in drag { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
+
+    click_dialog(&mut host, &mut session, node(C::Apply, T::Activate), &mut snap, 6_000_000);
+    assert!(session.state().pressure_calibration.is_none());
+    assert_ne!(session.state().settings.pressure_curve, before, "Apply saves the edited curve");
+
+    open_calibration(&mut host, &mut session, &mut snap, CommandId::PenTilt, 7_000_000);
+    let flipped = click_actions(&mut host, node(C::Axes, T::Option(0)), 8_000_000);
+    assert!(flipped.iter().any(|a| matches!(a, UiAction::TiltCalibration { action: TiltCalibrationAction::Axes { axes } } if axes.reverse_horizontal)), "{flipped:?}");
+    let escaped: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000).into_ui_actions().collect();
+    assert!(escaped.iter().any(|a| matches!(a, UiAction::TiltCalibration { action: TiltCalibrationAction::Panel { action: PressureCalibrationAction::Cancel } })), "{escaped:?}");
+}
+
+fn open_calibration(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, command: CommandId, t: u64) {
+    session.dispatch(UiAction::Invoke { command }).unwrap();
+    *snap = snap_from(session, Some(snap), t);
+    host.update_snapshot(snap.clone(), t);
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+    let measured: Vec<_> = built.actions.into_iter().filter(|a| matches!(a,
+        UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Measure { .. } }
+        | UiAction::TiltCalibration { action: layer_ui::TiltCalibrationAction::Panel { action: layer_ui::PressureCalibrationAction::Measure { .. } } })).collect();
+    assert!(!measured.is_empty(), "the mounted panel reports its extent");
+    for action in measured { session.dispatch(action).unwrap(); }
+    publish_dialog(host, session, crate::UiEventOutcome::default(), snap, t + 1);
+}
+
+fn click_actions(host: &mut WorkspaceHost, node: accesskit::NodeId, t: u64) -> Vec<UiAction> {
+    let at = node_center(host, node);
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], t + 1).into_ui_actions());
+    actions
+}

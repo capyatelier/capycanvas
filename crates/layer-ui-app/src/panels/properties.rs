@@ -192,7 +192,7 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Curve => {
                         let plot_r = rects.primary;
                         if let Some(view) = control.curve_editor() {
-                            CurveEditor { view: &view, white: props.curve_white, disabled: !row_enabled }.paint(&mut ctx.paint, ctx.theme, plot_r);
+                            CurveEditor { view: &view, white: props.curve_white, disabled: !row_enabled, directions: None }.paint(&mut ctx.paint, ctx.theme, plot_r);
                         }
                         ctx.record(ElementKind::CustomDrawing, plot_r, None);
                         if row_enabled {

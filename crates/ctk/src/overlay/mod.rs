@@ -14,7 +14,7 @@ use crate::paint::PaintCtx;
 use crate::retained::SubtreeBuilder;
 
 pub use dialog::{
-    AlertContent, AlertWidths, DialogAlign, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogKey,
+    AlertContent, AlertWidths, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogKey,
     DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };

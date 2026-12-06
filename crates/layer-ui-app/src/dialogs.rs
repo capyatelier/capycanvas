@@ -47,6 +47,7 @@ pub enum DialogItem {
     Brush(crate::brush_settings::BrushItem),
     PaletteName,
     PaperChoices, PaperAction(usize), PaperImport, PaperName,
+    Calibration(crate::calibration::CalibrationItem),
 }
 
 mod shortcuts;

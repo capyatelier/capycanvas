@@ -4,7 +4,7 @@ use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
-use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
+use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, DialogScroll,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart, FormStyle};
 use crate::components::progress::Progress;
@@ -280,6 +280,7 @@ pub struct PageDialog<'a, I, K> {
 }
 
 pub struct FloatingPanel<'a, I, K> {
+    pub dialog: NodeId,
     pub bounds: Rect,
     pub narrow: bool,
     pub modal: bool,
@@ -299,6 +300,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub pad: Option<FloatingPad>,
     pub motion: DialogMotion,
     pub page: DialogPage,
+    pub footer: Vec<PageButton<'a, I>>,
 }
 
 pub struct FloatingPad {
@@ -325,6 +327,20 @@ impl<I, K> FloatingPanel<'_, I, K> {
 
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
         [width.max(FLOATING_PANEL_MIN_WIDTH), Self::header_height(theme) + theme.metrics.spacing.lg * 2.0]
+    }
+
+    fn slots(&self, theme: &CapyTheme) -> [f32; 2] {
+        let m = &theme.metrics;
+        let pad = self.pad.as_ref().map_or(0.0, |_| m.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
+        [Self::header_height(theme) + pad, if self.footer.is_empty() { 0.0 } else { m.control_height }]
+    }
+
+    pub fn natural_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 where I: Copy + Eq + Hash {
+        let [header, footer] = self.slots(theme);
+        let mut frame = Self::frame(theme, Rect::new(0.0, 0.0, self.bounds.width, f32::MAX));
+        frame.align = DialogAlign::Top;
+        let width = frame.layout([header, 0.0, footer]).body.width;
+        frame.layout([header, self.form.height(ctx, theme, width, FormStyle::Panel), footer]).card.height
     }
 }
 
@@ -626,8 +642,12 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let m = &theme.metrics;
     let (caption, heading) = (m.typography.caption, m.typography.header);
     let header_height = FloatingPanel::<I, K>::header_height(theme);
-    let pad_height = panel.pad.as_ref().map_or(0.0, |_| m.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
-    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_height + pad_height, panel.bounds.height, 0.0]);
+    let [header_slot, footer_height] = panel.slots(theme);
+    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);
+    let footer: Vec<_> = panel.footer.iter().map(|button| {
+        let part = OverlayPart::Form(button.item);
+        DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
+    }).collect();
     let pad = panel.pad.as_ref().map(|pad| (pad, FloatingPanel::<I, K>::pad_rect(theme, panel.bounds)));
     let tools: Vec<_> = panel.tools.iter().map(|tool| {
         let part = OverlayPart::Form(tool.item);
@@ -639,7 +659,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
         (part.node().expect("form parts have nodes"), controls.hit(part))
     });
     let name = panel.name.map(|(part, field)| (field, OverlayPart::<A, I>::Form(part).node().expect("form parts have nodes"), controls.hit(OverlayPart::Form(part))));
-    let dialog = a11y::FLOATING_PANEL_NODE_ID;
+    let dialog = panel.dialog;
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
@@ -703,7 +723,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
             }
         }
         DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, theme, style),
-        DialogSlot::Footer => {}
+        DialogSlot::Footer => DialogFooter { responses: &footer, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     });
     out.set_base_rect(panel.bounds, false);
     controls.parts

@@ -78,6 +78,7 @@ pub(crate) enum ComponentKey {
     Bubble(u32),
     Canvas,
     BrushSettings,
+    Calibration,
     Popups,
     Panel(PanelSlot, Panel),
 }

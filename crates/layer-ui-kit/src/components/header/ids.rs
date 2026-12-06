@@ -39,6 +39,7 @@ pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
 pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
 pub const TOOLBAR_PROMPT_DIALOG_NODE_ID: NodeId = NodeId(80_103);
 pub const FLOATING_PANEL_NODE_ID: NodeId = NodeId(80_500);
+pub const CALIBRATION_PANEL_NODE_ID: NodeId = NodeId(80_501);
 
 pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
 pub fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }

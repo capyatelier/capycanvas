@@ -270,6 +270,29 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
     }
 }
 
+pub struct DialogFooter<'a, B, O> {
+    pub responses: &'a [DialogResponse<'a, B>],
+    pub gap: f32,
+    pub dialog: NodeId,
+    pub owner: O,
+}
+
+impl<B: Copy, O: Copy + Eq + Hash> DialogFooter<'_, B, O> {
+    pub fn paint<Th: ButtonCatalog<Class = B>>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect) {
+        let height = style.response_height.min(rect.height);
+        let mut right = rect.max_x();
+        for response in self.responses.iter().rev() {
+            let text = theme.button_style(response.class, ctx.tone, Interaction::NONE);
+            let width = ctx.measure_text(response.label, text.text, None).width.ceil() + text.pad_x * 2.0;
+            let button = Rect::new(right - width, rect.y + (rect.height - height) * 0.5, width, height);
+            right = button.x - self.gap;
+            let state = MountedButton { hit: response.hit, node: response.node, enabled: response.enabled }
+                .bind(ctx, self.owner, button, ButtonParent::Node(self.dialog), || action_button(response.label, button));
+            Button::new(response.class, button).label(response.label).state(state.with(Interaction::DISABLED, !response.enabled)).paint(ctx, theme);
+        }
+    }
+}
+
 pub struct DialogHeaderButton<'a, B> {
     pub label: &'a str,
     pub icon: Option<&'static str>,
