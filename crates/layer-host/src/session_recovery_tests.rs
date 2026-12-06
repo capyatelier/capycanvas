@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_stores::StoreWork;
 use layer_core::package::session_store::{CompactionActivity, NativeStoreOpener, SessionImportError, import_session_directories};
-use layer_ui::{Platform, UiSession};
+use layer_ui::{Platform, UiSession, session_recovery::{SessionCapture, SessionStamp}};
 use std::{cell::RefCell, collections::VecDeque, sync::{Mutex, mpsc}};
 
 const LAYOUTS: [SessionLayout; 4] = [SessionLayout::GTK, SessionLayout::WINDOWS, SessionLayout::APPLE, SessionLayout::ANDROID];

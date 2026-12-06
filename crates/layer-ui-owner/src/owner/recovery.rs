@@ -2,14 +2,15 @@ use super::{OwnerRuntime, OwnerSender, WindowCloseState};
 use crate::capy_app::CapyUiEvent;
 use crate::owner_state::OwnerMsg;
 use ctk_runtime::state::{Delivery, UiMsg};
-use layer_host::session_recovery::{Capture, NativeSessionStorage, Notice, RecoveryWindow, Restored, SessionLayout};
+use layer_host::recovery::{Capture, Notice, RecoverySession, Restored, SessionLayout};
 use layer_host::session_stores::SessionStores;
 use layer_ui::session_recovery::{RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionDrawing};
 use layer_ui::{DestinationFingerprint, UiSession};
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use ctk_runtime::platform::JobLane;
+use std::sync::{Arc, Mutex};
 
 enum Job {
     Next(Vec<String>),
@@ -34,7 +35,9 @@ pub struct RecoveryReply(pub(crate) Done);
 enum Prompt { Drawing(String), SetAside(PathBuf) }
 
 pub(super) struct OwnerRecovery {
-    jobs: mpsc::Sender<Job>,
+    lane: JobLane,
+    window: Arc<Mutex<Option<Box<dyn RecoverySession>>>>,
+    owner: OwnerSender,
     stores: Option<SessionStores>,
     busy: bool,
     restoring: bool,
@@ -48,9 +51,9 @@ pub(super) struct OwnerRecovery {
     last_error: Option<String>,
 }
 
-fn work(window: &mut RecoveryWindow<NativeSessionStorage>, owner: &OwnerSender, job: Job) {
+fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
     let send = |done| owner.send(OwnerMsg::Recovery(RecoveryReply(done)));
-    let step = |window: &mut RecoveryWindow<NativeSessionStorage>, live: &[String], error: Option<String>| {
+    let step = |window: &mut dyn RecoverySession, live: &[String], error: Option<String>| {
         let step = window.next(&live.iter().map(String::as_str).collect::<Vec<_>>());
         Done::Step(step, error.into_iter().chain(window.take_warnings()).collect())
     };
@@ -82,32 +85,35 @@ fn work(window: &mut RecoveryWindow<NativeSessionStorage>, owner: &OwnerSender, 
 }
 
 impl OwnerRecovery {
-    pub(super) fn spawn(sessions: PathBuf, layout: SessionLayout, owner: OwnerSender) -> Result<Self, String> {
-        let (jobs, receive) = mpsc::channel::<Job>();
-        std::thread::Builder::new().name("capy-recovery".into()).stack_size(8 * 1024 * 1024).spawn(move || {
-            let opened = NativeSessionStorage::open(&sessions, layout).map_err(|error| (error, Vec::new(), Vec::new()))
-                .and_then(|storage| RecoveryWindow::open(storage, None).map_err(|failure| (failure.error, failure.opening.set_aside, failure.opening.unreadable)));
-            let mut window = match opened {
+    pub(super) fn spawn(lane: JobLane, sessions: PathBuf, layout: SessionLayout, owner: OwnerSender) -> Result<Self, String> {
+        let window: Arc<Mutex<Option<Box<dyn RecoverySession>>>> = Arc::default();
+        let (opened, sender) = (window.clone(), owner.clone());
+        let started = lane.run(move || {
+            let Some(opening) = layer_host::recovery::open(&sessions, layout) else { return };
+            let done = match opening {
                 Ok((window, opening)) => {
-                    owner.send(OwnerMsg::Recovery(RecoveryReply(Done::Opened(Ok(window.stores().clone()), opening.set_aside, opening.unreadable))));
-                    window
+                    let stores = window.stores().clone();
+                    *opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window);
+                    Done::Opened(Ok(stores), opening.set_aside, opening.unreadable)
                 }
-                Err((error, set_aside, unreadable)) => {
-                    owner.send(OwnerMsg::Recovery(RecoveryReply(Done::Opened(Err(error), set_aside, unreadable))));
-                    return;
-                }
+                Err(failure) => Done::Opened(Err(failure.error), failure.opening.set_aside, failure.opening.unreadable),
             };
-            for job in receive { work(&mut window, &owner, job); }
-        }).map_err(|error| error.to_string())?;
+            sender.send(OwnerMsg::Recovery(RecoveryReply(done)));
+        });
+        if !started { return Err("Session recovery could not start".into()); }
         Ok(Self {
-            jobs, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(), closed: BTreeSet::new(),
-            next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
+            lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
+            closed: BTreeSet::new(), next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
         })
     }
 
     fn send(&mut self, job: Job) {
         self.busy = true;
-        if self.jobs.send(job).is_err() { self.busy = false; self.stores = None; }
+        let (window, owner) = (self.window.clone(), self.owner.clone());
+        let queued = self.lane.run(move || {
+            if let Some(window) = window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() { work(window.as_mut(), &owner, job); }
+        });
+        if !queued { self.busy = false; self.stores = None; }
     }
 
     pub(super) fn checkpoint_due(&self) -> Option<web_time::Instant> {
@@ -125,7 +131,11 @@ impl OwnerRuntime {
     pub(super) fn start_recovery(&mut self, owner: OwnerSender) {
         let sessions = self.services.storage_roots().ok().flatten().map(|roots| roots.sessions());
         let Some((sessions, layout)) = sessions.zip(SessionLayout::released(self.services.platform())) else { return };
-        match OwnerRecovery::spawn(sessions, layout, owner) {
+        let lane = match self.loop_host.job_lane("capy-recovery") {
+            Ok(lane) => lane,
+            Err(error) => return eprintln!("capy-owner recovery unavailable: {error}"),
+        };
+        match OwnerRecovery::spawn(lane, sessions, layout, owner) {
             Ok(recovery) => self.recovery = Some(recovery),
             Err(error) => eprintln!("capy-owner recovery unavailable: {error}"),
         }

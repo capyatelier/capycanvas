@@ -1,48 +1,20 @@
-use crate::session_stores::{CapturePreparation, SessionStores, StoreResult, WindowLease};
+use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, RecoverySession, Restored, SessionLayout};
+use crate::session_stores::{SessionStores, StoreResult, WindowLease};
 use layer_core::{ProjectLimits, authored::PortableId};
 use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory, holds_checkpoint,
     import_session_directories_waiting, restore_error, set_restore_error, sync_directory};
-use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionManifest,
-    SessionReadError, SessionRecovery, SessionRestore, SessionStamp};
+use layer_ui::session_recovery::{ClaimedManifest, MAX_SESSION_DRAWINGS, MAX_SESSION_DRAWING_ID, RecoveryStep, RestoreChoice, RestoreTicket, SessionDrawing, SessionManifest,
+    SessionReadError, SessionRecovery};
 use std::{collections::{BTreeMap, BTreeSet}, ffi::OsStr, path::{Component, Path, PathBuf}, sync::{Arc, atomic::AtomicBool}, time::{Duration, UNIX_EPOCH}};
 
 const SET_ASIDE: &str = "preserved-";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SessionLayout { pub manifest: &'static str, pub lock: &'static str, pub per_window: bool }
-
-impl SessionLayout {
-    pub const GTK: Self = Self { manifest: ".json", lock: ".lock", per_window: false };
-    pub const WINDOWS: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
-    pub const APPLE: Self = Self { manifest: "window.json", lock: ".lock", per_window: true };
-    pub const ANDROID: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
-
-    pub fn released(platform: layer_ui::Platform) -> Option<Self> {
-        match platform {
-            layer_ui::Platform::Gtk => Some(Self::GTK),
-            layer_ui::Platform::Windows => Some(Self::WINDOWS),
-            layer_ui::Platform::Mac | layer_ui::Platform::Ios => Some(Self::APPLE),
-            layer_ui::Platform::Android => Some(Self::ANDROID),
-            layer_ui::Platform::Web => None,
-        }
-    }
-
-    pub fn manifest_path(self, packed: &Path, key: &str) -> PathBuf {
-        if self.per_window { packed.join(key).join(self.manifest) } else { packed.join(format!("{key}{}", self.manifest)) }
-    }
-    pub fn lock_path(self, packed: &Path, key: &str) -> PathBuf {
-        if self.per_window { packed.join(key).join(self.lock) } else { packed.join(format!("{key}{}", self.lock)) }
-    }
-    pub fn stores_path(self, packed: &Path, key: &str) -> PathBuf {
-        if self.per_window { packed.join(key) } else { packed.to_path_buf() }
-    }
-    fn window_key(self, entry: &std::fs::DirEntry) -> Option<String> {
-        let name = entry.file_name().into_string().ok().filter(|name| !name.starts_with(SET_ASIDE))?;
-        if !self.per_window { return name.strip_suffix(self.manifest).filter(|key| !key.is_empty()).map(str::to_owned); }
-        let listed = entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && std::fs::symlink_metadata(entry.path().join(self.manifest)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |_| true);
-        listed.then_some(name)
-    }
+fn window_key(layout: SessionLayout, entry: &std::fs::DirEntry) -> Option<String> {
+    let name = entry.file_name().into_string().ok().filter(|name| !name.starts_with(SET_ASIDE))?;
+    if !layout.per_window { return name.strip_suffix(layout.manifest).filter(|key| !key.is_empty()).map(str::to_owned); }
+    let listed = entry.file_type().is_ok_and(|kind| kind.is_dir())
+        && std::fs::symlink_metadata(entry.path().join(layout.manifest)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |_| true);
+    listed.then_some(name)
 }
 
 fn listed_file(path: &Path) -> Result<bool, String> {
@@ -61,9 +33,6 @@ fn check_window_name(key: &str) -> Result<(), String> {
         _ => Err(format!("{key:?} is not a saved window name")),
     }
 }
-
-#[derive(Debug)]
-pub struct Notice { pub path: PathBuf, pub error: String }
 
 pub trait SessionStorage {
     type Lease;
@@ -354,7 +323,7 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         let NativeRoot { packed, layout, .. } = &*self.root;
         let mut windows = Vec::new();
         for entry in std::fs::read_dir(packed).map_err(|e| e.to_string())? {
-            let Some(key) = layout.window_key(&entry.map_err(|e| e.to_string())?) else { continue };
+            let Some(key) = window_key(*layout, &entry.map_err(|e| e.to_string())?) else { continue };
             let modified = std::fs::metadata(layout.manifest_path(packed, &key)).and_then(|metadata| metadata.modified()).unwrap_or(UNIX_EPOCH);
             windows.push((std::cmp::Reverse(modified), key));
         }
@@ -449,16 +418,6 @@ impl<O: Send + Sync + 'static> SessionStorage for NativeSessionStorage<O> {
         set_restore_error(&self.store(lease, drawing)?, cause)
     }
 }
-
-#[derive(Debug)]
-pub struct Opening { pub set_aside: Vec<Notice>, pub unreadable: Vec<Notice>, pub others: usize }
-
-#[derive(Debug)]
-pub struct OpenFailure { pub error: String, pub opening: Opening }
-
-pub struct Restored { pub drawing: SessionDrawing, pub restore: Box<SessionRestore>, pub recovered: bool }
-
-pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp, pub prepare: Option<CapturePreparation> }
 
 pub struct RecoveryWindow<S: SessionStorage> {
     storage: S,
@@ -672,6 +631,26 @@ impl<S: SessionStorage> RecoveryWindow<S> {
         }
         Ok(())
     }
+}
+
+impl<S: SessionStorage + Send> RecoverySession for RecoveryWindow<S> where S::Lease: Send {
+    fn stores(&self) -> &SessionStores { RecoveryWindow::stores(self) }
+    fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
+    fn begin(&mut self, key: &str) -> Result<RestoreTicket, String> { RecoveryWindow::begin(self, key) }
+    fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> { RecoveryWindow::restore(self, ticket) }
+    fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, String>) -> Result<(), String> { RecoveryWindow::end(self, ticket, result) }
+    fn choose(&mut self, key: &str, choice: RestoreChoice) -> Result<(), String> { RecoveryWindow::choose(self, key, choice) }
+    fn checkpoint(&mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Result<(), String> {
+        RecoveryWindow::checkpoint(self, live, active, clean_exit, captures)
+    }
+    fn close(&mut self, key: &str) -> Result<(), String> { RecoveryWindow::close(self, key) }
+    fn discard_set_aside(&self, list: &Path) -> Result<(), String> { RecoveryWindow::discard_set_aside(self, list) }
+    fn take_warnings(&mut self) -> Vec<String> { RecoveryWindow::take_warnings(self) }
+}
+
+pub(crate) fn open_native(sessions: &Path, layout: SessionLayout) -> Opened {
+    let storage = NativeSessionStorage::open(sessions, layout).map_err(|error| OpenFailure { error, opening: Opening::default() })?;
+    RecoveryWindow::open(storage, None).map(|(window, opening)| (Box::new(window) as Box<dyn RecoverySession>, opening))
 }
 
 impl<S: SessionStorage> Drop for RecoveryWindow<S> {
