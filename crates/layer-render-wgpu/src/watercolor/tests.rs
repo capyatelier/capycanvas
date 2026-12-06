@@ -5603,6 +5603,58 @@ fn overlapping_dry_dabs_use_the_wetness_left_by_the_previous_contact() {
 }
 
 #[test]
+fn round_wash_hair_and_ridge_match_across_input_packets() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut contact = crate::tests::test_dab([240., 256.], [0.2, 0.3, 0.8, 1.], brush.flow);
+    contact.radii = [brush.diameter * 0.5; 2];
+    contact.hardness = brush.hardness;
+    contact.contact = [1., 0., 0., 0.];
+    contact.previous_contact = [1. / 240., 1., 0., 0.];
+    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let dabs = std::array::from_fn::<_, 4, _>(|i| {
+        let mut dab = contact;
+        dab.center.x += 6. * i as f32;
+        dab.motion = [6., 0.];
+        record.advance(&dab, &style).unwrap().0
+    });
+    let run = |packet_size, hair| {
+        let mut layer = h.layer_in(&tiles, [512; 2]);
+        for tile in tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                if !(40..88).contains(&x) || !(40..88).contains(&y) { return prewet(0., 0.); }
+                let w = if x < 64 { 1.25 } else { 0.85 };
+                let dye = if y < 64 { [1.5, 0.1, 0.05] } else { [0.05, 0.7, 1.0] };
+                Cell { state: [w, dye[0], dye[1], dye[2]], pops: [w / 6.; 4],
+                    deposit: [0.13, 0.03, 0.21, 1.8], word: u32::MAX }
+            });
+        }
+        h.run_with_uploads(|encoder, uploads| {
+            layer.open_brush(encoder, uploads, 0, &opening, tip).unwrap();
+            for packet in dabs.chunks(packet_size) {
+                layer.inject_stroke(encoder, uploads, 0, packet, true, hair).unwrap();
+            }
+        });
+        let fields = std::array::from_fn::<_, 4, _>(|field|
+            tiles.iter().flat_map(|&tile| h.tile_field(&layer, field, tile)).collect::<Vec<_>>());
+        (fields, read_brush_record(&h, &layer, 0).map(f32::to_bits))
+    };
+    let (single, stock) = run(1, true);
+    let (grouped, grouped_stock) = run(4, true);
+    assert_eq!(grouped_stock, stock);
+    for (field, (a, b)) in single.iter().zip(&grouped).enumerate() {
+        assert!(a == b, "field {field} changed with packet size");
+    }
+    let (ridge_only, _) = run(1, false);
+    assert!(single[0] != ridge_only[0], "hair must move suspended colour");
+}
+
+#[test]
 fn ridge_water_colour_and_lattice_are_bit_identical_across_dab_packets() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;

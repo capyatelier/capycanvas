@@ -1322,8 +1322,8 @@ fn dab_shear_field(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgr
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     let edges = rim(local);
-    let bin = dab_bin(index, group.xy, false);
-    if bin.x == bin.y {
+    let bin = current_dab_bin(index, group.xy, false);
+    if bin.x >= bin.y {
         for (var copy = 0; copy < 4; copy += 1) {
             if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), vec4<u32>(0u)); }
         }
@@ -1342,12 +1342,11 @@ fn dab_shear_field(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgr
             let w_h = textureLoad(state_in, at, 0).x;
             let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
             let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
-            for (var k = bin.x; k < bin.y; k += 1u) {
-                let i = k;
-                if dab_at(i).motion.x <= 1e-3 || !within_dab(i, cell_pos, false) { continue; }
+            let i = dab_meta.w;
+            if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
                 let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
                 let a = eval_dab_shape(bslot, i, cell_pos, bump).x;
-                d_shear += hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h);
+                d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h);
             }
         }
     }
