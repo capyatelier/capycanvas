@@ -303,6 +303,6 @@ mod tests {
         ));
 
         ready.shell.stop();
-        thread.join().unwrap();
+        thread.join();
     }
 }

@@ -607,5 +607,5 @@ fn spawn_shell_thread(
         })
         .map_err(|error| format!("spawn ctk-android-shell failed: {error}"))?;
     let ready = ready_rx.recv().map_err(|_| "ctk-android-shell exited before initialization".to_string())??;
-    Ok((ready, content_bind_tx, thread))
+    Ok((ready, content_bind_tx, Box::new(thread)))
 }

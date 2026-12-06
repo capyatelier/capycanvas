@@ -1,7 +1,7 @@
 use crate::compositor::spawn_compositor_thread;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    GpuBackendFactory, RuntimePlatform, ShellHandle, ShellLaunchConfig,
+    GpuBackendFactory, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
 };
 use crate::router::ContentEventSink;
 use crate::state::{
@@ -25,7 +25,7 @@ pub struct CtkAppHost<App: CtkApp> {
     gpu_factory: Arc<dyn GpuBackendFactory>,
     ui_thread: Option<JoinHandle<()>>,
     comp_thread: Option<JoinHandle<()>>,
-    shell_thread: Option<JoinHandle<()>>,
+    shell_join: Option<Box<dyn ShellJoin>>,
     closed: bool,
 }
 
@@ -54,7 +54,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         let (ui_tx, ui_rx) = mpsc::channel();
         let shell_ui_tx = ShellUiSender::from_ui_tx(ui_tx.clone());
 
-        let (shell_ready, content_bind_tx, shell_thread) =
+        let (shell_ready, content_bind_tx, shell_join) =
             platform.spawn_shell(config, shared.core.clone(), comp_tx.clone(), shell_ui_tx)?;
 
         let ui_thread = spawn_ui_thread(
@@ -88,7 +88,7 @@ impl<App: CtkApp> CtkAppHost<App> {
                 gpu_factory,
                 ui_thread: Some(ui_thread),
                 comp_thread: Some(comp_thread),
-                shell_thread: Some(shell_thread),
+                shell_join: Some(shell_join),
                 closed: false,
             },
             shell_ready.embedded,
@@ -226,8 +226,8 @@ impl<App: CtkApp> CtkAppHost<App> {
         }
         self.shell.send(ShellCmd::CloseWindow);
         self.shell.stop();
-        if let Some(t) = self.shell_thread.take() {
-            let _ = t.join();
+        if let Some(shell) = self.shell_join.take() {
+            shell.join();
         }
         self.gpu_factory.on_shutdown();
     }

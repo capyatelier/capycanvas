@@ -157,10 +157,39 @@ pub struct ShellReady<E> {
     pub initial_scale: f64,
 }
 
+pub trait ShellJoin: Send + 'static {
+    fn join(self: Box<Self>);
+}
+
+impl ShellJoin for JoinHandle<()> {
+    fn join(self: Box<Self>) {
+        let _ = (*self).join();
+    }
+}
+
+pub struct ShellExit(mpsc::Receiver<()>);
+
+pub struct ShellExitNotice {
+    _sender: mpsc::SyncSender<()>,
+}
+
+impl ShellExit {
+    pub fn pair() -> (ShellExitNotice, Self) {
+        let (notice, exit) = mpsc::sync_channel(0);
+        (ShellExitNotice { _sender: notice }, Self(exit))
+    }
+}
+
+impl ShellJoin for ShellExit {
+    fn join(self: Box<Self>) {
+        let _ = self.0.recv();
+    }
+}
+
 pub type SpawnedShell<E> = (
     ShellReady<E>,
     mpsc::Sender<Arc<dyn ContentEventSink>>,
-    JoinHandle<()>,
+    Box<dyn ShellJoin>,
 );
 
 pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
@@ -179,4 +208,26 @@ pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
     ) -> Result<SpawnedShell<E>, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ShellExit, ShellJoin};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_shell_on_the_os_main_thread_releases_join_only_when_it_detaches() {
+        let (notice, exit) = ShellExit::pair();
+        let join: Box<dyn ShellJoin> = Box::new(exit);
+        let (joined_tx, joined_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            join.join();
+            joined_tx.send(()).unwrap();
+        });
+        assert!(joined_rx.recv_timeout(Duration::from_millis(50)).is_err());
+        drop(notice);
+        joined_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        waiter.join().unwrap();
+    }
 }

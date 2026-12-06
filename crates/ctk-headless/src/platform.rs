@@ -15,7 +15,7 @@ use ctk::{
 use ctk_scene::CursorIcon;
 use ctk_runtime::platform::{
     AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck,
-    RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady,
+    RuntimeClock, RuntimePlatform, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor,
@@ -28,7 +28,6 @@ use ctk_runtime::state::{
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 struct RuntimeClockAdapter(Arc<SyntheticClock>, HeadlessPresentationDriver);
@@ -515,14 +514,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
         shared: Arc<RuntimeCore>,
         comp_tx: CompSender,
         ui_tx: ShellUiSender,
-    ) -> Result<
-        (
-            ShellReady<HeadlessEmbeddedHost>,
-            mpsc::Sender<Arc<dyn ContentEventSink>>,
-            JoinHandle<()>,
-        ),
-        String,
-    > {
+    ) -> Result<SpawnedShell<HeadlessEmbeddedHost>, String> {
         let (tx, rx) = mpsc::channel::<ShellMessage>();
         let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
         let compositor: Box<dyn CompositorPlatform> = Box::new(HeadlessCompositorAdapter {
@@ -583,7 +575,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
                 initial_scale,
             },
             content_bind_tx,
-            thread,
+            Box::new(thread),
         ))
     }
 }

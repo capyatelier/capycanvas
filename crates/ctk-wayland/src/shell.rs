@@ -2288,7 +2288,7 @@ fn spawn_shell_thread(
     let ready = ready_rx
         .recv()
         .map_err(|_| "ctk-shell exited before initialization".to_string())??;
-    Ok((ready, content_bind_tx, thread))
+    Ok((ready, content_bind_tx, Box::new(thread)))
 }
 
 fn run_shell(
