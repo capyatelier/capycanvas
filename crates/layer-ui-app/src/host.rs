@@ -289,8 +289,15 @@ impl<'a> CapyEventCtx<'a> {
             return Some(ctk::Update::ignored());
         }
         if let PanelPart::ToolbarTile { tile_id, control } = part {
-            let view = self.state.snapshot.as_ref()?.toolbar_tile(panel, tile_id, control)?;
+            let snap = self.state.snapshot.as_deref()?;
+            let view = snap.toolbar_tile(panel, tile_id, control)?;
             if !view.enabled && !view.has_variants { return None; }
+            if view.menu {
+                let node = crate::panel_ctx::scoped_panel_node((!self.state.panels.is_primary(hit.mount)).then_some(hit.mount),
+                    a11y::toolbar_tile_node_id(panel, tile_id));
+                return crate::popup::tool_menu(snap, layer_ui::DrawerAnchor::Tile { panel, tile: tile_id }, rect, (hit.mount, Some(node)))
+                    .map(ctk::Update::intent);
+            }
             if control.slider().is_none() {
                 return Some(ctk::Update::intent(AppIntent::from(UiAction::ActivateTile { panel, tile: tile_id })));
             }

@@ -51,7 +51,6 @@ fn header_popup(snap: &UiSnapshot, geom: Option<&HeaderGeometry>, part: &HeaderP
     use HeaderPart as P;
     let key = match part {
         P::MenuButton(menu) => AppPopupKey::Application(*menu),
-        P::Item { id, item: HeaderItem::Tool { .. } } if snap.header_items.iter().any(|item| item.id == *id && item.menu) => AppPopupKey::HeaderTool(*id),
         P::WorkspaceCompact => AppPopupKey::WorkspaceSwitcher,
         P::WorkspaceOptions => AppPopupKey::WorkspaceOptions,
         P::DrawingTabCompact { .. } => AppPopupKey::DrawingSelector,
@@ -88,9 +87,12 @@ fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor:
     if snap.customization.header_editing && matches!(p, P::Item { .. } | P::EditorChip(_)) { return None; }
     if let Some(action) = editor_action(snap, p) { return Some(AppIntent::from(action.action())); }
     if !control_enabled(s, p) { return None; }
-    let opener = Some((hit.mount, Some(part_node(p))));
+    let opener = (hit.mount, Some(part_node(p)));
+    if let P::Item { id, item: HeaderItem::Tool { .. } } = p && snap.header_items.iter().any(|item| item.id == *id && item.menu) {
+        return crate::popup::tool_menu(snap, DrawerAnchor::Header { id: *id }, anchor, opener);
+    }
     if let Some(menu) = header_popup(snap, ctx.layout().header_geometry.as_deref(), p) {
-        return Some(menu.open(anchor, opener));
+        return Some(menu.open(anchor, Some(opener)));
     }
     Some(match p {
         P::DrawingTab { id } => AppIntent::Session(SessionCommand::SelectDrawingTab(id.clone())),

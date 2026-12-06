@@ -411,7 +411,6 @@ fn menu_is_live(
                 && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
-        AppPopupKey::HeaderTool(id) => key.model(snap, None).is_some() && opener_live(&|p| matches!(p, H::Item { id: current, .. } if current == id)),
         AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
     }
 }

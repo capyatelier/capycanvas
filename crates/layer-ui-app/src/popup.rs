@@ -13,7 +13,6 @@ pub enum AppPopupKey {
     HeaderOverflow { zone: usize },
     CanvasBarMenu { context: layer_ui::CanvasBarContext, id: layer_ui::CanvasBarMenuId },
     ColorContext { target: layer_ui::ContextTarget, context: layer_ui::ColorEditContext },
-    HeaderTool(u32),
     PanelContext(PanelMenuKey),
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
     Dialog(crate::dialogs::DialogItem),
@@ -23,7 +22,6 @@ impl AppPopupKey {
     pub(crate) fn context_target(&self) -> Option<ContextTarget> {
         match self {
             Self::Context { target, .. } | Self::ColorContext { target, .. } => Some(*target),
-            Self::HeaderTool(id) => Some(ContextTarget::ToolVariants { anchor: layer_ui::DrawerAnchor::Header { id: *id } }),
             _ => None,
         }
     }
@@ -40,7 +38,7 @@ impl AppPopupKey {
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
-            Self::HeaderTool(_) | Self::PanelContext(_) | Self::Dialog(_) => return None,
+            Self::PanelContext(_) | Self::Dialog(_) => return None,
         })
     }
 
@@ -118,10 +116,22 @@ pub(crate) fn open_context_menu(
     let snap = ctx.layout().snapshot.as_deref()?;
     let (target, hold) = ctx.parts().context_target(hit, snap)?;
     if long_press && !hold { return None; }
+    target_menu(snap, target, widget, contact, (hit.mount, opener)).map(ctk::Update::intent)
+}
+
+pub(crate) fn tool_menu(
+    snap: &UiSnapshot, anchor: layer_ui::DrawerAnchor, widget: ctk_scene::Rect, opener: (MountId, Option<accesskit::NodeId>),
+) -> Option<crate::panels::AppIntent> {
+    target_menu(snap, ContextTarget::ToolVariants { anchor }, widget, Some([widget.x + widget.width * 0.5, widget.max_y()]), opener)
+}
+
+fn target_menu(
+    snap: &UiSnapshot, target: ContextTarget, widget: ctk_scene::Rect, contact: Option<[f32; 2]>, opener: (MountId, Option<accesskit::NodeId>),
+) -> Option<crate::panels::AppIntent> {
     let key = AppPopupKey::Context { workspace: snap.layout.workspace_id.clone(), target };
     key.model(snap, None)?;
     let anchor = layer_ui_kit::components::menu::menu_anchor(target.presentation(), widget, contact);
-    Some(ctk::Update::intent(MenuSource::Published(key).open(anchor, Some((hit.mount, opener)))))
+    Some(MenuSource::Published(key).open(anchor, Some(opener)))
 }
 
 fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {

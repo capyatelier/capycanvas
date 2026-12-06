@@ -644,6 +644,50 @@ fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
 }
 
 #[test]
+fn clicking_a_finger_drawing_button_opens_its_choices_beneath_it_and_a_choice_sets_finger_drawing() {
+    use layer_ui::{ContextTarget, DrawerAnchor, FingerDrawing, HeaderAction, HeaderItem, HeaderZone, ToolbarControl};
+    let viewport = [1440.0, 900.0];
+    let finger = ToolbarControl::Command { command: CommandId::OneFingerDrag };
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    session.dispatch(HeaderAction::Add { zone: HeaderZone::Left, before: None, item: HeaderItem::Tool { control: finger } }.action()).unwrap();
+    let header = session.state().workspace.layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control: finger }).unwrap().id;
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let layout = host.latest_layout().clone();
+    let tile = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+        Some((Panel::Commands, PanelPart::ToolbarTile { tile_id, control })) if control == finger =>
+            Some((DrawerAnchor::Tile { panel: Panel::Commands, tile: tile_id }, *rect)),
+        _ => None,
+    }).expect("the top toolbar leads with the finger drawing tile");
+    let item = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.header(*hit) {
+        Some(crate::header::HeaderPart::Item { id, .. }) if id == header => Some((DrawerAnchor::Header { id }, *rect)),
+        _ => None,
+    }).expect("the title bar shows the finger drawing item");
+    for (step, (anchor, rect)) in [tile, item].into_iter().enumerate() {
+        let now = step as u64 * 1_000_000_000;
+        let expected = session.context_menu(ContextTarget::ToolVariants { anchor }).unwrap();
+        let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, now + 10);
+        let clicked = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, now + 20);
+        assert!(clicked.ui_actions().next().is_none(), "clicking {anchor:?} opens its choices instead of acting");
+        let popup = host.active_menu_popup().expect("finger drawing menu").clone();
+        assert!(popup.items.iter().map(|i| (&i.label, &i.action)).eq(expected.sections.iter().flatten().map(|i| (&i.label, &i.action))));
+        assert_eq!(popup.items.iter().filter(|i| i.selected.is_some_and(ctk::ChoiceIndicator::active)).count(), 1);
+        assert_eq!(popup.anchor_rect, ctk::overlay::pointer_anchor([center[0], rect.max_y()]), "the menu hangs beneath {anchor:?}");
+        let current = session.state().settings.finger_drawing;
+        let (index, mode) = FingerDrawing::ALL.into_iter().enumerate().find(|(_, mode)| *mode != current).unwrap();
+        for action in host.popup_pointer_click(host.menu_row_center(popup.items[index].rect)).into_ui_actions() {
+            session.dispatch(action).unwrap();
+        }
+        assert_eq!(session.state().settings.finger_drawing, mode, "choosing from {anchor:?} sets finger drawing");
+        assert!(host.active_menu_popup().is_none());
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2 + step as u64), now + 30);
+        host.build_scene(viewport, 1.0, Some(true), now + 40);
+    }
+}
+
+#[test]
 fn holding_a_draggable_context_target_opens_its_menu_and_dragging_on_closes_it_and_carries_the_drag() {
     let viewport = [1440.0, 900.0];
     let tile = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| matches!(host.latest_layout().parts.panel(*hit),
