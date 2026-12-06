@@ -322,7 +322,7 @@ impl<M, A> PopupModel<M, A> {
             anchor_rect: normalize_anchor(anchor_rect),
             placement_side: PlacementSide::Bottom,
             placement_gap: TOOLTIP_ANCHOR_GAP,
-            placement_align: PlacementAlign::Start,
+            placement_align: PlacementAlign::Center,
             logical_size: size,
             natural_size: size,
             scroll_y: 0.0,
@@ -1830,11 +1830,12 @@ mod tests {
         let viewport = Rect::new(0., 0., 1440., 900.);
         let mut stack = PopupStack::<(), ()>::new();
         stack.set_viewport(viewport);
-        for anchor in [Rect::new(700., 535., 20., 24.), Rect::new(1372., 535., 20., 24.)] {
+        for anchor in [Rect::new(700., 535., 20., 24.), Rect::new(1372., 535., 20., 24.), Rect::new(6., 48., 36., 36.)] {
             stack.open_tooltip("Drag to move panel".into(), anchor, &style, 0);
             let spec = stack.surface_spec(crate::PopupSlot::Tooltip, 1., || 0).unwrap();
             let [width, height] = spec.logical_size.map(|n| n as f32);
-            let expected = Rect::new(anchor.x.min(viewport.width - width), anchor.max_y() + TOOLTIP_ANCHOR_GAP, width, height);
+            let x = (anchor.x + (anchor.width - width) * 0.5).clamp(0., viewport.width - width);
+            let expected = Rect::new(x, anchor.max_y() + TOOLTIP_ANCHOR_GAP, width, height);
             assert_eq!(spec.placed_origin, Some([expected.x, expected.y]));
             let tree = ids.tree(&stack, ids.root, |item| item.label.clone()).unwrap();
             let node = tree.nodes.iter().find(|(id, _)| *id == ids.tooltip).unwrap();
