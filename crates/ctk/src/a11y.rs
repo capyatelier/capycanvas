@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::num::NonZeroU64;
 
 use accesskit::{
-    Action, ActionData, ActionRequest, Node, NodeId, Orientation, Rect as AkRect, Role, Toggled, TreeId,
+    Action, ActionData, ActionRequest, Live, Node, NodeId, Orientation, Rect as AkRect, Role, Toggled, TreeId,
     TreeInfo, TreeUpdate,
 };
 use ctk_scene::Rect;
@@ -188,6 +188,7 @@ impl<K: Clone> TreeBuilder<K> {
             }
         }
         number_set_items(&mut self.nodes, &self.index);
+        imply_live_regions(&mut self.nodes);
         let focus = self
             .priority_focus
             .map(|(_, id)| id)
@@ -239,6 +240,19 @@ fn number_set_items(nodes: &mut [(NodeId, Node)], index: &HashMap<NodeId, usize>
             if nodes[item].1.position_in_set().is_none() {
                 nodes[item].1.set_position_in_set(position);
             }
+        }
+    }
+}
+
+fn imply_live_regions(nodes: &mut [(NodeId, Node)]) {
+    for (_, node) in nodes {
+        let implied = match node.role() {
+            Role::Status => Live::Polite,
+            Role::Alert => Live::Assertive,
+            _ => continue,
+        };
+        if node.live().is_none() {
+            node.set_live(implied);
         }
     }
 }
@@ -479,5 +493,19 @@ mod tests {
         assert_eq!(position(4), None, "only the container's item roles count");
         assert_eq!((position(8), node(7).size_of_set()), (Some(4), Some(9)), "a component's own numbering wins");
         assert_eq!((node(9).orientation(), node(10).orientation()), (Some(Orientation::Horizontal), Some(Orientation::Vertical)));
+    }
+
+    #[test]
+    fn a8_status_and_alert_nodes_are_live_regions_unless_the_component_says_otherwise() {
+        let mut tree = TreeBuilder::<usize>::new(NodeId(1), NodeId(1));
+        tree.push_child(NodeId(1), NodeId(2), labeled_node(Role::Status, "canvas-notice", "Saved", None));
+        tree.push_child(NodeId(1), NodeId(3), labeled_node(Role::Alert, "error", "Disk full", None));
+        let mut quiet = labeled_node(Role::Status, "readout", "100%", None);
+        quiet.set_live(Live::Off);
+        tree.push_child(NodeId(1), NodeId(4), quiet);
+        tree.push_child(NodeId(1), NodeId(5), labeled_node(Role::Label, "caption", "Size", None));
+        let update = tree.finish_update(Node::new(Role::Window));
+        let live = |id: u64| update.nodes.iter().find(|(node, _)| node.0 == id).unwrap().1.live();
+        assert_eq!([live(2), live(3), live(4), live(5)], [Some(Live::Polite), Some(Live::Assertive), Some(Live::Off), None]);
     }
 }

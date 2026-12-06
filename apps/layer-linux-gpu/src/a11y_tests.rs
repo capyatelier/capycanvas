@@ -278,8 +278,7 @@ async fn wait_for_bus_name(
     }
 }
 
-#[test]
-fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
+fn on_private_atspi_bus(test: &str, scenario: impl AsyncFnOnce(zbus::Connection)) {
     if std::env::var("CAPY_PRIVATE_ATSPI_BUS").as_deref() != Ok("1") {
         use std::os::unix::fs::PermissionsExt;
 
@@ -313,7 +312,7 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
             .arg("--")
             .arg(exe)
             .arg("--exact")
-            .arg("a11y_tests::windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions")
+            .arg(test)
             .arg("--nocapture")
             .env("CAPY_PRIVATE_ATSPI_BUS", "1")
             .env("XDG_RUNTIME_DIR", &runtime_dir)
@@ -423,8 +422,13 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         let a11y_conn = atspi::AccessibilityConnection::new()
             .await
             .expect("connect private AT-SPI2 bus");
-        let bus_conn = a11y_conn.connection().clone();
+        scenario(a11y_conn.connection().clone()).await;
+    });
+}
 
+#[test]
+fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
+    on_private_atspi_bus("a11y_tests::windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions", async |bus_conn| {
         let (mut host, _layer_id) = build_l1_host();
         let (action_tx, action_rx) = mpsc::channel::<ActionRequest>();
         let mut bridge = AccessibilityBridge::new(host.build_accessibility_tree(), move |req| {
@@ -514,5 +518,56 @@ fn windowless_atspi_dbus_exposes_l1_widgets_and_handles_actions() {
         assert!(outcome.ops.iter().any(|op| matches!(op,
             AppOutputOp::Action(SessionCommand::Ui(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }))
         )));
+    });
+}
+
+async fn atspi_nodes_until(bus: &zbus::Connection, ready: impl Fn(&[AtspiSnapshot]) -> bool) -> Vec<AtspiSnapshot> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut nodes = Vec::new();
+    while Instant::now() < deadline {
+        nodes.clear();
+        walk_atspi_tree(bus, "org.a11y.atspi.Registry".to_owned(), "/org/a11y/atspi/accessible/root".to_owned(), 0, &mut nodes).await;
+        if ready(&nodes) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    nodes
+}
+
+#[test]
+fn a12_a_screen_reader_reads_a_tab_and_its_place_then_follows_focus_to_it() {
+    on_private_atspi_bus("a11y_tests::a12_a_screen_reader_reads_a_tab_and_its_place_then_follows_focus_to_it", async |bus| {
+        let (mut host, _layer_id) = build_l1_host();
+        assert!(host.close_menu_popup());
+        let (action_tx, action_rx) = mpsc::channel::<ActionRequest>();
+        let mut bridge = AccessibilityBridge::new(host.build_accessibility_tree(), move |req| {
+            let _ = action_tx.send(req);
+        });
+        bridge.set_root_bounds(1600.0, 1000.0);
+        bridge.set_focused(true);
+        bridge.update_tree(host.build_accessibility_tree());
+
+        let nodes = atspi_nodes_until(&bus, |nodes| nodes.iter().filter(|n| n.role == atspi::Role::PageTab).count() > 1).await;
+        let tabs: Vec<_> = nodes.iter().filter(|n| n.role == atspi::Role::PageTab && !n.states.contains(atspi::State::Focused)).collect();
+        let mut placed = Vec::new();
+        for tab in tabs {
+            let accessible = AccessibleProxy::builder(&bus).destination(tab.dest.clone()).unwrap().path(tab.path.clone()).unwrap().build().await.unwrap();
+            let attributes = accessible.get_attributes().await.expect("tab attributes");
+            let place = |key: &str| attributes.get(key).and_then(|value| value.parse::<usize>().ok());
+            placed.push((tab, place("posinset").expect("every tab has posinset"), place("setsize").expect("every tab has setsize")));
+        }
+        let &(tab, position, size) = placed.iter().find(|(_, _, size)| *size > 1).unwrap_or_else(|| panic!("no tab strip with several tabs: {nodes:#?}"));
+        assert!(!tab.name.is_empty() && (1..=size).contains(&position), "{} reads as {position} of {size}", tab.name);
+
+        let component = atspi::proxy::component::ComponentProxy::builder(&bus).destination(tab.dest.clone()).unwrap().path(tab.path.clone()).unwrap().build().await.unwrap();
+        let _ = component.grab_focus().await.expect("grab focus through AT-SPI");
+        let request = action_rx.recv_timeout(Duration::from_secs(5)).expect("the focus request reaches ctk");
+        assert_eq!(request.action, Action::Focus);
+        let _ = host.apply_accessibility_action(request, 10_000_000);
+        let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
+        bridge.update_tree(host.build_accessibility_tree());
+        let focused = atspi_nodes_until(&bus, |nodes| nodes.iter().any(|n| n.path == tab.path && n.states.contains(atspi::State::Focused))).await;
+        assert!(focused.iter().any(|n| n.path == tab.path && n.states.contains(atspi::State::Focused)), "focus follows to {}: {focused:#?}", tab.name);
     });
 }
