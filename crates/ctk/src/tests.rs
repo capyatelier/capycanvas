@@ -2030,6 +2030,28 @@ fn a5_text_field_exposes_its_caret_selection_and_character_geometry() {
 }
 
 #[test]
+fn t5p_a_new_selection_becomes_the_primary_selection_and_a_middle_click_pastes_it() {
+    use crate::text_edit::KEYSYM_END;
+    use crate::{MouseButton, PointerEvent};
+    let node = accesskit::NodeId(7);
+    let mut field = crate::TextField::default();
+    field.set_node(node);
+    field.place(Some(Rect::new(0.0, 0.0, 400.0, 24.0)));
+    field.open("red green blue", 13.0, 1.0);
+    let ms = 1_000_000;
+    let at = |field: &mut crate::TextField, button, phase, x: f32, ns: u64| field.pointer(&PointerEvent::mouse(button, phase, [x, 12.0], [400.0, 24.0], ns), true).effects_vec();
+    at(&mut field, MouseButton::Primary, PointerPhase::Down, 40.0, 1_000 * ms);
+    assert!(at(&mut field, MouseButton::Primary, PointerPhase::Up, 40.0, 1_010 * ms).is_empty(), "a click that selects nothing leaves the primary selection alone");
+    at(&mut field, MouseButton::Primary, PointerPhase::Down, 40.0, 1_100 * ms);
+    assert_eq!(at(&mut field, MouseButton::Primary, PointerPhase::Up, 40.0, 1_110 * ms), [Effect::WritePrimaryText("green".into())]);
+    assert_eq!(field.key(&text_key(KEYSYM_END, "", false, true)).effects_vec(), [Effect::WritePrimaryText("green blue".into())]);
+    assert!(field.key(&text_key(KEYSYM_END, "", false, true)).effects_vec().is_empty(), "an unchanged selection is not written again");
+    assert_eq!(at(&mut field, MouseButton::Middle, PointerPhase::Down, 1.0, 5_000 * ms), [Effect::ReadPrimaryText(node)]);
+    let _ = field.ime(&crate::ImeEvent { commit: Some("pale ".into()), ..Default::default() });
+    assert_eq!(field.value(), "pale red green blue", "the primary text lands where the middle click put the caret");
+}
+
+#[test]
 fn text_field_copies_cuts_and_pastes_through_clipboard_effects() {
     use crate::{ImeEvent, KeyModifiers, KeyPress};
     let node = accesskit::NodeId(7);

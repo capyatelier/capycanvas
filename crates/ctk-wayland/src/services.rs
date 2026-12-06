@@ -7,8 +7,8 @@ use ctk_runtime::services::{
 use wayland_client::protocol::wl_data_offer::WlDataOffer;
 
 pub(crate) enum DataRequest {
-    Read { accept: DataKinds, done: Completion<Option<DataPayload>> },
-    Write { payload: DataPayload, done: Completion<()> },
+    Read { source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>> },
+    Write { source: ClipboardSource, payload: DataPayload, done: Completion<()> },
     Dropped { offer: WlDataOffer, input: DropInput },
     Hovered { offer: WlDataOffer, payload: DataPayload },
 }
@@ -27,6 +27,7 @@ pub(crate) struct WaylandServices {
     portal_parent: OnceLock<String>,
     data: calloop::channel::Sender<DataRequest>,
     selection: Mutex<DataKinds>,
+    primary: Mutex<DataKinds>,
     settings: SystemSettingsSource,
 }
 
@@ -34,7 +35,7 @@ impl WaylandServices {
     pub(crate) fn new(data: calloop::channel::Sender<DataRequest>) -> Self {
         let languages = posix_languages(|name| std::env::var(name).ok());
         let settings = SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() });
-        Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), settings }
+        Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), primary: Mutex::default(), settings }
     }
 
     pub(crate) fn exported(&self, handle: String) {
@@ -42,6 +43,7 @@ impl WaylandServices {
     }
 
     pub(crate) fn selection_changed(&self, kinds: DataKinds) { *self.selection.lock().unwrap() = kinds; }
+    pub(crate) fn primary_changed(&self, kinds: DataKinds) { *self.primary.lock().unwrap() = kinds; }
 
     pub(crate) fn dropped(&self, offer: WlDataOffer, input: DropInput) { self.request(DataRequest::Dropped { offer, input }); }
     pub(crate) fn hovered(&self, offer: WlDataOffer, payload: DataPayload) { self.request(DataRequest::Hovered { offer, payload }); }
@@ -68,23 +70,17 @@ impl PlatformServices for WaylandServices {
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
         match source {
             ClipboardSource::Clipboard => *self.selection.lock().unwrap(),
-            ClipboardSource::Primary => DataKinds::empty(),
+            ClipboardSource::Primary => *self.primary.lock().unwrap(),
         }
     }
 
     fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
-        match source {
-            ClipboardSource::Clipboard => self.request(DataRequest::Read { accept, done }),
-            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
-        }
+        self.request(DataRequest::Read { source, accept, done });
         Pending::done()
     }
 
     fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
-        match source {
-            ClipboardSource::Clipboard => self.request(DataRequest::Write { payload, done }),
-            ClipboardSource::Primary => complete_on_worker(done, || Err(ServiceError::Unsupported)),
-        }
+        self.request(DataRequest::Write { source, payload, done });
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }

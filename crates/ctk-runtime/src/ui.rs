@@ -959,6 +959,10 @@ impl<App: CtkApp> UiLoop<App> {
 
     fn send_effect(&mut self, effect: Effect, input_ns: u64, input_seq: u64) {
         let scene_seq = self.scene_seq;
+        let effect_source = match effect {
+            Effect::WritePrimaryText(_) | Effect::ReadPrimaryText(_) => ClipboardSource::Primary,
+            _ => ClipboardSource::Clipboard,
+        };
         let _ = match effect {
             Effect::ScrollTo(key, offset_y) => {
                 self.shared.ui.direct_scrolls.lock().unwrap().sync_offset(scene_seq, key, offset_y, input_seq, |id, offset_y| {
@@ -968,13 +972,13 @@ impl<App: CtkApp> UiLoop<App> {
             }
             Effect::CancelFling(key) => self.comp_tx.send(CompMsg::CancelScrollFling(key)),
             Effect::StartFling(fling) => self.comp_tx.send(CompMsg::StartScrollFling(fling)),
-            Effect::WriteClipboardText(text) => {
-                self.services.write_clipboard(ClipboardSource::Clipboard, DataPayload::text(text), Box::new(|_| {}));
+            Effect::WriteClipboardText(text) | Effect::WritePrimaryText(text) => {
+                self.services.write_clipboard(effect_source, DataPayload::text(text), Box::new(|_| {}));
                 Ok(())
             }
-            Effect::ReadClipboardText(node) => {
+            Effect::ReadClipboardText(node) | Effect::ReadPrimaryText(node) => {
                 let paste = self.paste_tx.clone();
-                let _ = self.services.read_clipboard(ClipboardSource::Clipboard, DataKinds::TEXT, Box::new(move |result| {
+                let _ = self.services.read_clipboard(effect_source, DataKinds::TEXT, Box::new(move |result| {
                     if let Ok(Some(DataPayload { text: Some(text), .. })) = result {
                         let _ = paste.send(UiMsg::PasteText { node, text });
                     }

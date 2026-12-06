@@ -346,7 +346,8 @@ impl CompositorMotionState {
             match *effect {
                 Effect::CancelFling(key) => self.cancel_scroll_fling(key),
                 Effect::StartFling(fling) => self.start_scroll_fling(fling),
-                Effect::ScrollTo(..) | Effect::WriteClipboardText(_) | Effect::ReadClipboardText(_) => {}
+                Effect::ScrollTo(..) | Effect::WriteClipboardText(_) | Effect::ReadClipboardText(_)
+                    | Effect::WritePrimaryText(_) | Effect::ReadPrimaryText(_) => {}
             }
         }
     }

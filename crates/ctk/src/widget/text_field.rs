@@ -4,7 +4,7 @@ use accesskit::{Action, Invalid, Node, NodeId, Role, TextPosition, TextSelection
 use ctk_scene::{Radii, Rect, TextAlign};
 
 use crate::a11y::{labeled_node, text_run_id, text_run_node};
-use crate::dispatch::{DoubleClickTracker, Effect, PointerEvent, PointerPhase};
+use crate::dispatch::{DoubleClickTracker, Effect, MouseButton, PointerEvent, PointerPhase, PointerSource};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::TextInputCatalog;
@@ -102,6 +102,11 @@ impl TextField {
         self.sync();
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         match event.phase {
+            PointerPhase::Down if over && event.source == (PointerSource::Mouse { button: MouseButton::Middle }) => {
+                editor.move_to_point(event.pos);
+                let out = self.changed();
+                match self.node() { Some(node) => out.with_focus(node).with_effect(Effect::ReadPrimaryText(node)), None => out }
+            }
             PointerPhase::Down if over => {
                 match self.clicks.record_count((), event.pos, event.now_ns) {
                     3.. => editor.select_line_at(event.pos),
@@ -119,7 +124,8 @@ impl TextField {
             }
             PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.selecting => {
                 self.selecting = false;
-                Update::consumed().with_release()
+                let out = Update::consumed().with_release();
+                match self.new_primary_selection(None) { Some(effect) => out.with_effect(effect), None => out }
             }
             _ => Update::ignored(),
         }
@@ -144,8 +150,12 @@ impl TextField {
                 (_, None) => Update::consumed(),
             };
         }
+        let selected = editor.selected_text().map(str::to_owned);
         match editor.handle_key(key) {
-            InlineEditResult::Continue => self.edited(before),
+            InlineEditResult::Continue => {
+                let out = self.edited(before);
+                match self.new_primary_selection(selected) { Some(effect) => out.with_effect(effect), None => out }
+            }
             InlineEditResult::Commit(text) => self.changed().with_intent(TextFieldEvent::Submitted(text)),
             InlineEditResult::Cancel => self.changed().with_intent(TextFieldEvent::Cancelled),
         }
@@ -214,6 +224,11 @@ impl TextField {
     }
 
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    fn new_primary_selection(&self, before: Option<String>) -> Option<Effect> {
+        let selected = self.editor.as_ref()?.selected_text().filter(|text| !text.is_empty())?;
+        (before.as_deref() != Some(selected)).then(|| Effect::WritePrimaryText(selected.to_owned()))
+    }
 
     fn changed(&mut self) -> Update<TextFieldEvent> {
         self.bump();

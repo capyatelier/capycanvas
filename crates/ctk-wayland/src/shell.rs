@@ -38,6 +38,7 @@ use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
@@ -1821,6 +1822,7 @@ struct ShellState {
     color_feedback: color_feedback::ColorFeedback,
     services: Arc<crate::services::WaylandServices>,
     data: Option<data_device::DataDevice>,
+    primary: Option<data_device::PrimarySelection>,
     shared: Arc<RuntimeCore>,
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
@@ -2479,6 +2481,8 @@ fn run_shell(
         .map(|(s, mgr)| mgr.get_text_input(s, &qh, ()));
     let data = seat.as_ref().zip(globals.bind::<WlDataDeviceManager, _, _>(&qh, 1..=3, ()).ok())
         .map(|(seat, manager)| data_device::DataDevice::new(manager, seat, &qh));
+    let primary = seat.as_ref().zip(globals.bind::<ZwpPrimarySelectionDeviceManagerV1, _, _>(&qh, 1..=1, ()).ok())
+        .map(|(seat, manager)| data_device::PrimarySelection::new(manager, seat, &qh));
 
     let mut event_loop: EventLoop<ShellState> =
         EventLoop::try_new().map_err(|e| e.to_string())?;
@@ -2538,6 +2542,7 @@ fn run_shell(
         color_feedback: color_feedback::ColorFeedback::new(colors),
         services: Arc::new(crate::services::WaylandServices::new(data_tx)),
         data,
+        primary,
         shared,
         comp_tx,
         ui_tx,
@@ -2710,6 +2715,7 @@ fn run_shell(
 
 delegate_noop!(ShellState: ignore WlCompositor);
 delegate_noop!(ShellState: ignore WlDataDeviceManager);
+delegate_noop!(ShellState: ignore ZwpPrimarySelectionDeviceManagerV1);
 delegate_noop!(ShellState: ignore WlRegion);
 delegate_noop!(ShellState: ignore WlShm);
 delegate_noop!(ShellState: ignore WlShmPool);

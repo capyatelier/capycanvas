@@ -6,13 +6,17 @@ use std::sync::{Arc, Mutex};
 
 use ctk_runtime::linux::monotonic_ns;
 use ctk_runtime::router::RouterInput;
-use ctk_runtime::services::{AppData, DataKinds, DataPayload, DragSession, DropInput, DropPhase, FileHandle, ServiceError};
+use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, DragSession, DropInput, DropPhase, FileHandle, ServiceError};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1};
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{self, ZwpPrimarySelectionOfferV1};
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::{self, ZwpPrimarySelectionSourceV1};
 
 use super::ShellState;
 use crate::services::DataRequest;
@@ -78,6 +82,47 @@ fn read_payload(pipes: Vec<(DataKinds, PipeReader)>, app: Option<&'static str>) 
 
 fn types(offer: &WlDataOffer) -> Vec<String> {
     offer.data::<OfferState>().map_or_else(Vec::new, |state| state.types.lock().unwrap().clone())
+}
+
+fn primary_types(offer: &ZwpPrimarySelectionOfferV1) -> Vec<String> {
+    offer.data::<OfferState>().map_or_else(Vec::new, |state| state.types.lock().unwrap().clone())
+}
+
+fn open_pipes(
+    types: &[String], accept: DataKinds, app: Option<&'static str>, mut receive: impl FnMut(String, std::os::fd::BorrowedFd<'_>),
+) -> std::io::Result<Vec<(DataKinds, PipeReader)>> {
+    offered(types, accept, app).into_iter().map(|(kind, media_type)| {
+        let (reader, writer) = std::io::pipe()?;
+        receive(media_type, writer.as_fd());
+        Ok((kind, reader))
+    }).collect()
+}
+
+pub(super) struct PrimarySelection {
+    manager: ZwpPrimarySelectionDeviceManagerV1,
+    device: ZwpPrimarySelectionDeviceV1,
+    offer: Option<ZwpPrimarySelectionOfferV1>,
+    source: Option<ZwpPrimarySelectionSourceV1>,
+}
+
+impl PrimarySelection {
+    pub(super) fn new(manager: ZwpPrimarySelectionDeviceManagerV1, seat: &WlSeat, qh: &QueueHandle<ShellState>) -> Self {
+        let device = manager.get_device(seat, qh, ());
+        Self { manager, device, offer: None, source: None }
+    }
+
+    fn receive(&self, accept: DataKinds) -> Option<std::io::Result<Vec<(DataKinds, PipeReader)>>> {
+        let offer = self.offer.as_ref()?;
+        Some(open_pipes(&primary_types(offer), accept, None, |media_type, fd| offer.receive(media_type, fd)))
+    }
+
+    fn write(&mut self, payload: &DataPayload, serial: u32, qh: &QueueHandle<ShellState>) {
+        let types = source_types(payload);
+        let source = self.manager.create_source(qh, SourceData(types.iter().cloned().collect()));
+        for (media_type, _) in types { source.offer(media_type); }
+        self.device.set_selection(Some(&source), serial);
+        if let Some(previous) = self.source.replace(source) { previous.destroy(); }
+    }
 }
 
 struct Drag {
@@ -167,11 +212,7 @@ impl DataDevice {
     }
 
     fn receive(&self, offer: &WlDataOffer, accept: DataKinds) -> std::io::Result<Vec<(DataKinds, PipeReader)>> {
-        offered(&types(offer), accept, self.app).into_iter().map(|(kind, media_type)| {
-            let (reader, writer) = std::io::pipe()?;
-            offer.receive(media_type, writer.as_fd());
-            Ok((kind, reader))
-        }).collect()
+        open_pipes(&types(offer), accept, self.app, |media_type, fd| offer.receive(media_type, fd))
     }
 
     fn write(&mut self, payload: &DataPayload, serial: u32, qh: &QueueHandle<ShellState>) {
@@ -201,7 +242,30 @@ impl ShellState {
                 offer.destroy();
                 self.route_input(RouterInput::Drop(input), conn);
             }
-            DataRequest::Read { accept, done } => {
+            DataRequest::Read { source: ClipboardSource::Primary, accept, done } => {
+                let Some(primary) = self.primary.as_ref() else { return done(Err(ServiceError::Unsupported)) };
+                match primary.receive(accept) {
+                    None => done(Ok(None)),
+                    Some(Ok(pipes)) => {
+                        let _ = conn.flush();
+                        let _ = std::thread::Builder::new().name("ctk-primary-read".into()).spawn(move || done(read_payload(pipes, None)));
+                    }
+                    Some(Err(error)) => done(Err(ServiceError::Failed(error.to_string()))),
+                }
+            }
+            DataRequest::Write { source: ClipboardSource::Primary, payload, done } => {
+                let serial = self.serials.latest_input();
+                let qh = self.qh.clone();
+                match (self.primary.as_mut(), serial) {
+                    (Some(primary), Some(serial)) => {
+                        primary.write(&payload, serial, &qh);
+                        done(Ok(()));
+                    }
+                    (None, _) => done(Err(ServiceError::Unsupported)),
+                    (Some(_), None) => done(Err(ServiceError::Denied)),
+                }
+            }
+            DataRequest::Read { source: ClipboardSource::Clipboard, accept, done } => {
                 let Some(data) = self.data.as_ref() else { return done(Err(ServiceError::Unsupported)) };
                 let Some(offer) = data.selection.as_ref() else { return done(Ok(None)) };
                 match data.receive(offer, accept) {
@@ -213,7 +277,7 @@ impl ShellState {
                     Err(error) => done(Err(ServiceError::Failed(error.to_string()))),
                 }
             }
-            DataRequest::Write { payload, done } => {
+            DataRequest::Write { source: ClipboardSource::Clipboard, payload, done } => {
                 let serial = self.serials.latest_input();
                 let qh = self.qh.clone();
                 match (self.data.as_mut(), serial) {
@@ -283,6 +347,45 @@ impl Dispatch<WlDataSource, SourceData> for ShellState {
             }
             wl_data_source::Event::Cancelled => {
                 if let Some(device) = state.data.as_mut().filter(|device| device.source.as_ref() == Some(source)) { device.source = None; }
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for ShellState {
+    fn event(state: &mut Self, _: &ZwpPrimarySelectionDeviceV1, event: zwp_primary_selection_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let services = state.services.clone();
+        let Some(primary) = state.primary.as_mut() else { return };
+        if let zwp_primary_selection_device_v1::Event::Selection { id } = event {
+            if let Some(previous) = std::mem::replace(&mut primary.offer, id) { previous.destroy(); }
+            services.primary_changed(primary.offer.as_ref().map_or(DataKinds::empty(), |offer| offered_kinds(&primary_types(offer), None)));
+        }
+    }
+
+    wayland_client::event_created_child!(ShellState, ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, OfferState::default()),
+    ]);
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, OfferState> for ShellState {
+    fn event(_: &mut Self, _: &ZwpPrimarySelectionOfferV1, event: zwp_primary_selection_offer_v1::Event, offer: &OfferState, _: &Connection, _: &QueueHandle<Self>) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event { offer.types.lock().unwrap().push(mime_type); }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionSourceV1, SourceData> for ShellState {
+    fn event(state: &mut Self, source: &ZwpPrimarySelectionSourceV1, event: zwp_primary_selection_source_v1::Event, data: &SourceData, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            zwp_primary_selection_source_v1::Event::Send { mime_type, fd } => {
+                if let Some(bytes) = data.0.get(&mime_type).cloned() {
+                    let _ = std::thread::Builder::new().name("ctk-primary-write".into())
+                        .spawn(move || { let _ = std::fs::File::from(fd).write_all(&bytes); });
+                }
+            }
+            zwp_primary_selection_source_v1::Event::Cancelled => {
+                if let Some(primary) = state.primary.as_mut().filter(|primary| primary.source.as_ref() == Some(source)) { primary.source = None; }
                 source.destroy();
             }
             _ => {}

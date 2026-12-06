@@ -305,6 +305,8 @@ pub enum Effect {
     CancelFling(ScrollAreaKey),
     WriteClipboardText(String),
     ReadClipboardText(accesskit::NodeId),
+    WritePrimaryText(String),
+    ReadPrimaryText(accesskit::NodeId),
 }
 
 #[derive(Clone, Copy, Debug)]
