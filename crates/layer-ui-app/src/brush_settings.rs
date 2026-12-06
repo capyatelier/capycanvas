@@ -47,7 +47,7 @@ fn item(item: BrushItem) -> DialogItem { DialogItem::Brush(item) }
 fn part(brush: BrushItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(brush), target } }
 
 fn entry(label: &str) -> FormEntry<'_> {
-    FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true, marked: false }
+    FormEntry { label, detail: "", icon: None, swatch: None, image: None, selected: false, enabled: true, marked: false }
 }
 
 fn menu(title: &str, items: impl IntoIterator<Item = (String, bool, bool, UiAction)>) -> Activation {

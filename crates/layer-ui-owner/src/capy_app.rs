@@ -36,6 +36,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+pub fn tile_image_key(id: &str) -> TextureKey {
+    TextureKey { namespace: TextureNamespace::TileImage.id(), id: ctk::hash_key(id), sub_id: 0, revision: 0 }
+}
+
+pub fn tile_image_pool() -> TexturePoolSpec {
+    TexturePoolSpec::LruPool { pool_id: TextureNamespace::TileImage.id(), base_texture_id: TextureNamespace::TileImage.texture_base(), capacity: 128 }
+}
+
 pub fn filter_preview_key(id: &str, revision: Option<u64>) -> TextureKey {
     TextureKey { namespace: TextureNamespace::FilterPreview.id(), id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
 }
@@ -1060,6 +1068,7 @@ impl CtkApp for CapyCtkApp {
                         texture_id,
                     ),
                     Some(TextureNamespace::ProofDial) => self.host.set_proof_texture_ready(true),
+                    Some(TextureNamespace::TileImage) => self.host.set_tile_image(key.id, texture_id),
                     Some(TextureNamespace::BrushSwatch) => self.host.set_brush_swatch(
                         key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
                     ),

@@ -12371,3 +12371,60 @@ fn palette_prompts_name_a_new_palette_and_remove_it_through_shared_library_actio
     assert!(session.state().color_library.palettes.iter().all(|p| p.id != harbour));
     assert!(snap.palette_prompt.is_none());
 }
+
+#[test]
+fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through_a_request() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, HostRequestKind, PaperPickerAction, paper_library::PaperRequest};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    let layer = layer_ui::occurrence_token(session.engine().document().bottom_paper().unwrap());
+    session.dispatch(UiAction::SelectLayer { id: layer }).unwrap();
+    session.set_paper_library(Vec::new()).unwrap();
+    session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let view = snap.paper_picker.clone().expect("the picker opens for the paper layer");
+    let first = view.picker.tiles.iter().find_map(|tile| tile.id.clone()).unwrap();
+    assert!(session.shown_paper_ids().contains(&first), "the owner uploads previews for the shown tiles");
+    let texture = crate::TextureNamespace::TileImage.texture_base() + 7;
+    assert!(host.set_tile_image(ctk::hash_key(first.as_ref()), texture));
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture)));
+
+    let other = (0..view.picker.tiles.len()).find(|index| Some(*index) != view.selected).unwrap();
+    click_dialog(&mut host, &mut session, dialog_node(D::PaperChoices, T::Option(other)), &mut snap, 1_000_000);
+    assert_eq!(snap.paper_picker.as_ref().unwrap().selected, Some(other));
+    click_dialog(&mut host, &mut session, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 2_000_000);
+    assert!(snap.paper_picker.is_none());
+    let reopened = { session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }).unwrap(); session.paper_picker_view().unwrap() };
+    assert_eq!(reopened.selected, Some(other), "Use texture sets the layer's paper");
+
+    snap = snap_from(&mut session, Some(&snap), 3);
+    host.update_snapshot(snap.clone(), 3_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 3_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::PaperImport, T::Activate), &mut snap, 4_000_000);
+    assert!(snap.paper_picker.is_none());
+    assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::Import { layer: Some(id) } } if id == layer)));
+
+    let id = "0123456789abcdef".repeat(4);
+    let preview: std::sync::Arc<[u8]> = vec![128; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into();
+    session.set_paper_library(vec![layer_ui::paper_library::PaperEntry { id: id.clone(), name: "Cold press".into(), bytes: 1, preview }]).unwrap();
+    session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Open { layer } }).unwrap();
+    let imported = session.paper_picker_view().unwrap().picker.tiles.iter().position(|tile| tile.id.as_deref() == Some(id.as_str())).unwrap();
+    session.dispatch(UiAction::PaperPicker { action: PaperPickerAction::Pick { index: imported } }).unwrap();
+    snap = snap_from(&mut session, Some(&snap), 5);
+    host.update_snapshot(snap.clone(), 5_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 5_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::PaperAction(0), T::Activate), &mut snap, 6_000_000);
+    assert_eq!(snap.paper_picker.as_ref().unwrap().rename.as_ref().map(|r| r.name.as_str()), Some("Cold press"));
+    let name = dialog_node(D::PaperName, T::Field);
+    let typed = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Hot press".into())), 7_000_000);
+    publish_dialog(&mut host, &mut session, typed, &mut snap, 7_500_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 8_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 9_000_000);
+    assert!(snap.paper_picker.as_ref().is_some_and(|view| view.rename.is_none()), "renaming returns to the tiles");
+    assert!(session.state().requests.iter().any(|r| matches!(&r.kind, HostRequestKind::Paper { request: PaperRequest::Rename { id: renamed, name } } if *renamed == id && name == "Hot press")));
+}

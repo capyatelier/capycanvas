@@ -177,7 +177,8 @@ pub(crate) fn texture_tile(thumbnail: &PaperThumbnail, workspace: &Workspace, id
 
 impl TextureDialog {
     fn build(workspace: &Rc<Workspace>, layer: u64, epoch: u64) -> Rc<Self> {
-        let dialog = adw::Dialog::builder().content_width(720).content_height(560).build();
+        let [width, height] = layer_ui::PAPER_PICKER_DIALOG_SIZE.map(|extent| extent as i32);
+        let dialog = adw::Dialog::builder().content_width(width).content_height(height).build();
         dialog.set_widget_name("texture-dialog");
         dialog.add_css_class("picker-dialog");
         let title = gtk::Label::new(None);

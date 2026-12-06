@@ -123,6 +123,9 @@ pub use color_editor_dialog::{ColorChipView, ColorEditTarget, ColorEditorDialogA
 #[path = "palette_prompt.rs"]
 mod palette_prompt;
 pub use palette_prompt::{PalettePromptAction, PalettePromptView};
+#[path = "paper_picker_dialog.rs"]
+mod paper_picker_dialog;
+pub use paper_picker_dialog::{PaperPickerAction, PaperPickerDialogView, PaperRenameView};
 pub use new_drawing_dialog::{NewDrawingAction, NewDrawingChoice, NewDrawingCopy, NewDrawingDialogView, NewDrawingDrawerView, NewDrawingOrder, PaperChoice, PaperColorChoice, PaperColorDrawerView, PaperReliefView, PresetBrowserView, PresetSaveView, PresetTabView, PresetTileView, ResolutionChoice, SheetView};
 #[path = "image_geometry.rs"]
 mod image_geometry;
@@ -356,6 +359,7 @@ pub struct UiSession<R: CanvasRenderer> {
     new_drawing: Option<new_drawing_dialog::NewDrawingDialog>,
     color_editor: Option<color_editor_dialog::ColorEditorDialog>,
     palette_prompt: Option<palette_prompt::PalettePrompt>,
+    paper_picker: Option<paper_picker_dialog::PaperPickerDialog>,
     new_drawing_order: Option<NewDrawingOrder>,
     frequency_separation: Option<retouch_layers::SeparationDraft>,
     content_bounds: image_geometry::ContentBounds,
@@ -655,6 +659,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             new_drawing: None,
             color_editor: None,
             palette_prompt: None,
+            paper_picker: None,
             new_drawing_order: None,
             frequency_separation: None,
             content_bounds: Default::default(),
@@ -3831,6 +3836,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(change);
                 }
             }
+            UiAction::PaperPicker { action } => match self.paper_picker_action(action)? {
+                Some(action) => return Ok(merge_change(UiChange { regions: HOST, ..UiChange::default() }, self.dispatch(action)?)),
+                None => (HOST, false),
+            },
             UiAction::PalettePrompt { action } => match self.palette_prompt_action(action)? {
                 Some(action) => return Ok(merge_change(UiChange { regions: HOST, ..UiChange::default() }, self.dispatch(action)?)),
                 None => (HOST, false),

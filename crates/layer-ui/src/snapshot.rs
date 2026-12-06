@@ -212,6 +212,7 @@ pub struct UiSnapshot {
     pub source_dialog: Option<Arc<crate::SourceDialogView>>,
     pub color_change_dialog: Option<Arc<crate::ColorChangeDialogView>>,
     pub palette_prompt: Option<Arc<crate::PalettePromptView>>,
+    pub paper_picker: Option<Arc<crate::PaperPickerDialogView>>,
     pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
@@ -482,7 +483,7 @@ impl UiSnapshot {
             workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
-            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None,
+            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -693,7 +694,7 @@ impl UiSnapshot {
             workspace_manager: self.workspace_manager.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             tool_menus: self.tool_menus.clone(),
-            tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), palette_prompt: self.palette_prompt.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
+            tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), palette_prompt: self.palette_prompt.clone(), paper_picker: self.paper_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
             export_dialog: self.export_dialog.clone(), document_properties: self.document_properties.clone(),
             brush_settings: self.brush_settings.clone(),
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
@@ -841,6 +842,9 @@ impl UiSnapshot {
         if mask & (regions::BRUSH | regions::COMMANDS | regions::LAYOUT | regions::SETTINGS | regions::CUSTOMIZATION) != 0
             && self.brush_settings.as_deref() != session.state().brush_settings.as_ref() {
             next.brush_settings = session.state().brush_settings.clone().map(Arc::new);
+        }
+        if mask & (regions::HOST | regions::DOCUMENT) != 0 {
+            next.paper_picker = session.paper_picker_view().map(Arc::new);
         }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)

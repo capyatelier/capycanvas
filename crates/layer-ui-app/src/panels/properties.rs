@@ -8,7 +8,7 @@ use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
     ContactPhase, ContextMenu, CurveEditorTarget, EffectAction,
-    MessageId, Panel, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
+    MessageId, Panel, PaperPickerAction, PropertyHeaderPart, PropertyKind, PropertyColorTarget, UiAction,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact};
 use layer_ui_kit::components::charts::{
@@ -141,6 +141,15 @@ impl PanelModule for PropertiesPanel {
                         bind_panel_button(ctx, sw_r, key, set_effect(EffectValue::Toggle(!on)), label, PanelButtonOptions {
                             author_id: author.as_deref(), role: Role::Switch, toggled: Some(on), enabled: row_enabled, ..Default::default()
                         });
+                    }
+                    PropertyKind::Choice { options } if control.paper.is_some() => {
+                        let chosen = options.get(match control.value { EffectValue::Choice(i) => i as usize, _ => 0 }).map_or("", |s| s.as_ref());
+                        let key = hash_key(("property-paper", layer_id, control.key.as_str()));
+                        let state = ctx.action_state(key, row_enabled);
+                        ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
+                            paint, theme, layer_ui_kit::CapyMenuButton::ChoiceField, rects.primary, None, chosen, state, record));
+                        bind_panel_button(ctx, rects.primary, key, UiAction::PaperPicker { action: PaperPickerAction::Open { layer: layer_id } }, label,
+                            PanelButtonOptions { enabled: row_enabled, ..Default::default() });
                     }
                     PropertyKind::Choice { options } => {
                         let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };

@@ -1,0 +1,130 @@
+use super::*;
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PaperPickerAction {
+    Open { layer: u64 },
+    Pick { index: usize },
+    Tile { index: usize, action: usize },
+    Name { text: String },
+    Import,
+    Apply,
+    Cancel,
+}
+
+pub(super) struct PaperPickerDialog {
+    layer: u64,
+    epoch: u64,
+    pending: Option<Option<Arc<str>>>,
+    renaming: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperRenameView {
+    pub title: String,
+    pub name: String,
+    pub name_label: Arc<str>,
+    pub confirm_label: Arc<str>,
+    pub can_confirm: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaperPickerDialogView {
+    pub picker: PaperPickerView,
+    pub selected: Option<usize>,
+    pub title: Arc<str>,
+    pub apply_label: Arc<str>,
+    pub cancel_label: Arc<str>,
+    pub rename: Option<PaperRenameView>,
+}
+
+fn layer_picker(state: &UiState, layer: u64) -> Option<(&PaperPickerView, usize)> {
+    if state.layer_properties.layer != Some(layer) { return None; }
+    state.layer_properties.controls.iter().find_map(|control| match (&control.paper, &control.value) {
+        (Some(view), layer_core::EffectValue::Choice(selected)) => Some((view, *selected as usize)),
+        _ => None,
+    })
+}
+
+impl<R: CanvasRenderer> UiSession<R> {
+    pub fn shown_paper_ids(&self) -> Vec<Arc<str>> {
+        let picker = self.paper_picker.as_ref().and_then(|dialog| layer_picker(&self.state, dialog.layer))
+            .into_iter().flat_map(|(picker, _)| picker.tiles.iter().filter_map(|tile| tile.id.clone()));
+        let drawer = match self.state.new_drawing.as_ref().and_then(|view| view.drawer.as_ref()) {
+            Some(NewDrawingDrawerView::Paper { tiles, .. }) => tiles.iter().filter_map(|tile| tile.id.as_deref().map(Arc::from)).collect(),
+            _ => Vec::new(),
+        };
+        picker.chain(drawer).collect()
+    }
+
+    pub fn paper_picker_view(&self) -> Option<PaperPickerDialogView> {
+        let dialog = self.paper_picker.as_ref()?;
+        let (picker, current) = layer_picker(&self.state, dialog.layer)?;
+        let l = self.localization();
+        let copy = crate::native_copy::PaperCopy::new(l);
+        let selected = match &dialog.pending {
+            Some(pending) => picker.tiles.iter().position(|tile| tile.id == *pending),
+            None => Some(current),
+        };
+        Some(PaperPickerDialogView {
+            picker: picker.clone(),
+            selected,
+            title: copy.choose,
+            apply_label: copy.use_texture,
+            cancel_label: l.text(MessageId::COMMON_CANCEL),
+            rename: dialog.renaming.as_ref().map(|(_, name)| PaperRenameView {
+                title: copy.rename_title, name: name.clone(), name_label: l.text(MessageId::COMMON_NAME), confirm_label: copy.rename,
+                can_confirm: crate::paper_library::paper_name(name).is_some(),
+            }),
+        })
+    }
+
+    pub(super) fn paper_picker_action(&mut self, action: PaperPickerAction) -> Result<Option<UiAction>, String> {
+        if let PaperPickerAction::Open { layer } = action {
+            layer_picker(&self.state, layer).ok_or("Choose a paper layer")?;
+            self.paper_picker = Some(PaperPickerDialog { layer, epoch: self.state.document_file.epoch, pending: None, renaming: None });
+            return Ok(None);
+        }
+        let dialog = self.paper_picker.as_mut().ok_or("The paper picker is not open")?;
+        let current = (dialog.epoch == self.state.document_file.epoch).then(|| layer_picker(&self.state, dialog.layer)).flatten();
+        let tile = |index: usize| current.and_then(|(picker, _)| picker.tiles.get(index)).ok_or("Choose a paper");
+        match action {
+            PaperPickerAction::Open { .. } => unreachable!(),
+            PaperPickerAction::Pick { index } => dialog.pending = Some(tile(index)?.id.clone()),
+            PaperPickerAction::Tile { index, action } => {
+                let action = tile(index)?.actions.get(action).ok_or("Choose a paper action")?.action.clone();
+                if let EffectAction::RenamePaper { id, name } = action {
+                    dialog.renaming = Some((id, name));
+                } else {
+                    return Ok(Some(UiAction::Effect { action }));
+                }
+            }
+            PaperPickerAction::Name { text } => dialog.renaming.as_mut().ok_or("Rename a paper first")?.1 = text,
+            PaperPickerAction::Import => {
+                let import = current.and_then(|(picker, _)| picker.import.clone()).ok_or("Import is not available")?;
+                self.paper_picker = None;
+                return Ok(Some(UiAction::Effect { action: import.action }));
+            }
+            PaperPickerAction::Apply => {
+                if let Some((id, name)) = dialog.renaming.take() {
+                    return Ok(Some(UiAction::Effect { action: EffectAction::RenamePaper { id, name } }));
+                }
+                let (layer, pending) = (dialog.layer, dialog.pending.take());
+                self.paper_picker = None;
+                let Some((picker, selected)) = current else {
+                    self.raise_message_notice(MessageId::COMMON_ACTION_FAILED);
+                    return Ok(None);
+                };
+                let index = pending.and_then(|pending| picker.tiles.iter().position(|tile| tile.id == pending)).filter(|index| *index != selected);
+                return Ok(index.map(|index| UiAction::Effect { action: EffectAction::Set {
+                    layer, key: "texture".into(), value: layer_core::EffectValue::Choice(index as u32),
+                } }));
+            }
+            PaperPickerAction::Cancel => {
+                if dialog.renaming.take().is_none() { self.paper_picker = None; }
+            }
+        }
+        Ok(None)
+    }
+}

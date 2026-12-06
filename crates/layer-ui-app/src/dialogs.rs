@@ -3,7 +3,7 @@ use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
-    ColorLibraryAction, PalettePromptAction, PalettePromptView, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
     Orientation, PreferenceAction,
@@ -45,6 +45,7 @@ pub enum DialogItem {
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
     PaletteName,
+    PaperChoices, PaperAction(usize), PaperImport, PaperName,
 }
 
 mod shortcuts;
@@ -79,6 +80,7 @@ pub(crate) enum OpenDialog<'a> {
     ColorChange(&'a ColorChangeDialogView),
     ProfileManager(&'a ProfileManagerView),
     PalettePrompt(&'a PalettePromptView),
+    PaperPicker(&'a PaperPickerDialogView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -105,8 +107,9 @@ fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialog
 fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
 fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
+fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true, marked: false } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, selected: false, enabled: true, marked: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
@@ -117,6 +120,7 @@ impl<'a> OpenDialog<'a> {
         snap.profile_manager.as_deref().map(Self::ProfileManager)
             .or_else(|| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))))
             .or_else(|| snap.palette_prompt.as_deref().map(Self::PalettePrompt))
+            .or_else(|| snap.paper_picker.as_deref().map(Self::PaperPicker))
             .or_else(|| snap.document.new_drawing.as_ref().map(Self::NewDrawing)).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
@@ -147,6 +151,7 @@ impl<'a> OpenDialog<'a> {
             Self::Export(export) => match export.view.page { ExportDialogPage::Root => 0, ExportDialogPage::SavePreset => 2, _ => 1 },
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
+            Self::PaperPicker(view) => u8::from(view.rename.is_some()),
         }
     }
 
@@ -171,6 +176,7 @@ impl<'a> OpenDialog<'a> {
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
             Self::ProfileManager(view) => ctk::hash_key(("profile-manager", view.search.is_some())),
             Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.name.is_some())),
+            Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
         }
     }
 
@@ -223,6 +229,7 @@ impl<'a> OpenDialog<'a> {
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Text(name))).into_iter().collect(),
+            Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
                 .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
@@ -237,7 +244,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) => None,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::PaperPicker(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
@@ -264,6 +271,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ProfileManager(_), DialogEscape::ClearSearch) => Some(saved_profile(SavedProfileAction::Search { query: String::new() })),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
+            (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
         }
     }
 
@@ -317,6 +325,9 @@ impl<'a> OpenDialog<'a> {
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
             (Self::PalettePrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| palette(PalettePromptAction::Confirm)),
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
+            (Self::PaperPicker(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
+                view.rename.as_ref().is_none_or(|rename| rename.can_confirm).then(|| paper(PaperPickerAction::Apply)),
+            (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
         }
     }
 
@@ -412,6 +423,9 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), item, target) => export_activation(export, item, target, library),
             (Self::Properties(properties), D::PropertiesAppearance, _) =>
                 Some(Activation::Action(UiAction::RespondDocumentProperties { id: properties.id, appearance: true })),
+            (Self::PaperPicker(_), D::PaperChoices, T::Option(index)) => Some(Activation::Action(paper(PaperPickerAction::Pick { index }))),
+            (Self::PaperPicker(view), D::PaperAction(action), _) => Some(Activation::Action(paper(PaperPickerAction::Tile { index: view.selected?, action }))),
+            (Self::PaperPicker(_), D::PaperImport, _) => Some(Activation::Action(paper(PaperPickerAction::Import))),
             (Self::ColorEditor(view, _), item, target) => {
                 let edit = |action| Some(Activation::Action(color(action)));
                 let editor = &view.editor;
@@ -470,6 +484,13 @@ impl<'a> OpenDialog<'a> {
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
         if let Self::ColorEditor(view, _) = self { return color_commit(view, item, event).map(color); }
+        if let (Self::PaperPicker(_), DialogItem::PaperName) = (self, item) {
+            return match event {
+                TextFieldEvent::Edited(text) => Some(paper(PaperPickerAction::Name { text: text.clone() })),
+                TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
+                _ => None,
+            };
+        }
         if let Self::PalettePrompt(view) = self {
             return match event {
                 TextFieldEvent::Edited(text) => Some(palette(PalettePromptAction::Name { text: text.clone() })),
@@ -579,6 +600,12 @@ impl<'a> OpenDialog<'a> {
             Self::Source(view) => (view.dialog, &*view.title, [0.0; 2], None, source_form(view)),
             Self::ColorChange(view) => (view.dialog, &*view.title, [0.0; 2], None, color_change_form(view)),
             Self::ProfileManager(view) => (view.dialog, &*view.title, view.size, None, profile_manager_form(view, fields)),
+            Self::PaperPicker(view) => match &view.rename {
+                Some(rename) => (view.picker.dialog, rename.title.as_str(), layer_ui::PAPER_PICKER_DIALOG_SIZE, None, Form { blocks: vec![
+                    row(DialogItem::PaperName, &rename.name_label, FormControl::Field { field: fields.field(DialogItem::PaperName), placeholder: &rename.name_label, unit: "", steps: false }),
+                ] }),
+                None => (view.picker.dialog, &*view.title, layer_ui::PAPER_PICKER_DIALOG_SIZE, None, paper_picker_form(view, fields)),
+            },
             Self::PalettePrompt(view) => {
                 let mut blocks: Vec<_> = view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PaletteName, label: "", description: "",
                     control: FormControl::Field { field: fields.field(DialogItem::PaletteName), placeholder: &view.name_label, unit: "", steps: false }, enabled: true }))
@@ -674,6 +701,11 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorChange(view), _) => (&view.cancel, true, CapyButton::Standard),
             (Self::ProfileManager(view), _) => (&view.close, !view.busy, CapyButton::Standard),
             (Self::PalettePrompt(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::PaperPicker(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::PaperPicker(view), _) => match &view.rename {
+                Some(rename) => (&rename.confirm_label, rename.can_confirm, CapyButton::Accent),
+                None => (&view.apply_label, view.selected.is_some(), CapyButton::Accent),
+            },
             (Self::PalettePrompt(view), _) => (&view.confirm_label, view.can_confirm, if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
         }
     }
@@ -904,6 +936,17 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
     (title, Form { blocks: blocks.into_iter().flatten().collect() })
 }
 
+fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    let tiles = view.picker.tiles.iter().enumerate().map(|(index, tile)| FormEntry {
+        image: tile.id.as_deref().and_then(|id| fields.image(ctk::hash_key(id))), selected: view.selected == Some(index), ..entry(&tile.label)
+    }).collect();
+    let actions = view.selected.and_then(|index| view.picker.tiles.get(index)).map_or(&[][..], |tile| &tile.actions);
+    let mut blocks: Vec<_> = view.picker.import.as_ref().map(|import| row(DialogItem::PaperImport, "", FormControl::Action(&import.label))).into_iter().collect();
+    blocks.extend(actions.iter().enumerate().map(|(index, action)| row(DialogItem::PaperAction(index), "", FormControl::Action(&action.label))));
+    blocks.push(FormBlock::Tiles { id: DialogItem::PaperChoices, entries: tiles, size: TileSize::Medium });
+    Form { blocks }
+}
+
 fn color_commit(view: &ColorEditorDialogView, item: DialogItem, event: &TextFieldEvent) -> Option<ColorEditorAction> {
     let editor = &view.editor;
     let text = match (item, event) {
@@ -1060,8 +1103,8 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
             let orientation = [(copy.portrait.as_ref(), "layer-portrait-symbolic", Orientation::Portrait), (copy.landscape.as_ref(), "layer-landscape-symbolic", Orientation::Landscape)]
                 .map(|(label, icon, value)| FormOption { label, icon: Some(icon), selected: view.page.orientation == value }).into();
             (&copy.title, Form { blocks: vec![
-                FormBlock::Tiles { id: D::Presets, entries: vec![FormEntry { label: &view.page.preset, detail: &view.page.size,
-                    icon: None, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), selected: false, enabled: true, marked: false }], size: TileSize::Preview },
+                FormBlock::Tiles { id: D::Presets, entries: vec![FormEntry { detail: &view.page.size,
+                    swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), ..entry(&view.page.preset) }], size: TileSize::Preview },
                 row(D::Name, &copy.name, field(D::Name, &view.untitled, "", false)),
                 FormBlock::Heading(&copy.size),
                 row(D::Width, &copy.width_name, field(D::Width, "", "", true)),
@@ -1097,8 +1140,8 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
                     ];
                     blocks.extend(browser.empty.as_deref().map(FormBlock::Note));
                     blocks.push(FormBlock::Tiles { id: D::PresetTiles, size: TileSize::Large, entries: browser.tiles.iter().map(|tile| FormEntry {
-                        label: &tile.name, detail: &tile.dimensions, icon: None, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
-                        selected: tile.selected, enabled: tile.enabled, marked: false,
+                        detail: &tile.dimensions, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
+                        selected: tile.selected, enabled: tile.enabled, ..entry(&tile.name)
                     }).collect() });
                     blocks.push(FormBlock::Note(&browser.summary.details));
                     blocks.push(row(D::SavePreset, &browser.summary.name, FormControl::Action(&browser.save_label)));
@@ -1109,15 +1152,16 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
             (&copy.presets, Form { blocks })
         }
         Some(NewDrawingDrawerView::Paper { tiles, relief }) => (&copy.paper, Form { blocks: vec![
-            FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| FormEntry { selected: tile.selected, ..entry(&tile.label) }).collect() },
+            FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| FormEntry {
+                selected: tile.selected, image: tile.id.as_deref().and_then(|id| fields.image(ctk::hash_key(id))), ..entry(&tile.label)
+            }).collect() },
             FormBlock::Row(FormRow { id: D::Relief, label: &copy.relief, description: "", control: field(D::Relief, "", &copy.relief_unit, true), enabled: relief.enabled }),
         ] }),
         Some(NewDrawingDrawerView::PaperColor(drawer)) => (&copy.paper_color, Form { blocks: vec![
             row(D::Transparent, &copy.transparent, FormControl::Switch(drawer.transparent)),
             FormBlock::Heading(&copy.paper_colors),
             FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
-                label: &choice.name, detail: "", icon: None, swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, enabled: true,
-                marked: false,
+                swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, ..entry(&choice.name)
             }).collect() },
             FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
         ] }),

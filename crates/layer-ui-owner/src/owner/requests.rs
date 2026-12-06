@@ -5,6 +5,8 @@ use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, Fil
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
+use layer_host::papers::PaperTask;
+use layer_ui::paper_library::{PaperRequest, PaperResult};
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
 use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
@@ -47,6 +49,8 @@ enum ResultKind {
     Keymap(Result<Option<String>, String>),
     Palette(Result<Option<ColorLibraryAction>, String>),
     Then(Result<FileChoice, ServiceError>, FileJob),
+    Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
+    PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
@@ -326,13 +330,14 @@ pub(super) struct HostRequests {
     next_job: u64,
     drops: HashMap<RequestId, Dropped>,
     opening: usize,
+    papers_listed: bool,
 }
 
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
-            next_job: 0, drops: HashMap::new(), opening: 0 })
+            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false })
     }
 
     pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, dropped: Dropped) {
@@ -744,6 +749,15 @@ impl HostRequests {
         let mut changes = Vec::new();
         regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
+        if !std::mem::replace(&mut self.papers_listed, true) && let Some(directory) = self.services.storage_roots().ok().flatten().map(|roots| roots.papers()) {
+            let task = PaperTask::capture(session, None, directory.clone())?;
+            let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
+            self.submit(RequestId { tab, drawing, request: 0 }, move || {
+                let papers = task.work(None::<(std::fs::File, &str)>, &AtomicBool::new(false), decode);
+                let tips = layer_host::papers::list_tips(&directory).map(PaperResult::TipEntries);
+                ResultKind::PaperLibrary(Box::new(task), papers, tips)
+            });
+        }
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
@@ -822,6 +836,28 @@ impl HostRequests {
                 HostRequestKind::PaletteCommand { .. } => {
                     prompts.push(req.id);
                     continue;
+                }
+                HostRequestKind::Paper { request } => {
+                    let localization = session.localization().clone();
+                    let unavailable = || localization.text(layer_ui::MessageId::DOCUMENTS_ERROR_CANVAS_UNAVAILABLE).to_string();
+                    let task = self.services.storage_roots().ok().flatten().map(|roots| roots.papers()).ok_or_else(unavailable)
+                        .and_then(|directory| PaperTask::capture(session, Some(req.id), directory));
+                    let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
+                    match task {
+                        Ok(task) if task.imports() => self.choose_then(id, paper_chooser(&localization, request), move |file| {
+                            let (result, cancelled) = match file {
+                                Some(file) => (file.read().map_err(|e| e.to_string())
+                                    .and_then(|input| task.work(Some((input, file_stem(&file))), &AtomicBool::new(false), decode)), false),
+                                None => (Err(String::new()), true),
+                            };
+                            ResultKind::Paper(Box::new(task), result, cancelled)
+                        }),
+                        Ok(task) => self.submit(id, move || {
+                            let result = task.work(None::<(std::fs::File, &str)>, &AtomicBool::new(false), decode);
+                            ResultKind::Paper(Box::new(task), result, false)
+                        }),
+                        Err(error) => self.submit(id, move || ResultKind::Action(Err(error))),
+                    }
                 }
                 _ => continue,
             }
@@ -912,6 +948,10 @@ impl HostRequests {
     pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
+        if let ResultKind::PaperLibrary(task, papers, tips) = completion.result {
+            let papers = task.adopt(active, papers, false)?;
+            return Ok(task.adopt(active, tips, false)?.or(papers));
+        }
         let completion = match completion.result {
             ResultKind::Preview(revision, images) => {
                 let Some(preview) = self.show_preview(id, revision, images) else { return Ok(None) };
@@ -1073,10 +1113,22 @@ impl HostRequests {
                 return Ok(None);
             }
             ResultKind::Then(Err(error), _) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error.into()) }),
+            ResultKind::Paper(task, result, cancelled) => task.adopt(session, result, cancelled).map(Option::unwrap_or_default),
+            ResultKind::PaperLibrary(..) => unreachable!(),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
     }
+}
+
+fn paper_chooser(localization: &Localizer, request: &PaperRequest) -> Chooser {
+    let tip = matches!(request, PaperRequest::ImportTip);
+    let title = localization.text(if tip { layer_ui::MessageId::BRUSH_SETTINGS_TIP_IMPORT } else { layer_ui::MessageId::RESOURCES_PAPER_IMPORT });
+    let extensions = if tip { vec!["png", "jpg", "jpeg"] } else { layer_color::photo::extensions().collect() };
+    Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
+        mode: FileChooserMode::Open { multiple: false }, title, accept_label: localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
+        filters: vec![FileFilter { name: layer_ui::DocumentDeliveryCopy::new(localization).images.as_ref().into(), extensions }], folder: None,
+    } }
 }
 
 fn palette_chooser(session: &Session, export: Option<(String, layer_ui::PaletteFormat)>) -> Chooser {

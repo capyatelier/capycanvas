@@ -97,6 +97,7 @@ pub struct FormEntry<'a> {
     pub detail: &'a str,
     pub icon: Option<&'static str>,
     pub swatch: Option<FormSwatch>,
+    pub image: Option<u64>,
     pub selected: bool,
     pub enabled: bool,
     pub marked: bool,
@@ -1035,7 +1036,11 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.surface)).fill(fill).border(border).finish();
     let stage = Rect::new(cell.x + m.gap, cell.y + m.gap, cell.width - m.gap * 2.0, m.stage_height(cell.width) - m.gap);
     ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(c.paper_tile_fill).finish();
-    if let Some(swatch) = entry.swatch {
+    if let Some(texture) = entry.image {
+        let side = stage.width.min(stage.height) - m.gap;
+        let image = Rect::new(stage.x + (stage.width - side) * 0.5, stage.y + (stage.height - side) * 0.5, side, side);
+        ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    } else if let Some(swatch) = entry.swatch {
         let sheet = match swatch.aspect {
             Some(aspect) => {
                 let fit = (stage.width * 0.8 / aspect.max(0.01)).min(stage.height * 0.8);
@@ -1095,13 +1100,14 @@ pub struct FormHost<I: Eq + Hash> {
     contact: Option<(I, Rect, [f32; 2])>,
     page: (u64, u8),
     direction: std::cmp::Ordering,
+    images: HashMap<u64, u64>,
 }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            page: (0, 0), direction: std::cmp::Ordering::Equal,
+            page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(),
         }
     }
 }
@@ -1156,6 +1162,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.sliders.handle_pointer(event, hit, release_seq,
             |numeric, current, fraction| numeric.resolve_position(f64::from(current), fraction) as f32,
             |id, phase, value| FormEvent::Slide(*id, phase, value))
+    }
+
+    pub fn image(&self, key: u64) -> Option<u64> { self.images.get(&key).copied() }
+
+    pub fn set_image(&mut self, key: u64, texture: u64) -> bool {
+        self.images.retain(|other, existing| *other == key || *existing != texture);
+        self.images.insert(key, texture) != Some(texture)
     }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }

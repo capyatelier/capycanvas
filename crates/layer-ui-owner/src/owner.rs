@@ -612,6 +612,7 @@ struct OwnerRuntime {
     brush_pad: BrushPreviewUpload,
     brush_textures: BrushTextureUploads,
     filter_previews: FilterPreviewUpload,
+    tile_images: crate::tile_images::TileImages,
     requests: HostRequests,
     pixel_work: SerialWorker,
     proof: crate::proof_work::ProofWork,
@@ -1679,6 +1680,9 @@ impl OwnerRuntime {
 
     fn poll_layer_thumbnails(&mut self) {
         let active_stroke = self.session.engine().has_active_stroke();
+        for upload in self.tile_images.poll(&self.session) {
+            self.thumbnails.send_or_defer_upload(&self.comp_tx, upload, active_stroke);
+        }
         self.thumbnails
             .flush_deferred_uploads(&self.comp_tx, active_stroke);
         while let Some(cancelled) = self.session.renderer_mut().take_cancelled_thumbnail() {
@@ -2869,6 +2873,7 @@ impl OwnerRuntime {
             brush_pad: BrushPreviewUpload::new(PreviewSource::Pad),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
+            tile_images: Default::default(),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone(),
                 init.services.storage_roots().ok().flatten().map(|roots| roots.color_profiles())),
             requests,

@@ -3,6 +3,7 @@ pub mod capy_app;
 pub mod owner;
 pub mod owner_state;
 mod filter_previews;
+mod tile_images;
 mod waveform;
 mod pixel_work;
 mod worker;
