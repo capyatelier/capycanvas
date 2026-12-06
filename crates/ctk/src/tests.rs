@@ -1957,6 +1957,53 @@ fn l5_scrub_drag_reports_raw_pixels_once_past_the_shared_slop() {
 }
 
 #[test]
+fn t6_ctrl_z_undoes_and_ctrl_shift_z_or_ctrl_y_redoes_edits_inside_a_field() {
+    use crate::text_edit::{KEYSYM_BACKSPACE, KEYSYM_END, KEYSYM_HOME};
+    let undo = text_key(0x7a, "", true, false);
+    let mut field = crate::TextField::default();
+    field.open("Layer", 13.0, 1.0);
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    typed(&mut field, " one");
+    let _ = field.key(&text_key(KEYSYM_HOME, "", false, false));
+    typed(&mut field, "My ");
+    assert_eq!(field.value(), "My Layer one");
+    let undone = field.key(&undo);
+    assert_eq!(field.value(), "Layer one");
+    assert!(undone.intents_iter().any(|event| *event == crate::TextFieldEvent::Edited("Layer one".into())));
+    let _ = field.key(&undo);
+    assert_eq!(field.value(), "Layer");
+    let _ = field.key(&text_key(0x5a, "", true, true));
+    assert_eq!(field.value(), "Layer one");
+    let _ = field.key(&text_key(KEYSYM_END, "", false, false));
+    let _ = field.key(&text_key(KEYSYM_BACKSPACE, "", true, false));
+    let _ = field.ime(&crate::ImeEvent { commit: Some("two".into()), ..Default::default() });
+    assert_eq!(field.value(), "Layer two");
+    let _ = field.key(&undo);
+    assert_eq!(field.value(), "Layer ");
+    let _ = field.key(&undo);
+    assert_eq!(field.value(), "Layer one");
+    let _ = field.key(&text_key(0x79, "", true, false));
+    assert_eq!(field.value(), "Layer ");
+    typed(&mut field, "x");
+    let _ = field.key(&text_key(0x79, "", true, false));
+    assert_eq!(field.value(), "Layer x");
+}
+
+#[test]
+fn t5_ctrl_insert_copies_shift_insert_pastes_and_shift_delete_cuts() {
+    use crate::text_edit::{KEYSYM_DELETE, KEYSYM_INSERT};
+    let node = accesskit::NodeId(7);
+    let mut field = crate::TextField::default();
+    field.set_node(node);
+    field.open("Layer name", 13.0, 1.0);
+    assert_eq!(field.key(&text_key(KEYSYM_INSERT, "", true, false)).effects_vec(), [Effect::WriteClipboardText("Layer name".into())]);
+    assert_eq!(field.key(&text_key(KEYSYM_INSERT, "", false, true)).effects_vec(), [Effect::ReadClipboardText(node)]);
+    let cut = field.key(&text_key(KEYSYM_DELETE, "", false, true));
+    assert_eq!((cut.effects_vec(), field.value()), (vec![Effect::WriteClipboardText("Layer name".into())], String::new()));
+    assert!(field.key(&text_key(KEYSYM_INSERT, "", false, false)).effects_vec().is_empty());
+}
+
+#[test]
 fn text_field_copies_cuts_and_pastes_through_clipboard_effects() {
     use crate::{ImeEvent, KeyModifiers, KeyPress};
     let node = accesskit::NodeId(7);

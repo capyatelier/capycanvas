@@ -8,13 +8,23 @@ pub(crate) const MAX_SHORTCUTS: usize = 4;
 
 /// Native text editing is not the canvas keymap. Hosts execute these through
 /// their text editor; shared copy and standard shortcut hints live here.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextEditAction {
     Cut,
     Copy,
     Paste,
     SelectAll,
+}
+impl TextEditAction {
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Cut => "x",
+            Self::Copy => "c",
+            Self::Paste => "v",
+            Self::SelectAll => "a",
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TextEditMenuItem {
@@ -26,14 +36,14 @@ pub struct TextEditMenuItem {
 pub fn text_edit_menu(platform: Platform) -> Vec<TextEditMenuItem> { text_edit_menu_localized(platform, &Localizer::shared(UiLanguage::English)) }
 pub fn text_edit_menu_localized(platform: Platform, l: &Localizer) -> Vec<TextEditMenuItem> {
     [
-        (TextEditAction::Cut, MessageId::COMMAND_CUT, "x"),
-        (TextEditAction::Copy, MessageId::COMMAND_COPY, "c"),
-        (TextEditAction::Paste, MessageId::SHORTCUT_PASTE, "v"),
-        (TextEditAction::SelectAll, MessageId::SHORTCUT_SELECT_ALL, "a"),
+        (TextEditAction::Cut, MessageId::COMMAND_CUT),
+        (TextEditAction::Copy, MessageId::COMMAND_COPY),
+        (TextEditAction::Paste, MessageId::SHORTCUT_PASTE),
+        (TextEditAction::SelectAll, MessageId::SHORTCUT_SELECT_ALL),
     ]
     .into_iter()
-    .map(|(action, label, letter)| {
-        let key = key(letter, true, false);
+    .map(|(action, label)| {
+        let key = key(action.letter(), true, false);
         TextEditMenuItem {
             action,
             label: l.text(label),
@@ -42,6 +52,12 @@ pub fn text_edit_menu_localized(platform: Platform, l: &Localizer) -> Vec<TextEd
         }
     })
     .collect()
+}
+pub fn text_edit_context_menu(platform: Platform, l: &Localizer) -> ContextMenu {
+    let items = text_edit_menu_localized(platform, l).into_iter()
+        .map(|item| ContextMenuItem::command(item.label.as_ref(), UiAction::TextEdit { action: item.action }))
+        .collect();
+    ContextMenu { title: String::new(), sections: vec![items] }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

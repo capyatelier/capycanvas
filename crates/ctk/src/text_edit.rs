@@ -21,6 +21,7 @@ pub const KEYSYM_DOWN: u32 = 0xff54;
 pub const KEYSYM_PAGE_UP: u32 = 0xff55;
 pub const KEYSYM_PAGE_DOWN: u32 = 0xff56;
 pub const KEYSYM_END: u32 = 0xff57;
+pub const KEYSYM_INSERT: u32 = 0xff63;
 pub const KEYSYM_MENU: u32 = 0xff67;
 pub const KEYSYM_F10: u32 = 0xffc7;
 pub const KEYSYM_KP_ENTER: u32 = 0xff8d;
@@ -82,7 +83,14 @@ pub enum ClipboardCommand { Copy, Cut, Paste }
 
 pub fn clipboard_command(key: &KeyPress) -> Option<ClipboardCommand> {
     let modifiers = key.modifiers;
-    if modifiers.ctrl == modifiers.logo || modifiers.alt { return None; }
+    if modifiers.alt || modifiers.logo && modifiers.ctrl { return None; }
+    match (key.keysym, modifiers.ctrl, modifiers.shift) {
+        (KEYSYM_INSERT, true, false) => return Some(ClipboardCommand::Copy),
+        (KEYSYM_INSERT, false, true) => return Some(ClipboardCommand::Paste),
+        (KEYSYM_DELETE, false, true) => return Some(ClipboardCommand::Cut),
+        _ if modifiers.ctrl == modifiers.logo => return None,
+        _ => {}
+    }
     match key.keysym {
         0x0063 | 0x0043 => Some(ClipboardCommand::Copy),
         0x0078 | 0x0058 => Some(ClipboardCommand::Cut),
@@ -132,11 +140,61 @@ pub struct InlineEditorGeometry {
     pub text_width: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditSnapshot {
+    text: String,
+    anchor: usize,
+    focus: usize,
+}
+
+#[derive(Default)]
+struct EditHistory {
+    undo: Vec<EditSnapshot>,
+    redo: Vec<EditSnapshot>,
+    typing_at: Option<usize>,
+}
+
+impl EditHistory {
+    fn record(&mut self, before: EditSnapshot, after: &EditSnapshot, typing: bool) {
+        if before.text == after.text { return; }
+        let continues_typing = typing && before.anchor == before.focus && self.typing_at == Some(before.focus);
+        if !continues_typing { self.undo.push(before); }
+        self.redo.clear();
+        self.typing_at = typing.then_some(after.focus);
+    }
+
+    fn step(&mut self, redo: bool, current: EditSnapshot) -> Option<EditSnapshot> {
+        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        let target = from.pop()?;
+        to.push(current);
+        self.typing_at = None;
+        Some(target)
+    }
+}
+
+fn history_command(key: &KeyPress) -> Option<bool> {
+    let modifiers = key.modifiers;
+    if !modifiers.ctrl || modifiers.alt || modifiers.logo { return None; }
+    match key.keysym {
+        0x007a | 0x005a => Some(modifiers.shift),
+        0x0079 | 0x0059 if !modifiers.shift => Some(true),
+        _ => None,
+    }
+}
+
+fn typed_text(key: &KeyPress) -> Option<String> {
+    let modifiers = key.modifiers;
+    if modifiers.ctrl || modifiers.alt || modifiers.logo { return None; }
+    let text: String = key.utf8.chars().filter(|c| !c.is_control()).collect();
+    (!text.is_empty()).then_some(text)
+}
+
 pub struct InlineTextEditor {
     pub box_rect: Rect,
     scale: f32,
     scroll_x: std::cell::Cell<f32>,
     editor: PlainEditor<()>,
+    history: EditHistory,
     fonts: std::sync::Arc<ResidentFontStore>,
     font_epoch: u64,
     font_cx: FontContext,
@@ -164,7 +222,7 @@ impl InlineTextEditor {
         let font_cx = if font_epoch == 0 { FontContext::new() } else { resident };
         let mut this = Self {
             box_rect: Rect::new(0.0, 0.0, 120.0, 22.0),
-            scale, scroll_x: std::cell::Cell::new(0.0), editor, fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
+            scale, scroll_x: std::cell::Cell::new(0.0), editor, history: EditHistory::default(), fonts, font_epoch, font_cx, layout_cx: LayoutContext::new(),
         };
         this.refresh_fonts_for_text();
         this.editor.driver(&mut this.font_cx, &mut this.layout_cx).select_all();
@@ -217,11 +275,44 @@ impl InlineTextEditor {
     pub fn selected_text(&self) -> Option<&str> { self.editor.selected_text() }
 
     pub fn delete_selection(&mut self) {
+        let before = self.snapshot();
         self.editor.driver(&mut self.font_cx, &mut self.layout_cx).delete_selection();
+        self.record(before, false);
+        self.refresh_fonts_for_text();
+    }
+
+    fn snapshot(&self) -> EditSnapshot {
+        let text = self.committed_text();
+        let selection = self.editor.raw_selection();
+        let clamp = |index: usize| floor_char_boundary(&text, index);
+        EditSnapshot { anchor: clamp(selection.anchor().index()), focus: clamp(selection.focus().index()), text }
+    }
+
+    fn record(&mut self, before: EditSnapshot, typing: bool) {
+        let after = self.snapshot();
+        self.history.record(before, &after, typing);
+    }
+
+    fn restore(&mut self, snapshot: EditSnapshot) {
+        self.editor.set_text(&snapshot.text);
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).select_byte_range(snapshot.anchor, snapshot.focus);
         self.refresh_fonts_for_text();
     }
 
     pub fn handle_key(&mut self, key: &KeyPress) -> InlineEditResult {
+        if let Some(redo) = history_command(key) {
+            if !self.editor.is_composing() && let Some(target) = self.history.step(redo, self.snapshot()) {
+                self.restore(target);
+            }
+            return InlineEditResult::Continue;
+        }
+        let before = self.snapshot();
+        let result = self.apply_key(key);
+        if result == InlineEditResult::Continue { self.record(before, typed_text(key).is_some()); }
+        result
+    }
+
+    fn apply_key(&mut self, key: &KeyPress) -> InlineEditResult {
         match key.keysym {
             KEYSYM_RETURN | KEYSYM_KP_ENTER => {
                 if self.editor.is_composing() {
@@ -295,22 +386,10 @@ impl InlineTextEditor {
                             .driver(&mut self.font_cx, &mut self.layout_cx)
                             .select_all();
                     }
-                } else if !key.modifiers.ctrl
-                    && !key.modifiers.alt
-                    && !key.modifiers.logo
-                    && !key.utf8.is_empty()
-                    && !key.utf8.chars().all(char::is_control)
-                {
-                    let filtered: String = key
-                        .utf8
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    if !filtered.is_empty() {
-                        self.editor
-                            .driver(&mut self.font_cx, &mut self.layout_cx)
-                            .insert_or_replace_selection(&filtered);
-                    }
+                } else if let Some(text) = typed_text(key) {
+                    self.editor
+                        .driver(&mut self.font_cx, &mut self.layout_cx)
+                        .insert_or_replace_selection(&text);
                 }
             }
         }
@@ -319,6 +398,7 @@ impl InlineTextEditor {
     }
 
     pub fn apply_ime(&mut self, ime: &ImeEvent) {
+        let before = self.snapshot();
         let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
         drv.clear_compose();
         if let Some(before) = NonZeroUsize::new(ime.delete_before as usize) {
@@ -342,6 +422,7 @@ impl InlineTextEditor {
             });
             drv.set_compose(preedit, cursor);
         }
+        self.record(before, false);
         self.refresh_fonts_for_text();
     }
 
@@ -388,6 +469,7 @@ impl InlineTextEditor {
     }
 
     pub fn set_text_and_select_end(&mut self, text: &str) {
+        self.history = EditHistory::default();
         self.editor.set_text(text);
         let mut drv = self.editor.driver(&mut self.font_cx, &mut self.layout_cx);
         drv.move_to_text_end();

@@ -3411,6 +3411,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut changed_layer_rows: Option<Vec<layer_core::authored::OccurrenceHandle>> = None;
         let host_report=action.is_host_report();
         let (mut changed, mut wake) = match action {
+            UiAction::TextEdit { .. } => return Err("Text editing runs in the focused text field".into()),
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {

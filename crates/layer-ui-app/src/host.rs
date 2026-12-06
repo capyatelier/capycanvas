@@ -447,6 +447,7 @@ pub struct WorkspaceHost {
     state: HostState, components: Components<CapyComponent>, damage: PodDamageTracker,
     inputs: ctk::retained::InputLayouts<LayoutTree>, scroll_offsets: Vec<ScrollHitOffset>,
     pending_layer_context: Option<PendingLayerContext>,
+    text_edit_target: Option<NodeId>,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
     reported_popup_open: bool,
@@ -465,7 +466,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, key_modifiers: KeyModifiers::default(), repaint_panel: None, reported_popup_open: false,
+            pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None, reported_popup_open: false,
         }
     }
 
@@ -888,6 +889,11 @@ impl WorkspaceHost {
         self.pending_layer_context = None;
         self.sync_popup_viewport(layout.viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
+        let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
+            .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
+        if let Some(node) = text_entry {
+            return self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
+        }
         let ctx_layout = layout.clone();
         let scrollbar_changed = self.state.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
@@ -1004,6 +1010,12 @@ impl WorkspaceHost {
         self.sync_ime_composing();
         let focused = self.focused_input_owner();
         let composing = focused.filter(|_| self.components.focus().is_ime_composing());
+        if composing.is_none() && ctk::text_edit::context_menu_key(key)
+            && let Some(entry) = self.components.focus().focused_entry().copied().filter(|e| e.takes_text) {
+            let hit = LocalHit::probe(entry.mount, entry.part_key);
+            let anchor = self.state.layout.hits.visible_rect(&self.scroll_offsets, |h| *h == hit).unwrap_or_default();
+            return self.open_text_edit_menu(entry.node, anchor, now_ns);
+        }
         let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
         let capture = self.components.captured_owner();
         let priority = [composing, popup, capture];
@@ -1068,6 +1080,25 @@ impl WorkspaceHost {
         let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
         self.state.apply_update(&mut self.components, update, &mut win);
         self.finish_outcome(win, now_ns)
+    }
+
+    fn open_text_edit_menu(&mut self, node: NodeId, anchor: Rect, now_ns: u64) -> UiEventOutcome {
+        let Some(snap) = self.state.snapshot.as_deref() else { return UiEventOutcome::default() };
+        let model = layer_ui::text_edit_context_menu(snap.settings.platform, &snap.settings.localization);
+        let mount = self.components.focus().entries().iter().find(|e| e.node == node).map(|e| e.mount);
+        self.set_focused_a11y_node_keyboard(Some(node));
+        self.text_edit_target = Some(node);
+        let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
+        let source = MenuSource::Frozen(AppPopupKey::TextEdit, std::sync::Arc::new(model));
+        open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, mount.map(|mount| (mount, Some(node))), &mut win);
+        self.finish_outcome(win, now_ns)
+    }
+
+    fn run_text_edit(&mut self, action: layer_ui::TextEditAction, now_ns: u64) -> UiEventOutcome {
+        let Some(node) = self.text_edit_target.take() else { return UiEventOutcome::default() };
+        self.set_focused_a11y_node_keyboard(Some(node));
+        let keysym = action.letter().chars().next().map_or(0, u32::from);
+        self.key_event(&KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } }, now_ns)
     }
 
     pub fn paste_text(&mut self, node: NodeId, text: String, now_ns: u64) -> UiEventOutcome {
@@ -1347,6 +1378,11 @@ impl WorkspaceHost {
                         if self.state.panels.arm_palette_name(request, id, ack_floor) {
                             out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                         }
+                    }
+                    AppIntent::Session(SessionCommand::Ui(UiAction::TextEdit { action })) => {
+                        let edited = self.run_text_edit(action, now_ns);
+                        out.merge_changes(&edited);
+                        out.ops.extend(edited.ops);
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::OpenMenu { source, anchor, opener } => {

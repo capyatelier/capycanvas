@@ -460,6 +460,7 @@ fn menu_is_live(
         }
         AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
         AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
+        AppPopupKey::TextEdit => true,
     }
 }
 

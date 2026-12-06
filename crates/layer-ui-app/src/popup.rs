@@ -16,6 +16,7 @@ pub enum AppPopupKey {
     PanelContext(PanelMenuKey),
     LayerContext { request: u64, target: layer_ui::LayerContextTarget },
     Dialog(crate::dialogs::DialogItem),
+    TextEdit,
 }
 
 impl AppPopupKey {
@@ -37,7 +38,7 @@ impl AppPopupKey {
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
-            Self::PanelContext(_) | Self::Dialog(_) => return None,
+            Self::PanelContext(_) | Self::Dialog(_) | Self::TextEdit => return None,
         })
     }
 

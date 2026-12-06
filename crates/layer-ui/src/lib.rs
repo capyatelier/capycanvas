@@ -258,7 +258,7 @@ pub use shortcut_page::{
 };
 pub use shortcuts::{
     BindingScope, GAMEPAD_BUTTONS, GESTURE_TRIGGERS, GestureTrigger, HoldKey, KeyChord, NativeKeyBinding, MODIFIER_CAPTURE, ShortcutAction, ShortcutCapture, ShortcutCaptureIcon, ShortcutDefinition, ShortcutKeyInput, ShortcutRow, TextEditAction, shortcut_key,
-    TextEditMenuItem, text_edit_menu, text_edit_menu_localized,
+    TextEditMenuItem, text_edit_context_menu, text_edit_menu, text_edit_menu_localized,
 };
 pub use theme::{
     ACCENTS, DEFAULT_ACCENT, HexColor, TRANSPARENCY_CHECKER, TRANSPARENCY_CHECKER_CELL, Theme,
@@ -1760,6 +1760,7 @@ pub struct UiState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiAction {
     Phone { action: PhoneAction },
+    TextEdit { action: TextEditAction },
     FileDrop { id: u32, intent: ImportIntent },
     ColorSlotMenu { slot: ColorSlot, library: bool },
     LayerContextMenu { request: u64, target: LayerContextTarget },

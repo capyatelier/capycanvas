@@ -5948,6 +5948,38 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
 }
 
 #[test]
+fn t8_text_fields_open_cut_copy_paste_select_all_from_the_menu_key_and_right_click() {
+    let mut h = A11yHarness::windows();
+    let open = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
+    h.sync(open.into_ui_actions());
+    let field = crate::a11y::COMMAND_SEARCH_NODE_ID;
+    for c in "zoom".chars() { let typed = h.key(u32::from(c), &c.to_string(), KeyModifiers::default()); h.sync(typed.into_ui_actions()); }
+    let labels = |h: &A11yHarness| h.host.active_menu_popup().map(|menu| menu.items.iter().filter_map(|item| match &item.action {
+        Some(UiAction::TextEdit { action }) => Some(*action),
+        _ => None,
+    }).collect::<Vec<_>>()).unwrap_or_default();
+    let pick = |h: &mut A11yHarness, wanted: layer_ui::TextEditAction| {
+        let rect = h.host.active_menu_popup().unwrap().items.iter()
+            .find(|item| item.action == Some(UiAction::TextEdit { action: wanted })).unwrap().rect;
+        h.host.popup_pointer_click(h.host.menu_row_center(rect))
+    };
+    use layer_ui::TextEditAction as T;
+    assert!(h.key(ctk::text_edit::KEYSYM_MENU, "", KeyModifiers::default()).consumed);
+    assert_eq!(labels(&h), [T::Cut, T::Copy, T::Paste, T::SelectAll]);
+    let selected = pick(&mut h, T::SelectAll);
+    assert!(selected.ui_actions().next().is_none() && h.host.active_menu_popup().is_none());
+    assert_eq!(h.host.focused_a11y_node(), Some(field));
+    let t = h.tick();
+    h.host.build_scene(h.viewport, 1.0, Some(true), t);
+    let bounds = h.host.build_accessibility_tree().nodes.iter().find(|(id, _)| *id == field).and_then(|(_, node)| node.bounds()).unwrap();
+    h.host.secondary_click([(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5], t);
+    assert_eq!(labels(&h), [T::Cut, T::Copy, T::Paste, T::SelectAll]);
+    let cut = pick(&mut h, T::Cut);
+    assert!(cut.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if text == "zoom")), "{:?}", cut.ops);
+    assert_eq!(h.host.focused_a11y_node(), Some(field));
+}
+
+#[test]
 fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
     let mut h = A11yHarness::windows();
     h.focus(h.host.focus_entries()[0].node);
