@@ -1720,7 +1720,7 @@ impl OwnerRuntime {
                 ..
             }
         );
-        match self.session.dispatch(action) {
+        match self.session.dispatch_user_action(action) {
             Ok(mut change) => {
                 self.dispatch_host_requests(&mut change);
                 self.pending_regions |= change.regions;
@@ -3087,7 +3087,7 @@ impl OwnerLoopState {
                 self.rt.flush_batch_snapshot();
                 let now_ns = self.rt.now_ns();
                 self.rt.note_action_continuity(&action, now_ns);
-                let res = match self.rt.session.dispatch(action) {
+                let res = match self.rt.session.dispatch_user_action(action) {
                     Ok(mut change) => {
                         self.rt.action_seq += 1;
                         self.rt.pending_regions |= change.regions;

@@ -1565,6 +1565,63 @@ fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
 }
 
 #[test]
+fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_failure() {
+    use layer_ui::{ManagerPage, WorkspaceCommand, WorkspaceInput, workspace_input_action};
+    use layer_ui_owner::OwnerMsg;
+    let workspaces_dir = unique_workspaces_dir("refused-during-change");
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1280, 820]).with_workspaces_dir(workspaces_dir.clone()))
+        .expect("launch headless app");
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    assert!(wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
+    app.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage }).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        snapshot().workspace_manager.as_deref().is_some_and(|v| v.page == Some(ManagerPage::Workspaces) && !v.busy)
+    }));
+    let layers = snapshot().document.layers.len();
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        snapshot().host.notice.is_some()
+    }), "the refusal is shown as a notice");
+    let refused = snapshot();
+    assert_eq!(refused.host.notice.as_ref().unwrap().text, "A workspace change is in progress");
+    assert_eq!(refused.host.host_error, None, "a refusal never asks to restart the canvas");
+    assert_eq!(refused.document.layers.len(), layers);
+    app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        snapshot().document.layers.len() == layers + 1
+    }), "editing continues once the manager closes");
+    assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().host_error, None);
+    headless.close();
+    let _ = std::fs::remove_dir_all(&workspaces_dir);
+}
+
+#[test]
+fn restart_canvas_clears_a_host_failure_and_painting_continues() {
+    use layer_ui_owner::OwnerMsg;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1504, 1003])).expect("launch headless app");
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0 });
+    assert!(wait_until(Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.host_error.is_some())), "a failed host report is a host failure");
+    app.owner.send(OwnerMsg::RestartCanvas);
+    let before = headless.wait_idle(Duration::from_secs(10)).expect("Restart canvas clears the failure");
+    let area = before.work_area_logical;
+    let center = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    headless.pen_stroke(&(0..=12).map(|i| ([center[0] + i as f32 * 10.0, center[1]], 0.7)).collect::<Vec<_>>(), 8);
+    headless.sync_shell();
+    assert!(wait_until(Duration::from_secs(10), || app.query_owner()
+        .is_ok_and(|q| q.document_revision > before.document_revision && q.frames_idle && q.host_error.is_none())),
+        "a stroke after Restart canvas commits");
+    headless.close();
+}
+
+#[test]
 fn keymap_exports_to_the_chosen_file_and_imports_it_into_the_shared_preview() {
     use ctk_runtime::services::{FileChoice, FileChooserMode};
     use layer_ui::{PreferenceAction, SettingsPage};
