@@ -898,6 +898,11 @@ impl InputRouter {
                 press_grant,
                 time,
             } => {
+                if let Some((active_target, active_button)) = self.pointer_capture
+                    && pressed && button == active_button {
+                    self.pointer_capture = None;
+                    self.finish_pointer((active_target, button), PointerPhase::Cancel, scale, modifiers, time, &mut emit);
+                }
                 if let Some((active_target, active_button)) = self.pointer_capture {
                     if pressed || button != active_button {
                         return;
@@ -1878,6 +1883,31 @@ mod tests {
             let released = f.send(button(false, 40));
             assert!(!released.iter().any(|action| matches!(action, RouterAction::ContentPointer { .. })), "{name}: the later release reaches nothing");
             assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { .. })), "{name}: the later release activates nothing");
+        }
+    }
+
+    #[test]
+    fn a_press_of_a_button_already_held_ends_the_press_whose_release_was_lost() {
+        let modifiers = KeyModifiers::default();
+        for (name, at) in [("a header button", [100.0, 20.0]), ("a canvas stroke", [500.0, 500.0])] {
+            let mut f = RouterFixture::new();
+            let button = |pressed, ns| RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(ns),
+            };
+            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+            f.send(button(true, 20));
+            f.ui_rx.try_iter().for_each(drop);
+            let again = f.send(button(true, 40));
+            let ui: Vec<_> = f.ui_rx.try_iter().filter_map(|msg| match msg {
+                ShellUiMsg::Pointer { phase, .. } => Some(phase),
+                _ => None,
+            }).collect();
+            let content: Vec<_> = again.iter().filter_map(|action| match action {
+                RouterAction::ContentPointer { phase, .. } => Some(*phase),
+                _ => None,
+            }).collect();
+            assert_eq!([ui, content].concat(), [PointerPhase::Cancel, PointerPhase::Down], "{name}: the lost press ends once and the new one lands");
+            assert!(f.router.has_pointer_capture(), "{name}");
         }
     }
 
