@@ -211,9 +211,11 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAttach<'local>(
     class: JClass<'local>,
     surfaces: JObjectArray<'local>,
 ) {
-    if let Err(cause) = attach(&mut env, &class, &surfaces) {
-        let _ = env.throw_new("java/lang/IllegalStateException", cause);
-    }
+    crate::jni_entry((), || {
+        if let Err(cause) = attach(&mut env, &class, &surfaces) {
+            let _ = env.throw_new("java/lang/IllegalStateException", cause);
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -228,17 +230,19 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     visible: jboolean,
     transform_hint: jint,
 ) {
-    let Some(host) = HOST.get() else { return };
-    host.update_view(|view| {
-        if width > 0 && height > 0 {
-            view.physical = [width as u32, height as u32];
-        }
-        view.density = density;
-        view.smallest_display_dp = smallest_display_dp;
-        view.refresh_hz = refresh_hz;
-        view.visible = visible != 0;
-        view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
-    });
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        host.update_view(|view| {
+            if width > 0 && height > 0 {
+                view.physical = [width as u32, height as u32];
+            }
+            view.density = density;
+            view.smallest_display_dp = smallest_display_dp;
+            view.refresh_hz = refresh_hz;
+            view.visible = visible != 0;
+            view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
+        });
+    })
 }
 
 fn buffer_quarter_turns(transform_hint: jint) -> u32 {
@@ -261,11 +265,13 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     predicted: jboolean,
     prediction_available: jboolean,
 ) {
-    let Some(host) = HOST.get() else { return };
-    let receipt_ns = ctk_runtime::linux::monotonic_ns();
-    if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
-        host.post(ShellEvent::Motion(event));
-    }
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let receipt_ns = ctk_runtime::linux::monotonic_ns();
+        if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
+            host.post(ShellEvent::Motion(event));
+        }
+    })
 }
 
 struct ContentFile {
@@ -300,8 +306,10 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDrag<'local>(
     y: jfloat,
     mime_types: JObjectArray<'local>,
 ) -> jboolean {
-    let Some(host) = HOST.get() else { return 0 };
-    host.drag(action, [x, y], strings(&mut env, &mime_types)).into()
+    crate::jni_entry(0, || {
+        let Some(host) = HOST.get() else { return 0 };
+        host.drag(action, [x, y], strings(&mut env, &mime_types)).into()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -313,8 +321,10 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDropped<'local>(
     uris: JObjectArray<'local>,
     names: JObjectArray<'local>,
 ) {
-    let Some(host) = HOST.get() else { return };
-    let files = strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names))
-        .map(|(uri, name)| FileHandle::new(ContentFile { uri, name })).collect();
-    host.dropped([x, y], files);
+    crate::jni_entry((), || {
+        let Some(host) = HOST.get() else { return };
+        let files = strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names))
+            .map(|(uri, name)| FileHandle::new(ContentFile { uri, name })).collect();
+        host.dropped([x, y], files);
+    })
 }

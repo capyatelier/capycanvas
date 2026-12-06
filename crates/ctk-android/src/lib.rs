@@ -16,3 +16,39 @@ pub use host::NativeWindow;
 pub use looper::FrameTimeline;
 #[cfg(target_os = "android")]
 pub use shell::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
+
+pub fn jni_entry<T>(fallback: T, body: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod jni_tests {
+    #[test]
+    fn a_panicking_jni_call_returns_its_fallback_instead_of_unwinding_into_java() {
+        assert_eq!(super::jni_entry(-1, || -> i32 { std::panic::resume_unwind(Box::new("load failed")) }), -1);
+        assert_eq!(super::jni_entry(-1, || 3), 3);
+    }
+
+    #[test]
+    fn every_jni_function_of_the_ctk_android_shell_and_app_runs_inside_jni_entry() {
+        let mut pending = ["src", "../../apps/layer-android-gpu/src"].map(|dir| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).to_vec();
+        let (mut functions, mut unguarded) = (0, Vec::new());
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(path).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") { continue; }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for function in source.split("extern \"system\" fn ").skip(1) {
+                functions += 1;
+                let (signature, body) = function.split_once('{').unwrap();
+                if !["crate::jni_entry(", "ctk_android::jni_entry("].iter().any(|guard| body.trim_start().starts_with(guard)) {
+                    unguarded.push(signature.split('(').next().unwrap().to_owned());
+                }
+            }
+        }
+        assert!(functions >= 6, "{functions}");
+        assert!(unguarded.is_empty(), "{unguarded:?}");
+    }
+}

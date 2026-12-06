@@ -99,16 +99,18 @@ pub extern "system" fn Java_art_capycanvas_gpu_GpuActivity_launch<'local>(
     no_backup: JString<'local>,
     cache: JString<'local>,
 ) {
-    static LOGCAT: std::sync::Once = std::sync::Once::new();
-    LOGCAT.call_once(|| crate::logcat::forward_stderr("CapyGpu"));
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let launched = storage_roots(&mut env, &files, &no_backup, &cache).and_then(|roots| {
-        std::thread::Builder::new().name("capy-gpu-app".into()).spawn(move || run(roots)).map(drop).map_err(|error| error.to_string())
-    });
-    if let Err(cause) = launched {
-        RUNNING.store(false, Ordering::Release);
-        let _ = env.throw_new("java/lang/IllegalStateException", cause);
-    }
+    ctk_android::jni_entry((), || {
+        static LOGCAT: std::sync::Once = std::sync::Once::new();
+        LOGCAT.call_once(|| crate::logcat::forward_stderr("CapyGpu"));
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let launched = storage_roots(&mut env, &files, &no_backup, &cache).and_then(|roots| {
+            std::thread::Builder::new().name("capy-gpu-app".into()).spawn(move || run(roots)).map(drop).map_err(|error| error.to_string())
+        });
+        if let Err(cause) = launched {
+            RUNNING.store(false, Ordering::Release);
+            let _ = env.throw_new("java/lang/IllegalStateException", cause);
+        }
+    })
 }
