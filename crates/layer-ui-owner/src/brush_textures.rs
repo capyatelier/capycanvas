@@ -31,41 +31,56 @@ fn bundled_rgba(id: u32) -> Option<Vec<u8>> {
     Some(atlas)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewSource { Toolbar, Pad }
+
+impl PreviewSource {
+    fn namespace(self) -> u32 {
+        match self { Self::Toolbar => TextureNamespace::BrushStamp, Self::Pad => TextureNamespace::StrokePad }.id()
+    }
+}
+
+#[derive(Default)]
+struct PreviewSlot {
+    token: Option<u64>,
+    inflight: Option<u64>,
+    expected: Option<u64>,
+    waiting: Option<(u64, BrushStamp)>,
+}
+
+impl PreviewSlot {
+    fn set_token(&mut self, token: Option<u64>) {
+        *self = Self { token, inflight: self.inflight, ..Self::default() };
+    }
+}
+
 pub(crate) struct BrushTextureUploads {
     worker: SerialWorker,
     owner: OwnerSender,
     next_ticket: u64,
     swatches: HashMap<u32, u64>,
-    preview_token: Option<u64>,
-    preview_inflight: Option<u64>,
-    preview_expected: Option<u64>,
-    preview_waiting: Option<(u64, BrushStamp)>,
+    previews: [PreviewSlot; 2],
 }
 
 impl BrushTextureUploads {
     pub fn new(worker: SerialWorker, owner: OwnerSender) -> Self {
-        Self {
-            worker, owner, next_ticket: 0, swatches: HashMap::new(),
-            preview_token: None, preview_inflight: None, preview_expected: None, preview_waiting: None,
-        }
+        Self { worker, owner, next_ticket: 0, swatches: HashMap::new(), previews: Default::default() }
     }
 
     pub fn reset_renderer(&mut self) {
         self.swatches.clear();
-        self.set_preview_token(self.preview_token);
+        for slot in &mut self.previews { slot.set_token(slot.token); }
     }
 
-    pub fn set_preview_token(&mut self, token: Option<u64>) {
-        self.preview_token = token;
-        self.preview_expected = None;
-        self.preview_waiting = None;
-    }
+    fn slot(&mut self, source: PreviewSource) -> &mut PreviewSlot { &mut self.previews[source as usize] }
+
+    pub fn set_preview_token(&mut self, source: PreviewSource, token: Option<u64>) { self.slot(source).set_token(token); }
 
     pub fn swatch_pending(&self, id: u32) -> bool { self.swatches.contains_key(&id) }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pending(&self) -> bool {
-        !self.swatches.is_empty() || self.preview_inflight.is_some() || self.preview_waiting.is_some()
+        !self.swatches.is_empty() || self.previews.iter().any(|slot| slot.inflight.is_some() || slot.waiting.is_some())
     }
 
     fn submit(&mut self, key: TextureKey, pool: TexturePoolSpec, [width, height]: [u32; 2],
@@ -98,20 +113,23 @@ impl BrushTextureUploads {
         }
     }
 
-    pub fn queue_preview(&mut self, token: u64, stamp: BrushStamp) {
-        if self.preview_token != Some(token) { return; }
-        self.preview_expected = None;
-        self.preview_waiting = Some((token, stamp));
-        self.resume_preview();
+    pub fn queue_preview(&mut self, source: PreviewSource, token: u64, stamp: BrushStamp) {
+        let slot = self.slot(source);
+        if slot.token != Some(token) { return; }
+        slot.expected = None;
+        slot.waiting = Some((token, stamp));
+        self.resume_preview(source);
     }
 
-    pub fn resume_preview(&mut self) {
-        if self.preview_inflight.is_some() { return; }
-        if let Some((token, stamp)) = self.preview_waiting.take() {
-            let key = brush_stamp_key(token, &stamp);
-            let ticket = self.submit_mask(key, brush_stamp_pool(), stamp);
-            self.preview_inflight = ticket;
-            self.preview_expected = ticket;
+    pub fn resume_preview(&mut self, source: PreviewSource) {
+        let slot = &mut self.previews[source as usize];
+        if slot.inflight.is_some() { return; }
+        if let Some((token, stamp)) = slot.waiting.take() {
+            let key = brush_stamp_key(source.namespace(), token, &stamp);
+            let ticket = self.submit_mask(key, brush_stamp_pool(source == PreviewSource::Pad), stamp);
+            let slot = self.slot(source);
+            slot.inflight = ticket;
+            slot.expected = ticket;
         }
     }
 
@@ -123,11 +141,12 @@ impl BrushTextureUploads {
                 self.swatches.remove(&id);
                 true
             }
-            Some(TextureNamespace::BrushStamp) => {
-                if self.preview_inflight != Some(ready.ticket) { return None; }
-                self.preview_inflight = None;
-                self.preview_expected.take() == Some(ready.ticket)
-                    && self.preview_token == Some(ready.key.id)
+            Some(namespace @ (TextureNamespace::BrushStamp | TextureNamespace::StrokePad)) => {
+                let source = if namespace == TextureNamespace::StrokePad { PreviewSource::Pad } else { PreviewSource::Toolbar };
+                let slot = self.slot(source);
+                if slot.inflight != Some(ready.ticket) { return None; }
+                slot.inflight = None;
+                slot.expected.take() == Some(ready.ticket) && slot.token == Some(ready.key.id)
             }
             _ => false,
         };
@@ -137,13 +156,15 @@ impl BrushTextureUploads {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct BrushPreviewUpload {
+    source: PreviewSource,
     token: Option<u64>,
     pub(crate) known: Option<u64>,
     pub(crate) pending: bool,
 }
 impl BrushPreviewUpload {
+    pub fn new(source: PreviewSource) -> Self { Self { source, token: None, known: None, pending: false } }
+
     pub fn set_token(&mut self, token: Option<u64>) {
         self.token = token;
         self.known = None;
@@ -161,21 +182,25 @@ impl BrushPreviewUpload {
         if session.engine().has_active_stroke() { return; }
         let Some(token) = self.token else { return };
         if !self.pending {
-            uploads.resume_preview();
+            uploads.resume_preview(self.source);
             return;
         }
-        match session.toolbar_stamp(session.state().toolbar_context(), self.known) {
+        let stamp = match self.source {
+            PreviewSource::Toolbar => session.toolbar_stamp(session.state().toolbar_context(), self.known),
+            PreviewSource::Pad => session.brush_pad_stamp(self.known),
+        };
+        match stamp {
             Ok(Some(stamp)) => {
                 self.pending = stamp.pending;
                 if !stamp.alpha.is_empty() && stamp.width > 0 && stamp.height > 0 {
                     self.known = Some(stamp.request_id);
-                    uploads.queue_preview(token, stamp);
+                    uploads.queue_preview(self.source, token, stamp);
                 }
             }
             Ok(None) => {}
             Err(_) => self.pending = false,
         }
-        uploads.resume_preview();
+        uploads.resume_preview(self.source);
     }
 }
 
@@ -235,22 +260,23 @@ mod tests {
         let worker = SerialWorker::new("capy-pixels").unwrap();
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(worker, owner);
-        uploads.set_preview_token(Some(1));
-        uploads.queue_preview(1, stamp(20, 1., 1, 1));
-        uploads.queue_preview(1, stamp(40, 2., 2, 1));
-        uploads.queue_preview(1, stamp(80, 3., 3, 1));
+        let toolbar = PreviewSource::Toolbar;
+        uploads.set_preview_token(toolbar, Some(1));
+        uploads.queue_preview(toolbar, 1, stamp(20, 1., 1, 1));
+        uploads.queue_preview(toolbar, 1, stamp(40, 2., 2, 1));
+        uploads.queue_preview(toolbar, 1, stamp(80, 3., 3, 1));
         let OwnerMsg::BrushPixelsReady(stale) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("pixel receipt") };
         assert!(uploads.accept(stale).is_none());
         assert!(rx.try_recv().is_err());
-        uploads.resume_preview();
+        uploads.resume_preview(toolbar);
         let OwnerMsg::BrushPixelsReady(latest) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("pixel receipt") };
         let Some(CompMsg::UploadTexture { width, height, key, rgba, .. }) = uploads.accept(latest) else { panic!("latest preview") };
         assert_eq!((width, height), (3, 1));
         assert_eq!(f32::from_bits((key.sub_id >> 32) as u32), 3.);
         assert_eq!(rgba, vec![80; 12]);
 
-        uploads.queue_preview(1, stamp(90, 4., 1, 1));
-        uploads.set_preview_token(Some(2));
+        uploads.queue_preview(toolbar, 1, stamp(90, 4., 1, 1));
+        uploads.set_preview_token(toolbar, Some(2));
         let OwnerMsg::BrushPixelsReady(cancelled) = rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("pixel receipt") };
         assert!(uploads.accept(cancelled).is_none());
     }

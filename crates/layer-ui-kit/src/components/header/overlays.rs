@@ -263,12 +263,29 @@ pub struct FloatingPanel<'a, I, K> {
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
+    pub pad: Option<FloatingPad>,
+}
+
+pub struct FloatingPad {
+    pub texture: Option<u64>,
+    pub ink: [f32; 4],
 }
 
 impl<I, K> FloatingPanel<'_, I, K> {
     fn header_height(theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
         (m.typography.caption.line_height + m.typography.header.line_height).max(m.control_height) + m.spacing.sm
+    }
+
+    fn frame(theme: &CapyTheme, bounds: Rect) -> DialogFrame {
+        let m = &theme.metrics;
+        DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset: m.spacing.lg, gap: m.spacing.md }
+    }
+
+    pub fn pad_rect(theme: &CapyTheme, bounds: Rect) -> Rect {
+        let header = Self::header_height(theme);
+        let layout = Self::frame(theme, bounds).layout([header + theme.metrics.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT, bounds.height, 0.0]);
+        Rect::new(layout.header.x, layout.header.max_y() - layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT, layout.header.width, layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT)
     }
 
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
@@ -470,8 +487,9 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let m = &theme.metrics;
     let (caption, heading) = (m.typography.caption, m.typography.header);
     let header_height = FloatingPanel::<I, K>::header_height(theme);
-    let frame = DialogFrame { area: panel.bounds, width: panel.bounds.width, align: DialogAlign::Fill, inset: m.spacing.lg, gap: m.spacing.md };
-    let layout = frame.layout([header_height, panel.bounds.height, 0.0]);
+    let pad_height = panel.pad.as_ref().map_or(0.0, |_| m.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
+    let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_height + pad_height, panel.bounds.height, 0.0]);
+    let pad = panel.pad.as_ref().map(|pad| (pad, FloatingPanel::<I, K>::pad_rect(theme, panel.bounds)));
     let tools: Vec<_> = panel.tools.iter().map(|tool| {
         let part = OverlayPart::Form(tool.item);
         (tool, part.node().expect("form parts have nodes"), controls.hit(part))
@@ -492,6 +510,15 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
         DialogSlot::Header => {
+            if let Some((pad, area)) = pad {
+                ctx.declare(area).radii(ctk_scene::Radii::uniform(m.radius.control)).fill(theme.palette.brush_pad_fill)
+                    .border(ctk::Border::new(theme.palette.border, m.border.thin)).finish();
+                if let Some(texture) = pad.texture {
+                    let [r, g, b, a] = pad.ink;
+                    ctx.declare(area).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
+                }
+            }
+            let rect = Rect::new(rect.x, rect.y, rect.width, header_height);
             ctx.hit_unconditional(rect, grip);
             let side = style.response_height.min(rect.height);
             let mut right = rect.max_x();

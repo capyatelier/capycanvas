@@ -9,7 +9,7 @@ use crate::capy_app::{
 };
 #[cfg(test)]
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
-use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads};
+use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSource};
 use crate::filter_previews::FilterPreviewUpload;
 use crate::worker::SerialWorker;
 use crate::owner_state::{
@@ -596,6 +596,7 @@ struct OwnerRuntime {
     thumbnails: ThumbnailUploadQueue,
     pending_brush_swatches: Vec<(u32, Option<u64>)>,
     brush_preview: BrushPreviewUpload,
+    brush_pad: BrushPreviewUpload,
     brush_textures: BrushTextureUploads,
     filter_previews: FilterPreviewUpload,
     requests: HostRequests,
@@ -1338,6 +1339,7 @@ impl OwnerRuntime {
         self.pending_regions &= !change.regions;
         if change.regions & (layer_ui::regions::BRUSH | layer_ui::regions::DOCUMENT | layer_ui::regions::CAMERA | layer_ui::regions::SETTINGS) != 0 {
             self.brush_preview.pending = self.brush_preview.enabled();
+            self.brush_pad.pending = self.brush_pad.enabled();
         }
         let proof = self.proof.revision(self.session.engine().backend().proof_owner);
         let mut next = self.snapshot.publish_session_with_proof(&mut self.session, change, self.action_seq,
@@ -2314,6 +2316,7 @@ impl OwnerRuntime {
         let now = self.now_ns();
         self.filter_previews.reset(now);
         self.brush_preview.invalidate();
+        self.brush_pad.invalidate();
         self.brush_textures.reset_renderer();
         let _ = self.session.set_viewport(
             self.logical_viewport(),
@@ -2549,7 +2552,7 @@ impl OwnerRuntime {
             #[cfg(any(test, feature = "test-support"))]
             workspace_images_pending: !self.thumbnails.deferred.is_empty() || !self.thumbnails.pending.is_empty()
                 || !self.thumbnails.deferred_uploads.is_empty() || !self.pending_brush_swatches.is_empty()
-                || self.brush_preview.pending || self.brush_textures.pending(),
+                || self.brush_preview.pending || self.brush_pad.pending || self.brush_textures.pending(),
             #[cfg(any(test, feature = "test-support"))]
             stats: engine.backend().stats.clone(),
         }
@@ -2789,7 +2792,8 @@ impl OwnerRuntime {
             batch_accepted_ns: 0,
             thumbnails: ThumbnailUploadQueue::new(owner_tx.clone()),
             pending_brush_swatches: Vec::new(),
-            brush_preview: BrushPreviewUpload::default(),
+            brush_preview: BrushPreviewUpload::new(PreviewSource::Toolbar),
+            brush_pad: BrushPreviewUpload::new(PreviewSource::Pad),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
@@ -3142,7 +3146,11 @@ impl OwnerLoopState {
             }
             OwnerMsg::SetBrushPreview(token) => {
                 self.rt.brush_preview.set_token(token);
-                self.rt.brush_textures.set_preview_token(token);
+                self.rt.brush_textures.set_preview_token(PreviewSource::Toolbar, token);
+            }
+            OwnerMsg::SetBrushPad(token) => {
+                self.rt.brush_pad.set_token(token);
+                self.rt.brush_textures.set_preview_token(PreviewSource::Pad, token);
             }
             OwnerMsg::BrushPixelsReady(ready) => {
                 if let Some(msg) = self.rt.brush_textures.accept(ready) {
@@ -3503,6 +3511,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.advance_window_close();
         }
         self.rt.brush_preview.poll(&mut self.rt.session, &mut self.rt.brush_textures);
+        self.rt.brush_pad.poll(&mut self.rt.session, &mut self.rt.brush_textures);
         self.rt.poll_brush_swatches();
         self.rt.poll_layer_thumbnails();
         let now_wait = self.rt.now_ns();
@@ -5900,11 +5909,11 @@ mod tests {
         let reload = load_monoline(&mut app, &mut uploads);
         assert!(reload == first_load, "eviction changed the immutable preview");
 
-        let mut preview = BrushPreviewUpload::default();
+        let mut preview = BrushPreviewUpload::new(PreviewSource::Toolbar);
         preview.poll(&mut session, &mut uploads);
         assert_eq!(session.renderer_mut().request_count, 3);
         preview.set_token(Some(17));
-        uploads.set_preview_token(Some(17));
+        uploads.set_preview_token(PreviewSource::Toolbar, Some(17));
         preview.poll(&mut session, &mut uploads);
         assert_eq!(session.renderer_mut().request_count, 4);
         let req = session.renderer_mut().complete_next(0x60);
@@ -5913,7 +5922,7 @@ mod tests {
             CompMsg::UploadTexture { key, pool, width, height, rgba } => {
                 assert_eq!(key.id, 17);
                 assert_eq!(key.namespace, layer_ui_app::TextureNamespace::BrushStamp.id());
-                assert_eq!(pool, brush_stamp_pool());
+                assert_eq!(pool, brush_stamp_pool(false));
                 assert_eq!(key.revision, (u64::from(width) << 32) | u64::from(height));
                 assert_eq!(rgba.len(), (width * height * 4) as usize);
                 assert!(rgba.iter().all(|&b| b == 0x60));
@@ -5925,9 +5934,27 @@ mod tests {
         preview.poll(&mut session, &mut uploads);
         assert_eq!(session.renderer_mut().request_count, 4);
         preview.set_token(None);
-        uploads.set_preview_token(None);
+        uploads.set_preview_token(PreviewSource::Toolbar, None);
         preview.poll(&mut session, &mut uploads);
         assert!(rx.try_recv().is_err());
+
+        session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+        session.dispatch(layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::PadSize { size: [400., 64.], scale: 1. } }).unwrap();
+        let mut pad = BrushPreviewUpload::new(PreviewSource::Pad);
+        pad.set_token(Some(5));
+        uploads.set_preview_token(PreviewSource::Pad, Some(5));
+        pad.poll(&mut session, &mut uploads);
+        assert_eq!(session.renderer_mut().request_count, 5, "an open Brush Settings asks for its pad stroke");
+        session.renderer_mut().complete_next(0x70);
+        pad.poll(&mut session, &mut uploads);
+        match next_upload(&mut uploads) {
+            CompMsg::UploadTexture { key, pool, .. } => {
+                assert_eq!((key.namespace, key.id), (layer_ui_app::TextureNamespace::StrokePad.id(), 5));
+                assert_eq!(pool, brush_stamp_pool(true));
+            }
+            _ => panic!("unexpected compositor msg"),
+        }
+        session.dispatch(layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
 
         session.frame(1_000_000, 1_000_000).unwrap();
         assert!(session.filter_previews_idle());

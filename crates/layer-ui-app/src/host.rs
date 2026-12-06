@@ -635,6 +635,9 @@ impl WorkspaceHost {
         shared.filter_preview_textures.retain(|(id, bundled), (rev, _)| *bundled || (*rev == generation && rows.iter().any(|r| ctk::hash_key(r.as_ref()) == *id)));
         shared.filter_preview_textures.len() != before
     }
+    pub fn set_brush_pad(&mut self, texture: Option<u64>) -> bool {
+        std::mem::replace(&mut self.state.brush_settings.pad, texture) != texture
+    }
     pub fn set_toolbar_stamp(&mut self, stamp: Option<(u64, u32, u32, f32, f32)>) -> bool {
         self.state.panels.set_toolbar_stamp(stamp)
     }

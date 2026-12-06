@@ -11183,6 +11183,8 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } }))
         .expect("the mounted panel reports its extent").clone();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    let pad = built.actions.iter().find_map(|a| match a { UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size, .. } } => Some(*size), _ => None });
+    assert!(pad.is_some_and(|[w, h]| w > 200.0 && h == layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT), "the panel sizes its stroke pad: {pad:?}");
     session.dispatch(measure).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_000_000);
     let view = session.state().brush_settings.clone().unwrap();

@@ -84,16 +84,17 @@ pub const PROOF_TEXTURE_KEY: TextureKey = TextureKey {
     revision: 0,
 };
 
-pub fn brush_stamp_key(token: u64, stamp: &layer_ui::BrushStamp) -> TextureKey {
+pub fn brush_stamp_key(namespace: u32, token: u64, stamp: &layer_ui::BrushStamp) -> TextureKey {
     TextureKey {
-        namespace: TextureNamespace::BrushStamp.id(), id: token,
+        namespace, id: token,
         sub_id: (u64::from(stamp.extent.to_bits()) << 32) | u64::from(stamp.view_scale.to_bits()),
         revision: (u64::from(stamp.width) << 32) | u64::from(stamp.height),
     }
 }
 
-pub fn brush_stamp_pool() -> TexturePoolSpec {
-    TexturePoolSpec::Direct { texture_id: TextureNamespace::BrushStamp.texture_base() }
+pub fn brush_stamp_pool(pad: bool) -> TexturePoolSpec {
+    let namespace = if pad { TextureNamespace::StrokePad } else { TextureNamespace::BrushStamp };
+    TexturePoolSpec::Direct { texture_id: namespace.texture_base() }
 }
 
 pub fn layer_thumb_key(layer_id: u64, mask: bool, revision: u64) -> TextureKey {
@@ -711,6 +712,8 @@ pub struct CapyCtkApp {
     status_visible: bool,
     preview_token: u64,
     preview_targets: (bool, Option<u32>, u64),
+    pad_token: Option<u64>,
+    pad_serial: u64,
     waveform_revision: Option<u64>,
     filter_preview_demand: FilterPreviewDemand,
     filter_preview_key: Option<String>,
@@ -730,6 +733,8 @@ impl CapyCtkApp {
             status_visible: false,
             preview_token: 0,
             preview_targets: (false, None, 0),
+            pad_token: None,
+            pad_serial: 0,
             waveform_revision: None,
             filter_preview_demand: FilterPreviewDemand::default(),
             filter_preview_key: None,
@@ -1029,6 +1034,8 @@ impl CtkApp for CapyCtkApp {
                         changed
                     }
                     Some(TextureNamespace::BrushStamp) => false,
+                    Some(TextureNamespace::StrokePad) if Some(key.id) == self.pad_token => self.host.set_brush_pad(Some(texture_id)),
+                    Some(TextureNamespace::StrokePad) => false,
                     Some(TextureNamespace::FilterPreview)
                         if key.sub_id == 1 || (key.revision == self.filter_preview_revision
                             && self.filter_preview_retained.iter().any(|id| ctk::hash_key(id.as_ref()) == key.id)) => {
@@ -1229,6 +1236,13 @@ impl CtkApp for CapyCtkApp {
                 { self.host.set_stamp_preview(id, None); }
             }
             self.preview_targets = preview_targets;
+        }
+        let pad = self.host.snapshot().is_some_and(|snap| snap.brush_settings.as_ref().is_some_and(|view| view.available));
+        if pad != self.pad_token.is_some() {
+            self.pad_serial = self.pad_serial.wrapping_add(1).max(1);
+            self.pad_token = pad.then_some(self.pad_serial);
+            if !pad { self.host.set_brush_pad(None); }
+            actions.push(CapyAction(OwnerMsg::SetBrushPad(self.pad_token)));
         }
         let catalog_rev = self.host.snapshot().map_or(0, |snap| snap.filter_catalog_revision);
         let mut visible = built.panels.requested_filter_previews;

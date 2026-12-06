@@ -92,6 +92,8 @@ pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
     [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]
 }
 
+const BRUSH_PAD_PAPER: Color = Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0);
+
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
     Color::from_rgb_u8(hex.0, alpha)
 }
@@ -177,6 +179,7 @@ pub struct CapyPalette {
     pub layer_thumb_backdrop: Color,
     pub layer_mask_backdrop: Color,
     pub paper_tile_fill: Color,
+    pub brush_pad_fill: Color,
     pub proof_secondary_arc: Color,
     pub swipe_destructive_fill: Color,
     pub marker_outer_ring: Color,
@@ -252,6 +255,7 @@ impl CapyPalette {
             layer_thumb_backdrop: checker_light,
             layer_mask_backdrop: view,
             paper_tile_fill: card,
+            brush_pad_fill: BRUSH_PAD_PAPER,
             proof_secondary_arc: relationship,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
@@ -313,6 +317,7 @@ impl CapyPalette {
             layer_thumb_backdrop: c.surface_subtle,
             layer_mask_backdrop: c.surface_strip,
             paper_tile_fill: c.surface,
+            brush_pad_fill: BRUSH_PAD_PAPER,
             proof_secondary_arc: c.destructive,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             marker_outer_ring: c.shadow.with_alpha(0.5),

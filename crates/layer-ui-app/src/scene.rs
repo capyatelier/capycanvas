@@ -644,7 +644,7 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
-    actions.extend(crate::brush_settings::measure(state, snapshot.as_deref(), viewport, &theme));
+    actions.extend(crate::brush_settings::measure(state, snapshot.as_deref(), viewport, scale, &theme));
     let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
         .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
     if measure != state.last_canvas_bar_measure {

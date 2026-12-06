@@ -127,6 +127,7 @@ pub enum OwnerMsg {
     LayerThumbnailReady { request: u64, pixels: Option<([u32; 2], Vec<u8>)> },
     RequestBrushSwatches(Vec<(u32, Option<u64>)>),
     SetBrushPreview(Option<u64>),
+    SetBrushPad(Option<u64>),
     BrushPixelsReady(BrushPixelsReady),
     SetFilterPreviewDemand(FilterPreviewDemand),
     DecodedFilterPreviews { revision: Option<u64>, rows: Vec<DecodedFilterPreview> },

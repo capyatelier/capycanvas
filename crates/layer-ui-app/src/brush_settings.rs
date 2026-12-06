@@ -9,7 +9,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormTarget, FormToggle, FormValue,
     TileSize,
 };
-use layer_ui_kit::components::header::overlays::{FloatingPanel, PageButton, mount_floating_panel};
+use layer_ui_kit::components::header::overlays::{FloatingPad, FloatingPanel, PageButton, mount_floating_panel};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{Activation, DialogItem};
@@ -32,7 +32,9 @@ pub enum BrushItem {
 #[derive(Default)]
 pub(crate) struct BrushSettingsHost {
     pub(crate) form: FormHost<DialogItem>,
+    pub(crate) pad: Option<u64>,
     measured: Option<([f32; 2], [f32; 2], bool)>,
+    pad_size: Option<([f32; 2], f32)>,
     dragging: bool,
 }
 
@@ -231,23 +233,30 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         side: view.available.then(|| rail(view, form.field(item(BrushItem::Search)), &search)),
         form: if view.available { body(view, form) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
+        pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
     };
     let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, &frame.theme, frame.viewport, &panel);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
-pub(crate) fn measure(state: &mut HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
+pub(crate) fn measure(state: &mut HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2], scale: f32, theme: &layer_ui_kit::CapyTheme) -> Vec<UiAction> {
     let Some(view) = view(snap) else {
         state.brush_settings.measured = None;
-        return None;
+        state.brush_settings.pad_size = None;
+        return Vec::new();
     };
+    let pad = view.available.then(|| FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(theme, layer_ui_kit::bounds_to_rect(view.bounds)))
+        .map(|rect| ([rect.width, rect.height], scale)).filter(|(size, _)| size.iter().all(|v| *v > 0.0));
+    let pad = pad.filter(|pad| state.brush_settings.pad_size.replace(*pad) != Some(*pad))
+        .map(|(size, scale)| brush(BrushSettingsAction::PadSize { size, scale }));
     let extent = if view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
         FloatingPanel::<DialogItem, PropertyTarget>::collapsed_extent(theme, view.bounds.width)
     };
     let key = (extent, viewport, view.available);
-    (state.brush_settings.measured.replace(key) != Some(key)).then(|| brush(BrushSettingsAction::Measure { extent, viewport }))
+    let measure = (state.brush_settings.measured.replace(key) != Some(key)).then(|| brush(BrushSettingsAction::Measure { extent, viewport }));
+    measure.into_iter().chain(pad).collect()
 }
 
 fn context(snap: &UiSnapshot) -> ToolbarContext { snap.brush.toolbar_context }
