@@ -1562,16 +1562,14 @@ impl ScrollView {
                 let track = track?;
                 if !track.band().contains(event.pos) { return None; }
                 let thumb = track.thumb(self.offset_y);
-                if thumb.expand(4.).contains(event.pos) {
-                    self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.offset_y });
-                    return Some(Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key)));
+                let mut u = Update::consumed().with_capture().with_effect(Effect::CancelFling(self.key));
+                if !thumb.expand(4.).contains(event.pos) {
+                    let warped = track.drag_offset(self.offset_y, event.pos[1] - (thumb.y + thumb.height * 0.5));
+                    u = u.with_rebuild();
+                    self.apply_offset(warped, track.max_offset, &mut u);
+                    self.revision = self.revision.wrapping_add(1);
                 }
-                let page = (track.viewport.height * 0.85).max(16.);
-                let next = if event.pos[1] < thumb.y { self.offset_y - page }
-                    else if event.pos[1] > thumb.max_y() { self.offset_y + page } else { return None; };
-                let mut u = Update::consumed().with_effect(Effect::CancelFling(self.key)).with_rebuild();
-                self.apply_offset(next, track.max_offset, &mut u);
-                self.revision = self.revision.wrapping_add(1);
+                self.thumb_drag = Some(ThumbDragState { track, origin_y: event.pos[1], start_offset_y: self.offset_y });
                 Some(u)
             }
             PointerPhase::Move => {

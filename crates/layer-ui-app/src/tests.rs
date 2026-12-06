@@ -13913,7 +13913,7 @@ enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]) }
 enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, scrolled: bool, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool }
 
 impl ClaimSeen {
     fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
@@ -14013,7 +14013,9 @@ impl ClaimRig {
             }
         }
         seen.menu |= host.active_menu_popup().is_some();
-        seen.scrolled |= host.live_scroll_offsets() != start;
+        let end = host.live_scroll_offsets();
+        seen.scrolled |= end != start;
+        seen.scroll_travel = end.iter().zip(&start).map(|(a, b)| (a - b).abs()).sum();
         seen
     }
 }
@@ -14152,6 +14154,12 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
                 _ => None,
             })),
             vec![Mouse], Drag([0.0, 40.0]), Box::new(|s| s.scrolled && !s.moved_panel())),
+        ("6.1 list scrollbar track mouse press warps the thumb to the press, as gtk-primary-button-warps-slider does", "gtksettings.c primary-button-warps-slider", Workspace,
+            Box::new(|h: &WorkspaceHost| h.latest_layout().hits.iter().find_map(|(r, hit)| match h.latest_layout().parts.panel(*hit) {
+                Some((_, PP::Scrollbar { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(ctk_scene::Rect::new(r.x, r.y + r.height * 0.5, r.width, r.height * 0.5)),
+                _ => None,
+            })),
+            vec![Mouse], Tap, Box::new(|s| s.scroll_travel > 400.0)),
         ("6.1 list scrollbar is no target for finger and pen: a hold opens the row's menu", "input.rs:205", Workspace,
             Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))
                 .map(|r| ctk_scene::Rect::new(r.x, r.y + 2.0, r.width, 36.0))),
