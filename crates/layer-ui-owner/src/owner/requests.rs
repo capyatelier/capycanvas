@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
-use layer_ui::{ColorEditorDialogAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
+use layer_ui::{ChooserFolder, ColorEditorDialogAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
@@ -26,7 +26,7 @@ struct RequestId {
 
 enum ResultKind {
     Action(Result<(), String>),
-    Reused(Option<SaveDestination>, FileChooserRequest),
+    Reused(Option<SaveDestination>, Chooser),
     Picked(Result<FileChoice, ServiceError>),
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
@@ -132,10 +132,15 @@ fn document_folder(session: &Session) -> Option<FileHandle> {
         .filter(|folder| folder.is_absolute()).map(FileHandle::local)
 }
 
-fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooserRequest {
+pub(super) struct Chooser {
+    request: FileChooserRequest,
+    folder: Option<ChooserFolder>,
+}
+
+fn document_chooser(request: &DocumentRequest, session: &Session) -> Chooser {
     let localization = session.localization();
     let (name, extensions) = request.file_types(localization);
-    FileChooserRequest {
+    Chooser { folder: request.chooser_folder(), request: FileChooserRequest {
         mode: match request {
             DocumentRequest::Save { name, .. } => FileChooserMode::Save { name: name.clone() },
             _ => FileChooserMode::Open { multiple: matches!(request, DocumentRequest::Open | DocumentRequest::Place) },
@@ -144,7 +149,7 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooser
         accept_label: request.accept_label(localization),
         filters: vec![FileFilter { name, extensions }],
         folder: document_folder(session),
-    }
+    } }
 }
 
 fn keymap_request(session: &Session, request: u32) -> Option<Option<String>> {
@@ -155,14 +160,14 @@ fn keymap_request(session: &Session, request: u32) -> Option<Option<String>> {
     })
 }
 
-fn keymap_chooser(session: &Session, name: Option<&str>) -> FileChooserRequest {
+fn keymap_chooser(session: &Session, name: Option<&str>) -> Chooser {
     let copy = layer_ui::NativeCopy::new(session.localization()).shortcuts;
     let (title, mode) = match name {
         Some(name) => (copy.export_menu, FileChooserMode::Save { name: name.to_owned() }),
         None => (copy.import_menu, FileChooserMode::Open { multiple: false }),
     };
-    FileChooserRequest { mode, accept_label: title.clone(), title, filters: vec![FileFilter { name: copy.keymap, extensions: vec!["capykeys".into()] }],
-        folder: None }
+    Chooser { folder: None, request: FileChooserRequest { mode, accept_label: title.clone(), title,
+        filters: vec![FileFilter { name: copy.keymap, extensions: vec!["capykeys".into()] }], folder: None } }
 }
 
 fn keymap_file(file: &FileHandle, export: Option<String>, localization: &Localizer) -> Result<Option<String>, String> {
@@ -178,16 +183,16 @@ fn keymap_file(file: &FileHandle, export: Option<String>, localization: &Localiz
     }
 }
 
-fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> FileChooserRequest {
+fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> Chooser {
     let localization = session.localization();
     let copy = layer_ui::color_feature_copy::ExportCopy::new(localization);
-    FileChooserRequest {
+    Chooser { folder: Some(ChooserFolder::Export), request: FileChooserRequest {
         mode: FileChooserMode::Save { name: recipe.filename(name) },
         title: copy.title.clone(),
         accept_label: copy.export.clone(),
         filters: vec![FileFilter { name: recipe.format.localized_name(localization), extensions: recipe.format.extensions().to_vec() }],
         folder: document_folder(session),
-    }
+    } }
 }
 
 fn presets_path(services: &dyn HostServices) -> Result<Option<PathBuf>, String> {
@@ -421,9 +426,10 @@ impl HostRequests {
             (Some(Parked::Package { view, original, batch, job, .. }), D::Package(action @ (P::CopyOriginal | P::ExportPreview))) => {
                 let summary = view.summary(session.localization());
                 let (title, name, extension) = if action == P::ExportPreview { (summary.export_preview, "Preview.png", "png") } else { (summary.copy_original, "Copy.capy", "capy") };
-                let chooser = FileChooserRequest { mode: FileChooserMode::Save { name: name.into() }, title: title.clone(),
+                let request = FileChooserRequest { mode: FileChooserMode::Save { name: name.into() }, title: title.clone(),
                     accept_label: session.localization().text(layer_ui::MessageId::COMMON_SAVE), filters: vec![FileFilter { name: title, extensions: vec![extension] }],
                     folder: document_folder(session) };
+                let chooser = Chooser { request, folder: Some(if action == P::ExportPreview { ChooserFolder::Export } else { ChooserFolder::Save }) };
                 self.parked.insert(id, Parked::Package { view, original, batch, job, saving: Some(action) });
                 self.running.insert(id, CaptureControl::default());
                 self.choose(id, chooser);
@@ -567,11 +573,25 @@ impl HostRequests {
         }
     }
 
-    fn choose(&self, id: RequestId, chooser: FileChooserRequest) {
-        let owner = self.owner.clone();
-        let _ = self.platform.choose_files(chooser, Box::new(move |result| {
-            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Picked(result) }));
-        }));
+    fn choose(&self, id: RequestId, chooser: Chooser) {
+        let (owner, services, platform) = (self.owner.clone(), self.services.clone(), self.platform.clone());
+        let Chooser { mut request, folder } = chooser;
+        let spawned = std::thread::Builder::new().name("capy-file-chooser".into()).spawn(move || {
+            let remembered = folder.and_then(|folder| Some((services.storage_roots().ok()??, folder)));
+            if let Some(path) = remembered.as_ref().and_then(|(roots, folder)| roots.remembered_folder(*folder)) {
+                request.folder = Some(FileHandle::local(path));
+            }
+            let _ = platform.choose_files(request, Box::new(move |result| {
+                if let (Some((roots, folder)), Ok(FileChoice::Selected(files))) = (&remembered, &result)
+                    && let Some(path) = files.first().and_then(|file| file.local_path()) {
+                    let _ = roots.remember_folder(*folder, path);
+                }
+                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Picked(result) }));
+            }));
+        });
+        if spawned.is_err() {
+            self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Stopped }));
+        }
     }
 
     fn export_step(&mut self, id: RequestId, repeat: Option<ExportRepeat>, session: &mut Session) -> Result<u32, String> {

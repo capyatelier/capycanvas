@@ -263,6 +263,35 @@ impl DocumentRequest {
             }
         }
     }
+    pub fn chooser_folder(&self) -> Option<ChooserFolder> {
+        match self {
+            Self::Open | Self::Place => Some(ChooserFolder::Artwork),
+            Self::ImportLookup { .. } => Some(ChooserFolder::Lookup),
+            Self::Save { .. } => Some(ChooserFolder::Save),
+            Self::Export { .. } => Some(ChooserFolder::Export),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChooserFolder {
+    Artwork,
+    Profiles,
+    Lookup,
+    Save,
+    Export,
+}
+impl ChooserFolder {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Artwork => "artwork",
+            Self::Profiles => "profiles",
+            Self::Lookup => "lookup",
+            Self::Save => "save",
+            Self::Export => "export",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

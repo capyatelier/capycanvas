@@ -1332,7 +1332,11 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     let fixture = directory.join("app-preview.capy");
     std::fs::write(&fixture, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
     let saved = directory.join("Saved drawing.capy");
-    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let pictures = directory.join("Pictures");
+    std::fs::create_dir(&pictures).unwrap();
+    roots.remember_folder(layer_ui::ChooserFolder::Artwork, &pictures.join("earlier.png")).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_storage_roots(roots.clone())).unwrap();
     let chooser = headless.services();
     let initial_layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
     let app = headless.app();
@@ -1347,7 +1351,7 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
     assert!(settled(1, None), "a cancelled Open completes without an error");
     let open = &chooser.chooser_requests()[0];
-    assert_eq!((&open.mode, &open.folder), (&FileChooserMode::Open { multiple: true }, &None));
+    assert_eq!((&open.mode, &open.folder), (&FileChooserMode::Open { multiple: true }, &Some(FileHandle::local(&pictures))));
     assert!(["capy", "png", "jpg"].iter().all(|extension| open.filters[0].extensions.contains(extension)));
 
     app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
@@ -1356,6 +1360,7 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
     assert!(settled(2, Some("Saved drawing.capy")), "an untitled Save publishes to the chosen path");
     assert_eq!(chooser.chooser_requests()[1].mode, FileChooserMode::Save { name: "Untitled.capy".into() });
+    assert_eq!(roots.remembered_folder(layer_ui::ChooserFolder::Save), Some(directory.clone()), "Save remembers its folder");
     assert!(!app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.document_file.modified);
 
     app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
@@ -1365,7 +1370,8 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     chooser.answer(FileChoice::Selected(vec![FileHandle::local(fixture), FileHandle::local(copy)]));
     app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
     assert!(settled(3, Some("Saved copy.capy")), "Open adopts every chosen drawing");
-    assert_eq!(chooser.chooser_requests()[2].folder, Some(FileHandle::local(&directory)));
+    assert_eq!(chooser.chooser_requests()[2].folder, Some(FileHandle::local(&pictures)), "Open starts in the folder remembered for artwork");
+    assert_eq!(roots.remembered_folder(layer_ui::ChooserFolder::Artwork), Some(directory.clone()));
     assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len(), initial_layers + 1);
     let tabs = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.tabs.clone();
     assert_eq!(tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>(), ["Saved drawing.capy", "app-preview.capy", "Saved copy.capy"]);

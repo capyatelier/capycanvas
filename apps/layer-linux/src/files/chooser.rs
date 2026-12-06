@@ -1,59 +1,19 @@
 //! Desktop file dialogs with a remembered folder for each kind of file.
 use super::*;
-use std::{io::Read, path::PathBuf};
-
-#[derive(Clone, Copy)]
-pub(super) enum Folder {
-    Artwork,
-    Profiles,
-    Lookup,
-    Save,
-    Export,
-}
-
-fn location(folder: Folder) -> Option<PathBuf> {
-    Some(crate::storage::roots()?.file_dialogs().join(match folder {
-        Folder::Artwork => "artwork",
-        Folder::Profiles => "profiles",
-        Folder::Lookup => "lookup",
-        Folder::Save => "save",
-        Folder::Export => "export",
-    }))
-}
+pub(super) use layer_ui::ChooserFolder as Folder;
 
 async fn restore(dialog: &gtk::FileDialog, folder: Folder) {
-    let uri = gio::spawn_blocking(move || {
-        let mut uri = String::new();
-        std::fs::File::open(location(folder)?)
-            .ok()?
-            .take(16384)
-            .read_to_string(&mut uri)
-            .ok()?;
-        let file = gio::File::for_uri(&uri);
-        file.path()?.is_dir().then_some(uri)
-    })
-    .await
-    .ok()
-    .flatten();
-    if let Some(uri) = uri {
-        dialog.set_initial_folder(Some(&gio::File::for_uri(&uri)));
-    } else if matches!(folder,Folder::Lookup) {
+    let remembered = gio::spawn_blocking(move || crate::storage::roots()?.remembered_folder(folder)).await.ok().flatten();
+    if let Some(path) = remembered {
+        dialog.set_initial_folder(Some(&gio::File::for_path(path)));
+    } else if matches!(folder, Folder::Lookup) {
         dialog.set_initial_folder(Some(&gio::File::for_path(glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir))));
     }
 }
 
 async fn remember(file: &gio::File, folder: Folder) {
-    let Some(parent) = file.parent() else { return };
-    let uri = parent.uri().to_string();
-    let _ = gio::spawn_blocking(move || -> Result<(), String> {
-        let Some(path) = location(folder) else { return Ok(()) };
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        layer_core::atomic_write(&path, |file| {
-            use std::io::Write;
-            file.write_all(uri.as_bytes()).map_err(|e| e.to_string())
-        })
-    })
-    .await;
+    let Some(path) = file.path() else { return };
+    let _ = gio::spawn_blocking(move || crate::storage::roots().map(|roots| roots.remember_folder(folder, &path))).await;
 }
 
 pub(super) async fn open(
@@ -82,12 +42,12 @@ pub(super) async fn open_multiple(
 
 #[cfg(test)]
 thread_local! {
-    static NEXT_SAVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static NEXT_SAVE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Native tests answer the next save dialog with this file, without a desktop portal.
 #[cfg(test)]
-pub(crate) fn choose_next_save(path: PathBuf) {
+pub(crate) fn choose_next_save(path: std::path::PathBuf) {
     NEXT_SAVE.set(Some(path));
 }
 

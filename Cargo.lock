@@ -2227,6 +2227,7 @@ dependencies = [
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
+ "percent-encoding",
  "pollster",
  "serde",
  "serde_json",

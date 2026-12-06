@@ -81,6 +81,14 @@ impl StorageRoots {
     pub fn file_dialogs(&self) -> PathBuf {
         self.state.join("file-dialogs")
     }
+    pub fn remembered_folder(&self, folder: layer_ui::ChooserFolder) -> Option<PathBuf> {
+        let bytes = layer_core::package::session_store::read_bounded(&self.file_dialogs().join(folder.key()), REMEMBERED_FOLDER_BYTES).ok()?;
+        folder_from_uri(std::str::from_utf8(&bytes).ok()?).filter(|path| path.is_dir())
+    }
+    pub fn remember_folder(&self, folder: layer_ui::ChooserFolder, chosen: &Path) -> Result<(), String> {
+        let Some(parent) = chosen.parent().filter(|parent| parent.is_absolute()) else { return Ok(()) };
+        layer_core::package::session_store::atomic_replace(&self.file_dialogs().join(folder.key()), folder_uri(parent).as_bytes())
+    }
     /// The latest copied image other apps read; it outlives the process that copied it.
     pub fn clipboard(&self) -> PathBuf {
         self.cache.join("clipboard")
@@ -88,6 +96,23 @@ impl StorageRoots {
     pub fn shaders(&self) -> PathBuf {
         self.cache.join("shaders")
     }
+}
+
+const REMEMBERED_FOLDER_BYTES: u64 = 16384;
+const URI_PATH: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
+    .add(b' ').add(b'"').add(b'#').add(b'%').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}');
+
+fn folder_uri(folder: &Path) -> String {
+    let text = folder.to_string_lossy().replace('\\', "/");
+    let root = if text.starts_with('/') { "file://" } else { "file:///" };
+    format!("{root}{}", percent_encoding::utf8_percent_encode(&text, URI_PATH))
+}
+
+fn folder_from_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path = percent_encoding::percent_decode_str(rest.strip_prefix("localhost").unwrap_or(rest)).decode_utf8().ok()?;
+    let path = if cfg!(windows) { path.trim_start_matches('/') } else { &path };
+    Some(PathBuf::from(path)).filter(|path| path.is_absolute())
 }
 
 pub fn read_saved_settings(path: &Path) -> Option<String> {
@@ -123,6 +148,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), raw);
         assert!(read_saved_settings(&dir.join("missing.json")).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chooser_folders_are_remembered_per_kind_in_the_gtk_format() {
+        use layer_ui::ChooserFolder;
+        let base = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!("capy-file-dialogs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let roots = StorageRoots::within(&dir);
+        let pictures = dir.join("My Pictures #1");
+        fs::create_dir_all(&pictures).unwrap();
+        assert_eq!(roots.remembered_folder(ChooserFolder::Artwork), None);
+        roots.remember_folder(ChooserFolder::Artwork, &pictures.join("photo.png")).unwrap();
+        assert_eq!(roots.remembered_folder(ChooserFolder::Artwork), Some(pictures.clone()));
+        assert_eq!(roots.remembered_folder(ChooserFolder::Export), None);
+        let saved = fs::read_to_string(roots.file_dialogs().join("artwork")).unwrap();
+        assert!(saved.starts_with("file:///") && saved.ends_with("My%20Pictures%20%231"), "{saved}");
+        fs::write(roots.file_dialogs().join("save"), format!("file://{}", dir.display())).unwrap();
+        assert_eq!(roots.remembered_folder(ChooserFolder::Save), Some(dir.clone()));
+        fs::write(roots.file_dialogs().join("export"), "file:///missing/folder").unwrap();
+        assert_eq!(roots.remembered_folder(ChooserFolder::Export), None);
         let _ = fs::remove_dir_all(&dir);
     }
 
