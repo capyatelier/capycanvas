@@ -825,9 +825,6 @@ impl CapyTheme {
             style.has_pointer = true;
         } else {
             style.anchor_gap = 0.;
-            if !presentation.is_some_and(|p| p.anchor == layer_ui::MenuAnchor::Widget) {
-                style.anchor_align = ctk::PlacementAlign::Start;
-            }
         }
         style
     }

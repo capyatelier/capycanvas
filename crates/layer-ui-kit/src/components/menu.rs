@@ -73,6 +73,15 @@ mod tests {
     use ctk_scene::DrawCmd;
 
     #[test]
+    fn contact_menus_centre_on_the_contact_like_gtk_popovers() {
+        let theme = CapyTheme::default();
+        for target in [layer_ui::MenuTarget::LayerRow, layer_ui::MenuTarget::TextEdit, layer_ui::MenuTarget::WorkspaceRow] {
+            let style = theme.popup_menu_style(CapyMenu::Context, Some(target.presentation()));
+            assert_eq!(style.anchor_align, ctk::PlacementAlign::Center, "{target:?}");
+        }
+    }
+
+    #[test]
     fn menu_choices_show_the_gtk_check_mark_and_choice_lists_keep_their_radio_ring() {
         let theme = CapyTheme::default();
         let mut choice = PopupItemSpec::command("Normal", Some(()));
