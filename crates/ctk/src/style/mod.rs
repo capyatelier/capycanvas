@@ -202,6 +202,7 @@ impl MotionTokens {
     }
 
     pub fn dialog(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.emphasized, false) }
+    pub fn menu(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.standard, false) }
     pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized, true) }
     pub fn page(self, direction: std::cmp::Ordering) -> SurfaceMotion { self.surface(1.0, [direction as i8 as f32, 0.0], self.standard, false) }
     pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard, false) }

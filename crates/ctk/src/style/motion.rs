@@ -213,6 +213,7 @@ pub struct ControlTransitions<O> {
     values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
     surfaces: StyleTweens<u64, SurfaceFrame>,
+    pub(crate) retiring: HashMap<u64, SurfaceFrame>,
     rings: HashMap<u64, RingShape>,
     lists: HashMap<u64, ListMemory>,
     painted: HashMap<u64, O>,
@@ -232,6 +233,7 @@ impl<O> Default for ControlTransitions<O> {
             values: HashMap::new(),
             value_targets: HashMap::new(),
             surfaces: StyleTweens::new(),
+            retiring: HashMap::new(),
             rings: HashMap::new(),
             lists: HashMap::new(),
             painted: HashMap::new(),
@@ -296,7 +298,7 @@ impl<O: Clone> ControlTransitions<O> {
 
     pub fn resolve_surface_for(&mut self, owner: &O, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {
         if self.painted.insert(key, owner.clone()).is_none() && !self.previously_painted.remove(&key) {
-            self.surfaces.start(key, motion.from, SurfaceFrame::SETTLED, motion.enter, now_ns, self.reduced_motion);
+            self.surfaces.start(key, self.retiring.get(&key).copied().unwrap_or(motion.from), SurfaceFrame::SETTLED, motion.enter, now_ns, self.reduced_motion);
         }
         if self.surfaces.contains_key(&key) { self.active_owners.insert(key, owner.clone()); }
         self.surfaces.sample(&key, SurfaceFrame::SETTLED, now_ns)

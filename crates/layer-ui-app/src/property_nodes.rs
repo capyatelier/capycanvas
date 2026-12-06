@@ -27,5 +27,4 @@ pub(crate) enum PropertyTarget {
     ListRow(MountId, u64),
     Surface(accesskit::NodeId),
     DialogPage(accesskit::NodeId),
-    PhoneMenuEnter,
 }

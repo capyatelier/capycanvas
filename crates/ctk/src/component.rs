@@ -688,6 +688,7 @@ impl<C: Component> Components<C> {
         let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
         let prev_render = prev_focused.and_then(|id| self.render_owner_of(id));
         self.transitions.borrow_mut().step(now_ns, |owner| self.interaction.bump(owner));
+        self.transitions.borrow_mut().retiring = self.retired.iter().filter_map(|retired| Some((crate::tree::hash_key((&retired.owner, retired.key)), retired.frame(now_ns)?))).collect();
         for cache in self.caches.values_mut() { cache.last_visible = false; }
         self.focus.begin_frame();
         self.focus_owners.clear();

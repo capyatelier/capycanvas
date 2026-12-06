@@ -4,7 +4,7 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node};
 use ctk::paint::ButtonParent;
 use ctk::{ChoiceIndicator, DialogScroll, DialogScrollArea, InlineMenu, LocalHit, MenuStyle, MountId, PageReveal, PartTable, PopupItemSpec, StableTransformPool};
-use ctk_scene::{IconId, TransformId};
+use ctk_scene::IconId;
 use layer_ui::{DrawerPlacement, PhoneLayout, PhoneMenuGeometry, PhoneMenuHit, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
 use crate::components::controls::paint_separator;
 use crate::components::surface::{DrawerSurfaceGeometry, drawer_surface_clipped};
@@ -104,22 +104,18 @@ pub struct PhoneMenuContent<'a, K> {
     pub scroll_key: K,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::hash::Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_, K>,
-    glass: GlassState, transform: TransformId, label: &str,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_, K>, glass: GlassState, label: &str,
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
     let mut children = Vec::new();
     let PhoneMenuFrame { placement, geometry } = content.frame;
     let bounds = bounds_to_rect(placement.bounds);
     let origin = |b: layer_ui::Bounds| bounds_to_rect(b).translate(bounds.x, bounds.y);
-    if out.interactive {
-        let outside = controls.hit(PhoneMenuPart::Outside);
-        out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
-    }
+    let outside = controls.hit(PhoneMenuPart::Outside);
+    out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
     let Some(surface) = DrawerSurfaceGeometry::resolve(placement, placement.bounds, &theme.metrics) else { return controls.parts };
-    let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, transform);
+    let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, out.transform);
     let initial = page(content.view, content.route).and_then(|current| {
         let (sections, parts) = page_rows(content.view, current);
         sections.into_iter().flatten().zip(parts).find(|(spec, part)| !spec.heading && spec.enabled && *part != PhoneMenuPart::Back).map(|(_, part)| part)
@@ -128,7 +124,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
     let style = phone_menu_style(theme);
     let list = origin(geometry.list);
     let page_hit = controls.hit(PhoneMenuPart::Page);
-    if out.interactive { out.hit_unconditional(bounds, page_hit); }
+    out.hit_unconditional(bounds, page_hit);
     out.with_clip_id(Some(clip), |out| {
         for (index, (item, button)) in content.view.strip.iter().zip(geometry.buttons).enumerate() {
             let rect = origin(button);

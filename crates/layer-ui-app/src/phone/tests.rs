@@ -379,6 +379,10 @@ fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pag
 #[test]
 fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_hits() {
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let fading = |phone: &mut Phone| {
+        let built = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
+        built.scene.display_list.commands.iter().map(|cmd| built.scene.effects.effective_opacity(cmd.effect())).filter(|o| *o > 0. && *o < 1.).fold(0f32, f32::max)
+    };
     let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     let actions = phone.tap(center(layout.capy));
@@ -399,4 +403,13 @@ fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_h
     let gone = phone.now + motion.fast.as_nanos() as u64 + 1;
     assert!(!phone.host.build_scene(phone.viewport, 1., Some(false), gone).animating, "the close settles within the fast token");
     assert!(!phone.host.latest_layout().hits.iter().any(|(_, hit)| phone.host.latest_layout().parts.phone_menu(*hit).is_some()));
+    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+    phone.now += motion.standard.as_nanos() as u64;
+    assert_eq!(fading(&mut phone), 0., "an open menu is opaque");
+    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+    phone.now += motion.fast.as_nanos() as u64 / 4;
+    let closing = fading(&mut phone);
+    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
+    let reopened = fading(&mut phone);
+    assert!(closing > 0.1 && reopened >= closing * 0.9, "a reopen continues from the closing opacity: {closing} {reopened}");
 }

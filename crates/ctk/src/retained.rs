@@ -118,7 +118,7 @@ pub(crate) struct PaintedSurface {
 }
 
 pub(crate) struct RetiredSurface<K> {
-    pub owner: K, pub bounds: Rect, key: u64, start_ns: u64,
+    pub owner: K, pub bounds: Rect, pub key: u64, start_ns: u64,
     base: TransformId, to: SurfaceFrame, transition: Transition,
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
 }
