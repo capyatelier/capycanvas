@@ -10,8 +10,7 @@ mod host {
     use layer_windows_common::photo_reader;
     use crate::storage;
     use ctk_win32::{
-        OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, thread_cpu_ms,
-        try_forward_to_existing_instance,
+        OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, claim_or_forward, thread_cpu_ms,
     };
     use layer_ui::{Platform, ScreenInfo};
     use layer_ui_owner::{
@@ -173,13 +172,7 @@ mod host {
             window_class: storage::instance_window_class(&String::from_utf16_lossy(&name[..name.len() - 1])),
             open_paths_tag: storage::OPEN_PATHS_TAG,
         };
-        let forward_strings: Vec<String> = cli_paths
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
-        if try_forward_to_existing_instance(&instance, &forward_strings)? {
-            return Ok(());
-        }
+        let Some(_claim) = claim_or_forward(&instance, &cli_paths)? else { return Ok(()) };
 
         let (open_tx, open_rx) = mpsc::channel::<Vec<PathBuf>>();
         let open_handler = Arc::new(move |paths| {
@@ -204,3 +197,14 @@ mod host {
 
 #[cfg(target_os = "windows")]
 pub use host::{APP_ID, DEFAULT_INITIAL_SIZE, launch_app_with_options, run};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn w22_the_app_manifest_keeps_the_shipped_dpi_long_path_and_windows_10_settings() {
+        let manifest = include_str!("../app.manifest");
+        for setting in [">PerMonitorV2</dpiAwareness>", ">true</longPathAware>", "<supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\" />"] {
+            assert!(manifest.contains(setting), "{setting}");
+        }
+    }
+}

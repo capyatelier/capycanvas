@@ -56,15 +56,15 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
-    DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GWL_STYLE,
+    DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
-    SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
@@ -92,7 +92,7 @@ use crate::ime::{
 use crate::keys::make_key_press;
 use crate::protocol::{
     ContactMove, FramelessInsets, SingleInstance, fit_to_work_area, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
-    encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
+    extract_cur_resource, normalize_pen_pressure, place_popup_logical,
     rotation_deg_to_rad, tilt_deg_to_rad, workspace_work_area,
 };
 
@@ -174,7 +174,7 @@ const WM_APP_SHELL_CMD: u32 = WM_APP + 1;
 type PenDevice = (Arc<content_input::InputDevice>, content_input::SampleFlags);
 const WM_APP_BIND_CONTENT: u32 = WM_APP + 3;
 
-fn to_wide_null(s: &str) -> Vec<u16> {
+pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
@@ -354,45 +354,6 @@ fn query_monitor_info(hwnd: HWND) -> (Option<[u32; 2]>, Option<f32>) {
     let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
     (Some([w, h]), Some(dpi))
-}
-
-pub fn try_forward_to_existing_instance(
-    instance: &SingleInstance,
-    paths: &[String],
-) -> Result<bool, String> {
-    let class_name = to_wide_null(&instance.window_class);
-    let hwnd = unsafe { FindWindowW(PCWSTR(class_name.as_ptr()), PCWSTR::null()) }
-        .unwrap_or(HWND::default());
-    if hwnd.0.is_null() {
-        return Ok(false);
-    }
-    let payload = encode_open_paths_payload(paths);
-    let cds = COPYDATASTRUCT {
-        dwData: instance.open_paths_tag,
-        cbData: payload.len() as u32,
-        lpData: if payload.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            payload.as_ptr() as *mut c_void
-        },
-    };
-    let mut result: usize = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_COPYDATA,
-            WPARAM(0),
-            LPARAM(&cds as *const COPYDATASTRUCT as isize),
-            SMTO_ABORTIFHUNG,
-            5000,
-            Some(&mut result),
-        )
-    };
-    if ok.0 == 0 {
-        return Err("WM_COPYDATA forward to existing instance timed out".into());
-    }
-    let _ = unsafe { SetForegroundWindow(hwnd) };
-    Ok(true)
 }
 
 pub struct Win32EmbeddedSurface {
@@ -1958,6 +1919,10 @@ unsafe extern "system" fn wnd_proc(
                 };
                 (decode_open_paths_payload(slice), cb)
             };
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            }
+            let _ = unsafe { SetForegroundWindow(hwnd) };
             if !paths.is_empty() {
                 cb(paths);
             }

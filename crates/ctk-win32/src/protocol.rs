@@ -9,6 +9,34 @@ pub struct SingleInstance {
     pub open_paths_tag: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandOff {
+    Primary,
+    Forwarded,
+    Unanswered,
+}
+
+pub(crate) const HAND_OFF_LIMIT_MS: u64 = 60_000;
+pub(crate) const HAND_OFF_RETRY_MS: u32 = 100;
+
+pub(crate) fn hand_off(
+    mut elapsed_ms: impl FnMut() -> u64,
+    mut claim_within: impl FnMut(u32) -> bool,
+    mut forward: impl FnMut() -> bool,
+) -> HandOff {
+    let mut wait = 0;
+    while elapsed_ms() < HAND_OFF_LIMIT_MS {
+        if claim_within(wait) {
+            return HandOff::Primary;
+        }
+        if forward() {
+            return HandOff::Forwarded;
+        }
+        wait = HAND_OFF_RETRY_MS;
+    }
+    HandOff::Unanswered
+}
+
 pub(crate) fn encode_open_paths_payload(paths: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     for path in paths {
@@ -271,6 +299,31 @@ mod tests {
         assert_eq!(drag.window_origin([620, 410]), Some([420, 390]));
         assert_eq!(insets.restored_origin_under_pointer([1440, 30], [1440, 30], 2880, 1232), [1440 - 600 - 16, 0]);
         assert_eq!(insets.restored_origin_under_pointer([2000, 70], [720, 40], 2880, 1232), [2000 - 300 - 16, 30]);
+    }
+
+    #[test]
+    fn win4_a_launch_waits_for_a_starting_instance_and_takes_over_from_one_that_closed() {
+        let run = |owner_free_after: Option<usize>, window_after: Option<usize>| {
+            let (clock, attempts, mut waits) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0usize), Vec::new());
+            let outcome = hand_off(
+                || clock.get(),
+                |wait| {
+                    waits.push(wait);
+                    clock.set(clock.get() + u64::from(wait));
+                    owner_free_after.is_some_and(|after| attempts.get() >= after)
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    window_after.is_some_and(|after| attempts.get() > after)
+                },
+            );
+            (outcome, attempts.get(), waits.len(), waits.first().copied(), waits.get(1).copied())
+        };
+        assert_eq!(run(Some(0), None), (HandOff::Primary, 0, 1, Some(0), None));
+        assert_eq!(run(None, Some(3)), (HandOff::Forwarded, 4, 4, Some(0), Some(HAND_OFF_RETRY_MS)));
+        assert_eq!(run(Some(2), None), (HandOff::Primary, 2, 3, Some(0), Some(HAND_OFF_RETRY_MS)));
+        let unanswered = run(None, None);
+        assert_eq!((unanswered.0, unanswered.2), (HandOff::Unanswered, (HAND_OFF_LIMIT_MS / u64::from(HAND_OFF_RETRY_MS)) as usize + 1));
     }
 
     #[test]

@@ -16,6 +16,8 @@ mod clipboard;
 #[cfg(target_os = "windows")]
 mod file_chooser;
 #[cfg(target_os = "windows")]
+mod instance;
+#[cfg(target_os = "windows")]
 mod services;
 #[cfg(target_os = "windows")]
 pub mod shell;
@@ -24,6 +26,6 @@ pub use clock::{qpc_now_ns, qpc_ticks_to_ns, thread_cpu_ms};
 pub use protocol::SingleInstance;
 
 #[cfg(target_os = "windows")]
-pub use shell::{
-    OpenFileHandler, Win32EmbeddedSurface, Win32RuntimePlatform, try_forward_to_existing_instance,
-};
+pub use instance::{InstanceClaim, claim_or_forward};
+#[cfg(target_os = "windows")]
+pub use shell::{OpenFileHandler, Win32EmbeddedSurface, Win32RuntimePlatform};
