@@ -13384,3 +13384,20 @@ fn p3_9_the_session_learns_a_menu_closed_on_the_next_frame_however_it_closed() {
     host.dismiss_all_popups(&mut crate::UiEventOutcome::default());
     assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 6)), Some(false), "a dismissed menu is reported closed with the next frame");
 }
+
+#[test]
+fn p3_10_a_file_drag_over_a_layer_row_still_redraws_chrome_a_new_snapshot_changed() {
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    assert_eq!(h.tree().invocable("stroke-recording").1.label(), Some("Start stroke recording"));
+    let layer = h.snap.document.layers.first().map(|row| row.id).expect("a layer row");
+    let row = h.host.target_rect(TargetQuery::LayerRow(layer)).expect("the layer row is mounted");
+    let (out, hint) = h.host.file_drag(crate::FileDrag::Hover, [row.x + row.width * 0.5, row.y + row.height * 0.5], Some(&["photo.png"]), Some((0, None)));
+    assert!(out.needs_rebuild && hint.is_some_and(|hint| matches!(hint.target, layer_ui::FileDropTarget::Layer { .. })), "the drag hovers a layer row");
+    let mut next = (*h.snap).clone();
+    next.recording_button = layer_ui::snapshot::RecordingButton { phase: layer_ui::snapshot::RecordingPhase::Recording, saving: false };
+    h.with_snapshot(Arc::new(next));
+    assert_eq!(h.tree().invocable("stroke-recording").1.label(), Some("Stop stroke recording"),
+        "the full rebuild requested with the drag draws chrome the new snapshot changed");
+}

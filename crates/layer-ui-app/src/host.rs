@@ -626,10 +626,7 @@ impl WorkspaceHost {
     ) -> (UiEventOutcome, Option<layer_ui::FileDropHint>) {
         let hint = (drag != FileDrag::Leave).then(|| self.file_drop_hint(pos, names, scene)).flatten();
         let consumed = drag == FileDrag::Drop && hint.is_some();
-        let row = |hint: Option<&layer_ui::FileDropHint>| hint.is_some_and(|hint| matches!(hint.target, layer_ui::FileDropTarget::Layer { .. }));
-        let was_row = row(self.state.file_drop.current());
         let needs_rebuild = self.state.file_drop.hover(hint.clone().filter(|_| drag == FileDrag::Hover));
-        if needs_rebuild && (was_row || row(self.state.file_drop.current())) { self.repaint_panel = Some(Panel::Layers); }
         (UiEventOutcome { needs_rebuild, consumed, ..Default::default() }, hint)
     }
     fn file_drop_hint(&mut self, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>) -> Option<layer_ui::FileDropHint> {
