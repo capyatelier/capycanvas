@@ -267,6 +267,10 @@ impl OwnerFixture {
         self.body.app().rt.session.state().requests.len()
     }
 
+    pub(super) fn screen(&self) -> Option<layer_ui::ScreenInfo> {
+        self.body.app().rt.screen
+    }
+
     pub(super) fn closing(&self) -> bool {
         self.body.app().rt.close_state != WindowCloseState::Open
     }

@@ -1,14 +1,20 @@
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 use ctk_runtime::services::{AppData, DataKinds, DataPayload, FileHandle, ServiceError};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, S_OK};
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT, FORMATETC,
+    IDataObject, TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT, OleGetClipboard, OleInitialize, OleUninitialize, ReleaseStgMedium};
 use windows::core::HSTRING;
 
 use crate::transfer;
@@ -76,10 +82,38 @@ pub(crate) fn read(accept: DataKinds, app: Option<&'static str>) -> Result<Optio
     result
 }
 
+fn decoded_bgra(png: &[u8]) -> windows::core::Result<(u32, u32, Vec<u8>)> {
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(png)?;
+        let decoder = factory.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &decoder.GetFrame(0)?)?;
+        let (mut width, mut height) = (0, 0);
+        frame.GetSize(&mut width, &mut height)?;
+        let mut pixels = vec![0; width as usize * height as usize * 4];
+        frame.CopyPixels(std::ptr::null(), width * 4, &mut pixels)?;
+        Ok((width, height, pixels))
+    }
+}
+
+fn png_dib(png: &[u8]) -> Option<Vec<u8>> {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let dib = decoded_bgra(png).ok().map(|(width, height, pixels)| transfer::bottom_up_dib(width, height, &pixels));
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    dib
+}
+
 pub(crate) fn write(owner: usize, payload: &DataPayload) -> Result<(), ServiceError> {
+    let files: Vec<Vec<u16>> = payload.files.iter().filter_map(|file| file.local_path()).map(|path| path.as_os_str().encode_wide().collect()).collect();
     let entries = payload.text.as_deref().map(|text| (CF_UNICODETEXT.0, transfer::text_bytes(text))).into_iter()
         .chain(payload.png.as_ref().map(|png| (registered("PNG"), png.to_vec())))
-        .chain(payload.app.as_ref().map(|app| (registered(app.media_type), app.bytes.to_vec())));
+        .chain(payload.png.as_deref().and_then(png_dib).map(|dib| (CF_DIB.0, dib)))
+        .chain((!files.is_empty()).then(|| (CF_HDROP.0, transfer::dropfiles(&files))))
+        .chain(payload.app.as_ref().map(|app| (registered(app.media_type), app.bytes.to_vec())))
+        .collect::<Vec<_>>();
     unsafe {
         OpenClipboard(Some(HWND(owner as _))).map_err(failed)?;
         let result = EmptyClipboard().and_then(|()| entries.into_iter().try_for_each(|(format, bytes)| {

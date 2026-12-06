@@ -337,6 +337,9 @@ impl<C: Copy> WindowControls<C> {
         let mut bounds = Rect::ZERO;
         for &(button, rect) in layout.as_slice() {
             let state = bind(ctx, button, rect);
+            if button == WindowControlButton::Maximize {
+                ctx.mark_window_part(rect, ctk_scene::WindowPart::Maximize);
+            }
             self.paint_button(ctx, theme, button, rect, state);
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
         }

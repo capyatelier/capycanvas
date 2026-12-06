@@ -376,9 +376,9 @@ impl InputRouter {
         self.shared.ui.presented_hits.load().regions.opaque_at(pos)
     }
 
-    pub fn drags_window_at(&self, pos: [f32; 2]) -> bool {
+    pub fn window_part_at(&self, pos: [f32; 2]) -> Option<ctk_scene::WindowPart> {
         let regions = &self.shared.ui.presented_hits.load().regions;
-        self.menu_generation.is_none() && regions.1.is_none() && regions.window_drag_at(pos)
+        (self.menu_generation.is_none() && regions.1.is_none()).then(|| regions.window_part_at(pos)).flatten()
     }
 
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {

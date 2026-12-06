@@ -691,6 +691,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.push_window_drag(rect, target);
     }
 
+    pub fn mark_window_part(&mut self, rect: Rect, part: ctk_scene::WindowPart) {
+        self.out.hits.mark_last_window_part(rect, part);
+    }
+
     pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
         self.last_control_key = None;
         self.out.hits.push_cursor(rect, cursor, true, None, target);

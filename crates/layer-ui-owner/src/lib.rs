@@ -21,7 +21,7 @@ pub use layer_workspace::HostStore;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, HostServices, LaunchProbeInfo,
-    PublishedBackdropSource, headless_pen_device_info, to_backdrop_regions,
+    PublishedBackdropSource, headless_pen_device_info, screen_info, to_backdrop_regions,
     wayland_pen_device_info, win32_pen_device_info,
 };
 pub use owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};

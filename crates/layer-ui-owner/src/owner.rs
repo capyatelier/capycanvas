@@ -3277,6 +3277,7 @@ impl OwnerLoopState {
                 let scale = OutputScale::new(layout.scale);
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
                 self.rt.geometry_epoch = layout.geometry_epoch;
+                if let Some(screen) = layout.screen { self.rt.screen = Some(crate::capy_app::screen_info(screen)); }
                 let corner_radius = layout.outer_corner_radius();
                 let mut regions = sync_shell_fullscreen(&mut self.rt.session, &layout)
                     .map_or(0, |change| change.regions);
@@ -4366,6 +4367,21 @@ mod tests {
         let stopped = Localizer::shared(UiLanguage::English).text(layer_ui::MessageId::COMMON_CANVAS_STOPPED).to_string();
         assert_eq!(owner.notice(), Some(stopped), "the painter sees that the canvas stopped");
         owner.settle(64);
+    }
+
+    #[test]
+    fn w20_a_window_moved_to_another_monitor_offers_that_monitor_for_new_drawings() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        assert_eq!(owner.screen(), None);
+        let moved = |geometry_epoch, screen| OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
+            geometry_epoch, size: SurfaceSize::Logical([1200, 800]), scale: 1.0, configured: true, screen, ..Default::default() }) };
+        owner.send(moved(2, Some(ctk_runtime::state::ScreenMetrics { extent: [3840, 2160], ppi: Some(162.6) })));
+        owner.turn();
+        assert_eq!(owner.screen(), Some(layer_ui::ScreenInfo { extent: [3840, 2160], ppi: Some(163) }));
+        owner.send(moved(3, Some(ctk_runtime::state::ScreenMetrics { extent: [1920, 1080], ppi: None })));
+        owner.turn();
+        assert_eq!(owner.screen(), Some(layer_ui::ScreenInfo { extent: [1920, 1080], ppi: None }));
     }
 
     #[test]

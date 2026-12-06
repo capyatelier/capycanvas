@@ -11,7 +11,7 @@ use ctk::{
     DoubleClickPolicy, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
     PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
-use ctk_scene::{CursorIcon, Rect};
+use ctk_scene::{CursorIcon, Rect, WindowPart};
 use ctk_runtime::ime::{ComposedKeys, ImeComposer, ImeEdit};
 use ctk_runtime::shell::ContentSinkSlot;
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
@@ -25,7 +25,7 @@ use ctk_runtime::router::{
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
-    ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+    ScreenMetrics, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use windows::Win32::Foundation::{
     HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -46,7 +46,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT,
     TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
@@ -57,7 +57,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateIconFromResourceEx, CreateWindowExW,
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
@@ -68,9 +68,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
@@ -339,22 +340,22 @@ fn grab_window_at(cell: &RefCell<ShellState>, hwnd: HWND, pointer: POINT) {
     }
 }
 
-fn query_monitor_info(hwnd: HWND) -> (Option<[u32; 2]>, Option<f32>) {
+fn screen_metrics(hwnd: HWND) -> Option<ScreenMetrics> {
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if monitor.is_invalid() {
-        return (None, None);
+        return None;
     }
     let mut mi = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     if !unsafe { GetMonitorInfoW(monitor, &mut mi) }.as_bool() {
-        return (None, None);
+        return None;
     }
     let w = (mi.rcMonitor.right - mi.rcMonitor.left).max(1) as u32;
     let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-    (Some([w, h]), Some(dpi))
+    Some(ScreenMetrics { extent: [w, h], ppi: Some(dpi) })
 }
 
 pub struct Win32EmbeddedSurface {
@@ -363,8 +364,7 @@ pub struct Win32EmbeddedSurface {
     pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
     pub commit_dcomp: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     pub set_content_clip: Arc<dyn Fn([u32; 2]) -> Result<(), String> + Send + Sync>,
-    pub screen_extent: Option<[u32; 2]>,
-    pub screen_ppi: Option<f32>,
+    pub screen: Option<ScreenMetrics>,
 }
 
 unsafe impl Send for Win32EmbeddedSurface {}
@@ -857,6 +857,7 @@ struct ShellState {
     fullscreen_restore: Option<FullscreenRestore>,
     resizing: bool,
     tracking_mouse_leave: bool,
+    tracking_maximize_leave: bool,
     pointer_in_client: bool,
     mouse_buttons_down: u8,
     configure_serial: u32,
@@ -953,8 +954,8 @@ impl ShellState {
         PointerOutcome::Handled
     }
 
-    fn drags_window_at(&self, screen: POINT) -> bool {
-        self.router.drags_window_at(self.client_point_logical(self.screen_to_client_phys(screen)))
+    fn window_part_at(&self, screen: POINT) -> Option<WindowPart> {
+        self.router.window_part_at(self.client_point_logical(self.screen_to_client_phys(screen)))
     }
 
     fn clear_pointer_grant(&mut self, pointer_id: u32) {
@@ -1156,6 +1157,7 @@ impl ShellState {
             double_click: system_double_click(self.scale),
             activated: previous.activated,
             configured: true,
+            screen: screen_metrics(self.hwnd),
             ..ShellLayout::default()
         };
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&layout, self.configure_serial, self.resizing, input_ns);
@@ -1642,17 +1644,16 @@ impl ShellState {
         true
     }
 
-    fn handle_mouse_move(&mut self, lparam: LPARAM) {
-        if !self.tracking_mouse_leave {
+    fn handle_mouse_move(&mut self, lparam: LPARAM, nonclient: bool) {
+        let tracking = if nonclient { &mut self.tracking_maximize_leave } else { &mut self.tracking_mouse_leave };
+        if !*tracking {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
+                dwFlags: if nonclient { TME_LEAVE | TME_NONCLIENT } else { TME_LEAVE },
                 hwndTrack: self.hwnd,
                 dwHoverTime: 0,
             };
-            if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                self.tracking_mouse_leave = true;
-            }
+            *tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
         let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
         let now = qpc_now_ns();
@@ -1861,8 +1862,12 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(HTTOP as isize);
             }
         }
-        let caption = unsafe { ptr.as_ref() }.and_then(|cell| cell.try_borrow().ok()).is_some_and(|state| state.drags_window_at(point));
-        return LRESULT(if caption { HTCAPTION } else { HTCLIENT } as isize);
+        let part = unsafe { ptr.as_ref() }.and_then(|cell| cell.try_borrow().ok()).and_then(|state| state.window_part_at(point));
+        return LRESULT(match part {
+            Some(WindowPart::Caption) => HTCAPTION,
+            Some(WindowPart::Maximize) => HTMAXBUTTON,
+            None => HTCLIENT,
+        } as isize);
     }
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -1941,6 +1946,13 @@ unsafe extern "system" fn wnd_proc(
                 mmi.ptMinTrackSize.x = (f64::from(state.min_size[0]) * s).round() as i32;
                 mmi.ptMinTrackSize.y = (f64::from(state.min_size[1]) * s).round() as i32;
                 return LRESULT(0);
+            }
+        }
+        WM_MOVE | WM_DISPLAYCHANGE => {
+            if let Ok(mut state) = cell.try_borrow_mut()
+                && state.shared.shell.layout.load().screen != screen_metrics(hwnd)
+            {
+                state.publish_layout(qpc_now_ns());
             }
         }
         WM_ENTERSIZEMOVE => {
@@ -2072,7 +2084,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEMOVE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.handle_mouse_move(lparam);
+                state.handle_mouse_move(lparam, false);
             }
             return LRESULT(0);
         }
@@ -2082,9 +2094,25 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
-        WM_MOUSELEAVE => {
+        WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP if wparam.0 == HTMAXBUTTON as usize => {
             if let Ok(mut state) = cell.try_borrow_mut() {
-                state.tracking_mouse_leave = false;
+                let [x, y] = state.screen_to_client_phys(POINT { x: signed_lo_word(lparam), y: signed_hi_word(lparam) });
+                let client = LPARAM(((x as i32 & 0xffff) | ((y as i32 & 0xffff) << 16)) as isize);
+                match msg {
+                    WM_NCMOUSEMOVE => state.handle_mouse_move(client, true),
+                    WM_NCLBUTTONUP => state.handle_mouse_button(MouseButton::Primary, false, client),
+                    _ => state.handle_mouse_button(MouseButton::Primary, true, client),
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                if msg == WM_NCMOUSELEAVE {
+                    state.tracking_maximize_leave = false;
+                } else {
+                    state.tracking_mouse_leave = false;
+                }
                 state.pointer_in_client = false;
                 state.applied_cursor = None;
                 let scale = state.scale.max(0.5) as f32;
@@ -2295,7 +2323,7 @@ fn spawn_win32_shell_thread(
                         if geometry_for_clip.can_parent_commit() { tree.commit_if_dirty() } else { Ok(()) }
                     });
 
-                let (screen_extent, screen_ppi) = query_monitor_info(hwnd);
+                let screen = screen_metrics(hwnd);
                 if let Some((vblank_ns, period_ns)) = query_dwm_timing() {
                     shared.compositor.ui_clock.observe(vblank_ns, period_ns);
                 }
@@ -2325,8 +2353,7 @@ fn spawn_win32_shell_thread(
                     surface_lease: Arc::clone(&dcomp) as Arc<dyn std::any::Any + Send + Sync>,
                     commit_dcomp,
                     set_content_clip,
-                    screen_extent,
-                    screen_ppi,
+                    screen,
                 };
 
                 let router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
@@ -2339,6 +2366,7 @@ fn spawn_win32_shell_thread(
                     fullscreen_restore: None,
                     resizing: false,
                     tracking_mouse_leave: false,
+                    tracking_maximize_leave: false,
                     pointer_in_client: false,
                     mouse_buttons_down: 0,
                     configure_serial: 0,

@@ -99,7 +99,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
     pub(crate) mask: Option<HitMask>,
-    pub(crate) window_drag: bool,
+    pub(crate) window_part: Option<ctk_scene::WindowPart>,
     pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -211,8 +211,12 @@ impl<T> HitRegistry<T> {
 
     pub fn push_window_drag(&mut self, rect: Rect, target: T) -> NodeId {
         let id = self.push(rect, true, None, target);
-        self.regions.set_window_drag(id);
+        self.regions.set_window_part(id, ctk_scene::WindowPart::Caption);
         id
+    }
+
+    pub fn mark_last_window_part(&mut self, rect: Rect, part: ctk_scene::WindowPart) {
+        self.regions.mark_last_window_part(rect, part);
     }
 
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
@@ -265,7 +269,7 @@ impl<T> HitRegistry<T> {
                 shape: r.shape,
                 radii: r.radii,
                 mask: r.mask,
-                window_drag: r.window_drag,
+                window_part: r.window_part,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -500,7 +504,7 @@ impl<T, O> OwnedHits<T, O> {
             let index = self.inner.len() - 1;
             self.inner.parents[index] = entry.parent.map(&parent_index);
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
-            if entry.window_drag { self.inner.regions.set_window_drag(id); }
+            if let Some(part) = entry.window_part { self.inner.regions.set_window_part(id, part); }
         }
     }
 

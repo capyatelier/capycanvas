@@ -841,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn the_presented_scene_marks_exactly_the_empty_header_as_window_drag() {
+    fn w17_the_presented_scene_marks_the_empty_header_for_moves_and_the_maximize_button_for_snap_layouts() {
         let (mut host, _) = make_host_with_tabs(3);
         let row = tab_bounds(&mut host, "drawing-tab-tab-1").y + 4.0;
         let built = host.build_scene([1400.0, 800.0], 1.0, Some(true), 2_000);
@@ -849,11 +849,16 @@ mod tests {
         let parts: Vec<_> = (0..1400).step_by(4).map(|x| {
             let pt = [x as f32, row];
             let part = layout.hits.hit_test(pt).and_then(|(_, hit, _)| layout.parts.header(*hit));
-            assert_eq!(built.scene.hit_regions.window_drag_at(pt), matches!(part, Some(HeaderPart::DragRegion { .. })), "{pt:?} {part:?}");
+            let expected = match part {
+                Some(HeaderPart::DragRegion { .. }) => Some(ctk_scene::WindowPart::Caption),
+                Some(HeaderPart::WindowControl(ctk::WindowControlButton::Maximize)) => Some(ctk_scene::WindowPart::Maximize),
+                _ => None,
+            };
+            assert_eq!(built.scene.hit_regions.window_part_at(pt), expected, "{pt:?} {part:?}");
             part
         }).collect();
         for expected in [|p: &HeaderPart| matches!(p, HeaderPart::DragRegion { .. }), |p: &HeaderPart| matches!(p, HeaderPart::DrawingTab { .. }),
-            |p: &HeaderPart| matches!(p, HeaderPart::WindowControl(_))] {
+            |p: &HeaderPart| matches!(p, HeaderPart::WindowControl(ctk::WindowControlButton::Maximize))] {
             assert!(parts.iter().flatten().any(expected));
         }
     }

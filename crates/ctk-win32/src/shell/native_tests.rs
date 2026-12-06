@@ -269,10 +269,13 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
     let window = NativeWindow::new("ctk.test.caption-hit-test");
     let mut hits = ctk_scene::HitRegionBuilder::new();
     let caption = hits.push(Rect::new(0., 0., 640., 48.), true, None);
-    hits.set_window_drag(caption);
+    hits.set_window_part(caption, ctk_scene::WindowPart::Caption);
     hits.push(Rect::new(100., 8., 120., 32.), true, None);
+    let maximize = hits.push(Rect::new(560., 8., 32., 32.), true, None);
+    hits.set_window_part(maximize, ctk_scene::WindowPart::Maximize);
     window.shared.ui.publish_presented_hits(23, hits.build());
     assert_eq!(window.hit_test([400., 30.]), HTCAPTION);
+    assert_eq!(window.hit_test([570., 20.]), HTMAXBUTTON);
     assert_eq!(window.hit_test([150., 30.]), HTCLIENT);
     assert_eq!(window.hit_test([400., 200.]), HTCLIENT);
     assert_eq!(window.hit_test([400., 0.]), HTTOP);

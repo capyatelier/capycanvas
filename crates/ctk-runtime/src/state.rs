@@ -111,6 +111,12 @@ impl DisplayRotation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenMetrics {
+    pub extent: [u32; 2],
+    pub ppi: Option<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
@@ -127,6 +133,7 @@ pub struct ShellLayout {
     pub insets: WindowInsets,
     pub rotation: DisplayRotation,
     pub buffer_transform: DisplayRotation,
+    pub screen: Option<ScreenMetrics>,
 }
 
 impl ShellLayout {
@@ -167,6 +174,7 @@ impl Default for ShellLayout {
             insets: WindowInsets::default(),
             rotation: DisplayRotation::R0,
             buffer_transform: DisplayRotation::R0,
+            screen: None,
         }
     }
 }

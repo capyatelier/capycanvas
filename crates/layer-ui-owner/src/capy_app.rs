@@ -489,6 +489,10 @@ pub fn headless_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
     })
 }
 
+pub fn screen_info(screen: ctk_runtime::state::ScreenMetrics) -> layer_ui::ScreenInfo {
+    layer_ui::ScreenInfo { extent: screen.extent, ppi: screen.ppi.map(|ppi| ppi.round().max(1.0) as u32) }
+}
+
 pub fn win32_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
     Arc::new(PenDeviceInfo {
         id: device.id,

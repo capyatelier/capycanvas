@@ -12,9 +12,9 @@ mod host {
     use ctk_win32::{
         OpenFileHandler, SingleInstance, Win32EmbeddedSurface, Win32RuntimePlatform, claim_or_forward, thread_cpu_ms,
     };
-    use layer_ui::{Platform, ScreenInfo};
+    use layer_ui::Platform;
     use layer_ui_owner::{
-        CanvasHostInit, GpuApp, HostServices, LaunchProbeInfo, win32_pen_device_info,
+        CanvasHostInit, GpuApp, HostServices, LaunchProbeInfo, screen_info, win32_pen_device_info,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,14 +149,10 @@ mod host {
             move |embedded: Win32EmbeddedSurface| {
                 window_id.store(embedded.hwnd as u64, Ordering::Release);
                 let parent = Win32CanvasParent::from_embedded(&embedded)?;
-                let screen = embedded.screen_extent.map(|extent| ScreenInfo {
-                    extent,
-                    ppi: embedded.screen_ppi.map(|ppi| ppi.round().max(1.0) as u32),
-                });
                 Ok(CanvasHostInit {
                     parent: Arc::new(parent),
                     surface_lease: embedded.surface_lease,
-                    screen,
+                    screen: embedded.screen.map(screen_info),
                     pen_info_fn: Arc::new(win32_pen_device_info),
                 })
             },

@@ -14,7 +14,7 @@ pub use display::{
     FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
     IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     SceneTransaction, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
-    f32_key, rect_contains_shape,
+    WindowPart, f32_key, rect_contains_shape,
 };
 pub use extract::SceneExtract;
 pub use geometry::{

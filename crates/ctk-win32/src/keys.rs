@@ -27,7 +27,13 @@ const VK_APPS: u16 = 0x5D;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_NUMPAD9: u16 = 0x69;
 const VK_F1: u16 = 0x70;
-const VK_F12: u16 = 0x7B;
+const VK_F24: u16 = 0x87;
+const VK_VOLUME_MUTE: u16 = 0xAD;
+const VK_VOLUME_DOWN: u16 = 0xAE;
+const VK_VOLUME_UP: u16 = 0xAF;
+const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
+const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
+const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
 const VK_OEM_1: u16 = 0xBA;
 const VK_OEM_PLUS: u16 = 0xBB;
 const VK_OEM_COMMA: u16 = 0xBC;
@@ -63,7 +69,13 @@ pub(crate) fn vk_to_keysym(vk: u16, extended: bool, modifiers: KeyModifiers, utf
         VK_DOWN => KEYSYM_DOWN,
         VK_DELETE => KEYSYM_DELETE,
         VK_APPS => KEYSYM_MENU,
-        VK_F1..=VK_F12 => KEYSYM_F1 + u32::from(vk - VK_F1),
+        VK_F1..=VK_F24 => KEYSYM_F1 + u32::from(vk - VK_F1),
+        VK_VOLUME_MUTE => 0x1008_ff12,
+        VK_VOLUME_DOWN => 0x1008_ff11,
+        VK_VOLUME_UP => 0x1008_ff13,
+        VK_MEDIA_NEXT_TRACK => 0x1008_ff17,
+        VK_MEDIA_PREV_TRACK => 0x1008_ff16,
+        VK_MEDIA_PLAY_PAUSE => 0x1008_ff14,
         0x30..=0x39 => u32::from(vk),
         VK_NUMPAD0..=VK_NUMPAD9 => 0x0030 + u32::from(vk - VK_NUMPAD0),
         0x41..=0x5A => {
@@ -218,5 +230,13 @@ mod tests {
         assert_eq!((euro.utf8.as_str(), euro.modifiers), ("€", KeyModifiers::default()));
         let shortcut = make_key_press(b'Z' as u16, false, altgr, String::new());
         assert_eq!((shortcut.utf8.as_str(), shortcut.modifiers), ("", altgr));
+    }
+
+    #[test]
+    fn win2_media_and_upper_function_keys_reach_shortcuts_as_their_xf86_and_f_keysyms() {
+        let none = KeyModifiers::default();
+        let keysyms = [VK_VOLUME_MUTE, VK_VOLUME_DOWN, VK_VOLUME_UP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_PLAY_PAUSE, 0x7C, VK_F24]
+            .map(|vk| vk_to_keysym(vk, false, none, ""));
+        assert_eq!(keysyms, [0x1008_ff12, 0x1008_ff11, 0x1008_ff13, 0x1008_ff17, 0x1008_ff16, 0x1008_ff14, 0xffca, 0xffd5]);
     }
 }

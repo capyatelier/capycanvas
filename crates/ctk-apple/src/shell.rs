@@ -465,6 +465,7 @@ impl ShellState {
             insets: window.insets,
             rotation: DisplayRotation::R0,
             buffer_transform: DisplayRotation::R0,
+            screen: None,
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
         self.shared.shell.layout.store(Arc::new(layout));
