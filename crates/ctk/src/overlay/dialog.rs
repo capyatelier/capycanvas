@@ -298,6 +298,7 @@ pub struct DialogScrollArea<'a, K, C> {
     pub class: C,
     pub viewport: Rect,
     pub content_height: f32,
+    pub shows_scrollbar: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -325,12 +326,16 @@ impl DialogScroll {
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, target: T,
         content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
-        let DialogScrollArea { pool, key, class, viewport, content_height } = area;
+        let DialogScrollArea { pool, key, class, viewport, content_height, shows_scrollbar } = area;
         let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset };
         self.max.set((content_height - viewport.height).max(0.0));
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
-        ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, ScrollbarPresentation::Overlay, theme);
+        if shows_scrollbar {
+            ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, ScrollbarPresentation::Always, theme);
+        } else {
+            ctx.end_scroll(guard);
+        }
         result
     }
 }

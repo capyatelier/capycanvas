@@ -181,8 +181,8 @@ impl HostState {
     fn follow_input_device(&mut self, prior: Option<bool>) -> bool {
         let mouse = self.shell.mouse_input() == Some(true);
         if prior == Some(mouse) { return false; }
-        let indicators = self.panels.show_scroll_indicators(mouse);
-        !mouse || prior.is_some() && indicators
+        self.panels.show_scroll_indicators(mouse);
+        !mouse || prior.is_some()
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
         self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))

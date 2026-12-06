@@ -246,6 +246,7 @@ pub struct PageDialog<'a, I, K> {
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
+    pub shows_scrollbar: bool,
 }
 
 pub struct FloatingPanel<'a, I, K> {
@@ -264,6 +265,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
+    pub shows_scrollbar: bool,
     pub pad: Option<FloatingPad>,
 }
 
@@ -301,6 +303,7 @@ struct PaneForms<'p, 'a, I, K> {
     pool: &'p StableTransformPool<K>,
     scroll_key: &'p K,
     slider_key: fn(u64) -> K,
+    shows_scrollbar: bool,
     parent: NodeId,
     stacked: bool,
 }
@@ -308,7 +311,7 @@ struct PaneForms<'p, 'a, I, K> {
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>) -> Self {
         Self { side: page.side.as_ref(), form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false }
+            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false }
     }
 }
 
@@ -478,7 +481,8 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     if let (Some(side), Some(pane)) = (page.side, pane) {
         side.paint(ctx, theme, pane, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb });
     }
-    let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height };
+    let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
+        shows_scrollbar: page.shows_scrollbar };
     page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
         if let Some((side, height)) = leading {
             let top = Rect::new(rect.x, rect.y, rect.width, height);
@@ -512,7 +516,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let dialog = a11y::FLOATING_PANEL_NODE_ID;
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, parent: dialog, stacked: panel.narrow };
+        slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow };
     DialogSurface {
         class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,

@@ -264,6 +264,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         side: view.available.then(|| rail(view, form.field(item(BrushItem::Search)), &search)),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
+        shows_scrollbar: frame.scrollbars.is_some(),
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
     };
     let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, &frame.theme, frame.viewport, &panel);

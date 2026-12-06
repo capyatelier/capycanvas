@@ -480,7 +480,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn page(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>,
+        pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
     ) -> PageDialog<'a, DialogItem, PropertyTarget> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
@@ -540,6 +540,7 @@ impl<'a> OpenDialog<'a> {
         PageDialog {
             title, intent, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
+            shows_scrollbar,
         }
     }
 

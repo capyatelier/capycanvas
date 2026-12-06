@@ -11671,3 +11671,30 @@ fn scrollbars_follow_the_last_input_device_on_every_platform_and_a_wheel_counts_
         assert!(scrollbar(&mut host, 8), "{platform:?}: so does a mouse");
     }
 }
+
+#[test]
+fn dialog_scrollbars_follow_the_last_input_device() {
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+    let viewport = [900.0_f32, 420.0_f32];
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    let thumb = |host: &mut WorkspaceHost, now| {
+        let built = host.build_scene(viewport, 1.0, Some(true), now);
+        let tree = host.build_accessibility_tree();
+        let card = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).and_then(|(_, node)| node.bounds()).expect("page dialog");
+        built.scene.display_list.commands.iter().any(|cmd| {
+            let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
+            let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+            r.width <= 8. && r.height > r.width * 3. && f64::from(r.x) > card.x1 - 24. && f64::from(r.max_x()) <= card.x1
+                && f64::from(r.y) >= card.y0 && f64::from(r.max_y()) <= card.y1
+        })
+    };
+    let at = [450., 210.];
+    assert!(thumb(&mut host, 0), "a desktop dialog starts with its scrollbar");
+    assert!(host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 1).needs_rebuild);
+    assert!(!thumb(&mut host, 2), "a pen hides the dialog scrollbar");
+    assert!(host.pointer_hover(Some(at), 3).needs_rebuild);
+    assert!(thumb(&mut host, 4), "a mouse shows it again");
+}

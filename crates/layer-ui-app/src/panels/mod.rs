@@ -607,12 +607,8 @@ pub(crate) struct PanelRegistry {
 }
 
 impl PanelRegistry {
-    pub(crate) fn show_scroll_indicators(&mut self, mouse: bool) -> bool {
-        let mut changed = false;
-        for panel in self.instances.values_mut().filter(|p| p.body.scroll().is_some()) {
-            changed |= std::mem::replace(&mut panel.show_indicator, mouse) != mouse;
-        }
-        changed || self.hovered_mount.is_some_and(|id| self.instances.get(&id).is_some_and(|p| p.body.scroll().is_some()))
+    pub(crate) fn show_scroll_indicators(&mut self, mouse: bool) {
+        for panel in self.instances.values_mut().filter(|p| p.body.scroll().is_some()) { panel.show_indicator = mouse; }
     }
 
     pub(crate) fn update_scroll_hover(&mut self, mount: Option<MountId>) -> bool {
