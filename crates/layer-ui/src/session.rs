@@ -2107,6 +2107,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.customization = CustomizationState::default();
                 return Ok(());
             }
+            if let DockItem::Tile { panel, tile } = item {
+                let index = self.state.workspace.layout.panel(panel)?.tiles().iter().position(|t| t.id == tile);
+                let source = layout.groups.iter().filter(|g| g.active == panel).find_map(|g| {
+                    let b = *g.tiles.as_ref()?.tiles.get(index?)?;
+                    Some(Bounds { x: g.body().x + b.x, y: g.body().y + b.y, ..b })
+                }).ok_or("Unknown drag source")?;
+                self.workspace_history.begin_named(
+                    &self.state.workspace,
+                    LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
+                );
+                self.workspace_drag = Some(WorkspaceDrag {
+                    original: item, item, panel, source, detach_bounds: source, source_is_icon: false, torn_off: false,
+                    floating: None, preview: None, offset: [position[0] - source.x, position[1] - source.y], press: position,
+                    chrome_visible: true, moved: false, drawer: None, position, viewport,
+                });
+                return Ok(());
+            }
             // Collapsed icon tiles are panel sources too. Keep their small
             // pickup bounds so tear-off starts from the icon, without opening
             // a drawer or expanding the column as a separate history action.
@@ -2231,7 +2248,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         drag.viewport = viewport;
         drag.moved |= position != drag.press;
         if drag.floating.is_none()
-            && !matches!(drag.item, DockItem::Column { .. })
+            && !matches!(drag.item, DockItem::Column { .. } | DockItem::Tile { .. })
             && drag.detach_bounds.distance_to(position) > crate::layout::WORKSPACE_PROXIMITY
         {
             self.state.workspace.layout.move_item(
@@ -2337,8 +2354,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
-            self.workspace_history
-                .finish_move(&mut self.state.workspace);
+            if matches!(drag.item, DockItem::Tile { .. }) {
+                self.workspace_history.finish(&self.state.workspace);
+            } else {
+                self.workspace_history.finish_move(&mut self.state.workspace);
+            }
             self.interaction.keep_chrome_until_contact = false;
         }
         Ok(())

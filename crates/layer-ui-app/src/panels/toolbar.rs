@@ -156,11 +156,8 @@ impl PanelModule for ToolbarPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         let tiles = &mut self.tiles;
         self.controls.dispatch(&mut self.sliders, None, event, |sliders, event| match event {
-            PanelEvent::Pointer { event, part: Some(PanelPart::ToolbarTile { control, .. }), .. } if event.phase == PointerPhase::Down => {
-                let mut update = if control.slider().is_some() { Update::consumed().with_capture() } else { Update::ignored() };
-                if tiles.brush_slider.dismiss_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
-                Some(update)
-            }
+            PanelEvent::Pointer { event, part: Some(PanelPart::ToolbarTile { control, .. }), .. } if event.phase == PointerPhase::Down =>
+                Some(if control.slider().is_some() { Update::consumed().with_capture() } else { Update::ignored() }),
             PanelEvent::Pointer { event, part, hit_rect, ctx } => tiles.handle_brush_slider_pointer(sliders, event, *part, *hit_rect, ctx)
                 .or_else(|| matches!(part, Some(PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then(Update::consumed)),
             PanelEvent::Key { key, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE && tiles.brush_slider.is_dragging() => {

@@ -18,6 +18,7 @@ use layer_ui_kit::components::surface::{
     GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
+use layer_ui_kit::components::controls::ToolbarButton;
 use layer_ui_kit::components::dock::{DockTabSnapshot, DockTabScroll, DockTabInput, MountedDockTabStrip, DockLayoutMotion, DockMotionId};
 use layer_ui_kit::{
     CapySurface, CapyTheme, bounds_to_rect,
@@ -320,13 +321,7 @@ impl WorkspaceController {
         }
         let (vp, ui) = (ev.viewport, |a| Update::intent(AppIntent::from(a)));
         let cust = |action| ui(UiAction::Customize { action });
-        let presented_resolver = || {
-            let snapshot = layout.snapshot.as_ref()?;
-            Some(match layout.optimistic_layout.as_deref() {
-                Some(opt) => Arc::new(snapshot.layout_input.with_layout(opt).into_owned()),
-                None => snapshot.layout_input.clone(),
-            })
-        };
+        let presented_resolver = || presented_resolver(layout);
         let start_drag = |st: &mut HostState, contact: D, original, origin| {
             let kind = WorkspaceDrag::new(contact, original);
             let intent = AppIntent::from(kind.action(C::Down, origin, vp, &layout.tabs));
@@ -493,6 +488,30 @@ impl WorkspaceController {
         }
     }
 
+    pub(crate) fn tile_pointer(
+        state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, pressed: Option<(Panel, u32, Rect)>,
+    ) -> Option<Update<AppIntent>> {
+        if let Some((panel, tile, grab)) = pressed.filter(|_| ctk::Pickup::Hold.lifts(ev)) {
+            let (snapshot, original) = (layout.snapshot.as_ref()?, presented_resolver(layout)?);
+            let item = DockItem::Tile { panel, tile };
+            let kind = WorkspaceDrag::new(WorkspaceDragKind::WorkspaceItem {
+                item, group_id: snapshot.layout.workspace.layout.panel_group(panel), move_group: false, pending_tab: None,
+                origin_bounds: rect_to_bounds(grab), started_seq: state.shell.next_action_seq(),
+            }, original);
+            let intent = AppIntent::from(kind.action(ContactPhase::Down, ev.pos, ev.viewport, &layout.tabs));
+            state.workspace.drag = Some(OptimisticDrag::start(kind, ev.pos));
+            state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
+            return Some(Update::intent(intent).with_capture().with_rebuild());
+        }
+        state.workspace.dragged_tile()?;
+        (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None))
+    }
+    fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
+        let drag = self.drag.as_ref().filter(|d| !d.is_released())?;
+        let WorkspaceDragKind::WorkspaceItem { item: DockItem::Tile { panel, tile }, origin_bounds, .. } = drag.kind.contact else { return None };
+        let [dx, dy] = drag.delta();
+        Some((panel, tile, bounds_to_rect(origin_bounds).translate(dx, dy)))
+    }
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
         self.edge_drag = None;
         self.canvas_view_info_pressed = false;
@@ -504,6 +523,13 @@ impl WorkspaceController {
     }
 }
 
+fn presented_resolver(layout: &crate::host::LayoutTree) -> Option<Arc<LayoutResolveInput<'static>>> {
+    let snapshot = layout.snapshot.as_ref()?;
+    Some(match layout.optimistic_layout.as_deref() {
+        Some(opt) => Arc::new(snapshot.layout_input.with_layout(opt).into_owned()),
+        None => snapshot.layout_input.clone(),
+    })
+}
 fn is_optimistic_group_drag(drag: &OptimisticDrag<WorkspaceDrag>, group_id: u32) -> bool {
     matches!(drag.kind.contact, WorkspaceDragKind::WorkspaceItem {
         group_id: Some(group), move_group: true, ..
@@ -882,12 +908,25 @@ fn drop_hint_rect(ctx: &CapyCtx<'_>) -> Option<Rect> {
     let rect = bounds_to_rect(hint.bounds);
     (!rect.is_empty()).then_some(rect)
 }
-pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx).is_some() }
+pub(crate) fn drop_hint_visible(ctx: &CapyCtx<'_>) -> bool { drop_hint_rect(ctx).is_some() || ctx.state().workspace.dragged_tile().is_some() }
 pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
-    let Some(rect) = inputs.read(drop_hint_rect) else { return };
     let theme = inputs.read(|ctx| ctx.frame().theme);
-    ctk::DropIndicator { rect }.paint(out, &theme);
-    out.set_base_rect(rect, false);
+    let hint = inputs.read(drop_hint_rect);
+    if let Some(rect) = hint { ctk::DropIndicator { rect }.paint(out, &theme); }
+    let ghost = inputs.read(|ctx| ctx.state().workspace.dragged_tile());
+    if let Some((panel, tile, rect)) = ghost {
+        let ctx = inputs.current_frame();
+        let frame = ctx.frame();
+        let tile = frame.snapshot.zip(frame.resolved).and_then(|(snap, resolved)| {
+            let control = snap.layout.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control;
+            let style = resolved.groups.iter().find(|g| g.active == panel)?.tiles.as_ref()?.presentation;
+            Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap, frame.optimistic_sdr)))
+        });
+        ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile {
+            ToolbarButton { rect, style, state: ctk::Interaction::NONE, drawer_source: None }.paint(out, &theme, &view.choice, colors, |_, _, _| {});
+        });
+    }
+    out.set_base_rect(ghost.map_or(Rect::ZERO, |g| g.2).union(hint.unwrap_or(Rect::ZERO)), false);
 }
 
 #[cfg(test)]

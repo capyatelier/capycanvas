@@ -644,28 +644,31 @@ fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
 }
 
 #[test]
-fn holding_a_panel_tab_or_grip_opens_its_menu_and_dragging_on_closes_it_and_moves_the_panel() {
+fn holding_a_draggable_context_target_opens_its_menu_and_dragging_on_closes_it_and_carries_the_drag() {
     let viewport = [1440.0, 900.0];
-    for query in [TargetQuery::Tab(Panel::Palettes), TargetQuery::GroupGrip(Panel::Palettes)] {
+    let tile = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| matches!(host.latest_layout().parts.panel(*hit),
+        Some((_, PanelPart::ToolbarTile { control, .. })) if control.slider().is_none()).then_some(*rect));
+    for query in [Some(TargetQuery::Tab(Panel::Palettes)), Some(TargetQuery::GroupGrip(Panel::Palettes)), None] {
+        let name = query.map_or_else(|| "toolbar tile".to_owned(), |query| format!("{query:?}"));
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let mut host = WorkspaceHost::new();
         host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
         host.build_scene(viewport, 1.0, Some(true), 0);
-        let rect = host.target_rect(query).unwrap();
+        let rect = query.map_or_else(|| tile(&host), |query| host.target_rect(query)).unwrap();
         let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
         assert!(host.touch_event(7, ContactPhase::Down, point, viewport, 10).consumed);
         let due = host.next_timer_ns().expect("touch hold on the target");
         assert!(host.tick_timers(due).popup_changed);
-        assert!(host.active_menu_popup().is_some(), "holding {query:?} opens its menu");
+        assert!(host.active_menu_popup().is_some(), "holding the {name} opens its menu");
         let to = [point[0] + 80., point[1] + 60.];
         let moved: Vec<_> = host.touch_event(7, ContactPhase::Move, to, viewport, due + 1_000_000).into_ui_actions().collect();
-        assert!(host.active_menu_popup().is_none(), "dragging after the hold closes the menu of {query:?}");
+        assert!(host.active_menu_popup().is_none(), "dragging after the hold closes the menu of the {name}");
         let released: Vec<_> = host.touch_event(7, ContactPhase::Up, to, viewport, due + 2_000_000).into_ui_actions().collect();
         let phases: Vec<_> = moved.iter().chain(&released).filter_map(|action| match action {
             UiAction::DragWorkspace { phase, .. } => Some(*phase),
             _ => None,
         }).collect();
-        assert_eq!(phases, [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up], "and the drag of {query:?} carries on: {moved:?}");
+        assert_eq!(phases, [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up], "and the drag of the {name} carries on: {moved:?}");
     }
 }
 
@@ -2775,6 +2778,49 @@ fn mounted_toolbar_tile_activates_only_inside_and_rejects_a_retired_presented_ti
     h.host.update_snapshot(snap_from(&mut h.session, Some(&h.snap), h.seq + 1), 6);
     assert!(pointer(&mut h.host, ctk::PointerPhase::Up, inside, 6).ui_actions().next().is_none());
     assert!(!h.host.has_pointer_capture());
+}
+
+#[test]
+fn held_toolbar_tile_reorders_once_and_persists_while_a_cancelled_drag_changes_nothing() {
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let mut tiles: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((Panel::Toolbar, PanelPart::ToolbarTile { tile_id, control })) if control.slider().is_none() => Some((tile_id, *rect)),
+        _ => None,
+    }).collect();
+    tiles.sort_by(|a, b| (a.1.y, a.1.x).partial_cmp(&(b.1.y, b.1.x)).unwrap());
+    let ((moved, from), (_, to)) = (tiles[0], tiles[3]);
+    let order = |session: &UiSession<DummyRenderer>| session.durable_workspace().layout.panel(Panel::Toolbar).unwrap()
+        .tiles().iter().map(|t| t.id).collect::<Vec<_>>();
+    let before = order(&session);
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    for cancel in [true, false] {
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let t = if cancel { 10_000_000 } else { 2_000_000_000 };
+        let mut actions = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center(from), viewport, t).into_ui_actions().collect::<Vec<_>>();
+        actions.extend(host.tick_timers(t + ctk::LONG_PRESS_NS).into_ui_actions());
+        actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, center(to), viewport, t + 600_000_000).into_ui_actions());
+        assert!(host.build_scene(viewport, 1.0, Some(true), t + 600_000_000).scene.display_list.commands.iter()
+            .any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, border_width, .. } if *border_width == 2. && rect.width == from.width
+                && (rect.x - (from.x + center(to)[0] - center(from)[0])).abs() < 0.5)), "the lifted tile follows the contact");
+        let end = if cancel { ContactPhase::Cancel } else { ContactPhase::Up };
+        actions.extend(host.pointer_event(end, PointerButton::Primary, center(to), viewport, t + 700_000_000).into_ui_actions());
+        assert!(matches!(actions.first(), Some(UiAction::DragWorkspace { item: DockItem::Tile { panel: Panel::Toolbar, tile }, phase: ContactPhase::Down, .. }) if *tile == moved));
+        for action in actions { session.dispatch(action).unwrap(); }
+        let snap = snap_from(&mut session, Some(&host.latest_layout().snapshot.clone().unwrap()), 3);
+        host.update_snapshot(snap, t + 800_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t + 800_000_000);
+        assert_eq!(order(&session) == before, cancel);
+    }
+    let after = order(&session);
+    assert!(after.iter().position(|id| *id == moved) > before.iter().position(|id| *id == moved));
+    session.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
+    assert_eq!(order(&session), before, "one completed move is one undo step");
 }
 
 #[test]

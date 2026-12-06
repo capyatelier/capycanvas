@@ -650,6 +650,9 @@ impl PanelRegistry {
             _ => None,
         })
     }
+    pub(crate) fn dismiss_toolbar_preview(&mut self, mount: MountId) -> bool {
+        match self.instances.get_mut(&mount).map(|i| &mut i.body) { Some(PanelBody::Toolbar(toolbar)) => toolbar.dismiss_preview(), _ => false }
+    }
     pub(crate) fn dismiss_transient(&mut self, generation: Option<u64>) -> bool {
         self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
             PanelBody::Toolbar(toolbar) if generation.is_none_or(|g| g == toolbar.preview_generation(mount)) => toolbar.dismiss_preview(),

@@ -28,7 +28,7 @@ use crate::overlays::{
     is_active_menu_valid, popups_overlay_visible,
 };
 use crate::panel_ctx::PanelRenderOutput;
-use crate::panels::{AppIntent, PanelEvent};
+use crate::panels::{AppIntent, PanelEvent, PanelPart};
 use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
@@ -110,6 +110,7 @@ impl Component for CapyComponent {
                     } else { G::NONE }
                 }
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
+                P::ToolbarTile { control, .. } if control.slider().is_none() => ctk::Pickup::Hold.offers(),
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
                 p if p.is_button() && direct_touch => G::TAP_IN_SCROLL,
                 _ => return None,
@@ -260,6 +261,14 @@ impl CapyComponent {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
                 else { return Update::ignored() };
+                if let I::Pointer(ev, _) = input {
+                    let layout = ctx.layout_arc();
+                    let tile = down_hit.and_then(|hit| layout.parts.panel_for_mount(mount, hit)).and_then(|p| match p {
+                        PanelPart::ToolbarTile { tile_id, control } if control.slider().is_none() => Some(tile_id), _ => None });
+                    if let Some(update) = WorkspaceController::tile_pointer(ctx.state_mut(), &layout, ev, tile.map(|tile| (*panel, tile, hit_rect))) {
+                        return update;
+                    }
+                }
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
                 match input {
                     I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))

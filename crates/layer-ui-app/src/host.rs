@@ -1139,6 +1139,11 @@ impl WorkspaceHost {
                 if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion)) {
                     state.window_chrome.clear_drag_click();
                 }
+                if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
+                    && matches!(layout.parts.panel(routed.target), Some((_, PanelPart::ToolbarTile { .. })))
+                    && state.panels.dismiss_toolbar_preview(routed.target.mount) {
+                    out.needs_rebuild = true;
+                }
                 false
             },
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout, origin, sc, focused, now_ns),
