@@ -12,6 +12,7 @@ use ctk::{
     PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect};
+use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
@@ -1813,9 +1814,13 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_SIZE => {
-            if wparam.0 != windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED as usize
-                && let Ok(mut state) = cell.try_borrow_mut() {
-                state.publish_layout(qpc_now_ns());
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let minimized = wparam.0 == windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED as usize;
+                let lifecycle = if minimized { Lifecycle::Hidden } else { Lifecycle::Active };
+                PlatformEvent::Lifecycle(lifecycle).publish(&state.shared, &state.comp_tx, &state.ui_tx);
+                if !minimized {
+                    state.publish_layout(qpc_now_ns());
+                }
             }
             return LRESULT(0);
         }

@@ -10,6 +10,7 @@ use ctk::{
     NativeSerial, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
+use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
@@ -101,6 +102,13 @@ pub(crate) struct ToplevelStateFlags {
     tiled: TiledEdges,
     activated: bool,
     resizing: bool,
+    suspended: bool,
+}
+
+impl ToplevelStateFlags {
+    fn lifecycle(self) -> Lifecycle {
+        if self.suspended { Lifecycle::Hidden } else { Lifecycle::Active }
+    }
 }
 
 pub(crate) fn parse_toplevel_states(states: &[u8]) -> ToplevelStateFlags {
@@ -123,6 +131,8 @@ pub(crate) fn parse_toplevel_states(states: &[u8]) -> ToplevelStateFlags {
             flags.activated = true;
         } else if raw == xdg_toplevel::State::Resizing as u32 {
             flags.resizing = true;
+        } else if raw == xdg_toplevel::State::Suspended as u32 {
+            flags.suspended = true;
         }
     }
     flags
@@ -2750,6 +2760,7 @@ impl Dispatch<XdgToplevel, ()> for ShellState {
                 if flags.activated != prev_activated {
                     state.ui_tx.send(ShellUiMsg::WindowFocus(flags.activated));
                 }
+                PlatformEvent::Lifecycle(flags.lifecycle()).publish(&state.shared, &state.comp_tx, &state.ui_tx);
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 if width > 0 && height > 0 {
@@ -3958,6 +3969,14 @@ mod tests {
             raw.extend_from_slice(&(cap as u32).to_ne_bytes());
         }
         raw
+    }
+
+    #[test]
+    fn a_suspended_toplevel_is_hidden_and_a_shown_one_is_active() {
+        let suspended = parse_toplevel_states(&encode_states(&[xdg_toplevel::State::Activated, xdg_toplevel::State::Suspended]));
+        assert_eq!(suspended.lifecycle(), Lifecycle::Hidden);
+        let shown = parse_toplevel_states(&encode_states(&[xdg_toplevel::State::Maximized]));
+        assert_eq!(shown.lifecycle(), Lifecycle::Active);
     }
 
     #[test]
