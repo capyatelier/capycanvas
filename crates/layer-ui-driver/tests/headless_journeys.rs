@@ -1782,6 +1782,56 @@ fn untagged_jpeg(path: &std::path::Path) {
 }
 
 #[test]
+fn converting_the_drawing_compares_applies_undoes_and_opens_a_flattened_copy() {
+    use layer_core::color::RgbSpace;
+    use layer_ui::{ColorChangeDialogAction as A, ColorChangeDialogView};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(30), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    let idle = |s: &layer_ui::UiSnapshot| s.color_change_dialog.is_none() && s.host.requests.is_empty() && s.host.host_error.is_none() && s.progress.is_none();
+    let space = |space: RgbSpace| RgbSpace::ALL.iter().position(|value| *value == space).unwrap();
+    let open = || {
+        app.dispatch(UiAction::Invoke { command: CommandId::ConvertColorSpace }).unwrap();
+        assert!(settled(&|s| s.color_change_dialog.is_some()), "Convert opens its dialog");
+        snapshot().color_change_dialog.clone().unwrap()
+    };
+    let act = |view: &ColorChangeDialogView, action| app.dispatch(UiAction::ColorChangeDialog { id: view.id, action }).unwrap();
+    let current = |view: &ColorChangeDialogView| view.space.as_ref().unwrap().selected;
+    let ready = |s: &layer_ui::UiSnapshot| s.color_change_dialog.as_ref().is_some_and(|view| view.ready);
+
+    let view = open();
+    assert_eq!(current(&view), space(RgbSpace::Srgb));
+    act(&view, A::Space { index: space(RgbSpace::DisplayP3) });
+    assert!(settled(&ready), "a new space compares before it applies");
+    act(&view, A::Apply);
+    assert!(settled(&idle), "the converted drawing is adopted");
+    let view = open();
+    assert_eq!(current(&view), space(RgbSpace::DisplayP3));
+    act(&view, A::Cancel);
+    assert!(settled(&idle));
+
+    app.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!(settled(&idle), "undo restores the earlier colour space");
+    let view = open();
+    assert_eq!(current(&view), space(RgbSpace::Srgb));
+    act(&view, A::Space { index: space(RgbSpace::DisplayP3) });
+    act(&view, A::Result { index: 1 });
+    assert!(settled(&|s| ready(s) && s.color_change_dialog.as_ref().is_some_and(|view| view.result.as_ref().is_some_and(|result| result.selected == 1))));
+    act(&view, A::Apply);
+    assert!(settled(&idle), "the flattened copy opens as a drawing");
+    let view = open();
+    assert_eq!(current(&view), space(RgbSpace::DisplayP3), "the copy is in the converted space");
+    act(&view, A::Cancel);
+    assert!(settled(&idle));
+    headless.close();
+}
+
+#[test]
 fn repairing_and_rasterizing_a_photo_source_compare_before_they_apply() {
     use ctk_runtime::services::FileChoice;
     use layer_ui::{SourceDialogAction, SourceDialogView};

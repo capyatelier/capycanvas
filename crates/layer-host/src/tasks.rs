@@ -55,6 +55,25 @@ pub fn compare(
         .collect()
 }
 
+pub fn prepare_color(
+    gpu: &SnapshotGpu,
+    original: &Document,
+    context: &layer_core::authored::EvaluationContext,
+    plan: ColorPreparation,
+    control: &CaptureControl,
+) -> Result<Option<layer_color::PreparedDocumentColor>, String> {
+    let limit = layer_color::photo::PhotoMemoryBudget::conversion_encode_limit();
+    Ok(match plan {
+        ColorPreparation::History => None,
+        ColorPreparation::Flatten { color, options } => Some(
+            gpu.capture(capture_document_at(original, context.clone()), control.clone())
+                .map_err(|e| e.to_string())?
+                .flattened_document(color, options, limit)?,
+        ),
+        ColorPreparation::Edit(change) => Some(layer_color::prepare_document_color(original, change, limit, || control.is_cancelled())?),
+    })
+}
+
 fn pending(
     session: &UiSession<Renderer>,
     request: Option<u32>,
@@ -138,24 +157,8 @@ impl ColorTask {
         if self.renderer.is_some() || !self.previews.is_empty() {
             return Err("Color result was already prepared".into());
         }
-        let prepared = match self.workflow.select(choice, copy)? {
-            ColorPreparation::History => None,
-            ColorPreparation::Flatten { color, options } => Some(
-                self.gpu
-                    .capture(
-                        capture_document_at(&self.workflow.original, self.workflow.context.clone()),
-                        control.clone(),
-                    )
-                    .map_err(|e| e.to_string())?
-                    .flattened_document(color, options, layer_color::photo::PhotoMemoryBudget::conversion_encode_limit())?,
-            ),
-            ColorPreparation::Edit(change) => Some(layer_color::prepare_document_color(
-                &self.workflow.original,
-                change,
-                layer_color::photo::PhotoMemoryBudget::conversion_encode_limit(),
-                || control.is_cancelled(),
-            )?),
-        };
+        let plan = self.workflow.select(choice, copy)?;
+        let prepared = prepare_color(&self.gpu, &self.workflow.original, &self.workflow.context, plan, &control)?;
         if let Some(prepared) = prepared {
             self.clipped = prepared.statistics.clipped_channels;
             self.workflow.candidate = Some(prepared.document);

@@ -207,6 +207,7 @@ pub struct UiSnapshot {
     pub color_editor: Option<Arc<crate::ColorEditorDialogView>>,
     pub import_prompt: Option<Arc<crate::ImportPromptView>>,
     pub source_dialog: Option<Arc<crate::SourceDialogView>>,
+    pub color_change_dialog: Option<Arc<crate::ColorChangeDialogView>>,
     pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
@@ -476,7 +477,7 @@ impl UiSnapshot {
             workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
-            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None,
+            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -689,7 +690,7 @@ impl UiSnapshot {
             tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
             export_dialog: self.export_dialog.clone(), document_properties: self.document_properties.clone(),
             brush_settings: self.brush_settings.clone(),
-            import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(),
+            import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
@@ -820,6 +821,7 @@ impl UiSnapshot {
             next.document_properties = session.document_properties().map(Arc::new);
             next.import_prompt = session.import_prompt().map(Arc::new);
             next.source_dialog = session.source_dialog().map(Arc::new);
+            next.color_change_dialog = session.color_change_dialog().map(Arc::new);
         }
         if mask & (regions::HOST | regions::BRUSH | regions::SETTINGS) != 0 {
             next.color_editor = session.color_editor_view().map(Arc::new);

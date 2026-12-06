@@ -7,7 +7,6 @@ use std::{
     cell::{Cell, RefCell},
     time::Duration,
 };
-use layer_linux_common::files::color::flatten;
 
 #[derive(Clone, Copy)]
 struct Choice {
@@ -65,13 +64,9 @@ impl Conversion {
                 let context = state.context.clone();
                 let worker_control = control.clone();
                 let gpu = state.gpu.clone();
-                let result = gio::spawn_blocking(move || {
-                    match plan {
-                        ColorPreparation::Flatten { color, options } => flatten::prepare(gpu, source, color, options, context, worker_control),
-                        ColorPreparation::Edit(change) => layer_color::prepare_document_color(&source, change, layer_color::photo::PhotoMemoryBudget::conversion_encode_limit(), || worker_control.is_cancelled()),
-                        ColorPreparation::History => unreachable!(),
-                    }
-                }).await.map_err(|_| "Color conversion worker failed".to_string()).and_then(|r| r);
+                let result = gio::spawn_blocking(move || layer_host::tasks::prepare_color(&gpu, &source, &context, plan, &worker_control)?
+                    .ok_or_else(|| "Color candidate is missing".to_string()))
+                    .await.map_err(|_| "Color conversion worker failed".to_string()).and_then(|r| r);
                 state.active.borrow_mut().take();
                 if control.is_cancelled() || state.closed.get() { continue; }
                 let result = result.and_then(|prepared| {

@@ -461,10 +461,11 @@ pub(super) struct DocumentFiles {
     properties: Option<(u32, crate::InspectedDocumentInfo)>,
     import_prompt: Option<crate::import_prompt::ImportPrompt>,
     source_dialog: Option<crate::source_dialog::SourceDialog>,
+    color_dialog: Option<crate::color_change_dialog::ColorChangeDialog>,
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
@@ -894,6 +895,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.source_dialog.as_mut().filter(|dialog| dialog.request() == id).ok_or("No source dialog is open")?.act(action)?;
         Ok(regions::HOST)
     }
+    pub fn begin_color_change_dialog(&mut self, id: u32) -> Result<UiChange, String> {
+        let DocumentRequest::ChangeColor { operation } = *self.document_request(id)? else { return Err(FileFailure::UnknownRequest.message(self.localization())) };
+        let composition = self.engine.document().composition();
+        self.files.color_dialog = Some(crate::color_change_dialog::ColorChangeDialog::new(id, operation, composition.color, composition.size));
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn color_change_prepared(&mut self, id: u32, revision: u64, result: Result<bool, String>) -> Result<UiChange, String> {
+        self.files.color_dialog.as_mut().filter(|dialog| dialog.request() == id).ok_or("No color dialog is open")?.prepared(revision, result);
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
+    pub fn color_change_dialog(&self) -> Option<crate::ColorChangeDialogView> {
+        self.files.color_dialog.as_ref().filter(|dialog| !dialog.decided()).map(|dialog| dialog.view(self.localization()))
+    }
+    pub fn take_color_change_decision(&mut self, id: u32) -> Option<crate::ColorChangeDecision> {
+        self.files.color_dialog.as_mut().filter(|dialog| dialog.request() == id)?.take_decision()
+    }
+    pub(super) fn color_change_dialog_action(&mut self, id: u32, action: crate::ColorChangeDialogAction) -> Result<u32, String> {
+        self.files.color_dialog.as_mut().filter(|dialog| dialog.request() == id).ok_or("No color dialog is open")?.act(action)?;
+        Ok(regions::HOST)
+    }
     pub fn import_prompt(&self) -> Option<crate::ImportPromptView> {
         self.files.import_prompt.as_ref().filter(|prompt| !prompt.decided()).map(|prompt| prompt.view(self.localization()))
     }
@@ -1020,6 +1041,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.properties = None;
         self.files.import_prompt = None;
         self.files.source_dialog = None;
+        self.files.color_dialog = None;
         self.files.pending_copy = None;
         self.state.requests.retain(|r| r.id != id);
         let success = result == Ok(true);

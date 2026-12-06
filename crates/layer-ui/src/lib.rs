@@ -55,6 +55,8 @@ pub mod paper_library;
 pub mod profile_library;
 mod import_prompt;
 mod source_dialog;
+mod color_change_dialog;
+pub use color_change_dialog::{ColorChangeChoice, ColorChangeChoices, ColorChangeDecision, ColorChangeDialogAction, ColorChangeDialogView};
 pub use source_dialog::{SourceDecision, SourceDialogAction, SourceDialogView};
 pub use import_prompt::{ImportDecision, ImportPromptAction, ImportPromptView};
 pub mod proof_workflow;
@@ -2074,6 +2076,7 @@ pub enum UiAction {
     RespondDocumentProperties { id: u32, appearance: bool },
     ImportPrompt { id: u32, action: ImportPromptAction },
     SourceDialog { id: u32, action: SourceDialogAction },
+    ColorChangeDialog { id: u32, action: ColorChangeDialogAction },
     CompleteRequest {
         id: u32,
         error: Option<String>,

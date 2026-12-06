@@ -13,6 +13,7 @@ use layer_ui::{ChooserFolder, ColorEditorDialogAction, ColorFeatureError, Destin
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 mod clipboard;
+mod color;
 
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
@@ -36,6 +37,7 @@ enum ResultKind {
     PackageSaved(Result<(), String>),
     SourcePrepared(Result<SourcePrepared, String>),
     SourceCompared(Result<(Pixels, Pixels), String>, u64),
+    Color(color::ColorResult),
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
@@ -318,6 +320,7 @@ pub(super) struct HostRequests {
     exports: HashMap<RequestId, ExportOrder>,
     parked: HashMap<RequestId, Parked>,
     sources: HashMap<RequestId, SourceEdit>,
+    colors: HashMap<RequestId, color::ColorEdit>,
     preview: Option<PreviewJob>,
     before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
@@ -328,7 +331,7 @@ pub(super) struct HostRequests {
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
-            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), preview: None, before: None,
+            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
@@ -511,13 +514,12 @@ impl HostRequests {
     fn source_compared(&mut self, id: RequestId, session: &mut Session, images: Result<(Pixels, Pixels), String>, clipped: u64) -> Result<UiChange, String> {
         let edit = self.sources.get_mut(&id).ok_or("No source edit is open")?;
         let result = images.and_then(|(before, after)| {
-            for (texture_id, ([width, height], rgba)) in [0, 1].map(|index| layer_ui_app::TextureNamespace::Comparison.texture(index)).into_iter().zip([before, after]) {
-                let _ = self.comp.send(CompMsg::UploadTexture { key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id,
-                    sub_id: u64::from(id.request), revision: clipped }, pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba });
-            }
-            edit.workflow.comparison_completed()
+            edit.workflow.comparison_completed()?;
+            Ok([(0, before), (1, after)])
         });
-        session.source_dialog_prepared(id.request, edit.rasterize.then_some(clipped > 0), result.err())
+        let rasterize = edit.rasterize;
+        let result = result.map(|images| self.upload_comparison(id, clipped, images));
+        session.source_dialog_prepared(id.request, rasterize.then_some(clipped > 0), result.err())
     }
 
     fn save_package(&mut self, id: RequestId, session: &mut Session, choice: Result<FileChoice, ServiceError>) -> Result<UiChange, String> {
@@ -681,16 +683,19 @@ impl HostRequests {
     ) -> Option<ExportDialogPreview> {
         if self.preview.as_ref().is_none_or(|job| job.id != id || job.revision != revision || job.control.is_cancelled()) { return None; }
         let (before, after, preview) = images.ok()?;
-        let upload = |texture_id: u64, ([width, height], rgba): Pixels| CompMsg::UploadTexture {
-            key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id, sub_id: u64::from(id.request), revision },
-            pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba,
-        };
-        if let Some(before) = before {
-            self.before = Some((id, preview.transparent));
-            let _ = self.comp.send(upload(layer_ui_app::TextureNamespace::Comparison.texture(0), before));
-        }
-        let _ = self.comp.send(upload(layer_ui_app::TextureNamespace::Comparison.texture(1), after));
+        if before.is_some() { self.before = Some((id, preview.transparent)); }
+        self.upload_comparison(id, revision, before.map(|before| (0, before)).into_iter().chain([(1, after)]));
         Some(preview)
+    }
+
+    fn upload_comparison(&self, id: RequestId, revision: u64, images: impl IntoIterator<Item = (u64, Pixels)>) {
+        for (index, ([width, height], rgba)) in images {
+            let texture_id = layer_ui_app::TextureNamespace::Comparison.texture(index);
+            let _ = self.comp.send(CompMsg::UploadTexture {
+                key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id, sub_id: u64::from(id.request), revision },
+                pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba,
+            });
+        }
     }
 
     fn begin_export(&mut self, id: RequestId, session: &mut Session, destination: SaveDestination, job: CaptureControl) -> Result<(), String> {
@@ -725,6 +730,7 @@ impl HostRequests {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
         let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut changes = Vec::new();
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
@@ -769,6 +775,10 @@ impl HostRequests {
                     sources.push(id);
                     continue;
                 }
+                HostRequestKind::Document { request: DocumentRequest::ChangeColor { .. } | DocumentRequest::ColorHistory { .. } } => {
+                    changes.push(id);
+                    continue;
+                }
                 HostRequestKind::SoftProofSetup => {
                     proofs.push(id.request);
                     continue;
@@ -810,6 +820,18 @@ impl HostRequests {
                 Ok(regions) => regions,
                 Err(error) => {
                     self.sources.remove(&id);
+                    session.complete_document_request(id.request, Err(error))?.regions
+                }
+            };
+        }
+        let live: Vec<_> = session.state().requests.iter().map(|req| req.id).collect();
+        let stale: Vec<_> = self.colors.keys().filter(|id| id.tab == tab && id.drawing == drawing && !live.contains(&id.request)).copied().collect();
+        for id in stale { self.forget_color(&id); }
+        for id in changes {
+            regions |= match self.color_step(id, session) {
+                Ok(regions) => regions,
+                Err(error) => {
+                    self.forget_color(&id);
                     session.complete_document_request(id.request, Err(error))?.regions
                 }
             };
@@ -860,6 +882,7 @@ impl HostRequests {
                 let change = session.dispatch(UiAction::ExportDialog { id: id.request, action: ExportDialogAction::Preview { value: preview } })?;
                 return Ok(selected.then_some(change));
             }
+            ResultKind::Color(color::ColorResult::Compared(revision, result)) => return self.color_compared(tabs, active, id, revision, result),
             ResultKind::Preset(result) => {
                 let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
                 let action = ExportDialogAction::PresetResult { result: Box::new(result) };
@@ -871,6 +894,7 @@ impl HostRequests {
         let Some(job) = self.retire(&id) else { return Ok(None) };
         let Some((session, selected)) = requester(tabs, active, id) else {
             self.exports.remove(&id);
+            self.forget_color(&id);
             return Ok(None);
         };
         let cancelled = job.is_cancelled();
@@ -915,6 +939,13 @@ impl HostRequests {
             ResultKind::SourcePrepared(Err(error)) if session.source_dialog().is_some() => session.source_dialog_prepared(id.request, None, Some(error)),
             ResultKind::SourcePrepared(Err(error)) => session.complete_document_request(id.request, Err(error)),
             ResultKind::SourceCompared(images, clipped) => self.source_compared(id, session, images, clipped),
+            ResultKind::Color(color::ColorResult::Context(context)) => match self.color_context(id, session, context) {
+                Ok(change) => Ok(change),
+                Err(error) => {
+                    self.forget_color(&id);
+                    session.complete_document_request(id.request, Err(error))
+                }
+            },
             ResultKind::PackageSaved(saved) => {
                 if let Err(error) = saved { session.set_host_error(Some(error)); }
                 self.reprompt_package(id, session)
@@ -1007,7 +1038,7 @@ impl HostRequests {
             ResultKind::Dropped(..) | ResultKind::Keymap(_) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
-            ResultKind::Preview(..) | ResultKind::Preset(_) => unreachable!("handled before retiring the job"),
+            ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) => unreachable!("handled before retiring the job"),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))

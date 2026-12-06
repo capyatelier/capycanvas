@@ -3546,8 +3546,7 @@ impl Worker {
         if self.chrome.release_unheld() { self.child.synchronize(false)?; }
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
-        if !self.renderer.has_presentable_frame() { return Ok(()); }
-        let view = self.last_view.expect("rendered document");
+        let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
         let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
         if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
             self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;

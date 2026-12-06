@@ -58,6 +58,8 @@ const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::COLOR_PREVIEW
     | layer_ui::regions::TILT_CALIBRATION
     | layer_ui::regions::CANVAS_BAR_GEOMETRY;
 
+const COLOR_ADOPTION_POLL_NS: u64 = 4_000_000;
+
 const STROKE_DEFERRED_REGIONS: u32 = CHROME_IGNORED_REGIONS
     | layer_ui::regions::CAMERA
     | layer_ui::regions::BRUSH
@@ -1253,6 +1255,18 @@ impl OwnerRuntime {
         }
         self.snapshot.recording_button = self.recording.view();
         self.publish_snapshot(UiChange { revision: self.session.state().revision, regions, ..Default::default() }, SnapshotSource::Action);
+    }
+
+    fn poll_color_adoption(&mut self) {
+        match self.requests.poll_colors(&mut self.drawing_tabs, &mut self.session) {
+            Ok(Some(change)) => {
+                self.action_seq += 1;
+                self.publish_snapshot(change, SnapshotSource::Action);
+            }
+            Ok(None) => self.publish_progress(),
+            Err(error) => self.surface_host_error(error),
+        }
+        self.drain_queued_requests();
     }
 
     fn publish_progress(&mut self) {
@@ -3602,6 +3616,8 @@ impl ModelApp for OwnerLoopState {
         let view_color = self.rt.session.engine().backend().view_color;
         self.rt.filter_previews.observe_view_color(&mut self.rt.session, view_color, now_wait);
         self.rt.filter_previews.poll(&mut self.rt.session, &self.rt.ui_tx, now_wait, period_ns);
+        let adopting_color = self.rt.requests.adopting_color();
+        if adopting_color { self.rt.poll_color_adoption(); }
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
@@ -3640,6 +3656,7 @@ impl ModelApp for OwnerLoopState {
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
+        if adopting_color { next.at(now_wait + COLOR_ADOPTION_POLL_NS); }
         next
     }
 

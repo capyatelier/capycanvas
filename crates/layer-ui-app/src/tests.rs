@@ -11698,3 +11698,43 @@ fn dialog_scrollbars_follow_the_last_input_device() {
     assert!(host.pointer_hover(Some(at), 3).needs_rebuild);
     assert!(thumb(&mut host, 4), "a mouse shows it again");
 }
+
+#[test]
+fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_result() {
+    use crate::dialogs::DialogItem as D;
+    use accesskit::{Action, ActionRequest, Role, TreeId};
+    use layer_ui::{ColorChangeDecision, ColorChangeDialogAction, DialogHeaderAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ConvertColorSpace }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    session.begin_color_change_dialog(id).unwrap();
+    assert!(matches!(session.take_color_change_decision(id), Some(ColorChangeDecision::Prepare { choice: None, .. })));
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::ChangeIntent, T::Activate)));
+
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, dialog_node(D::Space, T::Activate)), [1200.0, 900.0], 1_000_000);
+    assert!(opened.popup_changed && host.active_menu_popup().is_some());
+    let p3 = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
+        (node.role() == Role::MenuItemRadio && node.label().is_some_and(|label| label == "Display P3")).then_some(*id)).expect("Display P3 menu item");
+    let picked = host.apply_accessibility_action(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: p3, data: None }, 2_000_000);
+    let index = layer_core::color::RgbSpace::ALL.iter().position(|space| *space == layer_core::color::RgbSpace::DisplayP3).unwrap();
+    assert!(picked.ui_actions().any(|a| *a == UiAction::ColorChangeDialog { id, action: ColorChangeDialogAction::Space { index } }));
+    publish_dialog(&mut host, &mut session, picked, &mut snap, 3_000_000);
+    let Some(ColorChangeDecision::Prepare { revision, choice: Some(_) }) = session.take_color_change_decision(id) else { panic!("a new space prepares a comparison") };
+
+    let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 4_000_000);
+    assert_eq!(early.ui_actions().count(), 0, "Apply waits for the comparison");
+    session.color_change_prepared(id, revision, Ok(false)).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 5_000_000);
+    let applied = host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(&host, apply), [1200.0, 900.0], 6_000_000);
+    assert!(applied.ui_actions().any(|a| *a == UiAction::ColorChangeDialog { id, action: ColorChangeDialogAction::Apply }));
+    publish_dialog(&mut host, &mut session, applied, &mut snap, 7_000_000);
+    assert!(snap.color_change_dialog.is_none());
+    assert_eq!(session.take_color_change_decision(id), Some(ColorChangeDecision::Apply));
+}
