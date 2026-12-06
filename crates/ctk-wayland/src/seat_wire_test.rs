@@ -896,6 +896,59 @@ fn input_on_a_menu_that_an_earlier_tap_closes_never_reaches_the_canvas_until_the
     }
 }
 
+#[test]
+fn a_queued_enter_on_a_menu_closed_before_it_keeps_its_press_off_the_canvas() {
+    use wayland_client::protocol::wl_surface;
+    let mut popups = PopupShell::new();
+    popups.open(PopupSlot::Menu, 10);
+    let menu = popups.surface(PopupSlot::Menu);
+    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
+    let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
+    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[240, surface, 400 << 8, 300 << 8]);
+    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    popups.server.roundtrip(241);
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[242, ms, surface, 0, 400 << 8, 200 << 8]);
+    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[243, ms + 1, 0]);
+    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    popups.server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[244, surface]);
+    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[245, menu, 20 << 8, 60 << 8]);
+    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[246, ms + 2, 272, 1]);
+    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    popups.server.roundtrip(247);
+    assert!(popups.shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupDismissed { .. })), "the tap closes the menu");
+    assert!(popups.canvas.try_iter().all(|source| source != "mouse"), "a press after entering the closed menu stays off the canvas");
+    popups.close();
+}
+
+#[test]
+fn a_press_on_a_closed_menu_keeps_a_later_tap_buffered_for_its_cancel() {
+    use wayland_client::protocol::wl_surface;
+    let mut popups = PopupShell::new();
+    popups.open(PopupSlot::Menu, 11);
+    let menu = popups.surface(PopupSlot::Menu);
+    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
+    let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
+    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[250, menu, 20 << 8, 60 << 8]);
+    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[251, ms, surface, 0, 400 << 8, 300 << 8]);
+    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[252, ms + 1, 0]);
+    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    popups.server.roundtrip(253);
+    assert!(popups.shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupDismissed { .. })), "the first tap closes the menu");
+    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[254, ms + 2, surface, 0, 400 << 8, 200 << 8]);
+    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[255, ms + 3, 0]);
+    popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[256, ms + 4, 272, 1]);
+    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    popups.server.event(touch, wl_touch::EVT_CANCEL_OPCODE, &[]);
+    popups.server.roundtrip(257);
+    assert!(popups.canvas.try_iter().all(|source| source != "touch" && source != "mouse"),
+        "the press the closed menu discards does not end the tap's frame, so its cancel drops it");
+    popups.close();
+}
+
 struct PenContacts(mpsc::Sender<(PenPhase, content_input::SampleFlags)>);
 impl ContentEventSink for PenContacts {
     fn on_content_event(&self, event: RoutedContentEvent) {

@@ -941,7 +941,7 @@ impl InputRouter {
                     }
                     return;
                 }
-                if !pressed {
+                if !pressed || self.pointer_surface.is_some_and(|ps| !self.matches_popup(ps)) {
                     return;
                 }
                 self.flush_touch(&mut emit);

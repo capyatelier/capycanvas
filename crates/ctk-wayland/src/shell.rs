@@ -1169,6 +1169,7 @@ pub(crate) struct WaylandPopupSlots<S, P> {
     menu: Option<ActivePopupMapping<S, P>>,
     tooltip: Option<ActivePopupMapping<S, P>>,
     draining: [Option<u64>; 2],
+    retired: [Option<u64>; 2],
     deferred: [Option<PopupOpenSpec>; 2],
     next_mapping_id: u64,
     next_reposition_token: u32,
@@ -1180,6 +1181,7 @@ impl<S, P> Default for WaylandPopupSlots<S, P> {
             menu: None,
             tooltip: None,
             draining: [None; 2],
+            retired: [None; 2],
             deferred: [None, None],
             next_mapping_id: 1,
             next_reposition_token: 1,
@@ -1213,11 +1215,10 @@ impl<S, P> WaylandPopupSlots<S, P> {
         self.menu.is_some()
     }
 
-    pub(crate) fn active_surface(&self, slot: PopupSlot) -> Option<PopupSurface> {
-        self.slot(slot).as_ref().map(|a| PopupSurface {
-            slot,
-            generation: a.generation,
-        })
+    pub(crate) fn surface(&self, slot: PopupSlot) -> Option<PopupSurface> {
+        let index = slot_index(slot);
+        let generation = self.slot(slot).as_ref().map(|active| active.generation).or(self.draining[index]).or(self.retired[index]);
+        generation.map(|generation| PopupSurface { slot, generation })
     }
 
     fn alloc_mapping_id(&mut self) -> u64 {
@@ -1292,7 +1293,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
         if self.draining[index] != Some(generation) {
             return;
         }
-        self.draining[index] = None;
+        self.retired[index] = self.draining[index].take();
         if let Some(spec) = self.deferred[index].take() {
             self.open_popup(spec, configured, comp_tx, ui_tx, router, set_mapped, ops);
         }
@@ -1945,9 +1946,9 @@ impl ShellState {
 
     fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
         if *surface == self.menu_surface {
-            self.popups.active_surface(PopupSlot::Menu)
+            self.popups.surface(PopupSlot::Menu)
         } else if *surface == self.tooltip_surface {
-            self.popups.active_surface(PopupSlot::Tooltip)
+            self.popups.surface(PopupSlot::Tooltip)
         } else {
             None
         }
