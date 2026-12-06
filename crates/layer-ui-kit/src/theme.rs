@@ -688,6 +688,7 @@ pub enum CapyButton {
     CompactAction,
     PanelAction,
     Raised,
+    AlertControl,
     Suggested,
     Response,
     ResponseSuggested,
@@ -934,6 +935,11 @@ impl CapyTheme {
         DefaultTheme::from_tokens(self.tokens)
     }
 
+    pub fn page_control_fill(&self) -> Color {
+        let c = &self.palette;
+        alpha_over(c.settings, c.control_fill.with_alpha(1.0), c.control_fill.0[3])
+    }
+
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
             color: self.palette.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),
@@ -1080,8 +1086,14 @@ impl ButtonCatalog for CapyTheme {
                     s.fill = c.selection;
                 }
             }
-            CapyButton::Raised | CapyButton::WindowClose | CapyButton::Response => {
-                s.fill = if sel || pre { c.control_active } else if hov { c.control_hover } else { c.native_control_fill };
+            CapyButton::Raised | CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response => {
+                s.fill = match class {
+                    CapyButton::Raised if sel => c.control_active,
+                    CapyButton::Raised => self.page_control_fill(),
+                    _ if sel || pre => c.control_active,
+                    _ if hov => c.control_hover,
+                    _ => c.native_control_fill,
+                };
                 s.shape = ShapeKind::Circle;
                 s.radius = m.form.field_radius;
                 s.text = t.header;
@@ -1103,7 +1115,7 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, 0.08);
             }
-        } else if sel || !matches!(class, CapyButton::Raised | CapyButton::WindowClose | CapyButton::Response) {
+        } else if sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {

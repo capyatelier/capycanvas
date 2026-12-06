@@ -388,6 +388,20 @@ mod tests {
     }
 
     #[test]
+    fn page_dialog_buttons_use_the_control_fill_and_alert_buttons_the_native_fill() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let fill = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).fill;
+            let page = fill(CapyButton::Raised);
+            assert_eq!(page.0[3], 1.0, "page-dialog buttons are the control fill composited over the dialog");
+            let bytes = [0, 1, 2].map(|i| (page.0[i] * 255.0).round() as u8);
+            let gtk: [u8; 3] = if theme.palette.dark { [63, 63, 63] } else { [217, 217, 220] };
+            assert!(bytes.iter().zip(gtk).all(|(a, b)| a.abs_diff(b) <= 1), "{bytes:?} is GTK's {gtk:?}");
+            assert_eq!(fill(CapyButton::AlertControl), theme.palette.native_control_fill);
+            assert_eq!(fill(CapyButton::Response), theme.palette.native_control_fill);
+        }
+    }
+
+    #[test]
     fn ctk_render_gamut_matrices_match_layer_core() {
         let expected_p3 = layer_core::color::RgbSpace::Srgb
             .linear_transform(layer_core::color::RgbSpace::DisplayP3);

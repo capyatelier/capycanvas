@@ -240,6 +240,7 @@ impl Metrics {
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
+    fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
     fn spin_width(&self, text: f32) -> f32 { text + self.f.spin_pad * 2.0 + self.f.spin_button * 2.0 }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
@@ -302,7 +303,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::Standard, ctx.tone, false,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
-            FormControl::Action(label) => theme.button_natural_width(CapyButton::Raised, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
+            FormControl::Action(label) => theme.button_natural_width(m.raised(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
             FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.control } + m.gap).sum::<f32>() - m.gap,
             FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
@@ -801,7 +802,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Action(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
-                Button::new(if m.panel { CapyButton::Standard } else { CapyButton::Raised }, control).label(label).state(state).paint(ctx, theme);
+                Button::new(if m.panel { CapyButton::Standard } else { m.raised() }, control).label(label).state(state).paint(ctx, theme);
             }
             FormControl::Actions(actions) => {
                 let width = (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32;
@@ -842,7 +843,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let r = Rect::new(control.max_x() - step * (2 - index) as f32 + m.gap, control.y, m.f.field_height, m.f.field_height);
                         let state = bind_control(ctx, binding, part(FormTarget::Step(delta)), r, row.enabled, MountedFocus::Button,
                             |r| labeled_node(Role::Button, "", row.label, Some(r)));
-                        Button::new(if m.panel { CapyButton::Standard } else { CapyButton::Raised }, r).icon(icon).state(state).paint(ctx, theme);
+                        Button::new(if m.panel { CapyButton::Standard } else { m.raised() }, r).icon(icon).state(state).paint(ctx, theme);
                     }
                 }
             }
@@ -876,7 +877,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         node.set_toggled(toggled(option.selected));
                         node
                     });
-                    let class = if m.panel { CapyButton::PanelAction } else { CapyButton::Raised };
+                    let class = if m.panel { CapyButton::PanelAction } else { m.raised() };
                     let button = Button::new(class, cell).state(state.with(Interaction::SELECTED, option.selected));
                     match option.icon {
                         Some(icon) => button.icon(icon).paint(ctx, theme),
