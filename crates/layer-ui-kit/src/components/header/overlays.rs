@@ -448,11 +448,12 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
 ) {
     let motion = view.motion(dialog, page.presentation);
     let (viewport, motion) = (view.viewport, DialogMotion { sheet: motion.sheet || page.intent.role == layer_ui::DialogRole::CanvasPanel, ..motion });
+    let surface = PageSurface { dialog, viewport, motion };
     if page.intent.role == layer_ui::DialogRole::CanvasPanel {
-        return paint_alert_page(out, controls, page, dialog, viewport, theme, false, motion);
+        return paint_alert_page(out, controls, page, surface, theme, false);
     }
     if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.intent.frame, page.presentation) {
-        return paint_alert_page(out, controls, page, dialog, viewport, theme, prefer_wide, motion);
+        return paint_alert_page(out, controls, page, surface, theme, prefer_wide);
     }
     let frame = page_frame(page.presentation, viewport, page.natural, 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
@@ -482,9 +483,22 @@ fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
     DialogHeaderButton { label: button.label, icon, inset, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
 }
 
+struct PageHeader<'p, I> {
+    title: &'p str,
+    dialog: NodeId,
+    buttons: [Option<&'p PageButton<'p, I>>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct PageSurface {
+    dialog: NodeId,
+    viewport: [f32; 2],
+    motion: DialogMotion,
+}
+
 fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
-    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect, title: &'p str, dialog: NodeId,
-    [start, end]: [Option<&PageButton<'p, I>>; 2], style: &ctk::DialogStyle, theme: &CapyTheme,
+    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect,
+    PageHeader { title, dialog, buttons: [start, end] }: PageHeader<'p, I>, style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
     let [pad_x, pad_y] = theme.metrics.form.header_pad;
     let bar = Rect::new(rect.x + pad_x, rect.y + pad_y, rect.width - pad_x * 2.0, rect.height - pad_y * 2.0);
@@ -502,7 +516,7 @@ fn alert_response(class: CapyButton) -> CapyButton {
 
 fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, dialog: NodeId, viewport: [f32; 2], theme: &CapyTheme, prefer_wide: bool, motion: DialogMotion,
+    page: &PageDialog<'p, I, K>, PageSurface { dialog, viewport, motion }: PageSurface, theme: &CapyTheme, prefer_wide: bool,
 ) {
     let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Alert };
@@ -606,12 +620,13 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(c.sidebar).finish();
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
-        paint_page_header(ctx, controls, bar, side.title, dialog, [side.start.as_ref(), None], style, theme);
+        paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None] }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, bar.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
             &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }
-    paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header), page.title, dialog, [page.start.as_ref(), page.end.as_ref()], style, theme);
+    paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
+        PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()] }, style, theme);
     let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header).max(0.0));
     if let Some(side) = page.side.as_ref().filter(|side| side.kind == PaneKind::Aside) {
         let margin = f.sheet_margin;
