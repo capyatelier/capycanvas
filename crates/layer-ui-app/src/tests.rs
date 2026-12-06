@@ -13401,3 +13401,4 @@ fn p3_10_a_file_drag_over_a_layer_row_still_redraws_chrome_a_new_snapshot_change
     assert_eq!(h.tree().invocable("stroke-recording").1.label(), Some("Stop stroke recording"),
         "the full rebuild requested with the drag draws chrome the new snapshot changed");
 }
+
