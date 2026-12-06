@@ -2904,8 +2904,9 @@ impl Worker {
                     let view_color = if sdr.described { child.describe_sdr()? } else { crate::display_color::ViewColor::Srgb };
                     (sdr.format, sdr.color_space, sdr.described, view_color)
                 };
+                let ink_shared = platform.ink == InkPresentation::FrontBuffer && caps.present_modes.contains(&wgpu::PresentMode::SharedDemandRefresh);
                 config.color_space = color_space;
-                config.format = format;
+                config.format = if ink_shared { crate::display_color::ViewColor::front_buffer_format(&caps, format, color_space) } else { format };
                 (platform.configure_surface)(&mut config, &caps);
                 config.desired_maximum_frame_latency = platform.frames_in_flight as u32;
                 config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
@@ -2924,7 +2925,7 @@ impl Worker {
                     hdr_float_supported,
                     hdr_encoding,
                     sdr_described,
-                    platform.ink == InkPresentation::FrontBuffer && caps.present_modes.contains(&wgpu::PresentMode::SharedDemandRefresh),
+                    ink_shared,
                 )
             };
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;

@@ -57,6 +57,14 @@ impl ViewColor {
             described: driver_ignores_color_management && compositor_describes_wide_color,
         })
     }
+    pub fn front_buffer_format(caps: &wgpu::SurfaceCapabilities, format: wgpu::TextureFormat, color_space: wgpu::SurfaceColorSpace) -> wgpu::TextureFormat {
+        let space = match color_space {
+            wgpu::SurfaceColorSpace::PassThrough => wgpu::SurfaceColorSpaces::PASS_THROUGH,
+            _ => wgpu::SurfaceColorSpaces::SRGB,
+        };
+        let encoded = format.add_srgb_suffix();
+        if caps.color_spaces(encoded).contains(space) { encoded } else { format }
+    }
     pub fn description(self) -> &'static str {
         match self.base() {
             Self::Mapped { .. } => unreachable!(),
@@ -120,5 +128,19 @@ mod tests {
         assert_eq!(ViewColor::sdr_surface(&mixed, true), surface(Format::Bgra8UnormSrgb, Space::PassThrough, true));
         mixed.format_capabilities[1].color_spaces = Spaces::EXTENDED_SRGB_LINEAR;
         assert_eq!(ViewColor::sdr_surface(&mixed, true), surface(Format::Rgba8Unorm, Space::Srgb, false));
+    }
+
+    #[test]
+    fn a_front_buffer_takes_the_srgb_encoded_variant_of_its_format_where_the_surface_offers_it() {
+        use wgpu::{SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat as Format};
+        let caps = |formats: &[(Format, Spaces)]| wgpu::SurfaceCapabilities {
+            format_capabilities: formats.iter().map(|&(format, color_spaces)| wgpu::SurfaceFormatCapabilities { format, color_spaces }).collect(),
+            ..Default::default()
+        };
+        let android = caps(&[(Format::Rgba8UnormSrgb, Spaces::SRGB | Spaces::PASS_THROUGH), (Format::Rgba8Unorm, Spaces::SRGB | Spaces::PASS_THROUGH)]);
+        assert_eq!(ViewColor::front_buffer_format(&android, Format::Rgba8Unorm, Space::PassThrough), Format::Rgba8UnormSrgb);
+        let unencoded_only = caps(&[(Format::Rgba8UnormSrgb, Spaces::SRGB), (Format::Rgba8Unorm, Spaces::PASS_THROUGH)]);
+        assert_eq!(ViewColor::front_buffer_format(&unencoded_only, Format::Rgba8Unorm, Space::PassThrough), Format::Rgba8Unorm);
+        assert_eq!(ViewColor::front_buffer_format(&android, Format::Rgba16Float, Space::Srgb), Format::Rgba16Float);
     }
 }
