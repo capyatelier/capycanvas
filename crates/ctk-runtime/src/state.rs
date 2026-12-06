@@ -220,12 +220,12 @@ const PARENT_COMMIT: u8 = 2;
 
 pub(crate) struct ParentFrameCommit<'a> {
     gate: &'a CanvasGeometryGate,
-    _transaction: std::sync::MutexGuard<'a, ()>,
     receipt: Option<CanvasEpoch>,
 }
 
 impl ParentFrameCommit<'_> {
     pub(crate) fn present(self, present: impl FnOnce()) {
+        let _transaction = self.gate.transaction.lock().unwrap();
         present();
         if let Some(epoch) = self.receipt { self.gate.record_commit(epoch); }
     }
@@ -432,15 +432,15 @@ impl CanvasGeometryGate {
     }
 
     pub(crate) fn acquire_frame_for_pair<T>(&self, epoch: CanvasEpoch, pair: Option<&Arc<CanvasPair>>, acquire: impl FnOnce() -> T) -> Option<(ParentFrameCommit<'_>, T)> {
-        let transaction = self.transaction.lock().unwrap();
-        let state = self.state.load();
-        if !Self::can_commit_state(&state, epoch) { return None; }
-        if state.paired.as_ref().zip(pair).is_some_and(|(ready, pair)| !Arc::ptr_eq(ready, pair))
-            || state.paired.is_some() != pair.is_some() { return None; }
-        let receipt = if state.active || pair.is_some() { Some(epoch) } else { state.ready };
-        drop(state);
-        let commit = ParentFrameCommit { gate: self, _transaction: transaction, receipt };
-        Some((commit, acquire()))
+        let receipt = {
+            let _transaction = self.transaction.lock().unwrap();
+            let state = self.state.load();
+            if !Self::can_commit_state(&state, epoch) { return None; }
+            if state.paired.as_ref().zip(pair).is_some_and(|(ready, pair)| !Arc::ptr_eq(ready, pair))
+                || state.paired.is_some() != pair.is_some() { return None; }
+            if state.active || pair.is_some() { Some(epoch) } else { state.ready }
+        };
+        Some((ParentFrameCommit { gate: self, receipt }, acquire()))
     }
 
     pub fn commit_parent_only(&self, present: impl FnOnce()) -> bool {
@@ -1534,6 +1534,30 @@ mod tests {
         gate.register_owner(0);
         assert!(gate.commit_parent_only(|| {}));
         assert!(gate.commit_frame(third, || {}));
+    }
+
+    #[test]
+    fn w2_a_slow_ui_acquire_does_not_delay_a_canvas_present() {
+        let gate = Arc::new(CanvasGeometryGate::default());
+        let epoch = |chrome| CanvasEpoch { geometry: 1, chrome };
+        let extent = [640, 480];
+        gate.request_geometry(1, extent);
+        gate.register_owner(9);
+        gate.request_chrome(1);
+        assert!(gate.publish_canvas_epoch(9, epoch(1), extent, || Ok(true)).unwrap());
+        assert!(gate.commit_frame(epoch(1), || {}));
+        gate.request_chrome(2);
+        let (admitted, published) = gate.acquire_frame_for_pair(epoch(1), None, || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let canvas = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                let _ = tx.send(canvas.publish_canvas_epoch(9, epoch(2), extent, || Ok(true)));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+        }).expect("the UI frame is admitted");
+        admitted.present(|| {});
+        assert!(matches!(published, Ok(Ok(true))), "the canvas present waited on the UI acquire: {published:?}");
+        assert!(gate.requires_commit(epoch(2)));
     }
 
     #[test]

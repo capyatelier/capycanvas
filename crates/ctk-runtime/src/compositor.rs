@@ -1553,7 +1553,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             })
         }) else { return RUN_AGAIN };
         let Some(frame) = frame else {
-            drop(commit);
             return failed_acquire_backoff(
                 submitted_slot_ns,
                 &mut self.last_submitted_present_ns,
