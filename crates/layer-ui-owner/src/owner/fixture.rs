@@ -156,6 +156,14 @@ impl OwnerFixture {
         self.worker.handle_commands();
     }
 
+    pub(super) fn signal(&self, work: Box<dyn FnOnce() + Send>) {
+        self.body.app().rt.signals.push(OwnerSignal::Local(work));
+    }
+
+    pub(super) fn workspace_due(&self) {
+        self.body.app().rt.signals.workspace_due();
+    }
+
     pub(super) fn hold_storage(&self, held: bool) {
         self.storage.set(held);
     }

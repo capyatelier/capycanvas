@@ -2240,6 +2240,9 @@ impl DetachedWorker {
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
     }
+    pub fn frames_in_flight(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.in_flight)
+    }
 }
 
 #[derive(Clone)]

@@ -3580,6 +3580,59 @@ impl OwnerLoopState {
         }
     }
 
+    fn render_if_due(&mut self, now_ns: u64, period_ns: u64, demand: Demand) -> Option<bool> {
+        let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
+        let should_render = self.pace.should_render(
+            &self.rt.session.engine().backend().clock,
+            demand,
+            pace_ctx,
+            self.tick.idle_pen_down,
+            &mut self.tick.immediate_expedite,
+        );
+        let immediate_expedite = self.tick.immediate_expedite;
+        if !self.rt.logical_viewport().into_iter().all(|n| n > 1.) {
+            self.pace.clear();
+            return None;
+        }
+        if !should_render {
+            self.pace.arm_without_render(&self.rt.session.engine().backend().clock, demand, pace_ctx);
+            return None;
+        }
+        let deadline_ns = self.pace.next_deadline_ns;
+        let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
+            .then(|| deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns);
+        if let Err(err) = self.rt.render_frame(now_ns, scheduled_ns) {
+            eprintln!("capy-owner render_frame error: {err}");
+        }
+        self.rt.maybe_emit_launch_probe();
+        self.rt.maybe_complete_document_frame();
+        Some(immediate_expedite)
+    }
+
+    fn arm_after_frame(&mut self, render_now_ns: u64, immediate_expedite: bool) {
+        let after = self.rt.now_ns();
+        let post_period = self.period_ns();
+        let post_navigating = self.rt.navigating(after, post_period);
+        if !post_navigating {
+            self.rt.navigation_input_ns = 0;
+        }
+        let post_demand = self.rt.loop_demand(post_navigating, after);
+        let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
+        if self.pace.arm_after_render(
+            &self.rt.session.engine().backend().clock,
+            post_demand,
+            post_ctx,
+            render_now_ns,
+            immediate_expedite,
+        ) {
+            if !self.rt.session.renderer_mut().ready().unwrap_or(false) {
+                self.rt.waiting_for_worker = true;
+            } else {
+                self.rt.signals.waker.wake();
+            }
+        }
+    }
+
     fn drain_post_render_batch(&mut self, inbox: &mut Inbox<OwnerMsg>) {
         let mut post_batch = Vec::new();
         while let Some(msg) = inbox.try_recv() {
@@ -3613,6 +3666,7 @@ impl OwnerLoopState {
 
 trait TurnHandler {
     fn input(&mut self, msg: OwnerMsg, next: Option<&OwnerMsg>);
+    fn input_frame(&mut self);
     fn other(&mut self, msg: OwnerMsg);
 }
 
@@ -3621,6 +3675,7 @@ fn run_turn(handler: &mut impl TurnHandler, batch: Batch<OwnerMsg>, signals: &Ow
     while let Some(msg) = input.next() {
         handler.input(msg, input.peek());
     }
+    handler.input_frame();
     for msg in batch.queued.into_iter().chain(signals.take()) {
         handler.other(msg);
     }
@@ -3628,6 +3683,7 @@ fn run_turn(handler: &mut impl TurnHandler, batch: Batch<OwnerMsg>, signals: &Ow
 
 struct OwnerTurn<'a> {
     state: &'a mut OwnerLoopState,
+    was_active_stroke: bool,
     immediate_expedite: bool,
     pen_down_arrived: bool,
 }
@@ -3651,6 +3707,23 @@ impl TurnHandler for OwnerTurn<'_> {
         }
     }
 
+    fn input_frame(&mut self) {
+        if !self.state.rt.stroke_pacing() {
+            return;
+        }
+        self.state.tick = TickFlags {
+            immediate_expedite: self.immediate_expedite,
+            idle_pen_down: self.pen_down_arrived && !self.was_active_stroke,
+        };
+        let (now_ns, period_ns) = (self.state.now_ns(), self.state.period_ns());
+        let demand = self.state.demand(now_ns, period_ns);
+        if let Some(expedited) = self.state.render_if_due(now_ns, period_ns, demand) {
+            self.state.arm_after_frame(now_ns, expedited);
+            self.immediate_expedite = false;
+            self.pen_down_arrived = false;
+        }
+    }
+
     fn other(&mut self, msg: OwnerMsg) {
         self.state.handle_other_msg(msg, &mut self.immediate_expedite);
     }
@@ -3662,7 +3735,7 @@ impl ModelApp for OwnerLoopState {
     fn handle(&mut self, batch: Batch<OwnerMsg>, _: &mut Inbox<OwnerMsg>) -> ControlFlow<()> {
         let was_active_stroke = self.rt.session.engine().has_active_stroke();
         let signals = self.rt.signals.clone();
-        let mut turn = OwnerTurn { state: self, immediate_expedite: false, pen_down_arrived: false };
+        let mut turn = OwnerTurn { state: self, was_active_stroke, immediate_expedite: false, pen_down_arrived: false };
         run_turn(&mut turn, batch, &signals);
         let OwnerTurn { immediate_expedite, pen_down_arrived, .. } = turn;
         self.tick = TickFlags {
@@ -3727,55 +3800,9 @@ impl ModelApp for OwnerLoopState {
     }
 
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<OwnerMsg>) {
-        let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
-        let should_render = self.pace.should_render(
-            &self.rt.session.engine().backend().clock,
-            demand,
-            pace_ctx,
-            self.tick.idle_pen_down,
-            &mut self.tick.immediate_expedite,
-        );
-        let immediate_expedite = self.tick.immediate_expedite;
-        let valid_viewport = self.rt.logical_viewport().into_iter().all(|n| n > 1.);
-        if should_render && valid_viewport {
-            let deadline_ns = self.pace.next_deadline_ns;
-            let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
-                .then(|| deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns);
-            if let Err(err) = self.rt.render_frame(now_ns, scheduled_ns) {
-                eprintln!("capy-owner render_frame error: {err}");
-            }
-            self.rt.maybe_emit_launch_probe();
-            self.rt.maybe_complete_document_frame();
+        if let Some(expedited) = self.render_if_due(now_ns, period_ns, demand) {
             self.drain_post_render_batch(inbox);
-            let after = self.rt.now_ns();
-            let post_period = self.period_ns();
-            let post_navigating = self.rt.navigating(after, post_period);
-            if !post_navigating {
-                self.rt.navigation_input_ns = 0;
-            }
-            let post_demand = self.rt.loop_demand(post_navigating, after);
-            let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
-            if self.pace.arm_after_render(
-                &self.rt.session.engine().backend().clock,
-                post_demand,
-                post_ctx,
-                now_ns,
-                immediate_expedite,
-            ) {
-                if !self.rt.session.renderer_mut().ready().unwrap_or(false) {
-                    self.rt.waiting_for_worker = true;
-                } else {
-                    inbox.wake();
-                }
-            }
-        } else if !valid_viewport {
-            self.pace.clear();
-        } else {
-            self.pace.arm_without_render(
-                &self.rt.session.engine().backend().clock,
-                demand,
-                pace_ctx,
-            );
+            self.arm_after_frame(now_ns, expedited);
         }
     }
 
@@ -4264,6 +4291,7 @@ mod tests {
         struct Recorder(Vec<&'static str>);
         impl TurnHandler for Recorder {
             fn input(&mut self, _msg: OwnerMsg, _next: Option<&OwnerMsg>) { self.0.push("input"); }
+            fn input_frame(&mut self) { self.0.push("frame"); }
             fn other(&mut self, msg: OwnerMsg) {
                 self.0.push(match msg {
                     OwnerMsg::CanvasFrameOffered { .. } => "offered",
@@ -4277,7 +4305,39 @@ mod tests {
         signals.push(OwnerSignal::Offered(1));
         let mut recorder = Recorder(Vec::new());
         run_turn(&mut recorder, Batch { input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
-        assert_eq!(recorder.0, ["input", "input", "offered", "workspace"]);
+        assert_eq!(recorder.0, ["input", "input", "frame", "offered", "workspace"]);
+    }
+
+    #[test]
+    fn fl1_a_due_stroke_frame_is_submitted_before_queued_ui_and_workspace_work_of_its_turn() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let in_flight = owner.worker.frames_in_flight();
+        use std::sync::atomic::AtomicUsize;
+        let pointer = |phase, x: f32, time_ns| OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time_ns };
+        let now = owner.clock.now_ns();
+        owner.send(pointer(ContactPhase::Down, 500., now));
+        owner.turn();
+        for step in 1..=4u8 {
+            let queued = Arc::new(AtomicUsize::new(usize::MAX));
+            let signalled = Arc::new(AtomicUsize::new(usize::MAX));
+            let now = owner.clock.now_ns();
+            owner.send(pointer(ContactPhase::Move, 500. + 20. * f32::from(step), now));
+            owner.dispatch(UiAction::SetBrushOpacity { value: 0.5 });
+            let (frames, seen) = (in_flight.clone(), queued.clone());
+            owner.send(OwnerMsg::LocalWork(Box::new(move || seen.store(frames.load(Ordering::Acquire), Ordering::Release))));
+            let (frames, seen) = (in_flight.clone(), signalled.clone());
+            owner.signal(Box::new(move || seen.store(frames.load(Ordering::Acquire), Ordering::Release)));
+            owner.workspace_due();
+            owner.turn();
+            assert_eq!(queued.load(Ordering::Acquire), 1, "move {step}: queued work ran before the due stroke frame was submitted");
+            assert_eq!(signalled.load(Ordering::Acquire), 1, "move {step}: a signal ran before the due stroke frame was submitted");
+        }
+        owner.send(pointer(ContactPhase::Up, 600., owner.clock.now_ns()));
+        owner.settle(64);
     }
 
     #[test]
