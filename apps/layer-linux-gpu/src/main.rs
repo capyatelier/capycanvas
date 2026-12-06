@@ -6,7 +6,8 @@ use ctk_wayland::{Claim, SingleInstance};
 const POLL: Duration = Duration::from_millis(25);
 
 fn main() {
-    let files = layer_ui_owner::launch_files(std::env::args().skip(1));
+    let Some(launch) = layer_ui_owner::launch_args(std::env::args().skip(1)) else { std::process::exit(1) };
+    let files = launch.files;
     let (open_tx, open_rx) = mpsc::channel();
     let bus_name = format!("{}.Gpu", layer_linux_common::storage::APP_ID);
     let instance = match SingleInstance::claim(&bus_name, &files, Box::new(move |files| { let _ = open_tx.send(files); })) {
@@ -17,7 +18,7 @@ fn main() {
             None
         }
     };
-    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, [1200, 900]) {
+    let app = match layer_linux_gpu::launch_app(layer_linux_common::storage::APP_ID, launch.window_size.unwrap_or([1200, 900])) {
         Ok(app) => app,
         Err(err) => {
             eprintln!("Failed to launch Capy Canvas GPU UI: {err}");

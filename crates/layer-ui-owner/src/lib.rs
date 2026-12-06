@@ -11,7 +11,7 @@ mod proof_work;
 mod stroke_recording;
 mod brush_textures;
 
-pub use app::{CanvasHostInit, GpuApp, launch_files};
+pub use app::{CanvasHostInit, GpuApp, LaunchArgs, launch_args};
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;

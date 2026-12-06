@@ -161,7 +161,8 @@ mod host {
     }
 
     pub fn run() -> Result<(), String> {
-        let cli_paths = layer_ui_owner::launch_files(std::env::args().skip(1));
+        let Some(launch) = layer_ui_owner::launch_args(std::env::args().skip(1)) else { std::process::exit(1) };
+        let cli_paths = launch.files;
         let storage = storage::storage()?;
         let name = storage.instance_name();
         let instance = SingleInstance {
@@ -180,7 +181,7 @@ mod host {
         let open_handler = Arc::new(move |paths| {
             let _ = open_tx.send(paths);
         });
-        let app = launch_app_with_options(APP_ID, DEFAULT_INITIAL_SIZE, instance, open_handler)?;
+        let app = launch_app_with_options(APP_ID, launch.window_size.unwrap_or(DEFAULT_INITIAL_SIZE), instance, open_handler)?;
         let _ = app.wait_configured(Duration::from_secs(10));
         app.open_files(cli_paths);
 

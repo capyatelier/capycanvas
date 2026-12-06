@@ -127,6 +127,10 @@ impl ContactMove {
 
 const DEFAULT_WORK_AREA_PERCENT: i32 = 80;
 
+pub(crate) fn fills_monitor(requested_client: [i32; 2], monitor: [i32; 4]) -> bool {
+    requested_client[0] >= monitor[2] - monitor[0] && requested_client[1] >= monitor[3] - monitor[1]
+}
+
 pub(crate) fn fit_to_work_area(outer: [i32; 4], work: [i32; 4]) -> [i32; 4] {
     let width = (outer[2] - outer[0]).clamp(0, work[2] - work[0]);
     let height = (outer[3] - outer[1]).clamp(0, work[3] - work[1]);
@@ -240,6 +244,9 @@ mod tests {
             assert_eq!(outer, expected, "{work:?} at {}x", f64::from(half_scale) / 2.);
             assert_eq!(fit_to_work_area(outer, work), outer);
         }
+        let monitor = [1920, 0, 3360, 900];
+        assert!(fills_monitor([1440, 900], monitor) && fills_monitor([2000, 1000], monitor));
+        assert!(!fills_monitor([1440, 899], monitor) && !fills_monitor([1200, 900], monitor));
     }
 
     #[test]

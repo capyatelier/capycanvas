@@ -284,13 +284,15 @@ fn place_client_in_work_area(hwnd: HWND, client_px: [i32; 2], flags: SET_WINDOW_
     let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, flags | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
-fn place_default_window(hwnd: HWND, client_px: [i32; 2]) {
-    let Some((work, _)) = monitor_areas(hwnd) else {
-        return place_client_in_work_area(hwnd, client_px, SWP_FRAMECHANGED);
+fn place_default_window(hwnd: HWND, client_px: [i32; 2]) -> bool {
+    let Some((work, monitor)) = monitor_areas(hwnd) else {
+        place_client_in_work_area(hwnd, client_px, SWP_FRAMECHANGED);
+        return false;
     };
     let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
     let [l, t, r, b] = insets.default_outer(client_px, work);
     let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE) };
+    crate::protocol::fills_monitor(client_px, monitor)
 }
 
 fn restore_within_work_area(hwnd: HWND) {
@@ -2155,6 +2157,7 @@ fn spawn_win32_shell_thread(
             let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
             let com_ok = unsafe { OleInitialize(None) }.is_ok();
 
+            let mut start_maximized = false;
             let init = (|| -> Result<(Rc<RefCell<ShellState>>, ShellReady<Win32EmbeddedSurface>), String> {
                 let hmodule = unsafe { GetModuleHandleW(PCWSTR::null()) }
                     .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
@@ -2205,7 +2208,7 @@ fn spawn_win32_shell_thread(
                     cyBottomHeight: 0,
                 };
                 let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-                place_default_window(hwnd, client_px);
+                start_maximized = place_default_window(hwnd, client_px);
 
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
                 let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);
@@ -2331,7 +2334,7 @@ fn spawn_win32_shell_thread(
             let state = match init {
                 Ok((state, ready)) => {
                     let hwnd = state.borrow().hwnd;
-                    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+                    let _ = unsafe { ShowWindow(hwnd, if start_maximized { SW_MAXIMIZE } else { SW_SHOW }) };
                     state.borrow_mut().publish_layout(qpc_now_ns());
                     if ready_tx.send(Ok(ready)).is_err() {
                         let _ = unsafe { DestroyWindow(hwnd) };

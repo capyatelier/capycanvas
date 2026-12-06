@@ -16,16 +16,37 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-pub fn launch_files<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Vec<PathBuf> {
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LaunchArgs {
+    pub files: Vec<PathBuf>,
+    pub window_size: Option<[u32; 2]>,
+}
+
+pub fn launch_args<S: AsRef<str>>(args: impl IntoIterator<Item = S>) -> Option<LaunchArgs> {
+    let mut launch = LaunchArgs::default();
+    let mut args = args.into_iter();
     let mut positional = false;
-    args.into_iter().filter_map(|arg| {
+    while let Some(arg) = args.next() {
         let value = arg.as_ref();
-        if !positional && value == "--" {
+        if positional {
+            if !value.is_empty() { launch.files.push(PathBuf::from(value)); }
+        } else if value == "--" {
             positional = true;
-            return None;
+        } else if value == "--window-size" {
+            launch.window_size = Some(window_size(args.next()?.as_ref())?);
+        } else if let Some(size) = value.strip_prefix("--window-size=") {
+            launch.window_size = Some(window_size(size)?);
+        } else if !value.is_empty() && !value.starts_with("--") {
+            launch.files.push(PathBuf::from(value));
         }
-        (!value.is_empty() && (positional || !value.starts_with("--"))).then(|| PathBuf::from(value))
-    }).collect()
+    }
+    Some(launch)
+}
+
+fn window_size(text: &str) -> Option<[u32; 2]> {
+    let (width, height) = text.split_once('x')?;
+    let size = [width.parse().ok()?, height.parse().ok()?];
+    size.iter().all(|&side| side >= 280).then_some(size)
 }
 
 static GPU_LIFECYCLE: Mutex<usize> = Mutex::new(0);
@@ -462,8 +483,19 @@ mod status_tests {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn launch_files_collects_paths_and_ignores_flags() {
-        assert_eq!(super::launch_files(["--verbose", "heavy.capy", "", "--", "--literal.capy"]),
-            [std::path::PathBuf::from("heavy.capy"), std::path::PathBuf::from("--literal.capy")]);
+    fn launch_args_collect_paths_and_the_window_size() {
+        let parse = |args: &[&str]| super::launch_args(args.iter().copied());
+        let files = |names: &[&str]| names.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(parse(&["--verbose", "heavy.capy", "", "--", "--literal.capy"]),
+            Some(super::LaunchArgs { files: files(&["heavy.capy", "--literal.capy"]), window_size: None }));
+        assert_eq!(parse(&["--window-size", "412x891", "a.capy"]),
+            Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: Some([412, 891]) }));
+        assert_eq!(parse(&["--window-size=1440x900"]), Some(super::LaunchArgs { files: Vec::new(), window_size: Some([1440, 900]) }));
+        assert_eq!(parse(&["--", "--window-size=412x891"]),
+            Some(super::LaunchArgs { files: files(&["--window-size=412x891"]), window_size: None }));
+        assert_eq!(parse(&["--window-sizes", "a.capy"]), Some(super::LaunchArgs { files: files(&["a.capy"]), window_size: None }));
+        for invalid in [&["--window-size", "279x900"][..], &["--window-size=wide"], &["--window-size"], &["--window-size", "412x"]] {
+            assert_eq!(parse(invalid), None, "{invalid:?}");
+        }
     }
 }
