@@ -234,7 +234,6 @@ impl WgpuRasterizer {
 
     /// A private candidate shares immutable source samples with the current
     /// canvas and its workers, so preview/adoption cannot double that cache.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn color_candidate_staged(
         &self,
         color: DocumentColor,

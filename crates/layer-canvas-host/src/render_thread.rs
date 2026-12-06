@@ -3132,6 +3132,7 @@ impl Worker {
                 )
             };
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
+        renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
         clock.set_present_timing(PresentTiming::for_surface(config.present_mode, platform.ink));

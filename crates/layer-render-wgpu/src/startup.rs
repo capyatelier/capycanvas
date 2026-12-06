@@ -8,8 +8,9 @@ use std::sync::Mutex;
 
 pub(super) use crate::compile::{Class, Needs};
 pub(super) use Class::{Required as DOCUMENT, Required as BRUSH, Validation as VALIDATION, Visible as OTHER, Anticipated as ANTICIPATED, Background as BACKGROUND};
+pub use crate::compile::Activity as ShaderActivity;
 #[cfg(not(target_arch = "wasm32"))]
-pub use crate::compile::{Activity as ShaderActivity, finish_shader_compiler_shutdown, stop_shader_compilers};
+pub use crate::compile::{finish_shader_compiler_shutdown, stop_shader_compilers};
 
 #[cfg(all(feature = "test-support", not(target_arch = "wasm32")))]
 pub fn enqueue_compiler_failure(renderer: &WgpuRasterizer, cause: &'static str) -> mpsc::Receiver<()> {
@@ -494,7 +495,9 @@ impl WgpuRasterizer {
     pub fn shader_wait_ms(&self) -> f64 {
         self.compilation.delay().as_secs_f64() * 1000.
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drive_shader_compilation(&self) {
+        self.compilation.drive();
+    }
     pub fn shader_activity(&self) -> Option<ShaderActivity> {
         Some(self.compilation.activity())
     }
@@ -511,7 +514,6 @@ impl WgpuRasterizer {
     }
 
     /// Complete the host's initial filter-catalog admission.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn finish_startup_catalog(&mut self) {
         if let Some(startup) = &mut self.startup {
             startup.host_catalog_pending = false;

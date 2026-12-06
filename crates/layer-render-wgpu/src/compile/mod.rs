@@ -13,7 +13,7 @@ pub(crate) use native::Coordinator;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use native::{retire, retire_device_services};
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{Activity, finish_shader_compiler_shutdown, stop_shader_compilers};
+pub use native::{finish_shader_compiler_shutdown, stop_shader_compilers};
 #[cfg(target_arch = "wasm32")]
 use web as platform;
 #[cfg(target_arch = "wasm32")]
@@ -74,6 +74,20 @@ struct Lease {
 }
 #[derive(Clone)]
 pub(crate) struct Scope(Arc<Lease>);
+#[derive(Clone)]
+pub struct Activity(std::sync::Weak<Lease>);
+impl Activity {
+    pub fn input(&self) {
+        if let Some(lease) = self.0.upgrade() {
+            Scope(lease).input();
+        }
+    }
+    pub fn idle(&self, idle: bool, speculative_idle: bool) {
+        if let Some(lease) = self.0.upgrade() {
+            Scope(lease).idle(idle, speculative_idle);
+        }
+    }
+}
 impl Coordinator {
     pub fn scope(self: &Arc<Self>) -> Option<Scope> {
         self.with_queue(|queue| {
@@ -89,6 +103,9 @@ impl Coordinator {
 }
 
 impl Scope {
+    pub fn drive(&self) {
+        self.0.coordinator.drive();
+    }
     fn with_queue<T>(&self, work: impl FnOnce(&mut Queue<platform::Work>) -> T) -> T {
         self.0.coordinator.with_queue(work)
     }
@@ -207,7 +224,6 @@ impl Scope {
     pub fn check(&self) -> Result<(), GpuRasterError> {
         self.with_queue(|q| q.check(self.0.id))
     }
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn activity(&self) -> Activity {
         Activity(Arc::downgrade(&self.0))
     }

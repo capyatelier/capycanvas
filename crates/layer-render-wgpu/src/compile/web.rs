@@ -12,6 +12,7 @@ pub(crate) struct Coordinator {
     queue: RefCell<Queue<Work>>,
     device: PipelineDevice,
     waiting: RefCell<Vec<futures_channel::oneshot::Sender<()>>>,
+    driven: std::cell::Cell<bool>,
 }
 impl Coordinator {
     pub fn new(device: &PipelineDevice) -> Result<Arc<Self>, GpuRasterError> {
@@ -19,6 +20,7 @@ impl Coordinator {
             queue: RefCell::new(Queue::new(4)),
             device: device.for_recipe(),
             waiting: RefCell::default(),
+            driven: Default::default(),
         });
         Ok(coordinator)
     }
@@ -35,6 +37,23 @@ impl Coordinator {
     }
     pub(super) fn drain(&self) {
         self.notify();
+    }
+    pub(super) fn drive(self: &Arc<Self>) {
+        if self.driven.replace(true) {
+            return;
+        }
+        let coordinator = Arc::downgrade(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            while let Some(shared) = coordinator.upgrade() {
+                if shared.with_queue(|queue| queue.stopped) {
+                    return;
+                }
+                let changed = shared.wait();
+                let _ = shared.step(true).await;
+                drop(shared);
+                let _ = changed.await;
+            }
+        });
     }
     fn wait(&self) -> futures_channel::oneshot::Receiver<()> {
         let (sender, receiver) = futures_channel::oneshot::channel();

@@ -12,8 +12,6 @@ pub(crate) struct Coordinator {
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     poll: crate::device_poll::Binding,
 }
-#[derive(Clone)]
-pub struct Activity(pub(super) Weak<Lease>);
 static RETIRED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 static LIVE: Mutex<Vec<Weak<Coordinator>>> = Mutex::new(Vec::new());
 pub(crate) fn retire(workers: impl IntoIterator<Item = std::thread::JoinHandle<()>>) {
@@ -65,6 +63,7 @@ pub(super) fn workers(parallelism: usize) -> usize {
     (parallelism * 3).div_ceil(8).clamp(1, 6)
 }
 impl Coordinator {
+    pub(super) fn drive(self: &Arc<Self>) {}
     pub fn new(device: &crate::PipelineDevice) -> Result<Arc<Self>, GpuRasterError> {
         let poll = device.poll_binding();
         poll.admit(|| Self::build(
@@ -188,18 +187,6 @@ impl Drop for Blocking<'_> {
         }
         drop(queue);
         self.0.wake.notify_all();
-    }
-}
-impl Activity {
-    pub fn input(&self) {
-        if let Some(lease) = self.0.upgrade() {
-            Scope(lease).input();
-        }
-    }
-    pub fn idle(&self, idle: bool, speculative_idle: bool) {
-        if let Some(lease) = self.0.upgrade() {
-            Scope(lease).idle(idle, speculative_idle);
-        }
     }
 }
 fn schedule_save(shared: &Shared, queue: &mut Queue<Work>) {
