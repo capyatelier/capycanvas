@@ -319,6 +319,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             I::MenuLabels => {
                 let compact = geom.compact.contains(&id) || rect.width < m.header_compact_menu_threshold;
                 paint_header_menu_bar(out, theme, rect, compact.then(|| size.icon() as f32), loc, open_menu, |out, menu, label, r| {
+                    if live && !compact { out.popup_trigger(r, menu_node_id(menu), ctk::PopupGroup::menu_bar("application-menu")); }
                     controls.bind_header(out, P::MenuButton(menu), r, live.then_some(true), ch,
                         || popup_button(MENU_IDS[menu_idx(menu)], label, r))
                 });

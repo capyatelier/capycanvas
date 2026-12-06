@@ -650,6 +650,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     let blend_enabled = controls.blend && ed.is_some() && tools.blend_menu.is_some();
     let blend_state = ctx.interaction_for(&blend_part, Some(blend_node)).with(Interaction::DISABLED, !blend_enabled);
     ctx.with_inventory(|paint, theme, record| paint_panel_menu(paint, theme, layer_ui_kit::CapyMenuButton::Standard, hs.blend, None, blend_label, blend_state, record));
+    if blend_enabled { ctx.paint.popup_trigger(hs.blend, blend_node, ctk::PopupGroup::siblings("layer-blend")); }
     super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
         enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), ..Default::default()
     });

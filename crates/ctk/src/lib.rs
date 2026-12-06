@@ -58,8 +58,8 @@ pub use hit::{
 pub use host::{
     EventOutcome, WindowOutcome, WindowShell, cancel_active_capture, close_menu_popup,
     dispatch_accessibility_action, dispatch_component_input, dispatch_leave,
-    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, open_menu_popup,
-    popup_pointer_click,
+    dispatch_pointer_event, dispatch_secondary_click, dispatch_timers, hover_popup_group, open_menu_popup,
+    popup_pointer_click, step_popup_group,
 };
 pub use interaction::{Interaction, InteractionSnapshot};
 pub use layout::{
@@ -74,7 +74,7 @@ pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountReg
 pub use overlay::{
     AlertContent, AlertWidths, ChoiceIndicator, DialogAlign, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
-    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
+    PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
 };

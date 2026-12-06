@@ -350,6 +350,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn end_overlay(&mut self, scope: OverlayScope) { self.close_overlay(scope, None); }
 
     pub fn nonmodal(&mut self, receipt: ctk_scene::NonmodalTransient) { self.out.transient = Some(receipt); }
+    pub fn popup_trigger(&mut self, rect: Rect, node: accesskit::NodeId, group: crate::PopupGroup) {
+        self.out.popup_triggers.push(crate::PopupTrigger { group, node, rect });
+    }
 
     pub fn end_surface_overlay(&mut self, scope: OverlayScope, generation: u64) {
         self.close_overlay(scope, Some(generation));

@@ -2859,6 +2859,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert_eq!(modal_out.intents_vec(), vec![Msg::Cancelled(PointerSource::Touch { id: 5 })]);
     assert_eq!(modal_out.effects_vec(), vec![Effect::CancelFling(area_a)]);
     assert!(!comps.has_capture());
+    assert!(crate::close_menu_popup(&mut comps, &mut shell, 2_900, &mut WindowOutcome::default(), |_| ()));
 
     let _ = crate::dispatch_pointer_event(
         &mut comps,

@@ -496,6 +496,7 @@ pub struct PopupStack<M, A> {
     prefer_pages: bool,
     touch: Option<MenuTouch>,
     opener: Option<(MountId, Option<NodeId>)>,
+    group_switch: Option<NodeId>,
     tooltip: TooltipPhase<M, A>,
     last_style: Option<MenuStyle>,
     last_viewport: Option<Rect>,
@@ -512,6 +513,7 @@ impl<M, A> Default for PopupStack<M, A> {
             prefer_pages: false,
             touch: None,
             opener: None,
+            group_switch: None,
             tooltip: TooltipPhase::Idle,
             last_style: None,
             last_viewport: None,
@@ -1007,8 +1009,29 @@ impl<M, A> PopupStack<M, A> {
         self.menus.clear();
         self.touch = None;
         self.opener = None;
+        self.group_switch = None;
         self.bump_content_rev();
         true
+    }
+
+    pub(crate) fn opener_node(&self) -> Option<NodeId> {
+        self.opener.filter(|_| !self.menus.is_empty()).and_then(|(_, node)| node)
+    }
+
+    pub(crate) fn arm_group_switch(&mut self, node: NodeId) { self.group_switch = Some(node); }
+
+    pub(crate) fn take_group_switch(&mut self, node: NodeId) -> bool {
+        self.group_switch.take_if(|armed| *armed == node).is_some()
+    }
+
+    pub(crate) fn sibling_step(&self, keysym: u32) -> Option<bool> {
+        let [root] = self.menus.as_slice() else { return None };
+        match keysym {
+            KEYSYM_LEFT => Some(false),
+            KEYSYM_RIGHT => root.highlighted.and_then(|i| root.items.get(i))
+                .is_none_or(|item| !item.is_interactive() || item.submenu.is_empty()).then_some(true),
+            _ => None,
+        }
     }
 
     pub fn close_tooltip(&mut self) -> bool {

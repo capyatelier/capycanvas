@@ -669,6 +669,86 @@ where
     closed
 }
 
+fn press_beside_open_menu<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    pos: [f32; 2],
+    now_ns: u64,
+    out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnMut(&mut S) -> C::EventCtx<'_>,
+) -> bool
+where
+    C: Component,
+    C::Target: Clone + PartialEq + Hash,
+    G: Copy + Eq + Hash,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let popups = &mut state.as_mut().popups;
+    if popups.top_menu().is_none() { return false; }
+    let open = popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t);
+    let pressed = components.popup_trigger_at(pos).map(|(_, t)| *t);
+    match (open, pressed) {
+        (Some(open), Some(pressed)) if open.group == pressed.group && open.node != pressed.node => return false,
+        (Some(open), Some(pressed)) if open.node == pressed.node && popups.take_group_switch(open.node) => {}
+        _ => { close_menu_popup(components, state, now_ns, out, make_ctx); }
+    }
+    out.consumed = true;
+    true
+}
+
+fn switch_popup_trigger<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    (owner, node): (C::Key, NodeId),
+    out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) -> bool
+where
+    C: Component,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    state.as_mut().popups.arm_group_switch(node);
+    components.clear_hover_for(&owner);
+    let click = ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
+    let Some(upd) = components.route_accessibility_action_owned(&mut make_ctx(state), &click, Some(owner), false) else { return false };
+    state.as_mut().apply_update(components, upd, out);
+    true
+}
+
+pub fn hover_popup_group<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    pos: [f32; 2],
+    out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) -> bool
+where
+    C: Component,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let Some(open) = state.as_mut().popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t) else { return false };
+    let Some((owner, hovered)) = components.popup_trigger_at(pos).cloned() else { return false };
+    if !open.group.switch_on_hover || hovered.group != open.group || hovered.node == open.node { return false; }
+    switch_popup_trigger(components, state, (owner, hovered.node), out, make_ctx)
+}
+
+pub fn step_popup_group<C, S, PK, PM, G>(
+    components: &mut Components<C>,
+    state: &mut S,
+    key: &crate::KeyPress,
+    out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) -> bool
+where
+    C: Component,
+    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+{
+    let popups = &state.as_mut().popups;
+    let (Some(node), Some(forward)) = (popups.opener_node(), popups.sibling_step(key.keysym)) else { return false };
+    let Some((owner, next)) = components.popup_sibling(node, forward).cloned().filter(|(_, t)| t.node != node) else { return false };
+    switch_popup_trigger(components, state, (owner, next.node), out, make_ctx)
+}
+
 pub fn popup_pointer_click<C, S, PK, PM, G>(
     components: &mut Components<C>,
     state: &mut S,
@@ -813,7 +893,7 @@ pub fn dispatch_pointer_event<C, S, PK, PM, G>(
         &Option<ComponentHit<C>>,
         &mut WindowOutcome<C::Msg>,
     ) -> bool,
-    make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
+    mut make_ctx: impl for<'a> FnMut(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
@@ -838,7 +918,9 @@ where
             out.popup_changed = true;
             out.a11y_changed = true;
         }
-        if on_down(components, state, &event, &hit, &mut out) {
+        if press_beside_open_menu(components, state, event.pos, event.now_ns, &mut out, |s| make_ctx(s, &[]))
+            || on_down(components, state, &event, &hit, &mut out)
+        {
             out.glass_changed |= state.as_mut().glass.revision() != before_glass;
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;

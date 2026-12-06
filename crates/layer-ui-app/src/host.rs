@@ -30,7 +30,7 @@ use crate::SliderId;
 use crate::a11y;
 use crate::bubbles::BubblesController;
 use crate::glass::GlassSurfaceId;
-use crate::header::{HeaderPart, menu_node_id, window_control_probes};
+use crate::header::{HeaderPart, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
 use crate::overlays::{close_menu_in, open_menu};
@@ -806,7 +806,9 @@ impl WorkspaceHost {
         let drag = self.has_active_drag();
         if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
-            if crate::header::hover_switch_app_menu(&mut self.components, &mut self.state, &layout, pt, now_ns, &mut hover_menu_out) {
+            let focused = self.components.focused_node();
+            if ctk::hover_popup_group(&mut self.components, &mut self.state, pt, &mut hover_menu_out,
+                |s| CapyEventCtx::with_layout(s, layout.clone(), &[], focused, now_ns)) {
                 self.state.shell.remember_hover(pos, source, modifiers);
                 hover_menu_out.needs_rebuild |= scrollbar_changed;
                 return self.finish_outcome(hover_menu_out, now_ns);
@@ -863,6 +865,13 @@ impl WorkspaceHost {
     }
 
     fn route_key(&mut self, owner: ComponentKey, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> Option<UiEventOutcome> {
+        if owner == ComponentKey::Popups && matches!(phase, ctk::KeyPhase::Down(_)) {
+            let (layout, focused, mut win) = (self.presented_input_layout(), self.components.focused_node(), WindowOutcome::default());
+            if ctk::step_popup_group(&mut self.components, &mut self.state, key, &mut win,
+                |s| CapyEventCtx::with_layout(s, layout, &[], focused, now_ns)) {
+                return Some(self.finish_outcome(win, now_ns));
+            }
+        }
         let opener = self.state.popups.opener().map(|(mount, _)| mount);
         let win = self.dispatch_focused_input(&owner, ComponentInput::Key(key, phase), now_ns);
         if !win.consumed { return None; }
@@ -1141,32 +1150,7 @@ impl WorkspaceHost {
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |components, state, ev, hit, out| {
-                if let Some(prev) = state.popups.open_menu_key().cloned() {
-                    close_menu_in(components, state, ev.now_ns, out);
-                    (out.popup_changed, out.a11y_changed, out.cursor_changed, out.consumed) =
-                        (true, true, true, true);
-                    if let Some((routed, r)) = hit {
-                        if let Some(HeaderPart::MenuButton(menu)) = layout.parts.header(routed.target)
-                            && prev != AppPopupKey::Application(menu)
-                        {
-                            let op = Some((routed.target.mount, Some(menu_node_id(menu))));
-                            open_menu(components, state, MenuSource::Published(AppPopupKey::Application(menu)), *r, ev.now_ns, op, out);
-                        } else if let Some((_, part @ PanelPart::LayerBlendButton { .. })) =
-                            layout.parts.panel(routed.target)
-                            && !matches!((&prev, &part),
-                                (AppPopupKey::LayerBlend { document_id: prev_doc, layer_id: prev_layer, opener_mount },
-                                 PanelPart::LayerBlendButton { document_id, layer_id, .. })
-                                    if prev_layer == layer_id && *opener_mount == routed.target.mount
-                                        && prev_doc.as_deref() == document_id.as_deref())
-                            && let Some(update) = CapyEventCtx::with_layout(state, layout.clone(), &[], focused, now_ns)
-                                .activate_panel_part(routed.target.mount, &part, *r)
-                        {
-                            state.apply_update(components, update, out);
-                        }
-                    }
-                    return true;
-                }
+            |_, state, ev, hit, out| {
                 if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion)) {
                     state.window_chrome.clear_drag_click();
                 }
@@ -1177,7 +1161,7 @@ impl WorkspaceHost {
                 }
                 false
             },
-            |s, sc| CapyEventCtx::with_contact(s, ctx_layout, origin, sc, focused, now_ns),
+            |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }

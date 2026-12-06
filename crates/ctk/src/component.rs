@@ -275,6 +275,7 @@ pub struct Components<C: Component> {
     entries: Vec<C>,
     surface_ranges: Vec<(u64, std::ops::Range<usize>)>,
     transient: Option<ctk_scene::NonmodalTransient>,
+    popup_triggers: Vec<(C::Key, crate::PopupTrigger)>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
@@ -297,7 +298,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
@@ -700,6 +701,7 @@ impl<C: Component> Components<C> {
         };
         self.surface_ranges.clear();
         self.transient = None;
+        self.popup_triggers.clear();
         let mut overlays = Vec::new();
         let mut modal = None;
         for component in &mut self.entries {
@@ -762,6 +764,7 @@ impl<C: Component> Components<C> {
             });
             let offsets = subtree.splice_into(translation, dragged, target, |_| key.clone());
             if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
+            self.popup_triggers.extend(subtree.popup_triggers.iter().map(|t| (key.clone(), t.translated(translation))));
             if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
             on_spliced(&*component, subtree, translation);
         }
@@ -791,7 +794,25 @@ impl<C: Component> Components<C> {
         }
     }
 
-    pub fn nonmodal_transient(&self) -> Option<ctk_scene::NonmodalTransient> { self.transient }
+    pub fn publish_input_receipts(&self, regions: &mut ctk_scene::HitTestRegions) {
+        regions.1 = self.transient;
+        regions.2 = self.popup_triggers.iter().map(|(_, t)| t.rect).collect();
+    }
+
+    pub fn popup_trigger(&self, node: NodeId) -> Option<&(C::Key, crate::PopupTrigger)> {
+        self.popup_triggers.iter().find(|(_, t)| t.node == node)
+    }
+
+    pub fn popup_trigger_at(&self, pos: [f32; 2]) -> Option<&(C::Key, crate::PopupTrigger)> {
+        self.popup_triggers.iter().rev().find(|(_, t)| t.rect.contains(pos))
+    }
+
+    pub fn popup_sibling(&self, node: NodeId, forward: bool) -> Option<&(C::Key, crate::PopupTrigger)> {
+        let group = self.popup_trigger(node)?.1.group;
+        let members: Vec<_> = self.popup_triggers.iter().filter(|(_, t)| t.group == group).collect();
+        let at = members.iter().position(|(_, t)| t.node == node)?;
+        members.get((at + if forward { 1 } else { members.len() - 1 }) % members.len()).copied()
+    }
 
     pub fn take_overlay_surface(&mut self, generation: u64, scene: &mut ctk_scene::SceneTransaction) -> Option<(Rect, ctk_scene::SceneTransaction)> {
         let mut ranges = self.surface_ranges.iter().filter(|(id, _)| *id == generation);

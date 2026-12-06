@@ -1,4 +1,5 @@
 pub mod dialog;
+pub mod group;
 pub mod menu;
 pub mod popover;
 pub mod stack;
@@ -16,6 +17,7 @@ pub use dialog::{
     DialogLayout, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };
+pub use group::{PopupGroup, PopupTrigger};
 pub use menu::MenuPopup;
 pub use popover::{Popover, PopoverBlock, PopoverMenu};
 pub use stack::{

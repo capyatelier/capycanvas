@@ -5,7 +5,7 @@ use ctk::{
     dialog_key, hash_key, open_menu_popup,
 };
 use ctk_scene::Rect;
-use layer_ui::{ApplicationMenu, Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
+use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
@@ -344,7 +344,6 @@ pub(crate) fn handle_popups_key(
 ) -> Update<AppIntent> {
     let focused = ctx.focused();
     let search_focused = focused == Some(a11y::COMMAND_SEARCH_NODE_ID);
-    let layout = ctx.layout_arc();
     let s = ctx.state_mut();
     if let Some(prompt) = alert_prompt(s) {
         let part = match dialog_key(key) {
@@ -361,25 +360,8 @@ pub(crate) fn handle_popups_key(
         let style = menu_style_for_state(s, s.popups.open_menu_key());
         let vp = s.popups.viewport();
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
-            MenuKeyOutcome::Moved(_) => {
-                if s.popups.depth() == 1 && matches!(key.keysym, ctk::text_edit::KEYSYM_LEFT | ctk::text_edit::KEYSYM_RIGHT)
-                    && let Some(AppPopupKey::Application(current)) = s.popups.open_menu_key()
-                    && let Some(index) = ApplicationMenu::ALL.iter().position(|m| m == current)
-                {
-                    let menus = ApplicationMenu::ALL;
-                    for step in 1..menus.len() {
-                        let next = if key.keysym == ctk::text_edit::KEYSYM_RIGHT { index + step } else { index + menus.len() - step };
-                        let menu = menus[next % menus.len()];
-                        if let Some((anchor, hit)) = layout.hits.iter().find(|(_, h)| matches!(layout.parts.header(**h),
-                            Some(crate::header::HeaderPart::MenuButton(m)) if m == menu)) {
-                            let opener = Some((hit.mount, Some(crate::header::menu_node_id(menu))));
-                            return Update::intent(MenuSource::Published(AppPopupKey::Application(menu)).open(*anchor, opener));
-                        }
-                    }
-                }
-                Update::consumed()
-            }
-            MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
+            MenuKeyOutcome::Moved(_)
+            | MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
                 Update::consumed()
             }
             MenuKeyOutcome::Activated { action, .. } => {
@@ -499,7 +481,7 @@ pub(crate) fn close_menu_in(
 #[cfg(test)]
 mod tests {
     use crate::tests::OutcomeActions;
-    use layer_ui::NoticeActionId;
+    use layer_ui::{ApplicationMenu, NoticeActionId};
     use super::*;
     use std::sync::Arc;
     use crate::host::{AppOutputOp, WorkspaceHost};

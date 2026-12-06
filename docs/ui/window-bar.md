@@ -121,9 +121,12 @@ controls. Joined tile gaps retain their even 2/2/4px sizing; menu labels and
 workspace choices keep their own compact track spacing. The inline editor's
 form spacing and the workspace's panel gaps remain independent of title-bar size.
 
-Click a menu label to open its menu. While a labeled menu is open, mouse or pen
-hover over another label switches to that menu. Hover alone leaves closed menus
-closed. Escape and outside clicks dismiss the menu; touch opens labels by tapping.
+Click a menu label to open its menu. While a labeled menu is open, pressing
+another label opens that menu in the same press, mouse or pen hover over another
+label switches to it, and Left and Right step through the labels. Pressing the
+open label closes its menu unless hover or the keyboard just switched to it.
+Hover alone leaves closed menus closed. Escape and other outside presses dismiss
+the menu; touch opens labels by tapping.
 Tall menus scroll below the labels so the neighboring headings stay reachable.
 Hosts keep menu focus and popup placement native and use the shared Rust hover
 decision for custom menu rows. macOS uses its system menu bar.

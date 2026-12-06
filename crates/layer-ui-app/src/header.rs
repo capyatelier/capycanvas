@@ -1,20 +1,20 @@
 use accesskit::{Action, ActionRequest};
-use ctk::{Components, Interaction, LocalHit, MouseButton, PointerEvent, PointerPhase, PointerSource,
-    PressGrant, Update, WindowCommand, WindowOutcome, button_pointer_update};
+use ctk::{Interaction, LocalHit, MouseButton, PointerEvent, PointerPhase, PointerSource,
+    PressGrant, Update, WindowCommand, button_pointer_update};
 use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderAction, HeaderDragSource, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
 use layer_ui_kit::components::header::{HeaderModel, DocumentTabDragState, DocumentTabDragStep, DocumentTabDropOutcome};
 use layer_ui_kit::components::header::editor::{HeaderEditDrag, HeaderEditStart};
 use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintBounds, HeaderPaintFrame, part_node};
-pub use layer_ui_kit::components::header::mounted::{HeaderPart, menu_node_id, window_control_probes};
+pub use layer_ui_kit::components::header::mounted::{HeaderPart, window_control_probes};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
     glass::GlassSurfaceId, hit::ComponentKey,
     host::{CapyEventCtx, HostState},
-    overlays::open_menu, panels::{AppIntent, SessionCommand}, popup::{AppPopupKey, MenuSource},
+    panels::{AppIntent, SessionCommand}, popup::{AppPopupKey, MenuSource},
     retained::CapyPaintCtx,
-    scene::{BuildInputs, CapyComponent},
+    scene::BuildInputs,
 };
 
 fn header_model<'a>(
@@ -104,20 +104,6 @@ fn control_intent(ctx: &CapyEventCtx<'_>, p: &HeaderPart, hit: LocalHit, anchor:
         P::ZenButton => AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode }),
         _ => return None,
     })
-}
-
-pub(crate) fn hover_switch_app_menu(
-    components: &mut Components<CapyComponent>, state: &mut HostState, layout: &crate::host::LayoutTree, pos: [f32; 2],
-    now_ns: u64, out: &mut WindowOutcome<AppIntent>,
-) -> bool {
-    let Some(AppPopupKey::Application(current)) = state.popups.open_menu_key() else { return false };
-    let Some((_, hit, hit_rect)) = layout.hits.hit_test(pos) else { return false };
-    if !components.mounts().is_live(hit.mount) { return false; }
-    let Some(HeaderPart::MenuButton(hovered)) = layout.parts.header(*hit) else { return false };
-    if !ApplicationMenu::switches_on_hover(Some(*current), hovered) { return false; }
-    let opener = Some((hit.mount, Some(menu_node_id(hovered))));
-    components.clear_hover_for(&ComponentKey::Header);
-    open_menu(components, state, MenuSource::Published(AppPopupKey::Application(hovered)), hit_rect, now_ns, opener, out)
 }
 
 fn header_tool_state(
@@ -369,6 +355,7 @@ mod tests {
     use layer_ui::{Battery, HeaderSize, MessageId};
     use crate::a11y::{WINDOW_MINIMIZE_NODE_ID, WINDOW_MAXIMIZE_NODE_ID, WINDOW_CLOSE_NODE_ID};
     use super::*;
+    use layer_ui_kit::components::header::mounted::menu_node_id;
     use layer_ui::ToolbarControl;
     use std::sync::Arc;
     use layer_ui_kit::components::header::SystemStatus;
@@ -931,8 +918,6 @@ mod tests {
     #[test]
     fn menu_bar_hover_switches_and_restores_the_visible_opener_after_escape() {
         let (mut host, _) = make_host_with_tabs(1);
-        let file_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::File)).unwrap();
-        let edit_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::Edit)).unwrap();
         host.set_focused_a11y_node_keyboard(Some(menu_node_id(ApplicationMenu::File)));
         let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
         let opened = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN), 2_000);
@@ -943,6 +928,8 @@ mod tests {
                 && (rect.width-r.width).abs() < 0.01 && (rect.height-r.height).abs() < 0.01 && fill[3] > 0.12));
         let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 3_000);
         let before = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000_000_000);
+        let file_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::File)).unwrap();
+        let edit_r = host.target_rect(TargetQuery::Menu(ApplicationMenu::Edit)).unwrap();
         assert!(painted(&before, file_r));
         assert!(!painted(&before, edit_r));
         let hover = host.pointer_hover(Some([edit_r.x + edit_r.width * 0.5, edit_r.y + edit_r.height * 0.5]), 1_000_001_000);
@@ -957,6 +944,41 @@ mod tests {
         assert!(closed.popup_changed);
         assert_eq!(host.focused_a11y_node(), Some(menu_node_id(ApplicationMenu::Edit)));
         assert!(host.active_menu_popup().is_none());
+    }
+
+    #[test]
+    fn menu_bar_press_transfers_toggles_and_confirms_hover_switched_menus() {
+        let (mut host, _) = make_host_with_tabs(1);
+        let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
+        let center = |m| { let r = host.target_rect(TargetQuery::Menu(m)).unwrap(); [r.x + r.width * 0.5, r.y + r.height * 0.5] };
+        let (file, edit, image) = (center(ApplicationMenu::File), center(ApplicationMenu::Edit), center(ApplicationMenu::Image));
+        let mut ns = 2_000;
+        let mut press = |host: &mut WorkspaceHost, pos| {
+            ns += 10;
+            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1400.0, 800.0], ns));
+            let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1400.0, 800.0], ns + 1));
+            (down, up)
+        };
+        let open = |host: &WorkspaceHost| match host.active_menu_popup().map(|m| &m.kind) {
+            Some(ctk::PopupKind::Menu { menu: AppPopupKey::Application(menu), .. }) => Some(*menu), _ => None,
+        };
+        press(&mut host, file);
+        assert_eq!(open(&host), Some(ApplicationMenu::File));
+        press(&mut host, edit);
+        assert_eq!(open(&host), Some(ApplicationMenu::Edit));
+        press(&mut host, edit);
+        assert_eq!(open(&host), None);
+        press(&mut host, file);
+        assert!(host.pointer_hover(Some(image), 3_000).popup_changed);
+        assert_eq!(open(&host), Some(ApplicationMenu::Image));
+        press(&mut host, image);
+        assert_eq!(open(&host), Some(ApplicationMenu::Image));
+        press(&mut host, image);
+        assert_eq!(open(&host), None);
+        press(&mut host, file);
+        let (down, up) = press(&mut host, [700.0, 500.0]);
+        assert!(down.consumed && down.ops.is_empty() && up.ops.is_empty());
+        assert_eq!(open(&host), None);
     }
 
     #[test]
