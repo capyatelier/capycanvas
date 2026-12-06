@@ -3443,6 +3443,23 @@ impl CompositorDriver {
         self.timestamps.drain_completed()
     }
 
+    pub fn capture_outgoing(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &SceneTransaction,
+        target_extent: [u32; 2],
+        backdrop: Option<BackdropBinding<'_>>,
+    ) {
+        self.composition.select(&mut self.renderer, device);
+        self.renderer.prepare_scene(device, queue, scene, target_extent, backdrop, None);
+        let view = self.composition.outgoing_target(device, target_extent);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui outgoing frame encoder") });
+        let full = [PixelRect::full(target_extent)];
+        self.renderer.encode_pass(device, &mut encoder, PassTarget { view: &view, redraw_rects: &full, is_full: true }, backdrop, None);
+        queue.submit(Some(encoder.finish()));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,

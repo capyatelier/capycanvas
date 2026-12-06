@@ -178,6 +178,21 @@ impl ScrollFlingAnim {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CrossFade {
+    transition: Transition,
+    requested_ns: u64,
+    start_ns: Option<u64>,
+}
+
+impl CrossFade {
+    fn outgoing_opacity(&self, now_ns: u64) -> Option<f32> {
+        let duration = self.transition.duration.as_nanos() as u64;
+        let elapsed = now_ns.saturating_sub(self.start_ns?);
+        (elapsed < duration).then(|| 1.0 - self.transition.curve.sample(elapsed as f32 / duration as f32))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnimationStepOutcome {
     pub any_active: bool,
@@ -195,6 +210,8 @@ pub struct CompositorMotionState {
     pub last_bounds: HashMap<TransformId, Rect>,
     last_effect_bounds: HashMap<EffectId, Rect>,
     reduced_motion: bool,
+    cross_fade: Option<CrossFade>,
+    adopted_cross_fade_ns: u64,
 }
 
 impl CompositorMotionState {
@@ -212,11 +229,25 @@ impl CompositorMotionState {
             for anim in &mut self.animations {
                 *anim = anim.as_cut();
             }
+            self.cross_fade = None;
         }
     }
 
     pub fn is_active(&self) -> bool {
-        !self.animations.is_empty() || !self.scroll_flings.is_empty()
+        !self.animations.is_empty() || !self.scroll_flings.is_empty() || self.cross_fade.is_some_and(|fade| fade.start_ns.is_some())
+    }
+
+    pub fn request_cross_fade(&mut self, transition: Transition, now_ns: u64) {
+        let transition = transition.effective(self.reduced_motion);
+        self.cross_fade = (!transition.duration.is_zero()).then_some(CrossFade { transition, requested_ns: now_ns, start_ns: None });
+    }
+
+    pub fn begin_cross_fade(&mut self, now_ns: u64) {
+        if let Some(fade) = &mut self.cross_fade { fade.start_ns.get_or_insert(now_ns); }
+    }
+
+    pub fn cross_fade_opacity(&self, now_ns: u64) -> Option<f32> {
+        self.cross_fade?.outgoing_opacity(now_ns)
     }
 
     pub fn has_active_target(&self, target: AnimTarget) -> bool {
@@ -244,6 +275,7 @@ impl CompositorMotionState {
         let had = !self.animations.is_empty() || !self.scroll_flings.is_empty();
         self.animations.clear();
         self.scroll_flings.clear();
+        self.cross_fade = None;
         had
     }
 
@@ -319,7 +351,7 @@ impl CompositorMotionState {
         }
     }
 
-    pub fn sync_from(&mut self, other: &CompositorMotionState) {
+    pub fn sync_from(&mut self, other: &CompositorMotionState) -> bool {
         self.reduced_motion = other.reduced_motion;
         let prev = std::mem::take(&mut self.animations);
         for next in &other.animations {
@@ -343,6 +375,12 @@ impl CompositorMotionState {
                 existing.max_scroll_y = fling.max_scroll_y;
             }
         }
+        let requested = other.cross_fade.filter(|fade| fade.requested_ns != self.adopted_cross_fade_ns);
+        if let Some(fade) = requested {
+            self.adopted_cross_fade_ns = fade.requested_ns;
+            self.cross_fade = Some(fade);
+        }
+        requested.is_some()
     }
 
     pub fn apply_and_step(
@@ -474,6 +512,9 @@ impl CompositorMotionState {
             }
         }
 
+        if self.cross_fade.is_some_and(|fade| fade.start_ns.is_some() && fade.outgoing_opacity(now_ns).is_none()) {
+            self.cross_fade = None;
+        }
         outcome.any_active = self.is_active();
         outcome
     }
@@ -722,5 +763,34 @@ mod tests {
         let outcome = motion.apply_and_step(11, &mut scene);
         assert!(!outcome.any_active);
         assert_eq!(scene.transforms.world_offset(TransformId::ROOT), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn cross_fade_runs_once_from_its_first_frame_settles_within_its_token_and_is_instant_under_reduced_motion() {
+        let tokens = crate::MotionTokens::DEFAULT;
+        let token_ns = tokens.fast.as_nanos() as u64;
+        let mut ui = CompositorMotionState::new();
+        ui.request_cross_fade(tokens.cross_fade(), 5);
+        assert!(!ui.is_active(), "a request is not motion on the UI side");
+        let mut comp = CompositorMotionState::new();
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 200.0), 1.0);
+        assert!(comp.sync_from(&ui));
+        assert!(!comp.sync_from(&ui), "a carried request is adopted once");
+        assert_eq!(comp.cross_fade_opacity(40), None, "the fade waits for the frame that captures the outgoing chrome");
+        comp.begin_cross_fade(40);
+        assert!(comp.apply_and_step(40, &mut scene).any_active);
+        assert_eq!(comp.cross_fade_opacity(40), Some(1.0));
+        let middle = comp.cross_fade_opacity(40 + token_ns / 2).unwrap();
+        assert!((middle - (1.0 - tokens.ease_out.sample(0.5))).abs() < 1e-6, "{middle}");
+        assert!(comp.apply_and_step(40 + token_ns - 1, &mut scene).any_active);
+        assert!(!comp.apply_and_step(40 + token_ns, &mut scene).any_active);
+        assert_eq!(comp.cross_fade_opacity(40 + token_ns), None);
+        assert!(!comp.sync_from(&ui) && !comp.is_active(), "a settled fade never restarts");
+
+        ui.set_reduced_motion(true);
+        ui.request_cross_fade(tokens.cross_fade(), 50);
+        assert!(!comp.sync_from(&ui));
+        comp.begin_cross_fade(60);
+        assert!(!comp.is_active() && comp.cross_fade_opacity(60).is_none());
     }
 }

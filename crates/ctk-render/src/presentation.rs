@@ -32,6 +32,7 @@ pub struct SurfaceComposition {
     output: ChromeOutput,
     quarter_turns: u32,
     resolve: Option<ColorResolve>,
+    cross_fade: Option<CrossFade>,
     changed: bool,
 }
 
@@ -49,7 +50,7 @@ pub fn rotate_to_buffer(rect: PixelRect, logical: [u32; 2], quarter_turns: u32) 
 
 impl SurfaceComposition {
     pub fn new(format: wgpu::TextureFormat) -> Self {
-        Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), quarter_turns: 0, resolve: None, changed: false }
+        Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), quarter_turns: 0, resolve: None, cross_fade: None, changed: false }
     }
 
     pub fn set_rotation(&mut self, quarter_turns: u32) -> bool {
@@ -73,15 +74,41 @@ impl SurfaceComposition {
         self.space = space;
         self.output = output;
         self.resolve = None;
+        self.cross_fade = None;
         self.changed = true;
         true
     }
 
     pub(crate) fn needs_full_redraw(&self, extent: [u32; 2]) -> bool {
-        self.changed || (self.resolves() &&
+        self.changed || self.fading() || (self.resolves() &&
             self.resolve.as_ref().and_then(|resolve| resolve.working.as_ref()).is_none_or(|(view, _)| {
                 [view.texture().width(), view.texture().height()] != extent
             }))
+    }
+
+    fn fading(&self) -> bool {
+        self.cross_fade.as_ref().is_some_and(|fade| fade.outgoing.is_some())
+    }
+
+    pub(crate) fn outgoing_target(&mut self, device: &wgpu::Device, extent: [u32; 2]) -> wgpu::TextureView {
+        let format = self.working_format();
+        let fade = self.cross_fade.get_or_insert_with(|| CrossFade::new(device, format));
+        let size = wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 };
+        let (view, group) = texel_binding(device, &fade.pipeline, "UI outgoing frame", size, format);
+        fade.outgoing = Some((view.clone(), group));
+        fade.opacity = 1.0;
+        view
+    }
+
+    pub fn fade_outgoing(&mut self, opacity: Option<f32>) {
+        let Some(fade) = self.cross_fade.as_mut().filter(|fade| fade.outgoing.is_some()) else { return };
+        match opacity {
+            Some(opacity) => fade.opacity = opacity,
+            None => {
+                fade.outgoing = None;
+                self.changed = true;
+            }
+        }
     }
 
     fn resolves(&self) -> bool {
@@ -97,7 +124,8 @@ impl SurfaceComposition {
     ) -> u32 {
         self.changed = false;
         if !self.resolves() {
-            return renderer.encode_pass(device, encoder, target, backdrop, timestamps);
+            let draws = renderer.encode_pass(device, encoder, target, backdrop, timestamps);
+            return draws + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, target.view));
         }
         let (format, working_format, output, quarter_turns) = (self.format, self.working_format(), self.output, self.quarter_turns);
         let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
@@ -111,7 +139,8 @@ impl SurfaceComposition {
         resolve.ensure_buffer(device, extent, working_format);
         let logical = [extent.width, extent.height];
         let (view, group) = resolve.working.as_ref().unwrap();
-        let draws = renderer.encode_pass(device, encoder, PassTarget { view, ..target }, backdrop, timestamps);
+        let draws = renderer.encode_pass(device, encoder, PassTarget { view, ..target }, backdrop, timestamps)
+            + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, view));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("UI color resolve"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -142,36 +171,86 @@ struct ColorResolve {
 
 impl ColorResolve {
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("UI working color to surface"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::resolve_shader(format, output, pq, quarter_turns).into()),
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("UI working color to surface"), layout: None,
-            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
-        });
-        Self { pipeline, working: None }
+        let source = crate::shaders::resolve_shader(format, output, pq, quarter_turns);
+        Self { pipeline: texel_pipeline(device, "UI working color to surface", source, format, None), working: None }
     }
 
     fn ensure_buffer(&mut self, device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
         if let Some((view, _)) = &self.working && view.texture().size() == size && view.texture().format() == format {
             return;
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("UI working color"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("UI working color"), layout: &self.pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-        });
-        self.working = Some((view, group));
+        self.working = Some(texel_binding(device, &self.pipeline, "UI working color", size, format));
     }
+}
+
+const OUTGOING_BLEND: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Constant,
+    dst_factor: wgpu::BlendFactor::OneMinusConstant,
+    operation: wgpu::BlendOperation::Add,
+};
+
+struct CrossFade {
+    pipeline: wgpu::RenderPipeline,
+    outgoing: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    opacity: f32,
+}
+
+impl CrossFade {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let source = crate::shaders::resolve_shader(format, ChromeOutput::default(), false, 0);
+        let blend = wgpu::BlendState { color: OUTGOING_BLEND, alpha: OUTGOING_BLEND };
+        Self { pipeline: texel_pipeline(device, "UI cross-fade", source, format, Some(blend)), outgoing: None, opacity: 1.0 }
+    }
+
+    fn blend(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) -> u32 {
+        let Some((view, group)) = &self.outgoing else { return 0 };
+        if view.texture().size() != target.texture().size() {
+            return 0;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("UI cross-fade"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target, resolve_target: None, depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        let opacity = f64::from(self.opacity);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, group, &[]);
+        pass.set_blend_constant(wgpu::Color { r: opacity, g: opacity, b: opacity, a: opacity });
+        pass.draw(0..3, 0..1);
+        1
+    }
+}
+
+fn texel_pipeline(
+    device: &wgpu::Device, label: &str, source: String, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label), layout: None,
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader, entry_point: Some("fs_main"), compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+        }),
+        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+    })
+}
+
+fn texel_binding(
+    device: &wgpu::Device, pipeline: &wgpu::RenderPipeline, label: &str, size: wgpu::Extent3d, format: wgpu::TextureFormat,
+) -> (wgpu::TextureView, wgpu::BindGroup) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label), layout: &pipeline.get_bind_group_layout(0),
+        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+    });
+    (view, group)
 }

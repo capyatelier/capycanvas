@@ -201,6 +201,10 @@ impl MotionTokens {
     pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized) }
     pub fn page(self, forward: bool) -> SurfaceMotion { self.surface(1.0, [if forward { 1.0 } else { 0.0 }, 0.0], self.standard) }
     pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard) }
+
+    pub const fn cross_fade(self) -> Transition {
+        Transition::new(AnimProp::Opacity, self.ease_out, self.fast)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

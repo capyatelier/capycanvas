@@ -863,6 +863,8 @@ struct CompositorLoop<App: CtkApp> {
     main_target: CompositorTarget,
     output: SurfaceOutput,
     frame_scene: Option<SceneTransaction>,
+    presented_working_scene: bool,
+    outgoing_scene: Option<SceneTransaction>,
     latest_frame: Option<Arc<crate::state::Frame>>,
     backdrop_source: Option<Arc<dyn BackdropSource>>,
     host_textures: Option<Arc<dyn crate::platform::HostTextureSource>>,
@@ -1000,6 +1002,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             main_target,
             output,
             frame_scene: None,
+            presented_working_scene: false,
+            outgoing_scene: None,
             latest_frame: None,
             backdrop_source: None,
             host_textures: None,
@@ -1089,18 +1093,19 @@ impl<App: CtkApp> CompositorLoop<App> {
                 input_ns,
                 ui_build_ns,
             } => {
-                if !self.latest_scene_presented
-                    && let Some(prev) = self.latest_frame.as_ref().map(|frame| &frame.scene)
-                {
-                    self.pending_damage.merge_scene(prev);
+                self.current_scene_seq = frame.scene_seq;
+                let previous = self.latest_frame.replace(frame);
+                if !self.latest_scene_presented && let Some(prev) = previous.as_ref() {
+                    self.pending_damage.merge_scene(&prev.scene);
+                }
+                if self.motion.sync_from(&next_motion) && self.outgoing_scene.is_none() {
+                    let presented = if self.latest_scene_presented && self.presented_working_scene { self.frame_scene.take() } else { None };
+                    self.outgoing_scene = presented.or_else(|| previous.map(|prev| prev.scene.clone()));
                 }
                 self.latest_scene_presented = false;
-                self.current_scene_seq = frame.scene_seq;
-                self.latest_frame = Some(frame);
                 self.motion.clear_scroll_offsets();
                 self.scroll_order.clear_all();
                 self.motion.last_bounds.clear();
-                self.motion.sync_from(&next_motion);
                 self.animating = next_animating;
                 self.dirty = true;
                 self.scene_replaced = true;
@@ -1388,6 +1393,7 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
         let animations_active_before = self.motion.is_active();
         let scroll_motion_before = self.motion.has_scroll_motion();
         let motion_active_before = animations_active_before || self.motion.has_scroll_offsets();
+        self.presented_working_scene = rendering_earlier_pair || motion_active_before || !self.pending_damage.is_empty();
         let active_scene: &SceneTransaction = if rendering_earlier_pair {
             let working = match self.frame_scene.as_mut() {
                 Some(existing) => { existing.copy_from(base_scene); existing }
@@ -1505,7 +1511,14 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
             .zip(backdrop_view.as_ref())
             .map(|(b, v)| BackdropBinding::new(v, b.extent, b.reprojection,
                 ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format())));
-
+        if let Some(outgoing) = self.outgoing_scene.take()
+            && outgoing.display_list.viewport == base_scene.display_list.viewport
+            && outgoing.display_list.scale == base_scene.display_list.scale
+        {
+            self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain, backdrop_binding);
+            self.motion.begin_cross_fade(frame_start_ns);
+        }
+        self.driver.composition.fade_outgoing(self.motion.cross_fade_opacity(frame_start_ns));
         let profile = self.driver.render(
             &self.device,
             &self.queue,
