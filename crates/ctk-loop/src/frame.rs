@@ -71,6 +71,12 @@ pub enum FrameKind {
     Task,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextTurn {
+    Frame,
+    Timer(u64),
+}
+
 pub struct FrameRequests {
     visible: bool,
     pending: Option<FrameKind>,
@@ -102,6 +108,22 @@ impl FrameRequests {
         }
         let cancelled = self.pending.take()?;
         self.request().map(|scheduled| (cancelled, scheduled))
+    }
+
+    pub fn due_by(&self, frame_ns: u64, period_ns: u64) -> u64 {
+        frame_ns.saturating_add(self.lead_ns(period_ns))
+    }
+
+    pub fn next_turn(&self, deadline_ns: u64, due_by_ns: u64, period_ns: u64) -> NextTurn {
+        if deadline_ns <= due_by_ns.saturating_add(period_ns) {
+            NextTurn::Frame
+        } else {
+            NextTurn::Timer(deadline_ns - self.lead_ns(period_ns))
+        }
+    }
+
+    fn lead_ns(&self, period_ns: u64) -> u64 {
+        if self.visible { period_ns } else { 0 }
     }
 }
 
@@ -196,7 +218,15 @@ impl FrameScheduler {
     }
 
     pub fn deliver(&self) -> bool {
-        self.begin_turn(None);
+        self.handle_turn(None)
+    }
+
+    pub fn handle_due(&self, due_by_ns: u64) -> bool {
+        self.handle_turn(Some(due_by_ns))
+    }
+
+    fn handle_turn(&self, due_by_ns: Option<u64>) -> bool {
+        self.begin_turn(due_by_ns);
         while let Some((index, step)) = self.next_step(None) {
             self.run(index, step);
         }
@@ -238,7 +268,10 @@ impl FrameScheduler {
             match step {
                 Step::Handle => {
                     entry.woken.store(false, Ordering::Release);
-                    entry.due = false;
+                    if std::mem::take(&mut entry.due) {
+                        entry.deadline_ns = None;
+                        entry.dirty = true;
+                    }
                     entry.handles += 1;
                 }
                 Step::Render => {
@@ -521,6 +554,26 @@ mod tests {
         assert_eq!(world.take(), ["ticker.handle", "ticker.render"]);
         assert_eq!(world.scheduler.frame(70), None);
         assert!(world.take().is_empty());
+    }
+
+    #[test]
+    fn a_timer_deadline_never_renders_while_visible_and_its_due_handle_damage_renders_in_the_next_animation_frame() {
+        let world = World::new();
+        let mut requests = FrameRequests::default();
+        let period = 100;
+        let _ticker = ticker(&world, [Some(1_150), Some(1_450), None]);
+        assert_eq!(world.scheduler.frame(requests.due_by(1_000, period)), Some(1_150));
+        assert_eq!(world.take(), ["ticker.render"]);
+        assert_eq!(requests.next_turn(1_150, requests.due_by(1_000, period), period), NextTurn::Frame);
+        assert_eq!(world.scheduler.frame(requests.due_by(1_100, period)), Some(1_450));
+        assert_eq!(world.take(), ["ticker.handle", "ticker.render"]);
+        assert_eq!(requests.next_turn(1_450, requests.due_by(1_100, period), period), NextTurn::Timer(1_350));
+        assert!(world.scheduler.handle_due(requests.due_by(1_350, period)));
+        assert_eq!(world.take(), ["ticker.handle"]);
+        assert_eq!(requests.request(), Some(FrameKind::Animation));
+        requests.settle();
+        assert_eq!(world.scheduler.frame(requests.due_by(1_400, period)), None);
+        assert_eq!(world.take(), ["ticker.render"]);
     }
 
     #[test]

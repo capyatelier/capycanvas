@@ -100,6 +100,14 @@ struct WebCanvasSurface {
     pending_launch: RefCell<Vec<Arc<LaunchCompletion>>>,
 }
 
+impl WebCanvasSurface {
+    fn observe_frame(&self) {
+        if let Some(target) = ctk_web::frame_target() {
+            self.clock.observe_target(target.expected_present_ns, target.deadline_ns, target.period_ns);
+        }
+    }
+}
+
 impl CanvasSurface for WebCanvasSurface {
     fn compositor_gpu(&mut self) -> Result<Option<String>, String> {
         Ok(None)
@@ -126,6 +134,7 @@ impl CanvasSurface for WebCanvasSurface {
     }
 
     fn dispatch(&mut self) -> Result<(), String> {
+        self.observe_frame();
         if self.initial_commit_requested.take() {
             self.initial_applied = true;
         }
@@ -161,6 +170,7 @@ impl CanvasSurface for WebCanvasSurface {
 
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
         self.clock = clock;
+        self.observe_frame();
     }
 
     fn has_viewport(&self) -> bool {

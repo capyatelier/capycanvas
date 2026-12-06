@@ -15,7 +15,7 @@ use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotio
 use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
 use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupPlacement, ShellLink};
 use ctk_runtime::state::{
-    CompSender, FrameTarget, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+    CompSender, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
 use ctk::{EdgeInsets, TiledEdges, WindowCapabilities, WindowInsets};
 use std::cell::RefCell;
@@ -209,11 +209,8 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             std::rc::Rc::new(|| {
                 with_shell(WebShell::flush_touches);
             }),
-            std::rc::Rc::new(move |time_ns, period_ns| {
-                with_shell(|shell| {
-                    let target = FrameTarget { expected_present_ns: time_ns + period_ns, deadline_ns: time_ns + period_ns / 2, period_ns };
-                    gate.tick(&shell.input.link.core, &shell.input.link.comp_tx, target);
-                });
+            std::rc::Rc::new(move |target| {
+                with_shell(|shell| gate.tick(&shell.input.link.core, &shell.input.link.comp_tx, target));
             }),
             std::rc::Rc::new(|| {
                 if with_shell(WebShell::drain_commands) == Some(true) {
