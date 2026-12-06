@@ -770,7 +770,7 @@ fn paint_progress<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
         motion: view.motion(a11y::PROGRESS_DIALOG_NODE_ID, view.presentation),
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
-        DialogSlot::Body => dialog.progress.paint(ctx, theme, rect, a11y::PROGRESS_NODE_ID),
+        DialogSlot::Body => dialog.progress.paint(ctx, theme, rect, [a11y::PROGRESS_DIALOG_NODE_ID, a11y::PROGRESS_NODE_ID]),
         _ => content.paint(ctx, theme, style, slot, rect),
     });
 }

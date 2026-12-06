@@ -47,7 +47,7 @@ impl Progress {
         }
     }
 
-    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, node: NodeId) {
+    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, [parent, node]: [NodeId; 2]) {
         let (m, c) = (&theme.metrics, &theme.palette);
         let style = theme.progress_style(ctx.tone);
         let line = m.typography.body.line_height;
@@ -63,7 +63,7 @@ impl Progress {
             ctx.declare(Rect::new(track.x + start * track.width, track.y, (end - start) * track.width, track.height))
                 .radii(radii).fill(style.fill).finish();
         }
-        if ctx.declares_a11y() { ctx.a11y(None, node, || self.accessibility(rect)); }
+        if ctx.declares_a11y() { ctx.a11y(Some(parent), node, || self.accessibility(rect)); }
     }
 
     pub fn accessibility(&self, bounds: Rect) -> Node {
@@ -94,7 +94,7 @@ mod tests {
         type Msg = ();
         fn key(&self) -> u8 { 0 }
         fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
-            if let Some(progress) = self.0.take() { progress.paint(out, inputs.current_frame(), self.1, NodeId(9)); }
+            if let Some(progress) = self.0.take() { progress.paint(out, inputs.current_frame(), self.1, [NodeId(1), NodeId(9)]); }
         }
     }
 
