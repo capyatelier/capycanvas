@@ -192,6 +192,7 @@ impl<K: Clone> TreeBuilder<K> {
             .map(|(_, id)| id)
             .or_else(|| self.requested_focus.filter(|id| self.index.contains_key(id)))
             .unwrap_or(self.fallback_focus);
+        debug_assert_eq!(unreachable_nodes(&self.nodes, self.root_id), [], "accessibility nodes unreachable from the root");
         let mut tree = TreeInfo::new(self.root_id);
         tree.toolkit_name = self.toolkit_name;
         tree.toolkit_version = self.toolkit_version;
@@ -207,6 +208,15 @@ impl<K: Clone> TreeBuilder<K> {
             },
         }
     }
+}
+
+fn unreachable_nodes(nodes: &[(NodeId, Node)], root: NodeId) -> Vec<NodeId> {
+    let index: HashMap<_, _> = nodes.iter().map(|(id, node)| (*id, node)).collect();
+    let (mut seen, mut stack) = (std::collections::HashSet::from([root]), vec![root]);
+    while let Some(id) = stack.pop() {
+        stack.extend(index.get(&id).map_or(&[][..], |node| node.children()).iter().filter(|child| seen.insert(**child)));
+    }
+    nodes.iter().map(|(id, _)| *id).filter(|id| !seen.contains(id)).collect()
 }
 
 pub fn ak_rect(r: Rect) -> AkRect {
