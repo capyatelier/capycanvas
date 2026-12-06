@@ -16,9 +16,9 @@ pub use ctk_loop::SteppedLoopHost;
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
 pub const MODEL_STAGE: LoopStage = LoopStage(100);
+pub const CONTENT_STAGE: LoopStage = LoopStage(150);
 pub const UI_STAGE: LoopStage = LoopStage(200);
 pub const COMPOSITOR_STAGE: LoopStage = LoopStage(300);
-pub const CONTENT_STAGE: LoopStage = LoopStage(400);
 
 pub trait ShellHandle: Send + Sync + 'static {
     fn send(&self, cmd: ShellCmd);

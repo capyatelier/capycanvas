@@ -39,3 +39,45 @@ pub use shell::{WebEmbedded, WebPlatform};
 pub use launch::{launch, report_panics};
 #[cfg(target_arch = "wasm32")]
 pub use workers::{ctk_run_worker_job, set_glue_url};
+
+#[cfg(test)]
+mod tests {
+    use ctk_loop::{FrameScheduler, Handled, LoopBody};
+    use ctk_runtime::platform::{COMPOSITOR_STAGE, CONTENT_STAGE, MODEL_STAGE, UI_STAGE};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    type Renders = Arc<Mutex<Vec<(&'static str, u64)>>>;
+
+    struct Timed {
+        name: &'static str,
+        cost_ns: u64,
+        clock: Arc<AtomicU64>,
+        renders: Renders,
+    }
+
+    impl LoopBody for Timed {
+        fn handle(&mut self) -> Handled {
+            Handled::Idle
+        }
+
+        fn render(&mut self) -> Option<u64> {
+            self.renders.lock().unwrap().push((self.name, self.clock.load(Ordering::Relaxed)));
+            self.clock.fetch_add(self.cost_ns, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn a_slow_ui_render_never_delays_the_stroke_frame_in_a_web_frame_turn() {
+        let scheduler = FrameScheduler::new(Arc::new(|| {}));
+        let (clock, renders) = (Arc::new(AtomicU64::new(0)), Renders::default());
+        for (stage, name, cost_ns) in [(UI_STAGE, "ui", 30_000_000), (COMPOSITOR_STAGE, "compositor", 1_000_000), (CONTENT_STAGE, "stroke", 2_000_000), (MODEL_STAGE, "owner", 1_000_000)] {
+            let (id, _) = scheduler.register(stage);
+            let (clock, renders) = (clock.clone(), renders.clone());
+            scheduler.start(id, Box::new(move || Some(Box::new(Timed { name, cost_ns, clock, renders }) as Box<dyn LoopBody>)));
+        }
+        scheduler.frame(0);
+        assert_eq!(*renders.lock().unwrap(), [("owner", 0), ("stroke", 1_000_000), ("ui", 3_000_000), ("compositor", 33_000_000)]);
+    }
+}
