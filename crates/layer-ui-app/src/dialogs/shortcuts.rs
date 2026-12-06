@@ -1,7 +1,7 @@
 use ctk::TextFieldEvent;
 use layer_ui::{
-    ActionPickerView, ContextMenu, ContextMenuItem, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PreferenceAction, PreferencesView,
-    SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutRow, UiAction,
+    ActionPickerView, ContextMenu, ContextMenuItem, GESTURE_TRIGGERS, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
+    PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutRow, TriggerRow, UiAction,
 };
 use layer_ui_kit::components::form::{Form, FormBlock, FormControl, FormEntry, FormHost, FormRow, FormTarget, FormValue};
 
@@ -13,7 +13,34 @@ pub(super) fn shown(view: &PreferencesView) -> bool { view.page == SettingsPage:
 
 pub(super) fn editor(view: &PreferencesView) -> Option<&ShortcutEditor> { view.shortcut_editor.as_ref().filter(|_| shown(view)) }
 
-pub(super) fn picker(view: &PreferencesView) -> Option<&ActionPickerView> { view.shortcut_page.picker.as_ref().filter(|_| shown(view)) }
+fn trigger_page(view: &PreferencesView) -> bool { matches!(view.page, SettingsPage::Touch | SettingsPage::Input) && view.query.is_empty() }
+
+pub(super) fn picker(view: &PreferencesView) -> Option<&ActionPickerView> {
+    view.shortcut_page.picker.as_ref().filter(|_| shown(view) || trigger_page(view))
+}
+
+fn pen(view: &PreferencesView) -> Option<&PenButtonEditor> { view.pen_button_editor.as_ref().filter(|_| view.page == SettingsPage::Input && view.query.is_empty()) }
+
+fn trigger_groups(view: &PreferencesView) -> Vec<(&str, Vec<&TriggerRow>)> {
+    let mut groups: Vec<(&str, Vec<&TriggerRow>)> = Vec::new();
+    for trigger in view.shortcut_page.triggers.iter().filter(|trigger| trigger.page == view.page) {
+        match groups.iter_mut().find(|(section, _)| *section == trigger.section) {
+            Some((_, rows)) => rows.push(trigger),
+            None => groups.push((&trigger.section, vec![trigger])),
+        }
+    }
+    groups
+}
+
+pub(super) fn trigger_blocks<'a>(view: &'a PreferencesView, blocks: &mut Vec<FormBlock<'a, D>>) {
+    if !trigger_page(view) { return; }
+    for (index, (section, rows)) in trigger_groups(view).into_iter().enumerate() {
+        blocks.push(FormBlock::Heading(section));
+        blocks.push(FormBlock::List { id: D::Triggers(index as u16), entries: rows.into_iter().map(|trigger| FormEntry {
+            detail: &trigger.action, ..entry(&trigger.label)
+        }).collect() });
+    }
+}
 
 fn modifier(view: &PreferencesView) -> Option<&ModifierKeyEditor> { view.modifier_editor.as_ref().filter(|_| shown(view)) }
 
@@ -92,6 +119,21 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         }
         (D::ResetModifier, _) => action(PreferenceAction::ResetModifierKey { key: modifier(view)?.key.clone() }),
         (D::RemoveModifier, _) => action(PreferenceAction::RemoveModifierKey { key: modifier(view)?.key.clone() }),
+        (D::Triggers(group), FormTarget::Option(index)) if trigger_page(view) => {
+            let groups = trigger_groups(view);
+            let trigger = groups.get(usize::from(group))?.1.get(index)?.id.clone();
+            let pen = GESTURE_TRIGGERS.iter().any(|t| t.id == trigger && t.held);
+            action(if pen { PreferenceAction::EditPenButton { trigger } } else { PreferenceAction::OpenActionPicker { trigger } })
+        }
+        (D::PenSame, _) => {
+            let editor = pen(view)?;
+            action(PreferenceAction::PenButtonPerTool { trigger: editor.trigger.clone(), per_tool: !editor.per_tool })
+        }
+        (D::PenActions, FormTarget::Option(index)) => {
+            let editor = pen(view)?;
+            action(PreferenceAction::OpenPenButtonPicker { trigger: editor.trigger.clone(), category: editor.actions.get(index)?.category })
+        }
+        (D::ResetPen, _) => action(PreferenceAction::ResetTrigger { trigger: pen(view)?.trigger.clone() }),
         (D::PickerNothing, _) => action(PreferenceAction::ChooseAction { id: String::new() }),
         (D::PickerSection(section), FormTarget::Option(index)) => {
             let id = picker_ids(picker(view)?).find(|(s, i, _)| *s == Some(section) && *i == index)?.2.to_owned();
@@ -117,13 +159,15 @@ pub(super) fn commit(item: D, event: &TextFieldEvent) -> Option<UiAction> {
     }
 }
 
-pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a, D> {
-    if let Some(picker) = picker(view) { return picker_form(view, picker, fields); }
-    if let Some(editor) = modifier(view) { return modifier_form(view, editor); }
-    match editor(view) {
+pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Option<Form<'a, D>> {
+    if let Some(picker) = picker(view) { return Some(picker_form(view, picker, fields)); }
+    if let Some(editor) = pen(view) { return Some(pen_form(view, editor)); }
+    if !shown(view) { return None; }
+    if let Some(editor) = modifier(view) { return Some(modifier_form(view, editor)); }
+    Some(match editor(view) {
         Some(editor) => editor_form(view, editor),
         None => page_form(view, fields),
-    }
+    })
 }
 
 fn label<'a>(view: &'a PreferencesView, spec: &'a ShortcutRow) -> &'a str {
@@ -221,6 +265,16 @@ fn modifier_form<'a>(view: &'a PreferencesView, editor: &'a ModifierKeyEditor) -
     }).collect() });
     if editor.modified { blocks.push(row(D::ResetModifier, "", FormControl::Action(&copy.reset_default))); }
     blocks.push(row(D::RemoveModifier, "", FormControl::Action(&copy.remove_modifier)));
+    Form { blocks }
+}
+
+fn pen_form<'a>(view: &'a PreferencesView, editor: &'a PenButtonEditor) -> Form<'a, D> {
+    let copy = &view.shortcut_copy;
+    let mut blocks = vec![FormBlock::Note(&copy.pen_action_help), row(D::PenSame, &copy.same_all_tools, FormControl::Switch(!editor.per_tool))];
+    blocks.push(FormBlock::List { id: D::PenActions, entries: editor.actions.iter().map(|action| FormEntry {
+        detail: &action.action, ..entry(&action.label)
+    }).collect() });
+    if editor.modified { blocks.push(row(D::ResetPen, "", FormControl::Action(&copy.reset_default))); }
     Form { blocks }
 }
 
@@ -334,5 +388,25 @@ mod tests {
         m.sync(choose);
         assert!(m.view().shortcut_page.picker.is_none());
         assert_ne!(m.view().modifier_editor.unwrap().actions[0].action, editor.actions[0].action, "the chosen action is set");
+    }
+
+    #[test]
+    fn pen_button_rows_open_their_per_tool_page_and_the_action_picker() {
+        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Input }]);
+        let view = m.view();
+        let groups = trigger_groups(&view);
+        let (group, index) = groups.iter().enumerate().find_map(|(g, (_, rows))| rows.iter()
+            .position(|t| GESTURE_TRIGGERS.iter().any(|known| known.id == t.id && known.held)).map(|i| (g, i))).expect("a pen button row");
+        let trigger = groups[group].1[index].id.clone();
+        let edit = m.click(D::Triggers(group as u16), FormTarget::Option(index));
+        assert_eq!(edit, [preference(PreferenceAction::EditPenButton { trigger: trigger.clone() })]);
+        m.sync(edit);
+        let pick = m.click(D::PenActions, FormTarget::Option(0));
+        assert!(matches!(&pick[..], [UiAction::Preferences { action: PreferenceAction::OpenPenButtonPicker { trigger: t, .. } }] if *t == trigger));
+        m.sync(pick);
+        assert!(m.view().shortcut_page.picker.is_some(), "the pen button picker opens on the Input page");
+        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
+        assert_eq!(back, [preference(PreferenceAction::CloseActionPicker)]);
     }
 }

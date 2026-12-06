@@ -38,7 +38,7 @@ pub enum DialogItem {
     PromptName, PromptDescription, PromptChoice,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
-    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport,
+    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, Triggers(u16), PenSame, PenActions, ResetPen,
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
@@ -318,7 +318,7 @@ impl<'a> OpenDialog<'a> {
                     _ => None,
                 }
             }
-            (Self::Preferences(view), item, target) if shortcuts::shown(view) && let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
+            (Self::Preferences(view), item, target) if let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
             (Self::Preferences(view), D::Preference(id), target) => {
@@ -871,7 +871,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
 }
 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
-    if shortcuts::shown(view) { return shortcuts::form(view, fields); }
+    if let Some(form) = shortcuts::form(view, fields) { return form; }
     if !view.query.is_empty() {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Note(&view.no_results)] }; }
         return Form { blocks: vec![FormBlock::List { id: DialogItem::Results, entries: view.search_results.iter()
@@ -907,5 +907,6 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Medium }); }
         }
     }
+    shortcuts::trigger_blocks(view, &mut blocks);
     Form { blocks }
 }
