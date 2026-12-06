@@ -234,6 +234,7 @@ impl ShellState {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
             activated: self.view.visible,
             configured: true,
+            double_click: ctk::DoubleClickPolicy::default(),
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
         self.shared.shell.layout.store(Arc::new(layout));

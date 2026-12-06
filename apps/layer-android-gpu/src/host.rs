@@ -22,8 +22,8 @@ struct AndroidHostServices {
 }
 
 impl HostServices for AndroidHostServices {
-    fn choose_save_file(&self, _title: &str, _suggested_name: &str) -> Result<Option<PathBuf>, String> {
-        Ok(None)
+    fn choose_files(&self, _request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
+        Ok(layer_ui_owner::FileChoice::Cancelled)
     }
 
     fn init_process(&self) {
