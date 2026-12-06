@@ -1,0 +1,225 @@
+import XCTest
+import UIKit
+
+private struct SmokeFailure: Error {
+    let message: String
+}
+
+private struct Frame {
+    let image: UIImage
+    let width: Int
+    let height: Int
+    let nativeSize: CGSize
+    private let bytes: [UInt8]
+
+    init(_ shot: XCUIScreenshot, size: CGSize, orientation: UIDeviceOrientation) throws {
+        let source = shot.image
+        guard let raw = source.cgImage else { throw SmokeFailure(message: "Missing screenshot pixels") }
+        var rotation = source.imageOrientation
+        if rotation == .up && raw.width < raw.height && size.width > size.height {
+            rotation = orientation == .landscapeLeft ? .left : .right
+        }
+        if rotation == .up {
+            image = source
+        } else {
+            let oriented = UIImage(cgImage:raw,scale:1,orientation:rotation)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            image = UIGraphicsImageRenderer(size:oriented.size,format:format).image { _ in
+                oriented.draw(in:CGRect(origin:.zero,size:oriented.size))
+            }
+        }
+        guard let cg = image.cgImage else { throw SmokeFailure(message:"Missing oriented screenshot") }
+        nativeSize = CGSize(width:cg.width,height:cg.height)
+        let width = Int(size.width.rounded())
+        let height = Int(size.height.rounded())
+        self.width = width
+        self.height = height
+        guard width > 0, height > 0 else { throw SmokeFailure(message: "Empty app frame") }
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = rgba.withUnsafeMutableBytes { data -> Bool in
+            guard let context = CGContext(data: data.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { throw SmokeFailure(message: "Cannot decode screenshot") }
+        bytes = rgba
+    }
+
+    func luminance(_ x: Int, _ y: Int) -> Int {
+        let i = (y * width + x) * 4
+        return (Int(bytes[i])*3 + Int(bytes[i+1])*6 + Int(bytes[i+2])) / 10
+    }
+
+    func region(_ rect: CGRect) -> [(Int, Int)] {
+        let x = Int(rect.minX * CGFloat(width))..<Int(rect.maxX * CGFloat(width))
+        let y = Int(rect.minY * CGFloat(height))..<Int(rect.maxY * CGFloat(height))
+        return y.flatMap { row in x.map { ($0,row) } }
+    }
+
+    func spread(_ rect: CGRect) -> Int {
+        let values = region(rect).map { luminance($0.0,$0.1) }
+        return (values.max() ?? 0) - (values.min() ?? 0)
+    }
+
+    func darkened(from before: Frame, in rect: CGRect) -> Int {
+        guard width == before.width, height == before.height else { return 0 }
+        return region(rect).filter { x,y in
+            let delta = before.luminance(x,y) - luminance(x,y)
+            return delta > 35
+        }.count
+    }
+
+    func inkWidth(in rect: CGRect) -> Int {
+        let xs = region(rect).filter { luminance($0.0,$0.1) < 100 }.map { $0.0 }
+        guard let left = xs.min(), let right = xs.max() else { return 0 }
+        return right-left+1
+    }
+
+    func headerInk() -> (left: CGRect, right: CGRect)? {
+        let rows = min(56, height)
+        let samples = stride(from: 0, to: width, by: 4).flatMap { x in
+            stride(from: 0, to: rows, by: 4).map { luminance(x,$0) }
+        }.sorted()
+        let background = samples[samples.count/2]
+        guard background > 120 else { return nil }
+        func ink(_ range: Range<Int>) -> CGRect? {
+            var x0 = width, x1 = -1, y0 = height, y1 = -1
+            for y in 0..<rows {
+                for x in range where luminance(x,y) < min(background-45,100) {
+                    x0 = min(x0,x); x1 = max(x1,x); y0 = min(y0,y); y1 = max(y1,y)
+                }
+            }
+            guard x1 - x0 >= 8, y1 - y0 >= 8 else { return nil }
+            return CGRect(x:x0,y:y0,width:x1-x0+1,height:y1-y0+1)
+        }
+        guard let left = ink(0..<width/4), let right = ink((width*3/4)..<width) else { return nil }
+        guard left.minX >= 2, right.maxX <= CGFloat(width-2),
+              left.minX < CGFloat(width)*0.15, right.maxX > CGFloat(width)*0.85,
+              min(left.minY,right.minY) >= 1 else { return nil }
+        return (left,right)
+    }
+
+    var rendered: Bool {
+        abs(nativeSize.width / nativeSize.height - CGFloat(width)/CGFloat(height)) < 0.01
+            && headerInk() != nil && spread(CGRect(x:0.08,y:0.10,width:0.84,height:0.84)) > 15
+            && luminance(width/2,height/2) > 160
+    }
+}
+
+final class SmokeTests: XCTestCase {
+    @MainActor func testCanvas() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier:"art.capycanvas.ctkbringup")
+        let fixture = XCUIApplication(bundleIdentifier:"art.capycanvas.ctkbringup.smoke-fixture")
+        let replayURL = try XCTUnwrap(Bundle(for:Self.self).url(forResource:"replay",withExtension:"json"))
+        let replay = try JSONDecoder().decode([String:[[[Double]]]].self,from:Data(contentsOf:replayURL))
+        XCTAssertNotEqual(app.state,.notRunning)
+        XCUIDevice.shared.orientation = .portrait
+        if app.state != .runningForeground { app.activate() }
+
+        func attach(_ image: UIImage, _ name: String) {
+            let a = XCTAttachment(image:image)
+            a.name = name; a.lifetime = .keepAlways; add(a)
+        }
+        func frame() throws -> Frame {
+            try Frame(XCUIScreen.main.screenshot(),size:app.frame.size,orientation:XCUIDevice.shared.orientation)
+        }
+        func awaitFrame(_ name: String, _ condition: (Frame)->Bool) throws -> Frame {
+            let deadline = Date().addingTimeInterval(30)
+            repeat {
+                let f = try frame()
+                if condition(f) { attach(f.image,name); return f }
+                if Date() >= deadline {
+                    attach(f.image,"failed-"+name)
+                    XCTFail("Expected rendered frame: "+name)
+                    throw SmokeFailure(message:name)
+                }
+                Thread.sleep(forTimeInterval:0.25)
+            } while true
+        }
+        func touches(_ name: String, offsetY: Double = 0) throws {
+            XCTAssertEqual(app.state,.runningForeground)
+            var contacts = try XCTUnwrap(replay[name])
+            XCTAssertTrue((1...2).contains(contacts.count))
+            for i in contacts.indices {
+                XCTAssertGreaterThanOrEqual(contacts[i].count,2)
+                var previous = -1.0
+                for j in contacts[i].indices {
+                    let p = contacts[i][j]
+                    XCTAssertEqual(p.count,3)
+                    XCTAssertTrue(p[0].isFinite && p[0]>previous)
+                    XCTAssertTrue((0...1).contains(p[1]) && (0...1).contains(p[2]+offsetY))
+                    contacts[i][j][2] += offsetY
+                    previous = p[0]
+                }
+            }
+            let done = expectation(description:name)
+            var eventError: Error?
+            ReplayTouches(app,contacts.map { $0.map { $0.map { NSNumber(value:$0) } } },app.frame) { error in
+                eventError = error
+                done.fulfill()
+            }
+            wait(for:[done],timeout:15)
+            if let error = eventError { throw error }
+        }
+        func header(_ f: Frame, _ name: String, safe: [CGFloat]) throws {
+            let ink = try XCTUnwrap(f.headerInk())
+            print("SMOKE_HEADER \(name) size=\(f.width)x\(f.height) native=\(f.nativeSize) safe=\(safe) left=\(ink.left) right=\(ink.right)")
+            XCTAssertLessThan(ink.left.minX,CGFloat(f.width)*0.15)
+            XCTAssertGreaterThan(ink.right.maxX,CGFloat(f.width)*0.85)
+            XCTAssertGreaterThanOrEqual(ink.left.minX,safe[1]+2)
+            XCTAssertLessThanOrEqual(ink.right.maxX,CGFloat(f.width)-safe[2]-2)
+            XCTAssertGreaterThanOrEqual(min(ink.left.minY,ink.right.minY),safe[0])
+            let image = try XCTUnwrap(f.image.cgImage)
+            let crop = try XCTUnwrap(image.cropping(to:CGRect(x:0,y:0,width:image.width,
+                height:Int(CGFloat(image.height)*56/CGFloat(f.height)))))
+            attach(UIImage(cgImage:crop),name+"-header")
+        }
+        func safeArea(_ orientation: UIDeviceOrientation, matching frame: Frame) throws -> [CGFloat] {
+            XCUIDevice.shared.orientation = orientation
+            let predicate = NSPredicate { _,_ in
+                fixture.frame.size == CGSize(width:frame.width,height:frame.height)
+            }
+            wait(for:[XCTNSPredicateExpectation(predicate:predicate,object:nil)],timeout:10)
+            let label = fixture.staticTexts["safe-area"]
+            XCTAssertTrue(label.waitForExistence(timeout:10))
+            let values = label.label.split(separator:" ").compactMap { Double($0).map { CGFloat($0) } }
+            XCTAssertEqual(values.count,4)
+            return values
+        }
+
+        let start = try awaitFrame("portrait-first") { $0.height > $0.width && $0.rendered }
+        let band = CGRect(x:0.30,y:0.44,width:0.40,height:0.08)
+        try touches("drag")
+        let ink = try awaitFrame("ink") { $0.darkened(from:start,in:band)>50 }
+        print("SMOKE_INK darkened=\(ink.darkened(from:start,in:band))")
+        try touches("pinch")
+        let view = CGRect(x:0.17,y:0.20,width:0.66,height:0.60)
+        let inkWidth = ink.inkWidth(in:view)
+        XCTAssertGreaterThan(inkWidth,50)
+        let zoom = try awaitFrame("pinch") { $0.rendered && $0.inkWidth(in:view) > inkWidth*6/5 }
+        print("SMOKE_PINCH ink width \(inkWidth) -> \(zoom.inkWidth(in:view)) pt")
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for:.runningBackground,timeout:10) || app.state == .runningBackgroundSuspended)
+        app.activate()
+        let resumed = try awaitFrame("foreground") { $0.rendered && $0.width == start.width }
+        try touches("drag",offsetY:0.15)
+        let secondBand = band.offsetBy(dx:0,dy:0.15)
+        let second = try awaitFrame("foreground-ink") { $0.darkened(from:resumed,in:secondBand)>50 }
+        print("SMOKE_RESUMED darkened=\(second.darkened(from:resumed,in:secondBand))")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = try awaitFrame("landscape") { $0.width == start.height && $0.height == start.width && $0.nativeSize.width == start.nativeSize.height && $0.nativeSize.height == start.nativeSize.width && $0.rendered }
+        fixture.launch()
+        let portraitSafe = try safeArea(.portrait,matching:start)
+        let landscapeSafe = try safeArea(.landscapeLeft,matching:landscape)
+        try header(start,"portrait",safe:portraitSafe)
+        try header(landscape,"landscape",safe:landscapeSafe)
+        print("SMOKE PASS")
+    }
+}

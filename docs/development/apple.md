@@ -280,6 +280,8 @@ physical Pencil or touch behavior. Measure motion with
 
 ## Tests
 
+GPU UI smoke: run `apps/layer-apple-gpu/simulator-smoke.sh [--skip-build] OUT_DIR [DEVICE_TYPE [RUNTIME]]` for a fresh iPad simulator and screenshot assertions; run `cargo run --locked --release -p layer-apple-gpu --example native_journey` with private `CAPY_STORAGE_DIR` and `CAPY_JOURNEY_OUT` directories for macOS. On a cold Simulator the first drag can fail with "Expected rendered frame: ink" when the Simulator log shows `System gesture gate timed out`: UIKit dropped that stroke's touches, so treat it as an input-delivery failure, not a rendering one.
+
 [Testing](testing.md) lists which checks a change needs.
 
 | Where | Checks |
