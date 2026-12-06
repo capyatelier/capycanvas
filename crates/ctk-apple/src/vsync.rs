@@ -1,4 +1,4 @@
-use crate::clock::seconds_to_ns;
+use crate::pacing::display_link_target;
 use ctk_runtime::platform::ShellExitNotice;
 use ctk_runtime::state::{CompMsg, CompSender, FrameTarget, PresentedFrame, RuntimeCore};
 use objc2::rc::{Retained, autoreleasepool};
@@ -8,8 +8,6 @@ use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode
 use objc2_foundation::{NSDefaultRunLoopMode, NSRunLoop};
 use objc2_quartz_core::CADisplayLink;
 use std::sync::{Arc, Mutex};
-
-pub(crate) const FALLBACK_PERIOD_NS: u64 = 16_666_667;
 
 pub type FrameListener = Arc<dyn Fn(FrameTarget) + Send + Sync>;
 
@@ -29,7 +27,7 @@ impl DisplayTiming {
     }
 
     pub fn period_ns(&self) -> u64 {
-        self.target().map_or(FALLBACK_PERIOD_NS, |target| target.period_ns)
+        self.target().map_or(crate::pacing::FALLBACK_PERIOD_NS, |target| target.period_ns)
     }
 
     pub fn refresh_hz(&self) -> f64 {
@@ -70,10 +68,7 @@ impl Vsync {
     }
 
     fn tick(&self, link: &CADisplayLink) {
-        let period_ns = seconds_to_ns(link.targetTimestamp() - link.timestamp());
-        let period_ns = if (1_000_000..=100_000_000).contains(&period_ns) { period_ns } else { FALLBACK_PERIOD_NS };
-        let expected_present_ns = seconds_to_ns(link.targetTimestamp());
-        self.frame(FrameTarget { expected_present_ns, deadline_ns: expected_present_ns, period_ns });
+        self.frame(display_link_target(link.timestamp(), link.targetTimestamp()));
     }
 
     pub(crate) fn frame(&self, target: FrameTarget) {

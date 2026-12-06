@@ -1,4 +1,4 @@
-use crate::clock::seconds_to_ns;
+use crate::pacing::seconds_to_ns;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;

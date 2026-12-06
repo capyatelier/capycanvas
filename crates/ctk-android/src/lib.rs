@@ -2,6 +2,7 @@
 
 mod drag;
 mod motion;
+mod pacing;
 
 #[cfg(target_os = "android")]
 mod host;
@@ -13,7 +14,7 @@ mod shell;
 #[cfg(target_os = "android")]
 pub use host::NativeWindow;
 #[cfg(target_os = "android")]
-pub use looper::FrameTimeline;
+pub use pacing::FrameTimeline;
 #[cfg(target_os = "android")]
 pub use shell::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
 

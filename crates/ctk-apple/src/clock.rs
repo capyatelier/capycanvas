@@ -16,9 +16,6 @@ pub fn thread_cpu_ms() -> f64 {
     clock_ns(libc::CLOCK_THREAD_CPUTIME_ID) as f64 / 1_000_000.0
 }
 
-pub(crate) fn seconds_to_ns(seconds: f64) -> u64 {
-    (seconds.max(0.0) * 1_000_000_000.0).round() as u64
-}
 
 pub(crate) struct AppleClock;
 

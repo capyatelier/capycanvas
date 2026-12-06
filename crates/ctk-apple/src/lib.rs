@@ -13,6 +13,8 @@ mod native;
 mod fingers;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 mod pencil;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod pacing;
 #[cfg(target_vendor = "apple")]
 mod presented;
 #[cfg(target_vendor = "apple")]

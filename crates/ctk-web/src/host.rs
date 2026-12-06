@@ -1,6 +1,6 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
-    AsyncJob, ExitNotice, FrameKind, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin,
+    AsyncJob, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin,
     WorkerLane,
 };
 use std::cell::{Cell, RefCell};
@@ -21,8 +21,7 @@ struct Driver {
     requests: RefCell<FrameRequests>,
     frame_handle: Cell<Option<i32>>,
     timer: Cell<Option<i32>>,
-    last_frame_ns: Cell<u64>,
-    period_ns: Cell<u64>,
+    period: RefCell<FramePeriod>,
     port: Option<web_sys::MessagePort>,
     _on_message: Closure<dyn FnMut()>,
     on_frame: Closure<dyn FnMut(f64)>,
@@ -45,8 +44,7 @@ impl Driver {
             requests: RefCell::default(),
             frame_handle: Cell::new(None),
             timer: Cell::new(None),
-            last_frame_ns: Cell::new(0),
-            period_ns: Cell::new(DEFAULT_PERIOD_NS),
+            period: RefCell::new(FramePeriod::new(DEFAULT_PERIOD_NS)),
             port,
             _on_message: on_message,
             on_frame: Closure::new(|time_ms: f64| frame(crate::clock::event_ns(time_ms))),
@@ -173,7 +171,7 @@ pub(crate) fn set_visible(visible: bool) {
 }
 
 pub(crate) fn period_ns() -> u64 {
-    DRIVER.with(|driver| driver.period_ns.get())
+    DRIVER.with(|driver| driver.period.borrow().period_ns())
 }
 
 pub fn wake() {
@@ -216,7 +214,7 @@ fn cancel_frame(driver: &Driver, kind: FrameKind) {
 }
 
 fn driver_frame_reset() {
-    DRIVER.with(|driver| driver.last_frame_ns.set(0));
+    DRIVER.with(|driver| driver.period.borrow_mut().restart());
 }
 
 fn deliver() {
@@ -234,12 +232,7 @@ fn frame(time_ns: u64) {
     let period_ns = DRIVER.with(|driver| {
         driver.requests.borrow_mut().settle();
         driver.frame_handle.set(None);
-        let last = driver.last_frame_ns.replace(time_ns);
-        let delta = time_ns.saturating_sub(last);
-        if last != 0 && (4_000_000..=50_000_000).contains(&delta) {
-            driver.period_ns.set((driver.period_ns.get() * 7 + delta) / 8);
-        }
-        driver.period_ns.get()
+        driver.period.borrow_mut().observe(time_ns)
     });
     let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
     before_turn();

@@ -1,4 +1,4 @@
-use crate::clock::seconds_to_ns;
+use crate::pacing::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::vsync::{Vsync, VsyncTarget};

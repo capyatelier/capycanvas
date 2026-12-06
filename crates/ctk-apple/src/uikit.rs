@@ -1,9 +1,11 @@
-use crate::clock::{seconds_to_ns, uptime_ns};
+use crate::clock::uptime_ns;
+use crate::pacing::seconds_to_ns;
 use crate::native::{NativeWindow, OpenedWindow};
 use crate::fingers::FingerInput;
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
-use crate::vsync::{FALLBACK_PERIOD_NS, Vsync, VsyncTarget};
+use crate::pacing::FALLBACK_PERIOD_NS;
+use crate::vsync::{Vsync, VsyncTarget};
 use content_input::PenPhase;
 use ctk::{EdgeInsets, PointerPhase, WindowCapabilities, WindowInsets};
 use ctk_runtime::router::RouterInput;

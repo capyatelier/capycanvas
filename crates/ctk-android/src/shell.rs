@@ -1,5 +1,6 @@
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
-use crate::looper::{FrameClock, FrameRequests, FrameTimeline, Looper};
+use crate::looper::{FrameClock, FrameRequests, Looper};
+use crate::pacing::FrameTimeline;
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use content_input::PenPhase;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};

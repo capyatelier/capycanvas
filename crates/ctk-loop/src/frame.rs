@@ -105,6 +105,34 @@ impl FrameRequests {
     }
 }
 
+pub struct FramePeriod {
+    last_ns: u64,
+    period_ns: u64,
+}
+
+impl FramePeriod {
+    pub const fn new(period_ns: u64) -> Self {
+        Self { last_ns: 0, period_ns }
+    }
+
+    pub fn observe(&mut self, time_ns: u64) -> u64 {
+        let last = std::mem::replace(&mut self.last_ns, time_ns);
+        let delta = time_ns.saturating_sub(last);
+        if last != 0 && (4_000_000..=50_000_000).contains(&delta) {
+            self.period_ns = (self.period_ns * 7 + delta) / 8;
+        }
+        self.period_ns
+    }
+
+    pub fn period_ns(&self) -> u64 {
+        self.period_ns
+    }
+
+    pub fn restart(&mut self) {
+        self.last_ns = 0;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Step {
     Handle,
@@ -555,6 +583,19 @@ mod tests {
             TEARDOWN.with(FrameScheduler::deliver);
             assert_eq!(*order.lock().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn test_4_web_frame_period_follows_animation_frame_gaps_ignores_stalls_and_restarts_after_hiding() {
+        let mut period = FramePeriod::new(16_666_667);
+        assert_eq!(period.observe(1_000_000_000), 16_666_667);
+        assert_eq!(period.observe(1_008_333_333), 15_625_000);
+        assert_eq!(period.observe(1_208_333_333), 15_625_000);
+        assert_eq!(period.observe(1_210_333_333), 15_625_000);
+        period.restart();
+        assert_eq!(period.observe(1_500_000_000), 15_625_000);
+        assert_eq!(period.observe(1_508_333_333), 14_713_541);
+        assert_eq!(period.period_ns(), 14_713_541);
     }
 
     #[test]
