@@ -5,12 +5,12 @@ use layer_ui::{
     ContactPhase, CurveEditorAction, CurveEditorTarget, PressureCalibrationAction, PressureCalibrationView, TiltCalibrationAction, TiltCalibrationView,
     UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_contact, curve_key, curve_remove};
-use layer_ui_kit::components::form::{Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, OptionFace, FormRow, FormTarget};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, mount_floating_panel}};
+use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_form_actions};
+use layer_ui_kit::components::form::{Caption, CellSpacing, Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, OptionFace, FormTarget};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, PanelFooter, mount_floating_panel}};
 use layer_ui_kit::CapyButton;
 
-use crate::dialogs::DialogItem;
+use crate::dialogs::{DialogItem, cell};
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState, MeasuredSurface};
 use crate::overlays::OverlayPart;
@@ -21,7 +21,7 @@ use crate::property_nodes::PropertyTarget;
 const AXES: [&str; 3] = ["layer-flip-horizontal-symbolic", "layer-flip-vertical-symbolic", "layer-swap-orientation-symbolic"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Axes, Cancel, Apply }
+pub enum CalibrationItem { Grip, Close, Curve, Sensitivity, Spacer, Axes, Reset, Cancel, Apply }
 
 #[derive(Default)]
 pub(crate) struct CalibrationHost {
@@ -81,19 +81,20 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
     let tilt = calibration.tilt();
     let sensitivity = [(&panel.firmer, "layer-minus-symbolic", panel.firmer_enabled), (&panel.lighter, "layer-plus-symbolic", panel.lighter_enabled)]
         .map(|(label, icon, enabled)| FormAction { label, icon, text: tilt.is_none(), enabled }).into();
-    let mut blocks = vec![
-        FormBlock::Curve { id: item(CalibrationItem::Curve), curve: CurveEditor { view: &panel.editor, white: None, disabled: false,
-            directions: tilt.map(|tilt| CurveDirections { input: tilt.input_direction, adjusted: tilt.adjusted_direction }) },
-            square: tilt.is_some(), readouts: None, reset: &panel.reset },
-        FormBlock::Row(FormRow { id: item(CalibrationItem::Sensitivity), label: tilt.map_or("", |tilt| &tilt.sensitivity), description: "",
-            control: FormControl::Actions(sensitivity), enabled: true }),
-    ];
+    let (caption, grow) = if tilt.is_some() { (Caption::Before, 0.0) } else { (Caption::Hidden, 1.0) };
+    let mut controls = vec![cell(item(CalibrationItem::Sensitivity), tilt.map_or("", |tilt| &tilt.sensitivity), FormControl::Actions(sensitivity), caption, grow)];
     if let Some(tilt) = tilt {
         let axes = [(&tilt.reverse_horizontal, tilt.axes.reverse_horizontal), (&tilt.reverse_vertical, tilt.axes.reverse_vertical), (&tilt.swap_axes, tilt.axes.swap)]
             .into_iter().zip(AXES).map(|((label, selected), icon)| FormOption { label, face: OptionFace::Icon(icon), selected }).collect();
-        blocks.push(FormBlock::Row(FormRow { id: item(CalibrationItem::Axes), label: &tilt.direction, description: "",
-            control: FormControl::Options(axes), enabled: true }));
+        controls.push(cell(item(CalibrationItem::Spacer), "", FormControl::Value(""), Caption::Hidden, 1.0));
+        controls.push(cell(item(CalibrationItem::Axes), &tilt.direction, FormControl::Options(axes), Caption::Before, 0.0));
     }
+    let blocks = vec![
+        FormBlock::Curve { id: item(CalibrationItem::Curve), curve: CurveEditor { view: &panel.editor, white: None, disabled: false,
+            directions: tilt.map(|tilt| CurveDirections { input: tilt.input_direction, adjusted: tilt.adjusted_direction }) },
+            square: tilt.is_some(), readouts: None, reset: &panel.reset },
+        FormBlock::Inline { cells: controls, spacing: CellSpacing::Group },
+    ];
     Form { blocks }
 }
 
@@ -114,8 +115,9 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         side: None, form: form(calibration), scroll: state.calibration.form.scroll(), pool: &state.allocator,
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None,
         shows_scrollbar: frame.scrollbars.is_some(),
-        footer: vec![button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
-            button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))],
+        footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
+            button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
+            button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
     };
     let natural = floating.natural_height(out, &frame.theme);
     if !panel.placed {
@@ -144,7 +146,7 @@ fn activate(calibration: Calibration<'_>, part: FormPart<DialogItem>) -> Option<
     Some(match (calibration_item, part.target) {
         (C::Close | C::Cancel, _) => calibration.action(PressureCalibrationAction::Cancel),
         (C::Apply, _) => calibration.action(PressureCalibrationAction::Apply),
-        (C::Curve, FormTarget::Activate) => UiAction::CurveEditor { target: calibration.target(), action: CurveEditorAction::Reset },
+        (C::Curve | C::Reset, FormTarget::Activate) => UiAction::CurveEditor { target: calibration.target(), action: CurveEditorAction::Reset },
         (C::Sensitivity, FormTarget::Option(index)) => calibration.action(PressureCalibrationAction::Sensitivity { lighter: index == 1 }),
         (C::Axes, FormTarget::Option(index)) => {
             let axes = calibration.tilt()?.axes;
@@ -171,21 +173,12 @@ fn contact_phase(phase: PointerPhase) -> ContactPhase {
 fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
     let snap = ctx.state().snapshot.clone();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return update.flat_map(|_| Update::consumed()) };
-    let editor = &calibration.panel().editor;
-    let curve = |action| AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action });
     update.flat_map(|event| match event {
-        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), point, rect, secondary, double, .. } if secondary || double => {
-            let points = double.then_some(ctx.state().calibration.points);
-            Update::intent(curve(curve_remove(rect, editor.controls.inset, editor.controls.epoch, point, points)))
-        }
-        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), phase, point, rect, .. } => {
-            if phase == PointerPhase::Down { ctx.state_mut().calibration.points = editor.points.len(); }
-            Update::intent(curve(curve_contact(rect, editor.controls.inset, editor.controls.epoch, contact_phase(phase), point)))
-        }
-        FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), key } => match curve_key(editor.controls.epoch, &key) {
-            Some(actions) => Update::intents(actions.map(curve)),
-            None => Update::consumed(),
-        },
+        FormEvent::Contact { item: DialogItem::Calibration(CalibrationItem::Curve), .. } | FormEvent::Key { item: DialogItem::Calibration(CalibrationItem::Curve), .. } =>
+            curve_form_actions(&calibration.panel().editor, &event, &mut ctx.state_mut().calibration.points).into_iter().fold(Update::consumed(), |mut update, action| {
+                update.push_intent(AppIntent::from(UiAction::CurveEditor { target: calibration.target(), action }));
+                update
+            }),
         FormEvent::Escape(_) => Update::intent(AppIntent::from(calibration.action(PressureCalibrationAction::Cancel))),
         FormEvent::Press(node) => click(ctx, node).unwrap_or_else(Update::consumed),
         _ => Update::consumed(),

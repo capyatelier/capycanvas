@@ -48,6 +48,7 @@ pub enum FormControl<'a, I> {
     Options(Vec<FormOption<'a>>),
     Menu(&'a str),
     Action(&'a str),
+    Button { label: &'a str, destructive: bool },
     Actions(Vec<FormAction<'a>>),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
@@ -175,6 +176,8 @@ pub enum FormBlock<'a, I> {
     Note(&'a str),
     Error(&'a str),
     Row(FormRow<'a, I>),
+    Flat(FormRow<'a, I>),
+    Break,
     Setting(FormSetting<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
@@ -196,11 +199,11 @@ impl<I: Hash> FormBlock<'_, I> {
         let kind = std::mem::discriminant(self);
         match self {
             Self::Heading(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
-            Self::Row(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
+            Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
-            Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } => hash_key((kind, index)),
+            Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Break => hash_key((kind, index)),
         }
     }
 }
@@ -299,6 +302,7 @@ impl Metrics {
         }).collect()
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
+    fn flat(&self) -> Self { Self { boxed: false, ..*self } }
     fn stacked<I>(&self, control: &FormControl<'_, I>) -> bool { !self.boxed && !self.panel && matches!(control, FormControl::Slider { .. }) }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
     fn check(&self) -> (CapyCheckbox, f32) {
@@ -404,7 +408,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) | FormControl::Link(value) => text(value),
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
-            FormControl::Slider { .. } => f32::MAX,
+            FormControl::Slider { .. } | FormControl::Button { .. } => f32::MAX,
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::MenuBelow(_) => theme.metrics.icon.md,
             FormControl::Check(_) => m.check().1,
@@ -466,7 +470,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let after_heading = matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Heading(_)));
             y += match block {
                 _ if index == 0 || after_heading => 0.0,
+                FormBlock::Break => 0.0,
                 _ if !m.boxed => m.group_gap,
+                FormBlock::Flat(_) => m.f.sheet_gap,
                 FormBlock::Note(_) | FormBlock::Error(_) => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
                 _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
@@ -511,6 +517,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Note(text) | FormBlock::Error(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
                 FormBlock::Note(text) | FormBlock::Error(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, width),
+                FormBlock::Flat(row) => self.row_height(ctx, theme, &m.flat(), row, width),
+                FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, width - m.trailing(setting)),
                 FormBlock::Chips { entries, .. } => m.chips(ctx, theme, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
                 FormBlock::Curve { curve, square, readouts, .. } => curve.height(width, *square) + m.gap + m.control + m.gap
@@ -645,7 +653,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             let row = rows.as_ref().map(|rows| rows.row(index, area).reveal(ctx));
             match block {
-                FormBlock::Heading("") => {}
+                FormBlock::Heading("") | FormBlock::Break => {}
+                FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding),
                 FormBlock::Heading(text) => {
                     let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else if !m.boxed { area.y }
                         else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
@@ -1064,6 +1073,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let size = control.width;
                 ctx.declare(Rect::new(control.x, area.y + ((area.height - size) * 0.5).round(), size, size))
                     .icon(theme.metrics.icons.submenu_arrow, text_ink, Some(control.width)).finish();
+            }
+            FormControl::Button { label, destructive } => {
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button,
+                    |r| labeled_node(Role::Button, "", *label, Some(r)));
+                let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                let ink = if !row.enabled { m.off } else if *destructive { theme.palette.error } else { m.fg };
+                let line = Rect::new(area.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), area.width, m.label.line_height);
+                ctx.declare(line).text(*label, m.label, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
             }
             FormControl::Action(label) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
@@ -1903,14 +1921,26 @@ mod tests {
             row(10, "Accent color", FormControl::Value("")),
             FormBlock::Swatches { id: 10, chips: (0..11).map(|i| chip(i == 0)).collect(), add: None, layout: SwatchLayout::Below, editor: None },
         ] };
+        let groups = Form { blocks: vec![
+            row(11, "Format", FormControl::Switch(true)),
+            row(12, "Flatten", FormControl::Switch(false)),
+            FormBlock::Flat(inline(13, "Quality", FormControl::Value("90"))),
+            FormBlock::Break,
+            row(14, "Clip HDR", FormControl::Switch(false)),
+            FormBlock::Row(inline(15, "", FormControl::Button { label: "Remove", destructive: true })),
+        ] };
         comps.push(Probe(vec![(form, FormStyle::Preferences, 567.0), (export, FormStyle::Sheet, 444.0), (compact, FormStyle::Compact, 252.0),
-            (swatches, FormStyle::Preferences, 567.0)], Vec::new()));
+            (swatches, FormStyle::Preferences, 567.0), (groups, FormStyle::Preferences, 567.0)], Vec::new()));
         comps.build_scene(&theme, [800.0, 600.0], 1.0, &mut assembly.splice_target());
-        let [layout, sheet, compact, chips] = comps.get(&0).map(|probe| probe.1.clone()).and_then(|layouts| layouts.try_into().ok()).expect("probe built");
+        let [layout, sheet, compact, chips, groups] = comps.get(&0).map(|probe| probe.1.clone()).and_then(|layouts| layouts.try_into().ok()).expect("probe built");
         assert_eq!((chips.slots[1].suffix, chips.slots[1].area), (true, Rect::new(567.0 - 14.0 - 142.0, 0.0, 142.0, 59.0)), "colour swatch rows are GTK's 59 px");
         assert_eq!(chips.slots[0].area.height, 59.0);
         assert_eq!((chips.slots[3].suffix, chips.slots[3].area.y, chips.slots[3].area.height), (false, 114.0, 40.0));
         assert_eq!(chips.cards, [Rect::new(0.0, 0.0, 567.0, 154.0)]);
+        assert_eq!(groups.cards.len(), 2, "a break starts a new card: {:?}", groups.cards);
+        assert_eq!((groups.slots[2].card, groups.slots[2].area.y), (None, groups.cards[0].max_y() + 12.0), "a flat row sits below its card");
+        assert_eq!(groups.cards[1].y, groups.slots[2].area.max_y() + 24.0);
+        assert_eq!([groups.slots[4].card, groups.slots[5].card], [Some(1); 2], "a button row joins the rows around it");
         assert!(compact.cards.is_empty());
         assert_eq!(compact.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect::<Vec<_>>()[..2], [[0.0, 26.0], [38.0, 34.0]]);
         let alert = theme.dialog_style(crate::CapyDialog::Alert, ctk::SurfaceTone::Opaque, Interaction::NONE);

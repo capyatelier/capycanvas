@@ -34,7 +34,7 @@ pub enum DialogItem {
     Relative, Anchor, Constrain, Resample, Radius,
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
-    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
+    ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetStatus, ExportPresetOperation(u8), ExportPresetName,
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, WorkspaceActions, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
@@ -1001,6 +1001,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
     let shown = |shown: bool, block: FormBlock<'a, DialogItem>| shown.then_some(block);
     let note = |text: Option<&'a str>| text.filter(|text| !text.is_empty()).map(FormBlock::Note);
     let described = |id, label: &'a str, description: &'a str, control| FormBlock::Row(FormRow { id, label, description, control, enabled: true });
+    let flat = |id, label: &'a str, control| FormBlock::Flat(FormRow { id, label, description: "", control, enabled: true });
     let (title, blocks): (&str, Vec<Option<FormBlock<'a, DialogItem>>>) = match view.page {
         ExportDialogPage::Root => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
@@ -1010,18 +1011,19 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
                 shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::MenuBelow(chosen(&view.formats, &view.fields.format)))),
                 shown(view.show_flatten, row(D::ExportFlatten, &copy.flatten, FormControl::Switch(view.flatten))),
-                shown(view.show_quality, row(D::ExportQuality, &copy.quality, number(D::ExportQuality))),
                 shown(view.show_metadata, row(D::ExportMetadata, &view.metadata.label,
                     FormControl::MenuBelow(view.metadata.choices.iter().find(|choice| choice.value == view.fields.metadata.keep).map_or("", |choice| &choice.label)))),
                 shown(view.show_location, row(D::ExportRemoveLocation, &view.metadata.remove_location, FormControl::Switch(view.fields.metadata.remove_location))),
+                shown(view.show_quality, flat(D::ExportQuality, &copy.quality, number(D::ExportQuality))),
                 note(view.metadata.note.as_deref().filter(|_| view.show_metadata_note)),
                 Some(FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
                     textures: view.preview_ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))), aspect: width as f32 / height.max(1) as f32 }),
-                shown(view.show_rendition, row(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition))),
+                shown(view.show_rendition, cells(vec![cell(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition), Caption::Hidden, 1.0)])),
                 note(view.compression_note.then_some(&*copy.compression_note)),
                 Some(described(D::ExportPage(0), &copy.size, &view.size_subtitle, FormControl::Next)),
                 shown(view.show_color, described(D::ExportPage(1), &view.color_title, &view.color_subtitle, FormControl::Next)),
                 Some(described(D::ExportPage(2), &copy.preset, preset, FormControl::Next)),
+                shown(view.show_clip, FormBlock::Break),
                 shown(view.show_clip, described(D::ExportClip, &copy.clip_hdr, &copy.clip_help, FormControl::Switch(view.clip))),
                 view.error.as_deref().filter(|error| !error.is_empty()).map(FormBlock::Error),
             ])
@@ -1030,11 +1032,11 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let fit: &str = if view.show_size { &copy.fit_bounds } else { &copy.original_size };
             (&copy.image_size, vec![
                 Some(row(D::ExportFit, &copy.size, FormControl::MenuBelow(fit))),
-                shown(view.show_size, row(D::ExportWidth, &copy.maximum_width, number(D::ExportWidth))),
-                shown(view.show_size, row(D::ExportHeight, &copy.maximum_height, number(D::ExportHeight))),
                 shown(view.show_size, row(D::ExportEnlarge, &copy.enlarge, FormControl::Switch(view.enlarge))),
                 Some(row(D::ExportResolution, &copy.resolution, FormControl::MenuBelow(chosen(&view.resolutions, &view.fields.resolution)))),
-                shown(view.show_ppi, row(D::ExportPpi, &copy.ppi, number(D::ExportPpi))),
+                shown(view.show_size, flat(D::ExportWidth, &copy.maximum_width, number(D::ExportWidth))),
+                shown(view.show_size, flat(D::ExportHeight, &copy.maximum_height, number(D::ExportHeight))),
+                shown(view.show_ppi, flat(D::ExportPpi, &copy.ppi, number(D::ExportPpi))),
                 note(Some(&view.size_summary)),
             ])
         }
@@ -1056,8 +1058,10 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
             let shown_operations = [view.preset_save, view.preset_update, view.preset_remove, view.preset_reset];
             let operations = view.preset_labels.iter().zip(shown_operations).enumerate().filter(|(_, (_, shown))| *shown)
                 .map(|(index, (label, _))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
-                    control: FormControl::Action(label), enabled: !view.preset_busy })));
-            (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::MenuBelow(preset))), note(view.preset_status.as_deref())]
+                    control: FormControl::Button { label, destructive: PRESET_OPERATIONS[index] == ExportDialogPresetOperation::Remove }, enabled: !view.preset_busy })));
+            let status = view.preset_status.as_deref().map(|status| FormBlock::Row(FormRow { id: D::ExportPresetStatus, label: status, description: "",
+                control: FormControl::Value(""), enabled: true }));
+            (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::MenuBelow(preset))), Some(FormBlock::Break), status]
                 .into_iter().chain(operations).collect())
         }
     };

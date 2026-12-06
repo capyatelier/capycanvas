@@ -13699,3 +13699,110 @@ fn uc5_every_icon_the_workspace_and_preferences_paint_is_in_the_bundle() {
     }
     assert!(missing.is_empty(), "painted icons missing from the bundle: {missing:?}");
 }
+
+#[test]
+fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, CurveEditorAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
+    session.dispatch(measure).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    let view = session.state().brush_settings.clone().unwrap();
+    let pen = view.sections.iter().position(|group| group.section == BrushSettingsSection::Pen).expect("a Pen section");
+    click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen)), &mut snap, 2_000_000);
+    let input = session.state().brush_settings.as_ref().unwrap().pen.active.first().expect("an active pen input").clone();
+    let pen_curve = |session: &UiSession<DummyRenderer>| session.state().brush_settings.as_ref().unwrap().pen.active.iter()
+        .find(|active| active.input == input.input).unwrap().curve.points.clone();
+    let at = node_center(&mut host, node(B::Curve(input.input), T::Surface));
+    let to = [at[0] + 12.0, at[1] - 30.0];
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 3_000_000).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, to, viewport, 3_100_000).into_ui_actions());
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, to, viewport, 3_200_000).into_ui_actions());
+    assert!(actions.iter().any(|a| matches!(a, UiAction::CurveEditor { target, action: CurveEditorAction::Contact { .. } } if *target == input.curve_target)),
+        "the pen curve takes the drag: {actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
+    assert_ne!(pen_curve(&session), input.curve.points, "the drag edits the pen curve");
+    click_dialog(&mut host, &mut session, node(B::Curve(input.input), T::Activate), &mut snap, 5_000_000);
+    assert_eq!(pen_curve(&session), input.curve.points, "the curve resets");
+}
+
+#[test]
+fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and_direction_on_one_row() {
+    use crate::calibration::CalibrationItem as C;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{CurveEditorAction, CurveEditorTarget};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item| dialog_node(DialogItem::Calibration(item), T::Activate);
+    let bounds = |host: &WorkspaceHost, id| host.build_accessibility_tree().nodes.iter().find(|(n, _)| *n == id).and_then(|(_, n)| n.bounds())
+        .unwrap_or_else(|| panic!("{id:?} is mounted"));
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    open_calibration(&mut host, &mut session, &mut snap, CommandId::PenTilt, 1_000_000);
+    let [reset, cancel, apply] = [C::Reset, C::Cancel, C::Apply].map(|item| bounds(&host, node(item)));
+    let panel = snap.tilt_calibration.as_ref().as_ref().unwrap().panel.bounds;
+    assert!(reset.x0 < f64::from(panel.x + panel.width * 0.25) && reset.x1 < cancel.x0 && cancel.x1 < apply.x0 && (reset.y0 - apply.y0).abs() < 1.0,
+        "Reset leads the footer and Cancel, Apply trail it: {reset:?} {cancel:?} {apply:?}");
+    let reset_actions = click_actions(&mut host, node(C::Reset), 2_000_000);
+    assert_eq!(reset_actions, [UiAction::CurveEditor { target: CurveEditorTarget::Tilt, action: CurveEditorAction::Reset }]);
+    let [sensitivity, axes] = [C::Sensitivity, C::Axes].map(|item| bounds(&host, dialog_node(DialogItem::Calibration(item), T::Option(0))));
+    assert!((sensitivity.y0 - axes.y0).abs() < 1.0 && sensitivity.x1 < axes.x0 && axes.x1 > f64::from(panel.x + panel.width * 0.75),
+        "sensitivity and direction share one row with direction at its end: {sensitivity:?} {axes:?}");
+}
+
+#[test]
+fn grp1_export_puts_spin_rows_below_their_cards_and_presets_as_button_rows() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportFormat, ExportPresets};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let source = session.capture_project_export(id).unwrap();
+    let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Jpeg, ExportFormat::Png], profile_import: false };
+    session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+    session.dispatch(UiAction::ExportDialog { id, action: ExportDialogAction::Edit { action: layer_ui::ExportDraftAction::Format(ExportFormat::Jpeg) } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    let hit = |host: &WorkspaceHost, item, target| {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
+            (*part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target })).then_some(*rect)).flatten())
+    };
+    let top = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, t: u64, parts: &[(D, T)]| {
+        *snap = snap_from(session, Some(snap), t);
+        host.update_snapshot(snap.clone(), t);
+        for step in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t + step * 20_000_000); }
+        parts.iter().map(|(item, target)| hit(host, *item, *target).unwrap_or_else(|| panic!("{item:?}"))).collect::<Vec<_>>()
+    };
+    let shown = |session: &UiSession<DummyRenderer>| { let view = &session.export_dialog().unwrap().view; [view.show_quality, view.preset_save] };
+    assert!(shown(&session)[0], "JPEG shows the quality row");
+    let root = top(&mut host, &mut session, &mut snap, 1_000_000, &[(D::ExportFormat, T::Row), (D::ExportQuality, T::Field)]);
+    assert!(root[1].y > root[0].y && hit(&host, D::ExportQuality, T::Row).is_none(), "quality is GTK's spin control below the delivery card: {root:?}");
+    for action in [ExportDialogAction::Navigate { page: ExportDialogPage::Size },
+        ExportDialogAction::Edit { action: layer_ui::ExportDraftAction::Resolution(layer_ui::ExportResolution::Ppi(144)) }] {
+        session.dispatch(UiAction::ExportDialog { id, action }).unwrap();
+    }
+    let size = top(&mut host, &mut session, &mut snap, 2_000_000, &[(D::ExportResolution, T::Row), (D::ExportPpi, T::Field)]);
+    assert!(size[1].y > size[0].y && hit(&host, D::ExportPpi, T::Row).is_none(), "PPI is a spin control below the size card: {size:?}");
+    session.dispatch(UiAction::ExportDialog { id, action: ExportDialogAction::Navigate { page: ExportDialogPage::Presets } }).unwrap();
+    assert!(shown(&session)[1]);
+    let [button, row]: [_; 2] = top(&mut host, &mut session, &mut snap, 3_000_000, &[(D::ExportPresetOperation(0), T::Activate), (D::ExportPreset, T::Row)])
+        .try_into().unwrap();
+    assert!((button.width - row.width).abs() < 1.0, "preset operations are full-width button rows: {button:?} {row:?}");
+}

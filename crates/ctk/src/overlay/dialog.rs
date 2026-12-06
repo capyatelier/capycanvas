@@ -299,6 +299,7 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
 
 pub struct DialogFooter<'a, B, O> {
     pub responses: &'a [DialogResponse<'a, B>],
+    pub lead: usize,
     pub gap: f32,
     pub dialog: NodeId,
     pub owner: O,
@@ -316,11 +317,15 @@ impl<B: Copy, O: Copy + Eq + Hash> DialogFooter<'_, B, O> {
 
     pub fn paint<Th: ButtonCatalog<Class = B>>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect) {
         let height = style.response_height.min(rect.height);
+        let widths: Vec<f32> = self.responses.iter().map(|response| Self::response_width(ctx, theme, response)).collect();
+        let lead = self.lead.min(widths.len());
+        let mut xs = vec![rect.x; widths.len()];
+        for index in 1..lead { xs[index] = xs[index - 1] + widths[index - 1] + self.gap; }
         let mut right = rect.max_x();
-        for response in self.responses.iter().rev() {
-            let width = Self::response_width(ctx, theme, response);
-            let button = Rect::new(right - width, rect.y + (rect.height - height) * 0.5, width, height);
-            right = button.x - self.gap;
+        for index in (lead..widths.len()).rev() { xs[index] = right - widths[index]; right = xs[index] - self.gap; }
+        for index in (0..lead).chain((lead..widths.len()).rev()) {
+            let response = &self.responses[index];
+            let button = Rect::new(xs[index], rect.y + (rect.height - height) * 0.5, widths[index], height);
             let state = MountedButton { hit: response.hit, node: response.node, enabled: response.enabled }
                 .bind(ctx, self.owner, button, ButtonParent::Node(self.dialog), || action_button(response.label, button));
             Button::new(response.class, button).label(response.label).state(state.with(Interaction::DISABLED, !response.enabled)).paint(ctx, theme);

@@ -336,7 +336,12 @@ pub struct FloatingPanel<'a, I, K> {
     pub pad: Option<FloatingPad>,
     pub motion: DialogMotion,
     pub page: DialogPage,
-    pub footer: Vec<PageButton<'a, I>>,
+    pub footer: PanelFooter<'a, I>,
+}
+
+pub struct PanelFooter<'a, I> {
+    pub buttons: Vec<PageButton<'a, I>>,
+    pub lead: usize,
 }
 
 pub struct FloatingPad {
@@ -368,7 +373,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
     fn slots(&self, theme: &CapyTheme) -> [f32; 2] {
         let m = &theme.metrics;
         let pad = self.pad.as_ref().map_or(0.0, |_| m.spacing.sm + layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
-        [Self::header_height(theme) + pad, if self.footer.is_empty() { 0.0 } else { m.control_height }]
+        [Self::header_height(theme) + pad, if self.footer.buttons.is_empty() { 0.0 } else { m.control_height }]
     }
 
     pub fn natural_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 where I: Copy + Eq + Hash {
@@ -732,7 +737,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let class = if button.class == CapyButton::Accent { CapyButton::Suggested } else { CapyButton::Raised };
             DialogResponse { label: button.label, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
         }).collect();
-        let buttons = DialogFooter { responses: &responses, gap: f.footer_gap, dialog, owner };
+        let buttons = DialogFooter { responses: &responses, lead: 0, gap: f.footer_gap, dialog, owner };
         let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
         let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
         page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
@@ -770,7 +775,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let header_height = FloatingPanel::<I, K>::header_height(theme);
     let [header_slot, footer_height] = panel.slots(theme);
     let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);
-    let footer: Vec<_> = panel.footer.iter().map(|button| {
+    let footer: Vec<_> = panel.footer.buttons.iter().map(|button| {
         let part = OverlayPart::Form(button.item);
         DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
     }).collect();
@@ -850,7 +855,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
             }
         }
         DialogSlot::Body => paint_page_body(ctx, &mut controls, &pane, layout.body, theme, style),
-        DialogSlot::Footer => DialogFooter { responses: &footer, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
+        DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     });
     out.set_base_rect(panel.bounds, false);
     controls.parts

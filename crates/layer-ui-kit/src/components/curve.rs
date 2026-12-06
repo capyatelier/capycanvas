@@ -1,9 +1,10 @@
 use ctk::text_edit::{KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KeyPress};
-use ctk::{Border, PaintCtx};
+use ctk::{Border, PaintCtx, PointerPhase};
 use ctk_scene::{Edges, PolylineVertex, Rect, ShapeKind, StrokeAlign};
 use layer_ui::{ContactPhase, CurveEditorAction, CurveEditorView};
 
 use crate::CapyTheme;
+use crate::components::form::FormEvent;
 
 fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect { Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0) }
 
@@ -22,6 +23,26 @@ pub fn curve_key(epoch: u64, key: &KeyPress) -> Option<[CurveEditorAction; 2]> {
     let key_event = key.name()?.name;
     let modifiers = layer_ui::Modifiers { command: key.modifiers.ctrl || key.modifiers.logo, shift: key.modifiers.shift, alt: key.modifiers.alt };
     Some([true, false].map(|pressed| CurveEditorAction::Key { epoch, key_event: key_event.clone(), pressed, repeat: false, modifiers }))
+}
+
+pub fn curve_form_actions<I>(view: &CurveEditorView, event: &FormEvent<I>, pressed_points: &mut usize) -> Vec<CurveEditorAction> {
+    let (inset, epoch) = (view.controls.inset, view.controls.epoch);
+    match *event {
+        FormEvent::Contact { point, rect, secondary, double, .. } if secondary || double =>
+            vec![curve_remove(rect, inset, epoch, point, double.then_some(*pressed_points))],
+        FormEvent::Contact { phase, point, rect, .. } => {
+            if phase == PointerPhase::Down { *pressed_points = view.points.len(); }
+            let phase = match phase {
+                PointerPhase::Down => ContactPhase::Down,
+                PointerPhase::Move => ContactPhase::Move,
+                PointerPhase::Up => ContactPhase::Up,
+                PointerPhase::Cancel | PointerPhase::Leave => ContactPhase::Cancel,
+            };
+            vec![curve_contact(rect, inset, epoch, phase, point)]
+        }
+        FormEvent::Key { ref key, .. } => curve_key(epoch, key).map_or_else(Vec::new, Vec::from),
+        _ => Vec::new(),
+    }
 }
 
 pub struct CurveEditor<'a> {
@@ -64,16 +85,6 @@ impl CurveEditor<'_> {
     pub fn height(&self, width: f32, square: bool) -> f32 {
         if square { width.min(CurveEditorView::MINIMUM[1] * 1.6) } else { (width * 0.5).max(CurveEditorView::MINIMUM[1]) }
     }
-
-    pub fn contact(&self, rect: Rect, phase: ContactPhase, pos: [f32; 2]) -> CurveEditorAction {
-        curve_contact(rect, self.view.controls.inset, self.view.controls.epoch, phase, pos)
-    }
-
-    pub fn remove(&self, rect: Rect, pos: [f32; 2], point_count: Option<usize>) -> CurveEditorAction {
-        curve_remove(rect, self.view.controls.inset, self.view.controls.epoch, pos, point_count)
-    }
-
-    pub fn key(&self, key: &KeyPress) -> Option<[CurveEditorAction; 2]> { curve_key(self.view.controls.epoch, key) }
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
         let view = self.view;
