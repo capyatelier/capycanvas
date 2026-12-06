@@ -12405,6 +12405,11 @@ fn import_prompts_use_the_chosen_profile_and_offer_package_copies() {
     session.prompt_package(id, view).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
     let at = node_center(&mut host, dialog_node(D::PackageExport, T::Activate));
+    let (close, copy, export) = (node_bounds(&host, dialog_node(D::Header(DialogHeaderAction::Close), T::Activate)),
+        node_bounds(&host, dialog_node(D::PackageCopy, T::Activate)), node_bounds(&host, dialog_node(D::PackageExport, T::Activate)));
+    assert!([copy, export].iter().all(|r| (r.width - close.width).abs() < 1.0 && ((r.y - close.y).abs() < 1.0 || (r.x - close.x).abs() < 1.0)),
+        "PK-1: like GTK, Copy and Export are alert responses beside Close");
+    assert_eq!(host.focused_a11y_node(), Some(dialog_node(D::Header(DialogHeaderAction::Close), T::Activate)), "focus starts on Close, not an extra response");
     let exported = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 4_000_000);
     publish_dialog(&mut host, &mut session, exported, &mut snap, 5_000_000);
     assert_eq!(session.take_import_decision(id), Some(ImportDecision::Package(PackageAction::ExportPreview)));
@@ -12431,6 +12436,8 @@ fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready(
     };
     show(&mut host, false, 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::SourceProfile, T::Activate)));
+    assert_eq!(host.focused_a11y_node(), Some(dialog_node(D::Header(DialogHeaderAction::Cancel), T::Activate)),
+        "ALERT-1: focus never starts on a disabled Apply");
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let at = node_center(&mut host, apply);
     let early = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);

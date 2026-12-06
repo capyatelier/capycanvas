@@ -605,7 +605,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Alert };
     let style = theme.dialog_style(class, out.tone, Interaction::NONE);
-    let responses: Vec<_> = page.start.iter().chain(&page.end).map(|button| {
+    let responses: Vec<_> = page.start.iter().chain(&page.end).chain(&page.footer.buttons).map(|button| {
         let part = OverlayPart::Form(button.item);
         DialogResponse { label: button.label, class: alert_response(button.class), node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
     }).collect();
@@ -632,7 +632,9 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     let mut frame = presented_frame(presentation, viewport, width, spacing.inset, 0.0, heights);
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
-    let initial = responses.last().map_or(dialog, |response| response.node);
+    let own = &responses[..usize::from(page.start.is_some()) + usize::from(page.end.is_some())];
+    let initial = own.iter().rev().find(|response| response.enabled && response.class != CapyButton::Destructive)
+        .or(responses.first()).map_or(dialog, |response| response.node);
     DialogSurface {
         class, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.name, description: body,
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,

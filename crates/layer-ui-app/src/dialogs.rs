@@ -708,6 +708,12 @@ impl<'a> OpenDialog<'a> {
                 PageFooter { lead: Form { blocks: Vec::new() }, buttons: [start, end].into_iter().flatten().collect() }),
             Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
             Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
+            Self::ImportPrompt(ImportPromptView::Package { summary, .. }) => {
+                let response = |item, label| PageButton { item: FormPart { item, target: FormTarget::Activate }, label, icon: None, kind: PageButtonKind::Text,
+                    class: CapyButton::Standard, enabled: true };
+                (start, end, PageFooter { lead: Form { blocks: Vec::new() }, buttons: std::iter::once(response(DialogItem::PackageCopy, &summary.copy_original))
+                    .chain(summary.capabilities.export.then(|| response(DialogItem::PackageExport, &summary.export_preview))).collect() })
+            }
             Self::PaperPicker(view) if view.rename.is_none() => (start, end, PageFooter { buttons: Vec::new(), lead: Form { blocks: view.picker.import.as_ref()
                 .map(|import| cells(vec![cell(DialogItem::PaperImport, &import.label, FormControl::Action(&import.label), Caption::Hidden, 0.0)])).into_iter().collect() } }),
             _ => (start, end, PageFooter::default()),
@@ -942,9 +948,7 @@ fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &st
         ] }),
         ImportPromptView::Package { summary, preview, .. } => {
             let image = preview.map(|[width, height]| FormBlock::Image { texture: Some(crate::TextureNamespace::Comparison.texture(2)), aspect: width as f32 / height.max(1) as f32 });
-            let blocks = summary.body.as_deref().map(FormBlock::Note).into_iter().chain(image)
-                .chain([row(DialogItem::PackageCopy, "", FormControl::Action(&summary.copy_original))])
-                .chain(summary.capabilities.export.then(|| row(DialogItem::PackageExport, "", FormControl::Action(&summary.export_preview)))).collect();
+            let blocks = summary.body.as_deref().map(FormBlock::Note).into_iter().chain(image).collect();
             (summary.dialog, &summary.status, [0.0; 2], None, Form { blocks })
         }
     }
