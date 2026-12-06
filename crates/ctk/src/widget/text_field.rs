@@ -20,6 +20,7 @@ pub enum TextFieldKind {
     #[default]
     Text,
     Search,
+    Number,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -95,7 +96,7 @@ impl TextField {
 
     pub fn ime_state(&mut self) -> Option<ImeCursorState> {
         self.sync();
-        Some(self.editor.as_mut()?.ime_state())
+        Some(ImeCursorState { purpose: self.kind, ..self.editor.as_mut()?.ime_state() })
     }
 
     pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
@@ -189,7 +190,7 @@ impl TextField {
     }
 
     pub fn accessibility(&self, author_id: impl Into<String>, label: &str, bounds: Rect, invalid: bool) -> Node {
-        let role = match self.kind { TextFieldKind::Text => Role::TextInput, TextFieldKind::Search => Role::SearchInput };
+        let role = match self.kind { TextFieldKind::Text => Role::TextInput, TextFieldKind::Search => Role::SearchInput, TextFieldKind::Number => Role::TextInput };
         let mut node = labeled_node(role, author_id, label, Some(bounds));
         node.set_value(self.text());
         if invalid { node.set_invalid(Invalid::True); }

@@ -121,6 +121,7 @@ pub struct ImeCursorState {
     pub cursor_byte: u32,
     pub anchor_byte: u32,
     pub composing: bool,
+    pub purpose: crate::TextFieldKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -499,8 +500,9 @@ impl InlineTextEditor {
         let sel = self.editor.raw_selection();
         let committed = self.committed_text();
         let max_b = committed.len();
-        let cursor_byte = sel.focus().index().min(max_b) as u32;
-        let anchor_byte = sel.anchor().index().min(max_b) as u32;
+        let (focus, anchor) = self.editor.raw_compose().as_ref().map_or((sel.focus().index(), sel.anchor().index()), |range| (range.start, range.start));
+        let cursor_byte = focus.min(max_b) as u32;
+        let anchor_byte = anchor.min(max_b) as u32;
         ImeCursorState {
             enabled: true,
             cursor_rect: rect,
@@ -508,6 +510,7 @@ impl InlineTextEditor {
             cursor_byte,
             anchor_byte,
             composing: self.editor.is_composing(),
+            purpose: crate::TextFieldKind::Text,
         }
     }
 

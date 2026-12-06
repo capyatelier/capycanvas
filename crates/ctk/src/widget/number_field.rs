@@ -235,7 +235,7 @@ impl NumberFieldState {
         scale: f32,
         policy: &dyn NumberFieldPolicy,
     ) {
-        let mut field = TextField::default();
+        let mut field = TextField::new(crate::TextFieldKind::Number);
         field.open(&policy.edit_text(value), font_size, scale);
         field.place(Some(rect));
         *self = Self::Editing { field, origin: value, invalid: false };

@@ -2,6 +2,7 @@ pub mod app;
 pub mod bucket;
 pub mod component_app;
 pub mod compositor;
+pub mod ime;
 pub mod lifecycle;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux;

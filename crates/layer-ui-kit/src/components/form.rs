@@ -1305,7 +1305,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
                 FormValue::Number(control, value) => {
                     self.numbers.insert(id, (control.clone(), value));
-                    (TextFieldKind::Text, control.resolve(value, NumericOperation::Format).map(|v| v.edit).unwrap_or_default())
+                    (TextFieldKind::Number, control.resolve(value, NumericOperation::Format).map(|v| v.edit).unwrap_or_default())
                 }
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
