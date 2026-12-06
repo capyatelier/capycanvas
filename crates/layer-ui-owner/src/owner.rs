@@ -663,6 +663,7 @@ struct OwnerRuntime {
     pending_regions: u32,
     waiting_for_worker: bool,
     canvas_stopped: bool,
+    canvas_respawned: bool,
     navigation_input_ns: u64,
     view_ui_ns: u64,
     view_ui_deferred: bool,
@@ -2353,9 +2354,15 @@ impl OwnerRuntime {
             return Ok(());
         }
         ctk_runtime::platform::report_error(format_args!("capy-owner canvas stopped: {error}"));
-        self.session.raise_message_notice(layer_ui::MessageId::COMMON_CANVAS_STOPPED);
         let change = self.session.suspend_renderer()?;
+        self.session.set_host_error_copy(Some(layer_ui::DocumentHostErrorCopy::Document(layer_ui::DocumentHostError::CanvasStopped)));
+        self.session.raise_message_notice(layer_ui::MessageId::COMMON_CANVAS_STOPPED);
         self.publish_snapshot(change, SnapshotSource::Action);
+        if !std::mem::replace(&mut self.canvas_respawned, true)
+            && let Err(respawn) = self.restart_canvas()
+        {
+            ctk_runtime::platform::report_error(format_args!("capy-owner canvas respawn failed: {respawn}"));
+        }
         Ok(())
     }
 
@@ -3046,6 +3053,7 @@ impl OwnerRuntime {
             pending_regions: 0,
             waiting_for_worker: false,
             canvas_stopped: false,
+            canvas_respawned: false,
             navigation_input_ns: 0,
             view_ui_ns: 0,
             view_ui_deferred: false,
@@ -3680,6 +3688,7 @@ impl OwnerLoopState {
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => layer_core::MemoryBudget::process().note_pressure(),
             OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Moderate)) => {}
             OwnerMsg::RestartCanvas => {
+                self.rt.canvas_respawned = false;
                 if let Err(err) = self.rt.restart_canvas() {
                     self.rt.surface_host_error(err);
                 }
@@ -4393,21 +4402,36 @@ mod tests {
     }
 
     #[test]
-    fn web10_a_canvas_worker_that_exits_reaches_the_owner_as_a_canvas_stopped_notice() {
+    fn wf4_a_canvas_worker_that_exits_respawns_once_on_the_same_drawing_and_a_failing_replacement_stays_stopped_and_shown() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
         owner.settle(64);
         assert!(!owner.canvas_stopped());
-        owner.worker.fail("color: Raster preparation worker unavailable");
+        let drawing = owner.session().engine().document().owner;
+        let before = owner_spawns(&owner);
+        owner.worker.fail("effect shader: Not enough memory to submit the raster edit");
         owner.turn();
         owner.turn();
-        assert!(owner.canvas_stopped(), "the owner stops the canvas once its worker has exited");
         let stopped = Localizer::shared(UiLanguage::English).text(layer_ui::MessageId::COMMON_CANVAS_STOPPED).to_string();
-        assert_eq!(owner.notice(), Some(stopped), "the painter sees that the canvas stopped");
+        assert_eq!(owner.notice(), Some(stopped.clone()), "the painter sees that the canvas stopped");
+        assert_eq!(owner_spawns(&owner), before + 1, "the owner respawns the canvas once");
+        assert_eq!(owner.session().engine().document().owner, drawing, "the replacement shows the same drawing");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !owner.canvas_stopped() {
+            assert!(std::time::Instant::now() < deadline, "the detached fixture's replacement fails");
+            owner.turn();
+            std::thread::yield_now();
+        }
         owner.settle(64);
+        assert_eq!(owner_spawns(&owner), before + 1, "a failing replacement is not respawned again");
+        assert!(owner.canvas_stopped());
+        assert_eq!(owner.host_error(), Some(stopped.clone()), "the stopped state stays visible with Restart canvas");
+        assert_eq!(owner.notice(), Some(stopped), "the painter is told again");
     }
+
+    fn owner_spawns(owner: &super::fixture::OwnerFixture) -> usize { owner.runtime().all_stats.lock().unwrap().len() }
 
     #[test]
     fn w20_a_window_moved_to_another_monitor_offers_that_monitor_for_new_drawings() {
