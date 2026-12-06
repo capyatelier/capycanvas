@@ -557,7 +557,7 @@ pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
 
 fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
     view: &BrushSettingsView) -> Option<Rect> {
-    use layer_ui_kit::components::number_row::{PenDynamicsPopover, paint_inline_slider};
+    use layer_ui_kit::components::number_row::{InlineSlider, PenDynamicsPopover, paint_inline_slider};
     let state = frame.state();
     let host = &state.brush_settings;
     let row = view.row(host.dynamics.open_key()?)?;
@@ -580,7 +580,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         let (hit, node, interaction) = register(out, BrushItem::Dynamic(dynamic.setting.id), FormTarget::Slider);
         let value = host.form.slider_value(id, dynamic.setting.value);
         let thumb = PropertyTarget::FormSlider(ctk::hash_key(part(BrushItem::Dynamic(dynamic.setting.id), FormTarget::Slider)));
-        let layout = paint_inline_slider(out, theme, rect, &dynamic.setting.numeric, value, interaction,
+        let layout = paint_inline_slider(out, theme, InlineSlider { rect, numeric: &dynamic.setting.numeric, value, state: interaction, scale: false },
             |ctx, track, fill| ctx.slider_thumb(&state.allocator, thumb, track, false, fill));
         out.hit_unconditional(layout.hit_rect, hit);
         if let Some(node) = node {

@@ -142,7 +142,8 @@ pub(crate) fn build(
         let label = loc.text(match field { CameraField::Zoom => layer_ui::MessageId::MENU_ZOOM, CameraField::Rotation => layer_ui::MessageId::MENU_ROTATION });
         let (hit, state) = part_hit(out, WorkspacePart::ZoomField(field), rect, &label, Role::Slider);
         let allocator = &frame.state().allocator;
-        let layout = layer_ui_kit::components::number_row::paint_inline_slider(out, &theme, rect, &field.numeric(), zoom.value(field, &snap.camera), state,
+        let layout = layer_ui_kit::components::number_row::paint_inline_slider(out, &theme,
+            layer_ui_kit::components::number_row::InlineSlider { rect, numeric: &field.numeric(), value: zoom.value(field, &snap.camera), state, scale: true },
             |ctx, track, fill| ctx.slider_thumb(allocator, PropertyTarget::CameraSlider(field), track, false, fill));
         out.hit_unconditional(layout.hit_rect, hit);
     }

@@ -121,6 +121,7 @@ impl NumberFieldPolicy for NumericControlPolicy {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NumberRowMode {
     Slider { fill: f32, thumb_transform: TransformId },
+    Scale { fill: f32, thumb_transform: TransformId },
     Dial { degrees: f64 },
     Number,
     Compact { icon: &'static str },
@@ -151,15 +152,24 @@ pub struct NumberRowLayout {
     pub dial_rect: Option<Rect>,
 }
 
+pub struct InlineSlider<'a> {
+    pub rect: Rect,
+    pub numeric: &'a NumericControl,
+    pub value: f32,
+    pub state: Interaction,
+    pub scale: bool,
+}
+
 pub fn paint_inline_slider<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, numeric: &NumericControl, value: f32, state: Interaction,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slider: InlineSlider<'_>,
     thumb: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect, f32) -> TransformId,
 ) -> NumberRowLayout {
+    let InlineSlider { rect, numeric, value, state, scale } = slider;
     let (fill, readout) = resolve_slider_fill_and_text(numeric, value);
     let layout = NumberRowLayout::for_control(ctx, theme, ToolNumberStyle::Inline, rect, numeric, ("", Some(&readout)), state);
     let thumb_transform = thumb(ctx, layout.track_rect.unwrap_or(layout.hit_rect), fill);
-    NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform },
-        row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
+    let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
+    NumberRow { layout, label: "", readout: &readout, mode, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
 
 #[derive(Clone, Copy)]
@@ -484,6 +494,26 @@ impl NumberRow<'_> {
                     });
                 }
             }
+            NumberRowMode::Scale { thumb_transform, .. } => {
+                if let Some(track) = layout.track_rect {
+                    let radii = Radii::uniform(track.height * 0.5);
+                    let focus = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).focus_ring;
+                    ctx.declare(track).radii(radii).fill(c.text_input_fill).focus_ring(focus).finish();
+                    let knob = m.icon.md + 2.0 * m.border.standard;
+                    let shade = Color::rgba(0.0, 0.0, 6.0 / 255.0, 1.0);
+                    ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb_transform, |ctx| {
+                        ctx.declare(Rect::new(track.x - track.width, track.y, track.width, track.height))
+                            .radii(radii).fill(if disabled { c.secondary_text.with_alpha(0.42) } else { c.accent }).finish();
+                    }));
+                    ctx.with_transform(thumb_transform, |ctx| {
+                        ctx.declare(Rect::new(track.x - knob * 0.5, track.y + (track.height - knob) * 0.5, knob, knob))
+                            .shape(ctk_scene::ShapeKind::Circle).radius(knob * 0.5).fill(c.thumb)
+                            .border(Border::new(shade.with_alpha(0.10), m.border.standard))
+                            .shadow(ctk::Shadow { color: shade.with_alpha(0.20), offset: [0.0, 2.0], blur_radius: 4.0 })
+                            .finish();
+                    });
+                }
+            }
             NumberRowMode::Dial { degrees } => {
                 if let Some(dial_r) = layout.dial_rect {
                     let indicator = Color::alpha_over(c.panel_opaque, c.text, 0.5);
@@ -688,6 +718,19 @@ mod tests {
                 f(out);
             }
         }
+    }
+
+    #[test]
+    fn popover_sliders_paint_the_libadwaita_scale_with_an_accent_fill_and_a_shadowed_knob() {
+        let theme = CapyTheme::light_default();
+        let c = theme.palette;
+        let numeric = NumericControl::zoom();
+        let (_, scale) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::default(), scale: true }, |_, _, _| TransformId::ROOT));
+        assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
+        assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, shape: ctk_scene::ShapeKind::Circle, rect, .. } if *fill == c.thumb.0 && rect.width == 18.)));
+        assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::ShadowSdf { .. })));
+        let (_, panel) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::default(), scale: false }, |_, _, _| TransformId::ROOT));
+        assert!(!panel.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
     }
 
     fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
