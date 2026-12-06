@@ -593,7 +593,12 @@ fn a_tile_opened_layers_drawer_switches_to_layer_properties_through_its_footer()
     assert_eq!(label, disclosure.label);
     let actions = phone.tap(at);
     assert_eq!(actions, [UiAction::Customize { action: layer_ui::CustomizationAction::ToggleLayerDrawerProperties }]);
-    phone.apply(actions);
+    for action in actions { phone.session.dispatch(action).unwrap(); }
+    phone.publish();
+    phone.now += 1_000_000;
+    let toggled = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
+    assert!(toggled.full_redraw || toggled.dirty_rects.iter().any(|r| r.contains(at)), "the footer repaints with its page: {:?}", toggled.dirty_rects);
+    phone.apply(Vec::new());
     assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true));
     let (label, at, tree) = footer(&mut phone);
     assert_eq!(label, disclosure.return_label, "the open page offers the way back to all layers");

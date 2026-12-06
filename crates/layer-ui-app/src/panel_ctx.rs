@@ -150,6 +150,7 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
     use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, paint_property_disclosure_button, LayerIconTone};
     let (snapshot, theme) = (ctx.snapshot, ctx.theme);
     let m = &theme.metrics;
+    ctx.paint.record_damage(layout.content.union(layout.divider).union(layout.disclosure));
     ctx.separator(layout.divider, CapySeparator::Divider);
     if let (Some((add, icon)), Some(key)) = (layout.add, card.add) {
         let action = snapshot.document.layer_tools.footer.iter().find(|slot| slot.button == LayerFooterButton::NewLayer && slot.item.enabled).and_then(|slot| slot.item.action.clone());
