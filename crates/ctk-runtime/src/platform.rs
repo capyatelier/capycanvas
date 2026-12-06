@@ -7,7 +7,7 @@ use crate::services::PlatformServices;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
     CondvarWaker, ExitNotice, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
-    RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, ThreadLoopHost, WakerFactory,
+    MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, ThreadLoopHost, WakerFactory,
 };
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
@@ -92,14 +92,17 @@ pub trait AccessibilityPlatform: Send + 'static {
     fn set_focused(&mut self, focused: bool);
 }
 
-pub type AccessibilityFactory = Box<
-    dyn FnOnce(
-            TreeUpdate,
-            Box<dyn Fn(ActionRequest) + Send + Sync>,
-            Box<dyn Fn() + Send + Sync>,
-        ) -> Box<dyn AccessibilityPlatform>
-        + Send,
->;
+#[cfg(not(target_arch = "wasm32"))]
+pub type AccessibilityAction = Box<dyn Fn(ActionRequest) + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type AccessibilityAction = Box<dyn Fn(ActionRequest)>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type AccessibilityActivated = Box<dyn Fn() + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type AccessibilityActivated = Box<dyn Fn()>;
+
+pub type AccessibilityFactory =
+    Box<dyn FnOnce(TreeUpdate, AccessibilityAction, AccessibilityActivated) -> Box<dyn AccessibilityPlatform> + Send>;
 
 #[derive(Clone)]
 pub struct BackdropFrame {
@@ -109,7 +112,7 @@ pub struct BackdropFrame {
     pub reprojection: [f32; 6],
 }
 
-pub trait BackdropSource: Send + Sync + 'static {
+pub trait BackdropSource: MaybeSend + MaybeSync + 'static {
     fn latest(&self) -> Option<BackdropFrame>;
 }
 

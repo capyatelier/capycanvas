@@ -223,17 +223,71 @@ impl LoopSlot {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type Job = Box<dyn FnOnce() + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type Job = Box<dyn FnOnce()>;
 
-pub trait JobRunner: Send + Sync + 'static {
+pub trait JobRunner: MaybeSend + MaybeSync + 'static {
     fn submit(&self, job: Job) -> bool;
 }
 
 pub type JobLane = Arc<dyn JobRunner>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome<T> {
+    Done(T),
+    Cancelled,
+    Failed(String),
+}
+
+struct Completion<T, Done: FnOnce(Outcome<T>)>(Option<Done>, std::marker::PhantomData<fn(T)>);
+
+impl<T, Done: FnOnce(Outcome<T>)> Completion<T, Done> {
+    fn finish(mut self, outcome: Outcome<T>) {
+        if let Some(done) = self.0.take() {
+            done(outcome);
+        }
+    }
+}
+
+impl<T, Done: FnOnce(Outcome<T>)> Drop for Completion<T, Done> {
+    fn drop(&mut self) {
+        if let Some(done) = self.0.take() {
+            done(Outcome::Failed("The job lane stopped before the job ran".into()));
+        }
+    }
+}
+
 impl dyn JobRunner {
-    pub fn run(&self, job: impl FnOnce() + Send + 'static) -> bool {
+    pub fn run(&self, job: impl FnOnce() + MaybeSend + 'static) -> bool {
         self.submit(Box::new(job))
+    }
+
+    pub fn request<T: 'static>(
+        &self,
+        cancelled: impl Fn() -> bool + MaybeSend + 'static,
+        job: impl FnOnce() -> T + MaybeSend + 'static,
+        done: impl FnOnce(Outcome<T>) + MaybeSend + 'static,
+    ) {
+        let completion = Completion(Some(done), std::marker::PhantomData);
+        self.run(move || {
+            let outcome = if cancelled() {
+                Outcome::Cancelled
+            } else {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    Ok(value) => Outcome::Done(value),
+                    Err(panic) => Outcome::Failed(
+                        panic
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                            .unwrap_or_else(|| "The job panicked".into()),
+                    ),
+                }
+            };
+            completion.finish(outcome);
+        });
     }
 }
 
@@ -325,8 +379,10 @@ impl LoopBody for GatedBody {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ThreadLane(Mutex<mpsc::Sender<Job>>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl JobRunner for ThreadLane {
     fn submit(&self, job: Job) -> bool {
         self.0.lock().unwrap().send(job).is_ok()
@@ -378,17 +434,27 @@ impl LoopHost for ThreadLoopHost {
     }
 
     fn job_lane(&self, name: &str) -> Result<JobLane, String> {
-        let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    job();
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        Ok(Arc::new(ThreadLane(Mutex::new(tx))))
+        spawn_lane(name)
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_lane(_name: &str) -> Result<JobLane, String> {
+    Err("This platform runs jobs without threads".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_lane(name: &str) -> Result<JobLane, String> {
+    let (tx, rx) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(Arc::new(ThreadLane(Mutex::new(tx))))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -433,6 +499,33 @@ mod tests {
             self.seen.send((name, self.renders)).unwrap();
             (self.renders == 1).then_some(0)
         }
+    }
+
+    #[test]
+    fn requests_report_each_outcome_once_and_a_panic_leaves_the_lane_running() {
+        let lane = ThreadLoopHost::default().job_lane("request-test").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let report = |tx: &mpsc::Sender<Outcome<u32>>| {
+            let tx = tx.clone();
+            move |outcome| tx.send(outcome).unwrap()
+        };
+        lane.request(|| false, || 7, report(&tx));
+        lane.request(|| true, || unreachable!(), report(&tx));
+        lane.request(|| false, || panic!("broken codec"), report(&tx));
+        lane.request(|| false, || 9, report(&tx));
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Done(7));
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Cancelled);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Failed("broken codec".into()));
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Done(9));
+        struct Closed;
+        impl JobRunner for Closed {
+            fn submit(&self, _job: Job) -> bool {
+                false
+            }
+        }
+        (&Closed as &dyn JobRunner).request(|| false, || 1, report(&tx));
+        assert!(matches!(rx.try_recv(), Ok(Outcome::Failed(_))));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{BackdropSource, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::platform::{BackdropSource, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
 use arc_swap::ArcSwap;
@@ -889,12 +889,12 @@ impl Default for RuntimeCore {
     }
 }
 
-pub struct SharedState<S: Send + Sync + 'static> {
+pub struct SharedState<S: MaybeSend + MaybeSync + 'static> {
     pub(crate) core: Arc<RuntimeCore>,
     pub model: ModelOwned<S>,
 }
 
-impl<S: Send + Sync + 'static> std::ops::Deref for SharedState<S> {
+impl<S: MaybeSend + MaybeSync + 'static> std::ops::Deref for SharedState<S> {
     type Target = RuntimeCore;
 
     fn deref(&self) -> &Self::Target {
@@ -902,7 +902,7 @@ impl<S: Send + Sync + 'static> std::ops::Deref for SharedState<S> {
     }
 }
 
-impl<S: Send + Sync + 'static> SharedState<S> {
+impl<S: MaybeSend + MaybeSync + 'static> SharedState<S> {
     pub(crate) fn with_clocks(
         clock: Arc<dyn RuntimeClock>,
         ui_clock: Arc<dyn PresentationClock>,
@@ -922,7 +922,7 @@ impl<S: Send + Sync + 'static> SharedState<S> {
     }
 }
 
-impl<S: Send + Sync + 'static> Default for SharedState<S> {
+impl<S: MaybeSend + MaybeSync + 'static> Default for SharedState<S> {
     fn default() -> Self {
         Self::with_clock(Arc::new(StdMonotonicClock))
     }
@@ -1037,7 +1037,7 @@ pub enum CompMsg {
     Shutdown,
 }
 
-pub trait ActionSink<A: Send + 'static>: Send + Sync + 'static {
+pub trait ActionSink<A: MaybeSend + 'static>: MaybeSend + MaybeSync + 'static {
     fn send_action(&self, action: A);
     fn on_request_close(&self);
 }
@@ -1110,13 +1110,18 @@ pub enum ShellUiMsg {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type ShellUiSend = Arc<dyn Fn(ShellUiMsg) + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type ShellUiSend = Arc<dyn Fn(ShellUiMsg)>;
+
 #[derive(Clone)]
 pub struct ShellUiSender {
-    send_fn: Arc<dyn Fn(ShellUiMsg) + Send + Sync>,
+    send_fn: ShellUiSend,
 }
 
 impl ShellUiSender {
-    pub fn from_ui_tx<S: Send + Sync + 'static, Q: Send + 'static>(
+    pub fn from_ui_tx<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static>(
         tx: UiSender<S, Q>,
     ) -> Self {
         Self {
@@ -1139,7 +1144,7 @@ impl ShellUiSender {
     }
 }
 
-impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, Q>
+impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg> for UiMsg<S, Q>
 {
     fn from(msg: ShellUiMsg) -> Self {
         match msg {
@@ -1241,7 +1246,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
     }
 }
 
-pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
+pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
     Snapshot(Arc<S>),
     Viewport(SurfaceConfigure),
     WindowChrome(WindowChromeState),

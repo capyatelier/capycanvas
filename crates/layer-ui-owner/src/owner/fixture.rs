@@ -76,7 +76,6 @@ pub(super) struct OwnerFixture {
     pub(super) clock: Arc<SyntheticClock>,
     _ui: mpsc::Receiver<UiMsg>,
     _comp: mpsc::Receiver<CompMsg>,
-    _status: mpsc::Receiver<StatusInterest>,
 }
 
 impl OwnerFixture {
@@ -110,7 +109,6 @@ impl OwnerFixture {
             comp_tx: comp_tx.clone(),
             geometry_gate: Arc::clone(&shared.canvas_geometry),
         });
-        let (status_activity, status) = mpsc::channel();
         let gate = Arc::new(StorageGate::new());
         let services = FixtureServices(storage, Arc::clone(&gate));
         let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
@@ -130,7 +128,6 @@ impl OwnerFixture {
             screen: None,
             non_canvas_focus: Arc::default(),
             chrome: Arc::default(),
-            status_activity,
         };
         let rt = OwnerRuntime::with_renderer(init, shared.clone(), owner.clone(), wake, ui_tx, comp_tx.clone(),
             (renderer, startup_doc, localization, saved_settings)).unwrap();
@@ -143,7 +140,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry), comp_tx },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, _ui: ui, _comp: comp, _status: status }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, _ui: ui, _comp: comp }
     }
 
     pub(super) fn deliver(&mut self) {

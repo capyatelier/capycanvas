@@ -1,6 +1,6 @@
 use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg};
-use ctk_runtime::platform::{JobLane, LoopHost, ShellHandle};
+use ctk_runtime::platform::{JobLane, LoopHost, Outcome, ShellHandle};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
@@ -32,7 +32,8 @@ enum ResultKind {
     Action(Result<(), String>),
     Reused(Option<SaveDestination>, Chooser),
     Picked(Result<FileChoice, ServiceError>),
-    Stopped,
+    Cancelled,
+    Failed(String),
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
     Clip(clipboard::ClipResult),
     Dropped(Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>),
@@ -275,7 +276,6 @@ enum Parked {
 }
 type OpenReply = std::sync::mpsc::Sender<Result<[u32; 2], String>>;
 
-#[derive(Clone)]
 pub(super) struct OpenBatch {
     id: RequestId,
     rest: std::vec::IntoIter<FileHandle>,
@@ -287,7 +287,6 @@ impl OpenBatch {
     fn single(id: RequestId) -> Self { Self { id, rest: Vec::new().into_iter(), error: None, name: None } }
 }
 
-#[derive(Clone)]
 pub(super) enum OpenOrigin {
     External(OpenReply),
     Request(OpenBatch),
@@ -343,8 +342,9 @@ pub(super) struct HostRequests {
 }
 
 impl HostRequests {
-    pub(super) fn new(host: &dyn LoopHost, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
-        Ok(Self { worker: host.job_lane("capy-file-requests")?, previews: host.job_lane("capy-export-previews")?, owner, comp, services, platform,
+    pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
+        platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
+        Ok(Self { worker: files, previews: host.job_lane("capy-export-previews")?, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false })
     }
@@ -380,15 +380,17 @@ impl HostRequests {
     }
 
     fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + Send + 'static) {
-        let (owner, services, fallback) = (self.owner.clone(), self.services.clone(), origin.clone());
+        let (owner, services) = (self.owner.clone(), self.services.clone());
         let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
         self.opening += 1;
-        if !self.worker.run(move || {
-            let result = job(services.as_ref(), control.cancellation_flag());
+        self.worker.request(|| false, move || job(services.as_ref(), control.cancellation_flag()), move |outcome| {
+            let result = match outcome {
+                Outcome::Done(result) => result,
+                Outcome::Cancelled => Err("The file was not opened".into()),
+                Outcome::Failed(error) => Err(error),
+            };
             owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
-        }) {
-            self.owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result: Err("File worker stopped".into()), origin: fallback })));
-        }
+        });
     }
 
     pub(super) fn cancelled(&self, origin: &OpenOrigin) -> bool {
@@ -600,9 +602,9 @@ impl HostRequests {
     }
 
     fn choose_into(&self, id: RequestId, chooser: Chooser, picked: impl FnOnce(Result<FileChoice, ServiceError>) -> ResultKind + Send + 'static) {
-        let (owner, services, platform) = (self.owner.clone(), self.services.clone(), self.platform.clone());
+        let (owner, services, platform, stopped) = (self.owner.clone(), self.services.clone(), self.platform.clone(), self.owner.clone());
         let Chooser { mut request, folder } = chooser;
-        let spawned = std::thread::Builder::new().name("capy-file-chooser".into()).spawn(move || {
+        self.worker.request(|| false, move || {
             let remembered = folder.and_then(|folder| Some((services.storage_roots().ok()??, folder)));
             let start = remembered.as_ref().and_then(|(roots, folder)| roots.remembered_folder(*folder))
                 .or_else(|| folder.filter(|folder| folder.starts_in_downloads()).and_then(|_| services.downloads_dir()).filter(|path| path.is_dir()));
@@ -616,10 +618,11 @@ impl HostRequests {
                 }
                 owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: picked(result) }));
             }));
+        }, move |outcome| {
+            if let Outcome::Failed(error) = outcome {
+                stopped.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Failed(error) }));
+            }
         });
-        if spawned.is_err() {
-            self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Stopped }));
-        }
     }
 
     fn export_step(&mut self, id: RequestId, repeat: Option<ExportRepeat>, session: &mut Session) -> Result<u32, String> {
@@ -695,12 +698,16 @@ impl HostRequests {
         let before = self.before.filter(|(shown, _)| *shown == id).map(|(_, transparent)| transparent);
         self.preview = Some(PreviewJob { id, revision, control: control.clone() });
         let owner = self.owner.clone();
-        let _ = self.previews.run(move || {
-            let images = render_comparison(&gpu, source.capture, &recipe, &control, before.is_none()).map(|(pixels, transparent, after)| {
+        let cancel = control.clone();
+        self.previews.request(move || cancel.is_cancelled(), move || {
+            render_comparison(&gpu, source.capture, &recipe, &control, before.is_none()).map(|(pixels, transparent, after)| {
                 let preview = ExportDialogPreview { ready: !after.range_blocked, transparent: transparent.or(before.flatten()), range_exceeded: after.range_blocked };
                 (pixels, comparison_rgba(after.sdr_base.as_ref().unwrap_or(&after.after)), preview)
-            });
-            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Preview(revision, images) }));
+            })
+        }, move |outcome| {
+            if let Outcome::Done(images) = outcome {
+                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Preview(revision, images) }));
+            }
         });
     }
 
@@ -744,11 +751,15 @@ impl HostRequests {
 
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
         let owner = self.owner.clone();
-        if !self.worker.run(move || owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: job() }))) {
-            self.owner.send(OwnerMsg::HostCompleted(HostCompletion {
-                id, result: ResultKind::Stopped,
-            }));
-        }
+        let control = self.running.get(&id).cloned();
+        self.worker.request(move || control.as_ref().is_some_and(CaptureControl::is_cancelled), job, move |outcome| {
+            let result = match outcome {
+                Outcome::Done(result) => result,
+                Outcome::Cancelled => ResultKind::Cancelled,
+                Outcome::Failed(error) => ResultKind::Failed(error),
+            };
+            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result }));
+        });
     }
 
     pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled: u64,
@@ -1118,14 +1129,15 @@ impl HostRequests {
                 Some(outcome) => session.complete_document_request(id.request, outcome),
                 None => return Ok(None),
             },
-            ResultKind::Stopped if session.document_request(id.request).is_ok() =>
-                session.complete_document_request(id.request, Err("File worker stopped".into())),
+            ResultKind::Failed(error) if session.document_request(id.request).is_ok() => session.complete_document_request(id.request, Err(error)),
+            ResultKind::Cancelled if session.document_request(id.request).is_ok() => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Keymap(Ok(Some(text))) => session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } })
                 .and_then(|imported| session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
                     .map(|done| UiChange { regions: imported.regions | done.regions, ..done })),
             ResultKind::Keymap(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
-            ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
+            ResultKind::Cancelled => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
+            ResultKind::Failed(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) | ResultKind::Profiles(_) => unreachable!("handled before retiring the job"),
             ResultKind::Palette(Ok(Some(action))) => {

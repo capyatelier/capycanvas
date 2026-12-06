@@ -7,9 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 
+use crate::platform::{Job, MaybeSend, MaybeSync};
 use crate::state::PopupSurface;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type Completion<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type Completion<T> = Box<dyn FnOnce(Result<T, ServiceError>)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceError {
@@ -33,23 +37,23 @@ impl From<ServiceError> for String {
 }
 
 #[must_use]
-pub struct Pending(Option<Box<dyn FnOnce() + Send>>);
+pub struct Pending(Option<Job>);
 
 impl Pending {
-    pub fn new(cancel: impl FnOnce() + Send + 'static) -> Self { Self(Some(Box::new(cancel))) }
+    pub fn new(cancel: impl FnOnce() + MaybeSend + 'static) -> Self { Self(Some(Box::new(cancel))) }
     pub fn done() -> Self { Self(None) }
     pub fn cancel(self) {
         if let Some(cancel) = self.0 { cancel(); }
     }
 }
 
-pub fn complete_on_worker<T: Send + 'static>(
-    done: Completion<T>, work: impl FnOnce() -> Result<T, ServiceError> + Send + 'static,
+pub fn complete_on_worker<T: MaybeSend + 'static>(
+    done: Completion<T>, work: impl FnOnce() -> Result<T, ServiceError> + MaybeSend + 'static,
 ) {
-    let _ = std::thread::Builder::new().name("ctk-service".into()).spawn(move || done(work()));
+    ctk_loop::run_detached("ctk-service", move || done(work()));
 }
 
-pub trait PlatformServices: Send + Sync + 'static {
+pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
     fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending;

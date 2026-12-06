@@ -1,20 +1,22 @@
 use crate::{OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
+use ctk_runtime::platform::{JobLane, Outcome};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
 use layer_ui::{Localizer, MessageId, snapshot::RecordingButton};
-use std::{io::Write, sync::{Arc, mpsc}};
+use std::{io::Write, sync::Arc};
 
 pub(crate) struct RecordingWork {
     owner: OwnerSender,
     platform: Arc<dyn PlatformServices>,
+    files: JobLane,
     origin: Option<Recording>,
     deadline: Option<u64>,
     saving: bool,
 }
 
 impl RecordingWork {
-    pub fn new(owner: OwnerSender, platform: Arc<dyn PlatformServices>) -> Self {
-        Self { owner, platform, origin: None, deadline: None, saving: false }
+    pub fn new(owner: OwnerSender, platform: Arc<dyn PlatformServices>, files: JobLane) -> Self {
+        Self { owner, platform, files, origin: None, deadline: None, saving: false }
     }
 
     pub fn view(&self) -> RecordingButton {
@@ -65,14 +67,17 @@ impl RecordingWork {
             filters: vec![FileFilter { name: loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING_FILE_TYPE), extensions: vec!["capystrokes"] }],
             folder: None,
         };
-        let platform = self.platform.clone();
-        std::thread::Builder::new().name("stroke-recording-save".into()).spawn(move || {
-            let (chosen, choice) = mpsc::channel();
-            let _ = platform.choose_files(chooser, Box::new(move |result| { let _ = chosen.send(result); }));
-            let destination = choice.recv().map_err(|_| "File chooser stopped".to_owned())
-                .and_then(|result| result.map(FileChoice::first).map_err(String::from));
-            owner.send(OwnerMsg::StrokeRecordingDelivered(deliver(&origin, destination)));
-        }).map_err(|error| error.to_string())?;
+        let files = self.files.clone();
+        let _ = self.platform.choose_files(chooser, Box::new(move |result| {
+            let destination = result.map(FileChoice::first).map_err(String::from);
+            files.request(|| false, move || deliver(&origin, destination), move |outcome| {
+                owner.send(OwnerMsg::StrokeRecordingDelivered(match outcome {
+                    Outcome::Done(delivered) => delivered,
+                    Outcome::Cancelled => Ok(RecordingDelivery::Cancelled),
+                    Outcome::Failed(error) => Err(error),
+                }));
+            });
+        }));
         self.saving = true;
         Ok(())
     }

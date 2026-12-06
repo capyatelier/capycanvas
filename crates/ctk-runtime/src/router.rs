@@ -114,7 +114,7 @@ pub enum RoutedContentEvent {
     RequestClose,
 }
 
-pub trait ContentEventSink: Send + Sync + 'static {
+pub trait ContentEventSink: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static {
     fn on_content_event(&self, event: RoutedContentEvent);
 }
 

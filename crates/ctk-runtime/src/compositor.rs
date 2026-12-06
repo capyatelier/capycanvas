@@ -1,7 +1,7 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{
-    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, LoopBody, LoopSlot, PopupAck, ShellJoin,
+    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, LoopBody, LoopSlot, MaybeSend, MaybeSync, PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
 use crate::state::{
@@ -545,7 +545,7 @@ impl PooledPopupState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_if_ready<S: Send + Sync + 'static>(
+    fn render_if_ready<S: MaybeSend + MaybeSync + 'static>(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

@@ -15,12 +15,12 @@ use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSour
 use crate::filter_previews::FilterPreviewUpload;
 use ctk_runtime::platform::JobLane;
 use crate::owner_state::{
-    GesturePhase, OwnerMsg, OwnerQuery, StatusInterest, dark_theme_override_from_env,
+    GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
 };
 use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, ShellHandle, ShellJoin, StartGate};
+use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
@@ -340,7 +340,6 @@ pub struct OwnerInit {
     pub screen: Option<layer_ui::ScreenInfo>,
     pub non_canvas_focus: Arc<AtomicBool>,
     pub chrome: Arc<CapyChrome>,
-    pub status_activity: mpsc::Sender<StatusInterest>,
 }
 
 #[derive(Clone)]
@@ -580,8 +579,7 @@ struct OwnerRuntime {
     ui_tx: CapyUiSender,
     shared: Arc<SharedState>,
     chrome: Arc<CapyChrome>,
-    status_activity: mpsc::Sender<StatusInterest>,
-    status_live_ink: bool,
+    status: crate::system_status::StatusSampler,
     pending_system_status: Option<layer_ui_kit::components::header::SystemStatus>,
     pending_window_control_order: Option<ctk::WindowControlOrder>,
     session: UiSession<RenderWorker>,
@@ -1534,10 +1532,7 @@ impl OwnerRuntime {
 
     fn sync_status_activity(&mut self) {
         let live = self.session.engine().has_active_stroke() || self.session.engine().has_pending_input();
-        if live != self.status_live_ink {
-            self.status_live_ink = live;
-            let _ = self.status_activity.send(StatusInterest::LiveInk(live));
-        }
+        self.status.set_live_ink(live);
         if !live && let Some(status) = self.pending_system_status.take() {
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SystemStatus(status), Delivery::BeforeRender));
         }
@@ -2863,7 +2858,14 @@ impl OwnerRuntime {
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
         let pixel_work = init.loop_host.job_lane("capy-pixels")?;
-        let requests = HostRequests::new(init.loop_host.as_ref(), owner_tx.clone(), comp_tx.clone(), init.services.clone(), init.platform.clone())?;
+        let file_work = init.loop_host.job_lane("capy-file-requests")?;
+        let status_lane = init.loop_host.job_lane("capy-status")?;
+        let requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
+            init.platform.clone())?;
+        let (order_services, order_owner) = (init.services.clone(), owner_tx.clone());
+        status_lane.request(|| false, move || order_services.window_control_order(), move |order| {
+            if let Outcome::Done(Some(order)) = order { order_owner.send(OwnerMsg::WindowControlOrder(order)); }
+        });
         let mut rt = Self {
             loop_host: init.loop_host.clone(),
             parent: init.parent,
@@ -2923,7 +2925,7 @@ impl OwnerRuntime {
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             navigator: NavigatorRequest::default(),
-            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform),
+            recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform, file_work),
             measurement_generation: 0,
             last_measure_style: None,
             last_panel_batch: None,
@@ -2932,8 +2934,7 @@ impl OwnerRuntime {
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
             chrome: init.chrome,
-            status_activity: init.status_activity,
-            status_live_ink: false,
+            status: crate::system_status::StatusSampler::new(status_lane, init.services.clone(), owner_tx.clone()),
             pending_system_status: None,
             pending_window_control_order: None,
             drawing_tabs,
@@ -3260,7 +3261,13 @@ impl OwnerLoopState {
                 }
                 self.rt.drain_queued_requests();
             }
-            OwnerMsg::SystemStatus(status) => self.rt.pending_system_status = Some(status),
+            OwnerMsg::SystemStatusVisible(visible) => self.rt.status.set_visible(visible),
+            OwnerMsg::SystemStatusSampled(sample) => {
+                let now = self.rt.now_ns();
+                if let Some(status) = self.rt.status.sampled(now, sample) {
+                    self.rt.pending_system_status = Some(status);
+                }
+            }
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
@@ -3734,6 +3741,7 @@ impl ModelApp for OwnerLoopState {
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
         if adopting_color { next.at(now_wait + COLOR_ADOPTION_POLL_NS); }
+        if let Some(deadline) = self.rt.status.poll(now_wait) { next.at(deadline); }
         next
     }
 
@@ -5400,15 +5408,13 @@ mod tests {
         use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
         use layer_engine::recording::{Record, Recording, RecordingPhase};
         use ctk_runtime::services::*;
-        struct Chooser(mpsc::Sender<std::thread::ThreadId>, std::sync::Mutex<mpsc::Receiver<Option<PathBuf>>>);
+        struct Chooser(mpsc::Sender<Completion<FileChoice>>);
         impl PlatformServices for Chooser {
             fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
                 assert_eq!((&*request.title, &request.mode), ("Save stroke recording",
                     &FileChooserMode::Save { name: "stroke-recording.capystrokes".into() }));
                 assert_eq!(request.filters[0].extensions, ["capystrokes"]);
-                self.0.send(std::thread::current().id()).unwrap();
-                let choice = self.1.lock().unwrap().recv().unwrap();
-                done(Ok(choice.map_or(FileChoice::Cancelled, |path| FileChoice::Selected(vec![FileHandle::local(path)]))));
+                self.0.send(done).unwrap();
                 Pending::done()
             }
             fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
@@ -5420,8 +5426,7 @@ mod tests {
         impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (owner, messages) = owner_channel(Arc::new(Waker));
         let (requests, opened) = mpsc::channel();
-        let (choices, answers) = mpsc::channel();
-        let mut button = RecordingWork::new(owner, Arc::new(Chooser(requests, std::sync::Mutex::new(answers))));
+        let mut button = RecordingWork::new(owner, Arc::new(Chooser(requests)), crate::test_job_lane());
         let loc = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, loc.clone()).unwrap();
         session.set_viewport([1200., 800.], [1200, 800]).unwrap();
@@ -5449,7 +5454,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         for choice in [None, Some(dir.clone()), Some(file.clone())] {
             trigger(&mut button, &other);
-            assert_ne!(opened.recv_timeout(wait).unwrap(), std::thread::current().id());
+            let chosen = opened.recv_timeout(wait).unwrap();
             assert_eq!(button.view().phase, RecordingPhase::Ready);
             assert!(button.view().saving);
             if choice.is_none() {
@@ -5467,7 +5472,7 @@ mod tests {
             trigger(&mut button, &other);
             let canceled = choice.is_none();
             let success = choice.as_ref() == Some(&file);
-            choices.send(choice).unwrap();
+            chosen(Ok(choice.map_or(FileChoice::Cancelled, |path| FileChoice::Selected(vec![FileHandle::local(path)]))));
             let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
             assert_eq!(result.is_ok(), canceled || success);
             if canceled { assert_eq!(result, Ok(RecordingDelivery::Cancelled)); }

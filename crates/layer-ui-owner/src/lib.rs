@@ -8,6 +8,7 @@ mod waveform;
 mod pixel_work;
 mod proof_work;
 mod stroke_recording;
+mod system_status;
 mod brush_textures;
 
 pub use app::{CanvasHostInit, GpuApp, LaunchArgs, launch_args};

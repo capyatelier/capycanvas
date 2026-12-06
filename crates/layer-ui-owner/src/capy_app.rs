@@ -1,5 +1,5 @@
 use crate::owner::OwnerSender;
-use crate::owner_state::{FilterPreviewDemand, OwnerMsg, StatusInterest, dark_theme_override_from_env};
+use crate::owner_state::{FilterPreviewDemand, OwnerMsg, dark_theme_override_from_env};
 use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
@@ -723,7 +723,6 @@ impl ContentEventSink for CapyContentSink {
 pub struct CapyCtkApp {
     host: WorkspaceHost,
     non_canvas_focus: Arc<AtomicBool>,
-    status_subscription: Option<mpsc::Sender<StatusInterest>>,
     status_visible: bool,
     preview_token: u64,
     preview_targets: (bool, Option<u32>, u64),
@@ -745,7 +744,6 @@ impl CapyCtkApp {
         Self {
             host: WorkspaceHost::new(),
             non_canvas_focus,
-            status_subscription: None,
             status_visible: false,
             preview_token: 0,
             preview_targets: (false, None, 0),
@@ -766,16 +764,11 @@ impl CapyCtkApp {
         }
     }
 
-    pub(crate) fn with_status_subscription(mut self, tx: mpsc::Sender<StatusInterest>) -> Self {
-        self.status_subscription = Some(tx);
-        self
-    }
-
     fn sync_status_subscription(&mut self) {
         let visible = self.host.system_status_visible();
         if visible != self.status_visible {
             self.status_visible = visible;
-            if let Some(tx) = &self.status_subscription { let _ = tx.send(StatusInterest::Visible(visible)); }
+            self.chrome.owner.send(OwnerMsg::SystemStatusVisible(visible));
         }
     }
 
@@ -3158,18 +3151,18 @@ mod tests {
             None,
             &[layer_ui::HeaderItem::Clock, layer_ui::HeaderItem::Battery],
         );
-        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
-        let (status_tx, status_rx) = mpsc::channel();
+        let (owner, owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let status_rx = || owner_rx.try_iter().find_map(|msg| match msg { OwnerMsg::SystemStatusVisible(visible) => Some(visible), _ => None });
         let mut app = CapyCtkApp::new(
             Arc::new(AtomicBool::new(false)),
             owner,
             Arc::new(CapyChrome::default()),
-        ).with_status_subscription(status_tx);
+        );
         app.set_accessibility_active(true);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
         let _ = app.build_scene([1400.0, 900.0], 1.0, 0);
 
-        assert!(status_rx.try_recv().is_err());
+        assert_eq!(status_rx(), None);
         let hidden_out = app.notify(AppEvent::Custom {
             query: CapyUiEvent::SystemStatus(SystemStatus {
                 clock_text: Some("09:41".into()),
@@ -3189,7 +3182,7 @@ mod tests {
             ctk::WindowCapabilities::default(),
         );
         let _ = app.notify(AppEvent::WindowChrome(fs));
-        assert!(matches!(status_rx.try_recv(), Ok(StatusInterest::Visible(true))));
+        assert_eq!(status_rx(), Some(true));
         let _ = app.build_scene([1400.0, 900.0], 1.0, 2_000);
 
         let visible_out = app.notify(AppEvent::Custom {
@@ -3202,9 +3195,9 @@ mod tests {
             now_ns: 3_000,
         });
         assert!(visible_out.dirty.rebuild);
-        assert!(status_rx.try_recv().is_err());
+        assert_eq!(status_rx(), None);
         let _ = app.notify(AppEvent::WindowChrome(ctk::WindowChromeState::default()));
-        assert!(matches!(status_rx.try_recv(), Ok(StatusInterest::Visible(false))));
+        assert_eq!(status_rx(), Some(false));
     }
 
     fn sample_waveform() -> layer_core::color::histogram::Histogram {

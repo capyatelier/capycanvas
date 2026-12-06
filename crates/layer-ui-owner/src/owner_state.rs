@@ -20,12 +20,6 @@ pub struct DecodedFilterPreview {
     pub rgba: Vec<u8>,
 }
 
-#[derive(Clone, Copy)]
-pub enum StatusInterest {
-    Visible(bool),
-    LiveInk(bool),
-}
-
 pub struct BrushPixelsReady {
     pub ticket: u64,
     pub key: ctk_runtime::state::TextureKey,
@@ -83,7 +77,8 @@ pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
 
 pub enum OwnerMsg {
     HostCompleted(crate::owner::HostCompletion),
-    SystemStatus(layer_ui_kit::components::header::SystemStatus),
+    SystemStatusVisible(bool),
+    SystemStatusSampled(crate::system_status::StatusSample),
     WindowControlOrder(ctk::WindowControlOrder),
     Contact {
         batch: content_input::ContentBatch,

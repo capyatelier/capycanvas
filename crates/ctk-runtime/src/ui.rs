@@ -1,7 +1,7 @@
 use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route};
 use crate::lifecycle::PlatformEvent;
-use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopSlot, ShellHandle, ShellJoin};
+use crate::platform::{AccessibilityFactory, AccessibilityPlatform, LoopBody, LoopSlot, MaybeSend, MaybeSync, ShellHandle, ShellJoin};
 use crate::services::{ClipboardSource, DataKinds, DataPayload, DropInput, PlatformServices};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
@@ -233,10 +233,10 @@ impl From<AppDirty> for NotifyOutcome {
     }
 }
 
-pub trait CtkApp: Send + 'static {
-    type Snapshot: Send + Sync + 'static;
-    type Action: Send + 'static;
-    type Query: Send + 'static;
+pub trait CtkApp: MaybeSend + 'static {
+    type Snapshot: MaybeSend + MaybeSync + 'static;
+    type Action: MaybeSend + 'static;
+    type Query: MaybeSend + 'static;
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate;
 
@@ -375,7 +375,7 @@ pub enum UiCoalesceKey {
     ScrollSync(ScrollAreaKey),
 }
 
-impl<S: Send + Sync + 'static, Q: Send + 'static> ModelMsg for UiMsg<S, Q> {
+impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for UiMsg<S, Q> {
     type Key = UiCoalesceKey;
 
     fn route(&self) -> Route {
@@ -1496,7 +1496,7 @@ mod tests {
         assert_eq!(a11y.updates[2].nodes.len(), 3);
     }
 
-    fn test_ui_channel<S: Send + Sync + 'static, Q: Send + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
+    fn test_ui_channel<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
         use crate::platform::LoopHost;
         let slot = crate::platform::ThreadLoopHost::default().register(crate::platform::UI_STAGE, "ctk-ui").unwrap();
         let (tx, rx) = ctk_loop::channel(slot.waker.clone());
