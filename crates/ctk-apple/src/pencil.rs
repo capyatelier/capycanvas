@@ -258,6 +258,79 @@ mod tests {
             .map(|sample| (sample.phase, sample.estimate.map(|estimate| (estimate.token.get(), estimate.more_expected)))).collect())).collect()
     }
 
+    fn recorded_touch(field: &str) -> PencilTouch {
+        let values: Vec<&str> = field.split(',').collect();
+        let number = |index: usize| values[index].parse::<f64>().unwrap();
+        PencilTouch {
+            location: [number(0), number(1)],
+            pressure: number(2) as f32,
+            altitude: number(3),
+            azimuth: number(4),
+            roll: number(5),
+            distance: number(6) as f32,
+            time_ns: values[7].parse().unwrap(),
+            update: values[8].parse().ok(),
+            estimated: values[9].parse().unwrap(),
+            expecting: values[10].parse().unwrap(),
+        }
+    }
+
+    fn replay(trace: &str) -> (PencilInput, Vec<ContentBatch>) {
+        let mut pencil = PencilInput::default();
+        let mut batches = Vec::new();
+        for line in trace.lines().filter(|line| !line.is_empty()) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields[0] {
+                "touches" => {
+                    let phase = match fields[1] { "Down" => PenPhase::Down, "Move" => PenPhase::Move, "Up" => PenPhase::Up, _ => PenPhase::Cancel };
+                    let (coalesced, predicted): (usize, usize) = (fields[4].parse().unwrap(), fields[5].parse().unwrap());
+                    let touches: Vec<PencilTouch> = fields[6..].iter().map(|field| recorded_touch(field)).collect();
+                    assert_eq!(touches.len(), coalesced + predicted, "{line}");
+                    let (scale, received) = (fields[2].parse().unwrap(), fields[3].parse().unwrap());
+                    pencil.touches(1, phase, &touches[..coalesced], &touches[coalesced..], scale, received, |batch| batches.push(batch));
+                }
+                "update" => batches.extend(pencil.update(&recorded_touch(fields[2]), fields[1].parse().unwrap())),
+                "hover" => batches.extend(pencil.hover(&recorded_touch(fields[3]), fields[1].parse().unwrap(), fields[2].parse().unwrap())),
+                other => panic!("unknown recorded callback {other}"),
+            }
+        }
+        (pencil, batches)
+    }
+
+    #[test]
+    fn recorded_pencil_sessions_replay_into_ordered_batches_whose_corrections_follow_their_samples() {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pencil");
+        let mut traces = 0;
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            let (pencil, batches) = replay(&std::fs::read_to_string(&path).unwrap());
+            let name = path.display();
+            let mut issued = std::collections::HashSet::new();
+            let mut last_real_ns = 0;
+            let real: Vec<&Sample> = batches.iter().filter(|batch| batch.kind == BatchKind::Real).flat_map(|batch| batch.samples.as_slice()).filter(|sample| sample.phase != PenPhase::Hover).collect();
+            assert_eq!(real.first().map(|sample| sample.phase), Some(PenPhase::Down), "{name}: a contact starts with Down");
+            assert!(matches!(real.last().map(|sample| sample.phase), Some(PenPhase::Up | PenPhase::Cancel)), "{name}: a contact ends with a lift");
+            for batch in &batches {
+                assert!(batch.validate().is_ok(), "{name}: {:?} batch is invalid", batch.kind);
+                for sample in batch.samples.as_slice() {
+                    match batch.kind {
+                        BatchKind::Real if sample.phase != PenPhase::Hover => {
+                            assert!(sample.time_ns >= last_real_ns, "{name}: real samples never go back in time");
+                            last_real_ns = sample.time_ns;
+                            issued.extend(sample.estimate.map(|estimate| estimate.token));
+                        }
+                        BatchKind::Predicted => assert!(sample.estimate.is_none() && sample.phase == PenPhase::Move, "{name}: predictions are plain moves"),
+                        BatchKind::Correction => assert!(sample.estimate.is_some_and(|estimate| issued.contains(&estimate.token)), "{name}: a correction follows its sample"),
+                        _ => {}
+                    }
+                }
+            }
+            assert!(!pencil.drawing(), "{name}: the replay ends with no open contact");
+            traces += 1;
+        }
+        assert!(traces > 0, "no recorded Pencil traces in {}", directory.display());
+    }
+
     #[test]
     fn uikit_pencil_touches_become_real_predicted_and_correction_batches_keyed_by_estimate_tokens() {
         use BatchKind::{Correction, Predicted, Real};
