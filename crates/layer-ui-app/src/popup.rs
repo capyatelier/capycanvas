@@ -32,9 +32,8 @@ impl AppPopupKey {
 
     pub(crate) fn menu_target(&self) -> Option<MenuTarget> {
         Some(match self {
-            Self::Application(_) | Self::LayerBlend { .. } | Self::WorkspaceSwitcher | Self::DrawingSelector
-                | Self::HeaderOverflow { .. } => MenuTarget::Button,
-            Self::WorkspaceOptions => MenuTarget::WorkspaceOptions,
+            Self::Application(_) | Self::LayerBlend { .. } | Self::WorkspaceSwitcher | Self::WorkspaceOptions
+                | Self::DrawingSelector | Self::HeaderOverflow { .. } => MenuTarget::Button,
             Self::CanvasBarMenu { .. } => MenuTarget::CanvasBar,
             Self::ColorContext { target, .. } | Self::Context { target, .. } => MenuTarget::Customization { target: *target },
             Self::LayerContext { .. } => MenuTarget::LayerRow,
@@ -151,6 +150,11 @@ fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
 mod tests {
     use super::*;
     use layer_ui::{CommandId, ContextMenuItem, WorkspaceCommand};
+
+    #[test]
+    fn workspace_options_button_presents_like_gtk_menu_buttons() {
+        assert_eq!(AppPopupKey::WorkspaceOptions.menu_target(), Some(MenuTarget::Button));
+    }
 
     #[test]
     fn menu_sections_preserves_headings_icons_keep_open_checks_and_recursive_submenus() {
