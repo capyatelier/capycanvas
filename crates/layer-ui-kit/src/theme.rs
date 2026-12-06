@@ -5,14 +5,14 @@ use ctk::style::defaults::{
     DefaultTabBarClass, DefaultTheme, DefaultToastClass,
 };
 use ctk::{
-    AnimProp, Border, BorderTokens, ButtonCatalog, ButtonStyle,
-    CheckboxCatalog, CheckboxStyle, ColorTokens, Curve, DialogCatalog, DialogStyle,
+    Border, BorderTokens, ButtonCatalog, ButtonStyle,
+    CheckboxCatalog, CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ReorderCatalog, ReorderStyle,
     ScrollbarCatalog, ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog,
     SeparatorStyle, Shadow, SliderCatalog, SliderStyle, SpacingTokens, SurfaceCatalog, SurfaceTone,
     TabBarCatalog, TabBarStyle, TextFieldKind, TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle,
-    ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, Transition, TypeStyle,
+    ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, hash_key,
 };
 use ctk_scene::{Color, Rect, ShapeKind};
@@ -32,8 +32,6 @@ use layer_ui::{
 
 pub const UI_FONT_PX: f32 = UI_TEXT_PT as f32 * 96.0 / 72.0;
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
-const HOVER_TR: Transition =
-    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
 
 pub const CAPY_ICONS: IconNames = IconNames {
     check: "layer-check-symbolic",
@@ -833,7 +831,7 @@ impl ButtonCatalog for CapyTheme {
             icon_size: m.icon.md,
             pad_x: m.spacing.md,
             gap: m.spacing.md,
-            transition: Some(HOVER_TR),
+            transition: Some(m.motion.control_state()),
         };
         let (hover_a, press_a) = match class {
             CapyButton::Header | CapyButton::Pill => (0.10, 0.16),
@@ -1394,7 +1392,7 @@ impl WindowControlsCatalog for CapyTheme {
             maximize_icon: m.icons.name(IconRole::WindowMaximize),
             restore_icon: m.icons.name(IconRole::WindowRestore),
             close_icon: m.icons.name(IconRole::WindowClose),
-            transition: Some(HOVER_TR),
+            transition: Some(m.motion.control_state()),
         }
     }
 }

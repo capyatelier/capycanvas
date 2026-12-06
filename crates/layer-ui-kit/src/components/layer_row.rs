@@ -1,9 +1,8 @@
 use std::hash::Hash;
-use std::time::Duration;
 
 use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_node};
-use ctk::{AnimProp, Border, Curve, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, Transition, place};
+use ctk::{Border, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, StrokeAlign, TextAlign, TextTruncate};
 pub use layer_ui::LayerRowControl;
 use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
@@ -23,7 +22,6 @@ pub const LAYER_TRAIL_COL_WIDTH: f32 = 20.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerIconTone { Panel, Row, Blocked }
 
-pub const SELECTION_RING: Transition = Transition::new(AnimProp::Opacity, Curve::EASE_OUT_QUAD, Duration::from_millis(200));
 const GRIP_DIM: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -519,18 +517,20 @@ fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rec
 }
 
 pub fn paint_selection_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radius: f32, key: impl Hash, selected: bool) {
-    let progress = ctx.transition_value(("selection-ring", key), if selected { 1.0 } else { 0.0 }, Some(SELECTION_RING));
+    let progress = ctx.transition_value(("selection-ring", key), if selected { 1.0 } else { 0.0 }, Some(theme.metrics.motion.control_state()));
     if progress <= 0.0 { return; }
     let accent = theme.palette.accent;
     ctx.declare(rect).radii(Radii::uniform(radius)).shape(theme.metrics.radius.corner_shape)
         .stroke(accent.with_alpha(accent.0[3] * progress), 3.0 * progress, 4.0 - 6.0 * progress, StrokeAlign::Outside).finish();
 }
 
-fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction) {
-    let alpha = if state.contains(Interaction::DISABLED) { return }
+fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, key: impl Hash, state: Interaction) {
+    let target = if state.contains(Interaction::DISABLED) { 0.0 }
         else if state.is_pressed() { 0.16 }
         else if state.is_hovered() { 0.08 }
-        else { return };
+        else { 0.0 };
+    let alpha = ctx.transition_value(("tile-state", key), target, Some(theme.metrics.motion.control_state()));
+    if alpha <= 0.0 { return; }
     ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
         .fill(theme.palette.text.with_alpha(alpha)).finish();
 }
@@ -544,11 +544,11 @@ pub fn paint_layer_thumbnail<T, O>(
 ) {
     let c = &theme.palette;
     if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
-        tile_state(ctx, theme, spec.rect, spec.state);
+        tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
         ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
     } else {
         tile_background(ctx, theme, spec.rect, None);
-        tile_state(ctx, theme, spec.rect, spec.state);
+        tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
         tile_content(ctx, theme, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
     }
     tile_ring(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
@@ -570,7 +570,7 @@ pub fn paint_layer_mask_thumbnail<T, O>(
 ) {
     let c = &theme.palette;
     tile_background(ctx, theme, rect, None);
-    tile_state(ctx, theme, rect, state);
+    tile_state(ctx, theme, rect, &ring, state);
     let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
     let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
     tile_content(ctx, theme, rect, texture_id, tint, Some(fill));
@@ -586,7 +586,7 @@ pub fn paint_paper_tile<T, O>(
 ) {
     let c = &theme.palette;
     tile_background(ctx, theme, rect, Some(mix_opaque(c.panel_opaque, c.text, 0.14)));
-    tile_state(ctx, theme, rect, state);
+    tile_state(ctx, theme, rect, &ring, state);
     if texture_id.is_some() {
         tile_content(ctx, theme, rect, texture_id, Color::WHITE, None);
     } else {

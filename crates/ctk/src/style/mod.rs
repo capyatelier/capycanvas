@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ctk_scene::{Color, Rect, ShapeKind};
 
-use crate::anim::{Curve, Transition};
+use crate::anim::{AnimProp, Curve, Transition};
 use crate::interaction::Interaction;
 
 pub mod defaults;
@@ -173,6 +173,10 @@ impl MotionTokens {
             curve: self.ease_out, scale: self.enter_scale, offset: self.enter_offset,
         }
     }
+
+    pub const fn control_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.ease_out_quad, self.fast) }
+
+    pub const fn toggle(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.fast) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -251,7 +255,7 @@ pub trait SliderCatalog {
 pub struct ToggleStyle {
     pub shape: ShapeKind, pub track_fill: Color, pub track_border: Border, pub knob_fill: Color,
     pub knob_diameter: f32, pub width: f32, pub height: f32,
-    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+    pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>, pub slide: Option<Transition>,
 }
 
 pub trait ToggleCatalog {

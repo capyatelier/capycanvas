@@ -19,7 +19,7 @@ use crate::theme::{CapySurface, CapyTheme};
 pub use layer_ui::{BUBBLE_DISABLED_ALPHA, BUBBLE_HOMING_ALPHA, BUBBLE_HOMING_SCALE, BUBBLE_LIFTED_SCALE};
 use layer_ui::BUBBLE_RING_DISABLED_ALPHA;
 pub fn bubble_lift_transition() -> ctk::Transition {
-    ctk::Transition::new(ctk::AnimProp::Scale, crate::CAPY_METRICS.motion.ease_out, std::time::Duration::from_millis(120))
+    ctk::Transition { prop: ctk::AnimProp::Scale, ..crate::CAPY_METRICS.motion.control_state() }
 }
 pub fn bubble_fade_transition(returning: bool) -> ctk::Transition {
     let fade = ctk::Transition::new(ctk::AnimProp::Opacity, ctk::Curve::Smoothstep, std::time::Duration::from_millis(140));

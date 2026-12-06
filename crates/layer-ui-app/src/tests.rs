@@ -10636,13 +10636,44 @@ fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_sq
     host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 2_000_000);
     let start = host.build_scene(viewport, 1., Some(true), 2_000_000);
     assert!(ring(&start, after).is_none() && ring(&start, before).is_some_and(|r| r.0 == 3.));
-    let mid = host.build_scene(viewport, 1., Some(true), 102_000_000);
+    let mid = host.build_scene(viewport, 1., Some(true), 52_000_000);
     let (growing, shrinking) = (ring(&mid, after).unwrap(), ring(&mid, before).unwrap());
     assert!(growing.0 > 1.5 && growing.0 < 3. && growing.1 > -2. && growing.1 < 1. && growing.2 < 1., "{growing:?}");
     assert!((growing.0 + shrinking.0 - 3.).abs() < 0.01 && (growing.1 + shrinking.1 - 2.).abs() < 0.01, "deselect reverses the same transition");
     let end = host.build_scene(viewport, 1., Some(true), 260_000_000);
     assert_eq!((ring(&end, after).map(|r| (r.0, r.1)), ring(&end, before)), (Some((3., -2.)), None));
     assert!(!end.animating);
+}
+
+#[test]
+fn mounted_control_hover_eases_on_the_fast_state_token_and_reduced_motion_is_instant() {
+    let viewport = [1600., 1000.];
+    let fast = layer_ui_kit::CAPY_METRICS.motion.fast.as_nanos() as u64;
+    for reduced in [false, true] {
+        let mut session = test_session();
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+        host.build_scene(viewport, 1., Some(true), 0);
+        let blend = host.target_rect(TargetQuery::LayerBlend).unwrap();
+        let fill = |built: &crate::host::BuiltScene| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, fill, transform, .. } if world_rect_of_cmd(&built.scene, *rect, *transform) == blend => Some(*fill),
+            _ => None,
+        }).unwrap();
+        let rest = fill(&host.build_scene(viewport, 1., Some(true), 1_000_000));
+        host.pointer_hover(Some([blend.x + blend.width * 0.5, blend.y + blend.height * 0.5]), 2_000_000);
+        let [start, mid, end] = [2_000_000, 2_000_000 + fast / 2, 2_000_000 + fast].map(|t| host.build_scene(viewport, 1., Some(true), t));
+        let hovered = fill(&end);
+        assert_ne!(hovered, rest);
+        assert!(!end.animating, "the hover settles within the fast token");
+        if reduced {
+            assert!(fill(&start) == hovered && !start.animating, "reduced motion shows the hover at once");
+        } else {
+            assert_eq!(fill(&start), rest, "the hover eases from the resting fill");
+            let between = fill(&mid);
+            assert!(between != rest && between != hovered && mid.animating, "{between:?}");
+        }
+    }
 }
 
 #[test]

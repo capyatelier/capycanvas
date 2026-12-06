@@ -1,8 +1,6 @@
-use std::time::Duration;
-
 use ctk_scene::Color;
 
-use crate::anim::{AnimProp, Curve, Transition};
+use crate::anim::Transition;
 use crate::interaction::Interaction;
 use crate::style::{
     Border, ButtonCatalog, ButtonStyle, CheckboxCatalog,
@@ -14,9 +12,6 @@ use crate::style::{
     Tokens, TooltipCatalog, TooltipStyle, TypeStyle, WindowControlsCatalog, WindowControlsStyle,
     ReorderCatalog, ReorderStyle,
 };
-
-const HOVER_TR: Transition =
-    Transition::new(AnimProp::Opacity, Curve::Smoothstep, Duration::from_millis(150));
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DefaultClass;
@@ -75,6 +70,8 @@ impl DefaultTheme {
     const fn regular_sized(size: f32, line_height: f32) -> TypeStyle {
         TypeStyle { size, line_height, weight: 400.0 }
     }
+
+    const fn control_transition(&self) -> Option<Transition> { Some(self.tokens.motion.control_state()) }
 
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.is_focus_visible().then_some(FocusRing {
@@ -142,7 +139,7 @@ impl ButtonCatalog for DefaultTheme {
             radius: t.radius.control, shape: t.radius.corner_shape,
             text_color, icon_color: text_color, text: t.typography.label,
             icon_size: t.icon.md, pad_x: t.spacing.lg, gap: t.spacing.md,
-            transition: Some(HOVER_TR),
+            transition: self.control_transition(),
         }
     }
 }
@@ -184,7 +181,7 @@ impl SliderCatalog for DefaultTheme {
             readout_color: self.fg(class == DefaultSliderClass::Labeled || state.is_disabled()),
             label_text: Self::regular(t.typography.body), readout_text,
             text_inset_x: t.spacing.md,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -198,7 +195,8 @@ impl ToggleCatalog for DefaultTheme {
             shape: self.tokens.radius.corner_shape, track_fill: self.toggle_fill(state), track_border: self.press_border(state),
             knob_fill: if state.is_disabled() { c.secondary_text } else { c.accent_fg },
             knob_diameter: 16.0, width: 40.0, height: 20.0,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
+            slide: Some(self.tokens.motion.toggle()),
         }
     }
 }
@@ -215,7 +213,7 @@ impl CheckboxCatalog for DefaultTheme {
             check_color: c.accent_fg, check_size: t.icon.chevron,
             label_color: self.fg(state.is_disabled()),
             label_text: Self::regular(t.typography.body), gap: t.spacing.md,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -237,7 +235,7 @@ impl SegmentedCatalog for DefaultTheme {
             item_fill, item_border: Border::NONE, item_radius: t.radius.md,
             text_color: fg, icon_color: fg,
             text: Self::regular(t.typography.caption), icon_size: t.icon.sm,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -263,7 +261,7 @@ impl MenuButtonCatalog for DefaultTheme {
             metrics: MenuButtonMetrics { pad_x: 8.0, icon_pad_x: 6.0, icon_size: t.icon.sm, icon_gap: 5.0,
                 chevron_size: t.icon.chevron, text_gap: 4.0 },
             dropdown_icon: t.icons.name(IconRole::DropdownArrow),
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -292,7 +290,7 @@ impl TextInputCatalog for DefaultTheme {
             placeholder_color: c.secondary_text, selection_fill: c.accent.with_alpha(0.32),
             preedit_color: c.accent, caret_color: c.text, caret_width: t.border.emphasis,
             text: Self::regular(t.typography.label), pad_x: t.spacing.sm,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -325,7 +323,7 @@ impl TabBarCatalog for DefaultTheme {
             grip_dot_color: c.secondary_text.with_alpha(0.45),
             grip_dot_radius: 1.5, grip_dot_spacing: 5.0, grip_min_width: 24.0,
             min_tab_width: 28.0, min_text_width: 56.0,
-            focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
+            focus_ring: self.focus_ring(state), transition: self.control_transition(),
         }
     }
 }
@@ -343,7 +341,7 @@ impl ScrollbarCatalog for DefaultTheme {
             thumb_fill: self.tokens.color.secondary_text.with_alpha(alpha),
             end_inset: 2., edge_inset: 2., min_length: 20.,
             thickness: if state.is_hovered() || state.is_pressed() { 6.0 } else { 4.0 },
-            transition: Some(HOVER_TR),
+            transition: self.control_transition(),
         }
     }
 }
@@ -385,7 +383,7 @@ impl MenuCatalog for DefaultTheme {
             check_icon: t.icons.name(IconRole::Check),
             back_icon: t.icons.name(IconRole::SubmenuBack),
             submenu_icon: t.icons.name(IconRole::SubmenuArrow),
-            transition: Some(HOVER_TR),
+            transition: self.control_transition(),
             motion: t.motion.popup(),
         }
     }
@@ -487,7 +485,7 @@ impl WindowControlsCatalog for DefaultTheme {
             maximize_icon: t.icons.name(IconRole::WindowMaximize),
             restore_icon: t.icons.name(IconRole::WindowRestore),
             close_icon: t.icons.name(IconRole::WindowClose),
-            transition: Some(HOVER_TR),
+            transition: self.control_transition(),
         }
     }
 }

@@ -289,6 +289,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.resolve(key, bits, target, transition, self.now_ns)
     }
 
+    pub fn transition_control_value(&mut self, part: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
+        let Some((key, _)) = self.last_control_key else { return target };
+        self.transition_value((key, part), target, transition)
+    }
+
     pub fn transition_value(&mut self, key: impl Hash, target: f32, transition: Option<Transition>) -> f32 {
         let Some(transitions) = self.transitions else { return target };
         self.out.mark_used_interaction();
