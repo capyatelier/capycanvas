@@ -3926,10 +3926,10 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     t.button_serials.push((button, pressed, serial));
                 }
             }
-            zwp_tablet_tool_v2::Event::Frame { .. } => {
+            zwp_tablet_tool_v2::Event::Frame { time } => {
                 let now = monotonic_ns();
                 let scale = state.scale as f32;
-                if let Some(committed) = state.tablet.commit_frame(&tid, [0.0, 0.0], scale, now) {
+                if let Some(committed) = state.tablet.commit_frame(&tid, [0.0, 0.0], scale, time, now) {
                     let tool_id = committed.device_id;
                     let pen_secondary_serial = committed
                         .button_serials

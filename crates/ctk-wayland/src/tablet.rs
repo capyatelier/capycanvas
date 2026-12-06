@@ -140,6 +140,7 @@ pub(crate) struct TabletRegistry {
     pub(crate) tablets: HashMap<ObjectId, TabletMetadata>,
     pub(crate) tools: HashMap<ObjectId, ToolState>,
     next_device_id: u64,
+    clock: crate::clock::WaylandEventClock,
 }
 
 pub(crate) struct CommittedPenFrame {
@@ -181,9 +182,11 @@ impl TabletRegistry {
         tool_id: &ObjectId,
         content_origin_logical: [f32; 2],
         scale: f32,
-        timestamp_ns: u64,
+        event_ms: u32,
+        receipt_ns: u64,
     ) -> Option<CommittedPenFrame> {
         let tool = self.tools.get_mut(tool_id)?;
+        let timestamp_ns = self.clock.timestamp_ns(event_ms, receipt_ns);
         let device_id = tool.device_id;
         let tablet = tool.active_tablet.as_ref().and_then(|tid| self.tablets.get(tid));
         let (device, flags) = tool.ensure_device(tablet);
@@ -383,7 +386,7 @@ mod tests {
             tool.pressure = 0.5;
         }
 
-        let warm = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000).unwrap();
+        let warm = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000, 1_000_000_000).unwrap();
         let warm_batch = warm.batch.unwrap();
         assert_eq!(warm_batch.last().phase, PenPhase::Down);
         assert_eq!(registry.tools[&tool_id].hover_position(), None);
@@ -403,7 +406,7 @@ mod tests {
                 tool.pending_motion = true;
 
                 let frame = registry
-                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000 + u64::from(step) * 4_000)
+                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_000 + step * 4, 1_000_000_000 + u64::from(step) * 4_000_000)
                     .unwrap();
                 assert!(frame.button_serials.is_empty());
                 let batch = frame.batch.unwrap();
@@ -417,7 +420,7 @@ mod tests {
                 tool.pending_up = true;
                 tool.pressure = 0.0;
             }
-            let up = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000).unwrap();
+            let up = registry.commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_300, 1_300_000_000).unwrap();
             let up_batch = up.batch.unwrap();
             assert_eq!(up_batch.last().phase, PenPhase::Up);
             assert_eq!(registry.tools[&tool_id].hover_position(), Some(registry.tools[&tool_id].logical_position));
@@ -429,7 +432,7 @@ mod tests {
                 tool.logical_position = [200.0 + step as f32, 260.0];
                 tool.pending_motion = true;
                 let hover = registry
-                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 300_000 + u64::from(step) * 4_000)
+                    .commit_frame(&tool_id, [0.0, 0.0], 2.0, 1_300 + step * 4, 1_300_000_000 + u64::from(step) * 4_000_000)
                     .unwrap();
                 let batch = hover.batch.unwrap();
                 assert_eq!(batch.last().phase, PenPhase::Hover);
@@ -441,5 +444,26 @@ mod tests {
 
         assert_eq!(samples_emitted, 81);
         assert_eq!(allocs, 0);
+    }
+
+    #[test]
+    fn fl3_tablet_samples_delivered_late_keep_their_event_times() {
+        let (socket, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let queue = conn.new_event_queue::<DummyWaylandState>();
+        let tool_id = conn.display().sync(&queue.handle(), ()).id();
+        let mut registry = TabletRegistry::default();
+        registry.register_tool(tool_id.clone());
+        let mut times = Vec::new();
+        for step in 0..4u32 {
+            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            tool.surface = TabletSurface::Toplevel;
+            tool.pending_down = step == 0;
+            tool.pending_motion = true;
+            let delivered_together_ns = 5_012_400_000;
+            let frame = registry.commit_frame(&tool_id, [0.0, 0.0], 1.0, 5_000 + step * 4, delivered_together_ns).unwrap();
+            times.push(frame.batch.unwrap().last().time_ns);
+        }
+        assert_eq!(times, [5_000_999_999, 5_004_999_999, 5_008_999_999, 5_012_400_000]);
     }
 }
