@@ -60,9 +60,13 @@ impl PreferredColor {
     }
 
     fn working_space(&self) -> ChromeWorkingSpace {
-        use manager::TransferFunction as T;
-        match self.transfer {
-            Some(T::St2084Pq | T::Hlg) => ChromeWorkingSpace::Rec2100Pq,
+        use manager::{Primaries as P, TransferFunction as T};
+        match (self.primaries, self.transfer) {
+            (Some(P::Srgb), Some(T::Srgb | T::ExtSrgb | T::CompoundPower24 | T::ExtLinear))
+            | (Some(P::Bt2020), Some(T::ExtLinear)) => ChromeWorkingSpace::Srgb,
+            (Some(P::Srgb | P::Pal | P::Ntsc | P::Bt2020 | P::DisplayP3),
+             Some(T::Gamma22 | T::Gamma28 | T::Bt1886 | T::ExtLinear | T::Srgb | T::ExtSrgb |
+                  T::CompoundPower24 | T::St2084Pq | T::Hlg)) => ChromeWorkingSpace::Rec2100Pq,
             _ => ChromeWorkingSpace::Srgb,
         }
     }

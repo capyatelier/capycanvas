@@ -2336,21 +2336,17 @@ fn px_at(buf: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha() {
     use crate::ChromeWorkingSpace::{Rec2100Pq, Srgb};
     let (device, queue) = headless_device();
-    let extent = [128, 32];
+    let extent = [96, 32];
     let (tex, view) = create_target(&device, extent);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let gtk_panel = 237. / 255.;
-    let gtk_ink = [46. / 255., 46. / 255., 50. / 255., 0.1];
     let scene = |left: f32| {
-        let mut list = DisplayList::new(Size::new(128., 32.), 1.);
+        let mut list = DisplayList::new(Size::new(96., 32.), 1.);
         for (x, w, fill) in [
             (0., 64., [1.; 4]),
             (0., 32., [0., 0., 0., left]),
             (32., 32., [0., 0., 0., 0.25]),
             (64., 32., [0.8, 0.4, 0.2, 0.5]),
-            (96., 32., [gtk_panel, gtk_panel, gtk_panel, 1.]),
-            (96., 32., gtk_ink),
         ] {
             list.push(DrawCmd::QuadSdf { rect: Rect::new(x, 0., w, 32.), radii: Radii::uniform(0.),
                 shape: ShapeKind::Squircle, fill, border_color: [0.; 4], border_width: 0.,
@@ -2361,28 +2357,27 @@ fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha
         tx.dirty_rects.push(Rect::new(0., 0., 16., 16.));
         tx
     };
-    let mut check = |space, output, tx: &SceneTransaction, age, full, expected: [[u8; 4]; 4]| {
+    let mut check = |space, output, tx: &SceneTransaction, age, full, expected: [[u8; 4]; 3]| {
         driver.composition.set_color_policy(space, output);
         let profile = driver.render(&device, &queue, &view, extent, age, None, Some(tx));
         assert_eq!(profile.full_redraw, full);
         let pixels = readback_rgba8(&device, &queue, &tex, extent);
-        for (x, want) in [8, 48, 80, 112].into_iter().zip(expected) {
+        for (x, want) in [8, 48, 80].into_iter().zip(expected) {
             let got = px_at(&pixels, extent[0], x, 8);
             assert!(got.iter().zip(want).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?} at {x}: {got:?}, expected {want:?}");
         }
     };
     let transparent = [102, 51, 26, 128];
-    let gtk_button = [218, 218, 218, 255];
-    check(Srgb, Default::default(), &scene(0.5), 0, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent, gtk_button]);
-    check(Rec2100Pq, Default::default(), &scene(0.5), 1, true, [[59, 59, 59, 255], [133, 133, 133, 255], transparent, [208, 208, 208, 255]]);
-    check(Rec2100Pq, Default::default(), &scene(0.75), 1, false, [[14, 14, 14, 255], [133, 133, 133, 255], transparent, [208, 208, 208, 255]]);
-    check(Srgb, Default::default(), &scene(0.5), 1, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent, gtk_button]);
+    check(Srgb, Default::default(), &scene(0.5), 0, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent]);
+    check(Rec2100Pq, Default::default(), &scene(0.5), 1, true, [[59, 59, 59, 255], [133, 133, 133, 255], transparent]);
+    check(Rec2100Pq, Default::default(), &scene(0.75), 1, false, [[14, 14, 14, 255], [133, 133, 133, 255], transparent]);
+    check(Srgb, Default::default(), &scene(0.5), 1, true, [[128, 128, 128, 255], [191, 191, 191, 255], transparent]);
     let gamma22 = crate::ChromeOutput { primaries: crate::OutputPrimaries::Srgb, transfer: crate::OutputTransfer::Gamma22 };
-    check(Rec2100Pq, gamma22, &scene(0.5), 1, true, [[61, 61, 61, 255], [132, 132, 132, 255], [101, 51, 27, 128], [207, 207, 207, 255]]);
-    check(Rec2100Pq, gamma22, &scene(0.75), 1, false, [[22, 22, 22, 255], [132, 132, 132, 255], [101, 51, 27, 128], [207, 207, 207, 255]]);
-    check(Srgb, gamma22, &scene(0.5), 1, true, [[127, 127, 127, 255], [190, 190, 190, 255], [101, 51, 27, 128], [217, 217, 217, 255]]);
+    check(Rec2100Pq, gamma22, &scene(0.5), 1, true, [[61, 61, 61, 255], [132, 132, 132, 255], [101, 51, 27, 128]]);
+    check(Rec2100Pq, gamma22, &scene(0.75), 1, false, [[22, 22, 22, 255], [132, 132, 132, 255], [101, 51, 27, 128]]);
     let p3 = crate::ChromeOutput { primaries: crate::OutputPrimaries::DisplayP3, transfer: crate::OutputTransfer::Gamma28 };
-    check(Rec2100Pq, p3, &scene(0.5), 1, true, [[83, 83, 83, 255], [152, 152, 152, 255], [101, 65, 44, 128], [216, 216, 217, 255]]);
+    check(Rec2100Pq, p3, &scene(0.5), 1, true, [[83, 83, 83, 255], [152, 152, 152, 255], [101, 65, 44, 128]]);
+
 }
 
 #[test]

@@ -472,7 +472,7 @@ impl SurfaceOutput {
     fn update(&mut self, composition: &mut ctk_render::SurfaceComposition, space: ctk_render::ChromeWorkingSpace,
         preferred: Option<crate::platform::PreferredOutput>,
     ) -> bool {
-        let preferred = preferred.filter(|_| self.srgb.is_some());
+        let preferred = preferred.filter(|p| self.srgb.is_some() && space.encodes(p.encoding));
         let description_changed = self.preferred.as_ref().map(|p| p.identity) != preferred.as_ref().map(|p| p.identity);
         let encoding = preferred.as_ref().map(|p| p.encoding).unwrap_or_default();
         self.preferred = preferred;
@@ -1800,13 +1800,12 @@ mod tests {
         color.describe();
         assert!(color.update(&mut surface, Srgb, Some(preferred(3))));
         color.describe();
-        assert!(color.update(&mut surface, Srgb, None));
-        color.describe();
+        assert!(!color.update(&mut surface, Srgb, None));
         let mut fallback = SurfaceOutput::default();
         assert_eq!(fallback.swapchain_space(), wgpu::SurfaceColorSpace::Srgb);
         fallback.update(&mut surface, Rec2100Pq, Some(preferred(3)));
         fallback.describe();
-        assert_eq!(*trace.lock().unwrap(), [0, 2, 3, 0], "the encoded working space presents the preferred SDR description too");
+        assert_eq!(*trace.lock().unwrap(), [0, 2, 0]);
     }
 
     #[test]

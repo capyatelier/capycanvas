@@ -209,47 +209,10 @@ pub(crate) fn resolve_shader(format: wgpu::TextureFormat, output: crate::ChromeO
     let lookup = format!("fn logical_texel(p: vec2<i32>) -> vec2<i32> {{ let size = vec2<i32>(textureDimensions(working)); return {texel}; }}");
     if pq {
         format!("{}\n{lookup}", resolve_pq_shader(format, output))
-    } else if output != crate::ChromeOutput::default() {
-        format!("{}\n{lookup}", resolve_encoded_shader(format, output))
     } else {
         format!("{COPY_WGSL}\n{lookup}")
     }
 }
-
-fn output_transfer(output: crate::ChromeOutput) -> &'static str {
-    match output.transfer {
-        crate::OutputTransfer::Srgb => "sdr_encode(v)",
-        crate::OutputTransfer::Gamma22 => "pow(v, vec3<f32>(1.0 / 2.2))",
-        crate::OutputTransfer::Gamma28 => "pow(v, vec3<f32>(1.0 / 2.8))",
-    }
-}
-
-fn resolve_encoded_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -> String {
-    use crate::OutputPrimaries as P;
-    let primaries = match output.primaries {
-        P::Srgb => "fn output_rgb(v: vec3<f32>) -> vec3<f32> { return v; }".into(),
-        P::DisplayP3 => format_matrix("output_rgb", SRGB_TO_DISPLAY_P3),
-        P::Bt2020 => format_matrix("output_rgb", SRGB_TO_BT2020),
-    };
-    format!("{TRANSFER_WGSL}\n{primaries}\nfn output_encode(v: vec3<f32>) -> vec3<f32> {{ return {}; }}\nconst SRGB_ATTACHMENT: bool = {};\n{RESOLVE_ENCODED_WGSL}",
-        output_transfer(output), format.is_srgb())
-}
-
-const RESOLVE_ENCODED_WGSL: &str = r#"
-@group(0) @binding(0) var working: texture_2d<f32>;
-@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-    let corners = array(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
-    return vec4(corners[i], 0., 1.);
-}
-@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let sample = textureLoad(working, logical_texel(vec2<i32>(p.xy)), 0);
-    if sample.a <= 0.0 { return vec4<f32>(0.0); }
-    let straight = sample.rgb / sample.a;
-    let linear = output_rgb(select(sdr_decode(straight), straight, SRGB_ATTACHMENT));
-    let premul = output_encode(clamp(linear, vec3<f32>(0.), vec3<f32>(1.))) * sample.a;
-    return vec4(select(premul, sdr_decode(premul), SRGB_ATTACHMENT), sample.a);
-}
-"#;
 
 const COPY_WGSL: &str = r#"
 @group(0) @binding(0) var working: texture_2d<f32>;
@@ -263,7 +226,7 @@ const COPY_WGSL: &str = r#"
 "#;
 
 fn resolve_pq_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -> String {
-    use crate::OutputPrimaries as P;
+    use crate::{OutputPrimaries as P, OutputTransfer as T};
     let primaries = match output.primaries {
         P::Srgb => format_matrix("output_rgb", BT2020_TO_SRGB),
         P::DisplayP3 => {
@@ -273,8 +236,12 @@ fn resolve_pq_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -
         }
         P::Bt2020 => "fn output_rgb(v: vec3<f32>) -> vec3<f32> { return v; }".into(),
     };
-    format!("{TRANSFER_WGSL}\n{PQ_DECODE_WGSL}\n{primaries}\nfn output_encode(v: vec3<f32>) -> vec3<f32> {{ return {}; }}\nconst SRGB_ATTACHMENT: bool = {};\n{RESOLVE_WGSL}",
-        output_transfer(output), format.is_srgb())
+    let transfer = match output.transfer {
+        T::Srgb => "sdr_encode(v)",
+        T::Gamma22 => "pow(v, vec3<f32>(1.0 / 2.2))",
+        T::Gamma28 => "pow(v, vec3<f32>(1.0 / 2.8))",
+    };
+    format!("{TRANSFER_WGSL}\n{PQ_DECODE_WGSL}\n{primaries}\nfn output_encode(v: vec3<f32>) -> vec3<f32> {{ return {transfer}; }}\nconst SRGB_ATTACHMENT: bool = {};\n{RESOLVE_WGSL}", format.is_srgb())
 }
 
 const RESOLVE_WGSL: &str = r#"

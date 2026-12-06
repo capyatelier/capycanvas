@@ -20,6 +20,12 @@ pub struct ChromeOutput {
     pub transfer: OutputTransfer,
 }
 
+impl ChromeWorkingSpace {
+    pub fn encodes(self, output: ChromeOutput) -> bool {
+        self == Self::Rec2100Pq || output == ChromeOutput::default()
+    }
+}
+
 pub struct SurfaceComposition {
     format: wgpu::TextureFormat,
     space: ChromeWorkingSpace,
@@ -63,6 +69,7 @@ impl SurfaceComposition {
     }
 
     pub fn set_color_policy(&mut self, space: ChromeWorkingSpace, output: ChromeOutput) -> bool {
+        let output = if space.encodes(output) { output } else { ChromeOutput::default() };
         if self.space == space && self.output == output { return false; }
         self.space = space;
         self.output = output;
@@ -105,7 +112,7 @@ impl SurfaceComposition {
     }
 
     fn resolves(&self) -> bool {
-        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0 || self.output != ChromeOutput::default()
+        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0
     }
 
     pub fn select(&self, renderer: &mut UiRenderer, device: &wgpu::Device) {
