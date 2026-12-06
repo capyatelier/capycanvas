@@ -445,7 +445,10 @@ impl WindowChromeInteraction {
         self.chrome.capabilities.window_menu.then_some(WindowCommand::ShowWindowMenu { position: pos })
     }
 
-    pub fn cancel(&mut self) -> bool { self.pending_move.take().is_some() }
+    pub fn cancel(&mut self) -> bool {
+        self.drag_click.clear();
+        self.pending_move.take().is_some()
+    }
     pub fn clear_pending_move(&mut self) { self.pending_move = None; }
 
     pub fn handle_pointer<Msg>(
@@ -766,6 +769,8 @@ mod tests {
         assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000_000, Some(grant(12))), None);
         assert!(chrome.cancel());
         assert!(!chrome.cancel());
+        assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_100_000_000, Some(grant(13))), None,
+            "a press the compositor took is handed over, so the next press is not its double-click");
     }
 
     #[test]

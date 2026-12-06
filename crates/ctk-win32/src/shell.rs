@@ -78,6 +78,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 
 use crate::a11y::{WM_APP_A11Y, Win32A11yHub, Win32AccessibilityBridge, Win32ShellA11y};
 use crate::clock::{
@@ -928,11 +929,8 @@ impl ShellState {
     fn yield_pointer_to_system_move(&mut self, grant: PressGrant) -> Option<MoveHandoff> {
         let press_gen = self.consume_win32_grant(grant)?;
         let contact = self.pointer_grant_gens.iter().find_map(|(&pointer_id, &granted)| (granted == press_gen).then_some(pointer_id));
-        if contact.is_none() {
-            self.mouse_buttons_down = 0;
-            if let Some(press_gen) = self.mouse_primary_grant_gen.take() {
-                self.active_win32_grants.remove(&press_gen);
-            }
+        if contact.is_none() && let Some(press_gen) = self.mouse_primary_grant_gen.take() {
+            self.active_win32_grants.remove(&press_gen);
         }
         let (touch_slots, _) = self.router.cancel_ui_captures(qpc_now_ns());
         for slot in touch_slots {
@@ -1670,6 +1668,13 @@ impl ShellState {
         });
     }
 
+    fn mouse_capture_lost(&mut self) {
+        if std::mem::take(&mut self.mouse_buttons_down) > 0 {
+            let scale = self.scale.max(0.5) as f32;
+            self.route_input(RouterInput::PointerCancel { scale, time: InputTimestamp::same(qpc_now_ns()) });
+        }
+    }
+
     fn handle_mouse_button(&mut self, button: MouseButton, pressed: bool, lparam: LPARAM) {
         self.mouse_client_input();
         let pos_logical = self.client_point_logical([signed_lo_word(lparam) as f32, signed_hi_word(lparam) as f32]);
@@ -2071,12 +2076,20 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CAPTURECHANGED => {
+            if lparam.0 != hwnd.0 as isize && let Ok(mut state) = cell.try_borrow_mut() {
+                state.mouse_capture_lost();
+            }
+            return LRESULT(0);
+        }
         WM_MOUSELEAVE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.tracking_mouse_leave = false;
                 state.pointer_in_client = false;
                 state.applied_cursor = None;
+                let scale = state.scale.max(0.5) as f32;
                 state.route_input(RouterInput::PointerLeave {
+                    scale,
                     time_ns: qpc_now_ns(),
                 });
             }

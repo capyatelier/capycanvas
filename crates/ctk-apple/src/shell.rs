@@ -642,7 +642,7 @@ impl ShellState {
     pub(crate) fn pointer_leave(&mut self, time_ns: u64) {
         self.pointer_inside = false;
         if self.mouse_buttons_down == 0 {
-            self.route(RouterInput::PointerLeave { time_ns });
+            self.route(RouterInput::PointerLeave { scale: self.scale(), time_ns });
         }
     }
 

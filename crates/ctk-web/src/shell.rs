@@ -273,7 +273,7 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
         let _ = target.add_event_listener_with_callback_and_add_event_listener_options(name, closure.as_ref().unchecked_ref(), &options);
         listeners.push(Listener { target: target.clone(), name, closure });
     };
-    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"] {
+    for name in ["pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave", "lostpointercapture"] {
         on(root, name, WebShell::pointer);
     }
     on(root, "wheel", WebShell::wheel);
@@ -384,6 +384,7 @@ impl WebShell {
             self.cursor_device = device;
             self.apply_cursor();
         }
+        if kind == "lostpointercapture" && event.pointer_type() != "mouse" { return; }
         match event.pointer_type().as_str() {
             "mouse" => self.mouse(&kind, &event),
             "pen" => self.pen(&kind, &event),
@@ -415,7 +416,10 @@ impl WebShell {
                 };
                 self.input.mouse_button(button, pressed, position, scale, modifiers, time_ns)
             }
-            "pointerleave" => self.input.route(RouterInput::PointerLeave { time_ns }),
+            "pointerleave" => self.input.route(RouterInput::PointerLeave { scale, time_ns }),
+            "pointercancel" | "lostpointercapture" if event.buttons() != 0 => {
+                self.input.route(RouterInput::PointerCancel { scale, time: InputTimestamp::same(time_ns) })
+            }
             _ => Vec::new(),
         };
         self.hide_popups(closed);

@@ -513,7 +513,7 @@ impl ShellState {
         let scale = self.scale() as f32;
         let time = InputTimestamp::same(sample.time_ns);
         if contact == Contact::Leave {
-            self.route_input(RouterInput::PointerLeave { time_ns: sample.time_ns });
+            self.route_input(RouterInput::PointerLeave { scale, time_ns: sample.time_ns });
             return;
         }
         self.route_input(RouterInput::PointerMove { position_logical, scale, modifiers, time });

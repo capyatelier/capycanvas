@@ -145,6 +145,7 @@ pub enum RouterInput {
         time: InputTimestamp,
     },
     PointerLeave {
+        scale: f32,
         time_ns: u64,
     },
     PointerCancel {
@@ -556,6 +557,7 @@ impl InputRouter {
         if let Some((CaptureTarget::Popup(surface), _)) = self.pointer_capture && retired(surface) {
             self.pointer_capture = None;
         }
+        self.touch_contacts.retain(|_, (_, _, target)| !matches!(*target, CaptureTarget::Popup(surface) if retired(surface)));
     }
 
     pub fn note_ui_input(&self, input_ns: u64) {
@@ -884,7 +886,10 @@ impl InputRouter {
                     });
                 }
             }
-            RouterInput::PointerLeave { time_ns } => {
+            RouterInput::PointerLeave { scale, time_ns } => {
+                if let Some(capture) = self.pointer_capture.take() {
+                    self.finish_pointer(capture, PointerPhase::Cancel, scale, KeyModifiers::default(), InputTimestamp::same(time_ns), &mut emit);
+                }
                 self.shared.shell.clear_hover_source(PointerSource::Mouse { button: MouseButton::Primary });
                 self.pointer_over_chrome = false;
                 if self.pointer_surface.take().is_none() {
@@ -1782,7 +1787,7 @@ mod tests {
             position_logical: Some([100., 100.]), source: Some(PointerSource::Mouse { .. }), input_ns: 21, ..
         }), "a stroke released over chrome takes the chrome cursor at once");
         assert!(f.ui_rx.try_recv().is_err());
-        f.send(RouterInput::PointerLeave { time_ns: 22 });
+        f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 22 });
         assert!(f.shared.shell.hover_sample().is_none());
     }
 
@@ -1799,10 +1804,10 @@ mod tests {
         assert!(f.pen(7, PenPhase::Hover, canvas, 1).0);
         f.send(mouse(canvas));
         assert!(leave_pen(&mut f, 7).is_empty());
-        assert_eq!(f.send(RouterInput::PointerLeave { time_ns: 21 }), [RouterAction::ContentPointerHover(None)]);
+        assert_eq!(f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 21 }), [RouterAction::ContentPointerHover(None)]);
         assert!(f.pen(7, PenPhase::Hover, canvas, 22).0);
         assert!(f.pen(8, PenPhase::Hover, canvas, 23).0);
-        assert!(f.send(RouterInput::PointerLeave { time_ns: 24 }).is_empty());
+        assert!(f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 24 }).is_empty());
         assert!(leave_pen(&mut f, 7).is_empty());
         assert_eq!(leave_pen(&mut f, 8), [RouterAction::ContentPointerHover(None)]);
         f.send(mouse(canvas));
@@ -1854,7 +1859,7 @@ mod tests {
             let sample = |f: &RouterFixture| f.shared.shell.hover_sample().map(|sample| (sample.source, sample.pos));
             f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: time(1) });
             assert_eq!(sample(&f), Some((mouse, at)), "{chrome}: the mouse hovers where it moved");
-            f.send(RouterInput::PointerLeave { time_ns: 2 });
+            f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 2 });
             assert_eq!(sample(&f), None, "{chrome}: the mouse sample ends at leave");
             f.pen(7, PenPhase::Hover, at, 3);
             assert_eq!(sample(&f), Some((pen, at)), "{chrome}: a hovering pen has a sample");
@@ -1867,6 +1872,55 @@ mod tests {
                 assert_eq!(sample(&f), None, "{chrome}: a finger leaves no hover, and its contact ends the mouse's");
             }
         }
+    }
+
+    #[test]
+    fn a_leave_during_a_mouse_capture_cancels_it_and_the_later_release_activates_nothing() {
+        let modifiers = KeyModifiers::default();
+        for (name, at) in [("a header press handed to the compositor's move", [100.0, 20.0]), ("a canvas stroke", [500.0, 500.0])] {
+            let mut f = RouterFixture::new();
+            let button = |pressed, ns| RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(ns),
+            };
+            f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+            f.send(button(true, 20));
+            f.ui_rx.try_iter().for_each(drop);
+            let left = f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 30 });
+            let ui: Vec<_> = f.ui_rx.try_iter().filter_map(|msg| match msg {
+                ShellUiMsg::Pointer { phase, .. } => Some(phase),
+                _ => None,
+            }).collect();
+            let content: Vec<_> = left.iter().filter_map(|action| match action {
+                RouterAction::ContentPointer { phase, .. } => Some(*phase),
+                _ => None,
+            }).collect();
+            assert_eq!([ui, content].concat(), [PointerPhase::Cancel], "{name}: the leave ends the capture once, as a cancel");
+            assert!(!f.router.has_pointer_capture(), "{name}");
+            f.send(RouterInput::PointerEnter { surface: None, position_logical: at });
+            let released = f.send(button(false, 40));
+            assert!(!released.iter().any(|action| matches!(action, RouterAction::ContentPointer { .. })), "{name}: the later release reaches nothing");
+            assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { .. })), "{name}: the later release activates nothing");
+        }
+    }
+
+    #[test]
+    fn a_finger_on_a_popup_that_closes_ends_with_it_so_its_lost_lift_blocks_nothing() {
+        let mut f = RouterFixture::new();
+        f.router.set_popup_generation(PopupSlot::Menu, Some(3));
+        let down = |slot, surface, at| RouterInput::TouchSample { scale: 1.0, contact: TouchInput {
+            slot, surface, phase: PointerPhase::Down, position_logical: Some(at), press_grant: None, time: InputTimestamp::same(10),
+        } };
+        f.send(down(1, Some(PopupSurface { slot: PopupSlot::Menu, generation: 3 }), [10.0, 10.0]));
+        f.send(RouterInput::TouchFrame);
+        assert!(f.router.touch_popup(1).is_some());
+        f.router.set_popup_generation(PopupSlot::Menu, None);
+        assert!(f.router.touch_popup(1).is_none() && f.router.touch_contacts.is_empty(),
+            "the compositor sends no lift for a finger on a destroyed popup, so the contact ends with the popup");
+        f.ui_rx.try_iter().for_each(drop);
+        f.send(down(2, None, [100.0, 400.0]));
+        f.send(RouterInput::TouchFrame);
+        assert!(f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { .. }, .. })),
+            "the next finger on the window is routed as a fresh single contact");
     }
 
     #[test]
@@ -1955,7 +2009,7 @@ mod tests {
             ("pointer enter", false, RouterInput::PointerEnter { surface: None, position_logical: [500.0, 500.0] }, false),
             ("pointer enter on a live menu", true, RouterInput::PointerEnter { surface: Some(menu), position_logical: [5.0, 5.0] }, true),
             ("pointer motion", false, RouterInput::PointerMove { position_logical: [500.0, 500.0], scale: 1.0, modifiers, time }, true),
-            ("pointer leave", false, RouterInput::PointerLeave { time_ns: 30 }, false),
+            ("pointer leave", false, RouterInput::PointerLeave { scale: 1.0, time_ns: 30 }, false),
             ("pointer cancel", false, RouterInput::PointerCancel { scale: 1.0, time }, false),
             ("pointer button", false, RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time }, true),
             ("motion on a closed menu", false, RouterInput::PopupPointerMotion { slot: PopupSlot::Menu, generation: 9, position_logical: [5.0, 5.0] }, false),
@@ -2228,7 +2282,7 @@ mod tests {
             position_logical: Some([40.0, 40.0]), source: Some(PointerSource::Mouse { .. }), input_ns: 70, ..
         }), "a canvas stroke released over chrome hovers the chrome");
 
-        let leave = f.send(RouterInput::PointerLeave { time_ns: 80 });
+        let leave = f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 80 });
         assert!(leave.is_empty(), "released canvas hover was already withdrawn");
         assert!(matches!(
             f.ui_rx.try_recv().unwrap(),

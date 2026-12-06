@@ -227,6 +227,30 @@ fn readded_seat_capabilities_restore_native_input_after_cancelling_contacts() {
     shell.join().unwrap().unwrap();
 }
 
+#[test]
+fn a_pointer_leave_during_a_press_ends_its_capture_and_the_later_release_reaches_nothing() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    let (content_tx, content_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(content_tx, mpsc::channel().0)));
+    while server.devices.contains(&0) { server.request(); }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    server.pointer_down(10);
+    server.roundtrip(12);
+    server.event(server.devices[0], wl_pointer::EVT_LEAVE_OPCODE, &[13, server.surface]);
+    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.roundtrip(14);
+    assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [PointerPhase::Down, PointerPhase::Cancel],
+        "the compositor took the pointer mid-press, so the stroke is cancelled");
+    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[15, server.surface, 100 << 8, 100 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[16, 200, 272, 0]);
+    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.roundtrip(17);
+    assert!(content_rx.try_iter().all(|phase| phase != PointerPhase::Up), "the release after the grab ended reaches nothing");
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
+
 struct TouchFrames(mpsc::Sender<Vec<(PointerPhase, [f32; 2])>>);
 impl ContentEventSink for TouchFrames {
     fn on_content_event(&self, event: RoutedContentEvent) {

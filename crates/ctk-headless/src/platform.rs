@@ -950,7 +950,7 @@ impl ShellBridge {
                 });
             }
             HeadlessEvent::PointerLeave => {
-                self.route_input(RouterInput::PointerLeave { time_ns: now });
+                self.route_input(RouterInput::PointerLeave { scale: self.window.scale as f32, time_ns: now });
             }
             HeadlessEvent::Drop(input) => self.route_input(RouterInput::Drop(input)),
             HeadlessEvent::PopupPointerMove {

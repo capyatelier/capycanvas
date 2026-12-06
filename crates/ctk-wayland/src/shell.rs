@@ -3194,7 +3194,7 @@ impl Dispatch<WlSeat, ()> for ShellState {
                     state.serials.last_popup_grab = None;
                 }
                 state.route_input(RouterInput::PointerCancel { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
-                state.route_input(RouterInput::PointerLeave { time_ns: now }, conn);
+                state.route_input(RouterInput::PointerLeave { scale: state.scale as f32, time_ns: now }, conn);
                 release_seat_device(pointer, wl_pointer::REQ_RELEASE_SINCE, WlPointer::release, conn);
             }
             if !caps.contains(wl_seat::Capability::Keyboard) && let Some(keyboard) = state.keyboard.take() {
@@ -3314,6 +3314,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 }
                 state.route_input(
                     RouterInput::PointerLeave {
+                        scale: state.scale as f32,
                         time_ns: monotonic_ns(),
                     },
                     conn,
