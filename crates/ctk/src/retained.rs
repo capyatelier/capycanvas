@@ -2,8 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipId, ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, Rect,
-    SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
+    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectTree, Rect, RetainedLayer,
+    SceneExtract, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
@@ -114,6 +114,7 @@ pub struct RetainedSubtree<T, O> {
     pub revision: u64,
     pub root_transform: Option<TransformId>,
     commands: Vec<DrawCmd>,
+    layers: Vec<RetainedLayer>,
     clips: Vec<ClipNode>,
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
@@ -139,7 +140,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
     fn default() -> Self {
         Self {
             revision: 0, root_transform: None,
-            commands: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
+            commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -367,7 +368,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             }
         }
         RetainedSubtree {
-            revision, root_transform, commands: self.list.commands,
+            revision, root_transform, commands: self.list.commands, layers: self.list.layers,
             clips: self.clips.nodes().to_vec(), scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms, hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, distinct_hit_owners,
@@ -467,6 +468,15 @@ impl<T, O> RetainedSubtree<T, O> {
 
     pub fn modal(&self) -> Option<ModalFocus> { self.modal }
 
+    pub(crate) fn inherit_layer_revisions(&mut self, previous: &Self) {
+        let commands = &self.commands;
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            let old = previous.layers.get(index);
+            let unchanged = old.is_some_and(|old| commands.get(layer.commands()) == previous.commands.get(old.commands()));
+            layer.revision = old.map_or(1, |old| if unchanged { old.revision } else { old.revision.wrapping_add(1) });
+        }
+    }
+
     pub fn emit_focus_entries(&self, focus: &mut FocusManager) {
         for &(entry, _) in &self.focus_entries {
             focus.register(entry);
@@ -550,8 +560,18 @@ impl<T, O> RetainedSubtree<T, O> {
     fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2],
         target: &mut SubtreeSpliceTarget<'_, T, O>, fallback_owner: impl FnMut(&T) -> O,
     ) where T: Clone, O: Clone {
-        for cmd in &self.commands[items.start.commands..items.end.commands] {
+        let (first, base) = (items.start.commands, target.list.commands.len());
+        for cmd in &self.commands[first..items.end.commands] {
             target.list.push(rebase_draw_cmd_clip(cmd, offsets.clip));
+        }
+        for (ordinal, layer) in self.layers.iter().enumerate()
+            .filter(|(_, layer)| layer.start >= first && layer.end <= items.end.commands)
+        {
+            target.list.layers.push(RetainedLayer {
+                id: crate::hash_key((layer.transform, ordinal)),
+                start: base + layer.start - first, end: base + layer.end - first,
+                clip: layer.clip.map(|id| offsets.clip.rebase(id)), ..*layer
+            });
         }
         let hits = items.start.hits..items.end.hits;
         let run = target.hits.len();
@@ -571,33 +591,6 @@ fn rebase_draw_cmd_clip(cmd: &DrawCmd, clip_offset: ClipOffset) -> DrawCmd {
     let clip = copy.properties_mut().1;
     *clip = clip.map(|id| clip_offset.rebase(id));
     copy
-}
-
-#[derive(Default)]
-struct SurfaceProperties {
-    transforms: HashMap<TransformId, TransformId>,
-    clips: HashMap<ClipId, ClipId>,
-    effects: HashMap<EffectId, EffectId>,
-}
-
-impl SurfaceProperties {
-    fn transform(&mut self, id: TransformId, source: &TransformTree, child: &mut TransformTree, origin: Rect) -> TransformId {
-        *self.transforms.entry(id).or_insert_with(|| {
-            let [x, y] = source.world_offset(id);
-            child.push(None, [x - origin.x, y - origin.y], source.world_scale(id))
-        })
-    }
-
-    fn clip(&mut self, id: ClipId, source: &ClipTree, transforms: &TransformTree, child: &mut SceneTransaction, origin: Rect) -> Option<ClipId> {
-        if let Some(&existing) = self.clips.get(&id) { return Some(existing); }
-        let node = *source.get(id)?;
-        let transform = self.transform(node.transform, transforms, &mut child.transforms, origin);
-        let local = child.clips.push(ClipNode { parent: None, transform, ..node });
-        self.clips.insert(id, local);
-        let parent = node.parent.and_then(|parent| self.clip(parent, source, transforms, child, origin));
-        child.clips.get_mut(local).unwrap().parent = parent;
-        Some(local)
-    }
 }
 
 pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::ops::Range<usize>) -> Option<(Rect, SceneTransaction)> {
@@ -620,22 +613,12 @@ pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::op
     if paint.is_empty() { return None; }
     let bounds = Rect::from_min_max(paint.x.floor(), paint.y.floor(), paint.max_x().ceil(), paint.max_y().ceil()).intersect(window);
     if list.commands[range.end..].iter().any(|cmd| !bounds.intersect(visible(cmd)).is_empty()) { return None; }
-    let mut child = SceneTransaction::empty(Size::new(bounds.width, bounds.height), list.scale);
-    let mut properties = SurfaceProperties::default();
-    let mut commands = Vec::with_capacity(range.len());
-    for mut cmd in Arc::make_mut(&mut scene.display_list).commands.drain(range) {
-        let (transform, clip, effect) = cmd.properties_mut();
-        *transform = properties.transform(*transform, &scene.transforms, &mut child.transforms, bounds);
-        *clip = clip.and_then(|id| properties.clip(id, &scene.clips, &scene.transforms, &mut child, bounds));
-        *effect = *properties.effects.entry(*effect).or_insert_with(|| {
-            let opacity = scene.effects.effective_opacity(*effect);
-            if opacity == 1. { EffectId::ROOT } else { child.effects.push(None, opacity) }
-        });
-        commands.push(cmd);
-    }
-    Arc::get_mut(&mut child.display_list).unwrap().commands = commands;
-    child.transforms.resolve();
-    Some((bounds, child))
+    let list = Arc::make_mut(&mut scene.display_list);
+    list.layers.retain(|layer| layer.end <= range.start);
+    let commands: Vec<DrawCmd> = list.commands.drain(range).collect();
+    let mut child = SceneExtract::new(scene, [bounds.x, bounds.y], Size::new(bounds.width, bounds.height));
+    commands.into_iter().for_each(|cmd| child.push(cmd));
+    Some((bounds, child.finish()))
 }
 
 #[cfg(test)]
@@ -643,7 +626,7 @@ mod overlay_surface_tests {
     use super::*;
     use accesskit::{Node, NodeId, Role};
     use crate::{BuildInputs, Component, Components, PaintCtx, StableTransformPool};
-    use ctk_scene::{Color, Radii};
+    use ctk_scene::{Color, EffectId, Radii};
 
     struct Panel { overlaps: bool }
 

@@ -4,7 +4,7 @@ use ctk_scene::{
     ClipNode, ClipTree, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams,
     DisplayList, DrawCmd, EffectId, EffectTree, FillQuad, FillStyle, FontFamilyKind, GlassMode,
     GradientStop, GradientStops, HitTestRegions, IconId, ParamReader, ParamWriter, PolylineVertex,
-    Radii, Rect, SceneTransaction, ScrollTree, ShadowCutout, ShapeKind, Size, StrokeAlign,
+    Radii, Rect, RetainedLayer, SceneTransaction, ScrollTree, ShadowCutout, ShapeKind, Size, StrokeAlign,
     TextMeasureCache, TextMeasureRequest, TextMeasurer, TextRun, TextStyle, TextTruncate,
     TransformId, TransformTree,
 };
@@ -1628,6 +1628,7 @@ struct TestColorNode {
     sorted_direct: Vec<[f32; 8]>,
     bytes: Vec<u8>,
     bake_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    direct_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl CustomRenderNode for TestColorNode {
@@ -1725,6 +1726,8 @@ impl CustomRenderNode for TestColorNode {
             "vs_main",
             "fs_main",
         );
+        self.direct_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let idx = self.direct_data.len() as u32;
         let b = spec.px_bounds.to_array();
         let p = spec.params::<TestColorParams>().map_or([0.0; 3], |v| v.rgb);
@@ -1776,6 +1779,59 @@ impl CustomRenderNode for TestColorNode {
                 .as_ref()
                 .map_or(0, CustomStorageBuffer::capacity)
     }
+}
+
+#[test]
+fn moving_a_retained_layer_composites_its_raster_without_reemitting_content() {
+    use std::sync::atomic::Ordering;
+    let (device, queue) = headless_device();
+    let extent = [480u32, 320u32];
+    let (tex, view) = create_target(&device, extent);
+    let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let node = TestColorNode::default();
+    let content_renders = node.direct_calls.clone();
+    renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(node));
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let panel_at = |offset: [f32; 2]| {
+        let mut transforms = TransformTree::new();
+        let panel = transforms.push(Some(TransformId::ROOT), offset, [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(480.0, 320.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 160.0, 120.0), radii: Radii::uniform(10.0), shape: ShapeKind::Squircle,
+            fill: [0.2, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: panel, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::TextRun(TextRun::new(
+            "Navigator", Rect::new(12.0, 8.0, 136.0, 20.0), 13.0, [0.95, 0.95, 0.97, 1.0], panel, None, EffectId::ROOT,
+        )));
+        list.push(DrawCmd::Custom(CustomDraw {
+            node: *TEST_CUSTOM_NODE, rect: Rect::new(12.0, 40.0, 64.0, 64.0), cache_key: None, cache_group: 0,
+            params: CustomParams::encode(&TestColorParams { rgb: [0.8, 0.3, 0.2] }), extra: None,
+            transform: panel, clip: None, effect: EffectId::ROOT,
+        }));
+        list.layers.push(RetainedLayer {
+            id: 1, revision: 1, start: 0, end: 3, transform: panel, clip: None, effect: EffectId::ROOT,
+        });
+        SceneTransaction {
+            display_list: Arc::new(list), transforms, clips: Default::default(), effects: EffectTree::new(),
+            scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(), dirty_rects: Vec::new(), full_redraw: true,
+        }
+    };
+    let mut frame = |offset: [f32; 2]| {
+        let before = content_renders.load(Ordering::Relaxed);
+        let draws = driver.render(&device, &queue, &view, extent, 0, None, Some(&panel_at(offset))).draw_calls;
+        (content_renders.load(Ordering::Relaxed) - before, draws)
+    };
+    let direct = frame([40.0, 30.0]);
+    assert!(direct.0 == 1 && direct.1 > 1, "a layer at rest draws its content directly: {direct:?}");
+    assert_eq!(frame([52.0, 30.0]), direct, "the first move only learns the layer is moving");
+    assert_eq!(frame([64.0, 34.0]), (1, 1), "a stable moving layer renders once into its raster");
+    assert_eq!(frame([90.0, 50.0]), (0, 1), "a moved layer composites its raster without re-encoding content");
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    let alpha = |x: usize, y: usize| px[(y * extent[0] as usize + x) * 4 + 3];
+    assert_eq!((alpha(100, 100), alpha(240, 160), alpha(70, 40)), (255, 255, 0));
+    assert_eq!(frame([90.0, 50.0]), direct, "a settled layer draws crisp content directly again");
 }
 
 #[test]

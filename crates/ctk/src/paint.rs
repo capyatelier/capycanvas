@@ -70,6 +70,8 @@ pub struct GlassArcSpec {
     pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub mode: GlassMode,
 }
 
+pub struct RetainedLayerScope(ctk_scene::RetainedLayer);
+
 pub struct OverlayScope {
     previous_hit_parent: Option<usize>,
     start: PaintPosition,
@@ -381,6 +383,20 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let res = f(self);
         self.clip = prev;
         res
+    }
+
+    pub fn begin_retained_layer(&self) -> RetainedLayerScope {
+        RetainedLayerScope(ctk_scene::RetainedLayer {
+            id: 0, revision: 0, start: self.out.list.commands.len(), end: 0,
+            transform: self.transform, clip: self.clip, effect: self.effect,
+        })
+    }
+
+    pub fn end_retained_layer(&mut self, RetainedLayerScope(layer): RetainedLayerScope) {
+        let end = self.out.list.commands.len();
+        if end > layer.start {
+            self.out.list.layers.push(ctk_scene::RetainedLayer { end, ..layer });
+        }
     }
 
     pub fn with_effect<R>(&mut self, effect: EffectId, f: impl FnOnce(&mut Self) -> R) -> R {

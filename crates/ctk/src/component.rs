@@ -731,6 +731,7 @@ impl<C: Component> Components<C> {
                 transitions.borrow_mut().set_current_owner(None);
                 let reusable = can_reuse && inputs.reusable;
                 let mut product = builder.finish_owned(cache.subtree.revision, key.clone());
+                product.inherit_layer_revisions(&cache.subtree);
                 if cache.subtree.revision == 0 || product != cache.subtree {
                     product.revision = product.revision.wrapping_add(1);
                     cache.subtree = product;

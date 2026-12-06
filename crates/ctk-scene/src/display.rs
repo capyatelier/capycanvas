@@ -701,9 +701,25 @@ impl DrawCmd {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RetainedLayer {
+    pub id: u64,
+    pub revision: u64,
+    pub start: usize,
+    pub end: usize,
+    pub transform: TransformId,
+    pub clip: Option<ClipId>,
+    pub effect: EffectId,
+}
+
+impl RetainedLayer {
+    pub fn commands(&self) -> std::ops::Range<usize> { self.start..self.end }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayList {
     pub commands: Vec<DrawCmd>,
+    pub layers: Vec<RetainedLayer>,
     pub viewport: Size,
     pub scale: f32,
     pub corner_radius: f32,
@@ -711,14 +727,14 @@ pub struct DisplayList {
 
 impl DisplayList {
     pub fn new(viewport: Size, scale: f32) -> Self {
-        Self { commands: Vec::new(), viewport, scale, corner_radius: 0.0 }
+        Self { commands: Vec::new(), layers: Vec::new(), viewport, scale, corner_radius: 0.0 }
     }
     pub fn with_corner_radius(mut self, corner_radius: f32) -> Self {
         self.corner_radius = corner_radius.max(0.0);
         self
     }
     pub fn push(&mut self, cmd: DrawCmd) { self.commands.push(cmd); }
-    pub fn clear(&mut self) { self.commands.clear(); }
+    pub fn clear(&mut self) { self.commands.clear(); self.layers.clear(); }
 }
 
 pub fn rect_contains_shape(rect: Rect, shape: ShapeKind, radii: Radii, point: [f32; 2]) -> bool {

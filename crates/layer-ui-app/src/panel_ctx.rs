@@ -117,7 +117,9 @@ pub(crate) fn paint_mounted_panel<'a>(
             && content.height >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT)
         {
             pctx.panel_clip = content;
+            let layer = pctx.paint.begin_retained_layer();
             s.panels.paint_panel(panel_mount, &mut pctx, content);
+            pctx.paint.end_retained_layer(layer);
             if let Some((id, card, layout)) = card {
                 pctx.panel_clip = body;
                 paint_bubble_card_footer(&mut pctx, id, card, &layout);

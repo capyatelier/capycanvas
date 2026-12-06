@@ -3,6 +3,7 @@
 pub mod cursor;
 pub mod damage;
 pub mod display;
+pub mod extract;
 pub mod geometry;
 pub mod property;
 
@@ -11,10 +12,11 @@ pub use damage::DamageTracker;
 pub use display::{
     BackgroundClip, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DisplayList, DrawCmd, FillQuad,
     FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
-    IconId, MAX_CUSTOM_PARAM_BYTES, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
+    IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     SceneTransaction, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
     f32_key, rect_contains_shape,
 };
+pub use extract::SceneExtract;
 pub use geometry::{
     Edges, FontFamilyKind, PixelRect, Radii, Rect, Rotation, Size, TextMeasureCache, TextMeasureRequest,
     TextMeasurer, TextStyle, TextWrap,

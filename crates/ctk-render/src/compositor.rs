@@ -23,6 +23,9 @@ use crate::shaders::{
 };
 use crate::text::GlyphAtlas;
 
+mod retained_layers;
+use retained_layers::{LayerBlit, RetainedLayerState, blit_covers};
+
 const INITIAL_INSTANCE_BYTES: u64 = 16 * 1024;
 const SHADOW_ATLAS_SIZE: u32 = 512;
 const MAX_CUSTOM_CACHE_ENTRIES: usize = 8;
@@ -556,6 +559,9 @@ pub struct UiRenderer {
     pub(crate) glyph_atlas: GlyphAtlas,
     icon_atlas: IconAtlas,
     pub(crate) layer_cache: LayerCache,
+    retained_layers: HashMap<u64, RetainedLayerState>,
+    layer_blits: Vec<LayerBlit>,
+    texture_generation: u64,
     window_clip_px: [f32; 3],
     total_allocs: u64,
 }
@@ -711,6 +717,9 @@ impl UiRenderer {
             glyph_atlas,
             icon_atlas,
             layer_cache,
+            retained_layers: HashMap::new(),
+            layer_blits: Vec::new(),
+            texture_generation: 0,
             window_clip_px: [0.0; 3],
             total_allocs: 0,
         }
@@ -796,6 +805,7 @@ impl UiRenderer {
             ],
         });
         self.external_textures.insert(id, group);
+        self.texture_generation = self.texture_generation.wrapping_add(1);
     }
 
     fn push_batch(
@@ -1458,26 +1468,7 @@ impl UiRenderer {
         let alloc_delta = self.layer_cache.alloc_count().saturating_sub(allocs_before);
         *frame_allocs = frame_allocs.saturating_add(alloc_delta);
 
-        self.layer_bind_groups
-            .retain(|id, _| self.layer_cache.contains(*id));
-        if !self.layer_bind_groups.contains_key(&handle.id) {
-            let view = self.layer_cache.view(handle.id).unwrap();
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ui cached layer group"),
-                layout: &self.pipelines.tex_sampler_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-            self.layer_bind_groups.insert(handle.id, group);
-        }
+        self.ensure_layer_bind_group(device, handle.id);
 
         if !self.custom_bake_nodes.contains(&cmd.node) {
             self.custom_bake_nodes.push(cmd.node);
@@ -1501,13 +1492,36 @@ impl UiRenderer {
         Some(handle)
     }
 
+    fn ensure_layer_bind_group(&mut self, device: &wgpu::Device, id: u64) {
+        self.layer_bind_groups
+            .retain(|id, _| self.layer_cache.contains(*id));
+        if self.layer_bind_groups.contains_key(&id) {
+            return;
+        }
+        let Some(view) = self.layer_cache.view(id) else { return };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ui cached layer group"),
+            layout: &self.pipelines.tex_sampler_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        });
+        self.layer_bind_groups.insert(id, group);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_cached_layer_blit(
         &mut self,
         handle: LayerHandle,
-        px_bounds: Rect,
-        cw: u32,
-        ch: u32,
+        dest: Rect,
+        [cw, ch]: [u32; 2],
         opacity: f32,
         clip_rect: [f32; 4],
         clip_radii: [f32; 4],
@@ -1516,7 +1530,7 @@ impl UiRenderer {
         let start = self.images.len() as u32;
         self.images.push(ImageInstance {
             rotation: [0.0; 4],
-            bounds: [px_bounds.x - 1.0, px_bounds.y - 1.0, cw as f32, ch as f32],
+            bounds: dest.to_array(),
             uv: [
                 0.0,
                 0.0,
@@ -1671,6 +1685,27 @@ impl UiRenderer {
                 self.shadow_atlas_needs_clear = true;
             }
         }
+        self.plan_retained_layers(device, queue, tx, &mut frame_allocs);
+        let blits = std::mem::take(&mut self.layer_blits);
+        self.emit_scene(device, queue, tx, target_extent, (backdrop, damage_cull), &blits, &mut frame_allocs);
+        self.layer_blits = blits;
+        self.release_stale_custom_cache();
+        self.upload_scene(device, queue, &mut frame_allocs);
+        self.total_allocs = self.total_allocs.saturating_add(frame_allocs);
+        frame_allocs
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
+        blits: &[LayerBlit],
+        frame_allocs: &mut u64,
+    ) {
         self.quads.clear();
         self.shadows.clear();
         self.glasses.clear();
@@ -1747,6 +1782,9 @@ impl UiRenderer {
         queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
 
         for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+            if blit_covers(blits, cmd_idx, cmd) {
+                continue;
+            }
             match cmd {
                 DrawCmd::PunchHole {
                     rect,
@@ -1870,7 +1908,14 @@ impl UiRenderer {
 
         let cutoff = shadow_cutoff(self.pipelines.format);
 
+        let mut pending_blits = blits.iter().peekable();
         for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+            while let Some(blit) = pending_blits.next_if(|blit| blit.end <= cmd_idx) {
+                self.emit_layer_blit(blit, tx, target_extent, damage_cull);
+            }
+            if blit_covers(blits, cmd_idx, cmd) {
+                continue;
+            }
             match cmd {
                 DrawCmd::QuadSdf {
                     rect,
@@ -2796,14 +2841,13 @@ impl UiRenderer {
                             px_bounds,
                             r_scale,
                             draw,
-                            &mut frame_allocs,
+                            frame_allocs,
                         )
                     {
                         self.emit_cached_layer_blit(
                             handle,
-                            px_bounds,
-                            cw,
-                            ch,
+                            Rect::new(px_bounds.x - 1.0, px_bounds.y - 1.0, cw as f32, ch as f32),
+                            [cw, ch],
                             opacity,
                             clip_rect,
                             clip_radii,
@@ -2880,8 +2924,13 @@ impl UiRenderer {
             }
         }
 
-        self.release_stale_custom_cache();
-        self.flush_pending_bakes(device, queue, &mut frame_allocs);
+        for blit in pending_blits {
+            self.emit_layer_blit(blit, tx, target_extent, damage_cull);
+        }
+    }
+
+    fn upload_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_allocs: &mut u64) {
+        self.flush_pending_bakes(device, queue, frame_allocs);
 
         self.quads.clear_sorted();
         self.shadows.clear_sorted();
@@ -2919,27 +2968,24 @@ impl UiRenderer {
         }
 
         let sl = &self.pipelines.storage_layout;
-        self.quads.upload(device, queue, sl, &mut frame_allocs);
-        self.shadows.upload(device, queue, sl, &mut frame_allocs);
-        self.glasses.upload(device, queue, sl, &mut frame_allocs);
-        self.fills.upload(device, queue, &self.pipelines.vertex_frag_storage_layout, &mut frame_allocs);
-        self.strokes.upload(device, queue, sl, &mut frame_allocs);
-        self.concaves.upload(device, queue, sl, &mut frame_allocs);
-        self.capsules.upload(device, queue, sl, &mut frame_allocs);
-        self.glyphs.upload(device, queue, sl, &mut frame_allocs);
-        self.images.upload(device, queue, sl, &mut frame_allocs);
+        self.quads.upload(device, queue, sl, frame_allocs);
+        self.shadows.upload(device, queue, sl, frame_allocs);
+        self.glasses.upload(device, queue, sl, frame_allocs);
+        self.fills.upload(device, queue, &self.pipelines.vertex_frag_storage_layout, frame_allocs);
+        self.strokes.upload(device, queue, sl, frame_allocs);
+        self.concaves.upload(device, queue, sl, frame_allocs);
+        self.capsules.upload(device, queue, sl, frame_allocs);
+        self.glyphs.upload(device, queue, sl, frame_allocs);
+        self.images.upload(device, queue, sl, frame_allocs);
         if !self.custom_direct_nodes.is_empty() {
             let info = custom_render_info(&self.pipelines);
             for &node_id in &self.custom_direct_nodes {
                 if let Some(node) = self.custom_nodes.get_mut(&node_id) {
-                    node.upload_direct(device, queue, &info, &mut frame_allocs);
+                    node.upload_direct(device, queue, &info, frame_allocs);
                 }
             }
             self.custom_direct_nodes.clear();
         }
-
-        self.total_allocs = self.total_allocs.saturating_add(frame_allocs);
-        frame_allocs
     }
 
     pub fn encode_pass(

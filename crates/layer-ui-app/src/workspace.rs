@@ -681,6 +681,13 @@ fn project_group<'a>(group: &'a GroupPlacement, workspace: &WorkspaceController,
         translation = [origin_bounds.x + delta[0] - bb.x, origin_bounds.y + delta[1] - bb.y];
         elevated = true;
     }
+    if let Some(origin) = active_drag.and_then(|d| match d.kind.contact {
+        WorkspaceDragKind::WorkspaceItem { origin_bounds, .. } if elevated && is_group_dragged(group.id, drag_pres, Some(d)) => Some(origin_bounds),
+        _ => None,
+    }) {
+        translation = [bb.x + translation[0] - origin.x, bb.y + translation[1] - origin.y];
+        (bb.x, bb.y) = (origin.x, origin.y);
+    }
     let rect = bounds_to_rect(bb);
     if rect.is_empty() { return None; }
     Some(GroupProjection { group, rect, translation, elevated, drag_pres })

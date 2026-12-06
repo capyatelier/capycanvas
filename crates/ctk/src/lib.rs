@@ -79,7 +79,7 @@ pub use overlay::{
     ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
 };
 pub use paint::{
-    ActiveScroll, Element, GlassArcSpec, PaintCtx, RingArcSpec, ScrollGuard, ScrollScope,
+    ActiveScroll, Element, GlassArcSpec, PaintCtx, RetainedLayerScope, RingArcSpec, ScrollGuard, ScrollScope,
     ScrollSpec,
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
