@@ -90,18 +90,18 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
 
         let next = change(&mut server, 1, 13);
         let next_menu = open_info(&mut server, next, 13);
-        fields(&mut server, next_menu, P::DisplayP3, T::ExtSrgb);
+        fields(&mut server, next_menu, P::DisplayP3, T::Hlg);
         server.event(next_menu, info::EVT_DONE_OPCODE, &[]);
         server.event(menu, info::EVT_DONE_OPCODE, &[]);
         server.event(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[700, 500, 0]);
         server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
         server.event(main, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(2);
-        assert_eq!(updates(), [(Some(PopupSlot::Menu), Rec2100Pq), (None, Rec2100Pq)]);
+        assert_eq!(updates(), [(Some(PopupSlot::Menu), Rec2100Pq)], "an SDR gamma 2.2 main surface keeps the encoded working space");
 
         let main_again = change(&mut server, 0, 14);
         let main_again = open_info(&mut server, main_again, 14);
-        fields(&mut server, main_again, P::Srgb, T::Gamma22);
+        fields(&mut server, main_again, P::Bt2020, T::St2084Pq);
         server.event(main_again, info::EVT_DONE_OPCODE, &[]);
         let unknown = change(&mut server, 1, 15);
         let unknown = open_info(&mut server, unknown, 15);
@@ -110,7 +110,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
         let failed = change(&mut server, 2, 16);
         server.event(failed, description::EVT_FAILED_OPCODE, &[0, 1, 0]);
         server.roundtrip(3);
-        assert_eq!(updates(), [(Some(PopupSlot::Menu), Srgb), (Some(PopupSlot::Tooltip), Srgb)]);
+        assert_eq!(updates(), [(None, Rec2100Pq), (Some(PopupSlot::Menu), Srgb), (Some(PopupSlot::Tooltip), Srgb)]);
 
         let srgb = change(&mut server, 0, 17);
         let srgb = open_info(&mut server, srgb, 17);
