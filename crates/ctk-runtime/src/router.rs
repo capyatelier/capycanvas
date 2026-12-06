@@ -421,6 +421,15 @@ impl InputRouter {
         }
     }
 
+    fn popup_pointer(&mut self, surface: PopupSurface, pos: [f32; 2], emit: &mut impl FnMut(RouterAction)) {
+        if !self.matches_popup(surface) { return; }
+        self.flush_touch(emit);
+        self.withdraw_content_hover(emit);
+        self.shared.shell.clear_hover_source(MOUSE_HOVER);
+        self.pointer_over_chrome = false;
+        self.ui_tx.send(ShellUiMsg::PopupPointerMotion { slot: surface.slot, generation: surface.generation, position_logical: pos });
+    }
+
     fn hover_at(&mut self, pos: [f32; 2], scale: f32, modifiers: KeyModifiers, time: InputTimestamp, emit: &mut impl FnMut(RouterAction)) {
         self.remember_hover(pos, MOUSE_HOVER, modifiers);
         let over_ui = self.hits_ui(pos);
@@ -796,16 +805,7 @@ impl InputRouter {
                 self.pointer_surface = surface;
                 self.pointer_logical = position_logical;
                 if let Some(ps) = surface {
-                    if self.matches_popup(ps) {
-                        self.flush_touch(&mut emit);
-                        self.withdraw_content_hover(&mut emit);
-                        self.shared.shell.clear_hover_source(MOUSE_HOVER);
-                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                            slot: ps.slot,
-                            generation: ps.generation,
-                            position_logical,
-                        });
-                    }
+                    self.popup_pointer(ps, position_logical, &mut emit);
                 } else {
                     if self.pointer_capture.is_none() {
                         self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, KeyModifiers::default());
@@ -821,13 +821,8 @@ impl InputRouter {
             } => {
                 self.pointer_logical = position_logical;
                 if let Some((CaptureTarget::Popup(ps), _)) = self.pointer_capture {
-                    if self.pointer_surface == Some(ps) && self.matches_popup(ps) {
-                        self.flush_touch(&mut emit);
-                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                            slot: ps.slot,
-                            generation: ps.generation,
-                            position_logical,
-                        });
+                    if self.pointer_surface == Some(ps) {
+                        self.popup_pointer(ps, position_logical, &mut emit);
                     }
                     return;
                 }
@@ -835,14 +830,7 @@ impl InputRouter {
                     return;
                 }
                 if let Some(ps) = self.pointer_surface {
-                    if self.matches_popup(ps) {
-                        self.flush_touch(&mut emit);
-                        self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                            slot: ps.slot,
-                            generation: ps.generation,
-                            position_logical,
-                        });
-                    }
+                    self.popup_pointer(ps, position_logical, &mut emit);
                     return;
                 }
                 self.flush_touch(&mut emit);
@@ -1010,17 +998,7 @@ impl InputRouter {
                 slot,
                 generation,
                 position_logical,
-            } => {
-                if self.matches_popup(PopupSurface { slot, generation }) {
-                    self.flush_touch(&mut emit);
-                    self.withdraw_content_hover(&mut emit);
-                    self.ui_tx.send(ShellUiMsg::PopupPointerMotion {
-                        slot,
-                        generation,
-                        position_logical,
-                    });
-                }
-            }
+            } => self.popup_pointer(PopupSurface { slot, generation }, position_logical, &mut emit),
             RouterInput::PopupPointerClick {
                 slot,
                 generation,
@@ -1921,6 +1899,41 @@ mod tests {
         f.send(RouterInput::TouchFrame);
         assert!(f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { .. }, .. })),
             "the next finger on the window is routed as a fresh single contact");
+    }
+
+    #[test]
+    fn a_pointer_on_a_popup_leaves_the_window_with_no_hover_whichever_shell_reports_it() {
+        let modifiers = KeyModifiers::default();
+        let menu = PopupSurface { slot: PopupSlot::Menu, generation: 9 };
+        let wayland = || RouterInput::PointerEnter { surface: Some(menu), position_logical: [5.0, 5.0] };
+        let in_window = || RouterInput::PopupPointerMotion { slot: PopupSlot::Menu, generation: 9, position_logical: [5.0, 5.0] };
+        let shells: [(&str, &dyn Fn() -> RouterInput); 2] = [("native popup surface", &wayland), ("in-window popup", &in_window)];
+        for (shell, onto_popup) in shells {
+            for at in [[100.0, 400.0], [500.0, 400.0]] {
+                let mut f = RouterFixture::new();
+                f.router.set_popup_generation(PopupSlot::Menu, Some(9));
+                f.send(RouterInput::PointerMove { position_logical: at, scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+                assert!(f.shared.shell.hover_sample().is_some());
+                f.send(onto_popup());
+                assert!(f.shared.shell.hover_sample().is_none(), "{shell} from {at:?}: the window keeps no hover sample under the popup");
+                assert!(!f.router.pointer_over_chrome && f.router.content_hover.is_none(), "{shell} from {at:?}: neither chrome nor canvas keeps the pointer");
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_never_ends_with_popup_coordinates() {
+        let modifiers = KeyModifiers::default();
+        let mut f = RouterFixture::new();
+        f.router.set_popup_generation(PopupSlot::Menu, Some(9));
+        f.send(RouterInput::PointerMove { position_logical: [100.0, 20.0], scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+        f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20) });
+        f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 30 });
+        f.send(RouterInput::PointerEnter { surface: Some(PopupSurface { slot: PopupSlot::Menu, generation: 9 }), position_logical: [5.0, 5.0] });
+        f.ui_rx.try_iter().for_each(drop);
+        f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(40) });
+        assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { position_logical: [5.0, 5.0], .. })),
+            "the window capture ended at the leave, so the release over the popup never reaches the chrome in popup coordinates");
     }
 
     #[test]
