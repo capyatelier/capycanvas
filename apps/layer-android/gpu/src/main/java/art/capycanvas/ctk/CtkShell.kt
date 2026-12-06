@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.view.InputDevice
@@ -24,6 +25,9 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.view.accessibility.AccessibilityManager
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityNodeProvider
 import android.widget.FrameLayout
 
 object CtkShell : SurfaceHolder.Callback {
@@ -118,6 +122,19 @@ object CtkShell : SurfaceHolder.Callback {
         private var predictor: MotionPredictor? = null
         private var predictorDevice: Int? = null
         private var accent = 0
+        private val accessibilityManager = context.getSystemService(AccessibilityManager::class.java)
+        private val accessibilityNodes = object : AccessibilityNodeProvider() {
+            override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? =
+                nativeAccessibilityNode(this@InputView, virtualViewId)
+                    ?: if (virtualViewId == AccessibilityNodeProvider.HOST_VIEW_ID) AccessibilityNodeInfo(this@InputView).also { onInitializeAccessibilityNodeInfo(it) } else null
+
+            override fun findFocus(focus: Int): AccessibilityNodeInfo? = nativeAccessibilityFocus(this@InputView, focus)
+
+            override fun performAction(virtualViewId: Int, action: Int, arguments: Bundle?): Boolean =
+                nativeAccessibilityAction(this@InputView, virtualViewId, action, arguments)
+        }
+
+        override fun getAccessibilityNodeProvider(): AccessibilityNodeProvider = accessibilityNodes
 
         init {
             isFocusable = true
@@ -161,6 +178,7 @@ object CtkShell : SurfaceHolder.Callback {
         }
 
         override fun onHoverEvent(event: MotionEvent): Boolean {
+            if (accessibilityManager.isTouchExplorationEnabled && nativeAccessibilityHover(this, event.action, event.x, event.y)) return true
             nativeMotion(event, false, false)
             return true
         }
@@ -308,6 +326,11 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic
+    fun raiseAccessibilityEvents() {
+        host?.let { view -> view.post { nativeAccessibilityRaise(view) } }
+    }
+
+    @JvmStatic
     fun finish() {
         activity?.let { it.runOnUiThread { it.finishAndRemoveTask() } }
     }
@@ -316,6 +339,11 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
     @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
+    @JvmStatic private external fun nativeAccessibilityNode(view: View, virtualViewId: Int): AccessibilityNodeInfo?
+    @JvmStatic private external fun nativeAccessibilityFocus(view: View, focus: Int): AccessibilityNodeInfo?
+    @JvmStatic private external fun nativeAccessibilityAction(view: View, virtualViewId: Int, action: Int, arguments: Bundle?): Boolean
+    @JvmStatic private external fun nativeAccessibilityHover(view: View, action: Int, x: Float, y: Float): Boolean
+    @JvmStatic private external fun nativeAccessibilityRaise(view: View)
     @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeIme(kind: Int, text: String, before: Int, after: Int)
     @JvmStatic private external fun nativeKey(keyCode: Int, unicode: Int, metaState: Int, down: Boolean, repeatCount: Int): Boolean

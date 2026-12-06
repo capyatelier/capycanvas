@@ -1,13 +1,14 @@
+use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
 use crate::motion::MotionEvent;
 use ctk_runtime::services::{DragSession, DropPhase, FileHandle, PlatformFile, ReadSeek};
 use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
-use jni::sys::{jboolean, jfloat, jint};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint};
 use jni::{JNIEnv, JavaVM};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
@@ -80,6 +81,7 @@ pub(crate) struct Host {
     shell: GlobalRef,
     windows: [Arc<NativeWindow>; 4],
     inbox: Mutex<Inbox>,
+    accessibility: Mutex<Weak<Mutex<AccessibilityState>>>,
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
@@ -211,6 +213,18 @@ impl Host {
         ]);
     }
 
+    pub(crate) fn serve_accessibility(&self, state: &Arc<Mutex<AccessibilityState>>) {
+        *self.accessibility.lock().unwrap() = Arc::downgrade(state);
+    }
+
+    pub(crate) fn raise_accessibility_events(&self) {
+        self.call_static("raiseAccessibilityEvents", "()V", &[]);
+    }
+
+    fn accessibility(&self) -> Option<Arc<Mutex<AccessibilityState>>> {
+        self.accessibility.lock().unwrap().upgrade()
+    }
+
     pub(crate) fn finish(&self) {
         self.call_static("finish", "()V", &[]);
     }
@@ -238,6 +252,7 @@ fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(
         shell: env.new_global_ref(class).map_err(error)?,
         windows: windows.try_into().map_err(|_| "Android provided the wrong number of layers")?,
         inbox: Mutex::default(),
+        accessibility: Mutex::default(),
     };
     HOST.set(host).map_err(|_| "The Android shell is already attached".into())
 }
@@ -384,6 +399,30 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeIme<'local>(
     })
 }
 
+fn accessibility() -> Option<Arc<Mutex<AccessibilityState>>> {
+    HOST.get()?.accessibility()
+}
+
+fn raise(env: &mut JNIEnv, view: &JObject, events: Vec<accesskit_android::QueuedEvents>) {
+    for queued in events {
+        queued.raise(env, view);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAccessibilityNode<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    view: JObject<'local>,
+    virtual_view_id: jint,
+) -> JObject<'local> {
+    crate::jni_entry(JObject::null(), || {
+        let Some(state) = accessibility() else { return JObject::null() };
+        let mut state = state.lock().unwrap();
+        state.node_info(&mut env, &view, virtual_view_id)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeKey(
     _: JNIEnv,
@@ -403,5 +442,67 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeKey(
             }
             None => 0,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAccessibilityFocus<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    view: JObject<'local>,
+    focus_type: jint,
+) -> JObject<'local> {
+    crate::jni_entry(JObject::null(), || {
+        let Some(state) = accessibility() else { return JObject::null() };
+        let mut state = state.lock().unwrap();
+        state.find_focus(&mut env, &view, focus_type)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAccessibilityAction<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    view: JObject<'local>,
+    virtual_view_id: jint,
+    action: jint,
+    arguments: JObject<'local>,
+) -> jboolean {
+    crate::jni_entry(JNI_FALSE, || {
+        let Some(action) = accesskit_android::PlatformAction::from_java(&mut env, action, &arguments) else { return JNI_FALSE };
+        let Some(state) = accessibility() else { return JNI_FALSE };
+        let Some(events) = state.lock().unwrap().perform(virtual_view_id, &action) else { return JNI_FALSE };
+        raise(&mut env, &view, vec![events]);
+        JNI_TRUE
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAccessibilityHover<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    view: JObject<'local>,
+    action: jint,
+    x: jfloat,
+    y: jfloat,
+) -> jboolean {
+    crate::jni_entry(JNI_FALSE, || {
+        let Some(state) = accessibility() else { return JNI_FALSE };
+        let Some(events) = state.lock().unwrap().hover(action, x, y) else { return JNI_FALSE };
+        raise(&mut env, &view, vec![events]);
+        JNI_TRUE
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeAccessibilityRaise<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    view: JObject<'local>,
+) {
+    crate::jni_entry((), || {
+        let Some(state) = accessibility() else { return };
+        let events = state.lock().unwrap().take_events();
+        raise(&mut env, &view, events);
     })
 }

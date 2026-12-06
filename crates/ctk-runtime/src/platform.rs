@@ -88,7 +88,7 @@ pub trait CompositorPlatform: Send + 'static {
     fn flush(&self);
 }
 
-pub trait AccessibilityPlatform: Send + 'static {
+pub trait AccessibilityPlatform: MaybeSend + 'static {
     fn is_active(&self) -> bool {
         true
     }

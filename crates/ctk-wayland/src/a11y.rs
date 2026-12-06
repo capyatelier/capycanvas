@@ -1,49 +1,10 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-
-use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Rect, TreeUpdate,
-};
+use accesskit::{ActionRequest, Rect, TreeUpdate};
 use accesskit_unix::Adapter;
-
-struct BridgeActivation {
-    latest: Arc<Mutex<TreeUpdate>>,
-    active: Arc<AtomicBool>,
-    on_activate: Arc<dyn Fn() + Send + Sync>,
-}
-
-impl ActivationHandler for BridgeActivation {
-    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        self.active.store(true, Ordering::Release);
-        (self.on_activate)();
-        Some(self.latest.lock().unwrap().clone())
-    }
-}
-
-struct BridgeAction {
-    callback: Arc<dyn Fn(ActionRequest) + Send + Sync>,
-}
-
-impl ActionHandler for BridgeAction {
-    fn do_action(&mut self, request: ActionRequest) {
-        (self.callback)(request);
-    }
-}
-
-struct BridgeDeactivation {
-    active: Arc<AtomicBool>,
-}
-
-impl DeactivationHandler for BridgeDeactivation {
-    fn deactivate_accessibility(&mut self) {
-        self.active.store(false, Ordering::Release);
-    }
-}
+use ctk_runtime::shell::{AccessibilityActions, AccessibilitySource};
 
 pub struct AccessibilityBridge {
     adapter: Adapter,
-    latest: Arc<Mutex<TreeUpdate>>,
-    active: Arc<AtomicBool>,
+    source: AccessibilitySource,
 }
 
 impl AccessibilityBridge {
@@ -51,44 +12,21 @@ impl AccessibilityBridge {
         initial: TreeUpdate,
         on_action: impl Fn(ActionRequest) + Send + Sync + 'static,
     ) -> Self {
-        Self::new_lazy(initial, on_action, || {})
+        Self::new_lazy(initial, Box::new(on_action), Box::new(|| {}))
     }
 
     pub(crate) fn new_lazy(
         initial: TreeUpdate,
-        on_action: impl Fn(ActionRequest) + Send + Sync + 'static,
-        on_activate: impl Fn() + Send + Sync + 'static,
+        on_action: ctk_runtime::platform::AccessibilityAction,
+        on_activate: ctk_runtime::platform::AccessibilityActivated,
     ) -> Self {
-        let latest = Arc::new(Mutex::new(initial));
-        let active = Arc::new(AtomicBool::new(false));
-        let adapter = Adapter::new(
-            BridgeActivation {
-                latest: Arc::clone(&latest),
-                active: Arc::clone(&active),
-                on_activate: Arc::new(on_activate),
-            },
-            BridgeAction {
-                callback: Arc::new(on_action),
-            },
-            BridgeDeactivation {
-                active: Arc::clone(&active),
-            },
-        );
-        Self {
-            adapter,
-            latest,
-            active,
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        let source = AccessibilitySource::new(initial, on_activate);
+        let adapter = Adapter::new(source.clone(), AccessibilityActions::new(on_action), source.clone());
+        Self { adapter, source }
     }
 
     pub fn update_tree(&mut self, update: TreeUpdate) {
-        if update.tree.is_some() {
-            *self.latest.lock().unwrap() = update.clone();
-        }
+        self.source.record(&update);
         self.adapter.update_if_active(|| update);
     }
 
@@ -104,7 +42,7 @@ impl AccessibilityBridge {
 
 impl ctk_runtime::platform::AccessibilityPlatform for AccessibilityBridge {
     fn is_active(&self) -> bool {
-        AccessibilityBridge::is_active(self)
+        self.source.is_active()
     }
     fn update_tree(&mut self, update: TreeUpdate) {
         AccessibilityBridge::update_tree(self, update);

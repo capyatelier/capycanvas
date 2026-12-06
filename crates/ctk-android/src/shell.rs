@@ -1,3 +1,4 @@
+use crate::a11y::AccessibilityState;
 use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
 use crate::ime::EditorState;
 use ctk_runtime::ime::ImeComposer;
@@ -7,9 +8,9 @@ use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use content_input::PenPhase;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::thread_cpu_ms;
-use ctk_runtime::shell::{ContentSinkSlot, InactiveAccessibility};
+use ctk_runtime::shell::{AccessibilitySource, ContentSinkSlot, InactiveAccessibility};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
+    AccessibilityAction, AccessibilityActivated, AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
@@ -22,7 +23,7 @@ use ctk_runtime::state::{
 use ctk_scene::{HitTestRegions, Rect, Size};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 
 pub struct AndroidEmbeddedSurface {
@@ -45,7 +46,10 @@ impl RuntimePlatform<AndroidEmbeddedSurface> for AndroidRuntimePlatform {
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {
-        Box::new(|_, _, _| Box::new(InactiveAccessibility))
+        Box::new(|initial, action, activated| match host() {
+            Ok(host) => Box::new(AndroidAccessibility::new(host, initial, action, activated)),
+            Err(_) => Box::new(InactiveAccessibility),
+        })
     }
 
     fn spawn_shell(
@@ -57,6 +61,39 @@ impl RuntimePlatform<AndroidEmbeddedSurface> for AndroidRuntimePlatform {
     ) -> Result<SpawnedShell<AndroidEmbeddedSurface>, String> {
         spawn_shell_thread(host()?, shared, comp_tx, ui_tx)
     }
+}
+
+struct AndroidAccessibility {
+    host: &'static Host,
+    state: Arc<Mutex<AccessibilityState>>,
+    source: AccessibilitySource,
+}
+
+impl AndroidAccessibility {
+    fn new(host: &'static Host, initial: accesskit::TreeUpdate, action: AccessibilityAction, activated: AccessibilityActivated) -> Self {
+        let state = AccessibilityState::new(initial, action, activated, f64::from(host.view().density));
+        let source = state.source();
+        let state = Arc::new(Mutex::new(state));
+        host.serve_accessibility(&state);
+        Self { host, state, source }
+    }
+}
+
+impl AccessibilityPlatform for AndroidAccessibility {
+    fn is_active(&self) -> bool {
+        self.source.is_active()
+    }
+
+    fn update_tree(&mut self, update: accesskit::TreeUpdate) {
+        let density = f64::from(self.host.view().density);
+        if self.state.lock().unwrap().update(update, density) {
+            self.host.raise_accessibility_events();
+        }
+    }
+
+    fn set_root_bounds(&mut self, _width: f64, _height: f64) {}
+
+    fn set_focused(&mut self, _focused: bool) {}
 }
 
 struct AndroidShellHandle {

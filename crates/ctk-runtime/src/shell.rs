@@ -1,4 +1,4 @@
-use crate::platform::{AccessibilityPlatform, PopupAck};
+use crate::platform::{AccessibilityAction, AccessibilityActivated, AccessibilityPlatform, PopupAck};
 use crate::router::{
     ContentEventSink, InWindowMenu, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
 };
@@ -6,12 +6,12 @@ use crate::state::{
     CompMsg, CompSender, FrameTarget, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellLayout, ShellUiMsg,
     ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
-use accesskit::TreeUpdate;
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
 use ctk::coords::OutputScale;
 use ctk::{KeyModifiers, MouseButton, PlacementRequest, PointerPhase, PointerSource, PressAuthority, PressGrant, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 pub struct ContentSinkSlot {
     bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
@@ -149,6 +149,58 @@ impl AccessibilityPlatform for InactiveAccessibility {
     fn update_tree(&mut self, _update: TreeUpdate) {}
     fn set_root_bounds(&mut self, _width: f64, _height: f64) {}
     fn set_focused(&mut self, _focused: bool) {}
+}
+
+#[derive(Clone)]
+pub struct AccessibilitySource {
+    latest: Arc<Mutex<TreeUpdate>>,
+    active: Arc<AtomicBool>,
+    activated: Arc<AccessibilityActivated>,
+}
+
+impl AccessibilitySource {
+    pub fn new(initial: TreeUpdate, activated: AccessibilityActivated) -> Self {
+        Self { latest: Arc::new(Mutex::new(initial)), active: Arc::default(), activated: Arc::new(activated) }
+    }
+
+    pub fn record(&self, update: &TreeUpdate) {
+        if update.tree.is_some() {
+            *self.latest.lock().unwrap() = update.clone();
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+impl ActivationHandler for AccessibilitySource {
+    fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+        self.active.store(true, Ordering::Release);
+        (self.activated)();
+        Some(self.latest.lock().unwrap().clone())
+    }
+}
+
+impl DeactivationHandler for AccessibilitySource {
+    fn deactivate_accessibility(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone)]
+pub struct AccessibilityActions(Arc<AccessibilityAction>);
+
+impl AccessibilityActions {
+    pub fn new(action: AccessibilityAction) -> Self {
+        Self(Arc::new(action))
+    }
+}
+
+impl ActionHandler for AccessibilityActions {
+    fn do_action(&mut self, request: ActionRequest) {
+        (self.0)(request);
+    }
 }
 
 pub struct NoopPopupAck;
