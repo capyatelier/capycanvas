@@ -160,6 +160,7 @@ pub struct CapyPalette {
     pub error: Color,
     pub control_fill: Color,
     pub native_control_fill: Color,
+    pub alert_controls: [Color; 3],
     pub control_hover: Color,
     pub control_active: Color,
     pub switch_track: Color,
@@ -244,6 +245,7 @@ impl CapyPalette {
             error,
             control_fill: color_from_glass(palette.control_fill),
             native_control_fill: color_from_hex(palette.text, 0.10),
+            alert_controls: [palette.controls.fill, palette.controls.hover, palette.controls.active].map(color_from_glass),
             control_hover: color_from_hex(palette.text, 0.15),
             control_active: color_from_hex(palette.text, 0.30),
             switch_track: color_from_glass(palette.controls.switch_track),
@@ -314,6 +316,7 @@ impl CapyPalette {
             error: c.error,
             control_fill: c.control_fill,
             native_control_fill: c.control_fill,
+            alert_controls: [c.control_fill, c.control_hover, c.control_hover],
             control_hover: c.control_hover,
             control_active: c.control_hover,
             switch_track: c.control_fill,
@@ -382,7 +385,8 @@ impl CapyPalette {
             self.selection, self.header_selection, self.header_selection_hover,
             self.document_tab_glass, self.text, self.view_foreground, self.secondary_text, self.accent, self.accent_fg,
             self.relationship, self.scrim, self.destructive, self.destructive_fill, self.error,
-            self.control_fill, self.native_control_fill, self.control_hover, self.control_active, self.switch_track,
+            self.control_fill, self.native_control_fill, self.alert_controls[0], self.alert_controls[1], self.alert_controls[2],
+            self.control_hover, self.control_active, self.switch_track,
             self.border, self.divider, self.popover_border, self.shadow, self.expanded_shadow,
             self.drop_hint_body, self.drop_hint_border, self.popup_surface, self.text_input_fill,
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
@@ -727,6 +731,7 @@ pub enum CapyMenuButton {
     PaletteSelector,
     ChoiceMenu,
     ChoiceField,
+    AlertChoice,
     VerticalChoice,
 }
 
@@ -1092,9 +1097,12 @@ impl ButtonCatalog for CapyTheme {
                 s.fill = match class {
                     CapyButton::Raised if sel => c.control_active,
                     CapyButton::Raised => self.page_control_fill(),
-                    _ if sel || pre => c.control_active,
-                    _ if hov => c.control_hover,
-                    _ => c.native_control_fill,
+                    CapyButton::WindowClose if sel || pre => c.control_active,
+                    CapyButton::WindowClose if hov => c.control_hover,
+                    CapyButton::WindowClose => c.native_control_fill,
+                    _ if sel || pre => c.alert_controls[2],
+                    _ if hov => c.alert_controls[1],
+                    _ => c.alert_controls[0],
                 };
                 s.shape = ShapeKind::Circle;
                 s.radius = m.form.field_radius;
@@ -1314,8 +1322,12 @@ impl MenuButtonCatalog for CapyTheme {
             s.chevron_color = c.secondary_text.with_alpha(0.4);
         }
         match class {
-            CapyMenuButton::Standard | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
-                if class != CapyMenuButton::Standard {
+            CapyMenuButton::Standard | CapyMenuButton::AlertChoice | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
+                if class == CapyMenuButton::AlertChoice {
+                    let [rest, hover, active] = c.alert_controls;
+                    s.fill = if dis { rest.with_alpha(rest.0[3] * 0.5) } else if state.contains(Interaction::PRESSED) { active }
+                        else if state.contains(Interaction::HOVER) { hover } else { rest };
+                } else if class != CapyMenuButton::Standard {
                     let base = if class == CapyMenuButton::VerticalChoice { Color::TRANSPARENT } else { c.text_input_fill };
                     s.fill = if dis { base.with_alpha(base.0[3] * 0.5) } else { self.state_tint(base, state, 0.08, 0.16) };
                 }
@@ -1325,7 +1337,7 @@ impl MenuButtonCatalog for CapyTheme {
                 s.metrics.chevron_size = if class == CapyMenuButton::VerticalChoice { 0. } else { m.icon.md };
                 s.metrics.text_gap = m.spacing.sm;
                 if matches!(class, CapyMenuButton::ChoiceField | CapyMenuButton::ChoiceMenu) { s.metrics = m.choice_field_metrics(); }
-                if class == CapyMenuButton::Standard {
+                if matches!(class, CapyMenuButton::Standard | CapyMenuButton::AlertChoice) {
                     s.metrics.icon_size = m.icon.md;
                     s.metrics.icon_gap = m.spacing.sm;
                     s.metrics.text_gap = m.spacing.md;
@@ -1360,7 +1372,7 @@ impl TextInputCatalog for CapyTheme {
             return s;
         }
         if matches!(class, CapyTextInput::Page | CapyTextInput::Alert) {
-            let fill = if class == CapyTextInput::Page { self.page_control_fill() } else { self.palette.native_control_fill };
+            let fill = if class == CapyTextInput::Page { self.page_control_fill() } else { self.palette.alert_controls[0] };
             s.fill = if state.contains(Interaction::DISABLED) { fill.with_alpha(fill.0[3] * 0.5) } else { fill };
             s.border = Border::NONE;
             s.radius = self.metrics.form.field_radius;
@@ -1479,7 +1491,7 @@ impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
         match self {
             Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
-            Self::ChoiceMenu | Self::Standard | Self::PaletteSelector => CapyMenu::Button,
+            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector => CapyMenu::Button,
         }
     }
 }

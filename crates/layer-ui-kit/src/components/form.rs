@@ -240,6 +240,7 @@ impl Metrics {
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
+    fn menu(&self) -> CapyMenuButton { if self.panel { CapyMenuButton::ChoiceField } else { CapyMenuButton::AlertChoice } }
     fn raised(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else { CapyButton::AlertControl } }
     fn input(&self) -> CapyTextInput {
         if self.panel { CapyTextInput::Field } else if self.boxed { CapyTextInput::Page } else { CapyTextInput::Alert }
@@ -297,7 +298,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Switch(_) => m.f.switch_size[0],
             FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
                 .max(m.control * options.len() as f32),
-            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::Standard, ctx.tone, false,
+            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::Action(label) => theme.button_natural_width(m.raised(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
@@ -759,7 +760,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node
                 });
                 let button = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
-                MenuButton { class: CapyMenuButton::Standard, rect: button, icon: None, label: value, state }.paint(ctx, theme);
+                MenuButton { class: m.menu(), rect: button, icon: None, label: value, state }.paint(ctx, theme);
             }
             FormControl::Check(on) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button, |r| {
@@ -814,7 +815,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Field { field, placeholder, steps: true, .. } if m.spin() => {
                 let pill = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
                 let entry = Rect::new(pill.x, pill.y, (pill.width - m.f.spin_button * 2.0).max(0.0), pill.height);
-                let fill = if row.enabled { theme.palette.native_control_fill } else { theme.palette.native_control_fill.with_alpha(theme.palette.native_control_fill.0[3] * 0.5) };
+                let rest = theme.palette.alert_controls[0];
+                let fill = if row.enabled { rest } else { rest.with_alpha(rest.0[3] * 0.5) };
                 ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(fill).finish();
                 let state = paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, FieldSlot { placeholder, rect: entry, enabled: row.enabled, class: CapyTextInput::Spin });
                 let ring = ctk::TextInputCatalog::text_input_style(theme, CapyTextInput::Field, ctk::TextFieldKind::Text, ctx.tone, state).focus_ring;
