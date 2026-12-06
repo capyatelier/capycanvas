@@ -1582,6 +1582,29 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
 }
 
 #[test]
+fn input_injected_before_an_idle_wait_has_reached_the_app_when_the_wait_returns() {
+    use ctk_runtime::services::{DataKinds, DataPayload, DropFeedback, DropInput, DropPhase};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let canvas = rect_center(headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32));
+    for _ in 0..20 {
+        let feedback = DropFeedback::default();
+        headless.inject(HeadlessEvent::Drop(DropInput {
+            phase: DropPhase::Enter, surface: None, position_logical: canvas, kinds: DataKinds::FILES,
+            payload: Some(DataPayload { files: vec![layer_ui_owner::FileHandle::local("Photo.png")], ..DataPayload::default() }),
+            feedback: feedback.clone(), time_ns: headless.clock().now_ns(),
+        }));
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        assert_eq!(feedback.accepts(), Some(true), "the app has answered the drag by the time it reports idle");
+        headless.inject(HeadlessEvent::Drop(DropInput {
+            phase: DropPhase::Leave, surface: None, position_logical: canvas, kinds: DataKinds::FILES, payload: None,
+            feedback: DropFeedback::default(), time_ns: headless.clock().now_ns(),
+        }));
+    }
+    headless.close();
+}
+
+#[test]
 fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs() {
     use ctk_runtime::services::{DataKinds, DataPayload, DropFeedback, DropInput, DropPhase};
     use layer_ui_owner::FileHandle;

@@ -886,6 +886,7 @@ impl HeadlessApp {
 
     fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
+        self.controller.sync_shell();
         self.app.sync_ui();
         loop {
             let query = self.app.query_owner()?;
