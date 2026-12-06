@@ -1208,6 +1208,7 @@ impl WorkspaceHost {
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let down = event.phase == PointerPhase::Down;
+        let (event_pos, event_viewport) = (event.pos, event.viewport);
         let had_capture = self.components.has_capture();
         let geometry_seq = if down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at(geometry_seq, captured) else { return UiEventOutcome::default() };
@@ -1236,9 +1237,29 @@ impl WorkspaceHost {
         );
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
-        let out = self.finish_outcome(win, now_ns);
-        if down && self.components.has_capture() && !had_capture { self.inputs.capture(scene_seq, layout); }
+        let mut out = self.finish_outcome(win, now_ns);
+        if down && self.components.has_capture() && !had_capture { self.inputs.capture(scene_seq, layout.clone()); }
+        if down && let Some(contact) = self.chrome_contact(&layout, event_pos, event_viewport) {
+            out.ops.insert(0, AppOutputOp::Action(contact));
+        }
         out
+    }
+
+    fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
+        layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+        let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
+            && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
+        let drawer = snapshot.customization.drawer.as_ref()
+            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline);
+        let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
+            crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
+        });
+        let facts = layer_ui::ChromeFacts {
+            popup_open: self.state.popups.top_menu().is_some(),
+            content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
+            contact_tab, ..Default::default()
+        };
+        Some(SessionCommand::Chrome { event: layer_ui::ChromeEvent::Contact { position, canvas: false }, facts, viewport })
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {

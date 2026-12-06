@@ -24,11 +24,15 @@ use crate::{
 };
 
 pub(super) trait OutcomeActions {
+    fn ops_besides_chrome(&self) -> Vec<&AppOutputOp>;
     fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction>;
     fn into_ui_actions(self) -> impl DoubleEndedIterator<Item = UiAction>;
 }
 
 impl OutcomeActions for crate::UiEventOutcome {
+    fn ops_besides_chrome(&self) -> Vec<&AppOutputOp> {
+        self.ops.iter().filter(|op| !matches!(op, AppOutputOp::Action(SessionCommand::Chrome { .. }))).collect()
+    }
     fn ui_actions(&self) -> impl DoubleEndedIterator<Item = &UiAction> {
         self.ops.iter().filter_map(|op| match op { AppOutputOp::Action(SessionCommand::Ui(a)) => Some(a), _ => None })
     }
@@ -4846,7 +4850,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
     assert!(!c1.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(_))));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_010_000_000);
     let c2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, drag_pt, viewport, 1_100_000_000);
-    assert!(matches!(c2.ops.as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ToggleMaximize));
+    assert!(matches!(c2.ops_besides_chrome().as_slice(), [AppOutputOp::WindowCommand(command)] if *command == ctk::WindowCommand::ToggleMaximize));
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, drag_pt, viewport, 1_110_000_000);
 
     let menu_out = host.secondary_click(drag_pt, 1_300_000_000);
@@ -12706,16 +12710,51 @@ impl PainterHeader {
         let tool = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("brush tool");
         Self { session, host, snap, tool: [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], mouse, now: 0 }
     }
+    fn at(&self, control: layer_ui::ToolbarControl) -> [f32; 2] {
+        let tool = self.host.target_rect(TargetQuery::HeaderTool(control)).expect("header tool");
+        [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5]
+    }
+    fn drawer(&self) -> Option<layer_ui::DrawerAnchor> { self.session.state().customization.drawer.as_ref().map(|drawer| drawer.anchor) }
     fn contact(&mut self, phase: ContactPhase, at: [f32; 2]) -> Vec<UiAction> {
         self.now += 20_000_000;
         let out = if self.mouse { self.host.pointer_event(phase, PointerButton::Primary, at, Self::VIEWPORT, self.now) }
             else { self.host.touch_event(1, phase, at, Self::VIEWPORT, self.now) };
-        let actions: Vec<_> = out.into_ui_actions().collect();
-        for action in actions.iter().cloned() { self.session.dispatch(action).unwrap(); }
+        let mut actions = Vec::new();
+        for op in out.ops {
+            match op {
+                AppOutputOp::Action(SessionCommand::Ui(action)) => { self.session.dispatch(action.clone()).unwrap(); actions.push(action); }
+                AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }) => { self.session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap(); }
+                _ => {}
+            }
+        }
         self.snap = Arc::new(self.snap.publish_session(&mut self.session, UiChange { regions: !0, ..Default::default() }, self.now));
         self.host.update_snapshot(self.snap.clone(), self.now);
         self.host.build_scene(Self::VIEWPORT, 1., Some(true), self.now);
         actions
+    }
+}
+
+#[test]
+fn chrome_contacts_keep_a_drawer_for_its_anchor_and_another_drawer_tool_and_close_it_elsewhere() {
+    use layer_ui::ToolbarControl as T;
+    for mouse in [false, true] {
+        let mut h = PainterHeader::new(mouse);
+        for open in [true, false, true] {
+            h.contact(ContactPhase::Down, h.tool);
+            assert!(h.drawer().is_some() != open, "{mouse}: the anchor keeps its drawer at press");
+            h.contact(ContactPhase::Up, h.tool);
+            assert_eq!(h.drawer().is_some(), open, "{mouse}: a tap on the anchor toggles its drawer");
+        }
+        let brush = h.drawer();
+        let sculpt = h.at(T::Command { command: CommandId::Sculpt });
+        h.contact(ContactPhase::Down, sculpt);
+        assert_eq!(h.drawer(), brush, "{mouse}: pressing another drawer tool keeps the drawer until it switches");
+        h.contact(ContactPhase::Up, sculpt);
+        assert!(h.drawer().is_some_and(|anchor| Some(anchor) != brush), "{mouse}: the other tool's drawer takes over");
+        let layers = h.at(T::Panel { panel: Panel::Layers });
+        h.contact(ContactPhase::Down, layers);
+        assert_eq!(h.drawer(), None, "{mouse}: other chrome closes the drawer at press");
+        h.contact(ContactPhase::Up, layers);
     }
 }
 

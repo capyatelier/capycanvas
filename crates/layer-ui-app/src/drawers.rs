@@ -112,6 +112,9 @@ pub(crate) struct PresentedDrawer {
 }
 
 impl PresentedDrawer {
+    pub fn outline(&self) -> (layer_ui::Bounds, Option<layer_ui::Bounds>) {
+        (self.placement.bounds, self.placement.connection().map(|connection| connection.bounds))
+    }
     pub fn source(&self) -> Option<layer_ui::DrawerSource> {
         self.geometry.connection.map(|_| layer_ui::DrawerSource { anchor: self.placement.anchor, direction: self.placement.direction })
     }

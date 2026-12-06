@@ -593,6 +593,8 @@ struct OwnerRuntime {
     waiting_for_worker: bool,
     navigation_input_ns: u64,
     touch_points: HashMap<u64, [f32; 2]>,
+    chrome_facts: layer_ui::ChromeFacts,
+    dismissing_contacts: Vec<(ToolKind, u64)>,
     touch_seq: u64,
     pinch_anchor: Option<([f32; 2], f32)>,
     action_seq: u64,
@@ -2722,8 +2724,34 @@ impl OwnerRuntime {
         let _ = reply.send(self.query());
     }
 
+    fn chrome_input(&mut self, event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2]) -> bool {
+        self.chrome_facts = facts;
+        let Ok(reply) = self.session.input(UiInput::Chrome { event, facts, viewport }) else { return false };
+        self.apply_pointer_reply(&reply, 0);
+        reply.handled
+    }
+
+    fn dismissing_canvas_contact(&mut self, tool: ToolKind, id: u64, phase: ContactPhase, position_physical: [f32; 2]) -> bool {
+        match phase {
+            ContactPhase::Down => {
+                let position = position_physical.map(|v| v / self.scale.factor());
+                let viewport = self.logical_viewport();
+                let dismissing = self.chrome_input(layer_ui::ChromeEvent::Contact { position, canvas: true }, self.chrome_facts, viewport);
+                if dismissing { self.dismissing_contacts.push((tool, id)); }
+                dismissing
+            }
+            ContactPhase::Move => self.dismissing_contacts.contains(&(tool, id)),
+            ContactPhase::Up | ContactPhase::Cancel => {
+                let before = self.dismissing_contacts.len();
+                self.dismissing_contacts.retain(|contact| *contact != (tool, id));
+                self.dismissing_contacts.len() != before
+            }
+        }
+    }
+
     fn handle_touch(&mut self, contact: crate::owner_state::CanvasTouch) {
         let crate::owner_state::CanvasTouch { id, phase, position_physical, time, .. } = contact;
+        if self.dismissing_canvas_contact(ToolKind::Finger, id, phase, position_physical) { return; }
         if phase == ContactPhase::Down {
             let _ = self.session.set_touch_policy(TouchPolicy::logical(self.scale.factor()));
         }
@@ -2872,6 +2900,8 @@ impl OwnerRuntime {
             waiting_for_worker: false,
             navigation_input_ns: 0,
             touch_points: HashMap::new(),
+            chrome_facts: layer_ui::ChromeFacts::default(),
+            dismissing_contacts: Default::default(),
             touch_seq: 0,
             pinch_anchor: None,
             action_seq: 0,
@@ -2986,6 +3016,12 @@ impl OwnerLoopState {
     }
 
     fn handle_pen_event(&mut self, event: PenEvent, pen_down_arrived: &mut bool, immediate_expedite: &mut bool) {
+        let phase = match event.phase {
+            PenPhase::Hover => None, PenPhase::Down => Some(ContactPhase::Down), PenPhase::Move => Some(ContactPhase::Move),
+            PenPhase::Up => Some(ContactPhase::Up), PenPhase::Cancel => Some(ContactPhase::Cancel),
+        };
+        if let Some(phase) = phase
+            && self.rt.dismissing_canvas_contact(event.tool, event.device_id, phase, [event.surface_position.x, event.surface_position.y]) { return; }
         let Some(contact) = self.rt.session.filter_pen_contact(event) else {
             return;
         };
@@ -3066,6 +3102,8 @@ impl OwnerLoopState {
                 self.rt.update_cursor();
             }
             OwnerMsg::Pointer { phase, .. } if !self.rt.workspace_admits(&phase) => {}
+            OwnerMsg::Pointer { id, phase, position_physical, .. } if self.rt.dismissing_canvas_contact(ToolKind::Mouse, id, phase, position_physical) => {}
+            OwnerMsg::Chrome { event, facts, viewport } => { self.rt.chrome_input(event, facts, viewport); }
             OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
                 if phase == ContactPhase::Down {
                     self.rt.focus_canvas_if_needed();

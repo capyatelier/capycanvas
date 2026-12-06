@@ -562,7 +562,7 @@ mod tests {
 
         let pt = [(action_b.x0 + action_b.x1) as f32 * 0.5, (action_b.y0 + action_b.y1) as f32 * 0.5];
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], 2_000));
-        assert!(down.ops.is_empty());
+        assert!(down.ops_besides_chrome().is_empty());
         let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], 3_000));
         assert!(up_outside.ops.is_empty());
 
@@ -838,7 +838,7 @@ mod tests {
             .expect("canvas-bar-apply_transform bounds");
         let pt = [(apply.x0 + apply.x1) as f32 * 0.5, (apply.y0 + apply.y1) as f32 * 0.5];
         let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 2_000));
-        assert!(down.ops.is_empty());
+        assert!(down.ops_besides_chrome().is_empty());
         let up_outside = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [5.0, 5.0], [1400.0, 900.0], BAR_READY_NS + 3_000));
         assert!(up_outside.ops.is_empty());
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, [1400.0, 900.0], BAR_READY_NS + 4_000));

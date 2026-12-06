@@ -806,6 +806,7 @@ impl CapyCtkApp {
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
             SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },
             SessionCommand::CancelRequest(id) => OwnerMsg::CancelRequest(id),
+            SessionCommand::Chrome { event, facts, viewport } => OwnerMsg::Chrome { event, facts, viewport },
         }))).collect();
         self.sync_content_focus();
         InputOutcome { ops, dirty, consumed }

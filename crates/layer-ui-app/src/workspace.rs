@@ -11,7 +11,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, EffectId, Radii, Rect, TransformId};
 use layer_ui::{
     Axis, Bounds, BubbleGrab, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
-    DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
+    DividerDrag, DockLayout, LayoutResolveInput, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
     ResizeEdge, ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
@@ -26,7 +26,6 @@ use layer_ui_kit::{
 };
 use crate::{
     a11y,
-    drawers::all_drawers,
     glass::GlassSurfaceId,
     hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, HostState},
@@ -57,7 +56,6 @@ pub enum WorkspacePart {
     Divider { id: u32, band: bool, axis: Axis },
     FloatingResize { group: u32, edge: ResizeEdge },
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
-    DrawerBackdrop,
     CanvasViewInfo,
     ZoomSurface,
     ZoomItem(usize),
@@ -76,7 +74,6 @@ impl WorkspacePart {
             Self::CollapsedColumnIcon { column, group, panel } => hash_key((6u8, *column, *group, *panel)),
             Self::Divider { id, .. } => hash_key((7u8, *id)),
             Self::FloatingResize { group, edge } => hash_key((8u8, *group, std::mem::discriminant(edge))),
-            Self::DrawerBackdrop => hash_key(9u8),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
             Self::ZoomSurface => hash_key(13u8),
@@ -433,7 +430,6 @@ impl WorkspaceController {
                     state.workspace.canvas_view_info_pressed = true;
                     Update::consumed().with_capture()
                 }
-                Some(P::DrawerBackdrop) => cust(CA::CloseExpanded),
                 Some(P::GroupBody { group, .. } | P::DrawerBody { id: crate::hit::DrawerId::Column { group, .. }, .. })
                     if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_) | ctk::GestureIntent::Hold)) => {
                     start_group_drag(state, group, DockItem::Group { group }).map_or_else(Update::consumed, |intent| Update::intent(intent).with_capture())
@@ -914,11 +910,6 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         if !zen_mode && inputs.read(|ctx| ctx.state().workspace.zoom.is_open()) {
             crate::zoom::build(inputs.current_frame(), out, &mut table, mount, pill_rect);
         }
-    }
-    if inputs.read(|ctx| ctx.frame().snapshot.is_some_and(|s| all_drawers(s).any(|d| d.dismissal == DrawerDismissal::OutsideContact))) {
-        let viewport = inputs.read(|ctx| ctx.frame().viewport);
-        let hit = reg(&mut table, mount, WorkspacePart::DrawerBackdrop);
-        out.hit_unconditional(Rect::from_size(viewport), hit);
     }
     inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
 }

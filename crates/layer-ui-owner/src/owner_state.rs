@@ -157,6 +157,7 @@ pub enum OwnerMsg {
         discard: bool,
     },
     CancelRequest(u64),
+    Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
     Key {
         key: ctk::KeyPress,
         input_ns: u64,
