@@ -33,6 +33,27 @@ impl Curve {
         Self::Spring { stiffness: omega * omega, damping: 2.0 * omega, mass: 1.0 }
     }
 
+    pub fn spring_state(self, displacement: f32, velocity: f32, seconds: f32) -> Option<(f32, f32)> {
+        let Self::Spring { stiffness, damping, mass } = self else { return None };
+        let (d, v, t) = (displacement, velocity, seconds.max(0.0));
+        let w = (stiffness / mass.max(1e-3)).max(1e-6).sqrt();
+        let z = damping / (2.0 * (stiffness * mass).max(1e-6).sqrt());
+        Some(if (z - 1.0).abs() < 1e-3 {
+            let (b, e) = (v + w * d, (-w * t).exp());
+            ((d + b * t) * e, (v - w * b * t) * e)
+        } else if z < 1.0 {
+            let wd = w * (1.0 - z * z).sqrt();
+            let (b, e, (sin, cos)) = ((v + z * w * d) / wd, (-z * w * t).exp(), (wd * t).sin_cos());
+            ((d * cos + b * sin) * e, ((b * wd - z * w * d) * cos - (d * wd + z * w * b) * sin) * e)
+        } else {
+            let r = w * (z * z - 1.0).sqrt();
+            let (r1, r2) = (-z * w + r, -z * w - r);
+            let c1 = (v - r2 * d) / (r1 - r2);
+            let (e1, e2) = ((r1 * t).exp(), (r2 * t).exp());
+            (c1 * e1 + (d - c1) * e2, c1 * r1 * e1 + (d - c1) * r2 * e2)
+        })
+    }
+
     pub fn sample(self, progress: f32) -> f32 {
         let x = progress.clamp(0.0, 1.0);
         if x <= 0.0 || x >= 1.0 { return x; }
@@ -82,6 +103,8 @@ impl Transition {
     pub const fn new(prop: AnimProp, curve: Curve, duration: Duration) -> Self {
         Self { prop, curve, duration, delay: Duration::ZERO }
     }
+
+    pub const fn spring(prop: AnimProp, curve: Curve) -> Self { Self::new(prop, curve, Duration::ZERO) }
 
     pub const fn effective(self, reduced_motion: bool) -> Self {
         if reduced_motion {

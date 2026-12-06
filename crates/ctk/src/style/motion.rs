@@ -62,6 +62,24 @@ impl<V: Lerp> TweenEntry<V> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ValueMotion { from: f32, to: f32, velocity: f32, transition: Transition, start_ns: u64 }
+
+impl ValueMotion {
+    fn state(&self, now_ns: u64) -> Option<(f32, f32)> {
+        let elapsed = now_ns.saturating_sub(self.start_ns.saturating_add(self.transition.delay.as_nanos() as u64));
+        let t = elapsed as f32 * 1e-9;
+        if let Some((displacement, velocity)) = self.transition.curve.spring_state(self.from - self.to, self.velocity, t) {
+            let (position, speed) = self.transition.prop.settle_tolerance();
+            return (displacement.abs() >= position || velocity.abs() >= speed).then_some((self.to + displacement, velocity));
+        }
+        if elapsed >= self.transition.duration.as_nanos() as u64 { return None; }
+        let duration = self.transition.duration.as_secs_f32();
+        let at = |t: f32| self.from + (self.to - self.from) * self.transition.curve.sample(t / duration);
+        Some((at(t), (at(t + 1e-3) - at(t)) * 1e3))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StyleTweens<K, V = Color> { entries: HashMap<K, TweenEntry<V>> }
 
@@ -152,7 +170,7 @@ pub(crate) trait TransitionResolver {
 pub struct ControlTransitions<O> {
     tweens: StyleTweens<u64, Color>,
     last_targets: HashMap<u64, (Color, u8)>,
-    values: StyleTweens<u64, f32>,
+    values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
     key_owners: HashMap<u64, O>,
     active_owners: HashMap<u64, O>,
@@ -166,7 +184,7 @@ impl<O> Default for ControlTransitions<O> {
         Self {
             tweens: StyleTweens::new(),
             last_targets: HashMap::new(),
-            values: StyleTweens::new(),
+            values: HashMap::new(),
             value_targets: HashMap::new(),
             key_owners: HashMap::new(),
             active_owners: HashMap::new(),
@@ -230,7 +248,8 @@ impl<O: Clone> ControlTransitions<O> {
         for owner in self.active_owners.values() {
             bump_owner(owner);
         }
-        let active = self.tweens.step(now_ns) | self.values.step(now_ns);
+        self.values.retain(|_, motion| motion.state(now_ns).is_some());
+        let active = self.tweens.step(now_ns) | !self.values.is_empty();
         self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key));
         active
     }
@@ -239,16 +258,15 @@ impl<O: Clone> ControlTransitions<O> {
         self.key_owners.insert(key, owner.clone());
         let Some(previous) = self.value_targets.insert(key, target) else { return target };
         if previous != target {
-            let from = self.values.sample(&key, previous, now_ns);
+            let (from, velocity) = self.values.get(&key).and_then(|motion| motion.state(now_ns)).unwrap_or((previous, 0.0));
             match transition.filter(|_| !self.reduced_motion) {
-                Some(tr) => self.values.start(key, from, target, tr, now_ns, false),
+                Some(transition) => { self.values.insert(key, ValueMotion { from, to: target, velocity, transition, start_ns: now_ns }); }
                 None => { self.values.remove(&key); }
             }
         }
-        if self.values.contains_key(&key) {
-            self.active_owners.insert(key, owner.clone());
-        }
-        self.values.sample(&key, target, now_ns)
+        let Some((value, _)) = self.values.get(&key).and_then(|motion| motion.state(now_ns)) else { return target };
+        self.active_owners.insert(key, owner.clone());
+        value
     }
 
     pub fn resolve_for(
@@ -436,5 +454,12 @@ mod tests {
         assert_eq!(trs.resolve_value_for(&3, 5, 1.0, Some(tr), 180_000_000), 1.0);
         assert!(!trs.has_active());
         assert!((Curve::EASE_OUT_QUAD.sample(0.5) - 0.7713).abs() < 1e-3);
+        trs.set_reduced_motion(false);
+        let spring = Transition::spring(AnimProp::Translation, Curve::critical_spring(15.0));
+        assert_eq!((trs.resolve_value_for(&4, 6, 72.0, Some(spring), 0), trs.resolve_value_for(&4, 6, 0.0, Some(spring), 0)), (72.0, 72.0));
+        let early = trs.resolve_value_for(&4, 6, 0.0, Some(spring), 50_000_000);
+        assert!((early - 72.0 * 1.75 * (-0.75f32).exp()).abs() < 1e-3, "{early}");
+        assert_eq!(trs.resolve_value_for(&4, 6, 72.0, Some(spring), 50_000_000), early);
+        assert!(trs.resolve_value_for(&4, 6, 72.0, Some(spring), 60_000_000) < early, "a retarget keeps the spring's velocity");
     }
 }
