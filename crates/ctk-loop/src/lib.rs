@@ -6,6 +6,50 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
+
+pub fn run_detached(name: &str, work: impl FnOnce() + MaybeSend + 'static) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let pending = Arc::new(Mutex::new(Some(work)));
+        let detached = pending.clone();
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+            let work = detached.lock().unwrap().take();
+            if let Some(work) = work {
+                work();
+            }
+        });
+        if spawned.is_ok() {
+            return;
+        }
+        let work = pending.lock().unwrap().take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = name;
+        work();
+    }
+}
+
 pub trait RuntimeClock: Send + Sync + 'static {
     fn now_ns(&self) -> u64;
 }
@@ -124,6 +168,22 @@ pub const RUN_AGAIN: Option<u64> = Some(0);
 pub type LoopStart = Box<dyn FnOnce() -> Option<Box<dyn LoopBody>> + Send>;
 #[cfg(target_arch = "wasm32")]
 pub type LoopStart = Box<dyn FnOnce() -> Option<Box<dyn LoopBody>>>;
+
+struct TaskWake(Arc<dyn LoopWaker>);
+
+impl std::task::Wake for TaskWake {
+    fn wake(self: Arc<Self>) {
+        self.0.wake();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.wake();
+    }
+}
+
+pub fn task_waker(waker: Arc<dyn LoopWaker>) -> std::task::Waker {
+    Arc::new(TaskWake(waker)).into()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoopRole {
