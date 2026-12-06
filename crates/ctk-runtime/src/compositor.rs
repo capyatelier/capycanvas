@@ -791,6 +791,7 @@ pub(crate) fn spawn_compositor_thread<App: CtkApp>(
         .expect("spawn ctk-comp thread")
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 fn configure_hal_ui_surface(surface: &wgpu::Surface<'_>) {
     unsafe {
         if let Some(hal_surface) = surface.as_hal::<wgpu::hal::api::Vulkan>() {
@@ -799,6 +800,9 @@ fn configure_hal_ui_surface(surface: &wgpu::Surface<'_>) {
         }
     }
 }
+
+#[cfg(target_vendor = "apple")]
+fn configure_hal_ui_surface(_surface: &wgpu::Surface<'_>) {}
 
 fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
     for candidate in [
@@ -815,14 +819,10 @@ fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat 
 }
 
 fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode {
-    if caps
-        .alpha_modes
-        .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
-    {
-        wgpu::CompositeAlphaMode::PreMultiplied
-    } else {
-        caps.alpha_modes[0]
-    }
+    [wgpu::CompositeAlphaMode::PreMultiplied, wgpu::CompositeAlphaMode::PostMultiplied]
+        .into_iter()
+        .find(|mode| caps.alpha_modes.contains(mode))
+        .unwrap_or(caps.alpha_modes[0])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1542,6 +1542,14 @@ fn register_popup_presentation_feedback(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn chrome_stays_translucent_where_the_backend_only_offers_post_multiplied_alpha() {
+        use wgpu::CompositeAlphaMode::{Opaque, PostMultiplied, PreMultiplied};
+        let caps = |modes: &[wgpu::CompositeAlphaMode]| wgpu::SurfaceCapabilities { alpha_modes: modes.to_vec(), ..Default::default() };
+        assert_eq!(super::pick_alpha_mode(&caps(&[Opaque, PreMultiplied, PostMultiplied])), PreMultiplied);
+        assert_eq!(super::pick_alpha_mode(&caps(&[Opaque, PostMultiplied])), PostMultiplied);
+    }
 
     #[test]
     fn selected_buffer_description_follows_present_through_same_transfer_and_fallback() {
