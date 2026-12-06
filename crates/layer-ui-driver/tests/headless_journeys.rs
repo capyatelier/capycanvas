@@ -32,13 +32,16 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
 }
 
 #[test]
-fn stationary_canvas_pointer_follows_tool_changes() {
+fn canvas_system_cursor_follows_tools_and_every_input_source() {
+    use ctk_headless::{InputPhase, PenPhase, PenTool};
     use ctk_scene::CursorIcon;
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
-    headless.pointer_move(rect_center(area.map(|v| v as f32)));
+    let canvas = rect_center(area.map(|v| v as f32));
+    let chrome = rect_center(app.target_rect(TargetQuery::Zen).unwrap());
+    headless.pointer_move(canvas);
     headless.sync_shell();
     for (command, expected) in [(CommandId::Hand, CursorIcon::Grab), (CommandId::Zoom, CursorIcon::ZoomIn),
         (CommandId::RotateView, CursorIcon::Crosshair), (CommandId::Pen, CursorIcon::Hidden)] {
@@ -46,6 +49,31 @@ fn stationary_canvas_pointer_follows_tool_changes() {
         assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == expected),
             "{command:?}: expected {expected:?}, got {:?}", app.applied_cursor());
     }
+    let pen = |phase, position_logical| headless.inject(HeadlessEvent::Pen { phase, position_logical,
+        pressure: 0.5, tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen });
+    let expect = |case: &str, expected: CursorIcon| {
+        for _ in 0..4 {
+            headless.advance_ms(16);
+            app.query_owner().unwrap();
+            app.sync_ui();
+            headless.sync_shell();
+        }
+        assert_eq!(app.applied_cursor(), expected, "{case}");
+    };
+    headless.pointer_move(chrome);
+    expect("mouse over chrome", CursorIcon::Default);
+    pen(PenPhase::Hover, canvas);
+    expect("screen pen hover after the mouse rests on chrome", CursorIcon::Hidden);
+    pen(PenPhase::Down, canvas);
+    for step in 1..6 { headless.advance_ms(16); pen(PenPhase::Move, [canvas[0] + step as f32 * 6., canvas[1]]); headless.sync_shell(); }
+    expect("screen pen drawing with Automatic shape and outline hidden while painting", CursorIcon::Hidden);
+    pen(PenPhase::Up, [canvas[0] + 30., canvas[1]]);
+    expect("screen pen lift", CursorIcon::Hidden);
+    headless.inject(HeadlessEvent::PenLeave);
+    expect("screen pen proximity out over the canvas", CursorIcon::Hidden);
+    headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: canvas });
+    expect("nonpainting touch on the canvas", CursorIcon::Hidden);
+    headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Up, position_logical: canvas });
     headless.close();
 }
 
@@ -97,8 +125,6 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         assert!(shows(b,true) && shows(a,false), "canvas reentry, pen={pen}");
         headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: a });
         if !shows(b,false) { failures.push((pen,"touch")); }
-        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == ctk_scene::CursorIcon::Default),
-            "no canvas marker on nonpainting touch, but shell applied {:?}", app.applied_cursor());
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         app.owner.send(layer_ui_owner::OwnerMsg::LocalWork(Box::new(move || {

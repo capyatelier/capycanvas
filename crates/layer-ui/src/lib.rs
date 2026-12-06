@@ -198,7 +198,7 @@ pub use session::{
 pub use stats::{StatRow, StatsView, stroke_recording_label};
 
 pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM, TouchGesture};
-pub use cursor::{BrushOutline, CanvasCursor, CursorShape};
+pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
     PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,

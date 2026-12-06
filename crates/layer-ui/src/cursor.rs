@@ -1,8 +1,41 @@
 //! Shared GPU cursor geometry. Hosts never interpret brush math.
-use crate::Camera;
+use crate::{Camera, NavigationMode};
 use layer_core::BrushTip;
 use layer_render::{CanvasRenderer, CursorSegment, Dab};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasSystemCursor {
+    Hidden,
+    Grab,
+    ZoomIn,
+    ZoomOut,
+    Crosshair,
+    EwResize,
+}
+impl CanvasSystemCursor {
+    pub const fn new(navigation: Option<NavigationMode>, fill_threshold_drag: bool) -> Self {
+        match (navigation, fill_threshold_drag) {
+            (Some(NavigationMode::Pan), _) => Self::Grab,
+            (Some(NavigationMode::Zoom), _) => Self::ZoomIn,
+            (Some(NavigationMode::ZoomOut), _) => Self::ZoomOut,
+            (Some(NavigationMode::Rotate), _) => Self::Crosshair,
+            (None, true) => Self::EwResize,
+            (None, false) => Self::Hidden,
+        }
+    }
+
+    pub const fn css_name(self) -> &'static str {
+        match self {
+            Self::Hidden => "none",
+            Self::Grab => "grab",
+            Self::ZoomIn => "zoom-in",
+            Self::ZoomOut => "zoom-out",
+            Self::Crosshair => "crosshair",
+            Self::EwResize => "ew-resize",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

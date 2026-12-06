@@ -38,7 +38,6 @@ impl WidgetImpl for View {
 glib::wrapper! {pub struct Overlay(ObjectSubclass<View>) @extends gtk::Widget,@implements gtk::Accessible,gtk::Buildable,gtk::ConstraintTarget;}
 impl Overlay {
     pub fn new()->Self {let widget:Self=glib::Object::new();widget.set_can_target(false);widget.set_widget_name("fill-gesture");widget}
-    pub fn resize_cursor(&self)->bool {self.imp().state.borrow().as_ref().is_some_and(|(view,_)|view.resize_cursor)}
     pub fn update(&self,view:Option<&layer_ui::FillGestureView>,palette:Option<layer_ui::ThemePalette>)->bool {
         let next=view.zip(palette).map(|(view,palette)|(view.clone(),palette));
         let geometry=|value:&Option<(layer_ui::FillGestureView,layer_ui::ThemePalette)>|value.as_ref().and_then(|(view,_)|view.pill.as_ref()).map(|pill|pill.bounds);

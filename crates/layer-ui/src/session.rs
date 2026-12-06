@@ -17563,6 +17563,7 @@ mod tests {
                                 };
                                 let context = format!("{input} {tool} {phase:?} {shape:?} {outline:?}");
                                 assert!(s.update_canvas_cursor(&mut view), "{context}");
+                                assert_eq!(s.canvas_system_cursor(), crate::CanvasSystemCursor::Hidden, "{context}");
                                 assert_eq!(view.mode, marker, "{context}");
                                 assert_eq!(view.segments.iter().any(|segment| segment.marker == 0.0), drawn, "{context}");
                                 assert_eq!(view.segments.iter().any(|segment| segment.marker != 0.0), marker != Shape::None, "{context}");
@@ -17577,6 +17578,33 @@ mod tests {
             s.cursor_input(None);
             assert!(s.canvas_cursor().is_none());
         }
+    }
+
+    #[test]
+    fn canvas_system_cursor_follows_only_navigation_and_the_fill_threshold_drag() {
+        use crate::{CanvasSystemCursor as C, NavigationMode as N};
+        for (navigation, fill, expected) in [(None, false, C::Hidden), (None, true, C::EwResize), (Some(N::Pan), false, C::Grab),
+            (Some(N::Pan), true, C::Grab), (Some(N::Zoom), false, C::ZoomIn), (Some(N::ZoomOut), false, C::ZoomOut),
+            (Some(N::Rotate), true, C::Crosshair)] {
+            assert_eq!(C::new(navigation, fill), expected, "{navigation:?} {fill}");
+        }
+        let mut s = session(Platform::Gtk);
+        for (command, expected) in [(CommandId::Hand, C::Grab), (CommandId::Zoom, C::ZoomIn), (CommandId::RotateView, C::Crosshair),
+            (CommandId::Pen, C::Hidden), (CommandId::Eraser, C::Hidden)] {
+            invoke(&mut s, command);
+            assert_eq!(s.canvas_system_cursor(), expected, "{command:?}");
+        }
+        for (kind, flags) in [(ToolKind::Mouse, SampleFlags::PRIMARY), (ToolKind::Pen, SampleFlags::PRIMARY),
+            (ToolKind::Pen, SampleFlags::INDIRECT_POINTER), (ToolKind::Eraser, SampleFlags::PRIMARY)] {
+            s.cursor_input(Some(PenEvent { tool: kind, flags, ..event(&s, 1, PenPhase::Hover, 0.0) }));
+            for outline in BrushOutline::CHOICES {
+                s.state.settings.brush_outline = outline;
+                s.state.settings.cursor_shape = CursorShape::None;
+                assert_eq!(s.canvas_system_cursor(), C::Hidden, "{kind:?} {flags:?} {outline:?}");
+            }
+        }
+        s.cursor_input(None);
+        assert_eq!(s.canvas_system_cursor(), C::Hidden, "proximity out keeps the canvas cursor");
     }
 
     #[test]

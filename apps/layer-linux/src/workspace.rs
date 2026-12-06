@@ -2255,17 +2255,7 @@ impl Workspace {
         self.set_chrome_hidden(reply.chrome_hidden);
         let phone = self.gpu.borrow().as_ref().is_some_and(|g| g.session.phone_layout().is_some());
         self.zen_capy.set_visible(reply.keep_zen_button || phone || (!reply.chrome_hidden && self.header.capy_visible()));
-        let cursor = Some(match reply.navigation_cursor {
-            Some(layer_ui::NavigationMode::Pan) => "grab",
-            Some(layer_ui::NavigationMode::Zoom) => "zoom-in",
-            Some(layer_ui::NavigationMode::ZoomOut) => "zoom-out",
-            Some(layer_ui::NavigationMode::Rotate) => "crosshair",
-            None if self.fill_gesture.resize_cursor()=>"ew-resize",
-            None => "none",
-        });
-        if self.area.cursor().and_then(|c| c.name()).as_deref() != cursor {
-            self.area.set_cursor_from_name(cursor);
-        }
+        self.sync_canvas_cursor();
         if reply.dismiss_popups {
             let popovers: Vec<_> = self
                 .popovers
@@ -3051,11 +3041,16 @@ impl Workspace {
             }
         }));
     }
+    fn sync_canvas_cursor(&self) {
+        let cursor = self.gpu.borrow().as_ref().map_or(layer_ui::CanvasSystemCursor::Hidden, |g| g.session.canvas_system_cursor()).css_name();
+        if self.area.cursor().and_then(|c| c.name()).as_deref() != Some(cursor) {
+            self.area.set_cursor_from_name(Some(cursor));
+        }
+    }
     fn refresh_color_preview(&self) {
-        let resize=self.fill_gesture.resize_cursor();
         let view=self.gpu.borrow().as_ref().and_then(|g|g.session.state().fill_gesture.clone());
         if self.fill_gesture.update(view.as_ref(),self.palette.get()) {self.update_backdrop();}
-        if resize!=self.fill_gesture.resize_cursor(){self.area.set_cursor_from_name(Some(if self.fill_gesture.resize_cursor(){"ew-resize"}else{"none"}));}
+        self.sync_canvas_cursor();
         let colors = self.gpu.borrow().as_ref().map(|g| {
             let state = g.session.state();
             (state.preview_colors().into_owned(), state.color_picker.preview.is_some())
