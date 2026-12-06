@@ -449,3 +449,32 @@ fn scrubbing_a_phone_slider_shows_its_value_and_brush_preview_until_release() {
     let released = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
     assert!(!released.panels.requested_toolbar_stamp && cards(&released.scene) == 0, "the preview closes on release");
 }
+
+#[test]
+fn phone_tiles_are_customised_from_their_held_menus_and_a_mouse_hold_only_lifts() {
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    let layout = phone.layout();
+    let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
+    let point = center(layout.tools[0]);
+    phone.now += 1_000_000;
+    phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, point, phone.viewport, phone.now);
+    if let Some(due) = phone.host.next_timer_ns() { phone.now = due; phone.host.tick_timers(due); }
+    assert!(phone.host.active_menu_popup().is_none(), "a mouse hold only lifts the tile");
+    phone.now += 1_000_000;
+    phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, point, phone.viewport, phone.now);
+    assert!(phone.host.active_menu_popup().is_none());
+
+    touch(&mut phone, ContactPhase::Down, point, 1_000_000);
+    let due = phone.host.next_timer_ns().unwrap();
+    phone.now = due;
+    phone.host.tick_timers(due);
+    touch(&mut phone, ContactPhase::Up, point, 1_000_000);
+    let menu = phone.host.active_menu_popup().expect("a held touch opens the tile's menu").clone();
+    let remove = menu.items.iter().find(|row| matches!(row.action, Some(UiAction::Phone { action: PhoneAction::RemoveTool { .. } }))).unwrap();
+    let actions: Vec<_> = phone.host.popup_pointer_click(phone.host.menu_row_center(remove.rect)).into_ui_actions().collect();
+    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::RemoveTool { tile: tiles[0].id } }]);
+    let desktop = phone.session.state().workspace.layout.panels.clone();
+    phone.apply(actions);
+    assert!(!phone.session.state().workspace.layout.phone.as_ref().unwrap().iter().any(|tile| tile.id == tiles[0].id));
+    assert_eq!(phone.session.state().workspace.layout.panels, desktop, "phone editing leaves the desktop arrangement alone");
+}
