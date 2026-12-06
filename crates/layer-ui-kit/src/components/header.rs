@@ -139,8 +139,10 @@ pub fn header_single_title_width(title: &str, m: &CapyMetrics) -> f32 {
 }
 
 pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
-    let w = measure_text_style(text, m.typography.body, None, Some(1))[0];
-    (w + m.spacing.md * 2.0).max(m.header_clock_width)
+    let style = m.typography.body;
+    let w = with_shared_measurer(|cached| cached.measure(TextMeasureRequest::new(text, TextStyle::new(style.size)
+        .with_weight(style.weight).with_tabular_nums(true)).with_max_lines(Some(1))).width);
+    (w + m.header_title_pad).ceil().max(m.header_clock_width)
 }
 
 const DISABLED_TOOL_ALPHA: f32 = 0.45;
@@ -757,7 +759,7 @@ pub fn paint_header_clock<T, O>(
     text: &str,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    let pad = m.spacing.md;
+    let pad = m.header_title_pad * 0.5;
     let th = m.typography.body.line_height;
     let tr = Rect::new(
         rect.x + pad,
@@ -1592,6 +1594,14 @@ mod tests {
             c,
             DrawCmd::TextRun(run) if run.text.as_ref() == "14:25" && run.tabular_nums
         )));
+        let m = &theme.metrics;
+        let width = header_clock_measured_width("12:58 AM", m);
+        let fit = capture_cmds([800.0, 600.0], |ctx| paint_header_clock(ctx, &theme, Rect::new(0.0, 0.0, width, 36.0), "12:58 AM"));
+        let tabular = with_shared_measurer(|cached| cached.measure(TextMeasureRequest::new("12:58 AM", TextStyle::new(m.typography.body.size)
+            .with_weight(m.typography.body.weight).with_tabular_nums(true))).width);
+        assert!(fit.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "12:58 AM"
+            && run.rect.x == m.header_title_pad * 0.5 && run.rect.width >= tabular)),
+            "the clock slot fits its tabular time inside GTK's 8 px padding without an ellipsis");
 
         let bat_cmds = capture_cmds([800.0, 600.0], |ctx| {
             paint_battery_glyph(
