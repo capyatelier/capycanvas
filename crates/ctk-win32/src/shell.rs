@@ -18,7 +18,8 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor, PenSample,
-    PenToolKind, RoutedContentEvent, RouterAction, RouterInput,
+    PenToolKind, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
+    ScrollSource,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
@@ -41,6 +42,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, GetSystemMetricsForDpi,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMDT_TOUCHPAD, INPUT_MESSAGE_SOURCE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
     ToUnicode, TrackMouseEvent, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -161,8 +163,6 @@ pub(crate) fn ime_cursor_rect_physical(
 
 const WM_APP_SHELL_CMD: u32 = WM_APP + 1;
 const WM_APP_BIND_CONTENT: u32 = WM_APP + 3;
-const WHEEL_DELTA_F32: f32 = 120.0;
-const SCROLL_LINES_PX: f32 = 48.0;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -178,10 +178,6 @@ fn signed_lo_word(lparam: LPARAM) -> i32 {
 
 fn signed_hi_word(lparam: LPARAM) -> i32 {
     ((lparam.0 >> 16) as u16) as i16 as i32
-}
-
-fn wheel_delta(wparam: WPARAM) -> f32 {
-    (((wparam.0 >> 16) as u16) as i16) as f32 / WHEEL_DELTA_F32
 }
 
 fn current_modifiers() -> KeyModifiers {
@@ -1606,17 +1602,19 @@ impl ShellState {
             y: signed_hi_word(lparam),
         };
         let pos_logical = self.client_point_logical(self.screen_to_client_phys(pt));
-        let delta = wheel_delta(wparam) * SCROLL_LINES_PX;
-        let delta_logical = if horizontal {
-            [delta, 0.0]
-        } else {
-            [0.0, -delta]
+        let value120 = i32::from(((wparam.0 >> 16) as u16) as i16);
+        let mut source = INPUT_MESSAGE_SOURCE::default();
+        let touchpad = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.deviceType == IMDT_TOUCHPAD;
+        let motion = ScrollMotion {
+            source: if touchpad { ScrollSource::Touchpad } else { ScrollSource::Wheel },
+            delta: ScrollDelta::Value120(if horizontal { [value120, 0] } else { [0, -value120] }),
+            phase: ScrollPhase::Update,
         };
         let modifiers = self.refresh_modifiers();
         let (surface, pos) = self.popup_hit(pos_logical).map_or((None, pos_logical), |(ps, local)| (Some(ps), local));
         self.route_input(RouterInput::Scroll {
-            surface, position_logical: Some(pos),
-            delta_logical,
+            surface, position_logical: Some(pos), scale: self.scale.max(0.5) as f32,
+            motion,
             modifiers,
             time_ns: qpc_now_ns(),
         });

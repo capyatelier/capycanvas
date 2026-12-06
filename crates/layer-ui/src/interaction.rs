@@ -60,6 +60,23 @@ impl PenButton {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollAmount {
+    Detents([f32; 2]),
+    Pixels([f32; 2]),
+}
+
+impl ScrollAmount {
+    const DETENT_PX: f32 = 40.0;
+
+    pub fn logical_pixels(self) -> [f32; 2] {
+        match self {
+            Self::Detents(detents) => detents.map(|d| d * Self::DETENT_PX),
+            Self::Pixels(pixels) => pixels,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TouchPolicy {
     pub tap_ms: u32,

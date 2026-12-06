@@ -649,15 +649,16 @@ pub fn install(workspace: &Rc<Workspace>) {
                 && let Some(point) = widget_point(&workspace.area, x, y)
             {
                 let dpi = workspace.area.scale_factor() as f32;
-                let unit = if controller.unit() == gdk::ScrollUnit::Wheel {
-                    40.0
+                let delta = [dx as f32, dy as f32];
+                let amount = if controller.unit() == gdk::ScrollUnit::Wheel {
+                    layer_ui::ScrollAmount::Detents(delta)
                 } else {
-                    1.0
+                    layer_ui::ScrollAmount::Pixels(delta)
                 };
                 let result = workspace.gpu.borrow_mut().as_mut().map(|g| {
                     g.session.scroll(
                         [point.x() * dpi, point.y() * dpi],
-                        [dx as f32 * unit, dy as f32 * unit],
+                        amount.logical_pixels(),
                         dpi,
                         modifiers.contains(gdk::ModifierType::CONTROL_MASK),
                         modifiers.contains(gdk::ModifierType::SHIFT_MASK),

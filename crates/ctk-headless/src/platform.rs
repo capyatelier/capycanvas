@@ -19,7 +19,7 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor,
-    PenSample, PenToolKind, RoutedContentEvent, RouterInput, dispatch_content_action,
+    PenSample, PenToolKind, RoutedContentEvent, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot,
@@ -1128,8 +1128,8 @@ impl ShellBridge {
                 let (surface, pos) = self.menu_position(position_logical, None)
                     .map_or((None, position_logical), |(ps, local)| (Some(ps), local));
                 self.route_input(RouterInput::Scroll {
-                    surface, position_logical: Some(pos),
-                    delta_logical,
+                    surface, position_logical: Some(pos), scale,
+                    motion: ScrollMotion::pixels(ScrollSource::Wheel, delta_logical),
                     modifiers: self.modifiers,
                     time_ns: now,
                 });

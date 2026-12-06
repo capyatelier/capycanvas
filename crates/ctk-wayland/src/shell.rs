@@ -16,7 +16,7 @@ use ctk_runtime::platform::{
 };
 use ctk_runtime::router::{
     ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, RoutedContentEvent,
-    RouterInput, dispatch_content_action,
+    RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, dispatch_content_action,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface,
@@ -1481,6 +1481,43 @@ impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
 }
 
 #[derive(Default)]
+struct ScrollFrame {
+    source: Option<ScrollSource>,
+    value120: Option<[i32; 2]>,
+    pixels: [f32; 2],
+    stopped: bool,
+    time_ns: Option<u64>,
+}
+
+impl ScrollFrame {
+    fn axis(axis: WEnum<wl_pointer::Axis>) -> Option<usize> {
+        match axis {
+            WEnum::Value(wl_pointer::Axis::HorizontalScroll) => Some(0),
+            WEnum::Value(wl_pointer::Axis::VerticalScroll) => Some(1),
+            _ => None,
+        }
+    }
+
+    fn add_value120(&mut self, axis: WEnum<wl_pointer::Axis>, value120: i32) {
+        if let Some(index) = Self::axis(axis) {
+            self.value120.get_or_insert([0; 2])[index] += value120;
+        }
+    }
+
+    fn take(&mut self) -> Option<(ScrollMotion, u64)> {
+        let frame = std::mem::take(self);
+        let time_ns = frame.time_ns?;
+        let source = frame.source.unwrap_or(ScrollSource::Wheel);
+        let delta = match frame.value120 {
+            Some(value120) if source == ScrollSource::Wheel => ScrollDelta::Value120(value120),
+            _ => ScrollDelta::Pixels(frame.pixels),
+        };
+        let phase = if frame.stopped { ScrollPhase::End } else { ScrollPhase::Update };
+        Some((ScrollMotion { source, delta, phase }, time_ns))
+    }
+}
+
+#[derive(Default)]
 struct PendingImeBuffer {
     delete_before: u32,
     delete_after: u32,
@@ -1713,6 +1750,7 @@ struct ShellState {
     router: InputRouter,
     content_sink: Option<Arc<dyn ContentEventSink>>,
     pointer_clock: WaylandEventClock,
+    scroll_frame: ScrollFrame,
     touch_clock: WaylandEventClock,
     keyboard_clock: WaylandEventClock,
     qh: QueueHandle<ShellState>,
@@ -1902,6 +1940,19 @@ impl ShellState {
         self.running = false;
         self.shared.telemetry.closed.store(true, Ordering::Release);
         self.loop_signal.stop();
+    }
+
+    fn route_scroll_frame(&mut self, conn: &Connection) {
+        let Some((motion, time_ns)) = self.scroll_frame.take() else { return };
+        let input = RouterInput::Scroll {
+            surface: self.router.pointer_surface(),
+            position_logical: None,
+            scale: self.scale as f32,
+            motion,
+            modifiers: self.current_modifiers(),
+            time_ns,
+        };
+        self.route_input(input, conn);
     }
 
     fn cancel_ui_captures(&mut self, now_ns: u64) {
@@ -2363,6 +2414,7 @@ fn run_shell(
         ui_tx,
         router,
         pointer_clock: Default::default(),
+        scroll_frame: ScrollFrame::default(),
         touch_clock: Default::default(),
         keyboard_clock: Default::default(),
         content_sink: None,
@@ -3187,30 +3239,29 @@ impl Dispatch<WlPointer, ()> for ShellState {
                     state.apply_pointer_cursor(conn);
                 }
             }
-            wl_pointer::Event::Axis {
-                time,
-                axis: WEnum::Value(axis),
-                value,
-            } => {
-                let now = monotonic_ns();
-                let event_ns = state.pointer_clock.timestamp_ns(time, now);
-                let delta_logical = match axis {
-                    wl_pointer::Axis::VerticalScroll => [0.0, value as f32],
-                    wl_pointer::Axis::HorizontalScroll => [value as f32, 0.0],
-                    _ => [0.0, 0.0],
-                };
-                let modifiers = state.current_modifiers();
-                state.route_input(
-                    RouterInput::Scroll {
-                        surface: state.router.pointer_surface(),
-                        position_logical: None,
-                        delta_logical,
-                        modifiers,
-                        time_ns: event_ns,
-                    },
-                    conn,
-                );
+            wl_pointer::Event::Axis { time, axis, value } => {
+                let event_ns = state.pointer_clock.timestamp_ns(time, monotonic_ns());
+                if let Some(index) = ScrollFrame::axis(axis) {
+                    state.scroll_frame.pixels[index] += value as f32;
+                    state.scroll_frame.time_ns = Some(event_ns);
+                }
+                if proxy.version() < wl_pointer::EVT_FRAME_SINCE {
+                    state.route_scroll_frame(conn);
+                }
             }
+            wl_pointer::Event::AxisSource { axis_source: WEnum::Value(source) } => {
+                state.scroll_frame.source = Some(match source {
+                    wl_pointer::AxisSource::Finger | wl_pointer::AxisSource::Continuous => ScrollSource::Touchpad,
+                    _ => ScrollSource::Wheel,
+                });
+            }
+            wl_pointer::Event::AxisStop { time, .. } => {
+                state.scroll_frame.stopped = true;
+                state.scroll_frame.time_ns = Some(state.pointer_clock.timestamp_ns(time, monotonic_ns()));
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => state.scroll_frame.add_value120(axis, discrete * 120),
+            wl_pointer::Event::AxisValue120 { axis, value120 } => state.scroll_frame.add_value120(axis, value120),
+            wl_pointer::Event::Frame => state.route_scroll_frame(conn),
             _ => {}
         }
     }

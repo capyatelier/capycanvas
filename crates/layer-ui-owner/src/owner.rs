@@ -2498,6 +2498,12 @@ impl OwnerRuntime {
         }
     }
 
+    fn note_navigation(&mut self, change: UiChange) {
+        self.pending_regions |= change.regions;
+        self.navigation_input_ns = self.now_ns();
+        self.needs_present = true;
+    }
+
     fn apply_pointer_reply(&mut self, reply: &layer_ui::InputReply, time_ns: u64) -> bool {
         self.pending_regions |= reply.change.regions;
         if reply.change.regions != 0 {
@@ -2892,9 +2898,7 @@ impl OwnerLoopState {
                             if let Ok(change) = self.rt.session.multi_touch_gesture(
                                 from, to, scale / prev_scale, rotation,
                             ) {
-                                self.rt.pending_regions |= change.regions;
-                                self.rt.navigation_input_ns = self.rt.now_ns();
-                                self.rt.needs_present = true;
+                                self.rt.note_navigation(change);
                             }
                             self.rt.pinch_anchor = Some((to, scale));
                         }
@@ -2902,6 +2906,11 @@ impl OwnerLoopState {
                 }
                 GesturePhase::End => self.rt.pinch_anchor = None,
             },
+            OwnerMsg::Scroll(scroll) => {
+                if let Ok(change) = crate::owner_state::scroll_canvas(&mut self.rt.session, scroll, self.rt.scale.factor()) {
+                    self.rt.note_navigation(change);
+                }
+            }
             OwnerMsg::CanvasGeometry { layout } => {
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
                 let scale = OutputScale::new(layout.scale);

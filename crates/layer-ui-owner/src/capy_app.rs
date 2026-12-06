@@ -714,6 +714,7 @@ impl ContentEventSink for CapyContentSink {
                     rotation,
                 });
             }
+            RoutedContentEvent::Scroll(scroll) => self.owner.send(OwnerMsg::Scroll(scroll)),
             RoutedContentEvent::Pen(sample) => {
                 let info = self.resolve_pen_info(&sample.device);
                 let PenSample {
@@ -1927,8 +1928,9 @@ mod tests {
         let last_label = menu_item.label.to_string();
         let last_action = menu_item.action.clone().unwrap();
         let point = [short.logical_size[0] as f32 * 0.5, short.logical_size[1] as f32 * 0.5];
-        let wheel = |dy| RouterInput::Scroll { surface: Some(surface), position_logical: Some(point),
-            delta_logical: [0.0, dy], modifiers: mods, time_ns: 330 };
+        let wheel = |dy| RouterInput::Scroll { surface: Some(surface), position_logical: Some(point), scale: 1.0,
+            motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [0.0, dy]),
+            modifiers: mods, time_ns: 330 };
         assert!(row_point(short.generation, &last_label).is_none());
         router.handle(wheel(10_000.0), |_| {});
         sync_ui(&ui_tx);
@@ -2206,6 +2208,50 @@ mod tests {
             contact.apply(&mut session, viewport, 1.).unwrap();
         }
         assert_eq!(session.state().layers.len(), initial - 1, "the 90 ms chord undoes the last layer");
+    }
+
+    #[test]
+    fn routed_canvas_wheel_and_touchpad_scroll_drive_the_shared_camera_mapping() {
+        use ctk::KeyModifiers;
+        use ctk_runtime::router::{ContentEventSink, InputRouter, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+        use layer_ui::ScrollAmount::{Detents, Pixels};
+
+        let (viewport, scale) = ([1600., 1000.], 2.);
+        let shared = Arc::new(RuntimeCore::default());
+        let mut chrome = ctk_scene::HitRegionBuilder::new();
+        chrome.push(ctk_scene::Rect::new(0., 0., 300., 1000.), true, None);
+        shared.ui.set_hit_regions(chrome.build());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(shared, CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_channel(ui_tx));
+        let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
+        let scroll = |pos, motion, modifiers| RouterInput::Scroll {
+            surface: None, position_logical: Some(pos), scale, motion, modifiers, time_ns: 40 };
+        let (plain, ctrl, shift) = (KeyModifiers::default(), KeyModifiers { ctrl: true, ..Default::default() },
+            KeyModifiers { shift: true, ..Default::default() });
+        for (motion, modifiers, gtk_amount) in [
+            (ScrollMotion::wheel([0, -120]), ctrl, Detents([0., -1.])),
+            (ScrollMotion::wheel([0, 60]), plain, Detents([0., 0.5])),
+            (ScrollMotion::wheel([0, 240]), shift, Detents([0., 2.])),
+            (ScrollMotion::pixels(ScrollSource::Touchpad, [12., -30.]), plain, Pixels([12., -30.])),
+        ] {
+            let routed_session = || measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+            let (mut routed, mut reference) = (routed_session(), routed_session());
+            let before = (routed.state().camera.zoom, routed.state().camera.translation);
+            router.handle(scroll([800., 500.], motion, modifiers), |a| { dispatch_content_action(Some(&sink), a); });
+            let OwnerMsg::Scroll(content) = inbox.try_recv().unwrap() else { panic!("expected canvas scroll") };
+            assert_eq!(content.position_physical, [1600., 1000.]);
+            crate::owner_state::scroll_canvas(&mut routed, content, scale).unwrap();
+            reference.scroll([1600., 1000.], gtk_amount.logical_pixels(), scale, modifiers.ctrl, modifiers.shift).unwrap();
+            let camera = (routed.state().camera.zoom, routed.state().camera.translation);
+            assert_ne!(camera, before, "{motion:?} must move the camera");
+            assert_eq!(camera, (reference.state().camera.zoom, reference.state().camera.translation), "{motion:?}");
+        }
+        router.handle(scroll([100., 500.], ScrollMotion::wheel([0, 120]), plain), |_| panic!("chrome wheel reached the canvas"));
+        assert!(matches!(ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { delta_logical: [0., 48.], .. })));
+        assert!(inbox.try_recv().is_err());
     }
 
     fn mounted_edge_gesture(router: &mut ctk_runtime::router::InputRouter, session: &mut layer_ui::UiSession<TestDummyRenderer>,
@@ -2547,7 +2593,9 @@ mod tests {
         sync();
         let _ = action_rx.try_iter().count();
 
-        router.handle(RouterInput::Scroll { surface: None, position_logical: Some(pos), delta_logical: [0., delta], modifiers: mods, time_ns: 20 }, |_| {});
+        router.handle(RouterInput::Scroll { surface: None, position_logical: Some(pos), scale: 1.,
+            motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Touchpad, [0., delta]),
+            modifiers: mods, time_ns: 20 }, |_| {});
         for msg in staged_rx.try_iter() { ui_tx.send(UiMsg::from(msg)).unwrap(); }
         sync();
         let (scroll_id, offset) = router_comp_rx.try_iter().find_map(|msg| match msg {

@@ -73,6 +73,49 @@ pub struct PenSample {
     pub buttons: Vec<(u32, bool)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollSource { Wheel, Touchpad }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollDelta { Value120([i32; 2]), Pixels([f32; 2]) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPhase { Update, End }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollMotion {
+    pub source: ScrollSource,
+    pub delta: ScrollDelta,
+    pub phase: ScrollPhase,
+}
+
+impl ScrollMotion {
+    pub const UI_DETENT_PX: f32 = 48.0;
+
+    pub const fn wheel(value120: [i32; 2]) -> Self {
+        Self { source: ScrollSource::Wheel, delta: ScrollDelta::Value120(value120), phase: ScrollPhase::Update }
+    }
+
+    pub const fn pixels(source: ScrollSource, delta: [f32; 2]) -> Self {
+        Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Update }
+    }
+
+    pub fn ui_delta_logical(self) -> [f32; 2] {
+        match self.delta {
+            ScrollDelta::Value120(value) => value.map(|v| v as f32 / 120.0 * Self::UI_DETENT_PX),
+            ScrollDelta::Pixels(delta) => delta,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContentScroll {
+    pub position_physical: [f32; 2],
+    pub motion: ScrollMotion,
+    pub modifiers: KeyModifiers,
+    pub time_ns: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum RoutedContentEvent {
     Pointer {
@@ -97,6 +140,7 @@ pub enum RoutedContentEvent {
         scale: f32,
         rotation: f32,
     },
+    Scroll(ContentScroll),
     Pen(PenSample),
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },
     RequestClose,
@@ -156,7 +200,8 @@ pub enum RouterInput {
     Scroll {
         surface: Option<PopupSurface>,
         position_logical: Option<[f32; 2]>,
-        delta_logical: [f32; 2],
+        scale: f32,
+        motion: ScrollMotion,
         modifiers: KeyModifiers,
         time_ns: u64,
     },
@@ -219,6 +264,7 @@ pub enum RouterAction {
         scale: f32,
         rotation: f32,
     },
+    ContentScroll(ContentScroll),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +287,7 @@ pub struct InputRouter {
     pen_captures: HashMap<u64, ([f32; 2], CaptureTarget)>,
     pen_over_chrome: bool,
     pinch_scale: Option<f32>,
+    pinch_over_ui: bool,
     menu_generation: Option<u64>,
     tooltip_generation: Option<u64>,
     dismissed_transient: Option<u64>,
@@ -267,6 +314,7 @@ impl InputRouter {
             pen_captures: HashMap::new(),
             pen_over_chrome: false,
             pinch_scale: None,
+            pinch_over_ui: false,
             menu_generation: None,
             tooltip_generation: None,
             dismissed_transient: None,
@@ -813,12 +861,13 @@ impl InputRouter {
                 }
             }
             RouterInput::Scroll {
-                surface, position_logical,
-                delta_logical,
+                surface, position_logical, scale,
+                motion,
                 modifiers,
                 time_ns,
             } => {
                 let pos = position_logical.unwrap_or(self.pointer_logical);
+                let delta_logical = motion.ui_delta_logical();
                 if let Some(surface) = surface {
                     if self.matches_popup(surface) && surface.slot == PopupSlot::Menu && delta_logical[1].is_finite() && delta_logical[1] != 0.0 {
                         self.note_ui_input(time_ns);
@@ -827,12 +876,22 @@ impl InputRouter {
                     }
                     return;
                 }
-                if self.menu_generation.is_some()
-                    || (delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4)
-                {
+                if self.menu_generation.is_some() {
                     return;
                 }
-                let Some(presentation) = self.shared.ui.pin_presented_scene_at(pos) else { return };
+                let to_content = !self.pointer_captured_by_ui();
+                let content = ContentScroll {
+                    position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
+                    motion, modifiers, time_ns,
+                };
+                if delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4 {
+                    if to_content && !self.hits_ui(pos) { emit(RouterAction::ContentScroll(content)); }
+                    return;
+                }
+                let Some(presentation) = self.shared.ui.pin_presented_scene_at(pos) else {
+                    if to_content { emit(RouterAction::ContentScroll(content)); }
+                    return;
+                };
                 let scene_seq = presentation.scene_seq;
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
@@ -988,6 +1047,13 @@ impl InputRouter {
                 gesture_scale,
                 rotation_radians,
             } => {
+                if phase == GesturePhase::Begin {
+                    self.pinch_over_ui = self.hits_ui(origin_logical.unwrap_or(self.pointer_logical));
+                }
+                if self.pinch_over_ui {
+                    self.pinch_over_ui = phase != GesturePhase::End;
+                    return;
+                }
                 let orig = match phase {
                     GesturePhase::End => origin_logical.unwrap_or([0.0, 0.0]),
                     GesturePhase::Begin | GesturePhase::Update => {
@@ -1281,6 +1347,7 @@ pub fn dispatch_content_action(
             scale,
             rotation,
         },
+        RouterAction::ContentScroll(scroll) => RoutedContentEvent::Scroll(scroll),
     };
     if let Some(sink) = sink {
         sink.on_content_event(event);
@@ -1998,7 +2065,8 @@ mod tests {
         f.send(RouterInput::Scroll {
             surface: None,
             position_logical: Some([120.0, 200.0]),
-            delta_logical: [0.0, 25.0],
+            scale: 1.0,
+            motion: ScrollMotion::pixels(ScrollSource::Touchpad, [0.0, 25.0]),
             modifiers: KeyModifiers {
                 ctrl: true,
                 ..Default::default()
