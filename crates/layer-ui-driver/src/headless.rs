@@ -27,6 +27,7 @@ pub struct HeadlessAppConfig {
     pub window: HeadlessWindowConfig,
     pub workspaces_dir: Option<PathBuf>,
     pub storage_roots: Option<layer_ui_owner::StorageRoots>,
+    pub downloads_dir: Option<PathBuf>,
     pub screen: Option<ScreenInfo>,
 }
 
@@ -38,6 +39,7 @@ impl Default for HeadlessAppConfig {
             window,
             workspaces_dir: None,
             storage_roots: None,
+            downloads_dir: None,
             screen: Some(ScreenInfo {
                 extent: [1600, 1000],
                 ppi: Some(96),
@@ -84,6 +86,11 @@ impl HeadlessAppConfig {
 
     pub fn with_storage_roots(mut self, roots: layer_ui_owner::StorageRoots) -> Self {
         self.storage_roots = Some(roots);
+        self
+    }
+
+    pub fn with_downloads_dir(mut self, dir: PathBuf) -> Self {
+        self.downloads_dir = Some(dir);
         self
     }
 }
@@ -327,6 +334,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
 struct HeadlessHostServices {
     workspaces_dir: Option<PathBuf>,
     storage_roots: Option<layer_ui_owner::StorageRoots>,
+    downloads_dir: Option<PathBuf>,
 }
 
 impl HostServices for HeadlessHostServices {
@@ -346,6 +354,10 @@ impl HostServices for HeadlessHostServices {
 
     fn storage_roots(&self) -> Result<Option<layer_ui_owner::StorageRoots>, String> {
         Ok(self.storage_roots.clone())
+    }
+
+    fn downloads_dir(&self) -> Option<PathBuf> {
+        self.downloads_dir.clone()
     }
 
     fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
@@ -526,6 +538,7 @@ impl HeadlessApp {
         let services: Arc<dyn HostServices> = Arc::new(HeadlessHostServices {
             workspaces_dir: config.workspaces_dir,
             storage_roots: config.storage_roots,
+            downloads_dir: config.downloads_dir,
         });
         let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
         let platform_services = platform.services();

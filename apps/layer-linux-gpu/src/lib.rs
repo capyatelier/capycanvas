@@ -98,6 +98,10 @@ impl HostServices for LinuxHostServices {
     fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
         Some(|input, limits, cancelled| layer_linux_common::photo_reader::read(input, limits, cancelled))
     }
+
+    fn downloads_dir(&self) -> Option<PathBuf> {
+        layer_linux_common::storage::downloads()
+    }
 }
 
 pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {

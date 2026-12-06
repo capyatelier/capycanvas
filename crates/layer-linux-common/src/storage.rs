@@ -31,6 +31,19 @@ fn xdg_roots(env: impl Fn(&str) -> Option<OsString>) -> Result<StorageRoots, Str
 
 pub fn roots() -> Option<&'static StorageRoots> { installation_roots().ok().flatten() }
 
+pub fn downloads() -> Option<PathBuf> { downloads_in(|key| std::env::var_os(key), |path| std::fs::read_to_string(path).ok()) }
+
+fn downloads_in(env: impl Fn(&str) -> Option<OsString>, read: impl Fn(&std::path::Path) -> Option<String>) -> Option<PathBuf> {
+    let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    let config = xdg_dir(&env, "XDG_CONFIG_HOME", ".config").ok()?;
+    let configured = read(&config.join("user-dirs.dirs")).and_then(|dirs| dirs.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR")?.trim_start().strip_prefix('=')?.trim().trim_matches('"');
+        let path = value.strip_prefix("$HOME").map_or_else(|| PathBuf::from(value), |rest| home.join(rest.trim_start_matches('/')));
+        path.is_absolute().then_some(path)
+    }));
+    Some(configured.unwrap_or_else(|| home.join("Downloads")))
+}
+
 pub fn installation_roots() -> Result<Option<&'static StorageRoots>, String> {
     static ROOTS: std::sync::OnceLock<Result<Option<StorageRoots>, String>> = std::sync::OnceLock::new();
     ROOTS.get_or_init(|| {
@@ -71,6 +84,20 @@ pub fn clear_temporary_files() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_follow_the_user_dirs_file_and_default_to_home_downloads() {
+        let env = |key: &str| (key == "HOME").then(|| OsString::from("/home/painter"));
+        let dirs = |text: &'static str| move |path: &std::path::Path| {
+            assert_eq!(path, std::path::Path::new("/home/painter/.config/user-dirs.dirs"));
+            Some(text.to_owned())
+        };
+        assert_eq!(downloads_in(env, dirs("XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n")),
+            Some(PathBuf::from("/home/painter/Téléchargements")));
+        assert_eq!(downloads_in(env, dirs("XDG_DOWNLOAD_DIR=\"/data/incoming\"")), Some(PathBuf::from("/data/incoming")));
+        assert_eq!(downloads_in(env, |_| None), Some(PathBuf::from("/home/painter/Downloads")));
+        assert_eq!(downloads_in(|_| None, |_| None), None);
+    }
 
     #[test]
     fn xdg_roots_prefer_absolute_env_and_fallback_to_home() {

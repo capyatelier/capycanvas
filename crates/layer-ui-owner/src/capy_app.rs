@@ -294,6 +294,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn on_launch_probe(&self, _probe: LaunchProbeInfo) {}
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
     fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> { None }
+    fn downloads_dir(&self) -> Option<PathBuf> { None }
 }
 
 pub struct FrameClockAdapter(pub Arc<FrameClock>);

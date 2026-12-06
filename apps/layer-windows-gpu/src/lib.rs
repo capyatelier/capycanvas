@@ -114,6 +114,14 @@ mod host {
         fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> {
             Some(photo_reader::read)
         }
+
+        fn downloads_dir(&self) -> Option<PathBuf> {
+            use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+            let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;
+            let text = unsafe { path.to_string() }.ok();
+            unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as _)) };
+            text.map(PathBuf::from)
+        }
     }
 
     pub fn launch_app_with_options(

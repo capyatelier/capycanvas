@@ -283,6 +283,7 @@ pub enum ChooserFolder {
     Export,
 }
 impl ChooserFolder {
+    pub fn starts_in_downloads(self) -> bool { self == Self::Lookup }
     pub fn key(self) -> &'static str {
         match self {
             Self::Artwork => "artwork",

@@ -1411,6 +1411,39 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
 }
 
 #[test]
+fn lookup_import_starts_in_downloads_and_applies_the_chosen_cube() {
+    use ctk_runtime::services::{FileChoice, FileChooserMode};
+    use layer_ui::EffectAction;
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("lookup-import");
+    let downloads = directory.join("Downloads");
+    std::fs::create_dir(&downloads).unwrap();
+    let cube = downloads.join("harbor.cube");
+    std::fs::write(&cube, "TITLE \"Harbor\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_downloads_dir(downloads.clone())).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().as_ref().unwrap().clone();
+    app.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "color_lookup".into() } }).unwrap();
+    headless.wait_idle(Duration::from_secs(10)).unwrap();
+    let properties = snapshot().document.layer_properties.clone();
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&cube)]));
+    app.dispatch(UiAction::Effect { action: EffectAction::ImportLookup { layer: properties.layer.unwrap(), epoch: properties.epoch } }).unwrap();
+    assert!(wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        let s = snapshot();
+        s.host.requests.is_empty() && s.host.host_error.is_none() && s.document.layer_properties.resource_name.as_deref() == Some("Harbor")
+    }), "the chosen cube becomes the layer's lookup: {:?}", snapshot().document.layer_properties.resource_name);
+    let request = &chooser.chooser_requests()[0];
+    assert_eq!((&request.mode, &request.folder), (&FileChooserMode::Open { multiple: false }, &Some(FileHandle::local(&downloads))),
+        "Lookup files start in Downloads");
+    assert_eq!(request.filters[0].extensions, ["cube"]);
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn export_request_previews_in_the_shared_dialog_then_writes_the_chosen_file() {
     use ctk_runtime::services::{FileChoice, FileChooserMode};
     use layer_ui_owner::FileHandle;

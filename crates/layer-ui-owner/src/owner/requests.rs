@@ -51,6 +51,7 @@ enum ResultKind {
     Then(Result<FileChoice, ServiceError>, FileJob),
     Paper(Box<PaperTask>, Result<PaperResult, String>, bool),
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
+    Lookup(Result<Arc<layer_core::Lut3d>, String>),
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
@@ -186,6 +187,14 @@ fn keymap_file(file: &FileHandle, export: Option<String>, localization: &Localiz
             String::from_utf8(bytes).map(Some).map_err(|_| localization.text(layer_ui::MessageId::SETTINGS_KEYMAP_INVALID).to_string())
         }
     }
+}
+
+fn read_lookup(file: &FileHandle, localization: &Localizer) -> Result<Arc<layer_core::Lut3d>, String> {
+    use std::io::Read;
+    let failed = || layer_ui::DocumentHostError::LookupImportFailed.message(localization).to_string();
+    let mut bytes = Vec::new();
+    file.read().and_then(|input| input.take(layer_core::Lut3d::MAX_TEXT_BYTES as u64 + 1).read_to_end(&mut bytes)).map_err(|_| failed())?;
+    layer_core::Lut3d::parse_cube_named(&bytes, file.name()).map(Arc::new).map_err(str::to_string)
 }
 
 fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> Chooser {
@@ -595,7 +604,9 @@ impl HostRequests {
         let Chooser { mut request, folder } = chooser;
         let spawned = std::thread::Builder::new().name("capy-file-chooser".into()).spawn(move || {
             let remembered = folder.and_then(|folder| Some((services.storage_roots().ok()??, folder)));
-            if let Some(path) = remembered.as_ref().and_then(|(roots, folder)| roots.remembered_folder(*folder)) {
+            let start = remembered.as_ref().and_then(|(roots, folder)| roots.remembered_folder(*folder))
+                .or_else(|| folder.filter(|folder| folder.starts_in_downloads()).and_then(|_| services.downloads_dir()).filter(|path| path.is_dir()));
+            if let Some(path) = start {
                 request.folder = Some(FileHandle::local(path));
             }
             let _ = platform.choose_files(request, Box::new(move |result| {
@@ -783,6 +794,7 @@ impl HostRequests {
                     Some((files, center, destination)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center, destination) })),
                     None => self.choose(id, document_chooser(request, session)),
                 },
+                HostRequestKind::Document { request: request @ DocumentRequest::ImportLookup { .. } } => self.choose(id, document_chooser(request, session)),
                 HostRequestKind::Document { request: DocumentRequest::New } => {
                     new.push(id);
                     continue;
@@ -980,6 +992,7 @@ impl HostRequests {
         let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
         let placing = matches!(session.document_request(id.request), Ok(DocumentRequest::Place));
+        let lookup = matches!(session.document_request(id.request), Ok(DocumentRequest::ImportLookup { .. }));
         let result = match completion {
             ResultKind::Picked(choice) if packaging => self.save_package(id, session, choice),
             ResultKind::Clip(clipboard::ClipResult::Imported(Ok(clipboard::Imported::Ask(images, rest)), context)) if !cancelled => {
@@ -1044,6 +1057,20 @@ impl HostRequests {
                 },
                 None => session.complete_document_request(id.request, Ok(false)),
             },
+            ResultKind::Picked(Ok(choice)) if lookup && !cancelled => match choice.first() {
+                Some(file) => {
+                    let localization = session.localization().clone();
+                    self.running.insert(id, job);
+                    self.submit(id, move || ResultKind::Lookup(read_lookup(&file, &localization)));
+                    return Ok(None);
+                }
+                None => session.complete_document_request(id.request, Ok(false)),
+            },
+            ResultKind::Lookup(Ok(lookup)) if !cancelled => match session.apply_lookup(id.request, lookup) {
+                Ok(applied) => session.complete_document_request(id.request, Ok(applied)),
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::Lookup(result) => session.complete_document_request(id.request, result.map(|_| false)),
             ResultKind::Picked(Ok(FileChoice::Selected(files))) if placing && !cancelled => match session.image_placement_context(None, None) {
                 Ok(context) => {
                     self.running.insert(id, job);

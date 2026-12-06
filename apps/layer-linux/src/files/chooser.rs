@@ -4,10 +4,8 @@ pub(super) use layer_ui::ChooserFolder as Folder;
 
 async fn restore(dialog: &gtk::FileDialog, folder: Folder) {
     let remembered = gio::spawn_blocking(move || crate::storage::roots()?.remembered_folder(folder)).await.ok().flatten();
-    if let Some(path) = remembered {
+    if let Some(path) = remembered.or_else(|| folder.starts_in_downloads().then(crate::storage::downloads).flatten().filter(|path| path.is_dir())) {
         dialog.set_initial_folder(Some(&gio::File::for_path(path)));
-    } else if matches!(folder, Folder::Lookup) {
-        dialog.set_initial_folder(Some(&gio::File::for_path(glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(glib::home_dir))));
     }
 }
 
