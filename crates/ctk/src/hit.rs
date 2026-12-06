@@ -178,7 +178,7 @@ impl<T> HitRegistry<T> {
 
     pub(crate) fn close_container(&mut self, index: usize) {
         let union = (index + 1..self.targets.len()).filter(|child| self.parents[*child] == Some(index))
-            .filter_map(|child| self.regions.rect_at(child)).reduce(Rect::union);
+            .filter_map(|child| self.regions.rect_at(child)).fold(self.regions.rect_at(index), |rect, child| Some(rect.map_or(child, |rect| rect.union(child))));
         if let Some(rect) = union { self.regions.set_rect_at(index, rect); }
     }
 

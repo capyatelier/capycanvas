@@ -746,6 +746,16 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         HitContainer { index: Some(index), previous }
     }
 
+    pub fn begin_growing_hit_children(&mut self, target: &T) -> HitContainer where T: PartialEq {
+        let previous = HitParent(self.out.hits.active_parent, self.out.hits.active_bounds);
+        let index = self.out.hits.last_index_for(target);
+        if let Some(index) = index {
+            self.out.hits.active_parent = Some(index);
+            self.out.hits.active_bounds = None;
+        }
+        HitContainer { index, previous }
+    }
+
     pub fn end_hit_container(&mut self, container: HitContainer) {
         if let Some(index) = container.index { self.out.hits.close_container(index); }
         self.end_hit_children(container.previous);

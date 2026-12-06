@@ -716,11 +716,11 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
     let focus = crate::panel_ctx::MountedFocus::Button;
     let owner = ctx.component_key();
-    let body_hit = ctx.mount_control(view.hit_rect(), row_part, focus.control(row_node, CursorIcon::Default), None);
+    let body_hit = ctx.mount_control(view.row, row_part, focus.control(row_node, CursorIcon::Default), None);
     if ctx.snapshot.settings.platform == layer_ui::Platform::Windows && view.rename_box.is_none() && let Some((hit, _)) = body_hit {
         focus.register(&mut ctx.paint, owner, hit, LayerRowSemantics::name(row_node));
     }
-    let children = body_hit.map(|(hit, _)| ctx.paint.begin_hit_children(&hit));
+    let children = body_hit.map(|(hit, _)| ctx.paint.begin_growing_hit_children(&hit));
     for (control, rect) in view.controls() {
         let node = LayerRowSemantics::control(row_node, control);
         if control == LayerRowControl::Content {
@@ -745,7 +745,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         interaction.rename = ctx.interaction_for(&part, Some(rn));
         ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(rn, CursorIcon::Text), None);
     }
-    if let Some(scope) = children { ctx.paint.end_hit_children(scope); }
+    if let Some(scope) = children { ctx.paint.end_hit_container(scope); }
     let thumb_tex = view.wants_thumbnail().then(|| resolve_thumbnail(ctx, state.thumbnails, layer.id, layer.paint_revision, false)).flatten();
     let mask_tex = view.slots.mask.and_then(|_| layer.mask_id.and_then(|id| resolve_thumbnail(ctx, state.thumbnails, id, layer.mask_revision, true)));
     let loc = (!ctx.output.inventory.is_empty()).then_some(ctx.snapshot.settings.localization.as_ref());
