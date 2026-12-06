@@ -13,7 +13,7 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    ColorStage, Form, FormBlock, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormSwatch, FormTarget, FormToggle, FormValue, TileSize,
+    ColorStage, Form, FormBlock, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind}};
@@ -201,7 +201,6 @@ impl<'a> OpenDialog<'a> {
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
-                        PreferenceKind::Swatches { custom, .. } if row.visible && custom_swatch_selected(&row.kind) => Some((DialogItem::Preference(row.id), FormValue::Text(custom))),
                         _ => None,
                     })).collect(),
             Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
@@ -400,6 +399,8 @@ impl<'a> OpenDialog<'a> {
                         options.iter().enumerate().map(|(index, label)| (index as u32, label.clone(), true)), *selected,
                         |choice| preference(PreferenceAction::Edit { id, value: PreferenceValue::Choice(choice) }))),
                     (PreferenceKind::Choice { .. }, T::Option(index)) => edit(PreferenceValue::Choice(index as u32)),
+                    (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) if swatches.get(index)?.custom =>
+                        Some(Activation::Action(preference(PreferenceAction::EditCustom { id }))),
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) => edit(PreferenceValue::Text(swatches.get(index)?.value.clone())),
                     (PreferenceKind::Action { action, .. }, _) => Some(Activation::Action((**action).clone())),
                     _ => None,
@@ -496,6 +497,9 @@ impl<'a> OpenDialog<'a> {
         if let (Self::ProfileManager(_), DialogItem::ProfileSearch, TextFieldEvent::Edited(query)) = (self, item, event) {
             return Some(saved_profile(SavedProfileAction::Search { query: query.clone() }));
         }
+        if let (Self::Preferences(view), DialogItem::Preference(id)) = (self, item) {
+            return preference_swatch_commit(view, id, event);
+        }
         match (self, event) {
             (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
@@ -509,10 +513,6 @@ impl<'a> OpenDialog<'a> {
                 TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
                 _ => None,
             };
-        }
-        if let (Self::Preferences(view), DialogItem::Preference(id), TextFieldEvent::Submitted(text) | TextFieldEvent::Blurred(text)) = (self, item, event)
-            && view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).any(|row| row.id == id && custom_swatch_selected(&row.kind)) {
-            return Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Text(text.clone()) }));
         }
         if let Self::PalettePrompt(view) = self {
             return match event {
@@ -1035,7 +1035,7 @@ fn color_editor_form<'a>(
         for (index, section) in sheet.sections.iter().enumerate() {
             blocks.push(FormBlock::Row(FormRow { id: D::ColorSheet(index), label: &section.title, description: "", control: FormControl::Value(&section.count), enabled: true }));
             blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(), layout: SwatchLayout::Grid,
-                add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current) });
+                add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current), editor: None });
         }
         return (None, Form { blocks });
     }
@@ -1060,7 +1060,7 @@ fn color_editor_form<'a>(
         control: FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity))], None), enabled: true })));
     values.extend(view.error.as_deref().map(FormBlock::Note));
     if !view.recent.is_empty() {
-        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid });
+        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid, editor: None });
     }
     values.push(bare(D::ColorSwatches, FormControl::Action(&copy.all_swatches)));
     if single_pane {
@@ -1226,8 +1226,17 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
     }
 }
 
-fn custom_swatch_selected(kind: &PreferenceKind) -> bool {
-    matches!(kind, PreferenceKind::Swatches { swatches, selected, .. } if swatches.get(*selected as usize).is_some_and(|swatch| swatch.custom))
+fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, event: &TextFieldEvent) -> Option<UiAction> {
+    let custom = view.pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows).find(|row| row.id == id).and_then(|row| match &row.kind {
+        PreferenceKind::Swatches { custom, .. } => Some(custom),
+        _ => None,
+    })?;
+    let text = match event {
+        TextFieldEvent::Submitted(text) => text,
+        TextFieldEvent::Blurred(text) if text.trim() != custom => text,
+        _ => return None,
+    };
+    Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Text(text.trim().to_owned()) }))
 }
 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
@@ -1244,6 +1253,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             let id = DialogItem::Preference(pref.id);
             let mut tiles = None;
             let mut chips = None;
+            let mut editor = None;
             let control = match &pref.kind {
                 PreferenceKind::Switch { active } => FormControl::Switch(*active),
                 PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Dropdown, .. } =>
@@ -1254,20 +1264,23 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     }).collect()));
                     FormControl::Value("")
                 }
-                PreferenceKind::Choice { options, selected, .. } => {
-                    tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry { selected: index == *selected as usize, ..entry(label) }).collect());
+                PreferenceKind::Choice { options, selected, icons, .. } => {
+                    tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry {
+                        selected: index == *selected as usize, icon: icons.get(index).map(String::as_str), ..entry(label)
+                    }).collect());
                     FormControl::Value("")
                 }
-                PreferenceKind::Swatches { swatches, selected, inline, placeholder, .. } => {
+                PreferenceKind::Swatches { swatches, selected, inline, editing, placeholder, .. } => {
                     let layout = if *inline { SwatchLayout::Inline } else { SwatchLayout::Below };
+                    editor = editing.then(|| FormSwatchEditor { placeholder, field: FormField {
+                        item: id, field: fields.field(id), name: swatches.iter().find(|swatch| swatch.custom).map_or(&pref.title, |swatch| &swatch.label), invalid: false,
+                    } });
                     chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
                         swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None }, FormSwatch::hex),
                         label: &swatch.label, selected: index == *selected as usize, icon: swatch.icon.as_deref(),
                         ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)),
                     }).collect()));
-                    if custom_swatch_selected(&pref.kind) {
-                        FormControl::Field { field: fields.field(id), placeholder, unit: "", steps: false }
-                    } else { FormControl::Value("") }
+                    FormControl::Value("")
                 }
                 PreferenceKind::Number { .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: "", steps: true },
                 PreferenceKind::Info { value } => FormControl::Value(value),
@@ -1275,8 +1288,8 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 PreferenceKind::Action { label, .. } => FormControl::Action(label),
             };
             blocks.push(FormBlock::Row(FormRow { id, label: &pref.title, description: &pref.description, control, enabled: pref.enabled }));
-            if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Medium }); }
-            if let Some((layout, chips)) = chips { blocks.push(FormBlock::Swatches { id, chips, add: None, layout }); }
+            if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Icon }); }
+            if let Some((layout, chips)) = chips { blocks.push(FormBlock::Swatches { id, chips, add: None, layout, editor }); }
         }
         shortcuts::trigger_rows(view, &group.title, &mut blocks);
     }

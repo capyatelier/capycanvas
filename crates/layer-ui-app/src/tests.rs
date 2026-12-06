@@ -13066,3 +13066,84 @@ fn a2_every_control_of_every_content_panel_has_an_accessible_name() {
     }
     assert!(unnamed.is_empty(), "{unnamed:?}");
 }
+
+struct PrefsDialog { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, t: u64 }
+
+impl PrefsDialog {
+    fn open(page: layer_ui::SettingsPage) -> Self {
+        let mut session = test_session();
+        session.dispatch(UiAction::OpenSettings { page }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+        Self { session, host, snap, t: 10_000_000 }
+    }
+    fn view(&self) -> &layer_ui::PreferencesView { self.snap.preferences.as_ref().as_ref().unwrap() }
+    fn row(&self, id: layer_ui::PreferenceId) -> layer_ui::PreferenceRow {
+        self.view().pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.id == id).unwrap().clone()
+    }
+    fn publish(&mut self, out: crate::UiEventOutcome) {
+        self.t += 1_000_000;
+        publish_dialog(&mut self.host, &mut self.session, out, &mut self.snap, self.t);
+    }
+    fn click(&mut self, node: accesskit::NodeId) {
+        self.t += 1_000_000;
+        click_dialog(&mut self.host, &mut self.session, node, &mut self.snap, self.t);
+    }
+    fn node(&mut self, node: accesskit::NodeId) -> accesskit::Node {
+        node_center(&mut self.host, node);
+        self.host.build_accessibility_tree().nodes.into_iter().find(|(id, _)| *id == node).map(|(_, n)| n).expect("mounted node")
+    }
+    fn saved(&self) -> layer_ui::Settings {
+        let saved = self.session.state().requests.iter().rev().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),
+            _ => None,
+        }).expect("a settings save");
+        assert_eq!(saved, self.session.state().settings, "the save carries the live settings");
+        saved
+    }
+}
+
+#[test]
+fn p1_custom_swatch_reveals_a_hex_entry_and_saves_only_the_typed_color() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, PreferenceKind as K, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let item = D::Preference(PreferenceId::DarkBase);
+    let K::Swatches { swatches, value, .. } = dialog.row(PreferenceId::DarkBase).kind else { unreachable!() };
+    let custom = swatches.iter().position(|s| s.custom).unwrap();
+    let requests = dialog.session.state().requests.len();
+    dialog.click(dialog_node(item, T::Option(custom)));
+    assert!(matches!(dialog.row(PreferenceId::DarkBase).kind, K::Swatches { editing: true, value: ref now, .. } if *now == value), "the custom swatch only opens its entry");
+    assert_eq!(dialog.session.state().requests.len(), requests, "opening the entry saves nothing");
+    let entry = dialog.node(dialog_node(item, T::Field));
+    assert_eq!(entry.label(), Some(swatches[custom].label.as_str()));
+    dialog.click(dialog_node(item, T::Field));
+    let out = dialog.host.key_event(&KeyPress { keysym: 0x61, utf8: "a".into(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } }, dialog.t + 1);
+    dialog.publish(out);
+    for ch in "#123456".chars() {
+        let out = key(&mut dialog.host, ch as u32, &ch.to_string(), dialog.t + 1);
+        dialog.publish(out);
+    }
+    let out = key(&mut dialog.host, ctk::text_edit::KEYSYM_RETURN, "", dialog.t + 1);
+    dialog.publish(out);
+    assert!(matches!(dialog.row(PreferenceId::DarkBase).kind, K::Swatches { ref value, .. } if value == "#123456"));
+    assert_eq!(dialog.saved().dark_base.to_string(), "#123456");
+}
+
+#[test]
+fn p2_zen_icon_choices_are_icon_toggles() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, SettingsPage, ZenIcon};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut dialog = PrefsDialog::open(SettingsPage::Appearance);
+    let tile = dialog.node(dialog_node(D::Preference(PreferenceId::ZenIcon), T::Option(2))).bounds().unwrap();
+    assert_eq!((tile.x1 - tile.x0, tile.y1 - tile.y0), (64.0, 64.0));
+    let built = dialog.host.build_scene([1200.0, 900.0], 1.0, Some(true), dialog.t + 1);
+    for (choice, _) in ZenIcon::CHOICES {
+        assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == choice.icon() && rect.width == 48.0)), "{choice:?} icon");
+    }
+}

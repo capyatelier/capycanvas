@@ -89,6 +89,8 @@ impl FormSwatch {
 
 pub struct FormChip<'a> { pub swatch: FormSwatch, pub label: &'a str, pub selected: bool, pub icon: Option<&'a str>, pub ink: Option<Color> }
 
+pub struct FormSwatchEditor<'a, I> { pub field: FormField<'a, I>, pub placeholder: &'a str }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SwatchLayout { #[default] Grid, Inline, Below }
 
@@ -104,7 +106,7 @@ pub struct ColorStage<'a> {
 pub struct FormEntry<'a> {
     pub label: &'a str,
     pub detail: &'a str,
-    pub icon: Option<&'static str>,
+    pub icon: Option<&'a str>,
     pub swatch: Option<FormSwatch>,
     pub image: Option<u64>,
     pub mask: bool,
@@ -123,11 +125,11 @@ pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub toggle: Option<For
 pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileSize { Preview, Large, Medium, Small }
+pub enum TileSize { Preview, Large, Medium, Small, Icon }
 
 impl TileSize {
     fn min_width(self) -> f32 {
-        match self { Self::Preview => f32::MAX, Self::Large => 132.0, Self::Medium => 104.0, Self::Small => 88.0 }
+        match self { Self::Preview => f32::MAX, Self::Large => 132.0, Self::Medium => 104.0, Self::Small => 88.0, Self::Icon => 0.0 }
     }
 }
 
@@ -142,7 +144,7 @@ pub enum FormBlock<'a, I> {
     Chips { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
-    Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str>, layout: SwatchLayout },
+    Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str>, layout: SwatchLayout, editor: Option<FormSwatchEditor<'a, I>> },
     Picker { id: I, stage: ColorStage<'a> },
     Curve { id: I, curve: CurveEditor<'a>, square: bool, readouts: Option<[FormField<'a, I>; 2]>, reset: &'a str },
     Image { texture: Option<u64>, aspect: f32 },
@@ -280,12 +282,20 @@ impl Metrics {
         Rect::new(area.x + (index % columns) as f32 * pitch, area.y + (index / columns) as f32 * pitch, self.control, self.control)
     }
     fn swatch_row(&self, count: usize, size: f32) -> f32 { count as f32 * size + count.saturating_sub(1) as f32 * self.f.swatch_gap }
+    fn swatch_editor(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>) -> f32 { ctx.measure_text(SWATCH_EDITOR_TEXT, self.label, None).width.ceil() + self.pad * 2.0 }
     fn swatch_columns(&self, width: f32) -> usize { (((width + self.f.swatch_gap) / (self.f.swatch_size[1] + self.f.swatch_gap)).floor() as usize).max(1) }
     fn swatch_height(&self, width: f32, count: usize) -> f32 {
         let rows = count.div_ceil(self.swatch_columns(width)) as f32;
         rows * self.f.swatch_size[1] + (rows - 1.0).max(0.0) * self.f.swatch_gap
     }
+    fn icon_tiles(&self, area: Rect, count: usize) -> impl Iterator<Item = Rect> {
+        let [tile, _, gap] = self.f.icon_tile;
+        let columns = (((area.width + gap) / (tile + gap)).floor() as usize).clamp(1, count.max(1));
+        let left = area.x + ((area.width - columns as f32 * (tile + gap) + gap) * 0.5).floor();
+        (0..count).map(move |index| Rect::new(left + (index % columns) as f32 * (tile + gap), area.y + (index / columns) as f32 * (tile + gap), tile, tile))
+    }
     fn tiles_height(&self, width: f32, count: usize, size: TileSize) -> f32 {
+        if size == TileSize::Icon { return self.icon_tiles(Rect::new(0.0, 0.0, width, 0.0), count).last().map_or(0.0, |cell| cell.max_y() + self.gap); }
         let columns = self.tile_columns(width, size.min_width());
         count.div_ceil(columns) as f32 * (self.tile_height(self.tile_width(width, columns)) + self.gap)
     }
@@ -394,9 +404,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     }
                 }
             }
-            if let (true, FormBlock::Swatches { chips, layout: SwatchLayout::Inline, .. }, Some(FormBlock::Row(row)), Some(previous)) =
+            if let (true, FormBlock::Swatches { chips, layout: SwatchLayout::Inline, editor, .. }, Some(FormBlock::Row(row)), Some(previous)) =
                 (boxed, block, index.checked_sub(1).map(|i| &self.blocks[i]), out.slots.last().copied()) {
-                let span = m.swatch_row(chips.len(), m.f.swatch_size[0]);
+                let span = m.swatch_row(chips.len(), m.f.swatch_size[0]) + editor.as_ref().map_or(0.0, |_| m.swatch_editor(ctx) + m.f.swatch_gap);
                 let room = width - m.f.row_pad[0] * 2.0 - ctx.measure_text(row.label, m.label, None).width.ceil() - m.f.row_spacing;
                 if span <= room {
                     let glass = chips.first().is_some_and(|chip| chip.swatch.glass.is_some());
@@ -427,7 +437,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.entry_height(&row.entry)).sum(),
                 FormBlock::Tiles { entries, size, .. } => m.tiles_height(w, entries.len(), *size) + if boxed { m.f.row_pad[1] } else { 0.0 },
                 FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y(),
-                FormBlock::Swatches { chips, layout: SwatchLayout::Inline | SwatchLayout::Below, .. } => m.swatch_height(w, chips.len()) + m.f.row_pad[1],
+                FormBlock::Swatches { chips, layout: SwatchLayout::Inline | SwatchLayout::Below, editor, .. } => m.swatch_height(w, chips.len()) + m.f.row_pad[1]
+                    + editor.as_ref().map_or(0.0, |_| m.f.field_height + m.f.swatch_gap),
                 FormBlock::Swatches { chips, add, .. } => (chips.len() + usize::from(add.is_some())).div_ceil(m.chip_columns(width)) as f32 * (m.control + m.gap),
                 FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
                 FormBlock::Image { .. } => layer_ui::comparison_layout(width).height * 2.0,
@@ -596,6 +607,18 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         }
                     }
                 }
+                FormBlock::Tiles { id, entries, size: TileSize::Icon } => {
+                    for ((index, entry), cell) in entries.iter().enumerate().zip(m.icon_tiles(area, entries.len())) {
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                            MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
+                        Button::new(CapyButton::Standard, cell).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
+                        if let Some(icon) = entry.icon {
+                            let size = m.f.icon_tile[1];
+                            let r = Rect::new(cell.x + (cell.width - size) * 0.5, cell.y + (cell.height - size) * 0.5, size, size);
+                            ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), if entry.enabled { m.ink } else { m.muted }, Some(size)).finish();
+                        }
+                    }
+                }
                 FormBlock::Tiles { id, entries, size } => {
                     let columns = m.tile_columns(area.width, size.min_width());
                     let tile = m.tile_width(area.width, columns);
@@ -616,9 +639,23 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if let Some(textures) = textures { paint_stage(ctx, theme, stage, Some(textures[index]), *aspect); }
                     }
                 }
-                FormBlock::Swatches { id, chips, add, layout } => {
+                FormBlock::Swatches { id, chips, add, layout, editor } => {
                     let inline = *layout != SwatchLayout::Grid;
                     let suffix = slot.suffix;
+                    let mut area = area;
+                    if let Some(editor) = editor {
+                        let width = m.swatch_editor(ctx);
+                        let rect = if suffix {
+                            let rect = Rect::new(area.x, area.y + ((area.height - m.f.field_height) * 0.5).round(), width, m.f.field_height);
+                            area = Rect::new(rect.max_x() + m.f.swatch_gap, area.y, area.width - width - m.f.swatch_gap, area.height);
+                            rect
+                        } else {
+                            area.height -= m.f.field_height + m.f.swatch_gap;
+                            Rect::new(area.x + ((area.width - width) * 0.5).floor(), area.y + m.swatch_height(area.width, chips.len()) + m.f.swatch_gap, width, m.f.field_height)
+                        };
+                        let FormField { item, field, name, invalid } = editor.field;
+                        paint_field(ctx, theme, binding, FormField { item, field, name, invalid }, FieldSlot { placeholder: editor.placeholder, rect, enabled: true, class: m.input() });
+                    }
                     let size = if suffix { m.f.swatch_size[0] } else { m.f.swatch_size[1] };
                     let columns = if suffix { chips.len().max(1) } else { m.swatch_columns(area.width) };
                     for (index, chip) in chips.iter().enumerate() {
@@ -965,6 +1002,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
 
 struct FieldSlot<'s> { placeholder: &'s str, rect: Rect, enabled: bool, class: CapyTextInput }
 
+const SWATCH_EDITOR_TEXT: &str = "#DDDDDDD";
+
 fn paint_field<O: Copy + Eq + Hash, I>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, binding: &mut FormBinding<'_, O, I>, entry: FormField<'_, I>,
     FieldSlot { placeholder, rect: input, enabled, class }: FieldSlot<'_>,
@@ -1069,7 +1108,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
     let size = theme.metrics.icon.md;
     if let Some(icon) = entry.icon {
-        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon(icon, ink, Some(size)).finish();
+        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
         x += size + m.gap;
     }
     if let Some(swatch) = entry.swatch {
@@ -1153,7 +1192,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     let size = theme.metrics.icon.md;
     let mut x = cell.x + m.f.nav_row_pad;
     if let Some(icon) = entry.icon {
-        ctx.declare(Rect::new(x, cell.y + ((cell.height - size) * 0.5).round(), size, size)).icon(icon, ink, Some(size)).finish();
+        ctx.declare(Rect::new(x, cell.y + ((cell.height - size) * 0.5).round(), size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
         x += size + m.f.nav_icon_gap;
     }
     if let Some(swatch) = entry.swatch {
@@ -1526,9 +1565,9 @@ mod tests {
         let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None, glass: None }, label: "", selected, icon: None, ink: None };
         let swatches = Form { blocks: vec![
             row(9, "Dark theme base color", FormControl::Value("")),
-            FormBlock::Swatches { id: 9, chips: (0..4).map(|i| chip(i == 2)).collect(), add: None, layout: SwatchLayout::Inline },
+            FormBlock::Swatches { id: 9, chips: (0..4).map(|i| chip(i == 2)).collect(), add: None, layout: SwatchLayout::Inline, editor: None },
             row(10, "Accent color", FormControl::Value("")),
-            FormBlock::Swatches { id: 10, chips: (0..11).map(|i| chip(i == 0)).collect(), add: None, layout: SwatchLayout::Below },
+            FormBlock::Swatches { id: 10, chips: (0..11).map(|i| chip(i == 0)).collect(), add: None, layout: SwatchLayout::Below, editor: None },
         ] };
         comps.push(Probe(vec![(form, FormStyle::Preferences, 567.0), (export, FormStyle::Sheet, 444.0), (compact, FormStyle::Compact, 252.0),
             (swatches, FormStyle::Preferences, 567.0)], Vec::new()));

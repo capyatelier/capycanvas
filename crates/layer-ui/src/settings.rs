@@ -554,6 +554,7 @@ pub enum PreferenceKind {
         custom: String,
         placeholder: String,
         inline: bool,
+        editing: bool,
     },
     Number {
         control: NumericControl,
@@ -675,6 +676,8 @@ pub struct PreferencesState {
     pub search_focus: u64,
     pub shortcut_query: String,
     pub editing_shortcut: Option<String>,
+    #[serde(skip)]
+    pub(crate) custom_swatch: Option<PreferenceId>,
     pub capture: Option<ShortcutCapture>,
     pub error: Option<String>,
     #[serde(skip)]
@@ -874,6 +877,9 @@ pub enum PreferenceAction {
     Edit {
         id: PreferenceId,
         value: PreferenceValue,
+    },
+    EditCustom {
+        id: PreferenceId,
     },
     Reset {
         id: PreferenceId,
@@ -1089,6 +1095,7 @@ fn swatch_row(
             custom: value.unwrap_or(placeholder).to_string(),
             placeholder: placeholder.to_string(),
             inline,
+            editing: swatches[selected].custom,
             swatches,
         },
     )
@@ -1721,9 +1728,11 @@ impl PreferencesState {
                 swatches,
                 value,
                 custom,
+                editing,
                 ..
             } = &mut row.kind
             {
+                *editing |= self.custom_swatch == Some(row.id);
                 let system = system_accent.unwrap_or(DEFAULT_ACCENT);
                 for swatch in swatches.iter_mut().filter(|s| !s.custom && s.value.is_empty()) {
                     swatch.color = Some(system);
@@ -1975,6 +1984,7 @@ impl PreferencesState {
             PreferenceAction::Page { page } => {
                 self.page = page;
                 self.page_requested = true;
+                self.custom_swatch = None;
                 self.shortcut_page.category = None;
                 self.modifier_editor = None;
                 self.pen_editor = None;
@@ -2008,8 +2018,18 @@ impl PreferencesState {
                 }
                 self.shortcut_query = query;
             }
-            PreferenceAction::Edit { id, value } => settings.localized_edit(id, value, platform, localizer)?,
+            PreferenceAction::Edit { id, value } => {
+                self.custom_swatch = None;
+                settings.localized_edit(id, value, platform, localizer)?
+            }
+            PreferenceAction::EditCustom { id } => {
+                let swatches = settings.pages(platform).into_iter().flat_map(|p| p.groups).flat_map(|g| g.rows)
+                    .any(|row| row.id == id && matches!(row.kind, PreferenceKind::Swatches { .. }));
+                if !swatches { return Err(PreferenceEditError::Localized(localizer.text(MessageId::SETTINGS_THIS_SETTING_ISN_T_AVAILABLE_ON_THIS_DEVICE).to_string())); }
+                self.custom_swatch = Some(id);
+            }
             PreferenceAction::Reset { id } => {
+                self.custom_swatch = None;
                 settings.localized_edit(id, settings.default_value(id, platform)?, platform, localizer)?;
             }
             PreferenceAction::EditShortcut { id } => {
