@@ -383,7 +383,7 @@ pub fn paint_toolbar_divider<T, O>(
 
 pub(super) fn paint_centered_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, [w, h]: [f32; 2]) -> Rect {
     let line = Rect::new((slot.x + (slot.width - w) * 0.5).floor(), (slot.y + (slot.height - h) * 0.5).floor(), w, h);
-    paint_separator(ctx, theme, line, CapySeparator::Divider);
+    paint_separator(ctx, theme, line, CapySeparator::Border);
     line
 }
 
@@ -1751,6 +1751,21 @@ mod tests {
 
     fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         capture_at_scale(size, 1.0, f)
+    }
+
+    #[test]
+    fn uc1_toolbar_dividers_show_like_gtk_separators_on_light_and_dark_panels() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let ground = theme.palette.panel_opaque.0;
+            let line = |paint: &dyn Fn(&mut PaintCtx<'_, (), u8>)| capture([60., 60.], |ctx| paint(ctx)).1.iter()
+                .find_map(|c| match c { DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None }).expect("a line");
+            let contrast = |line: [f32; 4]| (0..3).map(|i| (line[i] - ground[i]).abs() * line[3]).fold(0., f32::max);
+            let separator = line(&|ctx| paint_separator(ctx, &theme, Rect::new(0., 0., 1., 20.), CapySeparator::Border));
+            for vertical_bar in [false, true] {
+                let divider = line(&|ctx| { paint_toolbar_divider(ctx, &theme, Rect::new(0., 0., 36., 36.), vertical_bar); });
+                assert!(contrast(divider) >= contrast(separator) - 1e-4, "{divider:?} on {ground:?} is fainter than GTK's separator {separator:?}");
+            }
+        }
     }
 
     #[test]

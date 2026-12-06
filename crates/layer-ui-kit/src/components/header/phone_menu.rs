@@ -195,7 +195,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                 drawer_source: None, group_marker_content: None,
             });
         }
-        paint_separator(out, theme, origin(geometry.separator), CapySeparator::Divider);
+        paint_separator(out, theme, origin(geometry.separator), CapySeparator::Border);
         let Some(current) = page(content.view, content.route) else { return };
         let (mut menu, mut parts) = place_page(content.view, current, [list.x, list.y + style.pad_y], Some(list.width), &style);
         let switcher_row = parts.iter().position(|part| *part == PhoneMenuPart::Switcher).map(|index| { parts.remove(index); menu.rows.remove(index) });

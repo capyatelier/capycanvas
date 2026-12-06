@@ -793,7 +793,6 @@ pub enum CapyTabBar {
 pub enum CapySeparator {
     #[default]
     Border,
-    Divider,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1524,13 +1523,8 @@ impl ScrollbarCatalog for CapyTheme {
 impl SeparatorCatalog for CapyTheme {
     type Class = CapySeparator;
 
-    fn separator_style(&self, class: Self::Class, _: SurfaceTone) -> SeparatorStyle {
-        let color = if class == CapySeparator::Border {
-            self.palette.border
-        } else {
-            self.palette.divider
-        };
-        SeparatorStyle { color, thickness: self.metrics.spacing.separator, radius: 0.0 }
+    fn separator_style(&self, _: Self::Class, _: SurfaceTone) -> SeparatorStyle {
+        SeparatorStyle { color: self.palette.border, thickness: self.metrics.spacing.separator, radius: 0.0 }
     }
 }
 
