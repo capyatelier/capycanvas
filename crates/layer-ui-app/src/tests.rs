@@ -11728,6 +11728,9 @@ fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_conf
     let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
     publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
     assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Size);
+    let tree = host.build_accessibility_tree();
+    let named = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).and_then(|(_, node)| node.label());
+    assert_eq!(named, Some(&*session.export_dialog().unwrap().view.copy.title), "a subpage keeps the dialog's name");
 
     let at = node_center(&mut host, dialog_node(D::ExportFit, T::Option(1)));
     let fit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);

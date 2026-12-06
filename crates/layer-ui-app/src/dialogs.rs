@@ -660,8 +660,14 @@ impl<'a> OpenDialog<'a> {
             })),
             _ => (header.start.map(button), header.end.map(button)),
         };
+        let name: &str = match self {
+            Self::Preferences(view) => &view.title,
+            Self::Export(export) => &export.view.copy.title,
+            Self::NewDrawing(view) => &view.copy.title,
+            _ => title,
+        };
         Some(PageDialog {
-            title, intent, natural, presentation, start, end, side, form, style,
+            name, title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
