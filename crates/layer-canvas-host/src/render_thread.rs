@@ -2884,6 +2884,7 @@ impl Worker {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     if let Some(preparation) = &self.preparation { preparation.queued.store(false, Ordering::Release); }
                     self.check_backing_publications();
+                    self.present_navigator()?;
                     if thumbnail_waiting {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
