@@ -718,14 +718,14 @@ mod overlay_surface_tests {
         });
         parent.full_redraw = false;
         parent.dirty_rects.clear();
-        stack.sync_mounted_surface(&mut components, &mut parent);
+        stack.sync_mounted_surface(&mut components, &mut parent, crate::MotionTokens::DEFAULT.popup(), 0);
         let spec = stack.surface_spec(crate::PopupSlot::Menu, 1.25, || panic!("mounted paint owns its theme")).unwrap();
         assert_eq!(spec.placed_origin, Some([73., 6.]));
         assert_eq!(spec.logical_size, [7, 15]);
         assert_eq!(parent.dirty_rects, [rect]);
         parent.hit_regions.1 = None;
         parent.dirty_rects.clear();
-        stack.sync_mounted_surface(&mut components, &mut parent);
+        stack.sync_mounted_surface(&mut components, &mut parent, crate::MotionTokens::DEFAULT.popup(), 0);
         assert_eq!(parent.dirty_rects, [rect]);
         assert!(stack.mounted_surface_generation().is_none());
     }

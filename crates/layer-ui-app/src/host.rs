@@ -142,7 +142,7 @@ impl HostState {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
-        self.has_layout_motion() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
+        self.has_layout_motion() || self.popups.is_animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
             || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
 
@@ -548,7 +548,7 @@ impl WorkspaceHost {
     }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.state.reduced_motion_override = Some(reduced);
-        self.state.motion.set_reduced_motion(reduced);
+        self.state.shell.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
     }
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
@@ -1226,7 +1226,8 @@ impl WorkspaceHost {
     }
     pub fn build_native_scene(&mut self, viewport: [f32; 2], scale: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
         let mut built = self.build_scene(viewport, scale, dark, now_ns);
-        self.state.popups.sync_mounted_surface(&mut self.components, &mut built.scene);
+        let motion = self.state.frame_theme(dark).metrics.motion.popup();
+        self.state.popups.sync_mounted_surface(&mut self.components, &mut built.scene, motion, now_ns);
         built
     }
     pub fn dismiss_native_menu(&mut self, surface_id: u64) -> UiEventOutcome {

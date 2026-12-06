@@ -360,7 +360,7 @@ pub(crate) fn update_snapshot(
     if !had_snapshot { state.pending_full_redraw = true; }
     state.platform = next.settings.platform;
     let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
-    state.motion.set_reduced_motion(reduced_motion);
+    state.shell.set_reduced_motion(reduced_motion);
     components.set_reduced_motion(reduced_motion);
     let snap_changed = state.snapshot.as_ref().is_none_or(|prev| !Arc::ptr_eq(prev, &next));
 
@@ -448,6 +448,7 @@ pub(crate) fn build_scene_inner(
     let reduced = state.motion.reduced_motion();
     if reduced { state.zen_fade.clear(); }
     state.zen_fade.step(now_ns);
+    state.popups.step_motion(now_ns);
     let zen_opacity = state.zen_fade.sample(&(), zen_target, now_ns);
     state.zen_opacity = zen_opacity;
     let zen_hidden = zen_opacity == 0.0;

@@ -190,6 +190,11 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
     }
 
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.motion.set_reduced_motion(reduced);
+        self.popups.set_reduced_motion(reduced);
+    }
+
     pub fn remember_hover(
         &mut self, pos: Option<[f32; 2]>, source: Option<PointerSource>, modifiers: KeyModifiers,
     ) -> Option<[f32; 2]> {

@@ -1,4 +1,5 @@
 pub mod dialog;
+mod entrance;
 pub mod group;
 pub mod menu;
 pub mod popover;
