@@ -82,7 +82,7 @@ impl DialogFrame {
         let y = match self.align {
             DialogAlign::Center => self.area.y + ((self.area.height - height) * 0.5).max(0.0),
             DialogAlign::Top | DialogAlign::Fill => self.area.y,
-            DialogAlign::Bottom => (self.area.max_y() - height - self.inset).max(self.area.y),
+            DialogAlign::Bottom => (self.area.max_y() - height).max(self.area.y),
         }
         .round();
         let mut top = y + self.inset;
@@ -707,6 +707,8 @@ mod tests {
         let squeezed = short.layout([24.0, 400.0, 34.0]);
         assert_eq!((squeezed.card.height, squeezed.body.height), (200.0, 94.0));
         assert_eq!(squeezed.body_overflow, 400.0 - squeezed.body.height);
+        let sheet = DialogFrame { align: DialogAlign::Bottom, ..frame }.layout([24.0, 100.0, 34.0]);
+        assert_eq!(sheet.card.max_y(), viewport[1], "a bottom sheet rests on the window's bottom edge");
 
         let mut search_field = TextField::new(TextFieldKind::Search);
         search_field.open("zoom", 13.0, 1.0);
