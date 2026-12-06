@@ -1120,9 +1120,8 @@ impl ButtonCatalog for CapyTheme {
             }
         }
         if dis {
-            s.text_color = c.secondary_text.with_alpha(0.4);
-            s.icon_color = c.secondary_text.with_alpha(0.4);
-            s.fill = s.fill.with_alpha(s.fill.0[3] * 0.5);
+            let fade = |color: Color| color.with_alpha(color.0[3] * m.form.disabled_opacity);
+            (s.text_color, s.icon_color, s.fill) = (fade(s.text_color), fade(s.icon_color), fade(s.fill));
         } else if matches!(class, CapyButton::Accent | CapyButton::Suggested | CapyButton::ResponseSuggested) {
             if pre {
                 s.fill = alpha_over(s.fill, c.accent_fg, 0.16);
@@ -1319,8 +1318,8 @@ impl MenuButtonCatalog for CapyTheme {
         s.metrics.pad_x = m.spacing.md;
         s.metrics.icon_pad_x = m.spacing.md;
         if dis {
-            s.text_color = c.secondary_text.with_alpha(0.4);
-            s.chevron_color = c.secondary_text.with_alpha(0.4);
+            let fade = |color: Color| color.with_alpha(color.0[3] * m.form.disabled_opacity);
+            (s.text_color, s.chevron_color) = (fade(s.text_color), fade(s.chevron_color));
         }
         match class {
             CapyMenuButton::Standard | CapyMenuButton::AlertChoice | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {

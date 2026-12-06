@@ -396,6 +396,16 @@ mod tests {
     }
 
     #[test]
+    fn disabled_buttons_fade_as_a_whole_like_gtk() {
+        let theme = CapyTheme::light_default();
+        for class in [CapyButton::ResponseSuggested, CapyButton::Response, CapyButton::Raised, CapyButton::Standard] {
+            let [on, off] = [Interaction::NONE, Interaction::DISABLED].map(|state| theme.button_style(class, SurfaceTone::Opaque, state));
+            let half = |color: ctk_scene::Color| color.with_alpha(color.0[3] * 0.5);
+            assert_eq!((off.text_color, off.icon_color, off.fill), (half(on.text_color), half(on.icon_color), half(on.fill)), "{class:?}");
+        }
+    }
+
+    #[test]
     fn canvas_panel_sheets_are_alerts_without_a_scrim() {
         let theme = CapyTheme::light_default();
         let [alert, sheet] = [CapyDialog::Alert, CapyDialog::Sheet].map(|class| theme.dialog_style(class, SurfaceTone::Opaque, Interaction::NONE));
