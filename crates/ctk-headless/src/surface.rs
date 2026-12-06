@@ -352,7 +352,14 @@ impl HeadlessPresentationDriver {
     }
 
     pub(crate) fn tick_vblank(&self) -> PresentationCompletion {
-        let presented_ns = self.inner.clock.advance_frame();
+        self.vblank_at(self.inner.clock.advance_frame())
+    }
+
+    pub(crate) fn tick_vblank_at(&self, target_ns: u64) -> PresentationCompletion {
+        self.vblank_at(self.inner.clock.advance_to(target_ns))
+    }
+
+    fn vblank_at(&self, presented_ns: u64) -> PresentationCompletion {
         self.inner.vblank_epoch.fetch_add(1, Ordering::AcqRel);
         let main_feedback_seqs = self
             .inner

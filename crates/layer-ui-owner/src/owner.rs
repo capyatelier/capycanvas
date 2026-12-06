@@ -2094,13 +2094,7 @@ impl OwnerRuntime {
         }
     }
 
-    fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
-        if !self.configured_geometry {
-            return Ok(());
-        }
-        let extent = self.physical_extent();
-        self.prepare_startup()?;
-        let geom = self.geometry();
+    fn apply_canvas_chrome(&mut self) {
         let request = self.chrome.for_canvas();
         let pixels = request.pixels.as_ref();
         let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
@@ -2169,6 +2163,28 @@ impl OwnerRuntime {
         if renderer.overviews != overviews { renderer.overviews = overviews; }
         renderer.backdrop_full_cache = backdrop_full_cache;
         renderer.chrome = request.revision;
+    }
+
+    fn offered_geometry_drawn(&mut self) -> bool {
+        let offered = self.shared.canvas_geometry.requested().geometry;
+        self.session.renderer_mut().geometry.is_some_and(|geometry| geometry.epoch == offered)
+    }
+
+    fn pair_offered_chrome(&mut self) {
+        self.apply_canvas_chrome();
+        let renderer = self.session.renderer_mut();
+        if renderer.present_chrome().is_ok() { renderer.wake_canvas_pair(); }
+    }
+
+    fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
+        if !self.configured_geometry {
+            return Ok(());
+        }
+        let extent = self.physical_extent();
+        self.prepare_startup()?;
+        let geom = self.geometry();
+        self.apply_canvas_chrome();
+        let renderer = self.session.renderer_mut();
         self.waiting_for_worker = !renderer.ready()?;
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
@@ -3056,17 +3072,17 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::CanvasFrameOffered { owner } => {
-                let renderer = self.rt.session.renderer_mut();
-                if renderer.chrome_status().owner() == owner {
-                    renderer.wake_canvas_pair();
-                    self.rt.needs_present = true;
-                    *immediate_expedite = true;
+                if self.rt.session.renderer_mut().chrome_status().owner() == owner {
+                    if self.rt.offered_geometry_drawn() {
+                        self.rt.pair_offered_chrome();
+                    } else {
+                        self.rt.session.renderer_mut().wake_canvas_pair();
+                        self.rt.needs_present = true;
+                        *immediate_expedite = true;
+                    }
                 }
             }
-            OwnerMsg::ChromeChanged => {
-                self.rt.needs_present = true;
-                *immediate_expedite = true;
-            }
+            OwnerMsg::ChromeChanged => self.rt.needs_present = true,
             OwnerMsg::Dispatch(action, reply) => {
                 self.rt.flush_batch_snapshot();
                 let now_ns = self.rt.now_ns();

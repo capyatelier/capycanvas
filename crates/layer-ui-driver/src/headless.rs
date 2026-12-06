@@ -598,6 +598,10 @@ impl HeadlessApp {
         self.controller.tick_vblank()
     }
 
+    pub fn tick_vblank_at(&self, target_ns: u64) -> u64 {
+        self.controller.shell.tick_vblank_at(target_ns)
+    }
+
     pub fn inject(&self, event: HeadlessEvent) -> u64 {
         self.controller.inject(event)
     }

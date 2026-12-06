@@ -297,6 +297,11 @@ impl CanvasGeometryGate {
         self.state.load().candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome)
     }
 
+    pub fn canvas_chromes(&self) -> [Option<u64>; 2] {
+        let state = self.state.load();
+        [state.candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome), state.ready.filter(|_| state.active).map(|epoch| epoch.chrome)]
+    }
+
     pub fn requested(&self) -> CanvasEpoch { self.state.load().requested }
 
     pub fn register_owner(&self, owner: u64) {

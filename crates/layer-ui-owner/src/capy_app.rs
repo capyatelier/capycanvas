@@ -210,7 +210,7 @@ pub(crate) struct ChromeRequest {
 #[derive(Default)]
 struct ChromeRequests {
     latest: Arc<ChromeRequest>,
-    offered: Option<Arc<ChromeRequest>>,
+    pairable: Vec<Arc<ChromeRequest>>,
 }
 
 #[derive(Default)]
@@ -224,10 +224,10 @@ impl CapyChrome {
 
     pub(crate) fn for_canvas(&self) -> Arc<ChromeRequest> {
         let requests = self.requests.load();
-        if let Some(offered) = &requests.offered && self.gate.get().and_then(|gate| gate.offered_chrome()) == Some(offered.revision) {
-            return offered.clone();
-        }
-        requests.latest.clone()
+        self.gate.get().and_then(|gate| gate.canvas_chromes().into_iter().flatten().next())
+            .and_then(|revision| requests.pairable.iter().find(|request| request.revision == revision))
+            .unwrap_or(&requests.latest)
+            .clone()
     }
 
     pub(crate) fn bind_gate(&self, gate: Arc<ctk_runtime::state::CanvasGeometryGate>) {
@@ -247,20 +247,17 @@ impl ChromePublisher {
         let latest = &requests.latest;
         if !force && latest.pixels.as_ref() == Some(&pixels) { return latest.revision; }
         let revision = latest.revision.wrapping_add(1).max(1);
-        let retained = self.chrome.gate.get().and_then(|gate| {
-            if !force && latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels)) {
-                gate.reposition_chrome(revision)
-            } else {
-                gate.request_chrome(revision);
-                None
-            }
-        });
-        let offered = retained.and_then(|id| {
-            if latest.revision == id { Some(latest.clone()) } else { requests.offered.as_ref().filter(|r| r.revision == id).cloned() }
-        });
+        let reposition = !force && latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels));
+        let paired = self.chrome.gate.get().map_or([None; 2], |gate| gate.canvas_chromes());
+        let pairable = [latest].into_iter()
+            .chain(requests.pairable.iter().filter(|request| paired.contains(&Some(request.revision))))
+            .cloned().collect();
         self.chrome.requests.store(Arc::new(ChromeRequests {
-            latest: Arc::new(ChromeRequest { revision, pixels: Some(pixels) }), offered,
+            latest: Arc::new(ChromeRequest { revision, pixels: Some(pixels) }), pairable,
         }));
+        let retained = self.chrome.gate.get().and_then(|gate| {
+            if reposition { gate.reposition_chrome(revision) } else { gate.request_chrome(revision); None }
+        });
         if retained.is_none() { self.owner.send(OwnerMsg::ChromeChanged); }
         revision
     }

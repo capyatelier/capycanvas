@@ -423,7 +423,14 @@ impl HeadlessShellController {
     }
 
     pub fn tick_vblank(&self) -> u64 {
-        let completion = self.driver.tick_vblank();
+        self.complete_vblank(self.driver.tick_vblank())
+    }
+
+    pub fn tick_vblank_at(&self, target_ns: u64) -> u64 {
+        self.complete_vblank(self.driver.tick_vblank_at(target_ns))
+    }
+
+    fn complete_vblank(&self, completion: PresentationCompletion) -> u64 {
         let presented_ns = completion.presented_ns;
         apply_completion(&self.telemetry, &self.comp_tx, completion);
         self.wake_wakers();

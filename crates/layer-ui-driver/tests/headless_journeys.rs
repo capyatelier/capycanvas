@@ -2405,3 +2405,89 @@ fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
     assert!(replaced[0].1 > samples[0] && (replaced[0].1 - samples[1]).abs() < 1e-6,
         "the update gives the first sample the pressure direct input would: {replaced:?} {samples:?}");
 }
+
+fn settle(headless: &HeadlessApp, shown: &mut Vec<u64>) -> layer_ui_owner::owner_state::OwnerQuery {
+    let app = headless.app();
+    let gate = &app.shared.canvas_geometry;
+    let sample = || {
+        let query = app.query_owner().expect("owner query");
+        let key = (query.frames_rendered, query.camera_revision, query.frames_idle, gate.requested(), gate.offered_chrome(),
+            gate.can_parent_commit(), headless.canvas().presents(), headless.presentation().main_presents(), app.ui_presents());
+        (key, query)
+    };
+    app.query_owner().expect("owner query");
+    app.sync_ui();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut last, mut query) = sample();
+    let mut stable = 0;
+    while stable < 3 {
+        assert!(Instant::now() < deadline, "the app never settled");
+        std::thread::sleep(Duration::from_millis(5));
+        let (next, next_query) = sample();
+        stable = if next == last { stable + 1 } else { 0 };
+        (last, query) = (next, next_query);
+    }
+    if gate.can_parent_commit() && shown.last() != Some(&gate.requested().chrome) {
+        shown.push(gate.requested().chrome);
+    }
+    query
+}
+
+#[test]
+fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_per_refresh() {
+    use ctk_headless::InputPhase;
+    let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(120.0)
+        .with_presentation_mode(PresentationMode::Manual);
+    let headless = HeadlessApp::launch(config).expect("launch");
+    let ready = headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    let period = headless.clock().period_ns();
+    let area = ready.work_area_logical;
+    let center = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let fingers = |phase, spread: f32| {
+        for (slot, side) in [(0, -1.0), (1, 1.0)] {
+            headless.inject(HeadlessEvent::Touch { slot, phase, position_logical: [center[0] + side * spread, center[1]] });
+        }
+        headless.sync_shell();
+    };
+    let mut shown = Vec::new();
+    let mut spread = 60.0_f32;
+    let mut vblank = headless.tick_vblank();
+    fingers(InputPhase::Down, spread);
+    let stats = settle(&headless, &mut shown).stats;
+    let mut owner_frames = Vec::new();
+    let mut presented = Vec::new();
+    for _ in 0..40 {
+        let frames = settle(&headless, &mut shown).frames_rendered;
+        let published = stats.lock().unwrap().camera_publications.len();
+        for _ in 0..2 {
+            spread *= 1.03;
+            fingers(InputPhase::Move, spread);
+            settle(&headless, &mut shown);
+            headless.advance_ns(period / 2);
+            settle(&headless, &mut shown);
+        }
+        owner_frames.push(settle(&headless, &mut shown).frames_rendered - frames);
+        vblank = headless.tick_vblank_at(vblank + period);
+        settle(&headless, &mut shown);
+        let stats = stats.lock().unwrap();
+        presented.push(stats.camera_publications[published..].iter().zip(&stats.camera_views[published..])
+            .map(|(&(id, chrome, _), &(_, [a, b, ..], _))| (id, chrome, a.hypot(b))).collect::<Vec<_>>());
+    }
+    fingers(InputPhase::Up, spread);
+    headless.close();
+    let chromes: Vec<u64> = presented.iter().flatten().map(|&(_, chrome, _)| chrome).collect();
+    assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]) && chromes.iter().all(|chrome| shown.contains(chrome)),
+        "canvas chrome {chromes:?} left the chrome the window showed {shown:?}");
+    assert!(shown.len() >= 10, "the view readout did not change the chrome during the pinch: {shown:?}");
+    assert!(owner_frames[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {owner_frames:?}");
+    let mut scales: Vec<f32> = Vec::new();
+    for (refresh, frames) in presented.iter().enumerate() {
+        let drawn: Vec<f32> = frames.iter().filter(|&&(id, ..)| id != 0).map(|&(.., scale)| scale).collect();
+        assert!(drawn.len() <= 1, "refresh {refresh}: more than one owner frame presented: {frames:?}");
+        assert!(frames.iter().filter(|&&(id, ..)| id == 0).all(|&(.., scale)| scales.last().is_none_or(|&last| last == scale)),
+            "refresh {refresh}: a chrome pair presented a camera no owner frame drew: {frames:?}");
+        scales.extend(drawn);
+    }
+    let steps: Vec<f32> = scales[2..].windows(2).map(|pair| pair[1] / pair[0]).collect();
+    assert!(steps.len() >= 30 && steps.iter().all(|step| (step - 1.03_f32.powi(2)).abs() < 1e-3), "zoom steps per refresh: {steps:?}");
+}
