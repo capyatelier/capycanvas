@@ -726,6 +726,13 @@ impl HostRequests {
         Ok(())
     }
 
+    fn open_link(&self, id: RequestId, url: &str) {
+        let owner = self.owner.clone();
+        self.platform.open_uri(url, Box::new(move |result| {
+            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Action(result.map_err(String::from)) }));
+        }));
+    }
+
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + MaybeSend + 'static) {
         let (cancelled, done) = self.completion(id);
         self.worker.request(cancelled, job, done);
@@ -847,6 +854,7 @@ impl HostRequests {
                     prompts.push(req.id);
                     continue;
                 }
+                HostRequestKind::OpenLink { link } => self.open_link(id, link.url()),
                 HostRequestKind::Paper { request } => {
                     let localization = session.localization().clone();
                     let unavailable = || localization.text(layer_ui::MessageId::DOCUMENTS_ERROR_CANVAS_UNAVAILABLE).to_string();

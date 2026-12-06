@@ -98,14 +98,19 @@ impl OwnerFixture {
     }
 
     pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>) -> Self {
-        Self::start(initial_logical, storage, languages, None)
+        Self::start(initial_logical, storage, Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages)), None)
     }
 
     pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
-        Self::start([1200, 800], Some(storage), Vec::new(), Some(platform))
+        Self::start([1200, 800], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(Vec::new())), Some(platform))
     }
 
-    fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>, platform: Option<layer_ui::Platform>) -> Self {
+    pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn ctk_runtime::services::PlatformServices>) -> Self {
+        Self::start(initial_logical, storage, platform, None)
+    }
+
+    fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn ctk_runtime::services::PlatformServices>,
+        platform: Option<layer_ui::Platform>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -125,7 +130,7 @@ impl OwnerFixture {
         let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
         let services = FixtureServices(storage, Arc::clone(&gate), platform);
-        let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
+        let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
@@ -212,6 +217,10 @@ impl OwnerFixture {
 
     pub(super) fn host_error(&self) -> Option<String> {
         self.body.app().rt.session.state().host_error.clone()
+    }
+
+    pub(super) fn pending_requests(&self) -> usize {
+        self.body.app().rt.session.state().requests.len()
     }
 
     pub(super) fn closing(&self) -> bool {

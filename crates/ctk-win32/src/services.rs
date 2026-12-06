@@ -103,5 +103,23 @@ impl PlatformServices for Win32Services {
         }
     }
 
+    fn open_uri(&self, uri: &str, done: Completion<()>) {
+        let (owner, uri) = (self.hwnd.load(Ordering::Acquire), uri.to_owned());
+        complete_on_worker(done, move || open_uri(owner, &uri).map_err(|error| ServiceError::Failed(error.to_string())));
+    }
+
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+}
+
+fn open_uri(window: usize, uri: &str) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::{E_FAIL, HWND};
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::{HSTRING, w};
+    const SHELL_EXECUTE_SUCCESS_ABOVE: isize = 32;
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+    let launched = unsafe { ShellExecuteW(Some(HWND(window as _)), w!("open"), &HSTRING::from(uri), None, None, SW_SHOWNORMAL) };
+    unsafe { CoUninitialize() };
+    if launched.0 as isize > SHELL_EXECUTE_SUCCESS_ABOVE { Ok(()) } else { Err(E_FAIL.into()) }
 }

@@ -5320,6 +5320,43 @@ mod tests {
     }
 
     #[test]
+    fn act2_help_links_open_through_the_platform_service() {
+        use ctk_runtime::services::*;
+        struct Browser { opened: Arc<Mutex<Vec<String>>>, unsupported: UnsupportedServices }
+        impl PlatformServices for Browser {
+            fn choose_files(&self, _: FileChooserRequest, _: Completion<FileChoice>) -> Pending { unreachable!() }
+            fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
+            fn read_clipboard(&self, _: ClipboardSource, _: DataKinds, _: Completion<Option<DataPayload>>) -> Pending { unreachable!() }
+            fn write_clipboard(&self, _: ClipboardSource, _: DataPayload, _: Completion<()>) { unreachable!() }
+            fn open_uri(&self, uri: &str, done: Completion<()>) {
+                self.opened.lock().unwrap().push(uri.to_owned());
+                complete_on_worker(done, || Ok(()));
+            }
+            fn system_settings(&self) -> &SystemSettingsSource { self.unsupported.system_settings() }
+        }
+        let opened = Arc::new(Mutex::default());
+        let platform = Browser { opened: opened.clone(), unsupported: UnsupportedServices::default() };
+        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, Arc::new(platform));
+        owner.turn();
+        for command in [layer_ui::CommandId::Website, layer_ui::CommandId::SourceCode] {
+            owner.dispatch(UiAction::Invoke { command });
+            owner.finish_host_requests(|_| {});
+        }
+        assert_eq!(*opened.lock().unwrap(), ["https://capycanvas.art/", "https://github.com/capyatelier/capycanvas"]);
+        assert_eq!((owner.pending_requests(), owner.host_error()), (0, None));
+    }
+
+    #[test]
+    fn act2_a_device_without_link_opening_reports_the_failure() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::Website });
+        owner.finish_host_requests(|_| {});
+        assert_eq!(owner.pending_requests(), 0);
+        assert!(owner.host_error().is_some());
+    }
+
+    #[test]
     fn closing_the_window_waits_for_the_last_settings_write() {
         use layer_ui::Theme;
         let (dir, roots, mut owner) = settings_fixture();

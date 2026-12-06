@@ -83,6 +83,11 @@ impl PlatformServices for WaylandServices {
         self.request(DataRequest::Write { source, payload, done });
     }
 
+    fn open_uri(&self, uri: &str, done: Completion<()>) {
+        let (parent, uri) = (self.portal_parent.get().cloned().unwrap_or_default(), uri.to_owned());
+        complete_on_worker(done, move || crate::open_uri::open(&parent, &uri).map_err(ServiceError::Failed));
+    }
+
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
 }
 

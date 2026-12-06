@@ -58,6 +58,7 @@ pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
     fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending;
     fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>);
+    fn open_uri(&self, _uri: &str, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn system_settings(&self) -> &SystemSettingsSource;
 }
 

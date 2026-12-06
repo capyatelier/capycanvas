@@ -3,8 +3,8 @@ use futures_lite::{StreamExt, future};
 use std::{collections::HashMap, os::unix::ffi::{OsStrExt, OsStringExt}, path::PathBuf};
 use zbus::{Connection, MatchRule, MessageStream, Proxy, message::Type, zvariant::{OwnedObjectPath, OwnedValue, Value}};
 
-const DESKTOP: &str = "org.freedesktop.portal.Desktop";
-const PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const DESKTOP: &str = "org.freedesktop.portal.Desktop";
+pub(crate) const PATH: &str = "/org/freedesktop/portal/desktop";
 
 pub(crate) fn choose(parent: &str, request: &FileChooserRequest) -> Result<FileChoice, String> {
     future::block_on(async {
