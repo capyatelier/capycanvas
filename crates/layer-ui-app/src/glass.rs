@@ -7,4 +7,5 @@ pub(crate) enum GlassSurfaceId {
     CollapsedColumn(u32),
     Drawer(DrawerId),
     Bubble(u32),
+    CanvasViewInfo,
 }

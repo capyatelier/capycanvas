@@ -81,15 +81,32 @@ pub enum GlassSurfaceState {
     Settling { handoff_chrome_rev: Option<u64> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct GlassOwnership<K> {
     states: HashMap<K, GlassSurfaceState>,
+    placed: std::sync::Mutex<HashMap<K, Rect>>,
+    last_placed: HashMap<K, Rect>,
+    moved: Vec<K>,
+    motion_held: bool,
     chrome_presented: u64,
     revision: crate::Epoch,
 }
 
+impl<K: Clone> Clone for GlassOwnership<K> {
+    fn clone(&self) -> Self {
+        Self {
+            states: self.states.clone(), placed: std::sync::Mutex::new(self.placed.lock().map(|p| p.clone()).unwrap_or_default()),
+            last_placed: self.last_placed.clone(), moved: self.moved.clone(), motion_held: self.motion_held,
+            chrome_presented: self.chrome_presented, revision: self.revision,
+        }
+    }
+}
+
 impl<K> Default for GlassOwnership<K> {
-    fn default() -> Self { Self { states: HashMap::new(), chrome_presented: 0, revision: crate::Epoch::ZERO } }
+    fn default() -> Self {
+        Self { states: HashMap::new(), placed: Default::default(), last_placed: HashMap::new(), moved: Vec::new(), motion_held: false,
+            chrome_presented: 0, revision: crate::Epoch::ZERO }
+    }
 }
 
 impl<K: Copy + Eq + Hash> GlassOwnership<K> {
@@ -177,6 +194,31 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
 
     pub fn include_in_embedded_backdrops(&self, id: K) -> bool {
         matches!(self.state(id), GlassSurfaceState::Still | GlassSurfaceState::Settling { .. })
+    }
+
+    pub fn surface_state_at(&self, id: K, rect: Rect, moving: bool) -> (GlassMode, bool) {
+        if let Ok(mut placed) = self.placed.lock() { placed.insert(id, rect); }
+        self.surface_state(id, moving || (self.motion_held && self.last_placed.get(&id).is_some_and(|last| *last != rect)))
+    }
+
+    pub fn settle_placements(&mut self, motion_held: bool) -> bool {
+        let placed = self.placed.lock().map(|mut placed| std::mem::take(&mut *placed)).unwrap_or_default();
+        let moved: Vec<K> = placed.iter().filter(|(id, rect)| motion_held && self.last_placed.get(id).is_some_and(|last| last != *rect))
+            .map(|(id, _)| *id).collect();
+        self.motion_held = motion_held;
+        let mut changed = false;
+        for &id in &moved {
+            changed |= self.mark_moving(id);
+            if !self.moved.contains(&id) { self.moved.push(id); }
+        }
+        if !motion_held {
+            for id in std::mem::take(&mut self.moved).into_iter().filter(|id| !moved.contains(id)) {
+                changed |= self.mark_settled(id);
+            }
+            self.moved.extend(moved);
+        }
+        self.last_placed.extend(placed);
+        changed
     }
 
     pub fn surface_state(&self, id: K, moving: bool) -> (GlassMode, bool) {

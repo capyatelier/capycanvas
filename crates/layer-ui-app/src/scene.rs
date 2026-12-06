@@ -565,6 +565,8 @@ pub(crate) fn build_scene_inner(
     });
 
     DockTabSnapshot::retain_live(&mut tabs, &live_tab_groups);
+    let motion_held = components.has_capture() || state.workspace.has_active_interaction() || state.has_layout_motion();
+    state.shell.glass.settle_placements(motion_held);
     state.workspace.tabs.finish_frame();
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));

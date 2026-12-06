@@ -8,7 +8,7 @@ use ctk::{
     LocalHit, MountId, OptimisticDrag, PartTable, PointerEvent, PointerPhase,
     Update, hash_key,
 };
-use ctk_scene::{CursorIcon, EffectId, GlassMode, Radii, Rect, TransformId};
+use ctk_scene::{CursorIcon, EffectId, Radii, Rect, TransformId};
 use layer_ui::{
     Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
@@ -873,11 +873,9 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             &ComponentKey::Workspace, &hit, Some(a11y::CANVAS_VIEW_INFO_NODE_ID),
         );
         let effect = inputs.read(|ctx| ctx.frame().zen_effect);
-        let pill_glass = if zen_mode || inputs.read(|ctx| ctx.frame().zen_fading) {
-            GlassState::new(GlassMode::MovingOwnsBlur, false)
-        } else {
-            GlassState::new(GlassMode::StillContentBlur, true)
-        };
+        let (mode, backdrop) = inputs.read(move |ctx| ctx.state().glass.surface_state_at(GlassSurfaceId::CanvasViewInfo, pill_rect,
+            zen_mode || ctx.frame().zen_fading));
+        let pill_glass = GlassState::new(mode, backdrop);
         out.with_effect(effect, |out| {
             status_bubble_pill(out, &theme, pill_rect, &readout, st, pill_glass);
             if !zen_mode {
@@ -1542,6 +1540,39 @@ mod tests {
                 assert_eq!(body, color(&session.layout(vp)), "{phase:?} owner");
             }
         }
+    }
+
+    #[test]
+    fn resizing_a_column_keeps_the_canvas_still_regions_so_no_canvas_frame_is_needed() {
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let initial = snap(&mut session, None, 1);
+        let measurements = crate::measure_panel_batch(&initial, vp, 1., false, 1);
+        session.dispatch(UiAction::MeasurePanels { measurements }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap(&mut session, Some(&initial), 2), 0);
+        host.build_scene(vp, 1., Some(false), 0);
+        let layout = host.resolved_layout().unwrap();
+        let edge = layout.work_area.x + layout.work_area.width;
+        let divider = layout.dividers.iter().filter(|d| d.band)
+            .min_by(|a, b| (a.bounds.x - edge).abs().total_cmp(&(b.bounds.x - edge).abs())).unwrap().bounds;
+        let start = [divider.x + divider.width * 0.5, divider.y + divider.height * 0.5];
+        let mut still = Vec::new();
+        for (index, phase) in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Move, ContactPhase::Move, ContactPhase::Move].into_iter().enumerate() {
+            let time = (index as u64 + 1) * 10_000_000;
+            let update = host.pointer_event(phase, PointerButton::Primary, [start[0] - 30. * index as f32, start[1]], vp, time);
+            for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
+            host.update_snapshot(snap(&mut session, None, index as u64 + 3), time);
+            still.push((host.build_scene(vp, 1., Some(false), time + 1).still_backdrops, host.resolved_layout().unwrap().work_area.width));
+            if index > 0 {
+                let held = host.build_scene(vp, 1., Some(false), time + 5_000_000).still_backdrops;
+                assert_eq!(held, still.last().unwrap().0, "a frame between resize steps must not hand the moving glass back to the canvas");
+            }
+        }
+        assert!(still.windows(2).all(|pair| pair[1].1 < pair[0].1), "the column edge follows the contact");
+        assert!(still[1..].windows(2).all(|pair| pair[0].0 == pair[1].0), "glass moved by the resize must own its blur instead of re-blurring canvas regions");
     }
 
     #[test]
