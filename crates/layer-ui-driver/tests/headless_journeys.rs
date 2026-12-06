@@ -2079,3 +2079,52 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     assert!(!app.menu_popup_mapped());
     headless.close();
 }
+
+fn recorded_strokes(tag: &str, draw: impl FnOnce(&HeadlessApp, &dyn Fn(f64, f64) -> [f32; 2])) -> Vec<layer_engine::recording::Record> {
+    let file = unique_workspaces_dir(tag).join("strokes.capystrokes");
+    let config = HeadlessAppConfig::default().with_initial_size([1200, 900]);
+    config.file_chooser.answer(layer_ui_owner::FileChoice::Selected(vec![file.clone()]));
+    let headless = HeadlessApp::launch(config).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let settings = layer_ui::Settings { finger_drawing: layer_ui::FingerDrawing::On, ..Default::default() };
+    headless.app().dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    headless.app().owner.send(layer_ui_owner::OwnerMsg::StrokeRecording);
+    headless.wait_idle(timeout).unwrap();
+    draw(&headless, &|fx, fy| [(area[0] + area[2] * fx) as f32, (area[1] + area[3] * fy) as f32]);
+    headless.wait_idle(timeout).unwrap();
+    headless.app().owner.send(layer_ui_owner::OwnerMsg::StrokeRecording);
+    assert!(wait_until(timeout, || file.exists()), "the stroke recording is saved");
+    let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
+    headless.close();
+    let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    records
+}
+
+#[test]
+fn coalesced_finger_samples_paint_with_their_device_times() {
+    use ctk_headless::InputPhase;
+    use layer_engine::recording::Record;
+    let mut coalesced = [0; 3];
+    let records = recorded_strokes("finger-times", |headless, at| {
+        touch(headless, 0, InputPhase::Down, at(0.3, 0.5));
+        for step in 1..=3 {
+            touch(headless, 0, InputPhase::Move, at(0.3 + 0.03 * step as f64, 0.5));
+        }
+        let received = headless.clock().now_ns();
+        for (index, time_ns) in coalesced.iter_mut().enumerate() {
+            let by_ns = (2 - index as u64) * 4_000_000;
+            *time_ns = received - by_ns;
+            let position_logical = at(0.42 + 0.03 * index as f64, 0.5);
+            headless.inject(HeadlessEvent::Delayed { by_ns, event: Box::new(HeadlessEvent::Touch { slot: 0, phase: InputPhase::Move, position_logical }) });
+        }
+        headless.sync_shell();
+        touch(headless, 0, InputPhase::Up, at(0.5, 0.5));
+    });
+    let finger: Vec<_> = records.iter().filter_map(|record| match record {
+        Record::Raw { event, .. } if event.tool == layer_engine::ToolKind::Finger && event.phase == layer_engine::PenPhase::Move => Some(event.timestamp_ns),
+        _ => None,
+    }).collect();
+    assert!(finger.windows(3).any(|window| window == coalesced), "touches delivered together keep their device times: {finger:?}");
+}

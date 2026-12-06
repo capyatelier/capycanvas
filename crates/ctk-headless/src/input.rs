@@ -119,6 +119,10 @@ pub enum HeadlessEvent {
         tool: PenTool,
     },
     PenLeave,
+    Delayed {
+        by_ns: u64,
+        event: Box<HeadlessEvent>,
+    },
     Scroll {
         position_logical: [f32; 2],
         delta_logical: [f32; 2],

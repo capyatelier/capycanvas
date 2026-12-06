@@ -869,9 +869,9 @@ impl ShellBridge {
         }
     }
 
-    fn handle_event(&mut self, event: HeadlessEvent, now: u64) {
+    fn handle_event(&mut self, event: HeadlessEvent, time: InputTimestamp) {
         let scale = self.window.scale as f32;
-        let time = InputTimestamp::same(now);
+        let now = time.event_ns;
         match event {
             HeadlessEvent::PointerMove { position_logical } => {
                 self.route_input(RouterInput::PointerMove {
@@ -1071,6 +1071,9 @@ impl ShellBridge {
                     );
                 }
             }
+            HeadlessEvent::Delayed { by_ns, event } => {
+                self.handle_event(*event, InputTimestamp::new(now.saturating_sub(by_ns), time.receipt_ns));
+            }
             HeadlessEvent::PenLeave => {
                 let sink = self.content_sink.as_ref();
                 self.router.handle(RouterInput::ContactLeave { contact: self.pen_device.id, time_ns: now }, |action| {
@@ -1215,7 +1218,7 @@ fn run_headless_shell(
             Ok(ShellMessage::Event {
                 event,
                 timestamp_ns,
-            }) => bridge.handle_event(event, timestamp_ns),
+            }) => bridge.handle_event(event, InputTimestamp::same(timestamp_ns)),
             Ok(ShellMessage::Sync(reply)) => {
                 let _ = reply.send(());
             }

@@ -2591,7 +2591,7 @@ impl OwnerRuntime {
         if reply.cancel_paint
             && let Some(pos) = self.touch_points.remove(&id)
         {
-            self.emit_pointer_pen(ContactPhase::Cancel, pos, time.receipt_ns, ToolKind::Finger);
+            self.emit_pointer_pen(ContactPhase::Cancel, pos, time.event_ns, ToolKind::Finger);
         }
         if reply.paint {
             if matches!(phase, ContactPhase::Up | ContactPhase::Cancel) {
@@ -2599,7 +2599,7 @@ impl OwnerRuntime {
             } else {
                 self.touch_points.insert(id, position_physical);
             }
-            self.emit_pointer_pen(phase, position_physical, time.receipt_ns, ToolKind::Finger);
+            self.emit_pointer_pen(phase, position_physical, time.event_ns, ToolKind::Finger);
         } else if !reply.edge_hold {
             self.touch_points.remove(&id);
         }
