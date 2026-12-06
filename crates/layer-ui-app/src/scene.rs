@@ -76,6 +76,15 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
+    fn container_handle(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ContainerHandle> {
+        use workspace::WorkspacePart as W;
+        Some(match ctx.layout().parts.workspace(*hit)? {
+            W::GroupGrip { .. } | W::CollapsedColumnGrip { .. } => ctk::ContainerHandle::Grip,
+            W::TabStripDrag { .. } => ctk::ContainerHandle::Title,
+            W::PanelTab { .. } | W::CollapsedColumnIcon { .. } => ctk::ContainerHandle::Tab,
+            _ => return None,
+        })
+    }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
         use ctk::GestureOffers as G;
         use crate::panels::PanelPart as P;
@@ -281,9 +290,9 @@ impl CapyComponent {
                 let (layout, viewport) = (ctx.layout_arc(), ctx.layout().viewport);
                 BubblesController::handle_gesture_in(ctx.state_mut(), &layout, gesture, hit_target, viewport)
             }
-            (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
+            (Self::Canvas, I::Pointer(ev, _)) => handle_canvas_pointer(ctx, hit_target, ev),
             (Self::Launch, _) => Update::consumed(),
-            (Self::Popups, I::Pointer(ev, inter)) => handle_popups_pointer(ctx, down_hit, hit_target, ev, inter.contains(ctk::Interaction::HOVER)),
+            (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, hit_target, ev),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::Scroll(scroll)) => ctx.state_mut().dialogs.wheel(scroll.delta[1]).flat_map(|_| Update::consumed()),
@@ -326,7 +335,7 @@ impl CapyComponent {
                         if !update.consumed && let Some(hit) = hit_target
                             && ctx.parts().with_panel(hit, |_, part| part.is_button()) == Some(true)
                         {
-                            update.merge(ctk::button_pointer_update(ev.phase, over, || {
+                            update.merge(ctk::button_pointer_update(ev, || {
                                 ctx.click_panel_hit(hit, ev).unwrap_or_else(Update::ignored)
                             }));
                         }

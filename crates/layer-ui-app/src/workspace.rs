@@ -325,10 +325,10 @@ impl WorkspaceController {
             st.workspace.drag = Some(OptimisticDrag::start(kind, origin));
             intent
         };
-        let start_group_drag = |st: &mut HostState, group: u32, item: DockItem| {
+        let start_group_drag = |st: &mut HostState, group: u32, item: DockItem, container: ctk::ContainerDrag| {
             let tabs = layout.tabs.clone();
             let strip = tabs.strip(group);
-            let move_group = matches!(item, DockItem::Group { .. });
+            let move_group = container.handle() != ctk::ContainerHandle::Tab;
             let pending_tab = if matches!(item, DockItem::Panel { .. }) {
                 strip.map(|strip| (tabs.hits(), rect_to_bounds(strip.clip)))
             } else { None };
@@ -380,11 +380,13 @@ impl WorkspaceController {
                                 state.shell.next_action_seq()));
                         return ui(UiAction::DoubleClickPanelHandle { group, viewport: vp });
                     }
-                    let Some(intent) = start_group_drag(state, group, DockItem::Group { group }) else { return Update::ignored() };
+                    let Some(intent) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Group { group }, container))
+                        else { return Update::ignored() };
                     Update::intent(intent).with_capture()
                 }
                 Some(P::PanelTab { group, panel, .. }) => {
-                    let Some(drag) = start_group_drag(state, group, DockItem::Panel { panel }) else { return Update::ignored() };
+                    let Some(drag) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Panel { panel }, container))
+                        else { return Update::ignored() };
                     Update::intent(drag).with_capture()
                 }
                 Some(P::FloatingResize { group, edge }) => {
@@ -395,7 +397,7 @@ impl WorkspaceController {
                     let kind = D::FloatingResize { group, edge, start_bounds };
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
-                Some(part @ (P::CollapsedColumnGrip { column, .. } | P::CollapsedColumnBody { column, .. })) => {
+                Some(P::CollapsedColumnGrip { column, .. } | P::CollapsedColumnBody { column, .. }) => {
                     let column_placement = || layout.resolved.as_ref()
                         .and_then(|r| r.collapsed.iter().find(|c| c.id == column));
                     if state.workspace.last_click.record(CT::CollapsedColumn(column), ev.pos, ev.now_ns)
@@ -403,12 +405,12 @@ impl WorkspaceController {
                     {
                         return ui(col.expand_action());
                     }
-                    if matches!(part, P::CollapsedColumnBody { .. }) { return Update::consumed(); }
+                    let Some(container) = ev.container_drag() else { return Update::consumed() };
                     state.glass.mark_moving(GlassSurfaceId::CollapsedColumn(column));
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let Some(origin_bounds) = column_placement().map(|c| c.bounds) else { return Update::consumed() };
                     let kind = D::WorkspaceItem {
-                        item: DockItem::Column { column }, group_id: None, move_group: true,
+                        item: DockItem::Column { column }, group_id: None, move_group: container.handle() != ctk::ContainerHandle::Tab,
                         pending_tab: None, origin_bounds, started_seq: state.shell.next_action_seq(),
                     };
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
@@ -419,8 +421,8 @@ impl WorkspaceController {
                         .is_some_and(|drawer| drawer.columns.iter().flatten().any(|shown| *shown == panel) && drawer.tabs.as_ref().is_none_or(|t| t.active == panel))
                     { return Update::consumed(); }
                     if ev.gesture == Some(ctk::GestureIntent::Hold) {
-                        let Some(original) = presented_resolver() else { return Update::consumed() };
-                        let kind = D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), move_group: false,
+                        let (Some(original), Some(container)) = (presented_resolver(), ev.container_drag()) else { return Update::consumed() };
+                        let kind = D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), move_group: container.handle() != ctk::ContainerHandle::Tab,
                             pending_tab: None, origin_bounds: Bounds::default(), started_seq: state.shell.next_action_seq() };
                         return Update::intent(start_drag(state, kind, original, pos)).with_capture();
                     }
@@ -463,7 +465,7 @@ impl WorkspaceController {
                     state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
                 }
                 if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(pos, delta, vp, &snap.layout_input); }
-                if up && let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.kind.contact {
+                if ev.activation().is_some() && let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.kind.contact {
                     update.push_intent(AppIntent::from(UiAction::SelectPanelTab { group, panel }));
                 }
                 update.push_intent(drag.kind.action(phase, pos, vp, &layout.tabs).into());

@@ -19,14 +19,13 @@ const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 6] = [
 
 const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", "inside", "entered", "over", "dragging", "highlight", "highlighted"];
 
-const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 23] = [
+const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 22] = [
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
     ("ctk-runtime/src/linux.rs", 2, "not interaction state: the waker's armed deadline"),
     ("ctk-runtime/src/router.rs", 5, "INP-2 next: pointer_over_chrome, content_hover, pen_over_chrome and pinch_over_ui from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
     ("ctk-wayland/src/shell.rs", 1, "not interaction state: IME enter"),
     ("ctk/src/component.rs", 2, "INP-2 resolver output: hovered, and pressed scoped to the capture"),
-    ("ctk/src/dispatch.rs", 1, "P2-8: touch capture ends on Up or Cancel"),
     ("ctk/src/host.rs", 2, "INP-3 and P7-4: hovered_cursor and the second hover sample"),
     ("ctk/src/interaction.rs", 2, "INP-2 resolver snapshot type"),
     ("ctk/src/overlay/menu.rs", 1, "rule (b): menu highlight from the last input source"),

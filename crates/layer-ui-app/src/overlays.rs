@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::{
-    Components, DialogKey, Interaction, KeyPress, LocalHit, MenuKeyOutcome, MountId,
+    Components, DialogKey, KeyPress, LocalHit, MenuKeyOutcome, MountId,
     PointerEvent, PointerPhase, SearchKeyAction, Update, button_pointer_update, close_menu_popup,
     dialog_key, hash_key, open_menu_popup,
 };
@@ -83,7 +83,7 @@ fn canvas_bar_part(context: CanvasBarContext, target: CanvasBarTarget<'_>, enabl
 }
 
 pub(crate) fn handle_canvas_pointer(
-    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent, interaction: Interaction,
+    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
     let state = ctx.state();
     let down = ev.phase == PointerPhase::Down;
@@ -92,7 +92,7 @@ pub(crate) fn handle_canvas_pointer(
             | OverlayPart::CanvasBarMenu { enabled: false, .. } | OverlayPart::NoticeAction { enabled: false, .. }) {
             return Update::consumed();
         }
-        button_pointer_update(ev.phase, interaction.is_hovered(), || {
+        button_pointer_update(ev, || {
             canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent)
         })
     })).unwrap_or_else(|| if down { Update::ignored() } else { Update::ignored().with_release() })
@@ -166,7 +166,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 }
 
 pub(crate) fn handle_popups_pointer(
-    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent, over_pressed: bool,
+    ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, pressed_part: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
     let over_input = ev.phase == PointerPhase::Down
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
@@ -192,7 +192,7 @@ pub(crate) fn handle_popups_pointer(
     let Some(part) = pressed_part.filter(|_| !update.consumed) else { return update };
     let activation = || ctx.parts().with_overlay(part, |p| popup_part_update(ctx, p, part)).unwrap_or_else(Update::ignored);
     if ev.phase == PointerPhase::Down && !activation().consumed { return update; }
-    ctk::button_pointer_update(ev.phase, over_pressed, activation)
+    ctk::button_pointer_update(ev, activation)
 }
 
 fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent) -> Option<Update<FormEvent<DialogItem>>> {

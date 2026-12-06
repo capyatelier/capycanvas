@@ -69,6 +69,45 @@ pub struct PointerEvent {
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
+    activation: Option<Activation>,
+    container: Option<ContainerDrag>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivateOn { #[default] Release, Press }
+
+/// ```compile_fail,E0423
+/// let forged = ctk::Activation(());
+/// ```
+/// ```compile_fail,E0061
+/// let update: ctk::Update<()> = ctk::button_pointer_update(ctk::PointerPhase::Down, true, ctk::Update::ignored);
+/// ```
+/// ```
+/// let up = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, [4.0; 2], [10.0; 2], 0);
+/// let update = ctk::button_pointer_update(&up, || ctk::Update::intent(()));
+/// assert!(up.activation().is_none() && update.ops.is_empty());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activation(());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerHandle { Grip, Title, Tab }
+
+/// ```compile_fail,E0599
+/// let body = ctk::ContainerHandle::Body;
+/// ```
+/// ```compile_fail,E0423
+/// let forged = ctk::ContainerDrag(ctk::ContainerHandle::Grip);
+/// ```
+/// ```
+/// let down = ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, [4.0; 2], [10.0; 2], 0);
+/// assert!(down.container_drag().is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContainerDrag(ContainerHandle);
+
+impl ContainerDrag {
+    pub const fn handle(self) -> ContainerHandle { self.0 }
 }
 
 impl std::fmt::Debug for PointerEvent {
@@ -100,7 +139,7 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns,
+            now_ns, activation: None, container: None,
         }
     }
 
@@ -166,6 +205,19 @@ impl PointerEvent {
         self.press_grant.take()
     }
 
+    pub const fn activation(&self) -> Option<Activation> { self.activation }
+
+    pub const fn container_drag(&self) -> Option<ContainerDrag> { self.container }
+
+    pub(crate) fn delivered(&self, activated: bool, container: Option<ContainerHandle>) -> Self {
+        Self {
+            press_grant: Cell::new(self.press_grant.take()),
+            activation: activated.then_some(Activation(())),
+            container: container.map(ContainerDrag),
+            ..self.with_phase(self.phase)
+        }
+    }
+
     pub fn with_phase(&self, phase: PointerPhase) -> Self {
         Self {
             source: self.source,
@@ -175,6 +227,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
+            activation: None, container: None,
         }
     }
 }
@@ -358,26 +411,16 @@ impl<K> OptimisticDrag<K> {
 
 }
 
-pub fn click_button_pointer<I>(
-    phase: PointerPhase,
-    hovered: bool,
-    on_click: impl FnOnce() -> I,
-) -> Update<I> {
-    button_pointer_update(phase, hovered, || Update::intent(on_click()))
+pub fn click_button_pointer<I>(event: &PointerEvent, on_click: impl FnOnce() -> I) -> Update<I> {
+    button_pointer_update(event, || Update::intent(on_click()))
 }
 
-pub fn button_pointer_update<I>(
-    phase: PointerPhase, hovered: bool, on_click: impl FnOnce() -> Update<I>,
-) -> Update<I> {
-    match phase {
-        PointerPhase::Down => Update::consumed().with_capture(),
+pub fn button_pointer_update<I>(event: &PointerEvent, on_click: impl FnOnce() -> Update<I>) -> Update<I> {
+    let update = event.activation().map_or_else(Update::consumed, |_| Update { consumed: true, ..on_click() });
+    match event.phase {
+        PointerPhase::Down => update.with_capture(),
         PointerPhase::Move => Update::consumed(),
-        PointerPhase::Up if hovered => {
-            let mut update = on_click();
-            update.consumed = true;
-            update.with_release()
-        }
-        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => Update::consumed().with_release(),
+        PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => update.with_release(),
     }
 }
 

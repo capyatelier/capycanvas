@@ -119,6 +119,8 @@ pub trait Component: Sized {
         _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
     fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
+    fn activate_on(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> crate::ActivateOn { crate::ActivateOn::Release }
+    fn container_handle(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<crate::ContainerHandle> { None }
     fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
         contact_gestures::Policy::logical(1.)
     }
@@ -155,7 +157,7 @@ type ComponentCache<C> = SubtreeCache<CacheInputs<C>, <C as Component>::Target, 
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: Option<(K, T)>,
-    press_travel: Option<([f32; 2], bool)>,
+    press_travel: Option<([f32; 2], bool, crate::ActivateOn)>,
     owner_revs: HashMap<K, u64>,
 }
 
@@ -236,9 +238,13 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 
     fn stays_within_press_slop(&mut self, at: [f32; 2]) -> bool {
-        let Some((origin, strayed)) = self.press_travel.as_mut() else { return true };
+        let Some((origin, strayed, _)) = self.press_travel.as_mut() else { return true };
         *strayed |= (at[0] - origin[0]).hypot(at[1] - origin[1]) > crate::DEFAULT_DRAG_SLOP;
         !*strayed
+    }
+
+    fn activates_on_release(&self) -> bool {
+        self.press_travel.is_none_or(|(.., on)| on == crate::ActivateOn::Release)
     }
 
     fn take_pressed_routed(&mut self) -> Option<RoutedHit<T, K>> {
@@ -958,7 +964,10 @@ impl<C: Component> Components<C> {
                         let pair = hit_ref.map(|(r, _)| (r.owner.clone(), r.target.clone()));
                         interaction.sync_hover(is_touch, pair.clone());
                         interaction.set_pressed(pair);
-                        interaction.press_travel = Some((ev.pos, false));
+                        let declared = hit_ref.map(|(r, _)| (C::activate_on(ctx, &r.target), C::container_handle(ctx, &r.target)));
+                        let activate_on = declared.map_or_default(|(on, _)| on);
+                        interaction.press_travel = Some((ev.pos, false, activate_on));
+                        let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle));
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
                         let state = Interaction::PRESSED.with(Interaction::HOVER, !is_touch);
@@ -973,6 +982,7 @@ impl<C: Component> Components<C> {
                             is_touch, over.then(|| interaction.pressed.clone()).flatten(),
                         );
                         let is_up = ev.phase == PointerPhase::Up;
+                        let release_activates = interaction.activates_on_release();
                         let routed = if is_up {
                             interaction.take_pressed_routed()
                         } else {
@@ -981,6 +991,7 @@ impl<C: Component> Components<C> {
                             })
                         };
                         let hovered = if is_up { over && stayed } else { over && !is_touch };
+                        let ev = &ev.delivered(is_up && hovered && release_activates, None);
                         let state = Interaction::PRESSED.with(Interaction::HOVER, hovered);
                         entries[idx].handle(
                             ctx, routed.as_ref(), Rect::ZERO, ComponentInput::Pointer(ev, state),

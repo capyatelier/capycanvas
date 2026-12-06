@@ -2330,12 +2330,16 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         .paint(&mut ctx, &theme, |i| 20 + i);
     }
     assert_eq!(out.hits.iter().count(), 7);
-    let down = crate::click_button_pointer(PointerPhase::Down, true, || 7u32);
+    let event = |phase| PointerEvent::mouse(MouseButton::Primary, phase, [4.0, 4.0], [100.0, 100.0], 0);
+    let down = crate::click_button_pointer(&event(PointerPhase::Down).delivered(false, None), || 7u32);
     assert_eq!(down.capture, crate::dispatch::CaptureAction::Request);
-    let up_in = crate::click_button_pointer(PointerPhase::Up, true, || 7u32);
+    assert!(down.intents_vec().is_empty());
+    let up_in = crate::click_button_pointer(&event(PointerPhase::Up).delivered(true, None), || 7u32);
     assert_eq!(up_in.intents_vec(), vec![7]);
-    let up_out = crate::click_button_pointer(PointerPhase::Up, false, || 7u32);
+    let up_out = crate::click_button_pointer(&event(PointerPhase::Up), || 7u32);
     assert!(up_out.intents_vec().is_empty());
+    let pressed = crate::click_button_pointer(&event(PointerPhase::Down).delivered(true, None), || 7u32);
+    assert_eq!((pressed.intents_vec(), pressed.capture), (vec![7], crate::dispatch::CaptureAction::Request));
 
     let mut drag = Some(crate::OptimisticDrag::start(1u32, [10.0, 20.0]));
     assert_eq!(drag.as_mut().unwrap().move_to([25.0, 40.0]), [15.0, 20.0]);
@@ -3612,4 +3616,50 @@ fn l15_a_touch_primary_shell_hides_scrollbars_until_a_mouse_is_seen() {
     assert!(touch.scrollbars().is_some(), "a mouse brings scrollbars back");
     let unknown: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
     assert_eq!(unknown.mouse_input(), None, "a window without a declared primary input has observed none");
+}
+
+#[test]
+fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handles_start_container_drags() {
+    use crate::{ActivateOn, Component, ComponentInput, Components, ContainerHandle, WindowShell};
+
+    type Seen = std::rc::Rc<std::cell::RefCell<Vec<(u8, PointerPhase, bool, Option<ContainerHandle>)>>>;
+    struct Probe(Seen);
+    impl Component for Probe {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn activate_on(_: &(), target: &u8) -> ActivateOn { if *target == 3 { ActivateOn::Press } else { ActivateOn::Release } }
+        fn container_handle(_: &(), target: &u8) -> Option<ContainerHandle> { (*target == 2).then_some(ContainerHandle::Grip) }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            self.0.borrow_mut().push((hit.map_or(0, |h| h.target), event.phase, event.activation().is_some(), event.container_drag().map(|c| c.handle())));
+            crate::button_pointer_update(event, Update::consumed)
+        }
+    }
+
+    let mut hits = OwnedHits::new();
+    for (target, x) in [(1u8, 0.), (2, 100.), (3, 200.)] {
+        hits.push_shaped_cursor(Rect::new(x, 0., 100., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, target);
+    }
+    let press = |path: &[(PointerPhase, f32)]| {
+        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut components = Components::new();
+        let seen = Seen::default();
+        components.push(Probe(seen.clone()));
+        for (step, (phase, x)) in path.iter().enumerate() {
+            let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
+                PointerEvent::mouse(MouseButton::Primary, *phase, [*x, 50.], [400., 100.], step as u64 * 10_000_000), |_, _, _, _, _| false, |_, _| ());
+        }
+        seen.take()
+    };
+    use PointerPhase::{Down, Move, Up};
+    assert_eq!(press(&[(Down, 50.), (Up, 52.)]), vec![(1, Down, false, None), (1, Up, true, None)]);
+    assert_eq!(press(&[(Down, 50.), (Move, 90.), (Up, 52.)]), vec![(1, Down, false, None), (1, Move, false, None), (1, Up, false, None)]);
+    assert_eq!(press(&[(Down, 150.), (Up, 150.)]), vec![(2, Down, false, Some(ContainerHandle::Grip)), (2, Up, true, None)]);
+    assert_eq!(press(&[(Down, 250.), (Up, 250.)]), vec![(3, Down, true, None), (3, Up, false, None)]);
 }

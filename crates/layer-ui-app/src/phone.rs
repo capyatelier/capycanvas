@@ -162,7 +162,7 @@ impl PhoneComponent {
             PhonePart::WindowControl(button) => window(ctx, false, Some(button)),
             PhonePart::Bar(_) | PhonePart::Title => window(ctx, true, None),
             PhonePart::Slider(_) => Update::consumed(),
-            part => button_pointer_update(event.phase, interaction.is_hovered(), || activate(ctx, part, hit, hit_rect, event)),
+            part => button_pointer_update(event, || activate(ctx, part, hit, hit_rect, event)),
         }
     }
 

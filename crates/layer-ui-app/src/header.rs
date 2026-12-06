@@ -214,7 +214,7 @@ impl HeaderComponent {
             if matches!(p, P::MenuButton(_) | P::Overflow { .. } | P::WorkspaceCompact | P::WorkspaceOptions) {
                 return if down { control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent) } else { Update::consumed() };
             }
-            return button_pointer_update(event.phase, hovered, || {
+            return button_pointer_update(event, || {
                 let snap = ctx.state().snapshot.clone().filter(|snap| !snap.customization.header_editing);
                 let declared = match p {
                     P::Item { id, .. } => snap.as_deref().and_then(|snap| snap.header_items.iter().find(|item| item.id == *id)?.double_click.as_ref())
