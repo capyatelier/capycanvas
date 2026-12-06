@@ -1680,9 +1680,7 @@ impl OwnerRuntime {
 
     fn poll_layer_thumbnails(&mut self) {
         let active_stroke = self.session.engine().has_active_stroke();
-        for upload in self.tile_images.poll(&self.session) {
-            self.thumbnails.send_or_defer_upload(&self.comp_tx, upload, active_stroke);
-        }
+        self.tile_images.poll(&self.session);
         self.thumbnails
             .flush_deferred_uploads(&self.comp_tx, active_stroke);
         while let Some(cancelled) = self.session.renderer_mut().take_cancelled_thumbnail() {
@@ -2882,7 +2880,7 @@ impl OwnerRuntime {
             brush_pad: BrushPreviewUpload::new(PreviewSource::Pad),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
-            tile_images: Default::default(),
+            tile_images: crate::tile_images::TileImages::new(pixel_work.clone(), owner_tx.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone(),
                 init.services.storage_roots().ok().flatten().map(|roots| roots.color_profiles())),
             requests,
@@ -3247,6 +3245,10 @@ impl OwnerLoopState {
             OwnerMsg::SetBrushPad(token) => {
                 self.rt.brush_pad.set_token(token);
                 self.rt.brush_textures.set_preview_token(PreviewSource::Pad, token);
+            }
+            OwnerMsg::TileImageReady(upload) => {
+                let active = self.rt.session.engine().has_active_stroke();
+                self.rt.thumbnails.send_or_defer_upload(&self.rt.comp_tx, upload, active);
             }
             OwnerMsg::BrushPixelsReady(ready) => {
                 if let Some(msg) = self.rt.brush_textures.accept(ready) {
@@ -5348,6 +5350,40 @@ mod tests {
             }
         }
         assert!(readings.iter().all(|(display, camera)| display == camera), "held, first release, last release: {readings:?}");
+    }
+
+    #[test]
+    fn brush_settings_tiles_upload_tip_masks_and_texture_previews_once() {
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+        let view = session.state().brush_settings.clone().expect("Brush Settings is open");
+        let tip = view.tip_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.id.clone(), well.preview_size))).expect("the brush shows tips");
+        let texture = view.texture_well.as_ref().and_then(|well| well.tiles.first().map(|tile| (tile.preview_key.clone(), well.preview_size))).expect("the brush shows textures");
+        let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+        let mut images = crate::tile_images::TileImages::new(SerialWorker::new("capy-pixels").unwrap(), owner);
+        images.poll(&session);
+        let uploads: Vec<_> = (0..view.tip_well.as_ref().unwrap().tiles.len() + view.texture_well.as_ref().unwrap().tiles.len()).map(|_| {
+            let OwnerMsg::TileImageReady(upload) = inbox.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("a finished tile upload") };
+            upload
+        }).collect();
+        let upload = |key: u64| uploads.iter().find_map(|msg| match msg {
+            CompMsg::UploadTexture { key: texture, width, rgba, .. } if texture.id == key => Some((*width, rgba.clone())),
+            _ => None,
+        });
+        let (side, mask) = upload(layer_ui_app::TileImage::BrushTip.key(&tip.0)).expect("the tip mask is uploaded");
+        assert_eq!(side, tip.1);
+        assert!(mask.chunks(4).all(|px| px.iter().all(|v| *v == px[3])), "tip masks are premultiplied white for the ink tint");
+        let (side, gray) = upload(layer_ui_app::TileImage::BrushTexture.key(&texture.0)).expect("the texture preview is uploaded");
+        assert_eq!(side, texture.1);
+        assert!(gray.chunks(4).all(|px| px[3] == 255 && px[0] == px[1] && px[1] == px[2]));
+        images.poll(&session);
+        assert!(inbox.recv_timeout(Duration::from_millis(200)).is_err(), "each tile uploads once");
     }
 
     #[test]

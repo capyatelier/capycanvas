@@ -36,8 +36,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-pub fn tile_image_key(id: &str) -> TextureKey {
-    TextureKey { namespace: TextureNamespace::TileImage.id(), id: ctk::hash_key(id), sub_id: 0, revision: 0 }
+pub fn tile_image_key(id: u64) -> TextureKey {
+    TextureKey { namespace: TextureNamespace::TileImage.id(), id, sub_id: 0, revision: 0 }
 }
 
 pub fn tile_image_pool() -> TexturePoolSpec {

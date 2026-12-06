@@ -12390,7 +12390,7 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
     let first = view.picker.tiles.iter().find_map(|tile| tile.id.clone()).unwrap();
     assert!(session.shown_paper_ids().contains(&first), "the owner uploads previews for the shown tiles");
     let texture = crate::TextureNamespace::TileImage.texture_base() + 7;
-    assert!(host.set_tile_image(ctk::hash_key(first.as_ref()), texture));
+    assert!(host.set_tile_image(crate::TileImage::Paper.key(&first), texture));
     let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture)));
 
@@ -12563,4 +12563,32 @@ fn click_actions(host: &mut WorkspaceHost, node: accesskit::NodeId, t: u64) -> V
     let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t).into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], t + 1).into_ui_actions());
     actions
+}
+
+#[test]
+fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_the_ink_colour() {
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, BrushTipShape};
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Image } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    let view = snap.brush_settings.clone().unwrap();
+    let tip = view.tip_well.as_ref().unwrap().tiles[0].id.clone();
+    let texture = view.texture_well.as_ref().unwrap().tiles[0].preview_key.clone();
+    let (tip_texture, paper_texture) = (crate::TextureNamespace::TileImage.texture(3), crate::TextureNamespace::TileImage.texture(4));
+    assert!(host.set_tile_image(crate::TileImage::BrushTip.key(&tip), tip_texture));
+    assert!(host.set_tile_image(crate::TileImage::BrushTexture.key(&texture), paper_texture));
+    for (section, texture, mask) in [(BrushSettingsSection::Tip, tip_texture, true), (BrushSettingsSection::Texture, paper_texture, false)] {
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section } }).unwrap();
+        snap = snap_from(&mut session, Some(&snap), 2);
+        host.update_snapshot(snap.clone(), 2);
+        let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 2);
+        let tint = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::Image { texture_id, tint, .. } if *texture_id == texture => Some(*tint),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{section:?} tiles paint their image"));
+        assert_eq!(tint != [1.0; 4], mask, "{section:?}: tips are masks painted in the ink colour, textures are pictures");
+    }
 }

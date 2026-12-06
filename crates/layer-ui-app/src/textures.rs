@@ -11,6 +11,17 @@ pub enum TextureNamespace {
     StrokePad,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TileImage {
+    Paper,
+    BrushTip,
+    BrushTexture,
+}
+
+impl TileImage {
+    pub fn key(self, id: &str) -> u64 { ctk::hash_key((self, id)) }
+}
+
 impl TextureNamespace {
     const ALL: [Self; 9] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
         Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad];
@@ -27,6 +38,14 @@ impl TextureNamespace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_images_of_different_kinds_never_share_a_key() {
+        let kinds = [TileImage::Paper, TileImage::BrushTip, TileImage::BrushTexture];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            assert!(kinds[index + 1..].iter().all(|other| other.key("paper:cold-press") != kind.key("paper:cold-press")));
+        }
+    }
 
     #[test]
     fn namespaces_and_texture_ranges_are_distinct() {

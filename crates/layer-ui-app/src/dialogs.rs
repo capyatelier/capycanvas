@@ -112,7 +112,7 @@ fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::Frequen
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
 fn paper(action: PaperPickerAction) -> UiAction { UiAction::PaperPicker { action } }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, selected: false, enabled: true, marked: false } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
@@ -965,7 +965,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
 
 fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
     let tiles = view.picker.tiles.iter().enumerate().map(|(index, tile)| FormEntry {
-        image: tile.id.as_deref().and_then(|id| fields.image(ctk::hash_key(id))), selected: view.selected == Some(index), ..entry(&tile.label)
+        image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), selected: view.selected == Some(index), ..entry(&tile.label)
     }).collect();
     let actions = view.selected.and_then(|index| view.picker.tiles.get(index)).map_or(&[][..], |tile| &tile.actions);
     let mut blocks: Vec<_> = view.picker.import.as_ref().map(|import| row(DialogItem::PaperImport, "", FormControl::Action(&import.label))).into_iter().collect();
@@ -1197,7 +1197,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
         }
         Some(NewDrawingDrawerView::Paper { tiles, relief }) => (&copy.paper, Form { blocks: vec![
             FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| FormEntry {
-                selected: tile.selected, image: tile.id.as_deref().and_then(|id| fields.image(ctk::hash_key(id))), ..entry(&tile.label)
+                selected: tile.selected, image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), ..entry(&tile.label)
             }).collect() },
             FormBlock::Row(FormRow { id: D::Relief, label: &copy.relief, description: "", control: field(D::Relief, "", &copy.relief_unit, true), enabled: relief.enabled }),
         ] }),

@@ -706,7 +706,9 @@ impl WorkspaceHost {
             snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
         })
     }
-    pub fn set_tile_image(&mut self, key: u64, tex: u64) -> bool { self.state.dialogs.set_image(key, tex) }
+    pub fn set_tile_image(&mut self, key: u64, tex: u64) -> bool {
+        self.state.dialogs.set_image(key, tex) | self.state.brush_settings.form.set_image(key, tex)
+    }
 
     pub fn set_waveform_texture(&mut self, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         self.state.panels.set_waveform_texture(rev, tex, width, height)

@@ -47,7 +47,7 @@ fn item(item: BrushItem) -> DialogItem { DialogItem::Brush(item) }
 fn part(brush: BrushItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(brush), target } }
 
 fn entry(label: &str) -> FormEntry<'_> {
-    FormEntry { label, detail: "", icon: None, swatch: None, image: None, selected: false, enabled: true, marked: false }
+    FormEntry { label, detail: "", icon: None, swatch: None, image: None, mask: false, selected: false, enabled: true, marked: false }
 }
 
 fn menu(title: &str, items: impl IntoIterator<Item = (String, bool, bool, UiAction)>) -> Activation {
@@ -171,7 +171,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
             }));
             if tip.shape != layer_ui::BrushTipShape::Round {
                 blocks.push(FormBlock::Tiles { id: item(BrushItem::TipImages), size: TileSize::Small, entries: tip.tiles.iter().map(|tile| FormEntry {
-                    selected: tile.selected, ..entry(&tile.label)
+                    selected: tile.selected, image: host.form.image(crate::TileImage::BrushTip.key(&tile.id)), mask: true, ..entry(&tile.label)
                 }).collect() });
                 if let Some(import) = &tip.import {
                     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::TipImport), label: "", description: "", control: FormControl::Action(&import.label), enabled: true }));
@@ -181,7 +181,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
         }
         if group.section == BrushSettingsSection::Texture && shows(view, BrushSettingsSection::Texture) && let Some(texture) = &view.texture_well {
             blocks.push(FormBlock::Tiles { id: item(BrushItem::Textures), size: TileSize::Small, entries: texture.tiles.iter().map(|tile| FormEntry {
-                selected: tile.selected, ..entry(&tile.label)
+                selected: tile.selected, image: host.form.image(crate::TileImage::BrushTexture.key(&tile.preview_key)), ..entry(&tile.label)
             }).collect() });
             if let Some(import) = &texture.import {
                 blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::TextureImport), label: "", description: "", control: FormControl::Action(&import.label), enabled: true }));

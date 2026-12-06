@@ -104,6 +104,7 @@ pub struct FormEntry<'a> {
     pub icon: Option<&'static str>,
     pub swatch: Option<FormSwatch>,
     pub image: Option<u64>,
+    pub mask: bool,
     pub selected: bool,
     pub enabled: bool,
     pub marked: bool,
@@ -1076,7 +1077,8 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     if let Some(texture) = entry.image {
         let side = stage.width.min(stage.height) - m.gap;
         let image = Rect::new(stage.x + (stage.width - side) * 0.5, stage.y + (stage.height - side) * 0.5, side, side);
-        ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+        let ink = if entry.mask { c.text } else { Color::WHITE };
+        ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
     } else if let Some(swatch) = entry.swatch {
         let sheet = match swatch.aspect {
             Some(aspect) => {

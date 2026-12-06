@@ -133,6 +133,7 @@ pub enum OwnerMsg {
     SetBrushPreview(Option<u64>),
     SetBrushPad(Option<u64>),
     BrushPixelsReady(BrushPixelsReady),
+    TileImageReady(ctk_runtime::state::CompMsg),
     SetFilterPreviewDemand(FilterPreviewDemand),
     DecodedFilterPreviews { revision: Option<u64>, rows: Vec<DecodedFilterPreview> },
     SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
