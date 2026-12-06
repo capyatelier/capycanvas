@@ -78,6 +78,7 @@ pub enum ExportDialogAction {
     Rendition { sdr: bool },
     Profile { result: Result<ExportProfile, ColorFeatureError> },
     PickProfile { index: usize },
+    UsePrintProfile,
     Preview { value: ExportDialogPreview },
     Navigate { page: ExportDialogPage },
     Back,
@@ -308,6 +309,13 @@ impl ExportDialogState {
             A::MetadataKeep { value }=>{self.fields.metadata.keep=value;preview=false;}
             A::RemoveLocation { enabled }=>{self.fields.metadata.remove_location=enabled;preview=false;}
             A::Rendition { sdr }=>{self.preview_sdr=sdr&&matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif);edited=false;preview=false;}
+            A::UsePrintProfile=>{
+                let (profile,name,intent)=self.print_profile().ok_or(ColorFeatureError::ProfileMissing)?;
+                let profile=ExportProfile {channels:layer_color::profile_channels(&profile)?,profile,name};
+                crate::profile_library::ProfilePurpose::Output.validate(&profile,self.context.source.composition().color.space)?;
+                self.fields.encoding.conversion.intent=intent;
+                return self.apply(A::Profile {result:Ok(profile)});
+            }
             A::PickProfile { index }=>{
                 let profile=self.profile(index).cloned().ok_or(ColorFeatureError::ProfileMissing)?;
                 return self.apply(A::Profile {result:Ok(profile)});
@@ -494,6 +502,21 @@ mod tests {
         },Vec::new()),ExportPresets::default()).unwrap()
     }
     fn view(state:&ExportDialogState)->ExportDialogView {state.view(&Localizer::shared(UiLanguage::English))}
+    #[test]
+    fn the_print_profile_row_uses_the_drawing_proof_profile_and_intent() {
+        let seed=state(Default::default());
+        let mut source=seed.context.source.clone();
+        let artwork=Arc::make_mut(&mut source.capture.artwork);
+        let output=artwork.default_output;
+        let mut proof=layer_core::color::ProofRecipe::new("Press".into(),ColorProfile::Builtin(RgbSpace::DisplayP3));
+        proof.conversion.intent=RenderingIntent::Perceptual;
+        artwork.outputs.get_mut(output).unwrap().proof=Some(proof);
+        let mut state=ExportDialogState::new(ExportDialogContext::new(source,seed.context.capabilities,Vec::new()),ExportPresets::default()).unwrap();
+        assert!(view(&state).show_print_profile);
+        state.apply(ExportDialogAction::UsePrintProfile).unwrap();
+        let recipe=state.recipe().unwrap();
+        assert_eq!((recipe.profile.profile,recipe.encoding.conversion.intent),(ColorProfile::Builtin(RgbSpace::DisplayP3),RenderingIntent::Perceptual));
+    }
     #[test]
     fn picked_profiles_and_named_preset_saves_reach_the_host_once() {
         let mut state=state(Default::default());
