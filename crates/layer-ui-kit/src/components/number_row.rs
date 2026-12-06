@@ -497,8 +497,9 @@ impl NumberRow<'_> {
             NumberRowMode::Scale { thumb_transform, .. } => {
                 if let Some(track) = layout.track_rect {
                     let radii = Radii::uniform(track.height * 0.5);
-                    let focus = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).focus_ring;
-                    ctx.declare(track).radii(radii).fill(c.text_input_fill).focus_ring(focus).finish();
+                    let focus = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).focus_ring
+                        .map(|ring| FocusRing { offset: -m.border.standard, ..ring });
+                    ctx.declare(track).radii(radii).fill(c.text_input_fill).finish();
                     let knob = m.icon.md + 2.0 * m.border.standard;
                     let shade = Color::rgba(0.0, 0.0, 6.0 / 255.0, 1.0);
                     ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb_transform, |ctx| {
@@ -510,7 +511,7 @@ impl NumberRow<'_> {
                             .shape(ctk_scene::ShapeKind::Circle).radius(knob * 0.5).fill(c.thumb)
                             .border(Border::new(shade.with_alpha(0.10), m.border.standard))
                             .shadow(ctk::Shadow { color: shade.with_alpha(0.20), offset: [0.0, 2.0], blur_radius: 4.0 })
-                            .finish();
+                            .focus_ring(focus).finish();
                     });
                 }
             }
@@ -729,6 +730,8 @@ mod tests {
         assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
         assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, shape: ctk_scene::ShapeKind::Circle, rect, .. } if *fill == c.thumb.0 && rect.width == 18.)));
         assert!(scale.iter().any(|cmd| matches!(cmd, DrawCmd::ShadowSdf { .. })));
+        let (_, focused) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::FOCUS_VISIBLE, scale: true }, |_, _, _| TransformId::ROOT));
+        assert!(focused.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { rect, width, offset, .. } if rect.width == 18. && *width == 2. && *offset == -1.)), "the focus ring hugs the knob like libadwaita's slider outline");
         let (_, panel) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::default(), scale: false }, |_, _, _| TransformId::ROOT));
         assert!(!panel.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
     }
