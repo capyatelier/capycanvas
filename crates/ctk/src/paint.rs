@@ -638,6 +638,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         Some(world)
     }
 
+    pub fn scrollbar_hit(&mut self, track: crate::widget::ScrollbarTrack, target: T) -> Option<Rect> {
+        let rect = self.hit_cursor(track.band(), CursorIcon::Default, target)?;
+        self.out.hits.mark_last_mouse_only();
+        Some(rect)
+    }
+
     pub fn hit_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) -> Option<Rect> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;

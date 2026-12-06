@@ -120,7 +120,7 @@ impl<C: Component> MountedContacts<C> {
     }
     fn path_at(ctx: &C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], event: &PointerEvent) -> OfferPath<C>
     where C::Target: Clone {
-        hits.hit_path(event.pos, scrolls).map(|(hit, rect)| ((hit.clone(), rect),
+        hits.hit_path_for(event.pos, scrolls, Some(event.source)).map(|(hit, rect)| ((hit.clone(), rect),
             GestureOffers::offered::<C>(ctx, &hit.target, event, rect).unwrap_or(GestureOffers::NONE))).collect()
     }
     fn add(&mut self, ev: PointerEvent, path: OfferPath<C>) {

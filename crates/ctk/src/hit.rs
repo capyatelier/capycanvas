@@ -104,6 +104,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
     pub(crate) scroll_viewport: bool,
+    pub(crate) mouse_only: bool,
     pub(crate) target: T,
 }
 
@@ -112,6 +113,7 @@ pub struct HitRegistry<T> {
     regions: HitRegionBuilder,
     cursors: Vec<crate::HoverCursors>,
     scroll_viewports: Vec<bool>,
+    mouse_only: Vec<bool>,
     targets: Vec<T>,
     parents: Vec<Option<usize>>,
     pub(crate) active_parent: Option<usize>,
@@ -123,6 +125,7 @@ impl<T> Default for HitRegistry<T> {
             regions: HitRegionBuilder::new(),
             cursors: Vec::new(),
             scroll_viewports: Vec::new(),
+            mouse_only: Vec::new(),
             targets: Vec::new(),
             parents: Vec::new(),
             active_parent: None,
@@ -139,6 +142,7 @@ impl<T> HitRegistry<T> {
         self.regions.clear();
         self.cursors.clear();
         self.scroll_viewports.clear();
+        self.mouse_only.clear();
         self.targets.clear();
         self.parents.clear();
         self.active_parent = None;
@@ -152,6 +156,10 @@ impl<T> HitRegistry<T> {
 
     pub(crate) fn len(&self) -> usize {
         self.targets.len()
+    }
+
+    pub(crate) fn mark_last_mouse_only(&mut self) {
+        if let Some(last) = self.mouse_only.last_mut() { *last = true; }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -247,6 +255,7 @@ impl<T> HitRegistry<T> {
         let id = self.regions.push_shaped(rect, shape, radii, opaque, scroll_id);
         self.cursors.push(cursor.into());
         self.scroll_viewports.push(scroll_viewport);
+        self.mouse_only.push(false);
         self.parents.push(self.active_parent);
         self.targets.push(target);
         id
@@ -256,14 +265,15 @@ impl<T> HitRegistry<T> {
         let regions = self.regions.drain();
         let cursors = std::mem::take(&mut self.cursors);
         let scroll_viewports = std::mem::take(&mut self.scroll_viewports);
+        let mouse_only = std::mem::take(&mut self.mouse_only);
         let targets = std::mem::take(&mut self.targets);
         let parents = std::mem::take(&mut self.parents);
         regions
             .into_iter()
             .zip(cursors)
-            .zip(scroll_viewports)
+            .zip(scroll_viewports.into_iter().zip(mouse_only))
             .zip(targets).zip(parents)
-            .map(|((((r, cursor), scroll_viewport), target), parent)| HitEntry {
+            .map(|((((r, cursor), (scroll_viewport, mouse_only)), target), parent)| HitEntry {
                 parent,
                 rect: r.rect,
                 shape: r.shape,
@@ -274,6 +284,7 @@ impl<T> HitRegistry<T> {
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
                 scroll_viewport,
+                mouse_only,
                 target,
             })
             .collect()
@@ -300,15 +311,18 @@ impl<T> HitRegistry<T> {
         &'a self,
         point: [f32; 2],
         scrolls: &[ScrollHitOffset],
+        source: Option<crate::PointerSource>,
         mut map: impl FnMut(NodeId, &'a T, Rect, crate::HoverCursors, f32) -> Option<R>,
     ) -> Option<R> {
+        let skips_mouse_only = source.is_some_and(|source| !matches!(source, crate::PointerSource::Mouse { .. }));
         self.regions
             .iter()
             .zip(self.cursors.iter())
-            .zip(self.scroll_viewports.iter())
+            .zip(self.scroll_viewports.iter().zip(&self.mouse_only))
             .zip(self.targets.iter())
             .rev()
-            .find_map(|(((r, &cursor), &is_vp), t)| {
+            .find_map(|(((r, &cursor), (&is_vp, &mouse_only)), t)| {
+                if mouse_only && skips_mouse_only { return None; }
                 let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, off.delta_y))
                     .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, 0.0))));
                 let (rect, delta_y) = match offset.flatten() {
@@ -503,13 +517,19 @@ impl<T, O> OwnedHits<T, O> {
             );
             let index = self.inner.len() - 1;
             self.inner.parents[index] = entry.parent.map(&parent_index);
+            self.inner.mouse_only[index] = entry.mouse_only;
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
             if let Some(part) = entry.window_part { self.inner.regions.set_window_part(id, part); }
         }
     }
 
     pub fn hit_path<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset]) -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
-        let mut next = self.inner.hit_test_scrolled_with(point, scrolls, |id, _, rect, _, _| Some((self.inner.regions.index_of(id)?, rect)));
+        self.hit_path_for(point, scrolls, None)
+    }
+
+    pub fn hit_path_for<'a>(&'a self, point: [f32; 2], scrolls: &'a [ScrollHitOffset], source: Option<crate::PointerSource>)
+        -> impl Iterator<Item = (&'a RoutedHit<T, O>, Rect)> + 'a {
+        let mut next = self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, rect, _, _| Some((self.inner.regions.index_of(id)?, rect)));
         std::iter::from_fn(move || {
             let (index, rect) = next.take()?;
             if let Some(parent_index) = self.inner.parents[index] {
@@ -578,7 +598,7 @@ impl<T, O> OwnedHits<T, O> {
         scrolls: &[ScrollHitOffset],
         mut map: impl FnMut(NodeId, &'a O, &'a T, Rect, f32) -> Option<R>,
     ) -> Option<R> {
-        self.inner.hit_test_scrolled_with(point, scrolls, |node, r, rect, _, dy| {
+        self.inner.hit_test_scrolled_with(point, scrolls, None, |node, r, rect, _, dy| {
             map(node, &r.owner, &r.target, rect, dy)
         })
     }
@@ -597,7 +617,7 @@ impl<T, O> OwnedHits<T, O> {
     }
 
     pub(crate) fn hit_and_cursor(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> Option<(&RoutedHit<T, O>, Rect, CursorIcon)> {
-        self.inner.hit_test_scrolled_with(point, scrolls, |_, hit, rect, cursor, _| Some((hit, rect, cursor.for_source(source))))
+        self.inner.hit_test_scrolled_with(point, scrolls, source, |_, hit, rect, cursor, _| Some((hit, rect, cursor.for_source(source))))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {

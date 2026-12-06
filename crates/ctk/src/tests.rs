@@ -411,6 +411,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             opaque: true,
             scroll_id: Some(local_scroll),
             scroll_viewport: true,
+            mouse_only: false,
             target: ToyHit::ScrollViewport,
         },
         HitEntry {
@@ -424,6 +425,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             opaque: true,
             scroll_id: Some(local_scroll),
             scroll_viewport: false,
+            mouse_only: false,
             target: ToyHit::Row { id: 9 },
         },
     ];

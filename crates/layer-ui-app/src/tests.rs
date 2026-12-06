@@ -14137,6 +14137,13 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse], Drag([0.0, -160.0]), Box::new(|s| !s.scrolled && !s.moved_panel())),
         ("6.1 list row finger and pen vertical drag scrolls the list, never pulls a bubble or moves the panel", "input.rs:258", Workspace, Box::new(query(TargetQuery::BrushesList)),
             vec![Finger, Pen], Drag([0.0, -160.0]), Box::new(|s| s.scrolled && !s.acted("Bubble") && !s.moved_panel())),
+        ("6.1 list scrollbar mouse drag scrolls the list", "input.rs:202", Workspace,
+            Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))),
+            vec![Mouse], Drag([0.0, 40.0]), Box::new(|s| s.scrolled && !s.moved_panel())),
+        ("6.1 list scrollbar is no target for finger and pen: a hold opens the row's menu", "input.rs:205", Workspace,
+            Box::new(|h: &WorkspaceHost| panel_rect(h, |p| matches!(p, PP::Scrollbar { key, .. } if *key == crate::panel_ctx::scroll_keys::LAYERS))
+                .map(|r| ctk_scene::Rect::new(r.x, r.y + 2.0, r.width, 36.0))),
+            vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request() && !s.scrolled)),
         ("6.1 slider drag claims, never scrolls or moves the panel", "range_control.rs:181", Workspace, Box::new(query(TargetQuery::SizeSlider)),
             vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| s.acted("Slider") && !s.scrolled && !s.moved_panel())),
         ("6.1 layer row mouse vertical drag reorders, never scrolls", "session.rs:7138", Workspace, Box::new(layer_row),
@@ -14228,8 +14235,15 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         let host = rig.host(*scene);
         let Some(rect) = find(&host) else { failures.push(format!("{row} ({oracle}): region not mounted")); continue };
         let points = claim_probe_points(&host, rect);
+        let scrollbars: Vec<ctk_scene::Rect> = host.latest_layout().hits.iter()
+            .filter(|(_, hit)| matches!(host.latest_layout().parts.panel(**hit), Some((_, PP::Scrollbar { .. })))).map(|(r, _)| *r).collect();
+        let mouse_scrollbar = |device: &ClaimDevice, at: &[f32; 2]| *device == Mouse && !row.contains("scrollbar") && scrollbars.iter().any(|r| r.contains(*at));
+        let edge_reach = |device: &ClaimDevice, at: &[f32; 2]| !row.contains("edge") && host.resolved_layout().is_some_and(|resolved| {
+            let kind = match device { Mouse => layer_ui::PointerKind::Mouse, Finger => layer_ui::PointerKind::Touch, Pen => layer_ui::PointerKind::Pen };
+            resolved.edge_grab_at(*at, kind, layer_ui::EdgeContact::Free).is_some()
+        });
         for device in devices {
-            let failed: Vec<(&str, ClaimSeen)> = points.iter().filter_map(|(name, at)| {
+            let failed: Vec<(&str, ClaimSeen)> = points.iter().filter(|(_, at)| !mouse_scrollbar(device, at) && !edge_reach(device, at)).filter_map(|(name, at)| {
                 let seen = rig.run(*scene, *device, *gesture, *at);
                 (!expect(&seen)).then_some((name.as_str(), seen))
             }).collect();

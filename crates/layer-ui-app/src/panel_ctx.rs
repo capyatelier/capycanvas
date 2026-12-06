@@ -426,7 +426,8 @@ impl<'a> PanelContentContext<'a> {
         if let Some(presentation) = self.scrollbar && scope.max_scroll_y > 0.5 {
             let state = self.interaction_for_part(&PanelPartKey::Scrollbar(key), None);
             if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, CapyClass, state, presentation, self.theme) {
-                self.push_part_cursor(track.band(), CursorIcon::Default, PanelPart::Scrollbar { key, track });
+                let hit = self.register_part(PanelPart::Scrollbar { key, track });
+                self.paint.scrollbar_hit(track, hit);
             }
         } else {
             self.paint.end_scroll(guard);
