@@ -52,7 +52,7 @@ pub(super) fn prompt<'a>(
     let layer = page_dialog_node(1);
     Some(PageDialog {
         name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
-        start: header.start.map(button), end: header.end.map(button), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
+        start: header.start.map(button), end: header.end.map(button), footer: Vec::new(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(PROMPT_SCROLL), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
@@ -121,6 +121,8 @@ fn prompt_header(view: &WorkspaceView, action: DialogHeaderAction, fields: &Form
         _ => Some(input(WorkspaceInput::Cancel)),
     }
 }
+
+pub(super) fn footer(view: &WorkspaceView) -> bool { view.page == Some(ManagerPage::Workspaces) }
 
 pub(super) fn header_label<'a>(view: &'a WorkspaceView, action: DialogHeaderAction, back: &'a str) -> (&'a str, bool, CapyButton) {
     let copy = &view.copy;
@@ -367,6 +369,10 @@ mod tests {
         assert_eq!(inputs(dialog.click(D::WorkspaceRows, FormTarget::Option(0))), [WorkspaceInput::Select { id: Some("painter".into()) }]);
         assert_eq!(inputs(dialog.click(D::WorkspaceRows, FormTarget::Toggle(1))),
             [WorkspaceInput::EditSwitcher { edit: SwitcherEdit::Toggle { id: "photo".into() } }]);
+        let (switch, rows, close) = (dialog.rect(D::Header(DialogHeaderAction::Primary), FormTarget::Activate),
+            dialog.rect(D::WorkspaceRows, FormTarget::Option(1)), dialog.rect(D::Header(DialogHeaderAction::Close), FormTarget::Activate));
+        assert!(switch.y > rows.max_y() && close.max_y() < rows.y, "like GTK, Cancel and Switch sit in a footer and the header keeps only the close button");
+        assert!(dialog.hit(D::Header(DialogHeaderAction::Cancel), FormTarget::Activate).is_some_and(|cancel| cancel.x < switch.x && cancel.y == switch.y));
         assert_eq!(inputs(dialog.click(D::Header(DialogHeaderAction::Primary), FormTarget::Activate)), [WorkspaceInput::Confirm]);
         assert_eq!(inputs(dialog.click(D::DeleteWorkspace, FormTarget::Activate)),
             [WorkspaceInput::Action { action: ManagerAction::Delete("photo".into()) }]);

@@ -271,6 +271,7 @@ pub struct PageDialog<'a, I, K> {
     pub presentation: DialogPresentation,
     pub start: Option<PageButton<'a, I>>,
     pub end: Option<PageButton<'a, I>>,
+    pub footer: Vec<PageButton<'a, I>>,
     pub side: Option<PageSidebar<'a, I>>,
     pub form: Form<'a, I>,
     pub style: FormStyle,
@@ -453,6 +454,22 @@ fn alert_frame<I, K>(page: &PageDialog<'_, I, K>) -> Option<bool> {
     }
 }
 
+fn footer_height<I, K>(page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> f32 {
+    let f = &theme.metrics.form;
+    if page.footer.is_empty() { 0.0 } else { f.footer_pad[0] + f.field_height + f.footer_pad[2] }
+}
+
+fn form_margin(style: FormStyle, theme: &CapyTheme) -> f32 {
+    if style == FormStyle::Preferences { theme.metrics.form.page_margin } else { theme.metrics.form.sheet_margin }
+}
+
+fn page_natural<O, I: Copy + Eq + Hash, K>(ctx: &PaintCtx<'_, LocalHit, O>, page: &PageDialog<'_, I, K>, theme: &CapyTheme) -> [f32; 2] {
+    if page.footer.is_empty() { return page.natural; }
+    let margin = form_margin(page.style, theme);
+    let content = page.form.height(ctx, theme, (page.natural[0] - margin * 2.0).max(0.0), page.style);
+    [page.natural[0], (theme.metrics.form.header_height + content + margin * 2.0 + footer_height(page, theme)).min(page.natural[1])]
+}
+
 fn alert_spacing(theme: &CapyTheme, viewport: [f32; 2]) -> AlertSpacing {
     theme.metrics.form.alert_spacing[usize::from(layer_ui::alert_dialog_short(viewport[1]))]
 }
@@ -467,7 +484,7 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     if let Some(prefer_wide) = alert_frame(page) {
         return paint_alert_page(out, controls, page, body, surface, theme, prefer_wide);
     }
-    let frame = page_frame(page.presentation, viewport, page.natural, 0.0, 0.0);
+    let frame = page_frame(page.presentation, viewport, page_natural(out, page, theme), 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
     let initial = page.end.as_ref().or(page.start.as_ref()).map_or(dialog, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
     let owner = controls.owner;
@@ -645,7 +662,17 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     }
     paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
         PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
-    let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header).max(0.0));
+    let footer = footer_height(page, theme);
+    if !page.footer.is_empty() {
+        let row = Rect::new(pane.x + f.footer_pad[1], pane.max_y() - f.footer_pad[2] - f.field_height, (pane.width - f.footer_pad[1] * 2.0).max(0.0), f.field_height);
+        let responses: Vec<_> = page.footer.iter().map(|button| {
+            let part = OverlayPart::Form(button.item);
+            let class = if button.class == CapyButton::Accent { CapyButton::Suggested } else { CapyButton::Raised };
+            DialogResponse { label: button.label, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
+        }).collect();
+        DialogFooter { responses: &responses, gap: f.footer_gap, dialog, owner }.paint(ctx, theme, style, row);
+    }
+    let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
     if let Some(side) = page.side.as_ref().filter(|side| side.kind == PaneKind::Aside) {
         let margin = f.sheet_margin;
         let aside = Rect::new(body.x + margin, body.y + margin, (body.width * ASIDE_SHARE).clamp(ASIDE_WIDTH[0], ASIDE_WIDTH[1]), (body.height - margin * 2.0).max(0.0));
@@ -653,9 +680,10 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             &mut FormBinding { owner, parent: dialog, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
         body = Rect::new(aside.max_x(), body.y, (body.max_x() - aside.max_x()).max(0.0), body.height);
     }
-    let (margin, width) = match page.style {
-        FormStyle::Preferences => (f.page_margin, layer_ui::preferences_content_width(body.width, 0.0)),
-        FormStyle::Sheet | FormStyle::Compact | FormStyle::Panel => (f.sheet_margin, (body.width - f.sheet_margin * 2.0).max(0.0)),
+    let margin = form_margin(page.style, theme);
+    let width = match page.style {
+        FormStyle::Preferences => layer_ui::preferences_content_width(body.width, 0.0),
+        FormStyle::Sheet | FormStyle::Compact | FormStyle::Panel => (body.width - margin * 2.0).max(0.0),
     };
     let column = Rect::new(body.x + ((body.width - width) * 0.5).floor(), body.y + margin, width, body.height);
     let height = page.form.height(ctx, theme, width, page.style) + margin * 2.0;

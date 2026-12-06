@@ -660,6 +660,10 @@ impl<'a> OpenDialog<'a> {
             })),
             _ => (header.start.map(button), header.end.map(button)),
         };
+        let (start, end, footer) = match self {
+            Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)), [start, end].into_iter().flatten().collect()),
+            _ => (start, end, Vec::new()),
+        };
         let name: &str = match self {
             Self::Preferences(view) => &view.title,
             Self::Export(export) => &export.view.copy.title,
@@ -667,7 +671,7 @@ impl<'a> OpenDialog<'a> {
             _ => title,
         };
         Some(PageDialog {
-            name, title, intent, natural, presentation, start, end, side, form, style,
+            name, title, intent, natural, presentation, start, end, footer, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
