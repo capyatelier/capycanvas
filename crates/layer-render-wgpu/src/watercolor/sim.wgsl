@@ -2087,7 +2087,8 @@ fn ridge_flux(index: u32, local: vec2<i32>, dir: vec2<i32>, me: vec4<f32>, magni
     let q = clamp(0.5 * (magnitude * normal + neighbour_mag * normal), -limit, limit);
     let donor = select(nb, me, q > 0.0);
     let cap = select(capacity(height_of(other_paper)), paper, q > 0.0);
-    return (q * phi_of(donor.x, cap)) * donor;
+    let free_film = max(donor.x - cap, 0.0);
+    return (q * (free_film / donor.x)) * donor;
 }
 
 @compute @workgroup_size(8, 8)
