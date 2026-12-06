@@ -5073,6 +5073,53 @@ fn shear_bounds_each_colour_correction_and_restores_a_vanished_channel() {
 }
 
 #[test]
+fn a_ridge_moves_water_and_its_suspended_colour_together() {
+    let h = Harness::new(false);
+    let tile = [0, 0];
+    let cells = [32 * 64 + 31, 32 * 64 + 32];
+    let (_, _, mut dabs) = simple_brush_and_dabs(&[wash([128.; 2], 32.)]).unwrap();
+    dabs[0].move_dir = [0., -1.];
+    let mut layer = h.layer_in(&[tile], [256; 2]);
+    h.set_tile(&layer, tile, |[x, y]| {
+        let water = if y == 32 && x == 31 { 2. } else if y == 32 && x == 32 { 1.5 } else { 0. };
+        Cell { state: [water, 0.4 * water, if x == 31 { water } else { 0. }, 0.],
+            pops: [0.125 * water; 4], deposit: [0.3, 0.1, 0.2, 1.], word: u32::MAX }
+    });
+    let slot = layer.slot(tile).unwrap();
+    let run = |layer: &mut WetLayer| h.run_with_uploads(|enc, uploads| {
+        layer.prepare(enc, uploads).unwrap();
+        layer.write_inject_list(enc, uploads, &[slot]).unwrap();
+        layer.displace_ridge(enc, &layer.dab_packet(&dabs, &[slot]).unwrap(), &layer.dab_meta([0, 0.15f32.to_bits(), 0, 0]).unwrap());
+    });
+    let initial = h.tile_rgba(&layer, 0, tile);
+    run(&mut layer);
+    assert_eq!(h.tile_rgba(&layer, 0, tile), initial);
+    let mut drive = vec![0u8; 64 * 64 * 4];
+    for i in cells { drive[i * 4..i * 4 + 4].copy_from_slice(&0.5f32.to_le_bytes()); }
+    let origin = wgpu::Origin3d { x: (slot % ATLAS_SLOTS) * SLOT_CELLS, y: (slot / ATLAS_SLOTS) * SLOT_CELLS, z: 0 };
+    h.r.queue.write_texture(wgpu::TexelCopyTextureInfo { origin, ..layer.atlas.act_r32.texture.as_image_copy() }, &drive,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None }, SLOT_EXTENT);
+    run(&mut layer);
+    let after = h.tile_rgba(&layer, 0, tile);
+    let transferred = after[cells[1]][0] - initial[cells[1]][0];
+    assert!((transferred - 0.15 * 2.).abs() < 1e-6);
+    assert!((after[cells[1]][2] - transferred).abs() < 1e-6);
+    for channel in 0..4 {
+        let sum = |field: &[[f32; 4]]| cells.iter().map(|&i| field[i][channel]).sum::<f32>();
+        assert!((sum(&after) - sum(&initial)).abs() < 1e-6);
+    }
+    let pops = h.tile_rgba(&layer, 1, tile);
+    let deposit = h.tile_rgba(&layer, 2, tile);
+    for i in cells {
+        let wet = after[i];
+        assert!(wet.iter().all(|&v| v >= 0.));
+        assert!((wet[1] / wet[0] - 0.4).abs() < 1e-6);
+        assert!(pops[i].iter().all(|&p| (p - 0.125 * wet[0]).abs() < 1e-6));
+        assert_eq!(&deposit[i][..3], &[0.3, 0.1, 0.2]);
+    }
+}
+
+#[test]
 fn ridge_seam_conservation_and_shear_zero_after_sum() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
@@ -5556,13 +5603,13 @@ fn overlapping_dry_dabs_use_the_wetness_left_by_the_previous_contact() {
 }
 
 #[test]
-fn dab_ridge_split_packets_do_not_amplify_beyond_coalesced_frame() {
+fn ridge_water_colour_and_lattice_are_bit_identical_across_dab_packets() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;
 
     let h = Harness::new(true);
     let tiles = [[0, 0]];
-    let run = |split_single: bool| -> Vec<[f32; 4]> {
+    let run = |dab_count, chunk_size| {
         let mut layer = h.layer_in(&tiles, [256, 256]);
         h.set_tile(&layer, [0, 0], |[x, y]| {
             if (6..58).contains(&x) && (6..58).contains(&y) {
@@ -5583,7 +5630,7 @@ fn dab_ridge_split_packets_do_not_amplify_beyond_coalesced_frame() {
         d0.previous_contact = [1.0 / 240.0, 0.8, 0.0, 0.0];
         let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style);
         let mut all = Vec::new();
-        for i in 0..12 {
+        for i in 0..dab_count {
             let mut d = d0;
             d.center.x = 80.0 + i as f32 * 6.0;
             d.motion = [6.0, 0.0];
@@ -5594,24 +5641,25 @@ fn dab_ridge_split_packets_do_not_amplify_beyond_coalesced_frame() {
         }
         h.run_with_uploads(|encoder, uploads| {
             layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
-            let step = if split_single { 1 } else { 4 };
-            for chunk in all.chunks(step) {
+            for chunk in all.chunks(chunk_size) {
                 layer.inject_stroke(encoder, uploads, 0, chunk, true, false).unwrap();
             }
         });
-        h.tile_rgba(&layer, 0, [0, 0])
+        assert_eq!(all.len(), dab_count);
+        std::array::from_fn::<_, 4, _>(|field| h.tile_field(&layer, field, [0, 0]))
     };
-    let coalesced = run(false);
-    let split = run(true);
-    let peak_c = coalesced.iter().map(|c| c[2]).fold(0.0f32, f32::max);
-    let peak_s = split.iter().map(|c| c[2]).fold(0.0f32, f32::max);
-    let min_c = coalesced.iter().filter(|c| c[0] > 0.5).map(|c| c[2]).fold(f32::INFINITY, f32::min);
-    let min_s = split.iter().filter(|c| c[0] > 0.5).map(|c| c[2]).fold(f32::INFINITY, f32::min);
-    assert!(peak_c > 2.15, "ridge must move pigment laterally in coalesced frame: peak_c={peak_c}");
-    assert!(
-        (peak_s - peak_c).abs() < 0.25 && (min_s - min_c).abs() < 0.25,
-        "splitting 4-dab frames into single-dab packets must not amplify ridge: peak {peak_s} vs {peak_c}, min {min_s} vs {min_c}",
-    );
+    for dab_count in [4, 12] {
+        let grouped = run(dab_count, 4);
+        let single = run(dab_count, 1);
+        if dab_count == 12 {
+            let peak = grouped[0].as_chunks::<16>().0.iter()
+                .map(|cell| f32::from_le_bytes(cell[8..12].try_into().unwrap())).fold(0.0, f32::max);
+            assert!(peak > 2.15, "the ridge must transport pigment: {peak}");
+        }
+        for (field, (a, b)) in grouped.iter().zip(&single).enumerate() {
+            assert!(a == b, "field {field} differs after {dab_count} dabs at byte {:?}", a.iter().zip(b).position(|(x, y)| x != y));
+        }
+    }
 }
 
 #[test]

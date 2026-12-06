@@ -2052,11 +2052,11 @@ fn sliding_forces_are_invariant_to_packet_partitioning_and_coalesced_up_closes_t
     let whole = run_partition(4);
     let split = run_partition(1);
     let peak_u = whole.iter().map(|v| v[0].hypot(v[1])).fold(0f32, f32::max);
-    let max_diff = whole.iter().zip(&split)
-        .flat_map(|(a, b)| (0..2).map(move |k| (a[k] - b[k]).abs()))
-        .fold(0f32, f32::max);
     assert!(peak_u > 0.2, "Moving dabs must drive coarse velocity: peak={peak_u}");
-    assert!(max_diff < 1e-6, "1x4 and 4x1 packet partitions must produce equal coarse velocity: max_diff={max_diff}");
+    for (a, b) in whole.iter().zip(&split) {
+        assert_eq!([a[0].to_bits(), a[1].to_bits()], [b[0].to_bits(), b[1].to_bits()],
+            "packet grouping changed coarse velocity: {a:?}, {b:?}");
+    }
 
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let append = DabBatch {
