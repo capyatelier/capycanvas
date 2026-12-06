@@ -2646,3 +2646,43 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     let steps: Vec<f32> = scales[2..].windows(2).map(|pair| pair[1] / pair[0]).collect();
     assert!(steps.len() >= 30 && steps.iter().all(|step| (step - 1.03_f32.powi(2)).abs() < 1e-3), "zoom steps per refresh: {steps:?}");
 }
+
+#[test]
+fn a_dragged_panel_shows_the_panel_beneath_it_as_it_does_at_rest() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1400, 900])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    let app = headless.app();
+    let mut fixture = layer_ui::WorkspaceState::default();
+    for (panel, x) in [(Panel::Color, 200.0), (Panel::Sizes, 760.0)] {
+        fixture.layout.set_panel_visible(panel, true).unwrap();
+        fixture.layout.move_panel([1400.0, 900.0], panel, layer_ui::DockTarget::Float { position: [x, 220.0] }).unwrap();
+    }
+    for floating in &mut fixture.layout.floating { (floating.width, floating.height) = (300.0, Some(360.0)); }
+    app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(fixture) }).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || app.target_rect(TargetQuery::GroupGrip(Panel::Sizes)).is_some()));
+    let settle = || { headless.sync_shell(); app.sync_ui(); std::thread::sleep(Duration::from_millis(200)); };
+    settle();
+    let wheel = app.target_rect(TargetQuery::ColorWheel).expect("color wheel");
+    let start = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Sizes)).unwrap());
+    let end = [wheel[0] + wheel[2] * 0.55 + 252.0, wheel[1] - 60.0];
+    let wheel_colors = || {
+        let (extent, bgra) = headless.readback_main_bgra8().unwrap();
+        let [x0, y0] = [wheel[0] + wheel[2] * 0.55, wheel[1] + wheel[3] * 0.3].map(|v| v as usize);
+        (y0..y0 + (wheel[3] * 0.4) as usize).step_by(3).flat_map(|y| (x0..x0 + (wheel[2] * 0.4) as usize).step_by(3).map(move |x| (x, y)))
+            .map(|(x, y)| { let px = &bgra[(y * extent[0] as usize + x) * 4..][..3]; px.iter().max().unwrap() - px.iter().min().unwrap() })
+            .max().unwrap_or(0)
+    };
+    headless.pointer_press(ctk_headless::MouseButton::Primary, start);
+    for step in 1..=24 {
+        let t = step as f32 / 24.0;
+        headless.advance_ms(8);
+        headless.pointer_move([start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t]);
+        settle();
+    }
+    let moving = wheel_colors();
+    headless.pointer_release(ctk_headless::MouseButton::Primary, end);
+    settle();
+    let resting = wheel_colors();
+    assert!(resting > 8 && moving + 3 >= resting, "the wheel beneath a dragged panel must show through its glass as at rest: moving {moving}, resting {resting}");
+    headless.close();
+}

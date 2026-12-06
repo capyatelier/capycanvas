@@ -1861,47 +1861,6 @@ impl UiRenderer {
                         self.occluders.push((cmd_idx, occ));
                     }
                 }
-                DrawCmd::GlassPanel {
-                    rect,
-                    radii,
-                    shape,
-                    border_width,
-                    mode,
-                    transform,
-                    clip,
-                    effect,
-                    ..
-                } => {
-                    let opacity = tx.effects.effective_opacity(*effect);
-                    if !matches!(mode, GlassMode::MovingOwnsBlur)
-                        || !has_backdrop
-                        || opacity < 0.999
-                        || radii.has_negative()
-                    {
-                        continue;
-                    }
-                    let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
-                    let wscale = tx.transforms.world_scale(*transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
-                    let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
-                    let bw_px = snap_thickness(*border_width * r_scale);
-                    let Some(occ) = hollow_interior_rect(
-                        px_bounds,
-                        r_px,
-                        bw_px,
-                        *shape == ShapeKind::Circle,
-                        16.0,
-                        512.0,
-                    )
-                    .and_then(|b| {
-                        resolve_cached_clip(&self.resolved_clips, *clip, px_bounds).clip_inner_box(b)
-                    }) else {
-                        continue;
-                    };
-                    if occ[2] - occ[0] >= 16.0 && occ[3] - occ[1] >= 16.0 {
-                        self.occluders.push((cmd_idx, occ));
-                    }
-                }
                 _ => {}
             }
         }
@@ -1909,11 +1868,13 @@ impl UiRenderer {
         let cutoff = shadow_cutoff(self.pipelines.format);
 
         let mut pending_blits = blits.iter().peekable();
-        for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
-            while let Some(blit) = pending_blits.next_if(|blit| blit.end <= cmd_idx) {
+        let commands = tx.display_list.commands.iter().enumerate();
+        let backdrops = commands.clone().filter(|(_, cmd)| has_backdrop && blurs_moving_backdrop(cmd));
+        for (backdrop_pass, (cmd_idx, cmd)) in backdrops.map(|c| (true, c)).chain(commands.map(|c| (false, c))) {
+            while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
             }
-            if blit_covers(blits, cmd_idx, cmd) {
+            if !backdrop_pass && blit_covers(blits, cmd_idx, cmd) {
                 continue;
             }
             match cmd {
@@ -2149,7 +2110,7 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::ShadowSdf, 0, start, 1, px_rect);
                 }
 
-                DrawCmd::GlassPath { rect, origin, path, tint, mode, transform, clip, effect, .. } => {
+                DrawCmd::GlassPath { rect, origin, path, tint, transform, clip, effect, .. } => {
                     let world = tx.transforms.transform_rect(*transform, *rect).scale(scale);
                     let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
                         cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
@@ -2159,10 +2120,10 @@ impl UiRenderer {
                     let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
                     let start = self.glasses.len() as u32;
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let blur = f32::from(*mode == GlassMode::MovingOwnsBlur && has_backdrop);
+                    let (blur, tint) = if backdrop_pass { (1.0, [0.; 4]) } else { (0.0, *tint) };
                     for &(bounds, coverage) in spans.iter() {
                         self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
-                            radii: [0.; 4], tint: *tint, border_color: [0.; 4], clip_rect, clip_radii,
+                            radii: [0.; 4], tint, border_color: [0.; 4], clip_rect, clip_radii,
                             params: [0., blur, opacity * coverage, 0.] });
                     }
                     if !spans.is_empty() { self.push_batch(PipelineKind::Glass, 0, start, spans.len() as u32, visible); }
@@ -2174,10 +2135,10 @@ impl UiRenderer {
                     tint,
                     border_color,
                     border_width,
-                    mode,
                     transform,
                     clip,
                     effect,
+                    ..
                 } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0.0 {
@@ -2194,7 +2155,8 @@ impl UiRenderer {
                     let bw_px = snap_thickness(*border_width * r_scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
-                    let sample_backdrop = matches!(mode, GlassMode::MovingOwnsBlur) && has_backdrop;
+                    let sample_backdrop = backdrop_pass;
+                    let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) } else { (tint, border_color) };
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
                         let fill_rgba = scale_alpha(*tint, opacity);
                         let border_rgba = scale_alpha(*border_color, opacity);
@@ -2432,13 +2394,10 @@ impl UiRenderer {
                     effect,
                     ..
                 } => {
-                    let sample_backdrop = matches!(
-                        cmd,
-                        DrawCmd::GlassArc { mode: GlassMode::MovingOwnsBlur, .. }
-                    ) && has_backdrop;
+                    let sample_backdrop = backdrop_pass;
                     let opacity = tx.effects.effective_opacity(*effect);
                     let color_rgba = if sample_backdrop {
-                        *color
+                        [0.0; 4]
                     } else {
                         scale_alpha(*color, opacity)
                     };
@@ -3192,6 +3151,12 @@ impl UiRenderer {
 
         draw_calls
     }
+}
+
+fn blurs_moving_backdrop(cmd: &DrawCmd) -> bool {
+    matches!(cmd, DrawCmd::GlassPanel { mode: GlassMode::MovingOwnsBlur, .. }
+        | DrawCmd::GlassPath { mode: GlassMode::MovingOwnsBlur, .. }
+        | DrawCmd::GlassArc { mode: GlassMode::MovingOwnsBlur, .. })
 }
 
 fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {

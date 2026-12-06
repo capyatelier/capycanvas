@@ -3314,6 +3314,39 @@ fn glass_panel_negative_radii_renders_concave_corners() {
 }
 
 #[test]
+fn moving_glass_shows_the_chrome_beneath_it_over_the_blurred_canvas() {
+    let (device, queue) = headless_device();
+    let extent = [160u32, 128];
+    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let render = |chrome_beneath: bool| {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut list = DisplayList::new(Size::new(160.0, 128.0), 1.0);
+        if chrome_beneath {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(40.0, 40.0, 24.0, 24.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.0, 1.0, 0.0, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(20.0, 20.0, 120.0, 88.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.15, 0.25, 0.85, 0.55], border_color: [0.0; 4], border_width: 0.0, mode: GlassMode::MovingOwnsBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+    let (over_canvas, over_chrome) = (render(false), render(true));
+    let (canvas_px, chrome_px) = (px_at(&over_canvas, extent[0], 52, 52), px_at(&over_chrome, extent[0], 52, 52));
+    assert_eq!((canvas_px[3], chrome_px[3]), (255, 255), "moving glass covers the canvas with its blurred backdrop");
+    assert!(chrome_px[1] > canvas_px[1] + 40, "chrome beneath moving glass must show through its tint: {chrome_px:?} vs {canvas_px:?}");
+    assert_eq!(px_at(&over_chrome, extent[0], 110, 90), px_at(&over_canvas, extent[0], 110, 90));
+}
+
+#[test]
 fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
     let (device, queue) = headless_device();
     let extent = [192u32, 128];
