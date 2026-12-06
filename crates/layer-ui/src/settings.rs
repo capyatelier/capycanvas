@@ -828,6 +828,7 @@ pub struct ModifierKeyEditor {
     pub dialog: crate::DialogIntent,
     pub key: KeyChord,
     pub label: String,
+    pub summary: String,
     pub per_tool: bool,
     pub actions: Vec<ModifierKeyAction>,
     pub modified: bool,

@@ -420,9 +420,11 @@ pub(crate) fn modifier_editor_localized(settings: &Settings, platform: Platform,
     let all = definitions(platform);
     let hold = settings.hold_keys(platform).into_iter().find(|h| h.key == *key).unwrap_or(HoldKey { key: key.clone(), actions: Default::default() });
     let (per_tool, actions) = per_tool_rows(all, &hold.actions, per_tool, l);
+    let label = key.localized_label(platform, l);
     ModifierKeyEditor {
         dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
-        label: key.localized_label(platform, l),
+        summary: crate::keymaps::modifier_hold_help(l, &label),
+        label,
         modified: settings.default_hold_keys(platform).iter().any(|d| d.key == hold.key && *d != hold),
         key: key.clone(),
         per_tool,

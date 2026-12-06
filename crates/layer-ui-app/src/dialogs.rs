@@ -32,7 +32,8 @@ pub enum DialogItem {
     PropertyRow, PropertiesAppearance,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice,
-    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifier,
+    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
+    AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
 }
 
@@ -102,7 +103,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
         match self {
             Self::NewDrawing(view) => view.drawer.is_some(),
-            Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::editor(view).is_some(),
+            Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
                 view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
@@ -116,7 +117,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key(("preferences", view.page, self.subpage(single_pane), view.query.is_empty(),
-                shortcuts::editor(view).map(|editor| editor.id.as_str()), view.shortcut_page.category.as_deref())),
+                shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
             Self::CanvasSize(_) => ctk::hash_key(5u8),
@@ -213,7 +214,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Paper { .. }) => NewDrawingAction::UsePaper,
                 Some(NewDrawingDrawerView::PaperColor(_)) => NewDrawingAction::UsePaperColor,
             })),
-            (Self::Preferences(view), DialogHeaderAction::Back) if shortcuts::editor(view).is_some() => Some(preference(PreferenceAction::CloseShortcutEditor)),
+            (Self::Preferences(view), DialogHeaderAction::Back) if shortcuts::back(view).is_some() => shortcuts::back(view).map(preference),
             (Self::Preferences(view), DialogHeaderAction::Back) => view.navigation.back.clone()
                 .or_else(|| single_pane.then_some(PreferenceAction::PageList)).map(preference),
             (Self::Preferences(_), _) => Some(UiAction::CloseSettings),
@@ -398,8 +399,8 @@ impl<'a> OpenDialog<'a> {
                 let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry { selected: page.id == view.page, ..entry(&page.title) }).collect() };
                 let search = row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false });
                 let subpage = self.subpage(single_pane);
-                let title = match shortcuts::editor(view) {
-                    Some(editor) => editor.label.as_str(),
+                let title = match shortcuts::title(view) {
+                    Some(title) => title,
                     None if subpage => view.navigation.title.as_deref().unwrap_or(&view.title),
                     None => &view.title,
                 };

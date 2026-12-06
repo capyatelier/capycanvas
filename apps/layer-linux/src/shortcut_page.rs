@@ -1031,7 +1031,7 @@ impl ShortcutPage {
             let (same, pick) = (key.clone(), key.clone());
             self.modifier_page.render(w, PerToolView {
                 title: &editor.label,
-                summary: modifier_hold_help(&localization, &editor.label),
+                summary: editor.summary.clone(),
                 per_tool: editor.per_tool,
                 actions: &editor.actions,
                 modified: editor.modified,
