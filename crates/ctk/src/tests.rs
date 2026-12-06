@@ -1942,10 +1942,12 @@ fn scene_assembly_finalizes_backdrops_damage_and_effects() {
     assembly.still_backdrops.push(crate::StillBackdropRect {
         rect: Rect::new(-10.0, 0.0, 110.0, 100.0),
         radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
     });
     assembly.still_backdrops.push(crate::StillBackdropRect {
         rect: Rect::new(500.0, 0.0, 50.0, 50.0),
         radii: Radii::uniform(12.0),
+        shape: ShapeKind::Squircle,
     });
     assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
 

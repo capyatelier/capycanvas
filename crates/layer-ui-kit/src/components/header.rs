@@ -197,7 +197,7 @@ pub fn paint_zen_button<T, O>(
     let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
     let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii);
+        ctx.push_still_backdrop(rect, radii, btn_style.shape);
     }
     ctx.declare(rect)
         .shape(btn_style.shape)

@@ -225,7 +225,7 @@ pub fn dock_panel_shell<T, O>(
     let body_rect = Rect::new(rect.x, rect.y + tab_bar_height, rect.width, (rect.height - tab_bar_height).max(0.));
     ctx.record_damage(rect);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, backdrop_radii(radii));
+        ctx.push_still_backdrop(rect, backdrop_radii(radii), ShapeKind::Squircle);
     }
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
         let mut sh = ctx
@@ -302,7 +302,7 @@ pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyT
         .glass(style.tint, GlassMode::StillContentBlur)
         .border(style.border)
         .finish();
-    ctx.push_still_backdrop(rect, radii);
+    ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle);
     ctx.record_damage(rect);
 }
 
@@ -652,7 +652,7 @@ pub fn status_bubble_pill<T, O>(
     let fill = theme.state_tint(c.surface_subtle, state, 0.10, 0.16);
     ctx.record_damage(rect);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii);
+        ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle);
     }
     ctx.declare(rect)
         .radii(radii)

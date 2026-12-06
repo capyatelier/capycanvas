@@ -293,8 +293,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.elevated = elevated;
     }
     pub fn record_damage(&mut self, rect: Rect) { self.out.content_damage_base.push(rect); }
-    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii) {
-        self.out.still_backdrops.push(StillBackdropRect { rect, radii });
+    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii, shape: ShapeKind) {
+        self.out.still_backdrops.push(StillBackdropRect { rect, radii, shape });
     }
     pub fn stamp_owner(&mut self, owner: O) where O: Clone { self.out.stamp_owner(owner); }
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
@@ -642,7 +642,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape); }
         self.declare(rect)
             .shape(shape).radii(radii).shadow(style.shadow)
             .glass(style.tint, mode).border(style.border)
@@ -655,7 +655,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
         cutout: ShadowCutout,
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape); }
         self.declare(rect)
             .shape(shape).radii(radii).shadow(style.shadow).shadow_cutout(cutout)
             .glass(style.tint, mode).border(style.border)
@@ -670,7 +670,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         if let Some(cr) = conn_rect {
             outer = outer.union(cr);
             self.declare(cr).glass(style.tint, mode).finish();
-            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO); }
+            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO, ShapeKind::Squircle); }
             let cutout = ShadowCutout { rect: cr, radii: Radii::ZERO, shape: ShapeKind::Squircle };
             self.glass_surface_with_cutout(
                 rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, cutout,

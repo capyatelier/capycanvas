@@ -25,7 +25,7 @@ impl SignedGlass {
         }
         ctx.record_damage(self.rect);
         if self.include_in_backdrops {
-            ctx.push_still_backdrop(self.rect, backdrop_radii(self.radii));
+            ctx.push_still_backdrop(self.rect, backdrop_radii(self.radii), ShapeKind::Squircle);
         }
         ctx.declare(self.rect)
             .radii(self.radii)
@@ -59,6 +59,7 @@ impl ConcaveFillet {
 pub struct StillBackdropRect {
     pub rect: Rect,
     pub radii: Radii,
+    pub shape: ShapeKind,
 }
 
 pub fn clip_concentric_backdrops(backdrops: &mut Vec<StillBackdropRect>, viewport: [f32; 2], outer_corner_radius: f32) {

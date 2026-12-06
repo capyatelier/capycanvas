@@ -17,7 +17,7 @@ use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, BuiltAppScene, CtkApp,
     InputOutcome, NotifyOutcome,
 };
-use ctk_scene::{CursorIcon, Rect, SceneTransaction};
+use ctk_scene::{CursorIcon, Rect, SceneTransaction, ShapeKind};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::render_thread::PublishedBackdrop;
 use layer_core::{Point, TiltAxes};
@@ -353,11 +353,11 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
         .map(|entry| {
             let px = entry.rect.scale(scale);
             let r = entry.radii.scale(scale).0;
-            BackdropRegion::rounded(
-                [px.x, px.y, px.width, px.height],
-                r,
-                BackdropRegion::SQUIRCLE,
-            )
+            let shape = match entry.shape {
+                ShapeKind::Squircle => BackdropRegion::SQUIRCLE,
+                ShapeKind::Circle => BackdropRegion::CIRCULAR,
+            };
+            BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape)
         })
         .chain(backdrops.triangles.iter().copied())
         .collect()
@@ -1396,6 +1396,14 @@ mod tests {
             BackdropRegion::triangle([12.8125, 9.375, 27.8125, 9.375, 12.8125, 12.5], 5),
             BackdropRegion::triangle([12.8125, 21.875, 27.8125, 25., 12.8125, 25.], 3),
         ]);
+    }
+
+    #[test]
+    fn still_backdrop_regions_keep_the_glass_corner_shape() {
+        let backdrop = |shape| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape };
+        let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle), backdrop(ShapeKind::Squircle)], triangles: vec![] };
+        let shapes: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| region.shape).collect();
+        assert_eq!(shapes, [BackdropRegion::CIRCULAR, BackdropRegion::SQUIRCLE]);
     }
 
     #[test]

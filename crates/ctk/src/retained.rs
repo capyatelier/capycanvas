@@ -526,7 +526,7 @@ impl<T, O> RetainedSubtree<T, O> {
         for bd in &self.still_backdrops {
             target.still_backdrops.push(StillBackdropRect {
                 rect: bd.rect.translate(live_translation[0], live_translation[1]),
-                radii: bd.radii,
+                ..*bd
             });
         }
         offsets
