@@ -411,7 +411,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             opaque: true,
             scroll_id: Some(local_scroll),
             scroll_viewport: true,
-            mouse_only: false,
+            targeting: crate::hit::HitTargeting::Any,
             target: ToyHit::ScrollViewport,
         },
         HitEntry {
@@ -425,7 +425,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
             opaque: true,
             scroll_id: Some(local_scroll),
             scroll_viewport: false,
-            mouse_only: false,
+            targeting: crate::hit::HitTargeting::Any,
             target: ToyHit::Row { id: 9 },
         },
     ];
@@ -3705,4 +3705,44 @@ fn a_mouse_press_holds_only_on_parts_that_declare_a_mouse_hold() {
         let _ = components.tick_gesture(&mut (), 10_000_000 + crate::LONG_PRESS_NS);
         assert_eq!(held.take(), expected, "mouse hold at x {x}");
     }
+}
+
+#[test]
+fn a_hit_container_covers_its_children_without_being_a_target_and_children_must_nest() {
+    struct Bubble(bool);
+    impl crate::Component for Bubble {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            if self.0 {
+                out.hit_raw(Rect::new(30., 10., 20., 20.), None, 4);
+                let row = out.begin_hit_children(&4);
+                out.hit_raw(Rect::new(10., 10., 10., 10.), None, 5);
+                out.end_hit_children(row);
+                return;
+            }
+            let container = out.begin_hit_container(1);
+            out.hit_raw(Rect::new(30., 10., 20., 20.), None, 1);
+            out.hit_raw(Rect::new(5., 5., 10., 10.), None, 2);
+            out.hit_raw(Rect::new(60., 30., 10., 5.), None, 3);
+            out.end_hit_container(container);
+        }
+    }
+    let build = |escapes| {
+        let mut components = crate::Components::new();
+        components.push(Bubble(escapes));
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [80., 40.], 1., 0.);
+        components.build_scene(&(), [80., 40.], 1., &mut assembly.splice_target());
+        assembly
+    };
+    let assembly = build(false);
+    let path = |point| assembly.hits.hit_path(point, &[]).map(|(r, rect)| (r.target, rect)).collect::<Vec<_>>();
+    assert_eq!(path([8., 8.]), [(2, Rect::new(5., 5., 10., 10.)), (1, Rect::new(5., 5., 65., 30.))]);
+    assert!(path([55., 15.]).is_empty(), "the gap between the parts is no target");
+    assert_eq!(assembly.hits.iter().map(|(_, target)| *target).collect::<Vec<_>>(), [1, 2, 3]);
+    assert_eq!(std::panic::catch_unwind(|| build(true)).is_err(), cfg!(debug_assertions), "a child outside its parent row");
 }

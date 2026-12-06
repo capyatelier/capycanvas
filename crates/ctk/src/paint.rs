@@ -57,7 +57,10 @@ pub struct ScrollScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HitParent(Option<usize>);
+pub struct HitParent(Option<usize>, Option<(usize, Rect)>);
+
+#[must_use]
+pub struct HitContainer { index: Option<usize>, previous: HitParent }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollGuard {
@@ -640,7 +643,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn scrollbar_hit(&mut self, track: crate::widget::ScrollbarTrack, target: T) -> Option<Rect> {
         let rect = self.hit_cursor(track.band(), CursorIcon::Default, target)?;
-        self.out.hits.mark_last_mouse_only();
+        self.out.hits.mark_last(crate::hit::HitTargeting::Mouse);
         Some(rect)
     }
 
@@ -719,12 +722,34 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn begin_hit_children(&mut self, target: &T) -> HitParent where T: PartialEq {
-        let previous = self.out.hits.active_parent;
-        if let Some(parent) = self.out.hits.last_index_for(target) { self.out.hits.active_parent = Some(parent); }
-        HitParent(previous)
+        let previous = HitParent(self.out.hits.active_parent, self.out.hits.active_bounds);
+        if let Some(parent) = self.out.hits.last_index_for(target) {
+            self.out.hits.active_parent = Some(parent);
+            self.out.hits.active_bounds = self.out.hits.rect_at(parent).map(|rect| (parent, rect));
+        }
+        previous
     }
 
-    pub fn end_hit_children(&mut self, previous: HitParent) { self.out.hits.active_parent = previous.0; }
+    pub fn end_hit_children(&mut self, previous: HitParent) {
+        self.out.hits.active_parent = previous.0;
+        self.out.hits.active_bounds = previous.1;
+    }
+
+    pub fn begin_hit_container(&mut self, target: T) -> HitContainer {
+        let previous = HitParent(self.out.hits.active_parent, self.out.hits.active_bounds);
+        if !self.interactive { return HitContainer { index: None, previous }; }
+        self.out.hits.push(Rect::ZERO, false, None, target);
+        self.out.hits.mark_last(crate::hit::HitTargeting::Never);
+        let index = self.out.hits.len() - 1;
+        self.out.hits.active_parent = Some(index);
+        self.out.hits.active_bounds = None;
+        HitContainer { index: Some(index), previous }
+    }
+
+    pub fn end_hit_container(&mut self, container: HitContainer) {
+        if let Some(index) = container.index { self.out.hits.close_container(index); }
+        self.end_hit_children(container.previous);
+    }
 
     pub fn with_hit_parent<R>(&mut self, parent: Option<ctk_scene::NodeId>, paint: impl FnOnce(&mut Self) -> R) -> R {
         let index = parent.and_then(|node| self.out.hits.index_of(node));

@@ -871,6 +871,8 @@ pub struct HitRegionBuilder {
 impl HitRegionBuilder {
     pub fn new() -> Self { Self::default() }
     pub fn clear(&mut self) { self.regions.clear(); }
+    pub fn rect_at(&self, index: usize) -> Option<Rect> { self.regions.get(index).map(|region| region.rect) }
+    pub fn set_rect_at(&mut self, index: usize, rect: Rect) { if let Some(region) = self.regions.get_mut(index) { region.rect = rect; } }
     pub fn push(&mut self, rect: Rect, opaque: bool, scroll_id: Option<ScrollId>) -> NodeId {
         self.push_shaped(rect, ShapeKind::Squircle, Radii::ZERO, opaque, scroll_id)
     }

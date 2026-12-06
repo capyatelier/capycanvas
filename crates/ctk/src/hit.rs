@@ -104,7 +104,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
     pub(crate) scroll_viewport: bool,
-    pub(crate) mouse_only: bool,
+    pub(crate) targeting: HitTargeting,
     pub(crate) target: T,
 }
 
@@ -113,10 +113,20 @@ pub struct HitRegistry<T> {
     regions: HitRegionBuilder,
     cursors: Vec<crate::HoverCursors>,
     scroll_viewports: Vec<bool>,
-    mouse_only: Vec<bool>,
+    targeting: Vec<HitTargeting>,
     targets: Vec<T>,
     parents: Vec<Option<usize>>,
     pub(crate) active_parent: Option<usize>,
+    pub(crate) active_bounds: Option<(usize, Rect)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HitTargeting { Any, Mouse, Never }
+
+impl HitTargeting {
+    fn targets(self, mouse: bool) -> bool {
+        match self { Self::Any => true, Self::Mouse => mouse, Self::Never => false }
+    }
 }
 
 impl<T> Default for HitRegistry<T> {
@@ -125,10 +135,11 @@ impl<T> Default for HitRegistry<T> {
             regions: HitRegionBuilder::new(),
             cursors: Vec::new(),
             scroll_viewports: Vec::new(),
-            mouse_only: Vec::new(),
+            targeting: Vec::new(),
             targets: Vec::new(),
             parents: Vec::new(),
             active_parent: None,
+            active_bounds: None,
         }
     }
 }
@@ -142,10 +153,11 @@ impl<T> HitRegistry<T> {
         self.regions.clear();
         self.cursors.clear();
         self.scroll_viewports.clear();
-        self.mouse_only.clear();
+        self.targeting.clear();
         self.targets.clear();
         self.parents.clear();
         self.active_parent = None;
+        self.active_bounds = None;
     }
 
     pub(crate) fn index_of(&self, node: NodeId) -> Option<usize> { self.regions.index_of(node) }
@@ -158,8 +170,16 @@ impl<T> HitRegistry<T> {
         self.targets.len()
     }
 
-    pub(crate) fn mark_last_mouse_only(&mut self) {
-        if let Some(last) = self.mouse_only.last_mut() { *last = true; }
+    pub(crate) fn mark_last(&mut self, targeting: HitTargeting) {
+        if let Some(last) = self.targeting.last_mut() { *last = targeting; }
+    }
+
+    pub(crate) fn rect_at(&self, index: usize) -> Option<Rect> { self.regions.rect_at(index) }
+
+    pub(crate) fn close_container(&mut self, index: usize) {
+        let union = (index + 1..self.targets.len()).filter(|child| self.parents[*child] == Some(index))
+            .filter_map(|child| self.regions.rect_at(child)).reduce(Rect::union);
+        if let Some(rect) = union { self.regions.set_rect_at(index, rect); }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -255,7 +275,10 @@ impl<T> HitRegistry<T> {
         let id = self.regions.push_shaped(rect, shape, radii, opaque, scroll_id);
         self.cursors.push(cursor.into());
         self.scroll_viewports.push(scroll_viewport);
-        self.mouse_only.push(false);
+        debug_assert!(rect.is_empty() || self.active_bounds.filter(|(index, _)| self.active_parent == Some(*index)).is_none_or(|(_, parent)| rect.x >= parent.x - 0.5
+            && rect.y >= parent.y - 0.5 && rect.x + rect.width <= parent.x + parent.width + 0.5 && rect.y + rect.height <= parent.y + parent.height + 0.5),
+            "a child hit {rect:?} lies outside its parent {:?}", self.active_bounds);
+        self.targeting.push(HitTargeting::Any);
         self.parents.push(self.active_parent);
         self.targets.push(target);
         id
@@ -265,15 +288,15 @@ impl<T> HitRegistry<T> {
         let regions = self.regions.drain();
         let cursors = std::mem::take(&mut self.cursors);
         let scroll_viewports = std::mem::take(&mut self.scroll_viewports);
-        let mouse_only = std::mem::take(&mut self.mouse_only);
+        let targeting = std::mem::take(&mut self.targeting);
         let targets = std::mem::take(&mut self.targets);
         let parents = std::mem::take(&mut self.parents);
         regions
             .into_iter()
             .zip(cursors)
-            .zip(scroll_viewports.into_iter().zip(mouse_only))
+            .zip(scroll_viewports.into_iter().zip(targeting))
             .zip(targets).zip(parents)
-            .map(|((((r, cursor), (scroll_viewport, mouse_only)), target), parent)| HitEntry {
+            .map(|((((r, cursor), (scroll_viewport, targeting)), target), parent)| HitEntry {
                 parent,
                 rect: r.rect,
                 shape: r.shape,
@@ -284,7 +307,7 @@ impl<T> HitRegistry<T> {
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
                 scroll_viewport,
-                mouse_only,
+                targeting,
                 target,
             })
             .collect()
@@ -302,9 +325,9 @@ impl<T> HitRegistry<T> {
         self.regions
             .iter()
             .zip(self.cursors.iter())
-            .zip(self.targets.iter())
+            .zip(self.targets.iter().zip(&self.targeting))
             .rev()
-            .find_map(|((r, &cursor), t)| r.contains(point).then(|| f(r.id, &r.rect, cursor, t))?)
+            .find_map(|((r, &cursor), (t, targeting))| (targeting.targets(true) && r.contains(point)).then(|| f(r.id, &r.rect, cursor, t))?)
     }
 
     fn hit_test_scrolled_with<'a, R>(
@@ -314,15 +337,15 @@ impl<T> HitRegistry<T> {
         source: Option<crate::PointerSource>,
         mut map: impl FnMut(NodeId, &'a T, Rect, crate::HoverCursors, f32) -> Option<R>,
     ) -> Option<R> {
-        let skips_mouse_only = source.is_some_and(|source| !matches!(source, crate::PointerSource::Mouse { .. }));
+        let mouse = source.is_none_or(|source| matches!(source, crate::PointerSource::Mouse { .. }));
         self.regions
             .iter()
             .zip(self.cursors.iter())
-            .zip(self.scroll_viewports.iter().zip(&self.mouse_only))
+            .zip(self.scroll_viewports.iter().zip(&self.targeting))
             .zip(self.targets.iter())
             .rev()
-            .find_map(|(((r, &cursor), (&is_vp, &mouse_only)), t)| {
-                if mouse_only && skips_mouse_only { return None; }
+            .find_map(|(((r, &cursor), (&is_vp, &targeting)), t)| {
+                if !targeting.targets(mouse) { return None; }
                 let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, off.delta_y))
                     .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, 0.0))));
                 let (rect, delta_y) = match offset.flatten() {
@@ -342,11 +365,12 @@ impl<T> HitRegistry<T> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Rect, &T)> {
-        self.regions.iter().zip(self.targets.iter()).map(|(r, t)| (&r.rect, t))
+        self.iter_entries().map(|(rect, _, target)| (rect, target))
     }
 
     pub fn iter_entries(&self) -> impl Iterator<Item = (&Rect, Option<ScrollId>, &T)> {
-        self.regions.iter().zip(self.targets.iter()).map(|(r, t)| (&r.rect, r.scroll_id, t))
+        self.regions.iter().zip(self.targets.iter().zip(&self.targeting))
+            .filter(|(_, (_, targeting))| **targeting != HitTargeting::Never).map(|(r, (t, _))| (&r.rect, r.scroll_id, t))
     }
 
     fn to_hit_test_regions(&self) -> HitTestRegions {
@@ -354,8 +378,9 @@ impl<T> HitRegistry<T> {
         let clipped = self
             .regions
             .iter()
-            .zip(self.scroll_viewports.iter())
-            .filter_map(|(r, &is_vp)| {
+            .zip(self.scroll_viewports.iter().zip(&self.targeting))
+            .filter_map(|(r, (&is_vp, &targeting))| {
+                if targeting == HitTargeting::Never { return None; }
                 let mut region = *r;
                 if !is_vp
                     && let Some(sid) = region.scroll_id
@@ -517,7 +542,7 @@ impl<T, O> OwnedHits<T, O> {
             );
             let index = self.inner.len() - 1;
             self.inner.parents[index] = entry.parent.map(&parent_index);
-            self.inner.mouse_only[index] = entry.mouse_only;
+            self.inner.targeting[index] = entry.targeting;
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
             if let Some(part) = entry.window_part { self.inner.regions.set_window_part(id, part); }
         }
