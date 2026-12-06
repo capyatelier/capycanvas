@@ -298,7 +298,7 @@ impl<O: Clone> ControlTransitions<O> {
     }
 }
 
-impl<O: Clone> TransitionResolver for RefCell<ControlTransitions<O>> {
+impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitions<O>> {
     fn resolve(
         &self,
         key: u64,
@@ -317,7 +317,7 @@ impl<O: Clone> TransitionResolver for RefCell<ControlTransitions<O>> {
     fn resolve_value(&self, key: u64, target: f32, transition: Option<Transition>, now_ns: u64) -> f32 {
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
-        this.resolve_value_for(&owner, key, target, transition, now_ns)
+        this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), target, transition, now_ns)
     }
 }
 
