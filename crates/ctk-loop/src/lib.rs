@@ -532,6 +532,16 @@ mod tests {
     }
 
     #[test]
+    fn a_task_waker_wakes_its_loop_and_detached_work_runs_off_the_caller() {
+        let waker = Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock)));
+        task_waker(waker.clone()).wake_by_ref();
+        waker.wait_until(None);
+        let (tx, rx) = mpsc::channel();
+        run_detached("detached-test", move || tx.send(std::thread::current().name().map(str::to_owned)).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("detached-test"));
+    }
+
+    #[test]
     fn a_thread_lane_runs_jobs_in_order_off_the_submitter_and_ends_with_its_last_handle() {
         let lane = ThreadLoopHost::default().job_lane("lane-test").unwrap();
         let (tx, rx) = mpsc::channel();
