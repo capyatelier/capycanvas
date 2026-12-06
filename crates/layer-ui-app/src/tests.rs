@@ -1113,12 +1113,7 @@ fn measure_column_drawers_action_enables_column_drawer_drag() {
     let down = host.touch_event(8, ContactPhase::Down, gutter, vp, 401_000_000);
     assert!(down.ui_actions().next().is_none());
     let moved = host.touch_event(8, ContactPhase::Move, to, vp, 405_000_000);
-    assert!(moved.ui_actions().any(|a| matches!(a, UiAction::DragWorkspace {
-        item: DockItem::Group { group }, phase: ContactPhase::Down, ..
-    } if *group == layers_group)));
-    let cancel = host.touch_event(8, ContactPhase::Cancel, to, vp, 406_000_000);
-    assert_eq!(cancel.ui_actions().filter(|a| matches!(a, UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. })).count(), 1);
-    assert!(!host.has_pointer_capture());
+    assert!(!moved.ui_actions().any(|a| matches!(a, UiAction::DragWorkspace { .. })), "a drawer moves only from its grip");
     assert!(host.touch_event(8, ContactPhase::Up, to, vp, 407_000_000).ui_actions().next().is_none());
 
     let grip = host.target_arr(TargetQuery::DrawerGrip(Panel::Layers)).expect("drawer:layers");
@@ -1771,7 +1766,7 @@ fn mounted_tool_setting_drag_uses_original_leaf_axis_and_panel_ancestors() {
         let moved = host.touch_event(1, ContactPhase::Move, pos, viewport, 11_000_000);
         let actions: Vec<_> = moved.ui_actions().collect();
         let dragged = actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { item: DockItem::Group { .. }, phase: ContactPhase::Down, .. }));
-        assert_eq!(dragged, start_role != "trough", "{start_role}: {actions:?}");
+        assert!(!dragged, "{start_role} moves the panel only from its grip: {actions:?}");
         assert_eq!(actions.iter().any(|a| matches!(a, UiAction::ToolSettingContact { .. })), start_role == "trough", "{start_role}: {actions:?}");
         let released = host.touch_event(1, ContactPhase::Up, pos, viewport, 21_000_000);
         assert!(!host.has_pointer_capture() && released.consumed, "{start_role} did not release");
@@ -12565,7 +12560,7 @@ fn source_dialog_offers_profiles_and_enables_apply_once_the_comparison_is_ready(
 }
 
 #[test]
-fn mounted_panel_controls_claim_only_their_own_drag_and_a_finger_moves_the_panel_from_anywhere_else() {
+fn mounted_panel_controls_claim_only_their_own_drag_and_never_move_the_panel() {
     let viewport = [1440., 900.];
     let mut checked = std::collections::BTreeSet::new();
     for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
@@ -12600,10 +12595,7 @@ fn mounted_panel_controls_claim_only_their_own_drag_and_a_finger_moves_the_panel
                 .into_iter().enumerate().flat_map(|(step, (phase, [dx, dy]))|
                     host.touch_event(1, phase, [at[0] + dx, at[1] + dy], viewport, (step as u64 + 1) * 10_000_000).into_ui_actions().collect::<Vec<_>>())
                 .collect();
-            assert!(actions.iter().all(|a| matches!(a, UiAction::DragWorkspace { .. })), "{preset:?} {panel:?} {kind}: {actions:?}");
-            if unclaimed[0] != 0. {
-                assert!(actions.iter().any(|a| matches!(a, UiAction::DragWorkspace { phase: ContactPhase::Down, .. })), "{preset:?} {panel:?} {kind} moves its panel");
-            }
+            assert!(actions.is_empty(), "{preset:?} {panel:?} {kind} neither activates nor moves its panel: {actions:?}");
             if kind == "menu" {
                 let mut host = fresh();
                 host.touch_event(1, ContactPhase::Down, at, viewport, 10_000_000);

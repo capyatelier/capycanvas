@@ -430,10 +430,6 @@ impl WorkspaceController {
                     state.workspace.canvas_view_info_pressed = true;
                     Update::consumed().with_capture()
                 }
-                Some(P::GroupBody { group, .. } | P::DrawerBody { id: crate::hit::DrawerId::Column { group, .. }, .. })
-                    if matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_) | ctk::GestureIntent::Hold)) => {
-                    start_group_drag(state, group, DockItem::Group { group }).map_or_else(Update::consumed, |intent| Update::intent(intent).with_capture())
-                }
                 Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },

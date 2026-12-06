@@ -98,7 +98,7 @@ impl Component for CapyComponent {
             return match part {
                 W::CollapsedColumnIcon { .. } => Some(G::TAP | G::HOLD_DRAG),
                 W::CollapsedColumnBody { .. } if ctk::allows_long_press(ev.source) => Some(G::TAP),
-                W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => Some(G::DRAG),
+                W::GroupBody { .. } | W::DrawerBody { id: DrawerId::Column { .. }, .. } => Some(G::NONE),
                 _ => None,
             };
         }
