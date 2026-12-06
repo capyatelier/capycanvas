@@ -18,13 +18,10 @@ pub fn curve_remove(rect: Rect, inset: f32, epoch: u64, pos: [f32; 2], point_cou
 }
 
 pub fn curve_key(epoch: u64, key: &KeyPress) -> Option<[CurveEditorAction; 2]> {
-    let key_event = match key.keysym {
-        KEYSYM_LEFT => "ArrowLeft", KEYSYM_RIGHT => "ArrowRight", KEYSYM_UP => "ArrowUp", KEYSYM_DOWN => "ArrowDown",
-        KEYSYM_DELETE => "Delete", KEYSYM_BACKSPACE => "Backspace",
-        _ => return None,
-    };
+    if !matches!(key.keysym, KEYSYM_LEFT | KEYSYM_RIGHT | KEYSYM_UP | KEYSYM_DOWN | KEYSYM_DELETE | KEYSYM_BACKSPACE) { return None; }
+    let key_event = key.name()?.name;
     let modifiers = layer_ui::Modifiers { command: key.modifiers.ctrl || key.modifiers.logo, shift: key.modifiers.shift, alt: key.modifiers.alt };
-    Some([true, false].map(|pressed| CurveEditorAction::Key { epoch, key_event: key_event.into(), pressed, repeat: false, modifiers }))
+    Some([true, false].map(|pressed| CurveEditorAction::Key { epoch, key_event: key_event.clone(), pressed, repeat: false, modifiers }))
 }
 
 pub struct CurveEditor<'a> {

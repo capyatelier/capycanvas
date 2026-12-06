@@ -26,3 +26,11 @@ fn k3_holding_alt_samples_colour_until_alt_is_released() {
     owner.turn();
     assert!(!owner.session().command(CommandId::Eyedropper).selected);
 }
+
+#[test]
+fn k2_window_focus_loss_ends_held_keys() {
+    let mut owner = held(0x20, " ");
+    owner.send(super::OwnerMsg::Blur);
+    owner.turn();
+    assert_eq!(owner.session().navigation_mode(), None, "focus loss releases the held Space");
+}

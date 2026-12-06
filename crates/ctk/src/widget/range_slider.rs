@@ -3,9 +3,7 @@ use ctk_scene::{Color, Radii, Rect};
 use crate::dispatch::{PointerEvent, PointerPhase};
 use crate::paint::PaintCtx;
 use crate::style::{Border, FocusRing};
-use crate::text_edit::{
-    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KeyPress,
-};
+use crate::text_edit::{KEYSYM_ESCAPE, KeyPress};
 
 pub const RANGE_SLIDER_INSET: f32 = 8.0;
 const GRAB_RADIUS: f32 = 12.0;
@@ -174,11 +172,8 @@ impl RangeSliderState {
         if key.keysym == KEYSYM_ESCAPE && self.active_handle.is_some() {
             return self.cancel();
         }
-        let delta = match key.keysym {
-            KEYSYM_LEFT | KEYSYM_DOWN => -if key.modifiers.shift { fine_step } else { step },
-            KEYSYM_RIGHT | KEYSYM_UP => if key.modifiers.shift { fine_step } else { step },
-            _ => return RangeSliderOutcome::Ignored,
-        };
+        let Some(steps) = crate::text_edit::slider_key_steps(key) else { return RangeSliderOutcome::Ignored };
+        let delta = steps as f32 * if key.modifiers.shift { fine_step } else { step };
         let handle = self.active_handle.unwrap_or(self.focused_handle).min(1);
         let mut next = values;
         next[usize::from(handle)] += delta;
@@ -293,7 +288,7 @@ mod tests {
     use super::*;
     use crate::dispatch::MouseButton;
     use crate::retained::SubtreeBuilder;
-    use crate::text_edit::KeyModifiers;
+    use crate::text_edit::{KEYSYM_LEFT, KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KeyModifiers};
 
     fn mouse(phase: PointerPhase, x: f32) -> PointerEvent {
         PointerEvent::mouse(MouseButton::Primary, phase, [x, 12.0], [300.0, 100.0], 1)
@@ -320,6 +315,18 @@ mod tests {
             RangeSliderOutcome::Restored([0.2, 0.8]),
         );
         assert!(!state.is_dragging());
+    }
+
+    #[test]
+    fn k10_page_keys_move_sliders_dials_and_ranges_ten_steps() {
+        let page = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() };
+        let mut state = RangeSliderState::new();
+        state.set_focused_handle(1);
+        let RangeSliderOutcome::Changed { values, .. } = state.handle_key(&page(KEYSYM_PAGE_UP), [0.0, 0.05], 0.01, 0.001, 0.05) else { panic!("Page Up moves the range") };
+        assert!((values[1] - 0.15).abs() < 1e-6, "{values:?}");
+        let mut dial = crate::widget::dial::DialState::default();
+        assert!(matches!(dial.handle_key(&page(KEYSYM_PAGE_DOWN), 90.0, None), crate::widget::dial::DialOutcome::Changed { degrees, .. } if (degrees - 80.0).abs() < 1e-9));
+        assert_eq!(crate::text_edit::slider_key_steps(&page(KEYSYM_PAGE_UP)), Some(crate::text_edit::PAGE_STEPS));
     }
 
     #[test]

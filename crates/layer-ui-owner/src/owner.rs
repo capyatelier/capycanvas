@@ -3522,6 +3522,7 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::ReleaseKeys => self.rt.unfocused_input(layer_ui::UiInput::ReleaseKeys),
+            OwnerMsg::Blur => self.rt.unfocused_input(layer_ui::UiInput::Blur),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);

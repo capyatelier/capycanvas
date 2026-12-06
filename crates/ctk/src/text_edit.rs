@@ -73,6 +73,82 @@ impl HeldKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyName {
+    pub name: String,
+    pub latin: Option<String>,
+}
+
+impl KeyPress {
+    pub fn name(&self) -> Option<KeyName> {
+        let named = |name: &str| Some(KeyName { name: name.into(), latin: None });
+        let character = |c: char| (!c.is_control()).then(|| KeyName { name: c.into(), latin: None });
+        match self.keysym {
+            0xffe1 => named("Shift_L"),
+            0xffe2 => named("Shift_R"),
+            0xffe3 => named("Control_L"),
+            0xffe4 => named("Control_R"),
+            0xffe5 => named("Caps_Lock"),
+            0xffe6 => named("Shift_Lock"),
+            0xffe7 => named("Meta_L"),
+            0xffe8 => named("Meta_R"),
+            0xffe9 => named("Alt_L"),
+            0xffea => named("Alt_R"),
+            0xffeb => named("Super_L"),
+            0xffec => named("Super_R"),
+            0xffed => named("Hyper_L"),
+            0xffee => named("Hyper_R"),
+            KEYSYM_BACKSPACE => named("Backspace"),
+            KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB => named("Tab"),
+            KEYSYM_RETURN | KEYSYM_KP_ENTER => named("Enter"),
+            KEYSYM_ESCAPE => named("Escape"),
+            KEYSYM_HOME => named("Home"),
+            KEYSYM_LEFT => named("ArrowLeft"),
+            KEYSYM_UP => named("ArrowUp"),
+            KEYSYM_RIGHT => named("ArrowRight"),
+            KEYSYM_DOWN => named("ArrowDown"),
+            KEYSYM_PAGE_UP => named("PageUp"),
+            KEYSYM_PAGE_DOWN => named("PageDown"),
+            KEYSYM_END => named("End"),
+            0xff63 => named("Insert"),
+            KEYSYM_DELETE => named("Delete"),
+            0x1008ff11 => named("XF86AudioLowerVolume"),
+            0x1008ff12 => named("XF86AudioMute"),
+            0x1008ff13 => named("XF86AudioRaiseVolume"),
+            0x1008ff14 => named("XF86AudioPlay"),
+            0x1008ff16 => named("XF86AudioPrev"),
+            0x1008ff17 => named("XF86AudioNext"),
+            0x1008ff31 => named("XF86AudioPause"),
+            0xffbe..=0xffe0 => Some(KeyName { name: format!("F{}", self.keysym - 0xffbe + 1), latin: None }),
+            0xffab => named("+"),
+            0xffad => named("-"),
+            0xffb0..=0xffb9 => character(char::from(b'0' + (self.keysym - 0xffb0) as u8)),
+            0x0020..=0x007e => {
+                let ascii = char::from(self.keysym as u8).to_string();
+                Some(if !self.utf8.is_empty() && !self.modifiers.ctrl && !self.modifiers.alt && !self.modifiers.logo {
+                    KeyName { name: self.utf8.clone(), latin: Some(ascii) }
+                } else {
+                    KeyName { name: ascii, latin: None }
+                })
+            }
+            0x0100_0000..=0x0110_ffff => character(char::from_u32(self.keysym - 0x0100_0000)?),
+            keysym => self.utf8.chars().next().or_else(|| char::from_u32(keysym).filter(|_| keysym < 0xff00)).and_then(character),
+        }
+    }
+}
+
+pub const PAGE_STEPS: f64 = 10.0;
+
+pub fn slider_key_steps(key: &KeyPress) -> Option<f64> {
+    match key.keysym {
+        KEYSYM_RIGHT | KEYSYM_UP => Some(1.0),
+        KEYSYM_LEFT | KEYSYM_DOWN => Some(-1.0),
+        KEYSYM_PAGE_UP => Some(PAGE_STEPS),
+        KEYSYM_PAGE_DOWN => Some(-PAGE_STEPS),
+        _ => None,
+    }
+}
+
 pub fn activation_key(key: &KeyPress) -> bool {
     !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo
         && matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE)
@@ -592,6 +668,20 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod context_menu_keys {
     use super::*;
+
+    #[test]
+    fn l7_key_names_follow_gtk_for_named_function_media_modifier_and_printable_keys() {
+        let press = |keysym: u32, utf8: &str| KeyPress { keysym, utf8: utf8.into(), modifiers: KeyModifiers::default() };
+        let name = |keysym: u32, utf8: &str| press(keysym, utf8).name().map(|name| name.name);
+        for (keysym, expected) in [(KEYSYM_ESCAPE, "Escape"), (KEYSYM_KP_ENTER, "Enter"), (KEYSYM_ISO_LEFT_TAB, "Tab"), (KEYSYM_LEFT, "ArrowLeft"),
+            (KEYSYM_PAGE_DOWN, "PageDown"), (0xffe9, "Alt_L"), (0xffe1, "Shift_L"), (0xffbe, "F1"), (0xffca, "F13"), (0xffd5, "F24"),
+            (0x1008ff14, "XF86AudioPlay"), (0xffb7, "7"), (0xffab, "+")] {
+            assert_eq!(name(keysym, "").as_deref(), Some(expected), "{keysym:#x}");
+        }
+        assert_eq!(press(0x31, "!").name(), Some(KeyName { name: "!".into(), latin: Some("1".into()) }));
+        assert_eq!(name(0x0100_0444, "").as_deref(), Some("ф"));
+        assert_eq!(name(0xff61, ""), None, "an unnamed function key is not a stray character");
+    }
 
     #[test]
     fn context_menu_and_shift_f10_are_distinct_from_other_shortcuts() {

@@ -164,6 +164,7 @@ pub enum OwnerMsg {
         input_ns: u64,
     },
     ReleaseKeys,
+    Blur,
     SelectDrawingTab(String),
     CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },

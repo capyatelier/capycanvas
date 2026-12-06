@@ -3552,7 +3552,7 @@ impl Dispatch<WlKeyboard, ()> for ShellState {
                 let keysym = kb.map_or_else(|| match key {
                     1 => ctk::text_edit::KEYSYM_ESCAPE, 14 => ctk::text_edit::KEYSYM_BACKSPACE,
                     28 => ctk::text_edit::KEYSYM_RETURN, _ => 0,
-                }, |kb| kb.key_get_one_sym(kc).into());
+                }, |kb| shortcut_keysym(kb, kc));
                 let key = match phase {
                     wl_keyboard::KeyState::Pressed => {
                         state.serials.record_keyboard(serial);
@@ -4053,8 +4053,33 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
     }
 }
 
+fn shortcut_keysym(state: &xkb::State, key: xkb::Keycode) -> u32 {
+    let latin = |keysym: u32| (0x20..=0x7e).contains(&keysym);
+    let keysym: u32 = state.key_get_one_sym(key).into();
+    if latin(keysym) { return keysym; }
+    let keymap = state.get_keymap();
+    let level = state.key_get_level(key, state.key_get_layout(key));
+    (0..keymap.num_layouts_for_key(key))
+        .find_map(|layout| keymap.key_get_syms_by_level(key, layout, level).iter().map(|&sym| u32::from(sym)).find(|&sym| latin(sym)))
+        .unwrap_or(keysym)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k4_non_latin_layouts_keep_the_latin_shortcut_key_and_their_own_text() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(&context, "", "", "us,ru", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).expect("us and ru layouts");
+        let mut state = xkb::State::new(&keymap);
+        let z = xkb::Keycode::new(44 + 8);
+        assert_eq!(shortcut_keysym(&state, z), u32::from('z'));
+        state.update_mask(0, 0, 0, 0, 0, 1);
+        assert_eq!(state.key_get_utf8(z), "я");
+        assert_eq!(shortcut_keysym(&state, z), u32::from('z'), "Ctrl+Z still undoes on a Russian layout");
+        let press = ctk::KeyPress { keysym: shortcut_keysym(&state, z), utf8: state.key_get_utf8(z), modifiers: Default::default() };
+        assert_eq!(press.name(), Some(ctk::KeyName { name: "я".into(), latin: Some("z".into()) }));
+    }
+
     use super::*;
     use ctk_runtime::platform::LoopWaker;
 

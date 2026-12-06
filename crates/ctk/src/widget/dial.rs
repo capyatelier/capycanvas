@@ -3,10 +3,7 @@ use ctk_scene::{Color, PolylineVertex, Radii, Rect, ShapeKind};
 use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::paint::PaintCtx;
 use crate::style::{Border, FocusRing};
-use crate::text_edit::{
-    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KeyModifiers,
-    KeyPress,
-};
+use crate::text_edit::{KEYSYM_ESCAPE, KEYSYM_HOME, KeyModifiers, KeyPress};
 
 const DIAL_SNAP_DEGREES: f64 = 15.0;
 const DIAL_SNAP_RADII: f32 = 2.0;
@@ -167,11 +164,8 @@ impl DialState {
             };
         }
         let step = if key.modifiers.shift { DIAL_SNAP_DEGREES } else { 1.0 };
-        let delta = match key.keysym {
-            KEYSYM_RIGHT | KEYSYM_UP => step,
-            KEYSYM_LEFT | KEYSYM_DOWN => -step,
-            _ => return DialOutcome::Ignored,
-        };
+        let Some(steps) = crate::text_edit::slider_key_steps(key) else { return DialOutcome::Ignored };
+        let delta = step * steps;
         DialOutcome::Changed { degrees: Self::wrap_degrees(current_deg + delta), commit: true }
     }
 

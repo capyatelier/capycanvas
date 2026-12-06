@@ -5,7 +5,7 @@ use crate::{Update, UpdateOp};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{Border, FocusRing, TextInputCatalog, TypeStyle};
-use crate::text_edit::{ImeCursorState, ImeEvent, KEYSYM_ESCAPE, KeyModifiers, KeyPress};
+use crate::text_edit::{ImeCursorState, ImeEvent, KEYSYM_ESCAPE, KeyModifiers, KeyPress, slider_key_steps};
 use crate::widget::dial::{DialOutcome, DialState};
 use crate::widget::range_slider::{RANGE_SLIDER_INSET, RangeSliderOutcome, RangeSliderState};
 use crate::widget::text_field::{TextField, TextFieldEvent, TextFieldView};
@@ -665,11 +665,11 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         target: impl FnOnce(bool) -> Option<NumericTarget<K, P>>,
         focused: impl Fn(&K) -> bool,
     ) -> Option<NumericControlsUpdate<K>> {
-        use crate::text_edit::{KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, KEYSYM_DOWN, KEYSYM_HOME, KEYSYM_END};
+        use crate::text_edit::{KEYSYM_HOME, KEYSYM_END};
         if self.is_active() { return self.handle_key(key); }
         if key.modifiers.ctrl || key.modifiers.alt || key.modifiers.logo { return None; }
         let edit = crate::text_edit::activation_key(key);
-        if !edit && !matches!(key.keysym, KEYSYM_LEFT | KEYSYM_RIGHT | KEYSYM_UP | KEYSYM_DOWN | KEYSYM_HOME | KEYSYM_END) { return None; }
+        if !edit && !matches!(key.keysym, KEYSYM_HOME | KEYSYM_END) && slider_key_steps(key).is_none() { return None; }
         match target(edit)? {
             NumericTarget::Readout(field) if edit => Some(self.begin_keyboard_field(field)),
             NumericTarget::Dial(dial) if !edit => { self.focus_dial(dial); self.handle_key(key) }
@@ -682,7 +682,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                 let value = match key.keysym {
                     KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
                     KEYSYM_END => policy.value_at(f64::from(value), 1.0),
-                    _ => policy.step(f64::from(value), if matches!(key.keysym, KEYSYM_LEFT | KEYSYM_DOWN) { -1.0 } else { 1.0 }, false),
+                    _ => policy.step(f64::from(value), slider_key_steps(key)?, false),
                 } as f32;
                 Some(Update::intent(NumericControlAction::DirectValue { id, value }).with_rebuild())
             }

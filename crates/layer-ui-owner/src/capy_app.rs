@@ -518,72 +518,7 @@ pub(crate) fn key_press_to_ui_input(
     pressed: bool,
     modifiers: layer_ui::Modifiers,
 ) -> Option<layer_ui::UiInput> {
-    let (name, latin) = match key.keysym {
-        0xffe1 => ("shift_l".to_owned(), None),
-        0xffe2 => ("shift_r".to_owned(), None),
-        0xffe3 => ("control_l".to_owned(), None),
-        0xffe4 => ("control_r".to_owned(), None),
-        0xffe5 => ("caps_lock".to_owned(), None),
-        0xffe6 => ("shift_lock".to_owned(), None),
-        0xffe7 => ("meta_l".to_owned(), None),
-        0xffe8 => ("meta_r".to_owned(), None),
-        0xffe9 => ("alt_l".to_owned(), None),
-        0xffea => ("alt_r".to_owned(), None),
-        0xffeb => ("super_l".to_owned(), None),
-        0xffec => ("super_r".to_owned(), None),
-        0xffed => ("hyper_l".to_owned(), None),
-        0xffee => ("hyper_r".to_owned(), None),
-        0xff08 => ("backspace".to_owned(), None),
-        0xff09 | 0xfe20 => ("tab".to_owned(), None),
-        0xff0d | 0xff8d => ("enter".to_owned(), None),
-        0xff1b => ("escape".to_owned(), None),
-        0xff50 => ("home".to_owned(), None),
-        0xff51 => ("arrowleft".to_owned(), None),
-        0xff52 => ("arrowup".to_owned(), None),
-        0xff53 => ("arrowright".to_owned(), None),
-        0xff54 => ("arrowdown".to_owned(), None),
-        0xff55 => ("pageup".to_owned(), None),
-        0xff56 => ("pagedown".to_owned(), None),
-        0xff57 => ("end".to_owned(), None),
-        0xff63 => ("insert".to_owned(), None),
-        0xffff => ("delete".to_owned(), None),
-        0x1008ff11 => ("audiolowervolume".to_owned(), None),
-        0x1008ff12 => ("audiomute".to_owned(), None),
-        0x1008ff13 => ("audioraisevolume".to_owned(), None),
-        0x1008ff14 => ("audioplay".to_owned(), None),
-        0x1008ff16 => ("audioprev".to_owned(), None),
-        0x1008ff17 => ("audionext".to_owned(), None),
-        0x1008ff31 => ("audiopause".to_owned(), None),
-        0xffbe..=0xffc9 => (format!("f{}", key.keysym - 0xffbe + 1), None),
-        0xffab => ("+".to_owned(), None),
-        0xffad => ("-".to_owned(), None),
-        0xffb0..=0xffb9 => (((b'0' + (key.keysym - 0xffb0) as u8) as char).to_string(), None),
-        0x0020..=0x007e => {
-            let ascii = (key.keysym as u8 as char).to_string();
-            if !key.utf8.is_empty()
-                && !key.modifiers.ctrl
-                && !key.modifiers.alt
-                && !key.modifiers.logo
-            {
-                (key.utf8.clone(), Some(ascii))
-            } else {
-                (ascii, None)
-            }
-        }
-        0x0100_0000..=0x0110_ffff => {
-            let ch = char::from_u32(key.keysym - 0x0100_0000).filter(|c| !c.is_control())?;
-            (ch.to_string(), None)
-        }
-        _ => {
-            let ch = key
-                .utf8
-                .chars()
-                .next()
-                .filter(|c| !c.is_control())
-                .or_else(|| char::from_u32(key.keysym).filter(|c| !c.is_control()))?;
-            (ch.to_string(), None)
-        }
-    };
+    let ctk::KeyName { name, latin } = key.name()?;
     Some(layer_ui::UiInput::Key {
         key: name,
         latin,
@@ -756,6 +691,7 @@ pub struct CapyCtkApp {
     chrome: ChromePublisher,
     env_dark_override: Option<bool>,
     owner_keys: Vec<KeyPress>,
+    owner_repeat: Option<ctk::HeldKey>,
     key_modifiers: ctk::KeyModifiers,
 }
 
@@ -782,11 +718,13 @@ impl CapyCtkApp {
             },
             env_dark_override: dark_theme_override_from_env(),
             owner_keys: Vec::new(),
+            owner_repeat: None,
             key_modifiers: ctk::KeyModifiers::default(),
         }
     }
 
     fn release_owner_key(&mut self, end: ctk::KeyEnd, input_ns: u64, outcome: &mut InputOutcome<CapyAction>) {
+        self.owner_repeat.take_if(|held| end == ctk::KeyEnd::Cancel || end == ctk::KeyEnd::Released(held.press.keysym));
         match end {
             ctk::KeyEnd::Released(keysym) => {
                 if let Some(index) = self.owner_keys.iter().position(|key| key.keysym == keysym) {
@@ -981,6 +919,7 @@ impl CtkApp for CapyCtkApp {
                         outcome.consumed = true;
                     } else {
                         if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) { self.owner_keys.push(key.clone()); }
+                        if let ctk::KeyPhase::Down(repeat) = phase { self.owner_repeat = repeat.map(|repeat| ctk::HeldKey::new(&key, Some(repeat), now_ns)); }
                         outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns }));
                     }
                 }
@@ -1055,7 +994,9 @@ impl CtkApp for CapyCtkApp {
                 let mut out = self.host.end_key(ctk::KeyEnd::Cancel, now_ns);
                 self.host.dismiss_all_popups(&mut out);
                 let mut outcome = self.convert_outcome(out, now_ns);
-                self.release_owner_key(ctk::KeyEnd::Cancel, now_ns, &mut outcome);
+                self.owner_keys.clear();
+                self.owner_repeat = None;
+                outcome.push_action(CapyAction(OwnerMsg::Blur));
                 outcome
             }
             AppInput::WindowFocus { focused: true, .. } => InputOutcome::default(),
@@ -1065,7 +1006,13 @@ impl CtkApp for CapyCtkApp {
             }
             AppInput::TimerTick { now_ns } => {
                 let out = self.host.tick_timers(now_ns);
-                self.convert_outcome(out, now_ns)
+                let mut outcome = self.convert_outcome(out, now_ns);
+                if let Some(held) = self.owner_repeat.as_mut().filter(|held| held.deadline().is_some_and(|due| now_ns >= due)) {
+                    held.advance(now_ns);
+                    let key = KeyPress { modifiers: self.key_modifiers, ..held.press.clone() };
+                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns: now_ns }));
+                }
+                outcome
             }
         }
     }
@@ -1394,7 +1341,7 @@ impl CtkApp for CapyCtkApp {
     }
 
     fn next_timer_ns(&self) -> Option<u64> {
-        self.host.next_timer_ns()
+        self.host.next_timer_ns().into_iter().chain(self.owner_repeat.as_ref().and_then(ctk::HeldKey::deadline)).min()
     }
 }
 
@@ -1519,11 +1466,11 @@ mod tests {
             (b'N' as u32, ctrl_shift, "N", true, true),
             (b'z' as u32, ctrl, "z", true, false),
             (b'y' as u32, ctrl, "y", true, false),
-            (0xff1b, none, "escape", false, false),
-            (0xff0d, none, "enter", false, false),
-            (0xff8d, none, "enter", false, false),
-            (0xff51, none, "arrowleft", false, false),
-            (0xffbe, none, "f1", false, false),
+            (0xff1b, none, "Escape", false, false),
+            (0xff0d, none, "Enter", false, false),
+            (0xff8d, none, "Enter", false, false),
+            (0xff51, none, "ArrowLeft", false, false),
+            (0xffbe, none, "F1", false, false),
         ];
 
         for (keysym, mods, expected_key, expected_cmd, expected_shift) in cases {
@@ -1559,7 +1506,7 @@ mod tests {
             },
         };
         assert!(matches!(key_press_to_ui_input(&shift_only, true, layer_ui::Modifiers::default()),
-            Some(layer_ui::UiInput::Key { key, .. }) if key == "shift_l"));
+            Some(layer_ui::UiInput::Key { key, .. }) if key == "Shift_L"));
     }
 
     #[test]
@@ -2148,6 +2095,25 @@ mod tests {
             snap = snap.publish_session(&mut session, c, seq);
         }
         (session, snap, seq)
+    }
+
+    #[test]
+    fn k11_a_held_canvas_shortcut_key_repeats_until_release() {
+        use ctk_runtime::ui::{AppInput, CtkApp};
+        let (owner, _inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let key = KeyPress { keysym: u32::from(']'), utf8: "]".into(), modifiers: Default::default() };
+        let mut owner_keys = |input| app.handle_input(input).ops.into_iter().filter_map(|op| match op {
+            OutcomeOp::Action(CapyAction(OwnerMsg::Key { pressed, .. })) => Some(pressed),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let phase = ctk::KeyPhase::Down(ctk::KeyRepeat::from_rate(25, 500));
+        assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::Press { key: key.clone(), phase }, input_ns: 0, now_ns: 0 }), [true]);
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 400_000_000 }), [] as [bool; 0]);
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 500_000_000 }), [true], "the held key repeats after the delay");
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 540_000_000 }), [true], "then at the repeat rate");
+        assert_eq!(owner_keys(AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(key.keysym)), input_ns: 0, now_ns: 550_000_000 }), [false]);
+        assert_eq!(owner_keys(AppInput::TimerTick { now_ns: 600_000_000 }), [] as [bool; 0]);
     }
 
     #[test]

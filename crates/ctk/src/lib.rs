@@ -112,7 +112,7 @@ pub use style::{
 pub use swipe::{SwipeMotion, SwipeReveal, swipe_progress};
 pub use text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
-    HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, KeyRepeat,
+    HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyName, KeyPhase, KeyPress, KeyRepeat,
 };
 pub use tree::{
     PodDamageTracker, StableTransformPool, WidgetId,
