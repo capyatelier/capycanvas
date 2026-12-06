@@ -2051,7 +2051,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         position: [f32; 2],
         viewport: [f32; 2],
         tabs: std::sync::Arc<[TabHit]>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());
@@ -2081,7 +2081,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.interaction.keep_chrome_until_contact = false;
             }
-            return Ok(());
+            return Ok(false);
         }
         self.workspace_drag_tabs = tabs;
         self.interaction.viewport = Some(viewport);
@@ -2094,7 +2094,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .column_drawer_groups(&self.state.workspace.layout, &self.state.phone, viewport),
             );
             if let DockItem::Column { column } = item {
-                let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(()) };
+                let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(false) };
                 self.workspace_history.begin_named(
                     &self.state.workspace,
                     LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
@@ -2118,14 +2118,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     viewport,
                 });
                 self.state.customization = CustomizationState::default();
-                return Ok(());
+                return Ok(false);
             }
             if let DockItem::Tile { panel, tile } = item {
                 let index = self.state.workspace.layout.panel(panel).ok().and_then(|p| p.tiles().iter().position(|t| t.id == tile));
                 let Some(source) = layout.groups.iter().filter(|g| g.active == panel).find_map(|g| {
                     let b = *g.tiles.as_ref()?.tiles.get(index?)?;
                     Some(Bounds { x: g.body().x + b.x, y: g.body().y + b.y, ..b })
-                }) else { return Ok(()) };
+                }) else { return Ok(false) };
                 self.workspace_history.begin_named(
                     &self.state.workspace,
                     LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
@@ -2135,7 +2135,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     floating: None, preview: None, offset: [position[0] - source.x, position[1] - source.y], press: position,
                     chrome_visible: true, moved: false, drawer: None, position, viewport,
                 });
-                return Ok(());
+                return Ok(false);
             }
             // Collapsed icon tiles are panel sources too. Keep their small
             // pickup bounds so tear-off starts from the icon, without opening
@@ -2181,7 +2181,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         ))
                     })
             else {
-                return Ok(());
+                return Ok(false);
             };
             let normalized = if source_count == 1 {
                 DockItem::Group { group: source_id }
@@ -2246,15 +2246,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 drawer_tiles: std::mem::take(&mut self.state.customization.drawer_tiles),
                 ..CustomizationState::default()
             };
-            return Ok(());
+            return Ok(false);
         }
-        let Some(mut drag) = self.workspace_drag.filter(|d| d.original == item) else { return Ok(()) };
+        let Some(mut drag) = self.workspace_drag.filter(|d| d.original == item) else { return Ok(false) };
         if self.state.phone_presentation(viewport).is_some() {
             self.workspace_drag = None;
             self.workspace_tab_drag = None;
             self.workspace_history.cancel(&mut self.state.workspace);
             self.interaction.keep_chrome_until_contact = false;
-            return Ok(());
+            return Ok(false);
         }
         drag.position = position;
         drag.viewport = viewport;
@@ -2335,6 +2335,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             )?;
         }
         self.workspace_drag = Some(drag);
+        let mut torn = None;
         if phase == ContactPhase::Up {
             if drag.moved
                 && let Some(hint) = self.drop_hint(viewport, position, &self.workspace_drag_tabs, item, None)
@@ -2343,6 +2344,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .workspace
                     .layout
                     .move_item(viewport, drag.item, hint.target)?;
+            } else if let Some(grab) = self.tile_dropped_outside_its_toolbar(drag.item, drag.moved, position, viewport) {
+                torn = Some(grab);
             } else if drag.moved
                 && let (Some(group), Some(preview)) = (drag.floating, drag.preview)
             {
@@ -2373,7 +2376,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             self.interaction.keep_chrome_until_contact = false;
         }
-        Ok(())
+        let Some(grab) = torn else { return Ok(false) };
+        for phase in [ContactPhase::Down, ContactPhase::Up] { self.drag_bubble(grab, phase, position, viewport)?; }
+        Ok(true)
+    }
+
+    fn tile_dropped_outside_its_toolbar(&mut self, item: DockItem, moved: bool, position: [f32; 2], viewport: [f32; 2]) -> Option<BubbleGrab> {
+        let DockItem::Tile { panel, tile } = item else { return None };
+        let control = self.state.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control;
+        let inside = self.layout(viewport).groups.iter().any(|g| g.active == panel && g.bounds.contains(position[0], position[1]));
+        (moved && !inside && BubbleSource::for_control(control).is_some()).then_some(BubbleGrab::Tile { panel, tile })
     }
 
     /// A preview is offered only when the same transactional move will succeed.
@@ -3936,8 +3948,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 viewport,
                 tabs,
             } => {
-                self.drag_workspace(item, phase, position, viewport, tabs)?;
-                (LAYOUT | CUSTOMIZATION, false)
+                let torn = self.drag_workspace(item, phase, position, viewport, tabs)?;
+                (LAYOUT | CUSTOMIZATION | if torn { BUBBLES } else { 0 }, false)
             }
             UiAction::ResizeFloating {
                 group,

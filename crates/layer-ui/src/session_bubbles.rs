@@ -1299,7 +1299,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
 
-    fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Result<UiChange, String> {
+    pub(crate) fn drag_bubble(&mut self, grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Result<UiChange, String> {
         valid_viewport(viewport)?;
         if !position.into_iter().all(f32::is_finite) {
             return Err("Invalid drag position".into());

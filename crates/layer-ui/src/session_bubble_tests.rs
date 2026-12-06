@@ -3278,3 +3278,29 @@ fn published_snapshots_carry_the_running_stroke_fade_and_each_bubble_menu() {
         assert_eq!(*snapshot.faded_bubbles, *faded, "{phase:?}");
     }
 }
+
+#[test]
+fn a_held_tile_dropped_outside_any_dock_and_its_toolbar_becomes_a_bubble_at_the_drop() {
+    let mut s = desk();
+    let layout = s.layout(VIEW);
+    let (panel, tile, from) = layout.groups.iter().find_map(|g| {
+        let tiles = s.state.workspace.layout.panel(g.active).ok()?.tiles().to_vec();
+        let grid = g.tiles.as_ref()?;
+        tiles.iter().zip(&grid.tiles).find(|(t, _)| BubbleSource::for_control(t.control).is_some())
+            .map(|(t, b)| (g.active, t.id, [g.body().x + b.x + b.width * 0.5, g.body().y + b.y + b.height * 0.5]))
+    }).expect("a toolbar tile with a bubble");
+    let item = DockItem::Tile { panel, tile };
+    let nudge = [from[0] + 2., from[1] + 2.];
+    for (drop, bubbles) in [(nudge, 0), (FAR, 1)] {
+        for (phase, at) in [(ContactPhase::Down, from), (ContactPhase::Move, [from[0] + 40., from[1] + 40.]), (ContactPhase::Move, drop), (ContactPhase::Up, drop)] {
+            s.dispatch(UiAction::DragWorkspace { item, phase, position: at, viewport: VIEW, tabs: Default::default() }).unwrap();
+        }
+        assert_eq!(s.bubbles().len(), bubbles, "drop at {drop:?}");
+    }
+    let bubble = s.bubbles().into_iter().next().unwrap();
+    assert_eq!(s.state.workspace.layout.bubbles.get(bubble.id).unwrap().source, BubbleSource::for_control(
+        s.state.workspace.layout.panel(panel).unwrap().tiles().iter().find(|t| t.id == tile).unwrap().control).unwrap());
+    let placed = s.bubble_placements().into_iter().find(|p| p.id == bubble.id).unwrap();
+    assert!((placed.center[0] - FAR[0]).hypot(placed.center[1] - FAR[1]) < 1., "the bubble lands at the drop: {placed:?}");
+    assert!(s.state.workspace.layout.panel(panel).unwrap().tiles().iter().any(|t| t.id == tile), "the tile stays in its toolbar");
+}
