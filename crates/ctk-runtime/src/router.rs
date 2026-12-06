@@ -1730,6 +1730,13 @@ mod tests {
         assert!(!is_candidate(f.send(touch(2, Move, 348.))));
         assert!(!is_candidate(f.send(touch(2, Up, 348.))));
         assert!(!f.pen(9, PenPhase::Up, [64., 150.], 3).0);
+        f.ui_rx.try_iter().for_each(drop);
+        for (phase, x) in [(PenPhase::Down, 316.), (PenPhase::Move, 350.), (PenPhase::Up, 350.)] {
+            let batch = test_batch(9, BatchKind::Real, &[test_sample(phase, [x, 200.], 4)]);
+            let drawn = f.send(RouterInput::Contact(ContactInput { surface: None, batch, scale: 1., modifiers: KeyModifiers::default(), press_grant: None }));
+            assert!(matches!(drawn.first(), Some(RouterAction::ContentContact { route: ContactRoute::Direct, .. })), "the pen draws in the touch edge reach: {drawn:?}");
+        }
+        assert!(!f.ui_rx.try_iter().any(|message| matches!(message, ShellUiMsg::Pointer { .. })));
     }
 
     #[test]

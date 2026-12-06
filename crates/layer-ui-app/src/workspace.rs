@@ -260,7 +260,6 @@ impl WorkspaceController {
         };
         if !ctx.state().layout.parts.contains(leaf.target) || !ctx.state().snapshot.as_ref().is_some_and(|s| s.layout.workspace_id == snapshot.layout.workspace_id) { return None; }
         let ws = layout.parts.workspace(leaf.target);
-        if !ev.source.is_touch() && !matches!(ws, Some(W::CollapsedColumnIcon { .. })) { return None; }
         let contact = match ws {
             Some(W::GroupBody { .. } | W::CollapsedColumnBody { .. } | W::CollapsedColumnIcon { .. }) => EdgeContact::Free,
             Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => EdgeContact::Pickup,
@@ -1270,6 +1269,73 @@ mod tests {
             assert!(up.ui_actions().next().is_none() && !host.has_pointer_capture());
             snapshot = snap(&mut session, Some(&snapshot), sequence + 1);
             assert!(crate::drawers::find_drawer(&snapshot, id).is_some_and(|d| d.columns.iter().flatten().any(|&p| p == panel)));
+        }
+    }
+
+    #[test]
+    fn pen_and_mouse_open_and_close_columns_with_the_claims_and_snaps_of_touch() {
+        use ctk::{MouseButton, PointerEvent, PointerPhase as Phase, PointerSource};
+        #[derive(Clone, Copy, Debug)]
+        enum Start { DrawerIcon, RailBody, OpenMember }
+        let viewport = [1600., 1000.];
+        let swipe = |start: Start, source: PointerSource| {
+            let mut session = make_session();
+            if let Start::OpenMember = start {
+                adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+                if session.layout(viewport).collapsed.iter().all(|c| c.open.is_none()) {
+                    let icon = session.layout(viewport).collapsed[0].groups[0].icons[0].clone();
+                    let group = session.state().workspace.layout.panel_group(icon.panel).unwrap();
+                    session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: icon.panel } }).unwrap();
+                }
+            } else {
+                let group = session.state().workspace.layout.panel_group(Panel::Layers).unwrap();
+                let column = session.state().workspace.layout.column_for_group(group).unwrap();
+                for action in [CustomizationAction::SetColumnDrawers { column, drawers: matches!(start, Start::DrawerIcon) },
+                    CustomizationAction::SetColumnCollapsed { group: column, collapsed: true }] {
+                    session.dispatch(UiAction::Customize { action }).unwrap();
+                }
+            }
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snap(&mut session, None, 1), 1);
+            host.build_scene(viewport, 1.5, Some(true), 1);
+            host.record_submitted_scene(1);
+            host.ack_scene_presented(1);
+            let r = host.resolved_layout().unwrap();
+            let (from, travel) = if let Start::OpenMember = start {
+                let open = r.collapsed.iter().find_map(|c| c.open.clone()).unwrap();
+                let edge = r.dividers.iter().find(|d| r.open_column_at_divider(d.id) == Some(open.column)).unwrap().bounds;
+                let inward = if open.direction == layer_ui::Edge::Left { 1. } else { -1. };
+                ([edge.x + edge.width * (0.5 + inward * 0.5) + inward * 20., open.bounds.y + 200.], inward * open.bounds.width)
+            } else {
+                let icon = host.target_rect(TargetQuery::Collapsed(Panel::Layers)).unwrap();
+                let rail = r.collapsed.iter().find(|c| c.bounds.contains(icon.x, icon.y)).unwrap();
+                let x = icon.x + icon.width * 0.5;
+                let y = if let Start::RailBody = start { rail.bounds.y + rail.bounds.height - rail.grip.height - 30. } else { icon.y + icon.height * 0.5 };
+                ([x, y], (r.work_area.x + r.work_area.width * 0.5 - x).signum() * 90.)
+            };
+            let leaf = host.hit_probe(&[from])[0].clone().unwrap();
+            let mut actions = Vec::new();
+            for (phase, part, ms) in [(Phase::Down, 0., 1), (Phase::Move, 0.15, 16), (Phase::Move, 0.4, 32), (Phase::Move, 1., 48), (Phase::Up, 1., 60)] {
+                let event = PointerEvent::from_source(source, phase, [from[0] + travel * part, from[1]], viewport, ms * 1_000_000);
+                actions.extend(host.dispatch_pointer_for_scene(event, 1, None).into_ui_actions());
+            }
+            for action in actions.clone() { session.dispatch(action).unwrap(); }
+            let rails = session.layout(viewport).collapsed.iter().map(|c| (c.groups.iter().flat_map(|g| g.icons.iter().map(|i| i.panel)).collect::<Vec<_>>(),
+                c.open.as_ref().map(|o| o.column))).collect::<Vec<_>>();
+            (leaf, actions, session.state().workspace.layout.clone(), rails, session.state().customization.column_drawers.len())
+        };
+        for start in [Start::DrawerIcon, Start::RailBody, Start::OpenMember] {
+            let touch = swipe(start, PointerSource::Touch { id: 5 });
+            let (leaf, actions, _, rails, drawers) = &touch;
+            let claimed = match start {
+                Start::DrawerIcon => *drawers == 1,
+                Start::RailBody => leaf.contains("CollapsedColumnBody") && !rails.iter().any(|(panels, _)| panels.contains(&Panel::Layers)),
+                Start::OpenMember => leaf.contains("GroupBody") && rails.iter().all(|(_, open)| open.is_none()),
+            };
+            assert!(claimed, "{start:?}: touch {leaf} {actions:?}");
+            for source in [PointerSource::Pen { tool_id: 3 }, PointerSource::Mouse { button: MouseButton::Primary }] {
+                assert!(swipe(start, source) == touch, "{start:?}: {source:?} differs from touch");
+            }
         }
     }
 
