@@ -1060,6 +1060,7 @@ impl ShellState {
             double_click: system_double_click(self.scale),
             activated: previous.activated,
             configured: true,
+            ..ShellLayout::default()
         };
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&layout, self.configure_serial, self.resizing, input_ns);
         self.shared.shell.layout.store(Arc::new(layout));

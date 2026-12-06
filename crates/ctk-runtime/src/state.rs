@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
     KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
-    ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, select_scrollable_index,
+    ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, WindowInsets, select_scrollable_index,
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
 use std::collections::HashMap;
@@ -91,6 +91,15 @@ impl SurfaceSize {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayRotation {
+    #[default]
+    R0,
+    R90,
+    R180,
+    R270,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
@@ -104,6 +113,8 @@ pub struct ShellLayout {
     pub double_click: DoubleClickPolicy,
     pub activated: bool,
     pub configured: bool,
+    pub insets: WindowInsets,
+    pub rotation: DisplayRotation,
 }
 
 impl ShellLayout {
@@ -119,6 +130,7 @@ impl ShellLayout {
             self.capabilities,
         )
         .with_double_click(self.double_click)
+        .with_insets(self.insets)
     }
 
     pub fn outer_corner_radius(&self) -> f32 {
@@ -140,6 +152,8 @@ impl Default for ShellLayout {
             double_click: DoubleClickPolicy::default(),
             activated: false,
             configured: false,
+            insets: WindowInsets::default(),
+            rotation: DisplayRotation::R0,
         }
     }
 }

@@ -2042,6 +2042,7 @@ impl ShellState {
             double_click: ctk::DoubleClickPolicy::default(),
             activated: self.pending_activated,
             configured,
+            ..ShellLayout::default()
         }));
     }
 

@@ -71,6 +71,23 @@ impl<S: AsRef<str>> WindowControlLabels<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeInsets { pub top: f32, pub right: f32, pub bottom: f32, pub left: f32 }
+
+impl Hash for EdgeInsets {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        [self.top, self.right, self.bottom, self.left].map(f32::to_bits).hash(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
+pub struct WindowInsets {
+    pub safe_area: EdgeInsets,
+    pub system_bars: EdgeInsets,
+    pub keyboard: EdgeInsets,
+    pub system_gestures: EdgeInsets,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowChromeState {
     pub maximized: bool,
@@ -78,6 +95,7 @@ pub struct WindowChromeState {
     pub outer_corner_radius: f32,
     pub capabilities: WindowCapabilities,
     pub double_click: DoubleClickPolicy,
+    pub insets: WindowInsets,
 }
 
 impl Hash for WindowChromeState {
@@ -86,6 +104,7 @@ impl Hash for WindowChromeState {
         self.fullscreen.hash(state);
         self.outer_corner_radius.to_bits().hash(state);
         self.capabilities.hash(state);
+        self.insets.hash(state);
     }
 }
 
@@ -96,6 +115,7 @@ impl Default for WindowChromeState {
             outer_corner_radius: FLOATING_WINDOW_CORNER_RADIUS,
             capabilities: WindowCapabilities::default(),
             double_click: DoubleClickPolicy::default(),
+            insets: WindowInsets::default(),
         }
     }
 }
@@ -109,11 +129,18 @@ impl WindowChromeState {
         } else {
             FLOATING_WINDOW_CORNER_RADIUS
         };
-        Self { maximized, fullscreen, outer_corner_radius, capabilities, double_click: DoubleClickPolicy::default() }
+        Self {
+            maximized, fullscreen, outer_corner_radius, capabilities,
+            double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
+        }
     }
 
     pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {
         Self { double_click, ..self }
+    }
+
+    pub const fn with_insets(self, insets: WindowInsets) -> Self {
+        Self { insets, ..self }
     }
 
     pub fn has_button(self, button: WindowControlButton) -> bool {

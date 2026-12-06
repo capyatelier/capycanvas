@@ -1,6 +1,8 @@
 use crate::clock::{DEFAULT_INITIAL_TIME_NS, DEFAULT_REFRESH_HZ};
 use crate::input::ImeState;
 use crate::surface::{PopupSlot, PresentationMode};
+use ctk::WindowInsets;
+use ctk_runtime::state::DisplayRotation;
 use ctk_scene::CursorIcon;
 
 #[derive(Clone, Debug)]
@@ -89,6 +91,8 @@ pub(crate) struct HeadlessWindowState {
     active_tooltip: Option<ActivePopupState>,
     pub(crate) ime_state: ImeState,
     pub(crate) cursor: CursorIcon,
+    pub(crate) insets: WindowInsets,
+    pub(crate) rotation: DisplayRotation,
 }
 
 impl HeadlessWindowState {
@@ -112,6 +116,8 @@ impl HeadlessWindowState {
             active_tooltip: None,
             ime_state: ImeState::default(),
             cursor: CursorIcon::Default,
+            insets: WindowInsets::default(),
+            rotation: DisplayRotation::R0,
         }
     }
 

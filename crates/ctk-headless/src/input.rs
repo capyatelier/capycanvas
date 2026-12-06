@@ -145,6 +145,10 @@ pub enum HeadlessEvent {
         activated: bool,
     },
     WindowFocus(bool),
+    Insets {
+        insets: ctk::WindowInsets,
+        rotation: ctk_runtime::state::DisplayRotation,
+    },
     Platform(ctk_runtime::lifecycle::PlatformEvent),
     CloseWindow,
 }

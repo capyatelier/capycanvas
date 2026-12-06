@@ -668,6 +668,8 @@ impl ShellBridge {
             double_click: ctk::DoubleClickPolicy::default(),
             activated: self.window.activated,
             configured: self.window.configured,
+            insets: self.window.insets,
+            rotation: self.window.rotation,
         }));
     }
 
@@ -1168,6 +1170,12 @@ impl ShellBridge {
                     self.publish_layout(false);
                     self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
                 }
+            }
+            HeadlessEvent::Insets { insets, rotation } => {
+                self.window.insets = insets;
+                self.window.rotation = rotation;
+                let serial = self.window.next_serial();
+                self.send_configure(serial, false, false, now);
             }
             HeadlessEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             HeadlessEvent::CloseWindow => {

@@ -226,20 +226,19 @@ mod tests {
         fn on_content_event(&self, _event: ctk_runtime::router::RoutedContentEvent) {}
     }
 
-    #[test]
-    fn headless_shell_tracks_cursor_and_preserves_pen_identity_and_modifiers() {
-        use ctk::{PointerPhase, PointerSource};
+    fn spawn_test_shell(
+        shared: Arc<ctk_runtime::state::RuntimeCore>,
+    ) -> (
+        ctk_runtime::platform::ShellReady<HeadlessEmbeddedHost>,
+        HeadlessShellController,
+        mpsc::Receiver<ctk_runtime::state::ShellUiMsg>,
+        Box<dyn ctk_runtime::platform::ShellJoin>,
+    ) {
         use ctk_runtime::platform::{RuntimePlatform, ShellLaunchConfig};
-        use ctk_runtime::state::{CompSender, RuntimeCore, ShellCmd, ShellUiMsg, ShellUiSender};
-        use ctk_scene::{HitRegionBuilder, Rect};
+        use ctk_runtime::state::{CompSender, ShellUiSender};
 
         let (platform, controller_rx) =
             HeadlessRuntimePlatform::new(HeadlessWindowConfig::default());
-        let shared = Arc::new(RuntimeCore::default());
-        let mut hits = HitRegionBuilder::new();
-        hits.push(Rect::new(0.0, 0.0, 300.0, 300.0), true, None);
-        shared.ui.set_hit_regions(hits.build());
-
         let waker = platform.create_loop_waker().unwrap();
         let (comp_tx_raw, _comp_rx) = mpsc::channel();
         let comp_tx = CompSender::new(comp_tx_raw, waker);
@@ -262,6 +261,20 @@ mod tests {
         content_bind_tx.send(Arc::new(NoopContentSink)).unwrap();
         let controller = controller_rx.recv().unwrap();
         controller.sync_shell();
+        (ready, controller, ui_rx, thread)
+    }
+
+    #[test]
+    fn headless_shell_tracks_cursor_and_preserves_pen_identity_and_modifiers() {
+        use ctk::{PointerPhase, PointerSource};
+        use ctk_runtime::state::{RuntimeCore, ShellCmd, ShellUiMsg};
+        use ctk_scene::{HitRegionBuilder, Rect};
+
+        let shared = Arc::new(RuntimeCore::default());
+        let mut hits = HitRegionBuilder::new();
+        hits.push(Rect::new(0.0, 0.0, 300.0, 300.0), true, None);
+        shared.ui.set_hit_regions(hits.build());
+        let (ready, controller, ui_rx, thread) = spawn_test_shell(shared);
 
         assert_eq!(controller.cursor(), CursorIcon::Default);
         ready.shell.send(ShellCmd::SetCursor(CursorIcon::ZoomIn));
@@ -301,6 +314,36 @@ mod tests {
                 ..
             } if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.logo
         ));
+
+        ready.shell.stop();
+        thread.join();
+    }
+
+    #[test]
+    fn headless_shell_publishes_insets_and_rotation_with_a_new_configure() {
+        use ctk::{EdgeInsets, WindowInsets};
+        use ctk_runtime::state::{DisplayRotation, RuntimeCore, ShellUiMsg};
+
+        let shared = Arc::new(RuntimeCore::default());
+        let (ready, controller, ui_rx, thread) = spawn_test_shell(Arc::clone(&shared));
+        while ui_rx.try_recv().is_ok() {}
+        let epoch = shared.shell.layout.load().geometry_epoch;
+        let insets = WindowInsets {
+            safe_area: EdgeInsets { top: 24.0, bottom: 16.0, ..Default::default() },
+            keyboard: EdgeInsets { bottom: 300.0, ..Default::default() },
+            ..Default::default()
+        };
+        controller.inject(HeadlessEvent::Insets { insets, rotation: DisplayRotation::R90 });
+        controller.sync_shell();
+
+        let layout = shared.shell.layout.load();
+        assert_eq!((layout.insets, layout.rotation), (insets, DisplayRotation::R90));
+        assert!(layout.geometry_epoch > epoch, "insets change the layout geometry");
+        let chrome = ui_rx.try_iter().find_map(|msg| match msg {
+            ShellUiMsg::Viewport(configure) => Some(configure.chrome),
+            _ => None,
+        });
+        assert_eq!(chrome.map(|chrome| chrome.insets), Some(insets), "the app sees insets with the configure");
 
         ready.shell.stop();
         thread.join();
