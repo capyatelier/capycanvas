@@ -12,7 +12,7 @@ use layer_ui_kit::CapyButton;
 
 use crate::dialogs::DialogItem;
 use crate::hit::ComponentKey;
-use crate::host::{CapyCtx, CapyEventCtx, HostState};
+use crate::host::{CapyCtx, CapyEventCtx, HostState, MeasuredSurface};
 use crate::overlays::OverlayPart;
 use crate::panels::AppIntent;
 use crate::panel_ctx::scroll_keys::OverlayScroll;
@@ -119,13 +119,13 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     };
     let natural = floating.natural_height(out, &frame.theme);
     if !panel.placed {
-        inputs.publish(natural, |ctx, natural| ctx.state().reports.publish_natural(FloatingPanelId::Calibration, natural));
+        inputs.publish(natural, |ctx, natural| ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural));
         return;
     }
     out.pen_surface(floating.bounds);
     let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, &frame.theme, frame.viewport, &floating);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
-        ctx.state().reports.publish_natural(FloatingPanelId::Calibration, natural);
+        ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }
@@ -133,7 +133,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
 pub(crate) fn measure(state: &HostState, snap: Option<&UiSnapshot>, viewport: [f32; 2]) -> Option<UiAction> {
     let calibration = Calibration::of(snap)?;
     let width = layer_ui::calibration_extent(viewport, [0.0; 2])[0];
-    let natural = state.reports.natural(FloatingPanelId::Calibration).unwrap_or(0.0);
+    let natural = state.reports.surfaces.natural(MeasuredSurface::Floating(FloatingPanelId::Calibration)).unwrap_or(0.0);
     let extent = layer_ui::calibration_extent(viewport, [width, natural]);
     Some(calibration.action(PressureCalibrationAction::Measure { extent, viewport }))
 }

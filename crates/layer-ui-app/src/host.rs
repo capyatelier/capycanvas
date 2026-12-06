@@ -79,31 +79,13 @@ pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, Ca
 
 #[derive(Default)]
 pub(crate) struct SessionReports {
-    natural: RefCell<HashMap<FloatingPanelId, f32>>,
-    reported: HashMap<MeasuredSurface, UiAction>,
+    pub(crate) surfaces: ctk::MeasuredSurfaces<MeasuredSurface, UiAction>,
     popup_open: bool,
 }
 
 impl SessionReports {
     pub(crate) fn popup_open_changed(&mut self, popup_open: bool) -> bool {
         std::mem::replace(&mut self.popup_open, popup_open) != popup_open
-    }
-
-    pub(crate) fn publish_natural(&self, panel: FloatingPanelId, height: f32) {
-        self.natural.borrow_mut().insert(panel, height);
-    }
-
-    pub(crate) fn natural(&self, panel: FloatingPanelId) -> Option<f32> {
-        self.natural.borrow().get(&panel).copied()
-    }
-
-    pub(crate) fn report(&mut self, surface: MeasuredSurface, measure: Option<UiAction>) -> Option<UiAction> {
-        let Some(measure) = measure else {
-            self.reported.remove(&surface);
-            if let MeasuredSurface::Floating(panel) = surface { self.natural.get_mut().remove(&panel); }
-            return None;
-        };
-        (self.reported.insert(surface, measure.clone()).as_ref() != Some(&measure)).then_some(measure)
     }
 }
 

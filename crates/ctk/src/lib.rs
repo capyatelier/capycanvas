@@ -13,6 +13,7 @@ pub mod hit;
 pub mod host;
 pub mod interaction;
 pub mod layout;
+pub mod measure;
 pub mod motion;
 pub mod mount;
 pub mod overlay;
@@ -52,6 +53,7 @@ pub use focus::{
     EscapeAction, FocusEntry, FocusManager, FocusModality, FocusScopeId, FocusScopeKind, ModalFocus,
 };
 pub use drop::{DropHover, drop_target_at};
+pub use measure::MeasuredSurfaces;
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,

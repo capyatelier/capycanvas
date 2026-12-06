@@ -697,7 +697,7 @@ pub(crate) fn build_scene_inner(
         (MeasuredSurface::CanvasBar, snap.and_then(|snap| snap.canvas_bar.as_ref().as_ref()).map(|bar|
             layer_ui::UiAction::MeasureCanvasBar { measure: layer_ui_kit::components::header::canvas_bar_measure(bar, &theme) })),
     ];
-    actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.reports.report(surface, measure)));
+    actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.reports.surfaces.report(surface, measure)));
     for op in unmount_out.ops {
         match op {
             ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(a))) => actions.push(a),
