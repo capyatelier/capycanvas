@@ -861,6 +861,14 @@ impl HeadlessApp {
     }
 
     pub fn wait_idle(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        self.wait_owner_idle(timeout, || true, "Timed out waiting for headless app idle")
+    }
+
+    pub fn wait_settled(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        self.wait_owner_idle(timeout, || self.app.ui_settled(), "Timed out waiting for the headless app to present its settled scene")
+    }
+
+    fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn() -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
         self.app.sync_ui();
         loop {
@@ -868,11 +876,11 @@ impl HeadlessApp {
             if let Some(error) = &query.host_error {
                 return Err(error.clone());
             }
-            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy {
+            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled() {
                 return Ok(query);
             }
             if Instant::now() >= deadline {
-                return Err("Timed out waiting for headless app idle".into());
+                return Err(timed_out.into());
             }
             std::thread::sleep(Duration::from_millis(2));
         }

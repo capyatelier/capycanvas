@@ -349,6 +349,10 @@ impl GpuApp {
         self.host.ui_presents()
     }
 
+    pub fn ui_settled(&self) -> bool {
+        self.host.ui_settled()
+    }
+
     pub fn blocks_canvas(&self, pos: [f32; 2]) -> bool {
         self.host.hits_ui(pos)
     }

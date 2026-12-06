@@ -1239,6 +1239,15 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     }
 
     fn render(&mut self) -> Option<u64> {
+        let next = self.render_frame();
+        let settled = self.latest_scene_presented && !self.dirty && !self.animating && !self.motion.is_active();
+        self.shared.telemetry.settled_scene_seq.store(if settled { self.current_scene_seq } else { 0 }, Ordering::Release);
+        next
+    }
+}
+
+impl<App: CtkApp> CompositorLoop<App> {
+    fn render_frame(&mut self) -> Option<u64> {
         let parent_commit_only = std::mem::take(&mut self.parent_commit_only);
         let resumed = std::mem::take(&mut self.resumed);
         if !self.presents {

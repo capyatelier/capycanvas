@@ -199,6 +199,11 @@ impl<App: CtkApp> CtkAppHost<App> {
         self.shared.telemetry.ui_presents.load(Ordering::Acquire)
     }
 
+    pub fn ui_settled(&self) -> bool {
+        let built = self.shared.telemetry.built_scene_seq.load(Ordering::Acquire);
+        built != 0 && self.shared.telemetry.settled_scene_seq.load(Ordering::Acquire) == built
+    }
+
     pub fn hits_ui(&self, pos: [f32; 2]) -> bool {
         self.shared.ui.presented_hits.load().regions.opaque_at(pos)
     }

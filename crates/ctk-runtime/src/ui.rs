@@ -1109,6 +1109,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             }
             self.send_effects(built.effects, latest_input_ns, 0);
             self.scene_seq = self.scene_seq.wrapping_add(1).max(1);
+            self.shared.telemetry.built_scene_seq.store(self.scene_seq, std::sync::atomic::Ordering::Release);
             self.app.on_scene_submitted(self.scene_seq);
             let platform = self.capture_platform(sc);
             let _ = self.comp_tx.send(CompMsg::Scene {
