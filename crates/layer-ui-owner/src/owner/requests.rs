@@ -37,6 +37,7 @@ enum ResultKind {
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
     Properties(Result<layer_ui::InspectedDocumentInfo, String>),
+    Keymap(Result<Option<String>, String>),
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
@@ -106,6 +107,37 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooser
         accept_label: request.accept_label(localization),
         filters: vec![FileFilter { name, extensions }],
         folder: document_folder(session),
+    }
+}
+
+fn keymap_request(session: &Session, request: u32) -> Option<Option<String>> {
+    session.state().requests.iter().find(|r| r.id == request).and_then(|r| match &r.kind {
+        HostRequestKind::ExportKeymap { text, .. } => Some(Some(text.clone())),
+        HostRequestKind::ImportKeymap => Some(None),
+        _ => None,
+    })
+}
+
+fn keymap_chooser(session: &Session, name: Option<&str>) -> FileChooserRequest {
+    let copy = layer_ui::NativeCopy::new(session.localization()).shortcuts;
+    let (title, mode) = match name {
+        Some(name) => (copy.export_menu, FileChooserMode::Save { name: name.to_owned() }),
+        None => (copy.import_menu, FileChooserMode::Open { multiple: false }),
+    };
+    FileChooserRequest { mode, accept_label: title.clone(), title, filters: vec![FileFilter { name: copy.keymap, extensions: vec!["capykeys".into()] }],
+        folder: None }
+}
+
+fn keymap_file(file: &FileHandle, export: Option<String>, localization: &Localizer) -> Result<Option<String>, String> {
+    use std::io::{Read, Write};
+    let failed = |detail: std::io::Error| format!("{}\n{detail}", localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED));
+    match export {
+        Some(text) => file.write().and_then(|mut out| out.write_all(text.as_bytes()).and_then(|()| out.flush())).map(|()| None).map_err(failed),
+        None => {
+            let mut bytes = Vec::new();
+            file.read().and_then(|input| input.take(1 << 20).read_to_end(&mut bytes)).map_err(failed)?;
+            String::from_utf8(bytes).map(Some).map_err(|_| localization.text(layer_ui::MessageId::SETTINGS_KEYMAP_INVALID).to_string())
+        }
     }
 }
 
@@ -488,6 +520,8 @@ impl HostRequests {
                     exports.push((id, repeat.clone()));
                     continue;
                 }
+                HostRequestKind::ExportKeymap { name, .. } => self.choose(id, keymap_chooser(session, Some(name))),
+                HostRequestKind::ImportKeymap => self.choose(id, keymap_chooser(session, None)),
                 HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
                 HostRequestKind::Document { request: DocumentRequest::Paste { .. } } => self.read_clipboard(id),
                 _ => continue,
@@ -566,6 +600,26 @@ impl HostRequests {
             return Ok(None);
         };
         let cancelled = job.is_cancelled();
+        if let Some(export) = keymap_request(session, id.request) {
+            let complete = |session: &mut Session, error| session.dispatch(UiAction::CompleteRequest { id: id.request, error });
+            let change = match completion {
+                ResultKind::Picked(Ok(choice)) => match choice.first() {
+                    Some(file) => {
+                        let localization = session.localization().clone();
+                        self.running.insert(id, job);
+                        self.submit(id, move || ResultKind::Keymap(keymap_file(&file, export, &localization)));
+                        return Ok(None);
+                    }
+                    None => complete(session, None),
+                },
+                ResultKind::Keymap(Ok(Some(text))) => session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } })
+                    .and_then(|imported| complete(session, None).map(|done| UiChange { regions: imported.regions | done.regions, ..done })),
+                ResultKind::Keymap(result) => complete(session, result.err()),
+                ResultKind::Picked(Err(error)) => complete(session, Some(String::from(error))),
+                _ => complete(session, Some("File worker stopped".into())),
+            }?;
+            return Ok(selected.then_some(change));
+        }
         let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
         let placing = matches!(session.document_request(id.request), Ok(DocumentRequest::Place));
@@ -647,7 +701,7 @@ impl HostRequests {
             },
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),
-            ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
+            ResultKind::Dropped(..) | ResultKind::Keymap(_) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Preview(..) | ResultKind::Preset(_) => unreachable!("handled before retiring the job"),

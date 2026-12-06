@@ -76,6 +76,10 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             action(PreferenceAction::EditShortcut { id: groups.get(usize::from(group))?.1.get(index)?.id.clone() })
         }
         (D::ResetAllShortcuts, _) => action(PreferenceAction::ResetAllShortcuts),
+        (D::ImportKeymap, _) => action(PreferenceAction::ChooseKeymapFile),
+        (D::ExportKeymap, _) => action(PreferenceAction::ExportKeymap),
+        (D::CancelKeymapImport, _) => action(PreferenceAction::CancelKeymapImport),
+        (D::ConfirmKeymapImport, _) => action(PreferenceAction::ConfirmKeymapImport),
         (D::ShortcutModifiers, FormTarget::Option(index)) => action(PreferenceAction::EditModifierKey { key: visible_modifiers(view).nth(index)?.key.clone() }),
         (D::AddModifier, _) => action(PreferenceAction::AddModifierKey),
         (D::ModifierSame, _) => {
@@ -133,6 +137,18 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         let preset = view.keymap.presets.iter().find(|p| p.id == view.keymap.selected).map_or("", |p| p.title.as_str());
         blocks.push(FormBlock::Heading(&copy.keymap));
         blocks.push(row(D::ShortcutKeymap, &copy.preset, FormControl::Menu(preset)));
+        match &view.keymap.import {
+            Some(preview) => {
+                blocks.push(FormBlock::Heading(&preview.heading));
+                blocks.push(FormBlock::Note(&preview.body));
+                blocks.push(row(D::CancelKeymapImport, "", FormControl::Action(&preview.cancel_label)));
+                blocks.push(row(D::ConfirmKeymapImport, "", FormControl::Action(&preview.import_label)));
+            }
+            None => {
+                blocks.push(row(D::ImportKeymap, "", FormControl::Action(&copy.import_menu)));
+                blocks.push(row(D::ExportKeymap, "", FormControl::Action(&copy.export_menu)));
+            }
+        }
         blocks.push(row(D::ResetAllShortcuts, "", FormControl::Action(&copy.reset_all)));
         blocks.push(FormBlock::Heading(&copy.title));
         blocks.push(row(D::ShortcutSearch, "", FormControl::Field { field: fields.field(D::ShortcutSearch), placeholder: &copy.search_or_press, unit: "", steps: false }));
@@ -265,6 +281,8 @@ mod tests {
     fn shortcut_editor_records_a_key_through_the_session_and_saves_it() {
         let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
         m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
+        assert_eq!(m.click(D::ImportKeymap, FormTarget::Activate), [preference(PreferenceAction::ChooseKeymapFile)]);
+        assert_eq!(m.click(D::ExportKeymap, FormTarget::Activate), [preference(PreferenceAction::ExportKeymap)]);
         let category = m.click(D::ShortcutCategories, FormTarget::Option(1));
         assert!(matches!(&category[..], [UiAction::Preferences { action: PreferenceAction::ShortcutCategory { id: Some(_) } }]));
         m.sync(category);

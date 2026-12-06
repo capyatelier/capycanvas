@@ -1520,6 +1520,36 @@ fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
 }
 
 #[test]
+fn keymap_exports_to_the_chosen_file_and_imports_it_into_the_shared_preview() {
+    use ctk_runtime::services::{FileChoice, FileChooserMode};
+    use layer_ui::{PreferenceAction, SettingsPage};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("keymap-files");
+    let file = directory.join("Keys.capykeys");
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settled = |asked: usize, done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        chooser.chooser_requests().len() == asked && app.shared.model.snapshot.load().as_ref().as_ref()
+            .is_some_and(|s| s.host.requests.is_empty() && s.host.host_error.is_none() && done(s))
+    });
+    app.dispatch(UiAction::OpenSettings { page: SettingsPage::Shortcuts }).unwrap();
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&file)]));
+    app.dispatch(UiAction::Preferences { action: PreferenceAction::ExportKeymap }).unwrap();
+    assert!(settled(1, &|_| file.exists()), "Export writes the keymap to the chosen file");
+    assert!(matches!(chooser.chooser_requests()[0].mode, FileChooserMode::Save { .. }));
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&file)]));
+    app.dispatch(UiAction::Preferences { action: PreferenceAction::ChooseKeymapFile }).unwrap();
+    assert!(settled(2, &|s| s.preferences.as_ref().as_ref().is_some_and(|p| p.keymap.import.is_some())),
+        "Import reads the chosen file into the shared preview");
+    assert_eq!(chooser.chooser_requests()[1].filters[0].extensions, ["capykeys"]);
+    headless.close();
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
 fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     let workspaces_dir = unique_workspaces_dir("close-drawing");
     let headless = HeadlessApp::launch(
