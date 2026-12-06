@@ -345,6 +345,7 @@ native-dialog-discard = 복구 사본 버리기
 native-dialog-later = 나중에
 native-dialog-restoring = 그림 복구 중
 native-dialog-explanation = 이 그림을 다시 열지 못했습니다. 저장된 세션 사본은 보관되어 있습니다. 다시 시도하거나, 나중에 열거나, 사본을 버릴 수 있습니다.
+native-dialog-list-unreadable = 이전 세션의 그림 목록을 읽지 못했습니다. 아직 저장된 그림은 하나씩 복구할 수 있도록 표시됩니다.
 native-dialog-loading = 불러오는 중…
 native-dialog-saving = 저장 중…
 native-dialog-workspace-missing = 이 작업 영역은 더 이상 사용할 수 없는 다른 창에 열려 있습니다. 해당 창에서 닫거나 소유권이 만료된 후 다시 시도하세요.

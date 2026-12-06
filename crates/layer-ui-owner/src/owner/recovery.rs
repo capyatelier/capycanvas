@@ -1,0 +1,349 @@
+use super::{OwnerRuntime, OwnerSender, WindowCloseState};
+use crate::capy_app::CapyUiEvent;
+use crate::owner_state::OwnerMsg;
+use ctk_runtime::state::{Delivery, UiMsg};
+use layer_host::session_recovery::{Capture, NativeSessionStorage, Notice, RecoveryWindow, Restored, SessionLayout};
+use layer_host::session_stores::SessionStores;
+use layer_ui::session_recovery::{RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionDrawing};
+use layer_ui::{DestinationFingerprint, UiSession};
+use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
+
+enum Job {
+    Next(Vec<String>),
+    Attempt(String, Vec<String>),
+    End(RestoreTicket, Result<u64, String>, Vec<String>),
+    Choose(String, RestoreChoice, Vec<String>),
+    DiscardSetAside(PathBuf),
+    Checkpoint { live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture> },
+    Close(String),
+}
+
+pub(crate) enum Done {
+    Opened(Result<SessionStores, String>, Vec<Notice>, Vec<Notice>),
+    Step(RecoveryStep, Vec<String>),
+    Restored(RestoreTicket, Result<(Box<Restored>, Option<DestinationFingerprint>), String>),
+    Checkpointed { clean_exit: bool, result: Result<(), String> },
+    Finished(Result<(), String>),
+}
+
+pub struct RecoveryReply(pub(crate) Done);
+
+enum Prompt { Drawing(String), SetAside(PathBuf) }
+
+pub(super) struct OwnerRecovery {
+    jobs: mpsc::Sender<Job>,
+    stores: Option<SessionStores>,
+    busy: bool,
+    restoring: bool,
+    prompt: Option<(u64, Prompt)>,
+    serial: u64,
+    set_aside: VecDeque<Notice>,
+    installed: BTreeSet<u64>,
+    closed: BTreeSet<u64>,
+    next_checkpoint: web_time::Instant,
+    closing: bool,
+    last_error: Option<String>,
+}
+
+fn work(window: &mut RecoveryWindow<NativeSessionStorage>, owner: &OwnerSender, job: Job) {
+    let send = |done| owner.send(OwnerMsg::Recovery(RecoveryReply(done)));
+    let step = |window: &mut RecoveryWindow<NativeSessionStorage>, live: &[String], error: Option<String>| {
+        let step = window.next(&live.iter().map(String::as_str).collect::<Vec<_>>());
+        Done::Step(step, error.into_iter().chain(window.take_warnings()).collect())
+    };
+    match job {
+        Job::Next(live) => send(step(window, &live, None)),
+        Job::Attempt(key, live) => match window.begin(&key) {
+            Ok(ticket) => {
+                let restored = window.restore(&ticket).map(|restored| {
+                    let observed = restored.restore.state.location.as_ref()
+                        .and_then(|location| DestinationFingerprint::observe_path(&super::requests::location_path(location), restored.restore.state.destination.as_ref()));
+                    (Box::new(restored), observed)
+                });
+                send(Done::Restored(ticket, restored));
+            }
+            Err(error) => send(step(window, &live, Some(error))),
+        },
+        Job::End(ticket, result, live) => {
+            let ended = window.end(&ticket, result).err();
+            send(step(window, &live, ended));
+        }
+        Job::Choose(key, choice, live) => {
+            let chosen = window.choose(&key, choice).err();
+            send(step(window, &live, chosen));
+        }
+        Job::DiscardSetAside(path) => send(Done::Finished(window.discard_set_aside(&path))),
+        Job::Checkpoint { live, active, clean_exit, captures } => send(Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures) }),
+        Job::Close(key) => send(Done::Finished(window.close(&key))),
+    }
+}
+
+impl OwnerRecovery {
+    pub(super) fn spawn(sessions: PathBuf, layout: SessionLayout, owner: OwnerSender) -> Result<Self, String> {
+        let (jobs, receive) = mpsc::channel::<Job>();
+        std::thread::Builder::new().name("capy-recovery".into()).stack_size(8 * 1024 * 1024).spawn(move || {
+            let opened = NativeSessionStorage::open(&sessions, layout).map_err(|error| (error, Vec::new(), Vec::new()))
+                .and_then(|storage| RecoveryWindow::open(storage, None).map_err(|failure| (failure.error, failure.opening.set_aside, failure.opening.unreadable)));
+            let mut window = match opened {
+                Ok((window, opening)) => {
+                    owner.send(OwnerMsg::Recovery(RecoveryReply(Done::Opened(Ok(window.stores().clone()), opening.set_aside, opening.unreadable))));
+                    window
+                }
+                Err((error, set_aside, unreadable)) => {
+                    owner.send(OwnerMsg::Recovery(RecoveryReply(Done::Opened(Err(error), set_aside, unreadable))));
+                    return;
+                }
+            };
+            for job in receive { work(&mut window, &owner, job); }
+        }).map_err(|error| error.to_string())?;
+        Ok(Self {
+            jobs, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(), closed: BTreeSet::new(),
+            next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
+        })
+    }
+
+    fn send(&mut self, job: Job) {
+        self.busy = true;
+        if self.jobs.send(job).is_err() { self.busy = false; self.stores = None; }
+    }
+
+    pub(super) fn checkpoint_due(&self) -> Option<web_time::Instant> {
+        (self.stores.is_some() && !self.busy && !self.restoring && !self.closing).then_some(self.next_checkpoint)
+    }
+}
+
+fn interval() -> std::time::Duration { std::time::Duration::from_millis(SessionStores::checkpoint_interval_ms()) }
+
+fn prompt_cause(cause: RestoreCause) -> Option<String> {
+    match cause { RestoreCause::Failed(cause) => Some(cause), RestoreCause::Interrupted { previous } => previous }
+}
+
+impl OwnerRuntime {
+    pub(super) fn start_recovery(&mut self, owner: OwnerSender) {
+        let sessions = self.services.storage_roots().ok().flatten().map(|roots| roots.sessions());
+        let Some((sessions, layout)) = sessions.zip(SessionLayout::released(self.services.platform())) else { return };
+        match OwnerRecovery::spawn(sessions, layout, owner) {
+            Ok(recovery) => self.recovery = Some(recovery),
+            Err(error) => eprintln!("capy-owner recovery unavailable: {error}"),
+        }
+    }
+
+    fn recovery_placeholder(&self) -> Option<u64> {
+        (self.drawing_tabs.startup_replaceable && self.drawing_tabs.order().len() == 1 && !self.session.state().document_file.modified)
+            .then(|| self.drawing_tabs.selected())
+    }
+
+    fn recovery_key(&self, id: u64) -> Option<String> {
+        let stores = self.recovery.as_ref()?.stores.as_ref()?;
+        stores.bindings().into_iter().find(|(bound, _)| *bound == id).map(|(_, store)| store.key().to_owned())
+    }
+
+    fn recovery_live_keys(&self) -> Vec<String> {
+        self.drawing_tabs.order().iter().filter_map(|&id| self.recovery_key(id)).collect()
+    }
+
+    fn surface_recovery_error(&mut self, error: String) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        if recovery.last_error.as_ref() == Some(&error) { return; }
+        recovery.last_error = Some(error.clone());
+        self.surface_host_error(error);
+    }
+
+    fn set_recovery_prompt(&mut self, offer: Option<(Prompt, RecoveryOffer)>) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        let prompt = offer.map(|(prompt, offer)| {
+            recovery.serial += 1;
+            recovery.prompt = Some((recovery.serial, prompt));
+            Arc::new(RecoveryPrompt { serial: recovery.serial, offer })
+        });
+        if prompt.is_none() { recovery.prompt = None; }
+        let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::SessionRecovery(prompt), Delivery::BeforeRender));
+    }
+
+    pub(super) fn on_recovery(&mut self, RecoveryReply(done): RecoveryReply) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        recovery.busy = false;
+        match done {
+            Done::Opened(stores, set_aside, unreadable) => {
+                recovery.set_aside.extend(set_aside);
+                match stores {
+                    Ok(stores) => {
+                        recovery.stores = Some(stores);
+                        let live = self.recovery_live_keys();
+                        if let Some(recovery) = self.recovery.as_mut() { recovery.send(Job::Next(live)); }
+                    }
+                    Err(error) => {
+                        recovery.restoring = false;
+                        self.surface_recovery_error(layer_ui::document_recovery_unavailable(&self.localization, &error));
+                    }
+                }
+                for notice in unreadable {
+                    eprintln!("capy-owner recovery: {}: {}", notice.path.display(), notice.error);
+                }
+                self.show_next_set_aside();
+            }
+            Done::Step(step, warnings) => {
+                for warning in warnings { eprintln!("capy-owner recovery: {warning}"); }
+                self.advance_recovery(step);
+            }
+            Done::Restored(ticket, restored) => {
+                let live = self.recovery_live_keys();
+                let result = match restored {
+                    Ok((restored, observed)) if self.close_state == WindowCloseState::Open => self.adopt_recovered(*restored, observed),
+                    Ok(_) => Err(layer_ui::bootstrap_view(&self.localization).editor_closed.to_string()),
+                    Err(cause) => Err(cause),
+                };
+                let live = if result.is_ok() { self.recovery_live_keys() } else { live };
+                if let Some(recovery) = self.recovery.as_mut() { recovery.send(Job::End(ticket, result, live)); }
+            }
+            Done::Checkpointed { clean_exit, result } => {
+                if clean_exit {
+                    recovery.closing = false;
+                    if let Err(error) = result { eprintln!("capy-owner recovery: {error}"); }
+                    if self.close_state == WindowCloseState::AwaitingRecoveryCheckpoint { self.close_after_capture(); }
+                } else if let Err(error) = result {
+                    self.surface_recovery_error(error);
+                }
+            }
+            Done::Finished(result) => {
+                if let Err(error) = result { self.surface_recovery_error(error); }
+            }
+        }
+    }
+
+    fn advance_recovery(&mut self, step: RecoveryStep) {
+        let live = self.recovery_live_keys();
+        let open = self.close_state == WindowCloseState::Open;
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        match step {
+            RecoveryStep::Attempt(drawing) if open => recovery.send(Job::Attempt(drawing.key, live)),
+            RecoveryStep::Choose(mut choices) if open && !choices.is_empty() => {
+                let (drawing, cause) = choices.remove(0);
+                self.set_recovery_prompt(Some((Prompt::Drawing(drawing.key), RecoveryOffer::Drawing { cause: prompt_cause(cause) })));
+            }
+            _ => {
+                recovery.restoring = false;
+                self.show_next_set_aside();
+            }
+        }
+    }
+
+    fn show_next_set_aside(&mut self) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        if recovery.restoring || recovery.prompt.is_some() || self.close_state != WindowCloseState::Open { return; }
+        let Some(notice) = recovery.set_aside.pop_front() else { return };
+        self.set_recovery_prompt(Some((Prompt::SetAside(notice.path), RecoveryOffer::SetAside)));
+    }
+
+    pub(super) fn answer_recovery(&mut self, serial: u64, choice: RestoreChoice) {
+        let live = self.recovery_live_keys();
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        let Some((_, prompt)) = recovery.prompt.take_if(|(shown, _)| *shown == serial) else { return };
+        match prompt {
+            Prompt::Drawing(key) => recovery.send(Job::Choose(key, choice, live)),
+            Prompt::SetAside(path) => if choice == RestoreChoice::Discard { recovery.send(Job::DiscardSetAside(path)); },
+        }
+        self.set_recovery_prompt(None);
+        self.show_next_set_aside();
+    }
+
+    fn adopt_recovered(&mut self, restored: Restored, observed: Option<DestinationFingerprint>) -> Result<u64, String> {
+        let Restored { restore, recovered, .. } = restored;
+        let project = restore.document().clone();
+        let transition = self.retire_for_switch();
+        let renderer = self.spawn_worker_for_color(project.composition().color, transition)?;
+        let mut session = UiSession::from_project_localized(renderer, project, None, self.physical_extent(), self.services.platform(), self.localization.clone())?;
+        session.restore_session(*restore, recovered, observed)?;
+        session.renderer_mut().finish_startup_catalog()?;
+        let _ = session.inherit_window_state(&self.session)?;
+        session.renderer_mut().geometry = Some(self.geometry());
+        session.renderer_mut().present_frames = true;
+        self.drawing_tabs.adopt_session(&mut self.session, session, false);
+        self.finish_active_session_swap()?;
+        let live = self.drawing_tabs.selected();
+        let recovery = self.recovery.as_mut().ok_or("Session recovery stopped")?;
+        recovery.stores.as_ref().ok_or("Session recovery stopped")?.install_storage(live, &self.session)?;
+        recovery.installed.insert(live);
+        recovery.closed.remove(&live);
+        Ok(live)
+    }
+
+    fn recovery_captures(&mut self, force: bool) -> Result<(Vec<SessionDrawing>, u64, Vec<Capture>), String> {
+        let placeholder = self.recovery_placeholder();
+        let selected = self.drawing_tabs.selected();
+        let order = self.drawing_tabs.order().to_vec();
+        let recovery = self.recovery.as_mut().ok_or("Session recovery stopped")?;
+        let stores = recovery.stores.clone().ok_or("Session recovery is not ready")?;
+        let (mut live, mut captures) = (Vec::new(), Vec::new());
+        for id in order {
+            if Some(id) == placeholder || recovery.closed.contains(&id) { continue; }
+            let Some(session) = self.drawing_tabs.session_for(&self.session, id) else { continue };
+            if recovery.installed.insert(id) && let Err(error) = stores.install_storage(id, session) {
+                recovery.installed.remove(&id);
+                eprintln!("capy-owner recovery: {error}");
+                continue;
+            }
+            let drawing = SessionDrawing { id, key: stores.bind(id, None)?.key().to_owned() };
+            let stamp = session.session_stamp();
+            if !session.recovery_document().busy && stores.checkpoint_due(id, stamp.clone(), force)? {
+                let captured = session.capture_session().and_then(|capture| {
+                    let context = (id == selected).then(|| session.engine().backend().capture_context()).transpose()?;
+                    Ok((capture, context))
+                });
+                match captured {
+                    Ok((capture, context)) => {
+                        let prepare = context.map(|context| Box::new(move |capture: &mut layer_ui::SessionCapture| context.install(capture.artwork_mut())) as layer_host::session_stores::CapturePreparation);
+                        captures.push(Capture { drawing: drawing.clone(), capture, stamp, prepare });
+                    }
+                    Err(error) => eprintln!("capy-owner recovery: {error}"),
+                }
+            }
+            live.push(drawing);
+        }
+        let active = if live.iter().any(|drawing| drawing.id == selected) { selected } else { 0 };
+        Ok((live, active, captures))
+    }
+
+    pub(super) fn checkpoint_recovery(&mut self) {
+        if self.close_state != WindowCloseState::Open || self.session.engine().has_active_stroke() { return; }
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        recovery.next_checkpoint = web_time::Instant::now() + interval();
+        match self.recovery_captures(false) {
+            Ok((live, active, captures)) => if let Some(recovery) = self.recovery.as_mut() {
+                recovery.send(Job::Checkpoint { live, active, clean_exit: false, captures });
+            },
+            Err(error) => eprintln!("capy-owner recovery: {error}"),
+        }
+    }
+
+    pub(super) fn begin_clean_exit(&mut self) -> bool {
+        if self.recovery.as_ref().is_none_or(|recovery| recovery.stores.is_none()) { return false; }
+        if self.recovery.as_ref().is_some_and(|recovery| recovery.prompt.is_some()) {
+            self.set_recovery_prompt(None);
+        }
+        match self.recovery_captures(true) {
+            Ok((live, active, captures)) => {
+                let Some(recovery) = self.recovery.as_mut() else { return false };
+                recovery.send(Job::Checkpoint { live, active, clean_exit: true, captures });
+                recovery.closing = recovery.stores.is_some();
+                recovery.closing
+            }
+            Err(error) => {
+                eprintln!("capy-owner recovery: {error}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn take_recovered_tab(&mut self, id: u64, keep_out: bool) {
+        let key = self.recovery_key(id);
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        recovery.installed.remove(&id);
+        if keep_out { recovery.closed.insert(id); }
+        if let Some(stores) = &recovery.stores { stores.release_binding(id); }
+        if let Some(key) = key { recovery.send(Job::Close(key)); }
+    }
+}

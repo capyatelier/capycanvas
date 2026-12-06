@@ -1,6 +1,8 @@
+mod recovery;
 mod requests;
 #[cfg(test)]
 mod fixture;
+pub use recovery::RecoveryReply;
 pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
 
@@ -591,6 +593,7 @@ impl ThumbnailUploadQueue {
 enum WindowCloseState {
     Open,
     AwaitingSessionCapture,
+    AwaitingRecoveryCheckpoint,
     AwaitingWorkspaceClose,
     AwaitingWorkspaceRecovery,
     Closed,
@@ -671,6 +674,7 @@ struct OwnerRuntime {
     pending_pen_sequences: Vec<u64>,
     pen_sequence: u64,
     painting_pen: Option<u64>,
+    recovery: Option<recovery::OwnerRecovery>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
 }
@@ -2032,17 +2036,20 @@ impl OwnerRuntime {
             }
             return;
         }
+        let closing = self.drawing_tabs.selected();
         if self.services.platform() == layer_ui::Platform::Windows {
+            self.take_recovered_tab(closing, true);
             self.request_window_close();
             return;
         }
         match layer_ui::startup_drawing(self.screen, &self.localization) {
-            Ok(doc) => {
-                if let Err(error) = self.adopt_project(doc, None, true) {
+            Ok(doc) => match self.adopt_project(doc, None, true) {
+                Ok(_) => self.take_recovered_tab(closing, false),
+                Err(error) => {
                     self.session.reset_document_close();
                     self.surface_host_error(error);
                 }
-            }
+            },
             Err(error) => {
                 self.session.reset_document_close();
                 self.surface_host_error(error);
@@ -2148,37 +2155,18 @@ impl OwnerRuntime {
     fn advance_window_close(&mut self) {
         match self.close_state {
             WindowCloseState::Open
+            | WindowCloseState::AwaitingRecoveryCheckpoint
             | WindowCloseState::AwaitingWorkspaceRecovery
             | WindowCloseState::Closed => {}
             WindowCloseState::AwaitingSessionCapture => {
                 if self.session.capture_waiting() {
                     return;
                 }
-                if self.workspaces.is_some() {
-                    let now = wall_now_ms();
-                    let (input_change, tick_change) = {
-                        let controller = self.workspaces.as_mut().unwrap();
-                        if !controller.view.closed && !controller.view.closing {
-                            let input_change = controller
-                                .input(&mut self.session, WorkspaceInput::Close, now)
-                                .ok();
-                            let tick_change = controller.tick(&mut self.session, now);
-                            (input_change, Some(tick_change))
-                        } else {
-                            (None, None)
-                        }
-                    };
-                    if let Some(change) = input_change {
-                        self.apply_workspace_change(change);
-                    }
-                    if let Some(change) = tick_change {
-                        self.apply_workspace_change(change);
-                    }
-                    self.close_state = WindowCloseState::AwaitingWorkspaceClose;
-                    self.advance_window_close();
-                } else {
-                    self.finish_window_close();
+                if self.begin_clean_exit() {
+                    self.close_state = WindowCloseState::AwaitingRecoveryCheckpoint;
+                    return;
                 }
+                self.close_after_capture();
             }
             WindowCloseState::AwaitingWorkspaceClose => {
                 let Some(controller) = self.workspaces.as_ref() else {
@@ -2195,6 +2183,34 @@ impl OwnerRuntime {
                 }
             }
         }
+    }
+
+    fn close_after_capture(&mut self) {
+        if self.workspaces.is_none() {
+            self.finish_window_close();
+            return;
+        }
+        let now = wall_now_ms();
+        let (input_change, tick_change) = {
+            let controller = self.workspaces.as_mut().unwrap();
+            if !controller.view.closed && !controller.view.closing {
+                let input_change = controller
+                    .input(&mut self.session, WorkspaceInput::Close, now)
+                    .ok();
+                let tick_change = controller.tick(&mut self.session, now);
+                (input_change, Some(tick_change))
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(change) = input_change {
+            self.apply_workspace_change(change);
+        }
+        if let Some(change) = tick_change {
+            self.apply_workspace_change(change);
+        }
+        self.close_state = WindowCloseState::AwaitingWorkspaceClose;
+        self.advance_window_close();
     }
 
     fn finish_window_close(&mut self) {
@@ -2535,6 +2551,7 @@ impl OwnerRuntime {
     }
 
     fn close_active_tab(&mut self) -> Result<(), String> {
+        let closing = self.drawing_tabs.selected();
         let geom = self.geometry();
         let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
@@ -2559,6 +2576,7 @@ impl OwnerRuntime {
         )?;
         if closed {
             self.finish_active_session_swap()?;
+            self.take_recovered_tab(closing, false);
         }
         Ok(())
     }
@@ -2970,9 +2988,11 @@ impl OwnerRuntime {
             pending_pen_sequences: Vec::new(),
             pen_sequence: 0,
             painting_pen: None,
+            recovery: None,
             #[cfg(any(test, feature = "test-support"))]
             all_stats,
         };
+        rt.start_recovery(owner_tx.clone());
         let _ = rt.tick_workspaces();
         let mut snap = rt.snapshot.clone();
         rt.sync_tabs_snapshot(&mut snap);
@@ -3364,6 +3384,14 @@ impl OwnerLoopState {
                     self.rt.batch_force_notify = true;
                     self.rt.needs_present = true;
                 }
+            }
+            OwnerMsg::Recovery(reply) => {
+                self.rt.on_recovery(reply);
+                *immediate_expedite = true;
+            }
+            OwnerMsg::RespondSessionRecovery { serial, choice } => {
+                self.rt.answer_recovery(serial, choice);
+                *immediate_expedite = true;
             }
             OwnerMsg::WorkspaceTick => {
                 if self.rt.tick_workspaces() {
@@ -3794,6 +3822,10 @@ impl ModelApp for OwnerLoopState {
         }
         if let Some(deadline) = self.rt.filter_previews.deadline() { next.at(deadline); }
         if let Some(deadline) = self.rt.forward_navigator(now_wait) { next.at(deadline); }
+        if let Some(due) = self.rt.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due()) {
+            let remaining = due.saturating_duration_since(web_time::Instant::now());
+            if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }
+        }
         if adopting_color { next.at(now_wait + COLOR_ADOPTION_POLL_NS); }
         if let Some(deadline) = self.rt.status.poll(now_wait) { next.at(deadline); }
         next
@@ -6816,5 +6848,116 @@ mod tests {
         assert!(!active.state().document_file.modified);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn crash_leftovers(directory: &std::path::Path) -> std::path::PathBuf {
+        use layer_ui::{SessionDrawing, SessionManifest};
+        let packed = layer_host::StorageRoots::within(directory).sessions().join("packed");
+        let crashed = SessionManifest::default()
+            .reconcile(vec![SessionDrawing { id: 1, key: "first".into() }, SessionDrawing { id: 2, key: "second".into() }], 1, false)
+            .unwrap();
+        std::fs::create_dir_all(&packed).unwrap();
+        std::fs::write(packed.join("crashed.json"), serde_json::to_vec(&crashed).unwrap()).unwrap();
+        for key in ["first", "second"] {
+            std::fs::create_dir_all(packed.join(key).join("generations")).unwrap();
+            std::fs::write(packed.join(key).join("head.1"), b"not a head").unwrap();
+        }
+        packed.join("crashed.json")
+    }
+
+    type Shown = Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>;
+
+    fn pump(owner: &mut super::fixture::OwnerFixture, prompts: &mut Vec<Shown>) {
+        owner.turn();
+        while let Ok(msg) = owner.ui.try_recv() {
+            if let UiMsg::App(CapyUiEvent::SessionRecovery(prompt), _) = msg { prompts.push(prompt); }
+        }
+    }
+
+    fn pump_for(owner: &mut super::fixture::OwnerFixture, prompts: &mut Vec<Shown>, time: std::time::Duration, done: impl Fn(&[Shown]) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + time;
+        while std::time::Instant::now() < deadline {
+            pump(owner, prompts);
+            if done(prompts) { return true; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        done(prompts)
+    }
+
+    #[test]
+    fn a_drawing_left_for_later_stays_listed_in_every_owner_ordering() {
+        use layer_ui::{RestoreChoice, SessionDrawing, SessionManifest};
+        #[derive(Clone, Copy, Debug)]
+        enum After { Nothing, Checkpoint, EarlyLater, StaleDiscard, Close }
+        let respond = |owner: &mut super::fixture::OwnerFixture, serial, choice| owner.send(OwnerMsg::RespondSessionRecovery { serial, choice });
+        let wait = std::time::Duration::from_secs(20);
+        for after in [After::Nothing, After::Checkpoint, After::EarlyLater, After::StaleDiscard, After::Close] {
+            let directory = std::env::temp_dir().join(format!("capy-owner-later-{}", layer_core::PortableId::random()));
+            let list = crash_leftovers(&directory);
+            let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+            let mut prompts = Vec::new();
+            assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 1 && prompts[0].is_some()), "{after:?}: the first drawing is offered");
+            let first = prompts[0].as_ref().unwrap().serial;
+            respond(&mut owner, first, RestoreChoice::Discard);
+            if matches!(after, After::EarlyLater) { respond(&mut owner, first, RestoreChoice::Later); }
+            assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 3 && prompts[2].is_some()), "{after:?}: the second drawing is offered: {prompts:?}");
+            let second = prompts[2].as_ref().unwrap().serial;
+            if matches!(after, After::StaleDiscard) {
+                respond(&mut owner, first, RestoreChoice::Discard);
+                pump_for(&mut owner, &mut prompts, std::time::Duration::from_millis(300), |_| false);
+            }
+            respond(&mut owner, second, RestoreChoice::Later);
+            assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 4), "{after:?}: Later closes the prompt: {prompts:?}");
+            match after {
+                After::Checkpoint => {
+                    std::thread::sleep(std::time::Duration::from_millis(layer_host::session_stores::SessionStores::checkpoint_interval_ms() + 100));
+                    pump_for(&mut owner, &mut prompts, std::time::Duration::from_secs(1), |_| false);
+                }
+                After::Close => {
+                    owner.send(OwnerMsg::RequestClose);
+                    pump_for(&mut owner, &mut prompts, std::time::Duration::from_secs(2), |_| false);
+                }
+                After::Nothing | After::EarlyLater | After::StaleDiscard => { pump_for(&mut owner, &mut prompts, std::time::Duration::from_millis(500), |_| false); }
+            }
+            let saved = SessionManifest::read(&list).unwrap().unwrap();
+            assert_eq!(saved.drawings, [SessionDrawing { id: 2, key: "second".into() }], "{after:?}");
+            assert_eq!(saved.clean_exit, matches!(after, After::Close), "{after:?}: only a closed window records a clean exit");
+            assert_eq!(prompts.len(), 4, "{after:?}: no prompt reopens: {prompts:?}");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_list_offers_its_drawings_before_a_notice_whose_discard_keeps_them() {
+        use layer_ui::{RestoreChoice, SessionManifest};
+        use layer_ui_kit::components::header::overlays::RecoveryOffer;
+        let directory = std::env::temp_dir().join(format!("capy-owner-unreadable-{}", layer_core::PortableId::random()));
+        let list = crash_leftovers(&directory);
+        std::fs::write(&list, b"{not json").unwrap();
+        let packed = list.parent().unwrap().to_path_buf();
+        let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        let respond = |owner: &mut super::fixture::OwnerFixture, serial, choice| owner.send(OwnerMsg::RespondSessionRecovery { serial, choice });
+        let wait = std::time::Duration::from_secs(20);
+        let mut prompts = Vec::new();
+        for shown in [0, 2] {
+            assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == shown + 1 && prompts[shown].is_some()), "drawing {shown} is offered: {prompts:?}");
+            let prompt = prompts[shown].clone().unwrap();
+            assert!(matches!(prompt.offer, RecoveryOffer::Drawing { .. }), "{prompt:?}");
+            respond(&mut owner, prompt.serial, RestoreChoice::Later);
+        }
+        assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 5 && prompts[4].is_some()), "the unreadable list is reported after its drawings: {prompts:?}");
+        let notice = prompts[4].clone().unwrap();
+        assert_eq!(notice.offer, RecoveryOffer::SetAside);
+        respond(&mut owner, notice.serial, RestoreChoice::Discard);
+        let set_aside = || std::fs::read_dir(&packed).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("preserved-"));
+        assert!(pump_for(&mut owner, &mut prompts, wait, |prompts| prompts.len() == 6 && !set_aside()), "Discard removes only the unreadable list: {prompts:?}");
+        let mut listed = std::fs::read_dir(&packed).unwrap().flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+            .flat_map(|path| SessionManifest::read(&path).unwrap().unwrap().drawings).map(|drawing| drawing.key).collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, ["first", "second"], "the drawings stay listed for the next start");
+        assert!(["first", "second"].iter().all(|key| packed.join(key).join("head.1").exists()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

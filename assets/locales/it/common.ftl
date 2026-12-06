@@ -305,6 +305,7 @@ native-dialog-discard = Scarta copia di recupero
 native-dialog-later = Più tardi
 native-dialog-restoring = Ripristino del disegno
 native-dialog-explanation = Impossibile riaprire questo disegno. La copia della sessione è stata conservata. Puoi riprovare, lasciarla per dopo o eliminarla.
+native-dialog-list-unreadable = Impossibile leggere un elenco di disegni di una sessione precedente. Ogni disegno ancora salvato viene proposto separatamente per il recupero.
 native-dialog-loading = Caricamento…
 native-dialog-saving = Salvataggio…
 native-dialog-workspace-missing = Questa area di lavoro è aperta in un'altra finestra non più disponibile. Chiudila lì o riprova dopo la scadenza della sua proprietà.

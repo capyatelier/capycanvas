@@ -3158,3 +3158,57 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
     }
     headless.close();
 }
+
+#[test]
+fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
+    use layer_ui::{SessionDrawing, SessionManifest};
+    use layer_ui_kit::components::header::ids::{SESSION_RECOVERY_DIALOG_NODE_ID, SESSION_RECOVERY_DISCARD_NODE_ID, SESSION_RECOVERY_LATER_NODE_ID};
+    let directory = unique_workspaces_dir("session-recovery");
+    let storage = directory.join("storage");
+    let packed = layer_ui_owner::StorageRoots::within(&storage).sessions().join("packed");
+    let crashed = SessionManifest::default()
+        .reconcile(vec![SessionDrawing { id: 1, key: "first".into() }, SessionDrawing { id: 2, key: "second".into() }], 1, false)
+        .unwrap();
+    std::fs::create_dir_all(&packed).unwrap();
+    std::fs::write(packed.join("crashed.json"), serde_json::to_vec(&crashed).unwrap()).unwrap();
+    for key in ["first", "second"] {
+        std::fs::create_dir_all(packed.join(key).join("generations")).unwrap();
+        std::fs::write(packed.join(key).join("head.1"), b"not a head").unwrap();
+    }
+    let listed = || SessionManifest::read(&packed.join("crashed.json")).unwrap()
+        .map(|manifest| manifest.drawings.into_iter().map(|drawing| drawing.key).collect::<Vec<_>>());
+    let launch = || {
+        let headless = HeadlessApp::launch(HeadlessAppConfig {
+            storage_roots: Some(layer_ui_owner::StorageRoots::within(&storage)),
+            ..Default::default()
+        }).expect("launch");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        headless
+    };
+    let published = |headless: &HeadlessApp, node| {
+        headless.advance_frame();
+        headless.accessibility().latest_tree().is_some_and(|tree| tree.nodes.iter().any(|(id, _)| *id == node))
+    };
+    let click = |headless: &HeadlessApp, node| headless.accessibility().send_action(ActionRequest {
+        action: Action::Click, target_tree: TreeId::ROOT, target_node: node, data: None,
+    });
+
+    let headless = launch();
+    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_DISCARD_NODE_ID)), "the first crashed drawing is offered");
+    assert!(click(&headless, SESSION_RECOVERY_DISCARD_NODE_ID));
+    assert!(wait_until(Duration::from_secs(30), || listed().as_deref() == Some(&["second".to_owned()][..])), "Discard drops the drawing from the saved list");
+    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "the second crashed drawing is offered next");
+    assert!(wait_until(Duration::from_secs(30), || {
+        if published(&headless, SESSION_RECOVERY_LATER_NODE_ID) { click(&headless, SESSION_RECOVERY_LATER_NODE_ID); }
+        !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)
+    }), "Later closes the prompt it was shown on");
+    assert_eq!(listed().as_deref(), Some(&["second".to_owned()][..]), "Later keeps the drawing for the next start");
+    headless.close();
+
+    let headless = launch();
+    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "a drawing left for later is offered again");
+    assert!(click(&headless, SESSION_RECOVERY_LATER_NODE_ID));
+    assert!(wait_until(Duration::from_secs(30), || !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)));
+    headless.close();
+    let _ = std::fs::remove_dir_all(directory);
+}

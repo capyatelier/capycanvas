@@ -123,7 +123,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
 }
 
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
-    ctx.state().workspace_close_recovery_open || ctx.frame().snapshot.is_some_and(|s| {
+    ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
     })
 }
@@ -143,6 +143,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
+    let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
     let scrollbar = inputs.read(|ctx| ctx.frame().scrollbars.is_some());
     let active_editor = search.as_deref().and_then(Option::as_ref)
@@ -155,7 +156,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let dialog = frame.snapshot.and_then(OpenDialog::of);
     let pages = dialog.as_ref().map_or_else(Vec::new, |dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar));
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
-    let prompt = AlertPrompt::top(pending, recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
+    let prompt = AlertPrompt::top(pending, recovery, session_recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
     let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
     let overlay = out.begin_overlay();
@@ -242,7 +243,7 @@ fn single_pane(state: &HostState) -> bool {
 }
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
-    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open)
+    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open, state.session_recovery.clone())
         .or_else(|| state.snapshot.as_deref()?.toolbar_prompt.clone().map(AlertPrompt::Toolbar))
 }
 
@@ -252,6 +253,7 @@ fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppInten
             SessionCommand::CloseConfirm(id, decision),
         Some(OverlayPart::WorkspaceCloseRecoveryAction { discard }) if state.workspace_close_recovery_open =>
             SessionCommand::WorkspaceCloseRecovery(discard),
+        Some(OverlayPart::SessionRecoveryAction { serial, choice }) if state.session_recovery.is_some() => SessionCommand::SessionRecovery(serial, choice),
         Some(OverlayPart::ToolbarPromptAction { confirm }) => SessionCommand::Ui(UiAction::Customize {
             action: if confirm { CustomizationAction::ConfirmToolbar } else { CustomizationAction::CancelToolbar },
         }),

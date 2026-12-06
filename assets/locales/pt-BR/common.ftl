@@ -533,6 +533,7 @@ native-dialog-discard = Descartar cópia de recuperação
 native-dialog-later = Mais tarde
 native-dialog-restoring = Restaurando desenho
 native-dialog-explanation = Não foi possível reabrir este desenho. A cópia da sessão foi mantida. Você pode tentar novamente, deixar para depois ou descartá-la.
+native-dialog-list-unreadable = Não foi possível ler uma lista de desenhos de uma sessão anterior. Cada desenho ainda salvo é oferecido separadamente para recuperação.
 native-dialog-loading = Carregando…
 native-dialog-saving = Salvando…
 native-dialog-workspace-missing = Esta área de trabalho está aberta em outra janela que não está mais disponível. Feche-a lá ou tente novamente após o vínculo de propriedade expirar.

@@ -45,7 +45,7 @@ pub enum SessionCommand {
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     StrokeRecording, RestartCanvas,
-    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), CancelRequest(u64),
+    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), SessionRecovery(u64, layer_ui::RestoreChoice), CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
 }
 

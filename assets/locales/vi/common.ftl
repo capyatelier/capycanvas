@@ -521,6 +521,7 @@ native-dialog-discard = Bỏ bản sao khôi phục
 native-dialog-later = Để sau
 native-dialog-restoring = Đang khôi phục bản vẽ
 native-dialog-explanation = Không thể mở lại bản vẽ này. Bản sao phiên đã lưu vẫn được giữ. Bạn có thể thử lại, để sau hoặc loại bỏ bản sao.
+native-dialog-list-unreadable = Không thể đọc danh sách bản vẽ từ phiên trước. Mỗi bản vẽ vẫn còn được lưu sẽ được đề xuất khôi phục riêng.
 native-dialog-loading = Đang nạp…
 native-dialog-saving = Đang lưu…
 native-dialog-workspace-missing = Không gian làm việc này đang mở trong cửa sổ khác không còn khả dụng. Đóng ở cửa sổ đó hoặc thử lại khi quyền sở hữu hết hạn.

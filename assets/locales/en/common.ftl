@@ -529,6 +529,7 @@ native-dialog-discard = Discard recovery copy
 native-dialog-later = Later
 native-dialog-restoring = Restoring drawing
 native-dialog-explanation = This drawing could not reopen. Its saved session copy has been kept. You can try again, leave it for later, or discard it.
+native-dialog-list-unreadable = A list of drawings from an earlier session could not be read. Each drawing still saved is offered for recovery separately.
 native-dialog-loading = Loading…
 native-dialog-saving = Saving…
 native-dialog-workspace-missing = This workspace is open in another window that is no longer available. Close it there or retry after its ownership expires.

@@ -149,6 +149,7 @@ pub enum CapyUiEvent {
     WindowControlOrder(ctk::WindowControlOrder),
     FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
+    SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
     #[cfg(any(test, feature = "test-support"))]
@@ -816,6 +817,7 @@ impl CapyCtkApp {
             SessionCommand::RestartCanvas => OwnerMsg::RestartCanvas,
             SessionCommand::CloseConfirm(id, decision) => OwnerMsg::RespondDocumentClose { id, decision, reply: None },
             SessionCommand::WorkspaceCloseRecovery(discard) => OwnerMsg::RespondWorkspaceCloseRecovery { discard },
+            SessionCommand::SessionRecovery(serial, choice) => OwnerMsg::RespondSessionRecovery { serial, choice },
             SessionCommand::CancelRequest(id) => OwnerMsg::CancelRequest(id),
             SessionCommand::Chrome { event, facts, viewport } => OwnerMsg::Chrome { event, facts, viewport },
         }))).collect();
@@ -1168,6 +1170,10 @@ impl CtkApp for CapyCtkApp {
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
                         let changed = self.host.set_workspace_close_recovery(open);
+                        AppDirty { rebuild: changed, a11y: changed }
+                    }
+                    CapyUiEvent::SessionRecovery(prompt) => {
+                        let changed = self.host.set_session_recovery(prompt);
                         AppDirty { rebuild: changed, a11y: changed }
                     }
                     CapyUiEvent::QueryTarget(target, reply) => {

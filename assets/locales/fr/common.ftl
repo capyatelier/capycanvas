@@ -530,6 +530,7 @@ native-dialog-discard = Abandonner la copie de récupération
 native-dialog-later = Plus tard
 native-dialog-restoring = Restauration du dessin
 native-dialog-explanation = Ce dessin n’a pas pu être rouvert. Sa copie de session a été conservée. Vous pouvez réessayer, le laisser pour plus tard ou supprimer cette copie.
+native-dialog-list-unreadable = Une liste de dessins d’une session précédente n’a pas pu être lue. Chaque dessin encore enregistré est proposé séparément pour être récupéré.
 native-dialog-loading = Chargement…
 native-dialog-saving = Enregistrement…
 native-dialog-workspace-missing = Cet espace de travail est ouvert dans une autre fenêtre qui n’est plus disponible. Le fermer dans cette fenêtre ou réessayer lorsque sa propriété expire.

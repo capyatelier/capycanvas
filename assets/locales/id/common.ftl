@@ -588,6 +588,7 @@ native-dialog-later = Nanti
 native-dialog-restoring = Memulihkan gambar
 
 native-dialog-explanation = Gambar ini tidak dapat dibuka kembali. Salinan sesi tersimpan tetap disimpan. Anda dapat mencoba lagi, menundanya, atau membuangnya.
+native-dialog-list-unreadable = Daftar gambar dari sesi sebelumnya tidak dapat dibaca. Setiap gambar yang masih tersimpan ditawarkan untuk dipulihkan secara terpisah.
 
 native-dialog-loading = Memuat…
 

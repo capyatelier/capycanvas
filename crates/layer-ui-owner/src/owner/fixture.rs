@@ -79,7 +79,7 @@ pub(super) struct OwnerFixture {
     storage: Arc<StorageGate>,
     pub(super) worker: DetachedWorker,
     pub(super) clock: Arc<SyntheticClock>,
-    _ui: mpsc::Receiver<UiMsg>,
+    pub(super) ui: mpsc::Receiver<UiMsg>,
     _comp: mpsc::Receiver<CompMsg>,
 }
 
@@ -141,7 +141,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, _ui: ui, _comp: comp }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, ui, _comp: comp }
     }
 
     pub(super) fn deliver(&mut self) {

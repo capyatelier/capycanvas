@@ -562,6 +562,7 @@ copy_struct! { RecoveryCopy {
     later: NATIVE_DIALOG_LATER,
     restoring: NATIVE_DIALOG_RESTORING,
     explanation: NATIVE_DIALOG_EXPLANATION,
+    list_unreadable: NATIVE_DIALOG_LIST_UNREADABLE,
     loading: NATIVE_DIALOG_LOADING,
     saving: NATIVE_DIALOG_SAVING,
     workspace_missing: NATIVE_DIALOG_WORKSPACE_MISSING,

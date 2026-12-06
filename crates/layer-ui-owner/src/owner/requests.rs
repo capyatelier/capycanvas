@@ -127,7 +127,7 @@ impl SaveDestination {
     }
 }
 
-fn location_path(location: &DocumentLocation) -> PathBuf {
+pub(super) fn location_path(location: &DocumentLocation) -> PathBuf {
     PathBuf::from(location.uri.strip_prefix("file://").unwrap_or(&location.uri))
 }
 

@@ -16,7 +16,7 @@ const POLICY_PERCENT_DEFAULT: i32 = 100;
 
 pub(crate) fn emit(ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
     let (state, bootstrap) = (ctx.state(), layer_ui::bootstrap_view(ctx.loc()));
-    let modal_open = state.pending_close_confirm().is_some() || state.workspace_close_recovery_open;
+    let modal_open = state.pending_close_confirm().is_some() || state.workspace_close_recovery_open || state.session_recovery.is_some();
     let mut canvas = labeled_node(Role::Pane, "drawing-canvas", bootstrap.drawing_canvas.as_ref(), None);
     canvas.set_bounds(viewport_ak_rect(state.last_viewport));
     if modal_open { canvas.set_disabled(); } else { canvas.add_action(Action::Focus); }

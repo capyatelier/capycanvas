@@ -9,6 +9,7 @@ use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, 
 use crate::components::form::{Form, FormBinding, FormPart, FormStyle};
 use crate::components::progress::Progress;
 use std::hash::Hash;
+use layer_ui::RestoreChoice;
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
@@ -31,6 +32,7 @@ pub enum OverlayPart<A, I = ()> {
     DialogScrim, DialogCard,
     CloseConfirmAction { id: u32, decision: CloseDecision },
     WorkspaceCloseRecoveryAction { discard: bool },
+    SessionRecoveryAction { serial: u64, choice: RestoreChoice },
     CommandSearchInput, CommandSearchClose,
     CommandSearchResult(String),
     Form(FormPart<I>),
@@ -52,6 +54,11 @@ impl<A, I: Hash> OverlayPart<A, I> {
                 CloseDecision::Save => a11y::CLOSE_CONFIRM_SAVE_NODE_ID,
             }),
             Self::WorkspaceCloseRecoveryAction { discard } => Some(if *discard { a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID } else { a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID }),
+            Self::SessionRecoveryAction { choice, .. } => Some(match choice {
+                RestoreChoice::Later => a11y::SESSION_RECOVERY_LATER_NODE_ID,
+                RestoreChoice::Discard => a11y::SESSION_RECOVERY_DISCARD_NODE_ID,
+                RestoreChoice::Retry => a11y::SESSION_RECOVERY_RETRY_NODE_ID,
+            }),
             Self::CommandSearchResult(_) => Some(ctk::a11y::keyed_node(a11y::COMMAND_RESULT_BASE, self.part_key())),
             Self::CommandSearchClose => Some(a11y::COMMAND_SEARCH_CLOSE_NODE_ID),
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
@@ -68,6 +75,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CloseConfirmAction { id, decision } => hash_key((3u8, *id, std::mem::discriminant(decision))),
             Self::DialogCard => hash_key(4u8),
             Self::WorkspaceCloseRecoveryAction { discard } => hash_key((5u8, *discard)),
+            Self::SessionRecoveryAction { serial, choice } => hash_key((18u8, *serial, std::mem::discriminant(choice))),
             Self::CommandSearchInput => hash_key(7u8),
             Self::CommandSearchClose => hash_key(8u8),
             Self::CommandSearchResult(id) => hash_key((9u8, id.as_str())),
@@ -198,17 +206,27 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     controls.parts
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryOffer {
+    Drawing { cause: Option<String> },
+    SetAside,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryPrompt { pub serial: u64, pub offer: RecoveryOffer }
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlertPrompt {
     CloseConfirm { id: u32, heading: String },
     WorkspaceCloseRecovery,
+    SessionRecovery(std::sync::Arc<RecoveryPrompt>),
     Toolbar(std::sync::Arc<layer_ui::ToolbarPromptView>),
 }
 
 impl AlertPrompt {
-    pub fn top(pending: Option<(u32, String)>, recovery: bool) -> Option<Self> {
+    pub fn top(pending: Option<(u32, String)>, recovery: bool, session: Option<std::sync::Arc<RecoveryPrompt>>) -> Option<Self> {
         if recovery { return Some(Self::WorkspaceCloseRecovery); }
-        pending.map(|(id, heading)| Self::CloseConfirm { id, heading })
+        pending.map(|(id, heading)| Self::CloseConfirm { id, heading }).or_else(|| session.map(Self::SessionRecovery))
     }
 
     pub fn responses<A, I>(&self) -> Vec<OverlayPart<A, I>> {
@@ -217,6 +235,10 @@ impl AlertPrompt {
                 .map(|decision| OverlayPart::CloseConfirmAction { id: *id, decision }).into(),
             Self::WorkspaceCloseRecovery => [false, true]
                 .map(|discard| OverlayPart::WorkspaceCloseRecoveryAction { discard }).into(),
+            Self::SessionRecovery(prompt) => match prompt.offer {
+                RecoveryOffer::Drawing { .. } => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry],
+                RecoveryOffer::SetAside => vec![RestoreChoice::Later, RestoreChoice::Discard],
+            }.into_iter().map(|choice| OverlayPart::SessionRecoveryAction { serial: prompt.serial, choice }).collect(),
             Self::Toolbar(_) => [false, true].map(|confirm| OverlayPart::ToolbarPromptAction { confirm }).into(),
         }
     }
@@ -225,6 +247,7 @@ impl AlertPrompt {
         match self {
             Self::CloseConfirm { .. } => 2,
             Self::WorkspaceCloseRecovery => 0,
+            Self::SessionRecovery(prompt) => match prompt.offer { RecoveryOffer::Drawing { .. } => 2, RecoveryOffer::SetAside => 0 },
             Self::Toolbar(view) => usize::from(view.can_confirm),
         }
     }
@@ -824,7 +847,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     prompt: &AlertPrompt, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
-    let (spec, copy, save);
+    let (spec, copy, save, detail);
     let (heading, body, dialog, labels) = match prompt {
         AlertPrompt::CloseConfirm { heading, .. } => {
             spec = layer_ui::new_document_spec(loc);
@@ -840,6 +863,18 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
                 (copy.common.keep_open.as_ref(), CapyButton::Standard),
                 (copy.recovery.close_without_saving.as_ref(), CapyButton::Destructive),
             ])
+        }
+        AlertPrompt::SessionRecovery(session) => {
+            copy = layer_ui::bootstrap_view(loc);
+            let mut labels = vec![(copy.recovery.later.as_ref(), CapyButton::Standard), (copy.recovery.discard.as_ref(), CapyButton::Destructive)];
+            detail = match &session.offer {
+                RecoveryOffer::Drawing { cause } => {
+                    labels.push((copy.recovery.retry.as_ref(), CapyButton::Accent));
+                    cause.as_ref().map_or_else(|| copy.recovery.explanation.to_string(), |cause| format!("{}\n\n{cause}", copy.recovery.explanation))
+                }
+                RecoveryOffer::SetAside => copy.recovery.list_unreadable.to_string(),
+            };
+            (copy.recovery.title.as_ref(), detail.as_str(), a11y::SESSION_RECOVERY_DIALOG_NODE_ID, labels)
         }
         AlertPrompt::Toolbar(view) => (view.title.as_ref(), view.error.as_deref().unwrap_or(&view.message), a11y::TOOLBAR_PROMPT_DIALOG_NODE_ID, vec![
             (view.cancel_label.as_ref(), CapyButton::Standard),

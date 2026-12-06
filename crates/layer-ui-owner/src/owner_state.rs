@@ -151,6 +151,11 @@ pub enum OwnerMsg {
     RespondWorkspaceCloseRecovery {
         discard: bool,
     },
+    RespondSessionRecovery {
+        serial: u64,
+        choice: layer_ui::RestoreChoice,
+    },
+    Recovery(crate::owner::RecoveryReply),
     CancelRequest(u64),
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
     Key {

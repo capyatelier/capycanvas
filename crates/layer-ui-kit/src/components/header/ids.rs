@@ -38,6 +38,10 @@ pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
 pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
 pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
 pub const TOOLBAR_PROMPT_DIALOG_NODE_ID: NodeId = NodeId(80_103);
+pub const SESSION_RECOVERY_DIALOG_NODE_ID: NodeId = NodeId(80_110);
+pub const SESSION_RECOVERY_LATER_NODE_ID: NodeId = NodeId(80_111);
+pub const SESSION_RECOVERY_DISCARD_NODE_ID: NodeId = NodeId(80_112);
+pub const SESSION_RECOVERY_RETRY_NODE_ID: NodeId = NodeId(80_113);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FloatingPanelId {

@@ -521,6 +521,7 @@ native-dialog-discard = Kurtarma kopyasını at
 native-dialog-later = Daha sonra
 native-dialog-restoring = Çizim geri yükleniyor
 native-dialog-explanation = Bu çizim yeniden açılamadı. Kaydedilen oturum kopyası korundu. Yeniden deneyebilir, sonraya bırakabilir veya kopyayı silebilirsiniz.
+native-dialog-list-unreadable = Önceki bir oturumdaki çizim listesi okunamadı. Hâlâ kayıtlı olan her çizim ayrı ayrı kurtarılmak üzere sunulur.
 native-dialog-loading = Yükleniyor…
 native-dialog-saving = Kaydediliyor…
 native-dialog-workspace-missing = Bu çalışma alanı artık kullanılamayan başka bir pencerede açık. Orada kapatın veya sahiplik süresi dolduktan sonra yeniden deneyin.

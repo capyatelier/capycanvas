@@ -126,6 +126,7 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
+    pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
     pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
@@ -176,7 +177,7 @@ impl HostState {
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
-            canvas_camera_moving: false, workspace_close_recovery_open: false,
+            canvas_camera_moving: false, workspace_close_recovery_open: false, session_recovery: None,
             command_search: SearchDialogState::default(),
             tool_clicks: Default::default(),
             dialogs: Default::default(),
@@ -743,6 +744,12 @@ impl WorkspaceHost {
         let motion = self.state.motion.clear_active();
         let glass = !self.has_active_drag() && self.state.glass.mark_all_moving_settled();
         glass || motion
+    }
+    pub fn set_session_recovery(&mut self, prompt: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>) -> bool {
+        let changed = self.state.session_recovery != prompt;
+        self.state.session_recovery = prompt;
+        if changed { self.state.pending_full_redraw = true; }
+        changed
     }
     pub fn set_workspace_close_recovery(&mut self, open: bool) -> bool {
         let changed = std::mem::replace(&mut self.state.workspace_close_recovery_open, open) != open;

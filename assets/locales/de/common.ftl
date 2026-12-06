@@ -528,6 +528,7 @@ native-dialog-discard = Wiederherstellungskopie verwerfen
 native-dialog-later = Später
 native-dialog-restoring = Zeichnung wird wiederhergestellt
 native-dialog-explanation = Diese Zeichnung konnte nicht erneut geöffnet werden. Die Sitzungskopie wurde aufbewahrt. Du kannst es erneut versuchen, später fortfahren oder die Kopie verwerfen.
+native-dialog-list-unreadable = Eine Liste der Zeichnungen aus einer früheren Sitzung konnte nicht gelesen werden. Jede noch gespeicherte Zeichnung wird einzeln zur Wiederherstellung angeboten.
 native-dialog-loading = Wird geladen…
 native-dialog-saving = Wird gespeichert…
 native-dialog-workspace-missing = Dieser Arbeitsbereich ist in einem anderen, nicht mehr verfügbaren Fenster geöffnet. Dort schließen oder nach Ablauf der Besitzzuordnung erneut versuchen.

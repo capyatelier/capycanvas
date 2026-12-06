@@ -345,6 +345,7 @@ native-dialog-discard = 丢弃恢复副本
 native-dialog-later = 稍后
 native-dialog-restoring = 正在恢复绘画
 native-dialog-explanation = 无法重新打开这幅作品。已保留会话副本。你可以重试、稍后处理或丢弃副本。
+native-dialog-list-unreadable = 无法读取上一次会话的作品列表。仍已保存的每幅作品都会单独提供恢复。
 native-dialog-loading = 正在加载…
 native-dialog-saving = 正在保存…
 native-dialog-workspace-missing = 此工作区已在另一个窗口中打开，但该窗口已无法使用。请在那里关闭，或在其所有权到期后重试。

@@ -345,6 +345,7 @@ native-dialog-discard = 復旧用のコピーを破棄
 native-dialog-later = 後で
 native-dialog-restoring = 描画を復旧中
 native-dialog-explanation = この作品を再度開けませんでした。保存されたセッションのコピーは保持されています。再試行するか、後で開くか、コピーを破棄できます。
+native-dialog-list-unreadable = 以前のセッションの作品リストを読み込めませんでした。保存されている作品は、1つずつ復元できるように表示されます。
 native-dialog-loading = 読み込み中…
 native-dialog-saving = 保存中…
 native-dialog-workspace-missing = このワークスペースは、現在利用できない別のウィンドウで開かれています。そのウィンドウで閉じるか、所有権の有効期限が切れてからやり直してください。
