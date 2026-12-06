@@ -2738,7 +2738,7 @@ impl OwnerRuntime {
                 engine.transform_preview().is_some(),
             ),
             frames_rendered: engine.metrics().frames,
-            frames_idle: engine.backend().frames_idle(),
+            frames_idle: engine.backend().frames_idle() && !self.needs_present,
             frames_drawn: engine.backend().frames_drawn(),
             region_cache_prepared: engine.backend().region_cache_prepared(),
             compiling_shaders: engine.backend().compiling_shaders(),
@@ -4437,6 +4437,22 @@ mod tests {
         owner.turn();
         assert_eq!(owner.worker.take_launch_requests().into_iter().flatten().count(), 1, "that frame requests the launch frame");
         owner.settle(64);
+    }
+
+    #[test]
+    fn owner_query_reports_frames_busy_while_a_chrome_change_awaits_its_owner_frame() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert!(owner.runtime().query().frames_idle, "a settled owner reports idle frames");
+        owner.send(OwnerMsg::ChromeChanged);
+        owner.deliver();
+        assert_eq!(owner.frame_demand(), Demand::Work, "new chrome needs an owner frame");
+        assert!(!owner.runtime().query().frames_idle, "the owner is not idle while that frame is pending");
+        owner.settle(64);
+        assert!(owner.runtime().query().frames_idle, "the frame that carries the chrome leaves the owner idle");
     }
 
     #[test]
