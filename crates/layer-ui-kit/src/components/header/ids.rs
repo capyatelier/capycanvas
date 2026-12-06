@@ -23,7 +23,6 @@ pub const HEADER_MENU_BASE: u64 = 100;
 pub const DRAWING_TAB_BASE: u64 = 200;
 pub const COMMAND_RESULT_BASE: u64 = 400;
 pub const CANVAS_BAR_ITEM_BASE: u64 = 600;
-pub const TOOLBAR_PROMPT_ACTION_BASE: u64 = 80_400;
 pub const CLOSE_CONFIRM_DIALOG_NODE_ID: NodeId = NodeId(80_000);
 pub const CLOSE_CONFIRM_CANCEL_NODE_ID: NodeId = NodeId(80_001);
 pub const CLOSE_CONFIRM_DISCARD_NODE_ID: NodeId = NodeId(80_002);
@@ -36,7 +35,6 @@ pub fn page_dialog_node(layer: usize) -> NodeId { NodeId(PAGE_DIALOG_NODE_ID.0 +
 pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
 pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
 pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
-pub const TOOLBAR_PROMPT_DIALOG_NODE_ID: NodeId = NodeId(80_103);
 pub const SESSION_RECOVERY_DIALOG_NODE_ID: NodeId = NodeId(80_110);
 pub const SESSION_RECOVERY_LATER_NODE_ID: NodeId = NodeId(80_111);
 pub const SESSION_RECOVERY_DISCARD_NODE_ID: NodeId = NodeId(80_112);
@@ -62,7 +60,7 @@ mod floating_panel_tests {
     #[test]
     fn floating_panels_have_distinct_dialog_nodes_apart_from_other_dialogs() {
         const ALL: [FloatingPanelId; 2] = [FloatingPanelId::BrushSettings, FloatingPanelId::Calibration];
-        let fixed = [PAGE_DIALOG_NODE_ID, PROGRESS_DIALOG_NODE_ID, TOOLBAR_PROMPT_DIALOG_NODE_ID, WORKSPACE_CLOSE_DIALOG_NODE_ID];
+        let fixed = [PAGE_DIALOG_NODE_ID, PROGRESS_DIALOG_NODE_ID, WORKSPACE_CLOSE_DIALOG_NODE_ID];
         for (index, panel) in ALL.into_iter().enumerate() {
             assert!(!fixed.contains(&panel.node()));
             assert!(ALL[index + 1..].iter().all(|other| other.node() != panel.node()));

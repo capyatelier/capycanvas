@@ -40,7 +40,6 @@ pub enum OverlayPart<A, I = ()> {
     Form(FormPart<I>),
     DialogBody,
     ProgressCancel { job: u64 },
-    ToolbarPromptAction { confirm: bool },
     LaunchCover,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
@@ -66,7 +65,6 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
             Self::Form(_) => Some(ctk::a11y::keyed_node(FORM_NODE_BASE, self.part_key())),
             Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
-            Self::ToolbarPromptAction { .. } => Some(ctk::a11y::keyed_node(a11y::TOOLBAR_PROMPT_ACTION_BASE, self.part_key())),
             _ => None,
         }
     }
@@ -89,7 +87,6 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::Form(part) => hash_key((13u8, part)),
             Self::DialogBody => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
-            Self::ToolbarPromptAction { confirm } => hash_key((16u8, *confirm)),
             Self::LaunchCover => hash_key(17u8),
         }
     }
@@ -222,7 +219,6 @@ pub enum AlertPrompt {
     CloseConfirm { id: u32, heading: String },
     WorkspaceCloseRecovery,
     SessionRecovery(std::sync::Arc<RecoveryPrompt>),
-    Toolbar(std::sync::Arc<layer_ui::ToolbarPromptView>),
 }
 
 impl AlertPrompt {
@@ -241,7 +237,6 @@ impl AlertPrompt {
                 RecoveryOffer::Drawing { .. } => vec![RestoreChoice::Later, RestoreChoice::Discard, RestoreChoice::Retry],
                 RecoveryOffer::SetAside => vec![RestoreChoice::Later, RestoreChoice::Discard],
             }.into_iter().map(|choice| OverlayPart::SessionRecoveryAction { serial: prompt.serial, choice }).collect(),
-            Self::Toolbar(_) => [false, true].map(|confirm| OverlayPart::ToolbarPromptAction { confirm }).into(),
         }
     }
 
@@ -250,7 +245,6 @@ impl AlertPrompt {
             Self::CloseConfirm { .. } => 2,
             Self::WorkspaceCloseRecovery => 0,
             Self::SessionRecovery(prompt) => match prompt.offer { RecoveryOffer::Drawing { .. } => 2, RecoveryOffer::SetAside => 0 },
-            Self::Toolbar(view) => usize::from(view.can_confirm),
         }
     }
 
@@ -921,10 +915,6 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
             };
             (copy.recovery.title.as_ref(), detail.as_str(), a11y::SESSION_RECOVERY_DIALOG_NODE_ID, labels)
         }
-        AlertPrompt::Toolbar(view) => (view.title.as_ref(), view.error.as_deref().unwrap_or(&view.message), a11y::TOOLBAR_PROMPT_DIALOG_NODE_ID, vec![
-            (view.cancel_label.as_ref(), CapyButton::Standard),
-            (view.confirm_label.as_ref(), if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
-        ]),
     };
     let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(labels).map(|(part, (label, class))| {
         let node = part.node().expect("alert responses have accessible nodes");

@@ -83,6 +83,7 @@ pub(crate) enum OpenDialog<'a> {
     ColorChange(&'a ColorChangeDialogView),
     ProfileManager(&'a ProfileManagerView),
     PalettePrompt(&'a PalettePromptView),
+    ToolbarPrompt(&'a layer_ui::ToolbarPromptView),
     PaperPicker(&'a PaperPickerDialogView),
 }
 
@@ -124,7 +125,8 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 18] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 19] = [
+            |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
             |snap| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
             |snap| snap.palette_prompt.as_deref().map(Self::PalettePrompt),
@@ -159,7 +161,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::back(view).is_some(),
                 view.page_requested).subpage) + u8::from(shortcuts::back(view).is_some()),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_)
-                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) => 0,
+                | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
             Self::Export(export) => match export.view.page { ExportDialogPage::Root => 0, ExportDialogPage::SavePreset => 2, _ => 1 },
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
@@ -188,6 +190,7 @@ impl<'a> OpenDialog<'a> {
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
             Self::ProfileManager(view) => ctk::hash_key(("profile-manager", view.search.is_some())),
             Self::PalettePrompt(view) => ctk::hash_key(("palette-prompt", view.name.is_some())),
+            Self::ToolbarPrompt(view) => ctk::hash_key(("toolbar-prompt", view.name.is_some())),
             Self::PaperPicker(view) => ctk::hash_key(("paper-picker", view.rename.is_some())),
         }
     }
@@ -244,6 +247,7 @@ impl<'a> OpenDialog<'a> {
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Text(name))).into_iter().collect(),
+            Self::ToolbarPrompt(view) => view.name.as_deref().map(|name| (DialogItem::PromptName, FormValue::Text(name))).into_iter().collect(),
             Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
@@ -259,7 +263,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::PaperPicker(_) => None,
+            Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
@@ -290,6 +294,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ProfileManager(_), DialogEscape::ClearSearch) => Some(saved_profile(SavedProfileAction::Search { query: String::new() })),
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
+            (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
             (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
         }
     }
@@ -344,6 +349,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
             (Self::PalettePrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| palette(PalettePromptAction::Confirm)),
             (Self::PalettePrompt(_), _) => Some(palette(PalettePromptAction::Cancel)),
+            (Self::ToolbarPrompt(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => view.can_confirm.then(|| customize(CustomizationAction::ConfirmToolbar)),
+            (Self::ToolbarPrompt(_), _) => Some(customize(CustomizationAction::CancelToolbar)),
             (Self::PaperPicker(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
                 view.rename.as_ref().is_none_or(|rename| rename.can_confirm).then(|| paper(PaperPickerAction::Apply)),
             (Self::PaperPicker(_), _) => Some(paper(PaperPickerAction::Cancel)),
@@ -533,6 +540,13 @@ impl<'a> OpenDialog<'a> {
                 _ => None,
             };
         }
+        if let Self::ToolbarPrompt(view) = self {
+            return match event {
+                TextFieldEvent::Edited(text) => Some(customize(CustomizationAction::ToolbarName { name: text.clone() })),
+                TextFieldEvent::Submitted(_) => self.header(DialogHeaderAction::Primary, false),
+                _ => None,
+            }.filter(|_| view.name.is_some());
+        }
         if let Self::PalettePrompt(view) = self {
             return match event {
                 TextFieldEvent::Edited(text) => Some(palette(PalettePromptAction::Name { text: text.clone() })),
@@ -646,6 +660,13 @@ impl<'a> OpenDialog<'a> {
                 ] }),
                 None => (view.picker.dialog, &*view.title, layer_ui::PAPER_PICKER_DIALOG_SIZE, None, paper_picker_form(view, fields)),
             },
+            Self::ToolbarPrompt(view) => {
+                let mut blocks: Vec<_> = (!view.message.is_empty()).then_some(FormBlock::Note(view.message.as_str())).into_iter().collect();
+                blocks.extend(view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PromptName, label: "", description: "",
+                    control: FormControl::Field { field: fields.field(DialogItem::PromptName), placeholder: &view.name_label, unit: "", steps: false }, enabled: true })));
+                blocks.extend(view.error.as_deref().map(FormBlock::Error));
+                (view.dialog, &*view.title, [0.0; 2], None, Form { blocks })
+            }
             Self::PalettePrompt(view) => {
                 let mut blocks: Vec<_> = view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PaletteName, label: "", description: "",
                     control: FormControl::Field { field: fields.field(DialogItem::PaletteName), placeholder: &view.name_label, unit: "", steps: false }, enabled: true }))
@@ -672,7 +693,7 @@ impl<'a> OpenDialog<'a> {
         };
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
-            Self::NewDrawing(_) | Self::ColorEditor(..) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::NewDrawing(_) | Self::ColorEditor(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let (start, end) = match self {
@@ -772,6 +793,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorChange(view), _) => (&view.cancel, true, CapyButton::Standard),
             (Self::ProfileManager(view), _) => (&view.close, !view.busy, CapyButton::Standard),
             (Self::PalettePrompt(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::ToolbarPrompt(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::ToolbarPrompt(view), _) => (&view.confirm_label, view.can_confirm, if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
             (Self::PaperPicker(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
             (Self::PaperPicker(view), _) => match &view.rename {
                 Some(rename) => (&rename.confirm_label, rename.can_confirm, CapyButton::Accent),

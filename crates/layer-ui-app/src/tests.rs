@@ -3082,11 +3082,44 @@ fn tool_picker_searches_selects_and_adds_tools_and_the_manager_deletes_after_its
     let delete = click(&mut host, &form(DialogItem::DeleteToolbar, FormTarget::Activate));
     run(&mut session, &mut host, &mut snap, delete);
     assert!(snap.toolbar_prompt.as_ref().is_some_and(|p| p.destructive));
-    let confirm = click(&mut host, &|p| matches!(p, OverlayPart::ToolbarPromptAction { confirm: true }));
+    let confirm = click(&mut host, &form(DialogItem::Header(layer_ui::DialogHeaderAction::Primary), FormTarget::Activate));
     run(&mut session, &mut host, &mut snap, confirm);
     assert_eq!(tiles(&session), None, "the deleted toolbar leaves the saved workspace");
     assert!(host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 9)
         .ui_actions().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::CloseToolbarManager })));
+}
+
+#[test]
+fn tn_1_toolbar_rename_prompt_takes_a_typed_name_and_enter_confirms() {
+    use crate::{dialogs::DialogItem, overlays::OverlayPart};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    let mut t = 0;
+    let mut run = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, actions: Vec<UiAction>| {
+        for action in actions {
+            let change = session.dispatch(action).unwrap();
+            *snap = Arc::new(snap.publish_session(session, change, 0));
+        }
+        t += 1_000_000;
+        host.update_snapshot(Arc::clone(snap), t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+    };
+    run(&mut session, &mut host, &mut snap, vec![UiAction::Customize { action: CustomizationAction::RenameToolbar { panel: Panel::Toolbar } }]);
+    assert!(snap.toolbar_prompt.as_ref().is_some_and(|prompt| prompt.name.is_some()));
+    let field = OverlayPart::Form(FormPart { item: DialogItem::PromptName, target: FormTarget::Field });
+    let rect = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_overlay(*h, |p| (*p == field).then_some(*r)).flatten())
+        .expect("the prompt shows its name field");
+    let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 1);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 2);
+    let typed: Vec<_> = host.key_event(&KeyPress { keysym: 'X' as u32, utf8: "X".into(), modifiers: KeyModifiers::default() }, 3).into_ui_actions().collect();
+    assert!(typed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToolbarName { name } } if name.ends_with('X'))), "{typed:?}");
+    run(&mut session, &mut host, &mut snap, typed);
+    let entered: Vec<_> = host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: KeyModifiers::default() }, 4).into_ui_actions().collect();
+    assert!(entered.iter().any(|a| *a == UiAction::Customize { action: CustomizationAction::ConfirmToolbar }), "{entered:?}");
 }
 
 #[test]
