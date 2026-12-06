@@ -325,6 +325,26 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_only_commit_shows_the_canvas_frame_waiting_for_it_at_the_next_vblank() {
+        let (ready, controller, _ui_rx, thread) = spawn_test_shell(Arc::new(ctk_runtime::state::RuntimeCore::default()));
+        let driver = controller.presentation();
+        driver.set_mode(PresentationMode::Auto);
+        let shown = driver.request_canvas_feedback();
+        ready.compositor.commit_main_only();
+        assert_eq!(driver.take_canvas_presented(|token| token == shown).len(), 1, "an automatic display shows the commit at once");
+
+        driver.set_mode(PresentationMode::Manual);
+        let waiting = driver.request_canvas_feedback();
+        ready.compositor.commit_main_only();
+        assert!(driver.take_canvas_presented(|token| token == waiting).is_empty(), "a manual display waits for its vblank");
+        controller.tick_vblank();
+        assert_eq!(driver.take_canvas_presented(|token| token == waiting).len(), 1);
+
+        ready.shell.stop();
+        thread.join();
+    }
+
+    #[test]
     fn headless_shell_publishes_insets_and_rotation_with_a_new_configure() {
         use ctk::{EdgeInsets, WindowInsets};
         use ctk_runtime::state::{DisplayRotation, RuntimeCore, ShellUiMsg};

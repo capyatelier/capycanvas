@@ -373,11 +373,11 @@ impl HeadlessPresentationDriver {
             }
         }
         self.commit_requests(slot);
-        if self.mode() == PresentationMode::Auto {
-            Some(self.tick_vblank())
-        } else {
-            None
-        }
+        self.record_commit()
+    }
+
+    pub(crate) fn record_commit(&self) -> Option<PresentationCompletion> {
+        (self.mode() == PresentationMode::Auto).then(|| self.tick_vblank())
     }
 
     pub(crate) fn tick_vblank(&self) -> PresentationCompletion {

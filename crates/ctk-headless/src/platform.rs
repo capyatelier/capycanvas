@@ -331,7 +331,11 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         true
     }
 
-    fn commit_main_only(&self) {}
+    fn commit_main_only(&self) {
+        if let Some(completion) = self.driver.record_commit() {
+            apply_completion(&self.telemetry, &self.comp_tx, completion);
+        }
+    }
 
     fn flush(&self) {}
 }
