@@ -726,21 +726,6 @@ impl ShellBridge {
         self.shared.telemetry.closed.store(true, Ordering::Release);
     }
 
-    fn set_popup_mapped_flag(&self, slot: PopupSlot, mapped: bool) {
-        match slot {
-            PopupSlot::Menu => self
-                .shared
-                .telemetry
-                .menu_popup_mapped
-                .store(mapped, Ordering::Release),
-            PopupSlot::Tooltip => self
-                .shared
-                .telemetry
-                .tooltip_popup_mapped
-                .store(mapped, Ordering::Release),
-        }
-    }
-
     fn close_popup(&mut self, slot: PopupSlot, notify_ui: bool) {
         self.close_popup_if_generation(slot, None, notify_ui);
     }
@@ -757,7 +742,6 @@ impl ShellBridge {
             return;
         }
         let removed = self.window.close_popup(slot);
-        self.set_popup_mapped_flag(slot, false);
         self.router.set_popup_generation(slot, None);
         if let Some(active) = removed {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
@@ -775,7 +759,6 @@ impl ShellBridge {
 
     fn close_all_popups(&mut self, notify_ui: bool) {
         for (slot, active) in self.window.close_all_popups() {
-            self.set_popup_mapped_flag(slot, false);
             self.router.set_popup_generation(slot, None);
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot,
@@ -843,7 +826,6 @@ impl ShellBridge {
                     spec.opened_input_ns,
                 );
                 for (closed_slot, generation) in closed {
-                    self.set_popup_mapped_flag(closed_slot, false);
                     self.router.set_popup_generation(closed_slot, None);
                     let _ = self.comp_tx.send(CompMsg::PopupClose {
                         slot: closed_slot,

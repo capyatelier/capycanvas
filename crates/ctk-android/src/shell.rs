@@ -305,11 +305,6 @@ impl ShellState {
         let previous = popup.take();
         self.router.set_popup_generation(slot, None);
         self.host.place(popup_layer(slot), [0, 0], [1, 1], false);
-        let mapped = match slot {
-            PopupSlot::Menu => &self.shared.telemetry.menu_popup_mapped,
-            PopupSlot::Tooltip => &self.shared.telemetry.tooltip_popup_mapped,
-        };
-        mapped.store(false, Ordering::Release);
         if let Some(previous) = previous {
             let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: previous.generation });
             if notify_ui {

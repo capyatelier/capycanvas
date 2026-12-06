@@ -315,6 +315,7 @@ pub struct PopupSlotTracker {
     scene: Option<Arc<SceneTransaction>>,
     opened_input_ns: u64,
     closed_gen: u64,
+    shown_gen: Option<u64>,
     dirty: bool,
 }
 
@@ -336,6 +337,7 @@ impl PopupSlotTracker {
             scene: None,
             opened_input_ns: 0,
             closed_gen: 0,
+            shown_gen: None,
             dirty: false,
         }
     }
@@ -359,6 +361,7 @@ impl PopupSlotTracker {
 
     pub fn on_close(&mut self, generation: u64) {
         self.closed_gen = self.closed_gen.max(generation);
+        self.shown_gen = self.shown_gen.filter(|shown| *shown > self.closed_gen);
         let clear_configure = self.configured_gen <= self.closed_gen;
         if clear_configure {
             self.pending_configure = None;
@@ -406,7 +409,12 @@ impl PopupSlotTracker {
 
     pub fn finish_render(&mut self, prepared: &PreparedPopupRender) {
         self.current_extent = Some(prepared.extent);
+        self.shown_gen = Some(prepared.generation);
         self.dirty = false;
+    }
+
+    pub fn shows(&self) -> bool {
+        self.shown_gen.is_some()
     }
 
     pub fn scene_gen(&self) -> u64 {
@@ -622,16 +630,20 @@ impl PooledPopupState {
         platform.flush();
 
         self.tracker.finish_render(&prepared);
-        match self.slot {
-            PopupSlot::Menu => shared
-                .telemetry
-                .menu_popup_mapped
-                .store(true, Ordering::Release),
-            PopupSlot::Tooltip => shared
-                .telemetry
-                .tooltip_popup_mapped
-                .store(true, Ordering::Release),
-        }
+        self.publish_shown(&shared.telemetry);
+    }
+
+    fn close(&mut self, generation: u64, telemetry: &SharedTelemetry) {
+        self.tracker.on_close(generation);
+        self.publish_shown(telemetry);
+    }
+
+    fn publish_shown(&self, telemetry: &SharedTelemetry) {
+        let mapped = match self.slot {
+            PopupSlot::Menu => &telemetry.menu_popup_mapped,
+            PopupSlot::Tooltip => &telemetry.tooltip_popup_mapped,
+        };
+        mapped.store(self.tracker.shows(), Ordering::Release);
     }
 }
 
@@ -1213,7 +1225,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                     PopupSlot::Menu => &mut self.menu_popup,
                     PopupSlot::Tooltip => &mut self.tooltip_popup,
                 };
-                target.tracker.on_close(generation);
+                target.close(generation, &self.shared.telemetry);
             }
             CompMsg::Lifecycle(_) | CompMsg::Shutdown => {}
         }
@@ -2274,6 +2286,31 @@ mod tests {
             parent: None,
         });
         assert!(scene_needs_present(true, false, false, false, false, false, &clip_moved, &damage));
+    }
+
+    #[test]
+    fn a_popup_shows_from_its_first_frame_until_the_compositor_handles_its_close() {
+        struct NoopAck;
+        impl PopupAck for NoopAck {
+            fn ack(&self, _: u32, _: [u32; 2]) {}
+        }
+        let open = |tracker: &mut PopupSlotTracker, generation: u64| {
+            tracker.on_scene(generation, Arc::new(SceneTransaction::empty(ctk_scene::Size::new(180.0, 120.0), 1.0)), 10);
+            tracker.on_configure(generation, PendingPopupConfigure {
+                serial: generation as u32, ack: Box::new(NoopAck), logical_size: [180, 120], scale: 1.0, opened_input_ns: 10,
+            });
+            let frame = tracker.prepare_render(true).expect("ready");
+            tracker.finish_render(&frame);
+        };
+        let mut tracker = PopupSlotTracker::new();
+        assert!(!tracker.shows());
+        open(&mut tracker, 1);
+        assert!(tracker.shows());
+        tracker.on_close(1);
+        assert!(!tracker.shows(), "the closed popup is no longer shown");
+        open(&mut tracker, 2);
+        tracker.on_close(1);
+        assert!(tracker.shows(), "a late close of the previous popup leaves the shown one");
     }
 
     #[test]
