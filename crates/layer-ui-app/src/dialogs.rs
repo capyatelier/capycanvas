@@ -38,7 +38,7 @@ pub enum DialogItem {
     PromptName, PromptDescription, PromptChoice,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
-    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, Triggers(u16), PenSame, PenActions, ResetPen,
+    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Triggers(u16), PenSame, PenActions, ResetPen,
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),

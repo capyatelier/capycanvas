@@ -80,6 +80,7 @@ pub struct ShortcutCategoryView {
     pub id: String,
     pub label: String,
     pub count: usize,
+    pub count_label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -708,12 +709,10 @@ pub(crate) fn view_localized(
         key: state.key.as_ref().map(|k| k.localized_label(platform, l)),
         filtering,
         category: state.category.clone().filter(|_| !filtering),
-        categories: std::iter::once(ShortcutCategoryView { id: MODIFIER_SECTION.into(), label: l.text(MessageId::SHORTCUT_MODIFIER_KEYS).to_string(), count: modifiers.len() })
-            .chain(SHORTCUT_SECTIONS.iter().map(|section| ShortcutCategoryView {
-                id: section.id().to_string(),
-                label: section.localized_label(l),
-                count: rows.iter().filter(|r| r.group == section.id()).count(),
-            }))
+        categories: std::iter::once((MODIFIER_SECTION.to_string(), l.text(MessageId::SHORTCUT_MODIFIER_KEYS).to_string(), modifiers.len()))
+            .chain(SHORTCUT_SECTIONS.iter().map(|section| (section.id().to_string(), section.localized_label(l),
+                rows.iter().filter(|r| r.group == section.id()).count())))
+            .map(|(id, label, count)| ShortcutCategoryView { id, label, count, count_label: count.to_string() })
             .filter(|c| c.count > 0 || c.id == MODIFIER_SECTION)
             .collect(),
         empty: ((filtering || state.category.is_some()) && visible == 0).then(|| empty(state, query, platform, l)),

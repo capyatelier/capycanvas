@@ -1097,7 +1097,7 @@ impl ShortcutPage {
         }
         for ((_, row, count), category) in self.category_rows.borrow().iter().zip(categories) {
             row.set_title(&category.label);
-            count.set_text(&category.count.to_string());
+            count.set_text(&category.count_label);
         }
     }
 

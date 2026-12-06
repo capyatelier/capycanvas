@@ -44,13 +44,17 @@ pub(super) fn trigger_blocks<'a>(view: &'a PreferencesView, blocks: &mut Vec<For
 
 fn modifier(view: &PreferencesView) -> Option<&ModifierKeyEditor> { view.modifier_editor.as_ref().filter(|_| shown(view)) }
 
+fn details(view: &PreferencesView) -> bool { shown(view) && view.keymap.details }
+
 pub(super) fn title(view: &PreferencesView) -> Option<&str> {
     picker(view).map(|picker| picker.title.as_str()).or_else(|| editor(view).map(|editor| editor.label.as_str()))
+        .or_else(|| details(view).then_some(view.keymap.title.as_str()))
 }
 
 pub(super) fn back(view: &PreferencesView) -> Option<PreferenceAction> {
     if picker(view).is_some() { Some(PreferenceAction::CloseActionPicker) }
-    else if editor(view).is_some() { Some(PreferenceAction::CloseShortcutEditor) } else { None }
+    else if editor(view).is_some() { Some(PreferenceAction::CloseShortcutEditor) }
+    else if details(view) { Some(PreferenceAction::KeymapDetails { open: false }) } else { None }
 }
 
 pub(super) fn field_values(view: &PreferencesView) -> Option<(D, FormValue<'_>)> {
@@ -107,6 +111,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::ExportKeymap, _) => action(PreferenceAction::ExportKeymap),
         (D::CancelKeymapImport, _) => action(PreferenceAction::CancelKeymapImport),
         (D::ConfirmKeymapImport, _) => action(PreferenceAction::ConfirmKeymapImport),
+        (D::KeymapDetails, _) => action(PreferenceAction::KeymapDetails { open: true }),
         (D::ShortcutModifiers, FormTarget::Option(index)) => action(PreferenceAction::EditModifierKey { key: visible_modifiers(view).nth(index)?.key.clone() }),
         (D::AddModifier, _) => action(PreferenceAction::AddModifierKey),
         (D::ModifierSame, _) => {
@@ -163,6 +168,7 @@ pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Op
     if let Some(picker) = picker(view) { return Some(picker_form(view, picker, fields)); }
     if let Some(editor) = pen(view) { return Some(pen_form(view, editor)); }
     if !shown(view) { return None; }
+    if details(view) { return Some(details_form(view)); }
     if let Some(editor) = modifier(view) { return Some(modifier_form(view, editor)); }
     Some(match editor(view) {
         Some(editor) => editor_form(view, editor),
@@ -189,6 +195,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
                 blocks.push(row(D::ConfirmKeymapImport, "", FormControl::Action(&preview.import_label)));
             }
             None => {
+                blocks.push(row(D::KeymapDetails, "", FormControl::Action(&copy.differences)));
                 blocks.push(row(D::ImportKeymap, "", FormControl::Action(&copy.import_menu)));
                 blocks.push(row(D::ExportKeymap, "", FormControl::Action(&copy.export_menu)));
             }
@@ -221,7 +228,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         }
     } else {
         blocks.push(FormBlock::List { id: D::ShortcutCategories, entries: page.categories.iter().map(|category| FormEntry {
-            detail: "", ..entry(&category.label)
+            detail: &category.count_label, ..entry(&category.label)
         }).collect() });
     }
     Form { blocks }
@@ -255,6 +262,20 @@ fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, b
     blocks.push(row(D::CancelCapture, "", FormControl::Action(&copy.cancel)));
     blocks.push(FormBlock::Row(FormRow { id: D::ConfirmCapture, label: "", description: "", control: FormControl::Action(copy.confirm(capture)),
         enabled: capture.chord.is_some() && capture.error.is_none() }));
+}
+
+fn details_form(view: &PreferencesView) -> Form<'_, D> {
+    let (keymap, copy) = (&view.keymap, &view.shortcut_copy);
+    let mut blocks = vec![FormBlock::Note(&keymap.source)];
+    blocks.extend(keymap.links.iter().map(|link| FormBlock::Note(link)));
+    blocks.push(if keymap.differences.is_empty() {
+        FormBlock::List { id: D::KeymapDifferences, entries: vec![FormEntry { detail: &copy.defaults_help, ..entry(&copy.no_differences) }] }
+    } else {
+        FormBlock::List { id: D::KeymapDifferences, entries: keymap.differences.iter().map(|difference| FormEntry {
+            detail: &difference.note, ..entry(&difference.trigger)
+        }).collect() }
+    });
+    Form { blocks }
 }
 
 fn modifier_form<'a>(view: &'a PreferencesView, editor: &'a ModifierKeyEditor) -> Form<'a, D> {
@@ -319,6 +340,11 @@ mod tests {
             let _ = self.host.build_scene(VIEWPORT, 1.0, Some(true), self.t);
         }
         fn view(&mut self) -> PreferencesView { snapshot_of(&mut self.session).preferences.as_ref().clone().unwrap() }
+        fn hit(&self, item: D, target: FormTarget) -> Option<ctk_scene::Rect> {
+            let layout = self.host.latest_layout();
+            layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
+                (*part == OverlayPart::Form(FormPart { item, target })).then_some(*rect)).flatten())
+        }
         fn click(&mut self, item: D, target: FormTarget) -> Vec<UiAction> {
             let layout = self.host.latest_layout();
             let rect = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
@@ -337,6 +363,13 @@ mod tests {
         m.sync([UiAction::OpenSettings { page: SettingsPage::Shortcuts }]);
         assert_eq!(m.click(D::ImportKeymap, FormTarget::Activate), [preference(PreferenceAction::ChooseKeymapFile)]);
         assert_eq!(m.click(D::ExportKeymap, FormTarget::Activate), [preference(PreferenceAction::ExportKeymap)]);
+        let details = m.click(D::KeymapDetails, FormTarget::Activate);
+        assert_eq!(details, [preference(PreferenceAction::KeymapDetails { open: true })]);
+        m.sync(details);
+        assert!(m.hit(D::KeymapDifferences, FormTarget::Option(0)).is_some(), "the keymap differences sheet lists its rows");
+        let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
+        assert_eq!(back, [preference(PreferenceAction::KeymapDetails { open: false })]);
+        m.sync(back);
         let category = m.click(D::ShortcutCategories, FormTarget::Option(1));
         assert!(matches!(&category[..], [UiAction::Preferences { action: PreferenceAction::ShortcutCategory { id: Some(_) } }]));
         m.sync(category);
