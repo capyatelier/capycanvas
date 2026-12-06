@@ -133,6 +133,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             assert_eq!(server.wait_request(creator, params::REQ_SET_TF_NAMED_OPCODE), [T::Srgb as u32]);
             let fallback_image = server.wait_request(creator, params::REQ_CREATE_OPCODE)[0];
             server.event(fallback_image, description::EVT_READY2_OPCODE, &[8, 21]);
+            server.flush();
             let (compositor, fallback) = init.join().unwrap();
             let setter = server.wait_request(manager, manager::REQ_GET_SURFACE_OPCODE);
             assert_eq!(setter[1], surfaces[0]);

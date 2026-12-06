@@ -2627,7 +2627,8 @@ impl OwnerRuntime {
         let placement_json = serde_json::json!([
             &layout.bands,
             &layout.floating,
-            &layout.collapsed
+            &layout.collapsed,
+            &layout.bubbles
         ]);
         let (workspace_id, workspace_ready, workspace_busy) = match self.workspaces.as_ref() {
             Some(ws) => (ws.view.id.clone(), ws.view.ready, ws.view.busy || ws.view.loading),

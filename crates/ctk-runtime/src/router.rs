@@ -1819,6 +1819,58 @@ mod tests {
     }
 
     #[test]
+    fn a_finger_stays_on_the_surface_it_went_down_on_whatever_has_pointer_focus_or_the_popup_now() {
+        let mut f = RouterFixture::new();
+        let menu = |generation| PopupSurface { slot: PopupSlot::Menu, generation };
+        f.router.set_popup_generation(PopupSlot::Menu, Some(3));
+        let sample = |slot, surface, phase, position_logical, ns| RouterInput::TouchSample { scale: 1.0, contact: TouchInput {
+            slot, surface, phase, position_logical, press_grant: None, time: InputTimestamp::same(ns),
+        } };
+        f.send(sample(1, Some(menu(3)), PointerPhase::Down, Some([10.0, 42.0]), 10));
+        f.send(RouterInput::TouchFrame);
+        f.send(RouterInput::PointerEnter { surface: Some(menu(3)), position_logical: [10.0, 10.0] });
+        f.send(sample(1, None, PointerPhase::Up, None, 20));
+        f.send(RouterInput::TouchFrame);
+        f.send(sample(2, Some(menu(3)), PointerPhase::Down, Some([10.0, 70.0]), 30));
+        f.send(RouterInput::TouchFrame);
+        f.router.set_popup_generation(PopupSlot::Menu, Some(4));
+        f.send(sample(2, None, PointerPhase::Up, None, 40));
+        f.send(RouterInput::TouchFrame);
+        let gestures: Vec<_> = f.ui_rx.try_iter().filter_map(|msg| match msg {
+            ShellUiMsg::PopupGesture { surface, gesture: PopupGesture::Touch { phase, pos, .. }, .. } => Some((surface.generation, phase, pos)),
+            ShellUiMsg::Pointer { source: PointerSource::Touch { .. }, .. } => panic!("a finger on a popup reached the window"),
+            _ => None,
+        }).collect();
+        assert_eq!(gestures, [(3, PointerPhase::Down, [10.0, 42.0]), (3, PointerPhase::Up, [10.0, 42.0]), (3, PointerPhase::Down, [10.0, 70.0])],
+            "each lift reaches the row its finger pressed, and a lift whose popup was replaced reaches no popup");
+    }
+
+    #[test]
+    fn a_flush_that_delivers_input_wakes_the_ui() {
+        struct Wakes(std::sync::atomic::AtomicUsize);
+        impl LoopWaker for Wakes {
+            fn wake(&self) { self.0.fetch_add(1, Ordering::SeqCst); }
+            fn wait_until(&self, _deadline_ns: Option<u64>) {}
+        }
+        let wakes = Arc::new(Wakes(Default::default()));
+        let (ui_tx, ui_rx) = ctk_loop::channel::<crate::state::UiMsg<(), ()>>(wakes.clone());
+        let shared = Arc::new(RuntimeCore::default());
+        let mut chrome = HitRegionBuilder::new();
+        chrome.push(Rect::new(0.0, 0.0, 300.0, 900.0), true, None);
+        shared.ui.set_hit_regions(chrome.build());
+        let mut router = InputRouter::new(shared, CompSender::new(mpsc::channel().0, Arc::new(NoopWaker)), ShellUiSender::from_ui_tx(ui_tx));
+        let tap = |phase, position_logical, ns| RouterInput::TouchSample { scale: 1.0, contact: TouchInput {
+            slot: 1, surface: None, phase, position_logical, press_grant: None, time: InputTimestamp::same(ns),
+        } };
+        router.handle(tap(PointerPhase::Down, Some([100.0, 100.0]), 10), |_| {});
+        router.handle(tap(PointerPhase::Up, None, 20), |_| {});
+        assert_eq!((wakes.0.load(Ordering::SeqCst), ui_rx.try_iter().count()), (0, 0), "samples wait for the end of their frame");
+        router.handle(RouterInput::TouchFrame, |_| {});
+        assert_eq!(ui_rx.try_iter().count(), 2);
+        assert!(wakes.0.load(Ordering::SeqCst) >= 2, "every delivered sample wakes the UI");
+    }
+
+    #[test]
     fn a_buffered_touch_frame_routes_before_a_later_input_from_another_source() {
         let mut f = RouterFixture::new();
         let (canvas, modifiers) = ([500.0, 500.0], KeyModifiers::default());

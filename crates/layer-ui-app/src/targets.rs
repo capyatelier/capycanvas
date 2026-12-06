@@ -344,6 +344,10 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::MainMenu => menu(ApplicationMenu::Primary).or_else(|| menu(ApplicationMenu::File)).or_else(|| phone(PhonePart::Capy)),
         Q::Menu(m) => menu(m),
         Q::PopupMenu => state.popups.top_menu().map(|pm| pm.placed_rect(vp)),
+        Q::PopupRow(label) => state.popups.top_menu().and_then(|pm| {
+            let placed = pm.placed_rect(vp);
+            pm.items.iter().find(|item| item.label == label).map(|item| item.rect.translate(placed.x, placed.y))
+        }),
         Q::PopupTooltip => state.popups.tooltip().map(|pm| pm.placed_rect(vp)),
         Q::LaunchCover => state.launch.covers().then_some(vp),
         Q::LayerBlend => fp(&|pt| matches!(pt, PP::LayerBlendButton { .. })),

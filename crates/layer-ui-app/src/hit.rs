@@ -34,6 +34,7 @@ pub enum TargetQuery {
     MainMenu,
     Menu(ApplicationMenu),
     PopupMenu,
+    PopupRow(&'static str),
     PopupTooltip,
     LayerBlend,
     LayerRenameInput,

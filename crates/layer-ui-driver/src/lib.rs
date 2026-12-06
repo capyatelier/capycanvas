@@ -5,5 +5,6 @@ pub mod headless;
 pub mod protocol;
 pub mod remote_input;
 pub mod resize;
+pub mod touch_delivery;
 pub mod timing;
 pub mod wait;

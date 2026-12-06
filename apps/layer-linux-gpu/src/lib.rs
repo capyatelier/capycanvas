@@ -160,6 +160,13 @@ mod a11y_tests;
 mod resize_tests;
 
 #[cfg(test)]
+#[test]
+#[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_touch_delivery"]
+fn native_touch_delivery() {
+    layer_ui_driver::touch_delivery::run_native_touch_delivery(launch_app);
+}
+
+#[cfg(test)]
 mod bench_chain_tests {
     use layer_ui_driver::bench_chain;
 

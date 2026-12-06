@@ -11,6 +11,7 @@ const OUTPUT_GLOBALS: [(u32, &str, u32); 2] = [(10, "wl_output", 4), (11, "zxdg_
 
 struct SeatServer {
     socket: UnixStream,
+    unsent: Vec<u8>,
     registry: u32,
     globals: [u32; 4],
     color_version: Option<u32>,
@@ -26,15 +27,19 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
         let size = (2 + args.len()) as u32 * 4;
         let words = [object, size << 16 | u32::from(opcode)];
         for word in words.iter().chain(args) {
-            self.socket.write_all(&word.to_ne_bytes()).unwrap();
+            self.unsent.extend(word.to_ne_bytes());
         }
+    }
+
+    fn flush(&mut self) {
+        self.socket.write_all(&std::mem::take(&mut self.unsent)).unwrap();
     }
 
     fn announce_globals(&mut self) {
@@ -59,6 +64,7 @@ impl SeatServer {
     }
 
     fn request(&mut self) -> (u32, u16, Vec<u32>) {
+        self.flush();
         let mut header = [0; 8];
         self.socket.read_exact(&mut header).unwrap();
         let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
@@ -244,13 +250,37 @@ fn fingers_moving_in_one_touch_frame_reach_the_canvas_together() {
     server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[2, ms, server.surface, 1, 300 << 8, 200 << 8]);
     server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
     server.event(touch, wl_touch::EVT_MOTION_OPCODE, &[ms + 8, 0, 190 << 8, 200 << 8]);
-    server.roundtrip(3);
-    assert_eq!(frame_rx.try_iter().collect::<Vec<_>>(), [vec![(PointerPhase::Down, [200., 200.]), (PointerPhase::Down, [300., 200.])]],
-        "a finger update waits for the rest of its touch frame");
     server.event(touch, wl_touch::EVT_MOTION_OPCODE, &[ms + 8, 1, 310 << 8, 200 << 8]);
     server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
     server.roundtrip(4);
-    assert_eq!(frame_rx.try_iter().collect::<Vec<_>>(), [vec![(PointerPhase::Move, [190., 200.]), (PointerPhase::Move, [310., 200.])]]);
+    assert_eq!(frame_rx.try_iter().collect::<Vec<_>>(), [
+        vec![(PointerPhase::Down, [200., 200.]), (PointerPhase::Down, [300., 200.])],
+        vec![(PointerPhase::Move, [190., 200.]), (PointerPhase::Move, [310., 200.])],
+    ]);
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_finger_lift_without_a_touch_frame_reaches_the_canvas_when_its_dispatch_batch_ends() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    let (frame_tx, frame_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(TouchFrames(frame_tx)));
+    while server.devices.contains(&0) { server.request(); }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let touch = server.devices[2];
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[1, ms, server.surface, 0, 200 << 8, 200 << 8]);
+    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    server.event(touch, wl_touch::EVT_UP_OPCODE, &[2, ms + 30, 0]);
+    server.flush();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut phases = Vec::new();
+    while phases.len() < 2 && std::time::Instant::now() < deadline {
+        phases.extend(frame_rx.recv_timeout(Duration::from_millis(50)).into_iter().flatten().map(|(phase, _)| phase));
+    }
+    assert_eq!(phases, [PointerPhase::Down, PointerPhase::Up], "Mutter ends a lift without wl_touch.frame; it must not wait for later input");
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }
@@ -544,6 +574,7 @@ fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
     let mut error = vec![shell.server.globals[1], 4];
     error.extend(SeatServer::string("wl_surface already has a buffer committed"));
     shell.server.event(1, wl_display::EVT_ERROR_OPCODE, &error);
+    shell.server.flush();
     shell.server.socket.shutdown(std::net::Shutdown::Both).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !shell.shell.shell.is_finished() {
