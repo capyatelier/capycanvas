@@ -41,7 +41,7 @@ pub(super) fn trigger_rows<'a>(view: &'a PreferencesView, section: &str, blocks:
     if !trigger_page(view) { return; }
     for (index, (_, rows)) in trigger_groups(view).into_iter().enumerate().filter(|(_, (title, _))| *title == section) {
         blocks.extend(rows.into_iter().enumerate().map(|(row, trigger)| FormBlock::Row(FormRow {
-            id: D::Trigger(index as u16, row as u16), label: &trigger.label, description: "",
+            id: D::Trigger(index as u16, row as u16), label: &trigger.label, description: &trigger.detail,
             control: FormControl::Detail { value: &trigger.action, next: true }, enabled: true,
         })));
     }
@@ -226,6 +226,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         blocks.push(FormBlock::Heading(&empty.title));
         blocks.push(FormBlock::Note(&empty.description));
     } else if page.category.as_deref() == Some(MODIFIER_SECTION) {
+        blocks.push(FormBlock::Note(&copy.hold_key_help));
         blocks.push(modifier_list(view));
         match view.capture.as_ref().filter(|capture| capture.id == MODIFIER_CAPTURE) {
             Some(capture) => capture_blocks(view, capture, &mut blocks),
@@ -642,6 +643,15 @@ mod tests {
         assert_eq!((prompt.title, prompt.end.map(|end| end.label)), ("Import keymap?", Some("Import")));
         assert_eq!(activate(&view, D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).map(|a| matches!(a,
             Activation::Action(UiAction::Preferences { action: PreferenceAction::ConfirmKeymapImport }))), Some(true));
+    }
+
+    #[test]
+    fn s12_the_modifier_page_explains_holding_a_key() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m.sync([modifier_category()]);
+        let view = m.view();
+        let fields = FormHost::default();
+        assert!(page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == &*view.shortcut_copy.hold_key_help)));
     }
 
     #[test]
