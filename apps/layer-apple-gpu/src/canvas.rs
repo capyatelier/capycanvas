@@ -1,10 +1,12 @@
-use ctk_apple::{AppleEmbeddedSurface, DisplayTiming, PresentationFeedback};
+use ctk_apple::{AppleEmbeddedSurface, DisplayColor, DisplayTiming, PresentationFeedback};
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
-use layer_color::screen::ScreenColor;
+use layer_color::screen::{Chromaticities, CompositorDescription, ScreenColor, Transfer};
+use layer_core::color::RgbSpace;
+use layer_core::color::hdr::REFERENCE_WHITE_NITS;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +39,7 @@ pub struct MetalCanvasParent {
     layer: usize,
     presented: Arc<PresentationFeedback>,
     timing: Arc<DisplayTiming>,
+    display: Arc<DisplayColor>,
 }
 
 impl MetalCanvasParent {
@@ -48,6 +51,7 @@ impl MetalCanvasParent {
             layer: embedded.canvas_layer as usize,
             presented: Arc::clone(&embedded.canvas_presented),
             timing: Arc::clone(&embedded.display_timing),
+            display: Arc::clone(&embedded.display_color),
         })
     }
 }
@@ -80,6 +84,7 @@ impl CanvasParent for MetalCanvasParent {
         Ok(Box::new(MetalCanvasSurface {
             layer: self.layer,
             presented: Arc::clone(&self.presented),
+            display: Arc::clone(&self.display),
             clock,
             pending,
             geometry: None,
@@ -93,6 +98,7 @@ impl CanvasParent for MetalCanvasParent {
 struct MetalCanvasSurface {
     layer: usize,
     presented: Arc<PresentationFeedback>,
+    display: Arc<DisplayColor>,
     clock: Arc<Mutex<Arc<FrameClock>>>,
     pending: Arc<Mutex<PendingPresentations>>,
     geometry: Option<Geometry>,
@@ -111,15 +117,15 @@ impl CanvasSurface for MetalCanvasSurface {
     }
 
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
-        Ok(None)
+        Ok(self.display.current().1.extended_range().then_some(layer_render_wgpu::SdrSurfaceColor::ExtendedLinearSrgb))
     }
 
     fn compositor_describes_wide_color(&mut self) -> Result<bool, String> {
-        Ok(false)
+        Ok(self.display.current().1.wide)
     }
 
     fn describe_sdr(&mut self) -> Result<ViewColor, String> {
-        Ok(ViewColor::Srgb)
+        Ok(if self.display.current().1.wide { ViewColor::DisplayP3 } else { ViewColor::Srgb })
     }
 
     fn dispatch(&mut self) -> Result<(), String> {
@@ -141,7 +147,15 @@ impl CanvasSurface for MetalCanvasSurface {
     }
 
     fn screen_color(&self) -> (u64, ScreenColor) {
-        (1, ScreenColor::Unreported)
+        let (revision, sample) = self.display.current();
+        let gamut = Chromaticities::of(if sample.wide { RgbSpace::DisplayP3 } else { RgbSpace::Srgb });
+        (revision, ScreenColor::Described(CompositorDescription {
+            primaries: gamut,
+            target: gamut,
+            transfer: if sample.extended_range() { Transfer::Linear } else { Transfer::Srgb },
+            reference_white: REFERENCE_WHITE_NITS,
+            target_peak: Some(REFERENCE_WHITE_NITS * sample.peak_headroom()),
+        }))
     }
 
     fn feedback_pending(&self) -> bool {

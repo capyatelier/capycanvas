@@ -50,6 +50,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SECONDARY_BUTTON: isize = 1 << 1;
+const DISPLAY_GAMUT_P3: isize = 1;
 const SCROLL_TYPES_ALL: isize = 3;
 const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
 const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
@@ -995,6 +996,12 @@ impl NativeWindow for UIKitWindow {
             }
             None => self.view.notify_text_changed(),
         }
+    }
+
+    fn display_sample(&self) -> crate::display::DisplaySample {
+        let Some(screen) = self.window.windowScene().map(|scene| scene.screen()) else { return Default::default() };
+        let gamut: isize = unsafe { msg_send![&*self.view.traitCollection(), displayGamut] };
+        crate::display::DisplaySample::new(screen.currentEDRHeadroom(), screen.potentialEDRHeadroom(), gamut == DISPLAY_GAMUT_P3)
     }
 
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) {

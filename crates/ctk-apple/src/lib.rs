@@ -4,11 +4,15 @@ mod a11y;
 mod appkit;
 #[cfg(target_vendor = "apple")]
 mod clock;
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+mod display;
 mod drop;
 #[cfg(target_vendor = "apple")]
 mod layers;
 #[cfg(target_os = "macos")]
 mod menu_bar;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod menu_role;
 #[cfg(target_vendor = "apple")]
 mod native;
 #[cfg(target_vendor = "apple")]
@@ -40,12 +44,14 @@ mod vsync;
 pub use appkit::{run_app, terminate_app};
 #[cfg(target_os = "macos")]
 pub use menu_bar::{MenuBarItem, MenuBarSource, MenuKey, install_menu_bar};
+pub use menu_role::MenuRole;
 #[cfg(target_os = "ios")]
 pub use uikit::{run_app, terminate_app};
 #[cfg(target_vendor = "apple")]
 pub use clock::{thread_cpu_ms, uptime_ns};
 #[cfg(target_vendor = "apple")]
 pub use presented::{PresentationFeedback, PresentedSink};
+pub use display::{DisplayColor, DisplaySample};
 pub use services::on_opened_files;
 #[cfg(target_vendor = "apple")]
 pub use shell::{AppleEmbeddedSurface, AppleRuntimePlatform};

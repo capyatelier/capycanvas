@@ -1,5 +1,6 @@
 use crate::a11y::AppleAccessibility;
 use crate::clock::{AppleClock, thread_cpu_ms, uptime_ns};
+use crate::display::DisplayColor;
 use crate::layers::{CanvasLayerLease, LayerHandles, LayerTree};
 use crate::native::{self, NativeWindow};
 use crate::presented::PresentationFeedback;
@@ -40,6 +41,7 @@ pub struct AppleEmbeddedSurface {
     pub display_timing: Arc<DisplayTiming>,
     pub screen_extent: Option<[u32; 2]>,
     pub screen_ppi: Option<f32>,
+    pub display_color: Arc<DisplayColor>,
 }
 
 unsafe impl Send for AppleEmbeddedSurface {}
@@ -85,7 +87,8 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let (exit_notice, exit) = ShellExit::pair();
         let vsync = Vsync::new(Arc::clone(&shared), comp_tx.clone());
         let router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
-        let parts = ShellParts { shared: Arc::clone(&shared), comp_tx, ui_tx, router, cmd_rx, vsync: Arc::clone(&vsync) };
+        let display = Arc::new(DisplayColor::default());
+        let parts = ShellParts { shared: Arc::clone(&shared), comp_tx, ui_tx, router, cmd_rx, vsync: Arc::clone(&vsync), display: Arc::clone(&display) };
         let opened = dispatch2::run_on_main(move |mtm| open_shell(mtm, config, parts))?;
         vsync::spawn(Arc::clone(&vsync), opened.link, exit_notice)?;
         let [canvas_presented, chrome, menu, tooltip] = opened.feedback;
@@ -119,6 +122,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
                 display_timing: Arc::clone(&compositor.vsync.timing),
                 screen_extent: opened.screen_extent,
                 screen_ppi: opened.screen_ppi,
+                display_color: display,
             },
             compositor,
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
@@ -137,6 +141,7 @@ struct ShellParts {
     router: InputRouter,
     cmd_rx: mpsc::Receiver<ShellCmd>,
     vsync: Arc<Vsync>,
+    display: Arc<DisplayColor>,
 }
 
 struct OpenedShell {
@@ -174,6 +179,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         cmd_rx: parts.cmd_rx,
         content_sink: None,
         vsync: parts.vsync,
+        display: parts.display,
         lifecycle: Lifecycle::Active,
         configure_serial: 0,
         published: None,
@@ -411,6 +417,7 @@ pub(crate) struct ShellState {
     cmd_rx: mpsc::Receiver<ShellCmd>,
     content_sink: Option<Arc<dyn ContentEventSink>>,
     vsync: Arc<Vsync>,
+    display: Arc<DisplayColor>,
     lifecycle: Lifecycle,
     configure_serial: u32,
     published: Option<(SurfaceSize, u64, WindowState)>,
@@ -431,6 +438,7 @@ impl ShellState {
     }
 
     pub(crate) fn publish_layout(&mut self, input_ns: u64) {
+        self.display.observe(self.native.display_sample());
         let size = self.native.logical_size();
         let scale = self.native.scale().max(0.5);
         let physical = [(size[0] * scale).round().max(1.0) as u32, (size[1] * scale).round().max(1.0) as u32];
@@ -470,6 +478,7 @@ impl ShellState {
     }
 
     fn publish_lifecycle(&mut self, lifecycle: Lifecycle) {
+        self.display.observe(self.native.display_sample());
         if std::mem::replace(&mut self.lifecycle, lifecycle) != lifecycle {
             PlatformEvent::Lifecycle(lifecycle).publish(&self.shared, &self.comp_tx, &self.ui_tx);
         }

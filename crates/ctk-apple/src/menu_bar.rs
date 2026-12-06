@@ -1,5 +1,5 @@
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, ProtocolObject};
+use objc2::runtime::{NSObject, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu,
@@ -25,6 +25,7 @@ pub struct MenuBarItem {
     pub checked: Option<bool>,
     pub key: Option<MenuKey>,
     pub action: Option<u64>,
+    pub role: Option<crate::MenuRole>,
     pub sections: Vec<Vec<MenuBarItem>>,
 }
 
@@ -32,6 +33,7 @@ pub trait MenuBarSource: Send + Sync + 'static {
     fn titles(&self) -> Vec<String>;
     fn sections(&self, menu: usize) -> Vec<Vec<MenuBarItem>>;
     fn activate(&self, action: u64);
+    fn windows_menu(&self) -> Option<usize>;
 }
 
 pub(crate) struct MenuIvars {
@@ -86,7 +88,7 @@ fn modifiers(key: &MenuKey) -> NSEventModifierFlags {
 
 fn menu_item(item: &MenuBarItem, controller: &MenuController, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     let key = NSString::from_str(item.key.as_ref().map_or("", |key| key.key.as_str()));
-    let action = item.action.map(|_| sel!(activate:));
+    let action = item.role.map(|role| Sel::register(role.action())).or(item.action.map(|_| sel!(activate:)));
     let native = unsafe { NSMenuItem::initWithTitle_action_keyEquivalent(NSMenuItem::alloc(mtm), &NSString::from_str(&item.label), action, &key) };
     if let Some(key) = &item.key {
         native.setKeyEquivalentModifierMask(modifiers(key));
@@ -103,7 +105,7 @@ fn menu_item(item: &MenuBarItem, controller: &MenuController, mtm: MainThreadMar
         populate(&submenu, &item.sections, controller);
         native.setSubmenu(Some(&submenu));
     }
-    native.setEnabled(item.enabled && (item.action.is_some() || !item.sections.is_empty()));
+    native.setEnabled(item.enabled && (action.is_some() || !item.sections.is_empty()));
     native
 }
 
@@ -128,17 +130,22 @@ pub fn install_menu_bar(source: Arc<dyn MenuBarSource>) {
     dispatch2::DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         let bar = NSMenu::new(mtm);
+        let app = NSApplication::sharedApplication(mtm);
+        let windows = source.windows_menu();
         let controllers: Vec<_> = source.titles().into_iter().enumerate().map(|(index, title)| {
             let controller = MenuController::new(mtm, Arc::clone(&source), index);
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(&title));
             menu.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
             populate(&menu, &source.sections(index), &controller);
+            if windows == Some(index) {
+                app.setWindowsMenu(Some(&menu));
+            }
             let item = NSMenuItem::new(mtm);
             item.setSubmenu(Some(&menu));
             bar.addItem(&item);
             controller
         }).collect();
         CONTROLLERS.with(|slot| *slot.borrow_mut() = controllers);
-        NSApplication::sharedApplication(mtm).setMainMenu(Some(&bar));
+        app.setMainMenu(Some(&bar));
     });
 }

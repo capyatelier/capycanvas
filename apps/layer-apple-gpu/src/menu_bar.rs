@@ -1,4 +1,4 @@
-use ctk_apple::{MenuBarItem, MenuBarSource, MenuKey};
+use ctk_apple::{MenuBarItem, MenuBarSource, MenuKey, MenuRole};
 use layer_ui::{ApplicationMenu, ContextMenuItem, Localizer, MessageId, NativeKeyBinding, UiAction, UiLanguage, UiSnapshot};
 use layer_ui_owner::{CapySharedState, OwnerMsg, OwnerSender};
 use std::sync::{Arc, Mutex, mpsc};
@@ -59,6 +59,7 @@ fn convert(sections: &[Vec<ContextMenuItem>], menu: usize, actions: &mut Vec<UiA
             actions.push(action);
             (menu as u64) << 32 | (actions.len() - 1) as u64
         }),
+        role: None,
         sections: convert(&item.sections, menu, actions),
     }).collect()).collect()
 }
@@ -74,8 +75,31 @@ impl MenuBarSource for ApplicationMenuBar {
     fn sections(&self, menu: usize) -> Vec<Vec<MenuBarItem>> {
         let Some(snap) = self.snapshot() else { return Vec::new() };
         let mut actions = Vec::new();
+        let localization = &snap.settings.localization;
+        let system = |id: MessageId, key: Option<&str>, role: MenuRole| MenuBarItem {
+            label: if id == MessageId::WORKSPACE_HIDE_MENU {
+                let mut args = layer_ui::FluentArgs::new();
+                args.set("name", localization.language().app_name());
+                localization.format(id, &args)
+            } else {
+                localization.text(id).to_string()
+            },
+            enabled: true,
+            key: key.map(|key| MenuKey { key: key.into(), command: true, ..MenuKey::default() }),
+            role: Some(role),
+            ..MenuBarItem::default()
+        };
         let sections = match menu.checked_sub(1).and_then(|index| ApplicationMenu::ALL.get(index)) {
-            Some(&id) => snap.application_menu(id).map_or_else(Vec::new, |model| convert(&model.sections, menu, &mut actions)),
+            Some(&id) => {
+                let mut sections = snap.application_menu(id).map_or_else(Vec::new, |model| convert(&model.sections, menu, &mut actions));
+                if id == ApplicationMenu::Window {
+                    sections.insert(0, vec![
+                        system(MessageId::COMMON_WINDOW_MINIMIZE, Some("m"), MenuRole::Minimize),
+                        system(MessageId::COMMON_WINDOW_MAXIMIZE, None, MenuRole::Zoom),
+                    ]);
+                }
+                sections
+            }
             None => {
                 let primary: Vec<_> = snap.application_menu(ApplicationMenu::Primary).map_or_else(Vec::new, |model| {
                     model.sections.iter().filter(|section| section.iter().all(|item| item.page.is_none())).cloned().collect()
@@ -88,6 +112,7 @@ impl MenuBarSource for ApplicationMenuBar {
                     ..MenuBarItem::default()
                 };
                 let mut sections = convert(&primary, menu, &mut actions);
+                sections.push(vec![system(MessageId::WORKSPACE_HIDE_MENU, Some("h"), MenuRole::Hide)]);
                 sections.push(vec![quit]);
                 sections
             }
@@ -96,6 +121,10 @@ impl MenuBarSource for ApplicationMenuBar {
             *slot = actions;
         }
         sections
+    }
+
+    fn windows_menu(&self) -> Option<usize> {
+        ApplicationMenu::ALL.iter().position(|menu| *menu == ApplicationMenu::Window).map(|index| index + 1)
     }
 
     fn activate(&self, action: u64) {

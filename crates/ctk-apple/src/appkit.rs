@@ -16,13 +16,14 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, 
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::services::{DragSession, DropPhase};
 use crate::clock::uptime_ns;
+use crate::display::DisplaySample;
 use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
 use crate::pencil::{PencilInput, PencilTouch};
 use content_input::{DeviceIdentity, PenPhase, ToolKind};
 use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooserRequest};
 use block2::RcBlock;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
+    NSApplication, NSApplicationActivationPolicy, NSDisplayGamut, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
     NSOpenPanel, NSSavePanel, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
     NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSPointingDeviceType, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
@@ -356,6 +357,11 @@ define_class!(
             false
         }
 
+        #[unsafe(method(windowDidChangeScreen:))]
+        fn window_did_change_screen(&self, _notification: &NSNotification) {
+            shell::layout_changed();
+        }
+
         #[unsafe(method(windowDidEnterFullScreen:))]
         fn window_did_enter_full_screen(&self, _notification: &NSNotification) {
             shell::layout_changed();
@@ -677,6 +683,14 @@ impl NativeWindow for AppKitWindow {
 
     fn lifecycle(&self) -> Lifecycle {
         window_lifecycle(&self.window)
+    }
+
+    fn display_sample(&self) -> DisplaySample {
+        self.window.screen().map_or_else(DisplaySample::default, |screen| DisplaySample::new(
+            screen.maximumExtendedDynamicRangeColorComponentValue(),
+            screen.maximumPotentialExtendedDynamicRangeColorComponentValue(),
+            screen.canRepresentDisplayGamut(NSDisplayGamut::P3),
+        ))
     }
 }
 
