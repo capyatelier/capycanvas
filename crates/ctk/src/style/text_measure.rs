@@ -886,7 +886,6 @@ impl TextMeasurer for ParleyTextMeasurer {
         if req.max_lines == Some(0) {
             return Size::new(0.0, 0.0);
         }
-        self.sync_fonts();
         if !self.has_fonts {
             self.saw_unresolved = true;
             return provisional_size(req, size, fallback_h);
@@ -969,7 +968,6 @@ impl CachedTextMeasurer {
     }
 
     pub fn measure(&mut self, req: TextMeasureRequest<'_>) -> Size {
-        self.sync_fonts();
         self.cache.measure(&mut self.measurer, req)
     }
 
@@ -1625,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn unseen_fallback_loads_async_and_invalidates_cached_measurement() {
+    fn unseen_fallback_loads_async_and_invalidates_cached_measurement_at_the_next_sync() {
         let (regular, bold) = latin_test_fonts();
         let cjk = cjk_fallback_test_font();
         let ui_opens = Arc::new(AtomicUsize::new(0));
@@ -1680,6 +1678,9 @@ mod tests {
         assert_eq!(bg_fallback.load(Ordering::Acquire), 1);
         assert_eq!(ui_opens.load(Ordering::Acquire), 0);
 
+        assert_eq!(cached.measure_simple("日本語", 16.0, 400.0, None), cjk_before,
+            "a pass that straddles the fallback load keeps measuring with the faces it started with");
+        assert!(cached.sync_fonts());
         let cjk_after = cached.measure_simple("日本語", 16.0, 400.0, None);
         assert!(cjk_after.width > cjk_before.width * 2.0);
         assert!((cjk_after.width - 57.6).abs() < 1.0);
@@ -1756,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_start_before_preload_completes_never_blocks_and_invalidates_on_ready() {
+    fn cold_start_before_preload_completes_never_blocks_and_invalidates_at_the_next_sync() {
         let (regular, bold) = latin_test_fonts();
         let ui_opens = Arc::new(AtomicUsize::new(0));
         let gate = FallbackGate::new(false);
@@ -1798,6 +1799,8 @@ mod tests {
 
         gate.release();
         store.wait_until_ready();
+        assert_eq!(cached.measure_simple("iiii", 16.0, 400.0, None), provisional);
+        assert!(cached.sync_fonts());
 
         let shaped = cached.measure_simple("iiii", 16.0, 400.0, None);
         assert!((shaped.width - 16.64).abs() < 1.0);

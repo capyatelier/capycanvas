@@ -697,7 +697,7 @@ impl<C: Component> Components<C> {
         let transitions = &self.transitions;
         let focus = &mut self.focus;
         let focus_owners = &mut self.focus_owners;
-        let font_epoch = crate::style::text_measure::font_epoch();
+        let font_epoch = crate::style::with_shared_measurer(|measurer| { measurer.sync_fonts(); measurer.font_epoch() });
         #[cfg(debug_assertions)]
         let verify = *{
             static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

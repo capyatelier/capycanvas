@@ -753,7 +753,7 @@ impl<App: CtkApp> UiLoop<App> {
                 return;
             }
             UiMsg::FontsLoaded => {
-                let epoch = ctk::style::text_measure::font_epoch();
+                let epoch = ctk::style::with_shared_measurer(|measurer| { measurer.sync_fonts(); measurer.font_epoch() });
                 if epoch != self.last_font_epoch {
                     self.last_font_epoch = epoch;
                     if self.initialized {
