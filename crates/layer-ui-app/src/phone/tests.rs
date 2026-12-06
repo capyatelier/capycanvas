@@ -129,3 +129,101 @@ fn phone_sliders_scrub_the_brush_and_stretch_over_two_tiles() {
     let geometry = layer_ui_kit::components::header::phone::phone_slider_geometry(&layout, 0);
     assert_eq!(geometry.stretch_distance, layout.slider_stretch_distance());
 }
+
+fn touch(phone: &mut Phone, phase: ContactPhase, point: [f32; 2], after: u64) -> Vec<UiAction> {
+    phone.now += after;
+    phone.host.touch_event(1, phase, point, phone.viewport, phone.now).into_ui_actions().collect()
+}
+
+#[test]
+fn holding_a_phone_tile_opens_its_menu_and_dragging_on_moves_it_once() {
+    for viewport in PHONES {
+        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let layout = phone.layout();
+        let order = |phone: &Phone| phone.session.state().workspace.layout.phone.clone().unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
+        let before = order(&phone);
+        let mut actions = touch(&mut phone, ContactPhase::Down, center(layout.tools[1]), 1_000_000);
+        let due = phone.host.next_timer_ns().expect("a held phone tile has a hold deadline");
+        phone.now = due;
+        assert!(phone.host.tick_timers(due).popup_changed);
+        let menu = phone.host.active_menu_popup().expect("holding a phone tile opens its menu");
+        let expected = phone.snap.context_menu(layer_ui::ContextTarget::PhoneTile { tile: before[1] }).unwrap();
+        assert_eq!(menu.items.iter().filter(|row| !row.heading).map(|row| row.label.as_str()).collect::<Vec<_>>(),
+            expected.sections.iter().flatten().filter(|item| !item.is_heading()).map(|item| item.label.as_str()).collect::<Vec<_>>());
+        let to = center(layout.tools[4]);
+        actions.extend(touch(&mut phone, ContactPhase::Move, [to[0], to[1] + 2.], 16_000_000));
+        assert!(phone.host.active_menu_popup().is_none(), "dragging on closes the tile's menu");
+        actions.extend(touch(&mut phone, ContactPhase::Up, to, 16_000_000));
+        let moves: Vec<_> = actions.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })).cloned().collect();
+        assert_eq!(moves, [UiAction::Phone { action: PhoneAction::MoveTool { tile: before[1], before: Some(before[5]) } }], "{viewport:?}: {actions:?}");
+        phone.apply(moves);
+        let after = order(&phone);
+        assert_eq!(after.iter().position(|id| *id == before[1]), Some(4), "{after:?}");
+    }
+}
+
+#[test]
+fn holding_capy_and_dropping_it_on_the_toolbar_swaps_the_bars() {
+    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let layout = phone.layout();
+    let mut actions = touch(&mut phone, ContactPhase::Down, center(layout.capy), 1_000_000);
+    let due = phone.host.next_timer_ns().expect("Capy has a hold deadline");
+    phone.now = due;
+    actions.extend(phone.host.tick_timers(due).into_ui_actions());
+    assert!(actions.contains(&UiAction::Phone { action: PhoneAction::CapyHold }), "{actions:?}");
+    let bar = center(layout.bars[0]);
+    actions.extend(touch(&mut phone, ContactPhase::Move, bar, 16_000_000));
+    actions.extend(touch(&mut phone, ContactPhase::Up, bar, 16_000_000));
+    assert!(actions.contains(&UiAction::Phone { action: PhoneAction::CapyDrop { position: bar } }), "{actions:?}");
+    phone.apply(actions);
+    assert!(phone.session.state().phone.swapped);
+}
+
+#[test]
+fn phone_drawers_open_from_their_tile_along_the_bar() {
+    for viewport in PHONES {
+        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let layout = phone.layout();
+        let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
+        let index = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
+        let actions = phone.tap(center(layout.tools[index]));
+        phone.apply(actions);
+        let drawer = phone.session.state().customization.drawer.clone().expect("the Layers tile opens its drawer");
+        assert_eq!(drawer.anchor, layer_ui::DrawerAnchor::Phone { anchor: layer_ui::PhoneDrawerAnchor::Tool(tiles[index].id) });
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(viewport, 1., Some(false), phone.now);
+        let tree = phone.host.latest_layout();
+        let body = tree.hits.iter().find_map(|(rect, hit)| matches!(tree.parts.workspace(*hit),
+            Some(crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. })).then_some(*rect))
+            .expect("the phone drawer is presented");
+        let tile = layout.tools[index];
+        assert!((body.y - (tile.y + tile.height + 8.)).abs() < 1., "{viewport:?}: the drawer hangs below its tile: {body:?}");
+        assert!(body.x >= layout.bars[0].x - 0.5 && body.max_x() <= layout.bars[0].x + layout.bars[0].width + 0.5, "{viewport:?}: {body:?}");
+        assert!(body.max_y() <= layout.capy.y, "{viewport:?}: the drawer stays above the Capy bar: {body:?}");
+    }
+}
+
+#[test]
+fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_still_activates() {
+    use ctk::{PressAuthority, PressGrant};
+    use crate::AppOutputOp;
+    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let layout = phone.layout();
+    for (index, start) in [center(layout.tools[1]), center(layout.capy), center(layout.settings)].into_iter().enumerate() {
+        let serial = 20 + index as u32;
+        phone.now += 1_000_000_000;
+        let grant = PressGrant::from_native_boundary(PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial));
+        phone.host.dispatch_pointer(ctk::PointerEvent::touch(5, ctk::PointerPhase::Down, start, phone.viewport, phone.now).with_press_grant(Some(grant)));
+        let mut ops = Vec::new();
+        for step in 1..=4 {
+            phone.now += 8_000_000;
+            ops.extend(phone.host.touch_event(5, ContactPhase::Move, [start[0] + 6. * step as f32, start[1]], phone.viewport, phone.now).ops);
+        }
+        assert!(ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(serial))),
+            "a drag from bar button {index} moves the window: {:?}", ops.iter().map(|op| format!("{op:?}")).collect::<Vec<_>>());
+        phone.now += 8_000_000;
+        phone.host.touch_event(5, ContactPhase::Up, [start[0] + 24., start[1]], phone.viewport, phone.now);
+    }
+    let actions = phone.tap(center(layout.settings));
+    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
+}

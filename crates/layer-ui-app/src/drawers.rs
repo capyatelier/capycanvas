@@ -30,10 +30,9 @@ pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDra
 }
 pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawer_placement};
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
-    let layout = &snapshot.layout.workspace.layout;
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
         let DrawerAnchor::Column { group, .. } = drawer.anchor else { return None };
-        let b = resolve_drawer_placement(drawer, layout, viewport, &CAPY_METRICS)?.bounds;
+        let b = resolve_drawer_placement(drawer, &snapshot.layout_input, viewport, &CAPY_METRICS)?.bounds;
         let ok = [b.x, b.y, b.width, b.height].into_iter().all(f32::is_finite);
         (ok && b.width > 0.0 && b.height > 0.0).then_some(ColumnDrawerMeasurement { group, bounds: b })
     }).collect();
@@ -58,7 +57,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     let reduced = state.motion.reduced_motion();
     let viewport = state.last_viewport;
     let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
-        resolve_drawer_placement(drawer, &snap.layout.workspace.layout, viewport, &CAPY_METRICS);
+        resolve_drawer_placement(drawer, &snap.layout_input, viewport, &CAPY_METRICS);
     if let Some(snap) = previous.as_ref() {
         for drawer in all_drawers(snap) {
             let id = DrawerId::from_anchor(drawer.anchor);
@@ -121,13 +120,14 @@ impl PresentedDrawer {
 pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, layout: Option<&layer_ui::DockLayout>,
     viewport: [f32; 2], scale: f32, now_ns: u64) -> Vec<PresentedDrawer> {
     let Some(next) = next else { return Vec::new() };
+    let current = next.layout_input.with_layout(layout.unwrap_or(&next.layout.workspace.layout));
     let retiring = state.drawer_transitions.iter().filter_map(|(id, transition)| {
         let previous = transition.retiring.as_deref()?;
-        Some((find_drawer(previous, *id)?, &previous.layout.workspace.layout))
+        Some((find_drawer(previous, *id)?, previous.layout_input.with_layout(&previous.layout.workspace.layout)))
     });
-    all_drawers(next).map(|drawer| (drawer, layout.unwrap_or(&next.layout.workspace.layout))).chain(retiring)
-        .filter_map(|(drawer, layout)| {
-            let mut placement = resolve_drawer_placement(drawer, layout, viewport, &CAPY_METRICS)?;
+    all_drawers(next).map(|drawer| (drawer, current.clone())).chain(retiring)
+        .filter_map(|(drawer, input)| {
+            let mut placement = resolve_drawer_placement(drawer, &input, viewport, &CAPY_METRICS)?;
             let full = placement.bounds;
             if let Some(transition) = state.drawer_transitions.get(&DrawerId::from_anchor(drawer.anchor)) {
                 placement.bounds = transition.sample(&placement, now_ns, state.motion.reduced_motion());

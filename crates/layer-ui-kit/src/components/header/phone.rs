@@ -87,10 +87,15 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     let mut controls = ChromeMount::new(owner, mount);
     let mut children = Vec::new();
     let vertical = layout.edge != Edge::Top;
-    for (side, bar) in layout.bars.iter().enumerate() {
-        let rect = bounds_to_rect(*bar);
-        if !rect.is_empty() { let hit = controls.hit(PhonePart::Bar(side)); out.hit_unconditional(rect, hit); }
-    }
+    let bars: [Option<ctk_scene::NodeId>; 2] = std::array::from_fn(|side| {
+        let rect = bounds_to_rect(layout.bars[side]);
+        (!rect.is_empty()).then(|| {
+            let hit = controls.hit(PhonePart::Bar(side));
+            out.hit_unconditional_shaped(rect, ctk_scene::ShapeKind::Squircle, ctk_scene::Radii::ZERO, ctk_scene::CursorIcon::Default, hit)
+        })
+    });
+    let bar_of = |rect: Rect| layout.bars.iter().position(|bar| bar.contains(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+        .and_then(|side| bars[side]);
     let title = bounds_to_rect(layout.title);
     if !title.is_empty() { let hit = controls.hit(PhonePart::Title); out.hit_unconditional(title, hit); }
     let mut painted = Rect::ZERO;
@@ -113,13 +118,14 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         let hit_rect = if content.lifted.is_some() { rect } else { bounds_to_rect(layout.tool_hits[index]) };
         let source = content.drawer.filter(|(tool, _)| *tool == Some(id)).map(|(_, source)| source);
         let ghost = (content.lifted == Some(index)).then(|| ctk::PickupGhost { rect, removing: false }.begin(out, theme));
-        paint_tile(out, theme, &mut controls, &mut children, PhonePart::Tool(id), rect, hit_rect, view, layout.icon, source, content.color_pair);
+        out.with_hit_parent(bar_of(rect), |out| paint_tile(out, theme, &mut controls, &mut children, PhonePart::Tool(id), rect, hit_rect, view, layout.icon, source, content.color_pair));
         if let Some(scope) = ghost { scope.end(out); }
     }
     let settings_source = content.drawer.filter(|(tool, _)| tool.is_none()).map(|(_, source)| source);
     let settings = bounds_to_rect(layout.settings);
     if !settings.is_empty() {
-        paint_tile(out, theme, &mut controls, &mut children, PhonePart::Settings, settings, bounds_to_rect(layout.settings_hit), &content.view.settings, layout.icon, settings_source, None);
+        out.with_hit_parent(bar_of(settings), |out| paint_tile(out, theme, &mut controls, &mut children, PhonePart::Settings, settings,
+            bounds_to_rect(layout.settings_hit), &content.view.settings, layout.icon, settings_source, None));
     }
     for (index, slider) in content.sliders.iter().enumerate() {
         let rect = bounds_to_rect([layout.size, layout.strength][index]);
@@ -141,8 +147,8 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     }
     let capy = bounds_to_rect(layout.capy);
     if !capy.is_empty() {
-        let state = controls.button(PhonePart::Capy, true).bind(out, owner, bounds_to_rect(layout.capy_target), ButtonParent::Children(&mut children),
-            || toggle_button("phone-capy", content.view.capy.as_ref(), capy, false, true));
+        let state = out.with_hit_parent(bar_of(capy), |out| controls.button(PhonePart::Capy, true).bind(out, owner, bounds_to_rect(layout.capy_target),
+            ButtonParent::Children(&mut children), || toggle_button("phone-capy", content.view.capy.as_ref(), capy, false, true)));
         paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, GlassState::STILL);
     }
     let window_controls = WindowControls {
@@ -152,8 +158,8 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
     let labels = window_control_labels(content.loc);
     for (button, rect) in phone_native_controls(layout, content.window_control_order, content.chrome) {
         let label = labels.label_for(button, content.chrome.maximized).to_owned();
-        let state = controls.button(PhonePart::WindowControl(button), true).bind(out, owner, rect, ButtonParent::Children(&mut children),
-            || ctk::a11y::action_button(label, rect));
+        let state = out.with_hit_parent(bar_of(rect), |out| controls.button(PhonePart::WindowControl(button), true).bind(out, owner, rect,
+            ButtonParent::Children(&mut children), || ctk::a11y::action_button(label, rect)));
         window_controls.paint_button(out, theme, button, rect, state);
         painted = painted.union(rect);
     }

@@ -442,14 +442,15 @@ fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel,
 }
 
 pub fn resolve_drawer_placement(
-    drawer: &ContentDrawer, layout: &DockLayout, viewport: [f32; 2], metrics: &CapyMetrics,
+    drawer: &ContentDrawer, input: &layer_ui::LayoutResolveInput<'_>, viewport: [f32; 2], metrics: &CapyMetrics,
 ) -> Option<DrawerPlacement> {
+    let layout: &DockLayout = input;
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let heights: Vec<_> = drawer.columns.iter().map(|col| {
         col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
             + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h
     }).collect();
-    drawer.placement(layout, viewport, &heights)
+    drawer.placement_in(input, viewport, &heights)
 }
 
 pub fn paint_drawer_columns<T, O>(

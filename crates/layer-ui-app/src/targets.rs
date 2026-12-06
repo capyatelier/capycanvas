@@ -140,6 +140,8 @@ impl ScenePartTables {
                 (C::Header { id: Some(entry(|i| matches!(i, HeaderItem::DocumentTitle))?) }, false),
             Part::Header(HeaderPart::ZenButton) => (C::ZenMode, true),
             Part::Bubble(part) => (C::Bubble { id: part.id() }, true),
+            Part::Phone(PhonePart::Tool(tile)) => (C::PhoneTile { tile }, true),
+            Part::Phone(PhonePart::Bar(_)) => (C::PhoneToolbar, true),
             Part::Panel(panel, P::ToolbarTile { tile_id, .. }) => (C::Tile { panel, tile: *tile_id }, true),
             Part::Panel(panel, P::Slider { id: SliderId::ToolbarSize(tile) | SliderId::ToolbarStrength(tile), .. }) => (C::Tile { panel, tile: *tile }, false),
             Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: FormTarget::Option(row) | FormTarget::Grip(row) }))

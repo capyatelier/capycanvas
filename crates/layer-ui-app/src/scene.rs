@@ -83,6 +83,7 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
+        if let Some(part) = layout.parts.phone(*hit) { return crate::phone::gesture_offers(part); }
         if layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::Form(
             layer_ui_kit::components::form::FormPart { target: layer_ui_kit::components::form::FormTarget::Grip(_), .. }))) == Some(true) {
             return Some(ctk::Pickup::Immediate.offers());
@@ -251,6 +252,7 @@ impl CapyComponent {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
             }
             (Self::Phone(p), I::Pointer(ev, inter)) => p.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
+            (Self::Phone(p), I::LongPress(_)) => p.long_press(ctx, hit_target),
             (component @ (Self::Header(_) | Self::Canvas), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
                 component.accessibility_action(ctx, &ActionRequest {

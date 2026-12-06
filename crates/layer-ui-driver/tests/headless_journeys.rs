@@ -3020,11 +3020,12 @@ fn phone_shell_presents_the_phone_bars_and_a_finger_paints_the_canvas() {
     let before = headless.wait_idle(Duration::from_secs(10)).expect("idle");
     let points: Vec<[f32; 2]> = (0..844 / 8).flat_map(|row| (0..390 / 8).map(move |col| [col as f32 * 8. + 4., row as f32 * 8. + 4.])).collect();
     let hits = headless.app().query_hits(points.clone());
-    let find = |name: &str| points.iter().zip(&hits).find_map(|(point, hit)| (hit.as_deref() == Some(name)).then_some(*point));
+    let part = |hit: &str| hit.split(' ').nth(1).map(str::to_owned);
+    let find = |name: &str| points.iter().zip(&hits).find_map(|(point, hit)| (hit.as_deref().and_then(part).as_deref() == Some(name)).then_some(*point));
     let capy = find("PhoneCapy").expect("the phone bar shows Capy");
     assert!(find("PhoneSlider(0)").is_some() && find("PhoneSettings").is_some(), "the Capy bar holds the sliders and Tool settings");
-    assert!(hits.iter().flatten().all(|hit| !hit.starts_with("Item") && !hit.starts_with("MenuButton")), "no title bar on a phone");
-    assert!(hits.iter().flatten().any(|hit| hit.starts_with("PhoneTool(")), "the phone toolbar shows its tools");
+    assert!(hits.iter().flatten().all(|hit| !hit.starts_with("Header ")), "no title bar on a phone");
+    assert!(hits.iter().flatten().filter_map(|hit| part(hit)).any(|part| part.starts_with("PhoneTool(")), "the phone toolbar shows its tools");
     assert!(headless.app().blocks_canvas(capy));
 
     let area = before.work_area_logical;

@@ -667,6 +667,10 @@ impl ContentDrawer {
         self.place(layout, viewport, heights, None)
     }
 
+    pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32]) -> Option<DrawerPlacement> {
+        self.measure(input, viewport, None, input.phone_presentation(viewport))?.placement(heights)
+    }
+
     fn place(&self, layout: &DockLayout, viewport: [f32; 2], heights: &[f32], measured_tile: Option<Bounds>) -> Option<DrawerPlacement> {
         self.measure(layout, viewport, measured_tile, None)?.placement(heights)
     }

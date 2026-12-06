@@ -1,8 +1,8 @@
-use ctk::{Interaction, LocalHit, PointerEvent, PointerPhase, Update, button_pointer_update};
+use ctk::{GestureOffers, Interaction, LocalHit, Pickup, PointerEvent, PointerPhase, ReorderDrag, ReorderStep, Update, button_pointer_update};
 use ctk_scene::Rect;
 use layer_ui::{
-    ContactPhase, DrawerAnchor, MessageId, PhoneAction, PhoneDrawerAnchor, PhoneLayout, ToolbarContext, ToolbarNumericBinding,
-    UiAction, UiSnapshot,
+    ContactPhase, DrawerAnchor, MessageId, PhoneAction, PhoneBarContact, PhoneBarOutcome, PhoneDrawerAnchor, PhoneLayout,
+    ToolbarContext, ToolbarNumericBinding, UiAction, UiSnapshot,
 };
 use layer_ui_kit::bounds_to_rect;
 use layer_ui_kit::components::brush_slider::{
@@ -26,10 +26,22 @@ use crate::scene::BuildInputs;
 pub(crate) struct PhoneComponent {
     slider: BrushSliderState<ToolbarContext>,
     scrub: Option<(usize, f32)>,
+    reorder: Option<(ReorderDrag<u32>, PhoneBarContact)>,
+    capy: Option<ReorderDrag<()>>,
 }
 
 impl Default for PhoneComponent {
-    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None } }
+    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None, reorder: None, capy: None } }
+}
+
+pub(crate) fn gesture_offers(part: PhonePart) -> Option<GestureOffers> {
+    match part {
+        PhonePart::Bar(_) | PhonePart::Title => Some(GestureOffers::DRAG),
+        PhonePart::Tool(_) => Some(Pickup::Hold.offers()),
+        PhonePart::Capy => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
+        PhonePart::Settings | PhonePart::WindowControl(_) => Some(GestureOffers::TAP_YIELDING_DRAGS),
+        PhonePart::Slider(_) => None,
+    }
 }
 
 pub(crate) fn phone_layout<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a PhoneLayout> {
@@ -76,7 +88,10 @@ impl PhoneComponent {
         let Some(mount) = out.mount_id(&ComponentKey::Phone) else { return };
         let state = ctx.state();
         let loc = &snap.settings.localization;
-        let tools: Vec<Rect> = layout.tools.iter().take(view.tools.len()).map(|b| bounds_to_rect(*b)).collect();
+        let tiles = snap.layout.workspace.layout.phone.as_deref().unwrap_or_default();
+        let held = self.reorder.as_ref().map(|(_, contact)| contact).filter(|contact| contact.valid(layout, tiles));
+        let geometry = held.map_or(layout.tools, |contact| contact.geometry(layout));
+        let tools: Vec<Rect> = geometry.iter().take(view.tools.len()).map(|b| bounds_to_rect(*b)).collect();
         let texts = [0, 1].map(|index| {
             let binding = binding(index);
             let numeric = binding.numeric();
@@ -99,7 +114,7 @@ impl PhoneComponent {
         let color_pair = view.tools.iter().any(|v| v.resolved_control == layer_ui::ToolbarControl::Color)
             .then(|| crate::panels::color::color_pair(snap, f.optimistic_sdr));
         let content = PhoneBarContent {
-            layout, view, tools: &tools, lifted: None, sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, color_pair,
+            layout, view, tools: &tools, lifted: held.and_then(PhoneBarContact::lifted), sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, color_pair,
             chrome: f.chrome, window_control_order: f.window_control_order, loc,
         };
         let (mode, backdrop) = state.glass.surface_state(GlassSurfaceId::Header, false);
@@ -110,6 +125,7 @@ impl PhoneComponent {
     pub(crate) fn handle_pointer(
         &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent, interaction: Interaction,
     ) -> Update<AppIntent> {
+        if let Some(update) = self.carry(ctx, hit, hit_rect, event) { return update; }
         if let Some(update) = self.slide(ctx, hit, hit_rect, event) { return update; }
         let Some((hit, part)) = hit.and_then(|hit| Some((hit, ctx.parts().phone(hit)?))) else { return Update::ignored() };
         let window = |ctx: &mut CapyEventCtx<'_>, drag: bool, control| ctx.state_mut().window_chrome.handle_pointer(drag, control, event, interaction)
@@ -120,6 +136,61 @@ impl PhoneComponent {
             PhonePart::Slider(_) => Update::consumed(),
             part => button_pointer_update(event.phase, interaction.is_hovered(), || activate(ctx, part, hit, hit_rect, event)),
         }
+    }
+
+    pub(crate) fn long_press(&mut self, ctx: &CapyEventCtx<'_>, hit: Option<LocalHit>) -> Update<AppIntent> {
+        if hit.and_then(|hit| ctx.parts().phone(hit)) != Some(PhonePart::Capy) { return Update::ignored(); }
+        Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::CapyHold }))
+    }
+
+    fn carry(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, grab: Rect, event: &PointerEvent) -> Option<Update<AppIntent>> {
+        let snap = ctx.state().snapshot.clone()?;
+        let layout = ctx.layout().resolved.as_ref()?.phone.clone()?;
+        let tiles = snap.layout.workspace.layout.phone.as_deref().unwrap_or_default();
+        if Pickup::Hold.lifts(event) {
+            match hit.and_then(|hit| ctx.parts().phone(hit))? {
+                PhonePart::Tool(tile) => {
+                    let mut contact = PhoneBarContact::begin(&layout, event.pos, false)?;
+                    contact.set_tools(tiles);
+                    contact.hold();
+                    self.reorder = Some((ReorderDrag::pickup(tile, event, grab), contact));
+                    ctx.state_mut().shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing));
+                }
+                PhonePart::Capy => self.capy = Some(ReorderDrag::pickup((), event, grab)),
+                _ => return None,
+            }
+            return Some(Update::consumed().with_capture().with_rebuild());
+        }
+        if let Some(drag) = self.capy.as_mut() {
+            let tracked = drag.track(event, || 0);
+            let step = tracked.intents_iter().next().copied();
+            let mut update = tracked.flat_map(|_| Update::consumed());
+            let position = match step {
+                Some(ReorderStep::Dropped(point)) => point,
+                Some(ReorderStep::Cancelled) => [-1.; 2],
+                _ => return Some(update.with_consumed(true)),
+            };
+            self.capy = None;
+            update.push_intent(AppIntent::from(UiAction::Phone { action: PhoneAction::CapyDrop { position } }));
+            return Some(update.with_consumed(true));
+        }
+        let (drag, contact) = self.reorder.as_mut()?;
+        let tracked = drag.track(event, || 0);
+        let step = tracked.intents_iter().next().copied();
+        let mut update = tracked.flat_map(|_| Update::consumed()).with_rebuild();
+        let outcome = match step {
+            Some(ReorderStep::Moved(point)) => contact.motion(&layout, tiles, point, true),
+            Some(ReorderStep::Dropped(point)) => contact.finish(&layout, tiles, point),
+            Some(ReorderStep::Cancelled) => contact.cancel(),
+            None => return Some(update.with_consumed(true)),
+        };
+        if let PhoneBarOutcome::Move { tile, before } = outcome {
+            update.push_intent(AppIntent::from(UiAction::Phone { action: PhoneAction::MoveTool { tile, before } }));
+        }
+        if matches!(step, Some(ReorderStep::Dropped(_) | ReorderStep::Cancelled)) || outcome == PhoneBarOutcome::Cancel {
+            self.reorder = None;
+        }
+        Some(update.with_consumed(true))
     }
 
     fn slide(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent) -> Option<Update<AppIntent>> {
