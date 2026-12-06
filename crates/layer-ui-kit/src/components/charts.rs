@@ -1457,8 +1457,9 @@ pub fn paint_navigator_frame<T, O>(
             .finish();
     }
     let bounds = snap_rect_inward(crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y), image.scale);
-    if bounds.intersect(image.clip).is_empty() { return None; }
-    ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    if !bounds.intersect(image.clip).is_empty() {
+        ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    }
     let [r, g, b, _] = theme.palette.text.0;
     Some(NavigatorOverviewSpec {
         extent: [bounds.width, bounds.height].map(|side| (side * image.scale).round().max(1.0) as u32),
@@ -2229,6 +2230,25 @@ mod tests {
         let mut splice = asm.splice_target();
         comps.build_scene(&theme, [400.0, 400.0], 1.0, &mut splice);
         asm.list.commands
+    }
+
+    #[test]
+    fn a_clipped_navigator_requests_its_overview_before_it_paints_it() {
+        let mut camera = layer_ui::Camera::new([1000, 500], [1200, 800]);
+        camera.center_on([500.0, 250.0]);
+        let rect = Rect::new(20., 20., 208., 208.);
+        let frame = |clip| {
+            let geometry = layer_ui::NavigatorGeometry::new(&camera, [1000, 500], [rect.width, rect.height]);
+            let mut spec = None;
+            let commands = paint_with(|ctx, theme| {
+                spec = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage { geometry, clip, scale: 1.5 });
+            });
+            (spec, commands.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: NAVIGATOR_TEXTURE_ID, .. })))
+        };
+        let (hidden, drawn_hidden) = frame(Rect::new(0., 300., 400., 100.));
+        let (shown, drawn_shown) = frame(Rect::new(0., 0., 400., 400.));
+        assert!(!drawn_hidden && drawn_shown, "only the visible overview is drawn");
+        assert!(hidden.is_some() && hidden == shown, "the clipped overview requests the texture it will show");
     }
 
     #[test]
