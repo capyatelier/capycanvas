@@ -19,7 +19,7 @@ use crate::capy_app::{
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
 use crate::brush_textures::{BrushPreviewUpload, BrushTextureUploads, PreviewSource};
 use crate::filter_previews::FilterPreviewUpload;
-use ctk_runtime::lifecycle::Lifecycle;
+use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
 use ctk_runtime::platform::JobLane;
 use crate::owner_state::{
     GesturePhase, OwnerMsg, OwnerQuery, dark_theme_override_from_env,
@@ -3599,7 +3599,9 @@ impl OwnerLoopState {
                 let result = self.rt.recording.delivered(result);
                 self.rt.publish_recording(result);
             }
-            OwnerMsg::Lifecycle(state) => self.rt.lifecycle(state),
+            OwnerMsg::Platform(PlatformEvent::Lifecycle(state)) => self.rt.lifecycle(state),
+            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Critical)) => layer_core::MemoryBudget::process().note_pressure(),
+            OwnerMsg::Platform(PlatformEvent::MemoryPressure(MemoryPressure::Moderate)) => {}
             OwnerMsg::RestartCanvas => {
                 if let Err(err) = self.rt.restart_canvas() {
                     self.rt.surface_host_error(err);
@@ -5347,13 +5349,13 @@ mod tests {
         };
         let recovery_idle = |runtime: &OwnerRuntime| runtime.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due());
         turn_until(&mut owner, "the workspace and recovery open", &|runtime| !runtime.session.workspace_read_only() && recovery_idle(runtime).is_some());
-        owner.send(OwnerMsg::Lifecycle(Lifecycle::Hidden));
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
         owner.deliver();
         let runtime = owner.runtime();
         assert!(runtime.session.workspace_read_only(), "a backgrounded window suspends its workspace store");
         assert!(recovery_idle(runtime).is_none_or(|due| due <= web_time::Instant::now()), "a backgrounded window checkpoints its drawings now");
-        owner.send(OwnerMsg::Lifecycle(Lifecycle::Suspended));
-        owner.send(OwnerMsg::Lifecycle(Lifecycle::Inactive));
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Inactive)));
         turn_until(&mut owner, "the workspace resumes in the foreground", &|runtime| !runtime.session.workspace_read_only());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6072,7 +6074,7 @@ mod tests {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
         for hidden in [true, false] {
-            owner.send(OwnerMsg::Lifecycle(if hidden { Lifecycle::Hidden } else { Lifecycle::Active }));
+            owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(if hidden { Lifecycle::Hidden } else { Lifecycle::Active })));
             owner.turn();
             assert_eq!(owner.worker.hidden(), hidden);
         }

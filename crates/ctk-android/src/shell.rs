@@ -380,7 +380,7 @@ impl ShellState {
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
                 ShellEvent::Back => self.content.request_close(&self.shared),
-                ShellEvent::Lifecycle(state) => ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx),
+                ShellEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             }
         }
     }

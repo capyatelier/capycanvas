@@ -4,7 +4,6 @@ use arc_swap::ArcSwap;
 use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
-use ctk_runtime::lifecycle::PlatformEvent;
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
@@ -1107,9 +1106,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
             AppEvent::Platform(event) => {
-                if let PlatformEvent::Lifecycle(state) = event {
-                    self.chrome.owner.send(OwnerMsg::Lifecycle(state));
-                }
+                self.chrome.owner.send(OwnerMsg::Platform(event));
                 NotifyOutcome::default()
             }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
@@ -2122,13 +2119,14 @@ mod tests {
     }
 
     #[test]
-    fn every_window_lifecycle_change_reaches_the_owner() {
+    fn every_platform_event_reaches_the_owner() {
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
-        use ctk_runtime::lifecycle::Lifecycle;
-        for lifecycle in [Lifecycle::Inactive, Lifecycle::Hidden, Lifecycle::Suspended, Lifecycle::Active] {
-            app.notify(AppEvent::Platform(PlatformEvent::Lifecycle(lifecycle)));
-            assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::Lifecycle(sent)) if sent == lifecycle), "{lifecycle:?}");
+        use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
+        for event in [Lifecycle::Inactive, Lifecycle::Hidden, Lifecycle::Suspended, Lifecycle::Active].map(PlatformEvent::Lifecycle)
+            .into_iter().chain([PlatformEvent::MemoryPressure(MemoryPressure::Critical)]) {
+            app.notify(AppEvent::Platform(event));
+            assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::Platform(sent)) if sent == event), "{event:?}");
         }
     }
 

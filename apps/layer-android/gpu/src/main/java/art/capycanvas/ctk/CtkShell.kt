@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
@@ -130,6 +131,12 @@ object CtkShell : SurfaceHolder.Callback {
             }
         }
         hideSystemBars(activity)
+        activity.registerComponentCallbacks(object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) = nativeTrimMemory(level)
+            override fun onConfigurationChanged(configuration: android.content.res.Configuration) = Unit
+            @Deprecated("Deprecated in Java")
+            override fun onLowMemory() = nativeTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+        })
         if (Build.VERSION.SDK_INT >= 33) {
             activity.onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT) { nativeBack() }
         }
@@ -505,6 +512,7 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(callback: Int)
+    @JvmStatic private external fun nativeTrimMemory(level: Int)
     @JvmStatic private external fun nativeInsets(keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float)
     @JvmStatic private external fun nativeBack()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)

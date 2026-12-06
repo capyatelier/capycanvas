@@ -496,6 +496,10 @@ impl MemoryBudget {
         };
         self.update_ram(facts, Self::now_ms());
     }
+    pub fn note_pressure(&self) {
+        let facts = MemoryFacts { pressure: true, ..self.0.state.lock().unwrap().facts };
+        self.update_ram(facts, Self::now_ms());
+    }
     pub fn out_of_memory(&self) {
         let mut state = self.0.state.lock().unwrap();
         if state.pressure_trip { return; }
@@ -1235,6 +1239,16 @@ mod tests {
         }
         assert!(ready.is_some_and(|second| second < 10), "the first picture was admitted at {ready:?} s under a {} MiB limit", budget.ram_limit_bytes() / MIB);
         assert_eq!(budget.ram_limit_bytes(), fraction(MOVINK_TOTAL, 45, 100), "memory Android freed from cached apps reaches the tablet share");
+    }
+    #[test]
+    fn mob_2_system_memory_pressure_cuts_the_budget_once_until_a_calm_sample() {
+        let budget = MemoryBudget::with_facts(facts());
+        let steady = budget.ram_limit_bytes();
+        budget.note_pressure();
+        budget.note_pressure();
+        assert_eq!(budget.ram_limit_bytes(), steady * 3 / 4, "repeated pressure cuts a quarter once");
+        budget.update_ram(facts(), 0);
+        assert!(!budget.0.state.lock().unwrap().pressure_trip, "the next calm sample clears the trip");
     }
     #[test]
     fn sustained_pressure_does_not_regrow_the_budget() {

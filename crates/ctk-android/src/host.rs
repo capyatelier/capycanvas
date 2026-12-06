@@ -68,7 +68,7 @@ pub(crate) enum ShellEvent {
     Ime(ctk_runtime::ime::ImeEdit),
     Key(ctk::KeyEvent),
     Locales,
-    Lifecycle(ctk_runtime::lifecycle::Lifecycle),
+    Platform(ctk_runtime::lifecycle::PlatformEvent),
     Back,
 }
 
@@ -533,7 +533,16 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeOpened<'local>(
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeLifecycle(_: JNIEnv, _: JClass, callback: jint) {
     crate::jni_entry((), || {
         if let (Some(host), Some(state)) = (HOST.get(), crate::lifecycle::from_activity(callback)) {
-            host.post(ShellEvent::Lifecycle(state));
+            host.post(ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)));
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeTrimMemory(_: JNIEnv, _: JClass, level: jint) {
+    crate::jni_entry((), || {
+        if let (Some(host), Some(pressure)) = (HOST.get(), crate::lifecycle::from_trim(level)) {
+            host.post(ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::MemoryPressure(pressure)));
         }
     })
 }

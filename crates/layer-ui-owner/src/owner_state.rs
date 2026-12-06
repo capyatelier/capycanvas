@@ -174,7 +174,7 @@ pub enum OwnerMsg {
     StrokeRecording,
     StrokeRecordingDelivered(Result<RecordingDelivery, String>),
     RestartCanvas,
-    Lifecycle(ctk_runtime::lifecycle::Lifecycle),
+    Platform(ctk_runtime::lifecycle::PlatformEvent),
     #[cfg(any(test, feature = "test-support"))]
     InjectStallMs(u64),
     #[cfg(any(test, feature = "test-support"))]
