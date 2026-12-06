@@ -584,14 +584,14 @@ impl WorkspaceHost {
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.shell.close_tooltip() }
     pub fn file_drag(&mut self, drag: FileDrag, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>,
-    ) -> (UiEventOutcome, Option<layer_ui::FileDropTarget>) {
+    ) -> (UiEventOutcome, Option<layer_ui::FileDropHint>) {
         let hint = (drag != FileDrag::Leave).then(|| self.file_drop_hint(pos, names, scene)).flatten();
-        let dropped = hint.as_ref().filter(|_| drag == FileDrag::Drop).map(|hint| hint.target);
+        let consumed = drag == FileDrag::Drop && hint.is_some();
         let row = |hint: Option<&layer_ui::FileDropHint>| hint.is_some_and(|hint| matches!(hint.target, layer_ui::FileDropTarget::Layer { .. }));
         let was_row = row(self.state.file_drop.current());
-        let needs_rebuild = self.state.file_drop.hover(hint.filter(|_| drag == FileDrag::Hover));
+        let needs_rebuild = self.state.file_drop.hover(hint.clone().filter(|_| drag == FileDrag::Hover));
         if needs_rebuild && (was_row || row(self.state.file_drop.current())) { self.repaint_panel = Some(Panel::Layers); }
-        (UiEventOutcome { needs_rebuild, consumed: dropped.is_some(), ..Default::default() }, dropped)
+        (UiEventOutcome { needs_rebuild, consumed, ..Default::default() }, hint)
     }
     fn file_drop_hint(&mut self, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>) -> Option<layer_ui::FileDropHint> {
         let snap = self.state.snapshot.clone()?;

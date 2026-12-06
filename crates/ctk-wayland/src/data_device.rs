@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use ctk_runtime::linux::monotonic_ns;
 use ctk_runtime::router::RouterInput;
-use ctk_runtime::services::{AppData, DataKinds, DataPayload, DropInput, DropPhase, FileHandle, ServiceError};
+use ctk_runtime::services::{AppData, DataKinds, DataPayload, DropFeedback, DropInput, DropPhase, FileHandle, ServiceError};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
@@ -82,18 +82,37 @@ fn types(offer: &WlDataOffer) -> Vec<String> {
 
 struct Drag {
     offer: WlDataOffer,
+    serial: u32,
+    media_type: Option<String>,
     kinds: DataKinds,
     position: [f32; 2],
-    accepted: bool,
     files: Option<DataPayload>,
+    feedback: DropFeedback,
+    applied: Option<bool>,
 }
 
 impl Drag {
     fn input(&self, phase: DropPhase, payload: Option<DataPayload>) -> DropInput {
-        DropInput { phase, surface: None, position_logical: self.position, kinds: self.kinds, payload, time_ns: monotonic_ns() }
+        DropInput { phase, surface: None, position_logical: self.position, kinds: self.kinds, payload, feedback: self.feedback.clone(), time_ns: monotonic_ns() }
     }
 
-    fn hover(&self, phase: DropPhase) -> DropInput { self.input(phase, self.files.clone()) }
+    fn hover(&mut self, phase: DropPhase) -> DropInput {
+        self.apply_feedback();
+        self.input(phase, self.files.clone())
+    }
+
+    fn accepts(&self) -> bool { self.media_type.is_some() && self.feedback.accepts() != Some(false) }
+
+    fn apply_feedback(&mut self) {
+        let decided = self.feedback.accepts();
+        if std::mem::replace(&mut self.applied, decided) == decided { return; }
+        let accepts = self.accepts();
+        self.offer.accept(self.serial, self.media_type.clone().filter(|_| accepts));
+        if self.offer.version() >= 3 {
+            let action = if accepts { DndAction::Copy } else { DndAction::empty() };
+            self.offer.set_actions(action, action);
+        }
+    }
 }
 
 pub(super) struct DataDevice {
@@ -115,14 +134,15 @@ impl DataDevice {
     ) -> Option<DropInput> {
         if let Some(previous) = self.drag.take() { previous.offer.destroy(); }
         let types = types(&offer);
-        let accepted = offered(&types, drop_kinds(), None).into_iter().next().filter(|_| main).map(|(_, media_type)| media_type);
-        offer.accept(serial, accepted.clone());
         if !main {
+            offer.accept(serial, None);
             offer.destroy();
             return None;
         }
-        if accepted.is_some() && offer.version() >= 3 { offer.set_actions(DndAction::Copy, DndAction::Copy); }
-        let drag = Drag { offer, kinds: offered_kinds(&types, None).intersection(drop_kinds()), position, accepted: accepted.is_some(), files: None };
+        let media_type = offered(&types, drop_kinds(), None).into_iter().next().map(|(_, media_type)| media_type);
+        let mut drag = Drag { offer, serial, media_type, kinds: offered_kinds(&types, None).intersection(drop_kinds()), position, files: None,
+            feedback: DropFeedback::default(), applied: Some(false) };
+        drag.apply_feedback();
         if let Some(pipes) = drag.kinds.contains(DataKinds::FILES).then(|| self.receive(&drag.offer, DataKinds::FILES).ok()).flatten() {
             let _ = conn.flush();
             let offer = drag.offer.clone();
@@ -137,7 +157,7 @@ impl DataDevice {
 
     fn drop(&mut self, services: Arc<crate::services::WaylandServices>, conn: &Connection) -> Option<DropInput> {
         let drag = self.drag.take()?;
-        let pipes = drag.accepted.then(|| self.receive(&drag.offer, drop_kinds()).ok()).flatten();
+        let pipes = drag.accepts().then(|| self.receive(&drag.offer, drop_kinds()).ok()).flatten();
         let Some(pipes) = pipes else {
             drag.offer.destroy();
             return Some(drag.input(DropPhase::Leave, None));

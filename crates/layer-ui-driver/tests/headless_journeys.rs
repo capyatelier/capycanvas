@@ -1509,7 +1509,7 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
         headless.inject(HeadlessEvent::Drop(DropInput {
             phase: DropPhase::Drop, surface: None, position_logical: canvas, kinds: DataKinds::FILES,
             payload: Some(DataPayload { files: vec![FileHandle::local(file)], ..DataPayload::default() }),
-            time_ns: headless.clock().now_ns(),
+            feedback: Default::default(), time_ns: headless.clock().now_ns(),
         }));
         assert!(wait_until(Duration::from_secs(20), || {
             headless.advance_frame();
@@ -1531,7 +1531,7 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
 
 #[test]
 fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs() {
-    use ctk_runtime::services::{DataKinds, DataPayload, DropInput, DropPhase};
+    use ctk_runtime::services::{DataKinds, DataPayload, DropFeedback, DropInput, DropPhase};
     use layer_ui_owner::FileHandle;
     let directory = unique_workspaces_dir("file-drag");
     let photo = directory.join("Dragged photo.png");
@@ -1544,22 +1544,24 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().as_ref().unwrap().clone();
     let canvas = rect_center(headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32));
     let drag = |phase, at: [f32; 2], files: &[&std::path::Path]| {
+        let feedback = DropFeedback::default();
         headless.inject(HeadlessEvent::Drop(DropInput {
             phase, surface: None, position_logical: at, kinds: DataKinds::FILES,
             payload: Some(DataPayload { files: files.iter().map(FileHandle::local).collect(), ..DataPayload::default() }),
-            time_ns: headless.clock().now_ns(),
+            feedback: feedback.clone(), time_ns: headless.clock().now_ns(),
         }));
         headless.advance_frame();
         headless.wait_idle(Duration::from_secs(10)).unwrap();
+        feedback.accepts()
     };
     let painted = |text: &str| app.query_inventory().unwrap().text_runs.iter().any(|run| run.text == text);
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let refusal = layer_ui::FileDropRefusal::DrawingBatch.message(&localization);
     let place = layer_ui::ImportIntent::Place.drop_label(&localization);
 
-    drag(DropPhase::Enter, canvas, &[&drawing, &photo]);
+    assert_eq!(drag(DropPhase::Enter, canvas, &[&drawing, &photo]), Some(false), "the platform shows the drop as refused");
     assert!(painted(&refusal), "the canvas explains why a drawing and a photo cannot drop together");
-    drag(DropPhase::Move, canvas, &[&photo]);
+    assert_eq!(drag(DropPhase::Move, canvas, &[&photo]), Some(true));
     assert!(painted(&place) && !painted(&refusal));
     drag(DropPhase::Leave, canvas, &[]);
     assert!(!painted(&place), "leaving the window clears the hint");
@@ -1568,8 +1570,9 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
     let row = before.iter().position(|layer| layer.paper.is_none()).expect("an art layer");
     let [x, y, _, h] = app.target_rect(TargetQuery::LayerRow(before[row].id)).expect("the layer row is visible");
     let upper = [x + 40., y + h * 0.2];
-    drag(DropPhase::Enter, upper, &[&photo]);
+    assert_eq!(drag(DropPhase::Enter, upper, &[&photo]), Some(true));
     assert!(!painted(&place), "a layer row shows its own position hint, not the canvas label");
+    assert_eq!(drag(DropPhase::Move, upper, &[&drawing]), Some(false), "a drawing cannot drop onto a layer row");
     drag(DropPhase::Drop, upper, &[&photo]);
     assert!(wait_until(Duration::from_secs(20), || {
         headless.advance_frame();

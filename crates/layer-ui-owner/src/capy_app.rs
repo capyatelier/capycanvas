@@ -965,7 +965,7 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dismiss_transient(Some(generation));
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Drop { input: DropInput { phase, position_logical, kinds, payload, .. }, presentation, now_ns } => {
+            AppInput::Drop { input: DropInput { phase, position_logical, kinds, payload, feedback, .. }, presentation, now_ns } => {
                 let drag = match phase {
                     _ if !kinds.contains(DataKinds::FILES) => FileDrag::Leave,
                     DropPhase::Enter | DropPhase::Move => FileDrag::Hover,
@@ -975,10 +975,11 @@ impl CtkApp for CapyCtkApp {
                 let files = payload.map(|payload| payload.files);
                 let names = files.as_ref().map(|files| files.iter().map(|file| file.name()).collect::<Vec<_>>());
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let (out, target) = self.host.file_drag(drag, position_logical, names.as_deref(), presentation.is_some().then_some((scene_seq, captured)));
+                let (out, hint) = self.host.file_drag(drag, position_logical, names.as_deref(), presentation.is_some().then_some((scene_seq, captured)));
+                if matches!(phase, DropPhase::Enter | DropPhase::Move) { feedback.decide(hint.as_ref().is_some_and(|hint| hint.accepted)); }
                 let mut outcome = self.convert_outcome(out, now_ns);
-                if let (Some(target), Some(files)) = (target, files.filter(|files| !files.is_empty())) {
-                    outcome.ops.push(OutcomeOp::Action(CapyAction(OwnerMsg::FileDrop { files, target, position_logical })));
+                if let (FileDrag::Drop, Some(hint), Some(files)) = (drag, hint, files.filter(|files| !files.is_empty())) {
+                    outcome.ops.push(OutcomeOp::Action(CapyAction(OwnerMsg::FileDrop { files, target: hint.target, position_logical })));
                     outcome.consumed = true;
                 }
                 outcome

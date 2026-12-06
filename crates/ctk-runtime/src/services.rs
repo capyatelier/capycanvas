@@ -2,6 +2,7 @@ use std::fmt;
 use std::io::{self, Read, Seek, Write};
 use std::ops::{BitOr, Deref};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
@@ -221,6 +222,24 @@ pub enum DropPhase {
     Drop,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DropFeedback(Arc<AtomicU8>);
+
+impl DropFeedback {
+    pub fn decide(&self, accept: bool) { self.0.store(if accept { 2 } else { 1 }, Ordering::Release); }
+
+    pub fn accepts(&self) -> Option<bool> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            decided => Some(decided == 2),
+        }
+    }
+}
+
+impl PartialEq for DropFeedback {
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DropInput {
     pub phase: DropPhase,
@@ -228,6 +247,7 @@ pub struct DropInput {
     pub position_logical: [f32; 2],
     pub kinds: DataKinds,
     pub payload: Option<DataPayload>,
+    pub feedback: DropFeedback,
     pub time_ns: u64,
 }
 
