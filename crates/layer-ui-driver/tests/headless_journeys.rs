@@ -1434,6 +1434,20 @@ fn document_properties_request_inspects_off_the_owner_thread_and_done_completes_
 }
 
 #[test]
+fn soft_proof_setup_reveals_the_proof_panel_and_completes_its_request() {
+    let headless = HeadlessApp::launch_default().unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    app.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup }).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.host.requests.is_empty()
+            && s.layout.workspace.layout.panel_group(layer_ui::Panel::Proof).is_some())
+    }), "Soft-proof setup shows the proof panel");
+    headless.close();
+}
+
+#[test]
 fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() {
     use layer_ui::{LengthUnit, NewDrawingAction};
     let headless = HeadlessApp::launch_default().unwrap();

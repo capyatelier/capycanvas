@@ -485,7 +485,7 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut proofs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
@@ -521,6 +521,10 @@ impl HostRequests {
                 }
                 HostRequestKind::ExportKeymap { name, .. } => self.choose(id, keymap_chooser(session, Some(name))),
                 HostRequestKind::ImportKeymap => self.choose(id, keymap_chooser(session, None)),
+                HostRequestKind::SoftProofSetup => {
+                    proofs.push(id.request);
+                    continue;
+                }
                 HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
                 HostRequestKind::Document { request: DocumentRequest::Paste { .. } } => self.read_clipboard(id),
                 HostRequestKind::ColorSlot { .. } | HostRequestKind::PropertyColor { .. } | HostRequestKind::GradientColor { .. } => {
@@ -552,6 +556,9 @@ impl HostRequests {
             }
         }
         for id in copies { self.copy(session, id); }
+        for id in proofs {
+            regions |= layer_ui::proof_panel::reveal(session)?.regions | session.dispatch(UiAction::CompleteRequest { id, error: None })?.regions;
+        }
         Ok(regions)
     }
 
