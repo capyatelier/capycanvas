@@ -419,6 +419,26 @@ mod tests {
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn i2_a_decode_a_held_frame_waits_on_wakes_the_host_whichever_was_installed_first() {
+        use crate::object_image_mips::{CoordinateSlot, PreparedImageWork};
+        for wake_first in [true, false] {
+            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            let (send, woken) = std::sync::mpsc::channel();
+            let send = std::sync::Mutex::new(send);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = send.lock().unwrap().send(()); });
+            if wake_first { r.set_preparation_wake(wake.clone()); }
+            let space = r.device.working_space();
+            let completion = r.image_decode_queue(space).unwrap().completion();
+            if !wake_first { r.set_preparation_wake(wake.clone()); }
+            while woken.try_recv().is_ok() {}
+            let target = Arc::new(std::sync::Mutex::new(CoordinateSlot::new(&Default::default())));
+            completion.land(0, PreparedImageWork::Coordinates { destination: Arc::downgrade(&target), pixels: Ok(Arc::new(vec![7])) });
+            assert!(woken.try_recv().is_ok(), "a landed decode wakes the host of the frame held on it (wake first: {wake_first})");
+            assert!(r.has_ready_decodes(), "the landed decode is ready for the re-polled frame (wake first: {wake_first})");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn host_frame_demand_excludes_held_decode_results_and_drains_them_on_worker() {
         use crate::{object_image_mips::{PreparedImageWork, PreparedMipTile, prepare_image_tile}, scene::sources::SourceUse};
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();

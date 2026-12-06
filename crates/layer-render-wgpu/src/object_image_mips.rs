@@ -698,25 +698,23 @@ struct DecodeInput {samples:Option<Arc<Vec<u8>>>,read:Result<Option<layer_core::
 pub(crate) struct MipDecodeQueue {
     #[cfg(not(target_arch="wasm32"))]
     pool:Arc<DecodePool>,
-    #[cfg(not(target_arch="wasm32"))]
     context:Arc<DecodeContext>,
     #[cfg(not(target_arch="wasm32"))]
     waiting:Option<u64>,
-    #[cfg(not(target_arch="wasm32"))]
     results:std::sync::mpsc::Receiver<(u64,PreparedImageWork)>,
     #[cfg(target_arch="wasm32")]
     external:Option<(u64,MipDecodeRequest)>,
-    #[cfg(target_arch="wasm32")]
-    completed:VecDeque<(u64,PreparedImageWork)>,
     ready:Arc<std::sync::atomic::AtomicUsize>,
     outstanding:Vec<Outstanding>,
     next_sequence:u64,
     working:Arc<Tier>,
     priority:Option<(layer_render::ViewState,PixelRect)>,
 }
-#[cfg(not(target_arch="wasm32"))]
-struct DecodeContext {
-    cache:Arc<layer_core::raster::DecodedTileCache>,destination:RgbSpace,
+pub(crate) struct DecodeContext {
+    #[cfg(not(target_arch="wasm32"))]
+    cache:Arc<layer_core::raster::DecodedTileCache>,
+    #[cfg(not(target_arch="wasm32"))]
+    destination:RgbSpace,
     send:std::sync::mpsc::Sender<(u64,PreparedImageWork)>,ready:Arc<std::sync::atomic::AtomicUsize>,
     wake: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     waiter: std::sync::Mutex<Option<std::task::Waker>>,
@@ -763,8 +761,22 @@ impl std::task::Wake for ParkedDecode {
         if let Some(job)=job && let Some(dispatch)=self.dispatch.upgrade() {dispatch.resume(job);}
     }
 }
-#[cfg(not(target_arch="wasm32"))]
 impl DecodeContext {
+    fn new(ready:Arc<std::sync::atomic::AtomicUsize>,
+        #[cfg(not(target_arch="wasm32"))] cache:Arc<layer_core::raster::DecodedTileCache>,
+        #[cfg(not(target_arch="wasm32"))] destination:RgbSpace)->(Arc<Self>,std::sync::mpsc::Receiver<(u64,PreparedImageWork)>) {
+        let (send,results)=std::sync::mpsc::channel();
+        (Arc::new(Self {
+            #[cfg(not(target_arch="wasm32"))] cache,
+            #[cfg(not(target_arch="wasm32"))] destination,
+            send,ready,wake:Default::default(),waiter:Default::default()}),results)
+    }
+    pub(crate) fn land(&self,sequence:u64,result:PreparedImageWork) {
+        if self.send.send((sequence,result)).is_ok() {
+            self.ready.fetch_add(1,Ordering::AcqRel);
+            self.notify();
+        }
+    }
     fn notify(&self) {
         let wake=self.wake.lock().unwrap().clone();
         let waiter=self.waiter.lock().unwrap().take();
@@ -791,10 +803,7 @@ impl DecodeJob {
             Err(error)=>(self,Err(error.clone())),
         };
         let result=prepare_request(job.request,destination,&cache,decoders,input.samples.clone(),bytes);
-        if let Some(context)=job.context.upgrade() && context.send.send((job.sequence,result)).is_ok() {
-            context.ready.fetch_add(1,Ordering::AcqRel);
-            context.notify();
-        }
+        if let Some(context)=job.context.upgrade() {context.land(job.sequence,result);}
     }
 }
 #[cfg(any(target_os="linux",target_os="android"))]
@@ -931,24 +940,28 @@ impl MipDecodeQueue {
         #[cfg(not(target_arch="wasm32"))]
         {Self::native(device.source_samples.clone(),device.working_space(),ram)}
         #[cfg(target_arch="wasm32")]
-        {let _=device;Ok(Self {external:None,completed:VecDeque::new(),ready:Default::default(),outstanding:Vec::new(),next_sequence:0,working:Tier::within(ram),priority:None})}
+        {
+            let _=device;
+            let ready=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (context,results)=DecodeContext::new(ready.clone());
+            Ok(Self {context,results,external:None,ready,outstanding:Vec::new(),next_sequence:0,working:Tier::within(ram),priority:None})
+        }
     }
     #[cfg(not(target_arch="wasm32"))]
     fn native(cache:Arc<layer_core::raster::DecodedTileCache>,destination:RgbSpace,ram:&Arc<Tier>)->Result<Self,GpuRasterError> {
         let pool=DecodePool::shared()?;
         let ready=Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (send,results)=std::sync::mpsc::channel();
-        let context=Arc::new(DecodeContext {cache,destination,send,ready:ready.clone(),wake:Default::default(),waiter:Default::default()});
+        let (context,results)=DecodeContext::new(ready.clone(),cache,destination);
         Ok(Self {pool,context,waiting:None,results,ready,outstanding:Vec::new(),next_sequence:0,working:Tier::within(ram),priority:None})
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub(crate) fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
         *self.context.wake.lock().unwrap()=Some(wake.clone());
         if self.ready() || self.capacity_changed() {wake();}
     }
     #[cfg(not(target_arch="wasm32"))]
     fn capacity_changed(&self)->bool {self.waiting.is_some_and(|epoch|epoch!=self.pool.epoch.load(Ordering::Acquire))}
-    #[cfg(not(target_arch="wasm32"))]
+    #[cfg(target_arch="wasm32")]
+    fn capacity_changed(&self)->bool {false}
     pub(crate) fn register_waker(&self,waker:&std::task::Waker) {
         let previous=self.context.waiter.lock().unwrap().replace(waker.clone());
         drop(previous);
@@ -957,7 +970,6 @@ impl MipDecodeQueue {
             if let Some(waiter)=waiter {waiter.wake();}
         }
     }
-    #[cfg(not(target_arch="wasm32"))]
     pub(crate) fn clear_waker(&self) {let waiter=self.context.waiter.lock().unwrap().take();drop(waiter);}
     pub(crate) fn request_for(&mut self,id:PortableId,source:Arc<SourceImage>,coordinate:[u32;2],use_:crate::scene::sources::SourceUse,class:Class,receipt:bool)->bool {
         let weak=Arc::downgrade(&source);
@@ -993,7 +1005,7 @@ impl MipDecodeQueue {
             let stored=Outstanding {sequence,key,region,class,charge,rank:Default::default(),input:Arc::new(DecodeInput {samples:samples.ok().flatten(),read})};
             stored.rerank(self.priority);
             let epoch=self.pool.epoch.load(Ordering::Acquire);
-            let job=DecodeJob {sequence,rank:stored.rank.clone(),request,context:Arc::downgrade(&self.context),input:Arc::downgrade(&stored.input)};
+            let job=DecodeJob {sequence,rank:stored.rank.clone(),request,context:Arc::downgrade(&self.completion()),input:Arc::downgrade(&stored.input)};
             if self.pool.offer(job).is_err() {self.waiting=Some(epoch);self.pool.subscribe(&self.context,epoch);return false;}
             if let Ok(Some(read))=&stored.input.read {read.start();}
             self.waiting=None;self.outstanding.push(stored);
@@ -1005,10 +1017,7 @@ impl MipDecodeQueue {
     }
     pub(crate) fn poll(&mut self)->Option<(PreparedImageWork,Charge)> {
         if !self.ready() {return None;}
-        #[cfg(not(target_arch="wasm32"))]
         let (sequence,mut result)=self.results.try_recv().ok()?;
-        #[cfg(target_arch="wasm32")]
-        let (sequence,mut result)=self.completed.pop_front()?;
         self.ready.fetch_sub(1,Ordering::AcqRel);
         let charge=match self.outstanding.iter().position(|stored|stored.sequence==sequence) {
             Some(index)=>{let stored=self.outstanding.swap_remove(index);result.raise(stored.class);stored.charge},
@@ -1026,8 +1035,7 @@ impl MipDecodeQueue {
     pub(crate) fn awaits(&self,class:Class)->bool {self.outstanding.iter().any(|stored|stored.class==class)}
     #[cfg(target_arch="wasm32")]
     pub(crate) fn take_external(&mut self)->Option<(u64,MipDecodeRequest)> {self.external.take()}
-    #[cfg(target_arch="wasm32")]
-    pub(crate) fn complete_external(&mut self,sequence:u64,result:PreparedImageWork) {self.completed.push_back((sequence,result));self.ready.fetch_add(1,Ordering::AcqRel);}
+    pub(crate) fn completion(&self)->Arc<DecodeContext> {self.context.clone()}
 }
 
 #[cfg(test)]
@@ -1048,8 +1056,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch="wasm32"))]
     fn queued(results:std::sync::mpsc::Receiver<(u64,PreparedImageWork)>,
         ready:Arc<std::sync::atomic::AtomicUsize>,outstanding:Vec<Option<DecodeKey>>,capacity:usize)->MipDecodeQueue {
-        let (send,_)=std::sync::mpsc::channel();
-        let context=Arc::new(DecodeContext {cache:Arc::new(layer_core::raster::DecodedTileCache::new(0)),destination:RgbSpace::Srgb,send,ready:ready.clone(),wake:Default::default(),waiter:Default::default()});
+        let (context,_)=DecodeContext::new(ready.clone(),Arc::new(layer_core::raster::DecodedTileCache::new(0)),RgbSpace::Srgb);
         let working=Arc::new(Tier::default());
         MipDecodeQueue {pool:idle_pool(capacity),context,waiting:None,results,ready,next_sequence:outstanding.len() as u64,
             outstanding:outstanding.into_iter().zip(0..).map(|(key,sequence)|Outstanding {sequence,key,region:PixelRect::EMPTY,class:Class::Visible,charge:working.charge(0),rank:Default::default(),
@@ -1068,6 +1075,22 @@ pub(crate) mod tests {
         assert!(queue.context.waiter.lock().unwrap().is_none());
         queue.waiting=None;queue.register_waker(&waker);assert_eq!(Arc::strong_count(&count),3);
         queue.clear_waker();assert_eq!(Arc::strong_count(&count),2);
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn every_decode_completion_lands_through_the_queue_wake_and_its_waiting_task_once() {
+        use std::sync::{Mutex,atomic::AtomicUsize};
+        struct Count(AtomicUsize);
+        impl std::task::Wake for Count {fn wake(self:Arc<Self>) {self.0.fetch_add(1,Ordering::Relaxed);}}
+        let mut queue=MipDecodeQueue::native(Arc::new(layer_core::raster::DecodedTileCache::new(0)),RgbSpace::Srgb,&Arc::new(Tier::default())).unwrap();
+        let wakes=Arc::new(AtomicUsize::new(0));let counted=wakes.clone();
+        queue.set_wake(Arc::new(move || {counted.fetch_add(1,Ordering::Relaxed);}));
+        let task=Arc::new(Count(AtomicUsize::new(0)));queue.register_waker(&std::task::Waker::from(task.clone()));
+        assert_eq!((wakes.load(Ordering::Relaxed),task.0.load(Ordering::Relaxed)),(0,0));
+        let target=Arc::new(Mutex::new(CoordinateSlot::new(&Default::default())));
+        queue.completion().land(0,PreparedImageWork::Coordinates {destination:Arc::downgrade(&target),pixels:Ok(Arc::new(vec![7]))});
+        assert_eq!((wakes.load(Ordering::Relaxed),task.0.load(Ordering::Relaxed)),(1,1),"a landed decode wakes the held frame's host and the task awaiting it");
+        assert!(queue.ready());assert!(queue.poll().is_some());assert!(!queue.ready());
     }
     #[cfg(not(target_arch="wasm32"))]
     #[test]

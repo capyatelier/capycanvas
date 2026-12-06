@@ -751,14 +751,8 @@ impl WgpuRasterizer {
             && !self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready())
             && !self.source_results.iter().any(|(_, prepared, _)| matches!(prepared, object_image_mips::PreparedImageWork::Paper { .. }))
         {
-            #[cfg(target_arch = "wasm32")]
-            let browser_empty = self.browser_image_result.borrow().is_empty();
-            #[cfg(not(target_arch = "wasm32"))]
-            let browser_empty = true;
-            if browser_empty {
-                startup.compiler.check()?;
-                return Ok(StartupProgress::COMPLETE);
-            }
+            startup.compiler.check()?;
+            return Ok(StartupProgress::COMPLETE);
         }
         if let Some(startup) = &mut self.startup {
             for (binding,id) in &mut startup.papers {

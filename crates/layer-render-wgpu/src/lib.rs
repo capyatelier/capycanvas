@@ -1085,8 +1085,6 @@ pub struct WgpuRasterizer {
     moving_decode: Option<(layer_core::color::RgbSpace, object_image_mips::MipDecodeQueue)>,
     preparation_progress: u64,
     preparation_wake: Option<Arc<dyn Fn() + Send + Sync>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    decode_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     observed_completions: std::sync::atomic::AtomicU64,
     failed_image_tiles: Vec<moving_projection::FailedImageTile>,
     failed_raster_tiles: Vec<(std::sync::Weak<layer_core::raster::TileBlob>,layer_core::color::RgbSpace,layer_core::color::RgbSpace,String)>,
@@ -1096,10 +1094,6 @@ pub struct WgpuRasterizer {
     browser_raster_decoder: Option<BrowserRasterDecoder>,
     #[cfg(target_arch = "wasm32")]
     browser_nearest_coordinate_decoder: Option<BrowserNearestCoordinateDecoder>,
-    #[cfg(target_arch = "wasm32")]
-    browser_image_result: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<(u64,object_image_mips::PreparedImageWork)>>>,
-    #[cfg(target_arch = "wasm32")]
-    browser_image_wake: std::rc::Rc<std::cell::RefCell<Option<std::task::Waker>>>,
     snapshot_decode_wake: Option<Arc<std::sync::Mutex<Option<std::task::Waker>>>>,
     transforms: Option<Box<paint_transform::PaintTransforms>>,
     compilation: compile::Scope,
@@ -1534,8 +1528,6 @@ impl WgpuRasterizer {
             moving_decode: None,
             preparation_progress: 0,
             preparation_wake: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            decode_wake: None,
             observed_completions: Default::default(),
             failed_image_tiles: Vec::new(),
             failed_raster_tiles: Vec::new(),
@@ -1545,10 +1537,6 @@ impl WgpuRasterizer {
             browser_raster_decoder: None,
             #[cfg(target_arch = "wasm32")]
             browser_nearest_coordinate_decoder: None,
-            #[cfg(target_arch = "wasm32")]
-            browser_image_result: Default::default(),
-            #[cfg(target_arch = "wasm32")]
-            browser_image_wake: Default::default(),
             snapshot_decode_wake: None,
             transforms,
             compilation,
@@ -2223,10 +2211,6 @@ impl WgpuRasterizer {
     }
 
     fn advance_papers(&mut self, wait: bool, held: Option<layer_core::TextureSource>) -> Result<(), GpuRasterError> {
-        #[cfg(target_arch = "wasm32")]
-        for (sequence,result) in std::mem::take(&mut *self.browser_image_result.borrow_mut()) {
-            if let Some((_,queue)) = &mut self.moving_decode { queue.complete_external(sequence,result); }
-        }
         while let Some((prepared, charge)) = self.moving_decode.as_mut().and_then(|(_, queue)| queue.poll()) {
             self.source_results.push_back((self.device.working_space(), prepared, charge));
         }
@@ -3355,16 +3339,10 @@ impl WgpuRasterizer {
     pub(crate) fn image_decode_waiting(&self) -> bool {
         if self.held_result_ready() {return false;}
         if self.bake_preflight.as_ref().is_some_and(|state|state.waiting()) {return true;}
-        #[cfg(target_arch = "wasm32")]
-        if !self.browser_image_result.borrow().is_empty() { return false; }
         let parked=!self.source_results.is_empty() && self.installation.eligible(self).is_none();
         self.moving_decode.as_ref().is_none_or(|(_,queue)|!queue.ready()) && (parked || self.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()))
     }
     pub(crate) fn drain_image_decode(&mut self, encoder: &mut submission::CommandEncoder) -> Result<Option<object_image_mips::PreparedMipTile>, GpuRasterError> {
-        #[cfg(target_arch = "wasm32")]
-        for (sequence,result) in std::mem::take(&mut *self.browser_image_result.borrow_mut()) {
-            if let Some((_,queue)) = &mut self.moving_decode { queue.complete_external(sequence,result); }
-        }
         if self.source_tiles.borrow().uploads_full(residency::Class::Visible) { return Ok(None); }
         let receipt=self.source_receipt.as_ref().and_then(std::sync::Weak::upgrade);
         let space=self.device.working_space();
@@ -3456,8 +3434,6 @@ impl WgpuRasterizer {
         Ok(())
     }
     fn decode_queue_ready(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        if !self.browser_image_result.borrow().is_empty() { return true; }
         self.moving_decode.as_ref().is_some_and(|(_, queue)| queue.ready())
     }
     pub fn has_ready_decodes(&self) -> bool {
@@ -3490,18 +3466,12 @@ impl WgpuRasterizer {
         Ok(progressed)
     }
     pub(crate) fn register_image_decode_waker(&self,wake:&std::task::Waker) {
-        #[cfg(not(target_arch="wasm32"))]
         if let Some((_,queue))=&self.moving_decode {queue.register_waker(wake);}
-        #[cfg(target_arch="wasm32")]
-        { *self.browser_image_wake.borrow_mut()=Some(wake.clone()); }
         if let Some(bake)=&self.bake_preflight {bake.register_decode_waker(wake);}
         if let Some(slot)=&self.snapshot_decode_wake {let previous=slot.lock().unwrap().replace(wake.clone());drop(previous);}
     }
     pub(crate) fn clear_image_decode_waker(&self) {
-        #[cfg(not(target_arch="wasm32"))]
         if let Some((_,queue))=&self.moving_decode {queue.clear_waker();}
-        #[cfg(target_arch="wasm32")]
-        { self.browser_image_wake.borrow_mut().take(); }
         if let Some(bake)=&self.bake_preflight {bake.clear_decode_waker();}
         if let Some(slot)=&self.snapshot_decode_wake {let waiter=slot.lock().unwrap().take();drop(waiter);}
     }
@@ -3526,8 +3496,7 @@ impl WgpuRasterizer {
     fn image_decode_queue(&mut self,space:layer_core::color::RgbSpace)->Result<&mut object_image_mips::MipDecodeQueue,GpuRasterError> {
         if self.moving_decode.is_none() {
             let queue=object_image_mips::MipDecodeQueue::new(&self.device,&self.scene_tiers.decodes)?;
-            #[cfg(not(target_arch = "wasm32"))]
-            if let Some(wake)=&self.decode_wake {queue.set_wake(wake.clone());}
+            if let Some(wake)=&self.preparation_wake {queue.set_wake(wake.clone());}
             self.moving_decode=Some((space,queue));
         }
         Ok(&mut self.moving_decode.as_mut().unwrap().1)
@@ -3541,11 +3510,8 @@ impl WgpuRasterizer {
         for task in &self.bake_analyses {task.set_wake(wake.clone());}
         self.memory.set_wake(wake.clone(), &self.scene_tiers.display);
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.watch_ledger();
-            if let Some((_,queue))=&self.moving_decode {queue.set_wake(wake.clone());}
-            self.decode_wake=Some(wake.clone());
-        }
+        self.watch_ledger();
+        if let Some((_,queue))=&self.moving_decode {queue.set_wake(wake.clone());}
         self.set_raster_preparation_wake(wake.clone());
         self.preparation_wake=Some(wake);
     }
@@ -3599,8 +3565,6 @@ impl WgpuRasterizer {
         }
         if self.moving_decode.as_ref().is_some_and(|(context,_)| *context != space) {
             self.moving_decode = None;self.source_results.clear();
-            #[cfg(target_arch = "wasm32")]
-            { self.browser_image_result = Default::default(); self.browser_image_wake = Default::default(); }
         }
         for (context,result,_) in &mut self.source_results {
             if *context==space && let object_image_mips::PreparedImageWork::Image(tile)=result
@@ -3629,8 +3593,6 @@ impl WgpuRasterizer {
         let space = self.device.working_space();
         if self.moving_decode.as_ref().is_some_and(|(context,_)|*context!=space) {
             self.moving_decode=None;self.source_results.clear();
-            #[cfg(target_arch="wasm32")]
-            {self.browser_image_result=Default::default();self.browser_image_wake=Default::default();}
         }
         if let Some((_,held,_))=self.source_results.iter_mut().find(|(context,result,_)|*context==space && matches!(result,object_image_mips::PreparedImageWork::Raster(tile) if Arc::ptr_eq(&tile.blob,&blob) && tile.space==source && tile.destination==destination && tile.scalar==scalar)) {
             held.raise(class);return Ok(true);
@@ -3661,8 +3623,6 @@ impl WgpuRasterizer {
         let space = self.device.working_space();
         if self.moving_decode.as_ref().is_some_and(|(context,_)| *context != space) {
             self.moving_decode = None;self.source_results.clear();
-            #[cfg(target_arch = "wasm32")]
-            { self.browser_image_result = Default::default(); self.browser_image_wake = Default::default(); }
         }
         let requested = self.image_decode_queue(space)?
             .request_coordinates(inverse,size,first,count,destination);
@@ -3673,8 +3633,7 @@ impl WgpuRasterizer {
     #[cfg(target_arch = "wasm32")]
     fn dispatch_browser_image_decode(&mut self) -> Result<(), GpuRasterError> {
         if let Some((sequence,request)) = self.moving_decode.as_mut().and_then(|(_,queue)| queue.take_external()) {
-            let result = self.browser_image_result.clone();
-            let wake = self.browser_image_wake.clone();
+            let Some(completion) = self.moving_decode.as_ref().map(|(_, queue)| queue.completion()) else { return Ok(()) };
             let future: std::pin::Pin<Box<dyn std::future::Future<Output=object_image_mips::PreparedImageWork>>> = match request {
                 object_image_mips::MipDecodeRequest::Image(request) => {
                     let callback = self.browser_image_decoder.clone().ok_or_else(|| GpuRasterError::Color("Image preparation worker unavailable".into()))?;
@@ -3717,12 +3676,7 @@ impl WgpuRasterizer {
                     })
                 },
             };
-            wasm_bindgen_futures::spawn_local(async move {
-                let prepared=future.await;
-                result.borrow_mut().push_back((sequence,prepared));
-                let signal = wake.borrow_mut().take();
-                if let Some(waker) = signal { waker.wake(); }
-            });
+            wasm_bindgen_futures::spawn_local(async move { completion.land(sequence, future.await) });
         }
         Ok(())
     }
@@ -3794,8 +3748,6 @@ impl WgpuRasterizer {
             images.allocate(self, plan, encoder);
             if self.moving_decode.as_ref().is_some_and(|(space,_)| *space != self.device.working_space()) {
                 self.moving_decode = None;self.source_results.clear();
-                #[cfg(target_arch = "wasm32")]
-                { self.browser_image_result = Default::default(); self.browser_image_wake = Default::default(); }
             }
             let mut built=[false;6];
             while let Some((source,coordinate,class))=images.next_build(|class|!built[class as usize] || work.remaining()>=scene::PASS_TAPS,
@@ -3880,16 +3832,9 @@ impl CanvasRenderer for WgpuRasterizer {
             self.moving_decode=previous.moving_decode.take();
             self.source_receipt=previous.source_receipt.take();
             self.source_results=std::mem::take(&mut previous.source_results);
-            #[cfg(not(target_arch="wasm32"))]
             if let Some((_,queue))=&self.moving_decode {
                 if self.preparation_wake.is_none() {self.preparation_wake=previous.preparation_wake.clone();}
-                if self.decode_wake.is_none() {self.decode_wake=previous.decode_wake.clone();}
-                if let Some(wake)=&self.decode_wake {queue.set_wake(wake.clone());}
-            }
-            #[cfg(target_arch="wasm32")]
-            {
-                std::mem::swap(&mut self.browser_image_result,&mut previous.browser_image_result);
-                std::mem::swap(&mut self.browser_image_wake,&mut previous.browser_image_wake);
+                if let Some(wake)=&self.preparation_wake {queue.set_wake(wake.clone());}
             }
             previous.publish_memory();self.publish_memory();
         }
