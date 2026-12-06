@@ -173,7 +173,7 @@ pub async fn raster_worker_color(
     metadata: &str,
     buffers: js_sys::Array,
 ) -> Result<JsValue, JsValue> {
-    artwork_transfer::seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     #[derive(Deserialize)]
     struct Request {
         project: String,

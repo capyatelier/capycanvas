@@ -2,6 +2,7 @@
 //! Call from one engine/render owner; platform callbacks enqueue owned batches.
 #[cfg(not(target_arch="wasm32"))]
 pub mod bubbles;
+pub mod browser_memory;
 pub mod clipboard;
 #[cfg(not(target_arch="wasm32"))]
 pub mod export;

@@ -185,7 +185,7 @@ pub async fn raster_worker_source_rasterize(
     metadata: &str,
     buffers: js_sys::Array,
 ) -> Result<JsValue, JsValue> {
-    artwork_transfer::seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     let mut artwork = artwork_transfer::unpack(metadata, buffers).await?;
     let paint=artwork.paint.iter().find_map(|(h,_,p)|p.base.is_some().then_some(h)).ok_or_else(||js("No source"))?;
     let source=artwork.paint.get(paint).unwrap().base.as_ref().unwrap().image.storage();

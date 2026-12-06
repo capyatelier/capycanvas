@@ -533,7 +533,7 @@ impl WebApp {
 #[wasm_bindgen]
 impl WebGpu {
     pub async fn create(canvas: web_sys::HtmlCanvasElement, color: JsValue) -> Result<WebGpu, JsValue> {
-        artwork_transfer::seed_memory_budget();
+        layer_host::browser_memory::seed_process_budget();
         let color = serde_wasm_bindgen::from_value(color).map_err(js)?;
         let width = canvas.width().max(1);
         let height = canvas.height().max(1);

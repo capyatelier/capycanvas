@@ -192,7 +192,7 @@ pub fn raster_worker_nearest_coordinates(metadata:&str)->Result<Vec<u8>,JsValue>
 }
 #[wasm_bindgen]
 pub fn raster_worker_package_normalize(metadata:&str,bytes:js_sys::Uint8Array)->Result<Vec<u8>,JsValue> {
-    artwork_transfer::seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     if metadata.len()>4096 || bytes.length() as usize>layer_core::package::MAX_RANGE_BYTES {return Err(js("Oversized package preparation input"));}
     let (descriptor,crc)=serde_json::from_str(metadata).map_err(js)?;
     layer_core::package::normalize_filtered_tile(descriptor,&bytes.to_vec(),crc).map(|bytes|bytes.to_vec()).map_err(js)

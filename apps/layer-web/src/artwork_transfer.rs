@@ -34,7 +34,7 @@ impl PackedArtwork {
     }
     pub(super) fn into_js(mut self)->JsValue {self.admission=None;self.offer=None;self.value.clone()}
 }
-pub(super) fn limits(dimension:u32)->ProjectLimits {seed_memory_budget();ProjectLimits {dimension,..ProjectLimits::for_import()}}
+pub(super) fn limits(dimension:u32)->ProjectLimits {layer_host::browser_memory::seed_process_budget();ProjectLimits {dimension,..ProjectLimits::for_import()}}
 
 #[derive(Serialize,Deserialize)]
 struct Envelope {transfer:TransferDescriptor,chunks:Vec<usize>,#[serde(default,skip_serializing_if="Option::is_none")]offer:Option<String>}
@@ -66,7 +66,7 @@ pub(super) async fn pack_scene(artwork:Artwork,selection:Option<layer_core::Sele
 }
 async fn pack_capture(capture:ArtworkCapture)->Result<PackedArtwork,JsValue>{pack_with_selection(capture,None).await}
 async fn pack_with_selection(capture:ArtworkCapture,selection:Option<layer_core::Selection>)->Result<PackedArtwork,JsValue>{
-    seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     wait_backing(&capture.artwork).await?;
     crate::store_transport::configure_reads();
     let transfer=PreparedTransfer::capture_referenced(&capture,&selection,&AtomicBool::new(false),&layer_core::MemoryBudget::process()).await.map_err(js)?;
@@ -226,25 +226,7 @@ pub async fn raster_worker_write(metadata:String,buffers:js_sys::Array,write:js_
     serialize(&output.finish())
 }
 
-pub(super) fn seed_memory_budget() {
-    static SEEDED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    SEEDED.get_or_init(|| {
-        let capacity=js_sys::Reflect::get(&js_sys::global(),&js("navigator")).ok()
-            .and_then(|navigator|js_sys::Reflect::get(&navigator,&js("deviceMemory")).ok())
-            .and_then(|value|value.as_f64()).filter(|value|value.is_finite()&&*value>0.)
-            .map(|gib|(gib*(1024_u64.pow(3) as f64)).min(u64::MAX as f64) as u64);
-        let used=wasm_bindgen::memory().dyn_into::<js_sys::WebAssembly::Memory>().ok()
-            .map(|memory|js_sys::Uint8Array::new(&memory.buffer()).length() as u64);
-        let ceiling=isize::MAX as u64;
-        let headroom=ceiling.saturating_sub(used.unwrap_or(0));
-        let default=capacity.map_or(2*1024_u64.pow(3),|bytes|bytes/4).min(headroom);
-        layer_core::MemoryBudget::process().update_ram(layer_core::MemoryFacts {
-            host_default_bytes:Some(default),process_limit_bytes:Some(ceiling),process_used_bytes:used,
-            ..Default::default()
-        },layer_core::MemoryBudget::now_ms());
-    });
-}
 pub(super) fn photo_memory_budget()->layer_color::photo::PhotoMemoryBudget {
-    seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     layer_color::photo::PhotoMemoryBudget::from_limit(layer_core::MemoryBudget::process().import_headroom_bytes())
 }

@@ -78,7 +78,7 @@ struct SourceLease {id:String,key:String}
 pub(super) struct RegisteredBlob {lease:SourceLease,file:web_sys::Blob}
 impl RegisteredBlob {pub fn key(&self)->&str {&self.lease.key} pub fn file(&self)->&web_sys::Blob {&self.file}}
 pub(super) async fn register_blob(file:&web_sys::Blob)->Result<RegisteredBlob,String> {
-    artwork_transfer::seed_memory_budget();
+    layer_host::browser_memory::seed_process_budget();
     let id=layer_core::PortableId::random().to_string();let registered=RegisteredBlob {lease:SourceLease {key:format!("blob:{id}"),id:id.clone()},file:file.clone()};
     let request=js_sys::Object::new();let metadata=js_sys::Object::new();
     js_sys::Reflect::set(&metadata,&js("lease"),&js(&id)).map_err(error)?;
