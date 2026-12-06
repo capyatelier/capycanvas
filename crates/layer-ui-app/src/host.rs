@@ -54,6 +54,11 @@ pub type AppOutputOp = ctk::OutcomeOp<SessionCommand>;
 
 pub type UiEventOutcome = EventOutcome<AppOutputOp>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDrag { Hover, Leave, Drop }
+
+pub type PresentedScene<'a> = (u64, Option<&'a [(ScrollAreaKey, f32)]>);
+
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
     pub scene: SceneTransaction, pub still_backdrops: Vec<StillBackdropRect>,
@@ -130,6 +135,7 @@ pub(crate) struct HostState {
     pub(crate) last_canvas_bar_measure: Option<layer_ui::CanvasBarMeasure>,
     canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
     notice_deadline: Option<(u64, u64)>,
+    pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
 }
 
@@ -138,6 +144,14 @@ impl DerefMut for HostState { fn deref_mut(&mut self) -> &mut CapyShell { &mut s
 impl AsMut<CapyShell> for HostState { fn as_mut(&mut self) -> &mut CapyShell { &mut self.shell } }
 
 impl HostState {
+    pub(crate) fn file_drop_row(&self, snapshot: &UiSnapshot) -> Option<layer_ui::LayerDropHint> {
+        let hint = self.file_drop.current().filter(|hint| hint.accepted)?;
+        let layer_ui::FileDropTarget::Layer { id, fraction } = hint.target else { return None };
+        let layers = &snapshot.document.layers;
+        let row = layers.iter().find(|layer| layer.id == id)?;
+        let bottom_paper = row.paper.is_some() && layers.last().is_some_and(|last| last.id == id);
+        Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, bottom_paper, fraction), effect_owner: None })
+    }
     pub(crate) fn has_layout_motion(&self) -> bool {
         self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
     }
@@ -167,6 +181,7 @@ impl HostState {
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
             last_canvas_bar_measure: None, canvas_bar_reveal: None, notice_deadline: None,
+            file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
         }
     }
@@ -568,6 +583,28 @@ impl WorkspaceHost {
     }
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.shell.close_tooltip() }
+    pub fn file_drag(&mut self, drag: FileDrag, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>,
+    ) -> (UiEventOutcome, Option<layer_ui::FileDropTarget>) {
+        let hint = (drag != FileDrag::Leave).then(|| self.file_drop_hint(pos, names, scene)).flatten();
+        let dropped = hint.as_ref().filter(|_| drag == FileDrag::Drop).map(|hint| hint.target);
+        let row = |hint: Option<&layer_ui::FileDropHint>| hint.is_some_and(|hint| matches!(hint.target, layer_ui::FileDropTarget::Layer { .. }));
+        let was_row = row(self.state.file_drop.current());
+        let needs_rebuild = self.state.file_drop.hover(hint.filter(|_| drag == FileDrag::Hover));
+        if needs_rebuild && (was_row || row(self.state.file_drop.current())) { self.repaint_panel = Some(Panel::Layers); }
+        (UiEventOutcome { needs_rebuild, consumed: dropped.is_some(), ..Default::default() }, dropped)
+    }
+    fn file_drop_hint(&mut self, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>) -> Option<layer_ui::FileDropHint> {
+        let snap = self.state.snapshot.clone()?;
+        let target = match scene {
+            None => layer_ui::FileDropTarget::Canvas,
+            Some((seq, captured)) => {
+                let layout = self.input_layout_at(seq, captured)?;
+                ctk::drop_target_at(&layout.hits, &self.scroll_offsets, pos, |hit| layout.parts.file_drop_target(&layout.hits, &self.scroll_offsets, hit, pos))?
+            }
+        };
+        let available = |id| snap.commands.iter().any(|command| command.id == id && command.enabled);
+        Some(target.hint(names, available, &snap.settings.localization))
+    }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
         let focused = self.components.focused_node();
         let (changed, lost) = {

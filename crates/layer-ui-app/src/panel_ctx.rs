@@ -107,6 +107,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, viewport: f.viewport, scrollbar: f.scrollbars,
+            file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(),
         };
         let card = pctx.bubble_card().map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
             card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));
@@ -176,6 +177,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
     pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbar: Option<ctk::widget::ScrollbarPresentation>,
+    pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;

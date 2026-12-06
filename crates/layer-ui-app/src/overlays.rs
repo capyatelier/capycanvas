@@ -26,7 +26,7 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
             || s.workspace_manager.as_ref().is_some_and(|view| view.status.is_some())
-    })
+    }) || ctx.state().file_drop.current().is_some_and(|hint| hint.label.is_some())
 }
 fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
     match state.popups.open_menu_key()? {
@@ -56,7 +56,9 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
-    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(), placement: base_notice,
+    let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
+    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(),
+        file_drop: file_drop.as_deref(), placement: base_notice,
         bar, presentation, has_more, open_menu };
     let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));

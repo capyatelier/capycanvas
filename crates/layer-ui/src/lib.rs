@@ -68,7 +68,7 @@ pub use package_view::{PackageView, PackagePresentation, PackageViewSummary, Pac
 mod import_policy;
 mod asset_store;
 pub use asset_store::{AssetWriter,AssetStore,AssetResolver,AssetBinding,AssetResolveFn};
-pub use import_policy::{AssetWriteFuture,AssetWriteFn,FileDropRefusal, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder};
+pub use import_policy::{AssetWriteFuture,AssetWriteFn,FileDropHint, FileDropRefusal, FileDropTarget, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder};
 
 pub mod recovery;
 pub use session::layer_gestures::LayerGesture;
@@ -183,7 +183,7 @@ pub use glass::{BlurStyle, GlassColor, GlassPalette, Transparency};
 mod workspace;
 mod workspace_manager_ui;
 mod workspace_manager_view;
-pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, layer_footer_overflow};
+pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
 pub use workspace_manager_view::{FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
     ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};

@@ -5,6 +5,7 @@ pub mod anim;
 pub mod component;
 pub mod coords;
 pub mod dispatch;
+pub mod drop;
 pub mod epoch;
 pub mod focus;
 pub mod glass;
@@ -50,6 +51,7 @@ pub use epoch::{
 pub use focus::{
     EscapeAction, FocusEntry, FocusManager, FocusModality, FocusScopeId, FocusScopeKind, ModalFocus,
 };
+pub use drop::{DropHover, drop_target_at};
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,

@@ -139,7 +139,7 @@ pub enum OwnerMsg {
     OpenedPath(Box<crate::owner::OpenedPath>),
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
     OpenFiles(Vec<ctk_runtime::services::FileHandle>),
-    FileDrop { files: Vec<ctk_runtime::services::FileHandle>, position_logical: Option<[f32; 2]> },
+    FileDrop { files: Vec<ctk_runtime::services::FileHandle>, target: layer_ui::FileDropTarget, position_logical: [f32; 2] },
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,

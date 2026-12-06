@@ -8,7 +8,8 @@ use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::pacing::PresentationClock;
 use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
-use ctk_runtime::services::{DropInput, DropPhase};
+use ctk_runtime::services::{DataKinds, DropInput, DropPhase};
+use layer_ui_app::FileDrag;
 use ctk_runtime::state::{
     ActionSink, PopupSlot, SharedState, TextureKey, TexturePoolSpec, UiMsg,
 };
@@ -964,15 +965,24 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.dismiss_transient(Some(generation));
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Drop { input: DropInput { phase: DropPhase::Drop, position_logical, payload: Some(payload), .. }, presentation, .. }
-                if !payload.files.is_empty() => InputOutcome {
-                    ops: vec![OutcomeOp::Action(CapyAction(OwnerMsg::FileDrop {
-                        files: payload.files, position_logical: presentation.is_none().then_some(position_logical),
-                    }))],
-                    consumed: true,
-                    ..InputOutcome::default()
-                },
-            AppInput::Drop { .. } => InputOutcome::default(),
+            AppInput::Drop { input: DropInput { phase, position_logical, kinds, payload, .. }, presentation, now_ns } => {
+                let drag = match phase {
+                    _ if !kinds.contains(DataKinds::FILES) => FileDrag::Leave,
+                    DropPhase::Enter | DropPhase::Move => FileDrag::Hover,
+                    DropPhase::Leave => FileDrag::Leave,
+                    DropPhase::Drop => FileDrag::Drop,
+                };
+                let files = payload.map(|payload| payload.files);
+                let names = files.as_ref().map(|files| files.iter().map(|file| file.name()).collect::<Vec<_>>());
+                let (scene_seq, captured) = input_geometry(presentation.as_deref());
+                let (out, target) = self.host.file_drag(drag, position_logical, names.as_deref(), presentation.is_some().then_some((scene_seq, captured)));
+                let mut outcome = self.convert_outcome(out, now_ns);
+                if let (Some(target), Some(files)) = (target, files.filter(|files| !files.is_empty())) {
+                    outcome.ops.push(OutcomeOp::Action(CapyAction(OwnerMsg::FileDrop { files, target, position_logical })));
+                    outcome.consumed = true;
+                }
+                outcome
+            }
             AppInput::ContentFocus { now_ns } => {
                 let out = self.host.focus_canvas(now_ns);
                 self.convert_outcome(out, now_ns)

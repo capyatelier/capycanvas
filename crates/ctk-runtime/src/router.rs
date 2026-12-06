@@ -1089,7 +1089,7 @@ impl InputRouter {
                 });
             }
             RouterInput::Drop(input) => {
-                let presentation = (input.phase == DropPhase::Drop && input.surface.is_none())
+                let presentation = (input.phase != DropPhase::Leave && input.surface.is_none())
                     .then(|| self.hit_ui_scene(input.position_logical)).flatten();
                 self.ui_tx.send(ShellUiMsg::Drop { input, presentation });
             }

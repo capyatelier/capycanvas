@@ -37,6 +37,39 @@ impl FileDropRefusal {
         })
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileDropTarget {
+    Canvas,
+    Layer { id: u64, fraction: f32 },
+    Tabs,
+}
+impl FileDropTarget {
+    pub fn intent<S: AsRef<str>>(self, names: Option<&[S]>) -> Result<ImportIntent, FileDropRefusal> {
+        let drawings = |names: &[S]| names.iter().map(|name| ImportIntent::is_drawing_path(std::path::Path::new(name.as_ref()))).collect::<Vec<_>>();
+        match (self, names) {
+            (Self::Tabs, Some([])) => Err(FileDropRefusal::Empty),
+            (Self::Tabs, _) => Ok(ImportIntent::Open),
+            (_, None) => Ok(ImportIntent::Place),
+            (target, Some(names)) => ImportIntent::for_drop(drawings(names), matches!(target, Self::Layer { .. })),
+        }
+    }
+    pub fn hint<S: AsRef<str>>(self, names: Option<&[S]>, available: impl Fn(crate::CommandId) -> bool, localization: &crate::Localizer) -> FileDropHint {
+        let intent = self.intent(names);
+        let accepted = intent.is_ok_and(|intent| available(intent.command()));
+        let label = match intent {
+            Ok(intent) if accepted && self == Self::Canvas => Some(intent.drop_label(localization)),
+            Err(refusal) if self == Self::Canvas => Some(refusal.message(localization)),
+            _ => None,
+        };
+        FileDropHint { target: self, accepted, label }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileDropHint {
+    pub target: FileDropTarget,
+    pub accepted: bool,
+    pub label: Option<Arc<str>>,
+}
 impl ImportIntent {
     pub fn drop_label(self, localization: &crate::Localizer) -> Arc<str> {
         localization.text(match self {
@@ -726,6 +759,23 @@ mod tests {
     use layer_core::DocumentNames;
 
     use crate::session::test_support::{package_bytes, package_roundtrip};
+    #[test]
+    fn drop_targets_label_the_canvas_and_open_everything_on_the_tabs() {
+        let localization = crate::Localizer::shared(crate::UiLanguage::English);
+        let enabled = |_| true;
+        let canvas = FileDropTarget::Canvas;
+        let hint = canvas.hint(Some(&["a.capy", "b.png"]), enabled, &localization);
+        assert!(!hint.accepted);
+        assert_eq!(hint.label, Some(FileDropRefusal::DrawingBatch.message(&localization)));
+        assert_eq!(canvas.hint(None::<&[&str]>, enabled, &localization).label.as_deref(), Some("Add images as layers"));
+        assert_eq!(canvas.hint(Some(&["a.png"]), |command| command != crate::CommandId::ImportImage, &localization).label, None);
+        let layer = FileDropTarget::Layer { id: 7, fraction: 0.5 };
+        assert_eq!(layer.hint(Some(&["a.capy"]), enabled, &localization), FileDropHint { target: layer, accepted: false, label: None });
+        assert!(layer.hint(Some(&["a.png"]), enabled, &localization).accepted);
+        assert_eq!(FileDropTarget::Tabs.intent(Some(&["a.capy", "b.png"])), Ok(ImportIntent::Open));
+        assert_eq!(FileDropTarget::Tabs.intent(Some(&[] as &[&str])), Err(FileDropRefusal::Empty));
+    }
+
     #[test]
     fn dropped_files_open_one_drawing_or_place_only_images() {
         use std::path::Path;

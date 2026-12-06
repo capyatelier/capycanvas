@@ -10,6 +10,7 @@ pub(crate) enum DataRequest {
     Read { accept: DataKinds, done: Completion<Option<DataPayload>> },
     Write { payload: DataPayload, done: Completion<()> },
     Dropped { offer: WlDataOffer, input: DropInput },
+    Hovered { offer: WlDataOffer, payload: DataPayload },
 }
 
 pub(crate) struct WaylandServices {
@@ -31,6 +32,7 @@ impl WaylandServices {
     pub(crate) fn selection_changed(&self, kinds: DataKinds) { *self.selection.lock().unwrap() = kinds; }
 
     pub(crate) fn dropped(&self, offer: WlDataOffer, input: DropInput) { self.request(DataRequest::Dropped { offer, input }); }
+    pub(crate) fn hovered(&self, offer: WlDataOffer, payload: DataPayload) { self.request(DataRequest::Hovered { offer, payload }); }
 
     fn request(&self, request: DataRequest) {
         if let Err(std::sync::mpsc::SendError(request)) = self.data.send(request) {
@@ -38,7 +40,7 @@ impl WaylandServices {
             match request {
                 DataRequest::Read { done, .. } => complete_on_worker(done, move || Err(closed)),
                 DataRequest::Write { done, .. } => complete_on_worker(done, move || Err(closed)),
-                DataRequest::Dropped { .. } => {}
+                DataRequest::Dropped { .. } | DataRequest::Hovered { .. } => {}
             }
         }
     }

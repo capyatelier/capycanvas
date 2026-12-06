@@ -95,6 +95,7 @@ pub struct CanvasOverlayView<'a> {
     pub notice: Option<&'a layer_ui::Notice>,
     pub error: Option<&'a str>,
     pub workspace: Option<&'a layer_ui::ManagerStatus>,
+    pub file_drop: Option<&'a str>,
     pub placement: NoticePlacement,
     pub bar: Option<&'a CanvasBarView>,
     pub presentation: Option<layer_ui::CanvasBarPresentation>,
@@ -174,6 +175,15 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         });
         out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(WORKSPACE_STATUS_NODE_BASE + 2), owner,
             || ctk::a11y::label_node("workspace-status", &status.text, rect));
+        bounds = bounds.union(rect);
+        stacked = Some(rect);
+    }
+
+    if let Some(hint) = view.file_drop {
+        let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
+        let rect = paint_status_banner(out, theme, StatusBanner { message: hint, actions: &[], error: false }, placement, glass, |_, _, _| Interaction::default());
+        out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(ctk::hash_key("file-drop-hint")), owner,
+            || ctk::a11y::label_node("file-drop-hint", hint, rect));
         bounds = bounds.union(rect);
     }
 

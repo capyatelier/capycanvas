@@ -85,12 +85,15 @@ struct Drag {
     kinds: DataKinds,
     position: [f32; 2],
     accepted: bool,
+    files: Option<DataPayload>,
 }
 
 impl Drag {
     fn input(&self, phase: DropPhase, payload: Option<DataPayload>) -> DropInput {
         DropInput { phase, surface: None, position_logical: self.position, kinds: self.kinds, payload, time_ns: monotonic_ns() }
     }
+
+    fn hover(&self, phase: DropPhase) -> DropInput { self.input(phase, self.files.clone()) }
 }
 
 pub(super) struct DataDevice {
@@ -108,7 +111,8 @@ impl DataDevice {
         Self { manager, device, selection: None, source: None, drag: None, app: None }
     }
 
-    fn enter(&mut self, serial: u32, main: bool, position: [f32; 2], offer: WlDataOffer) -> Option<DropInput> {
+    fn enter(&mut self, serial: u32, main: bool, position: [f32; 2], offer: WlDataOffer, services: Arc<crate::services::WaylandServices>, conn: &Connection,
+    ) -> Option<DropInput> {
         if let Some(previous) = self.drag.take() { previous.offer.destroy(); }
         let types = types(&offer);
         let accepted = offered(&types, drop_kinds(), None).into_iter().next().filter(|_| main).map(|(_, media_type)| media_type);
@@ -118,7 +122,14 @@ impl DataDevice {
             return None;
         }
         if accepted.is_some() && offer.version() >= 3 { offer.set_actions(DndAction::Copy, DndAction::Copy); }
-        let drag = Drag { offer, kinds: offered_kinds(&types, None).intersection(drop_kinds()), position, accepted: accepted.is_some() };
+        let drag = Drag { offer, kinds: offered_kinds(&types, None).intersection(drop_kinds()), position, accepted: accepted.is_some(), files: None };
+        if let Some(pipes) = drag.kinds.contains(DataKinds::FILES).then(|| self.receive(&drag.offer, DataKinds::FILES).ok()).flatten() {
+            let _ = conn.flush();
+            let offer = drag.offer.clone();
+            let _ = std::thread::Builder::new().name("ctk-drag-files".into()).spawn(move || {
+                if let Ok(Some(payload)) = read_payload(pipes, None) { services.hovered(offer, payload); }
+            });
+        }
         let input = drag.input(DropPhase::Enter, None);
         self.drag = Some(drag);
         Some(input)
@@ -160,6 +171,13 @@ impl DataDevice {
 impl ShellState {
     pub(super) fn serve_data(&mut self, request: DataRequest, conn: &Connection) {
         match request {
+            DataRequest::Hovered { offer, payload } => {
+                let hovered = self.data.as_mut().and_then(|data| data.drag.as_mut()).filter(|drag| drag.offer == offer).map(|drag| {
+                    drag.files = Some(payload);
+                    drag.hover(DropPhase::Move)
+                });
+                if let Some(input) = hovered { self.route_input(RouterInput::Drop(input), conn); }
+            }
             DataRequest::Dropped { offer, input } => {
                 if offer.version() >= 3 && offer.data::<OfferState>().is_some_and(|state| state.action.load(Ordering::Acquire) != 0) {
                     offer.finish();
@@ -208,10 +226,10 @@ impl Dispatch<WlDataDevice, ()> for ShellState {
                 None
             }
             wl_data_device::Event::Enter { serial, surface, x, y, id: Some(offer) } =>
-                data.enter(serial, surface == main_surface, [x as f32, y as f32], offer),
+                data.enter(serial, surface == main_surface, [x as f32, y as f32], offer, services, conn),
             wl_data_device::Event::Motion { x, y, .. } => data.drag.as_mut().map(|drag| {
                 drag.position = [x as f32, y as f32];
-                drag.input(DropPhase::Move, None)
+                drag.hover(DropPhase::Move)
             }),
             wl_data_device::Event::Leave => data.drag.take().map(|drag| {
                 drag.offer.destroy();

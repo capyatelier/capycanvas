@@ -18,12 +18,13 @@ fn drop_kinds() -> DataKinds { DataKinds::FILES | DataKinds::PNG | DataKinds::TE
 pub(super) struct DropTarget {
     hwnd: HWND,
     kinds: Cell<DataKinds>,
+    files: RefCell<Option<DataPayload>>,
     point: Cell<POINT>,
 }
 
 impl DropTarget {
     pub(super) fn new(hwnd: HWND) -> Self {
-        Self { hwnd, kinds: Cell::new(DataKinds::empty()), point: Cell::new(POINT::default()) }
+        Self { hwnd, kinds: Cell::new(DataKinds::empty()), files: RefCell::new(None), point: Cell::new(POINT::default()) }
     }
 
     fn route(&self, phase: DropPhase, payload: Option<DataPayload>, effect: *mut DROPEFFECT) {
@@ -45,19 +46,22 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, data: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, point: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         self.track(point);
         self.kinds.set(data.as_ref().map_or(DataKinds::empty(), |data| crate::clipboard::kinds(data, None).intersection(drop_kinds())));
-        self.route(DropPhase::Enter, None, effect);
+        *self.files.borrow_mut() = data.as_ref().filter(|_| self.kinds.get().contains(DataKinds::FILES))
+            .and_then(|data| crate::clipboard::payload(data, DataKinds::FILES, None));
+        self.route(DropPhase::Enter, self.files.borrow().clone(), effect);
         Ok(())
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, point: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         self.track(point);
-        self.route(DropPhase::Move, None, effect);
+        self.route(DropPhase::Move, self.files.borrow().clone(), effect);
         Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {
         self.route(DropPhase::Leave, None, std::ptr::null_mut());
         self.kinds.set(DataKinds::empty());
+        self.files.borrow_mut().take();
         Ok(())
     }
 
@@ -66,6 +70,7 @@ impl IDropTarget_Impl for DropTarget_Impl {
         let payload = data.as_ref().and_then(|data| crate::clipboard::payload(data, drop_kinds(), None));
         self.route(DropPhase::Drop, payload, effect);
         self.kinds.set(DataKinds::empty());
+        self.files.borrow_mut().take();
         Ok(())
     }
 }

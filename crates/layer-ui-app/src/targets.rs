@@ -143,6 +143,17 @@ impl ScenePartTables {
             _ => return None,
         })
     }
+    pub(crate) fn file_drop_target(&self, hits: &SceneHits, scrolls: &[ScrollHitOffset], hit: &ctk::RoutedHit<LocalHit, ComponentKey>, pos: [f32; 2],
+    ) -> Option<layer_ui::FileDropTarget> {
+        use layer_ui::FileDropTarget as T;
+        if hit.owner == ComponentKey::Canvas { return Some(T::Canvas); }
+        match self.resolve(hit.target)? {
+            Part::Panel(Panel::Layers, _) => hit_test_layer_row_scrolled(hits, self, hit.target.mount, pos, scrolls)
+                .map(|(id, geometry)| T::Layer { id, fraction: ((pos[1] - geometry.row.y) / geometry.row.height.max(1.)).clamp(0., 1.) }),
+            Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabClose { .. } | HeaderPart::DrawingTabCompact { .. }) => Some(T::Tabs),
+            _ => None,
+        }
+    }
     pub(crate) fn contains(&self, hit: LocalHit) -> bool { self.resolve(hit).is_some() }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? { Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key), _ => None }

@@ -423,6 +423,10 @@ pub use layer_core::OccurrenceDropPosition as LayerDropPosition;
 pub enum LayerDropSurface { #[default] Row, Thumbnail }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerDropHint { pub target: u64, pub position: LayerDropPosition, pub effect_owner: Option<u64> }
+pub fn image_drop_position(group: bool, bottom_paper: bool, fraction: f32) -> LayerDropPosition {
+    if group && (0.25..0.75).contains(&fraction) { LayerDropPosition::Into }
+    else if fraction < 0.5 || bottom_paper { LayerDropPosition::Above } else { LayerDropPosition::Below }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerDropBand { Top, UpperMiddle, LowerMiddle, Bottom }
 impl LayerDropBand {
@@ -706,8 +710,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         { return None; }
         let handle = occurrence_handle(target).ok()?;
         let row = self.engine.document().scene().occurrence(handle)?;
-        let position = if row.kind() == LayerKind::Group && (0.25..0.75).contains(&fraction) { LayerDropPosition::Into }
-            else if fraction < 0.5 || self.engine.document().bottom_paper() == Some(handle) { LayerDropPosition::Above } else { LayerDropPosition::Below };
+        let position = image_drop_position(row.kind() == LayerKind::Group, self.engine.document().bottom_paper() == Some(handle), fraction);
         self.image_layer_destination(Some(ImageLayerDestination { target: handle, position })).ok()?;
         Some(position)
     }

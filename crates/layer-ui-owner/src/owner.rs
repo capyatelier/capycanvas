@@ -1927,7 +1927,7 @@ impl OwnerRuntime {
         } else if let Some(files) = self.queued_opens.pop_front() {
             match self.session.request_file_drop(layer_ui::ImportIntent::Open) {
                 Ok((request, change)) => {
-                    self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, files, None);
+                    self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, None, None));
                     self.action_seq += 1;
                     self.publish_snapshot(change, SnapshotSource::Action);
                 }
@@ -1986,15 +1986,28 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn drop_files(&mut self, files: Vec<ctk_runtime::services::FileHandle>, center: Option<layer_core::Point>) -> Result<UiChange, String> {
+    fn drop_files(&mut self, files: Vec<ctk_runtime::services::FileHandle>, target: layer_ui::FileDropTarget, center: layer_core::Point,
+    ) -> Result<Option<UiChange>, String> {
         if self.close_state != WindowCloseState::Open || self.window_close_queued {
             return Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.localization).to_string());
         }
-        let drawings = files.iter().map(|file| layer_ui::ImportIntent::is_drawing_path(std::path::Path::new(file.name())));
-        let intent = layer_ui::ImportIntent::for_drop(drawings, false).map_err(|refusal| refusal.message(&self.localization).to_string())?;
+        let (center, destination) = match target {
+            layer_ui::FileDropTarget::Tabs => {
+                self.queued_opens.push_back(files);
+                self.drain_queued_requests();
+                return Ok(None);
+            }
+            layer_ui::FileDropTarget::Canvas => (Some(center), None),
+            layer_ui::FileDropTarget::Layer { id, fraction } => match self.session.image_layer_drop_hint(id, fraction) {
+                Some(position) => (None, Some(layer_ui::ImageLayerDestination { target: layer_ui::occurrence_handle(id)?, position })),
+                None => return Ok(None),
+            },
+        };
+        let names: Vec<_> = files.iter().map(|file| file.name()).collect();
+        let intent = target.intent(Some(&names)).map_err(|refusal| refusal.message(&self.localization).to_string())?;
         let (request, change) = self.session.request_file_drop(intent)?;
-        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, files, center);
-        Ok(change)
+        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, center, destination));
+        Ok(Some(change))
     }
 
     fn open_workspace_close_recovery(&mut self) {
@@ -3259,14 +3272,14 @@ impl OwnerLoopState {
                 self.rt.drain_queued_requests();
                 *immediate_expedite = true;
             }
-            OwnerMsg::FileDrop { files, position_logical } => {
+            OwnerMsg::FileDrop { files, target, position_logical: [x, y] } => {
                 let scale = self.rt.scale.factor();
-                let center = position_logical.map(|[x, y]| layer_core::Point { x: x * scale, y: y * scale });
-                match self.rt.drop_files(files, center) {
-                    Ok(change) => {
+                match self.rt.drop_files(files, target, layer_core::Point { x: x * scale, y: y * scale }) {
+                    Ok(Some(change)) => {
                         self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                     }
+                    Ok(None) => {}
                     Err(error) => self.rt.surface_host_error(error),
                 }
                 *immediate_expedite = true;

@@ -488,7 +488,7 @@ impl PanelModule for LayersPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let state = LayersPaintState {
             thumbnails: &ctx.shared.layer_thumbnails, swipe: &self.swipe,
-            dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot),
+            dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot).or(ctx.file_drop),
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)

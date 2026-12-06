@@ -1530,6 +1530,73 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
 }
 
 #[test]
+fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs() {
+    use ctk_runtime::services::{DataKinds, DataPayload, DropInput, DropPhase};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("file-drag");
+    let photo = directory.join("Dragged photo.png");
+    std::fs::write(&photo, include_bytes!("../../layer-render-wgpu/src/fixtures/fill-pencil-references.png")).unwrap();
+    let drawing = directory.join("Dragged drawing.capy");
+    std::fs::write(&drawing, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().as_ref().unwrap().clone();
+    let canvas = rect_center(headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32));
+    let drag = |phase, at: [f32; 2], files: &[&std::path::Path]| {
+        headless.inject(HeadlessEvent::Drop(DropInput {
+            phase, surface: None, position_logical: at, kinds: DataKinds::FILES,
+            payload: Some(DataPayload { files: files.iter().map(FileHandle::local).collect(), ..DataPayload::default() }),
+            time_ns: headless.clock().now_ns(),
+        }));
+        headless.advance_frame();
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+    };
+    let painted = |text: &str| app.query_inventory().unwrap().text_runs.iter().any(|run| run.text == text);
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let refusal = layer_ui::FileDropRefusal::DrawingBatch.message(&localization);
+    let place = layer_ui::ImportIntent::Place.drop_label(&localization);
+
+    drag(DropPhase::Enter, canvas, &[&drawing, &photo]);
+    assert!(painted(&refusal), "the canvas explains why a drawing and a photo cannot drop together");
+    drag(DropPhase::Move, canvas, &[&photo]);
+    assert!(painted(&place) && !painted(&refusal));
+    drag(DropPhase::Leave, canvas, &[]);
+    assert!(!painted(&place), "leaving the window clears the hint");
+
+    let before = snapshot().document.layers.clone();
+    let row = before.iter().position(|layer| layer.paper.is_none()).expect("an art layer");
+    let [x, y, _, h] = app.target_rect(TargetQuery::LayerRow(before[row].id)).expect("the layer row is visible");
+    let upper = [x + 40., y + h * 0.2];
+    drag(DropPhase::Enter, upper, &[&photo]);
+    assert!(!painted(&place), "a layer row shows its own position hint, not the canvas label");
+    drag(DropPhase::Drop, upper, &[&photo]);
+    assert!(wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        let s = snapshot();
+        s.document.layers.len() == before.len() + 1 && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
+    }), "the photo dropped on a row lands as a layer");
+    let after = snapshot().document.layers.clone();
+    assert_eq!(after[row + 1].id, before[row].id, "the upper part of a row places the photo directly above it");
+
+    let settled = |tabs: usize| wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        let s = snapshot();
+        s.document.tabs.len() == tabs && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
+    });
+    app.open_files(vec![drawing.clone()]);
+    assert!(settled(2));
+    headless.wait_idle(Duration::from_secs(10)).unwrap();
+    let header = app.query_inventory().unwrap().header.rect;
+    let tab = app.query_inventory().unwrap().text_runs.into_iter().find(|run| run.text == "Dragged drawing.capy" && run.rect[1] < header[1] + header[3])
+        .expect("the drawing tab is painted in the header");
+    drag(DropPhase::Drop, [tab.rect[0] + tab.rect[2] * 0.5, tab.rect[1] + tab.rect[3] * 0.5], &[&drawing, &photo]);
+    assert!(settled(4), "files dropped on the tabs open as drawings, even a drawing with a photo");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn launched_files_open_as_tabs_in_order_after_the_current_request() {
     let directory = unique_workspaces_dir("launched-files");
     let drawing = include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy");

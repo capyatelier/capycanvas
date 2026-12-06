@@ -7,7 +7,7 @@ use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
 use layer_ui::{ChooserFolder, ColorEditorDialogAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
-    DocumentRequest, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
+    DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
     ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
     UiAction, UiChange, UiSession, snapshot::RequestProgress};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
@@ -31,7 +31,7 @@ enum ResultKind {
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
     Clip(clipboard::ClipResult),
-    Dropped(Vec<FileHandle>, Option<layer_core::Point>),
+    Dropped(Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>),
     ExportSource(Result<(DocumentExport, ExportPresets), String>),
     PackageSaved(Result<(), String>),
     SourcePrepared(Result<SourcePrepared, String>),
@@ -44,6 +44,7 @@ enum ResultKind {
 }
 
 type Pixels = ([u32; 2], Vec<u8>);
+pub(super) type Dropped = (Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>);
 
 struct ExportOrder {
     source: DocumentExport,
@@ -167,7 +168,7 @@ fn keymap_chooser(session: &Session, name: Option<&str>) -> Chooser {
         None => (copy.import_menu, FileChooserMode::Open { multiple: false }),
     };
     Chooser { folder: None, request: FileChooserRequest { mode, accept_label: title.clone(), title,
-        filters: vec![FileFilter { name: copy.keymap, extensions: vec!["capykeys".into()] }], folder: None } }
+        filters: vec![FileFilter { name: copy.keymap, extensions: vec!["capykeys"] }], folder: None } }
 }
 
 fn keymap_file(file: &FileHandle, export: Option<String>, localization: &Localizer) -> Result<Option<String>, String> {
@@ -320,7 +321,7 @@ pub(super) struct HostRequests {
     preview: Option<PreviewJob>,
     before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
-    drops: HashMap<RequestId, (Vec<FileHandle>, Option<layer_core::Point>)>,
+    drops: HashMap<RequestId, Dropped>,
     opening: usize,
 }
 
@@ -331,8 +332,8 @@ impl HostRequests {
             next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
-    pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, files: Vec<FileHandle>, center: Option<layer_core::Point>) {
-        self.drops.insert(RequestId { tab, drawing, request }, (files, center));
+    pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, dropped: Dropped) {
+        self.drops.insert(RequestId { tab, drawing, request }, dropped);
     }
 
     pub(super) fn progress(&self, tab: u64) -> Option<Arc<RequestProgress>> {
@@ -747,7 +748,7 @@ impl HostRequests {
                     }
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
-                    Some((files, center)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center) })),
+                    Some((files, center, destination)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center, destination) })),
                     None => self.choose(id, document_chooser(request, session)),
                 },
                 HostRequestKind::Document { request: DocumentRequest::New } => {
@@ -962,7 +963,7 @@ impl HostRequests {
                 }
                 Err(error) => session.complete_document_request(id.request, Err(error)),
             },
-            ResultKind::Dropped(files, center) if placing && !cancelled => match session.image_placement_context(center, None) {
+            ResultKind::Dropped(files, center, destination) if placing && !cancelled => match session.image_placement_context(center, destination) {
                 Ok(context) => {
                     self.running.insert(id, job);
                     self.import_images(id, files.into_iter().map(clipboard::ImageSource::File).collect(), session, context);
@@ -970,7 +971,7 @@ impl HostRequests {
                 }
                 Err(error) => session.complete_document_request(id.request, Err(error)),
             },
-            ResultKind::Picked(Ok(FileChoice::Selected(files))) | ResultKind::Dropped(files, _) if !cancelled => {
+            ResultKind::Picked(Ok(FileChoice::Selected(files))) | ResultKind::Dropped(files, ..) if !cancelled => {
                 let mut rest = files.into_iter();
                 match rest.next() {
                     Some(file) => {
