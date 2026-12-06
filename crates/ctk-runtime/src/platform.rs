@@ -4,6 +4,7 @@ use accesskit::{ActionRequest, TreeUpdate};
 
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
+pub use ctk::style::text_measure::SharedFonts;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
     CondvarWaker, ExitNotice, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
@@ -198,6 +199,9 @@ pub type SpawnedShell<E> = (
 pub trait RuntimePlatform<E: Send + 'static>: Send + 'static {
     fn thread_cpu_ms(&self) -> f64 {
         0.0
+    }
+    fn shared_fonts(&self) -> SharedFonts {
+        SharedFonts::System
     }
     fn loop_host(&self) -> Arc<dyn LoopHost>;
     fn accessibility_factory(&self) -> AccessibilityFactory;

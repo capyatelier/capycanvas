@@ -4,6 +4,7 @@ use ctk::{
     Component, CompositorMotionState, Components, DefaultClass, DefaultTheme, OwnedHits, PodDamageTracker,
     PointerEvent, SceneAssembly, SurfaceTone, TooltipCatalog, UpdateOp, WindowOutcome, WindowShell, dispatch_pointer_event,
 };
+use ctk::style::text_measure::BundledFontFamily;
 use ctk_scene::TransformTree;
 use std::hash::Hash;
 
@@ -15,6 +16,7 @@ pub struct ComponentApp<C: Component> {
     hits: OwnedHits<C::Target, C::Key>,
     damage: PodDamageTracker,
     update: ComponentUpdate<C>,
+    ui_font: Option<&'static BundledFontFamily>,
 }
 
 impl<C> ComponentApp<C>
@@ -35,7 +37,13 @@ where
             hits: OwnedHits::new(),
             damage: PodDamageTracker::default(),
             update,
+            ui_font: None,
         }
+    }
+
+    pub fn with_ui_font(mut self, face: &'static BundledFontFamily) -> Self {
+        self.ui_font = Some(face);
+        self
     }
 
     fn apply(&mut self, outcome: WindowOutcome<C::Msg>) -> InputOutcome {
@@ -67,6 +75,10 @@ where
 
     fn initial_accessibility_tree(&self) -> TreeUpdate {
         window_tree()
+    }
+
+    fn ui_font(&self) -> Option<&'static BundledFontFamily> {
+        self.ui_font
     }
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome {

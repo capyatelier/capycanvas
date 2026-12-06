@@ -1,6 +1,6 @@
 #![cfg(target_arch = "wasm32")]
 
-use ctk::style::text_measure::{BundledFontFamily, shared_resident_fonts};
+use ctk::style::text_measure::BundledFontFamily;
 use ctk::{BuildInputs, Button, Component, ComponentInput, DefaultButtonClass, DefaultTheme, PaintCtx, PointerPhase, RoutedHit, Update};
 use ctk_runtime::component_app::ComponentApp;
 use ctk_scene::{Rect, TextAlign};
@@ -64,9 +64,8 @@ impl Component for Hello {
 
 #[wasm_bindgen(start)]
 async fn start() -> Result<(), JsValue> {
-    SANS.install_as_sans(shared_resident_fonts());
     let gpu = ctk_web::WebGpu::request(|_| wgpu::DeviceDescriptor::default()).await?;
-    let app = ComponentApp::new([Hello::default()], Box::new(|_, ()| {}));
+    let app = ComponentApp::new([Hello::default()], Box::new(|_, ()| {})).with_ui_font(&SANS);
     ctk_web::launch("app", "Hello ctk", app, gpu)?;
     web_sys::window().map(|window| js_sys::Reflect::set(&window, &"ctkReady".into(), &true.into()));
     Ok(())

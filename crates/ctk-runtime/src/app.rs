@@ -43,6 +43,10 @@ impl<App: CtkApp> CtkAppHost<App> {
         thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
         platform: Box<dyn RuntimePlatform<E>>,
     ) -> Result<(Self, E), String> {
+        let fonts = ctk::style::text_measure::init_shared_fonts(platform.shared_fonts());
+        if let Some(face) = app.ui_font() {
+            face.install_as_sans(fonts);
+        }
         let loop_host = platform.loop_host();
         let ui_slot = loop_host.register(UI_STAGE, "ctk-ui")?;
         let comp_slot = loop_host.register(COMPOSITOR_STAGE, "ctk-comp")?;

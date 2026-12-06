@@ -4,7 +4,7 @@ use content_input::{Axes, BatchKind, ContentBatch, DeviceFeatures, InputDevice, 
 use ctk::{KeyModifiers, MouseButton, PointerPhase};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, FormFactor, LoopHost, RuntimePlatform, ShellHandle,
+    AccessibilityFactory, CompositorPlatform, FormFactor, LoopHost, RuntimePlatform, SharedFonts, ShellHandle,
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
@@ -75,6 +75,10 @@ struct WebShell {
 impl RuntimePlatform<WebEmbedded> for WebPlatform {
     fn loop_host(&self) -> Arc<dyn LoopHost> {
         Arc::new(FrameLoopHost)
+    }
+
+    fn shared_fonts(&self) -> SharedFonts {
+        SharedFonts::Resident
     }
 
     fn accessibility_factory(&self) -> AccessibilityFactory {

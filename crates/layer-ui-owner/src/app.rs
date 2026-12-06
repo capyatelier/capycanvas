@@ -111,7 +111,6 @@ impl GpuApp {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             services.init_process();
-            layer_ui_kit::CapyTheme::install_ui_font();
         });
         let owner_slot = platform.loop_host().register(MODEL_STAGE, "ctk-owner")?;
         let canvas_platform = services.canvas_platform();

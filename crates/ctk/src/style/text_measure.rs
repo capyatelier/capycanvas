@@ -286,6 +286,7 @@ struct StoreState {
     emoji_fallbacks: Vec<FamilyId>,
     script_fallbacks: HashMap<Script, Vec<FamilyId>>,
     requested_fallbacks: HashSet<FallbackQuery>,
+    bundled_sans: Option<&'static str>,
 }
 
 impl StoreState {
@@ -298,6 +299,7 @@ impl StoreState {
             emoji_fallbacks: Vec::new(),
             script_fallbacks: HashMap::new(),
             requested_fallbacks: HashSet::new(),
+            bundled_sans: None,
         }
     }
 
@@ -331,6 +333,11 @@ impl StoreState {
     }
 
     fn apply_package(&mut self, package: FontPackage, is_primary: bool) -> (bool, bool) {
+        if let FontRole::BundledSans(name) = package.role
+            && self.bundled_sans.replace(name) == Some(name)
+        {
+            return (false, false);
+        }
         if let FontRole::BundledSans(name) = package.role
             && let Some(family) = self.collection.family_by_name(name)
         {
@@ -521,28 +528,9 @@ impl FontWorker {
     }
 }
 
-enum FontLoader {
-    None,
-    Thread(mpsc::Sender<WorkerMsg>),
-    Inline(Box<Mutex<FontWorker>>),
-}
-
-impl FontLoader {
-    fn request(&self, shared: &StoreShared, msg: WorkerMsg) -> bool {
-        match self {
-            Self::None => false,
-            Self::Thread(tx) => tx.send(msg).is_ok(),
-            Self::Inline(worker) => {
-                worker.lock().unwrap().handle(shared, msg);
-                true
-            }
-        }
-    }
-}
-
 pub struct ResidentFontStore {
     shared: Arc<StoreShared>,
-    loader: FontLoader,
+    loader: Option<mpsc::Sender<WorkerMsg>>,
 }
 
 impl ResidentFontStore {
@@ -552,32 +540,27 @@ impl ResidentFontStore {
 
     pub fn with_source<S: FontSource>(source: S) -> Arc<Self> {
         let shared = Arc::new(StoreShared::new(false, 1));
-        let worker = Arc::new(Mutex::new(Some(FontWorker { source: Box::new(source), probe_layout_cx: LayoutContext::new() })));
         let (tx, rx) = mpsc::channel();
         let _ = tx.send(WorkerMsg::PreloadInitial);
-        let (thread_worker, worker_shared) = (Arc::clone(&worker), Arc::clone(&shared));
-        let spawned = std::thread::Builder::new()
-            .name("ctk-font-loader".into())
-            .spawn(move || {
-                let Some(mut worker) = thread_worker.lock().unwrap().take() else { return };
-                while let Ok(msg) = rx.recv() {
-                    worker.handle(&worker_shared, msg);
-                }
-            });
-        let loader = match spawned {
-            Ok(_) => FontLoader::Thread(tx),
-            Err(_) => worker.lock().unwrap().take().map_or(FontLoader::None, |mut inline| {
-                inline.handle(&shared, WorkerMsg::PreloadInitial);
-                FontLoader::Inline(Box::new(Mutex::new(inline)))
-            }),
-        };
-        Arc::new(Self { shared, loader })
+        let worker_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new().name("ctk-font-loader".into()).spawn(move || {
+            let mut worker = FontWorker { source: Box::new(source), probe_layout_cx: LayoutContext::new() };
+            while let Ok(msg) = rx.recv() {
+                worker.handle(&worker_shared, msg);
+            }
+        });
+        if spawned.is_err() {
+            shared.ready.store(true, Ordering::Release);
+            shared.finish_job();
+            return Arc::new(Self { shared, loader: None });
+        }
+        Arc::new(Self { shared, loader: Some(tx) })
     }
 
     pub fn from_packages(packages: Vec<FontPackage>) -> Arc<Self> {
         let shared = Arc::new(StoreShared::new(true, 0));
         shared.publish_packages(packages, true, true);
-        Arc::new(Self { shared, loader: FontLoader::None })
+        Arc::new(Self { shared, loader: None })
     }
 
     pub fn epoch(&self) -> u64 {
@@ -605,9 +588,7 @@ impl ResidentFontStore {
     }
 
     pub fn request_fallback(&self, query: FallbackQuery) -> bool {
-        if matches!(self.loader, FontLoader::None) {
-            return false;
-        }
+        let Some(loader) = &self.loader else { return false };
         {
             let mut state = self.shared.state.lock().unwrap();
             if !state.requested_fallbacks.insert(query) {
@@ -615,7 +596,7 @@ impl ResidentFontStore {
             }
             self.shared.pending_jobs.fetch_add(1, Ordering::AcqRel);
         }
-        if !self.loader.request(&self.shared, WorkerMsg::Fallback(query)) {
+        if loader.send(WorkerMsg::Fallback(query)).is_err() {
             self.shared.finish_job();
             return false;
         }
@@ -677,8 +658,21 @@ impl ResidentFontStore {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedFonts {
+    System,
+    Resident,
+}
+
+pub fn init_shared_fonts(fonts: SharedFonts) -> &'static Arc<ResidentFontStore> {
+    SHARED_RESIDENT_FONTS.get_or_init(|| match fonts {
+        SharedFonts::System => ResidentFontStore::new_system(),
+        SharedFonts::Resident => ResidentFontStore::from_packages(Vec::new()),
+    })
+}
+
 pub fn shared_resident_fonts() -> &'static Arc<ResidentFontStore> {
-    SHARED_RESIDENT_FONTS.get_or_init(ResidentFontStore::new_system)
+    init_shared_fonts(SharedFonts::System)
 }
 
 pub struct BundledFontFamily {
@@ -691,10 +685,6 @@ impl BundledFontFamily {
         let blobs = self.faces.iter().map(|&bytes| Blob::new(Arc::new(bytes))).collect();
         store.register_resident_fonts(vec![FontPackage { blobs, role: FontRole::BundledSans(self.name) }]);
     }
-}
-
-pub fn preload_resident_fonts() {
-    let _ = shared_resident_fonts();
 }
 
 pub fn font_epoch() -> u64 {
@@ -1502,6 +1492,18 @@ mod tests {
         assert_eq!(opens.load(Ordering::Acquire), 1);
         editor.ime_state();
         assert_eq!(editor.paint_geometry(editor.box_rect).caret_rect.unwrap().x, 36.);
+    }
+
+    #[test]
+    fn a_resident_store_installs_each_bundled_sans_once_without_a_loader() {
+        let store = ResidentFontStore::from_packages(Vec::new());
+        assert!(store.is_ready() && !store.request_fallback(FallbackQuery { ch: '中', family: GenericFamily::SansSerif, is_emoji: false }));
+        let face = build_synthetic_ttf("TestSans", "Regular", 400, 500, &[('A', 800)], &[]);
+        let bundled = || vec![FontPackage { blobs: vec![face.clone()], role: FontRole::BundledSans("TestSans") }];
+        let epoch = store.register_resident_fonts(bundled());
+        assert!(epoch > 0);
+        assert_eq!(store.register_resident_fonts(bundled()), epoch);
+        assert_eq!(ParleyTextMeasurer::with_fonts(store).measure("AAAA", 20.0, 400.0, None).width, 64.);
     }
 
     #[test]

@@ -820,6 +820,10 @@ impl CtkApp for CapyCtkApp {
     type Action = CapyAction;
     type Query = CapyUiEvent;
 
+    fn ui_font(&self) -> Option<&'static ctk::style::text_measure::BundledFontFamily> {
+        Some(&layer_ui_kit::CapyTheme::UI_FONT)
+    }
+
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
         let mut root = accesskit::Node::new(accesskit::Role::Window);
         root.set_label("Capy Canvas");

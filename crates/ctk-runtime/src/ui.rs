@@ -12,6 +12,7 @@ use ctk::{
     ImeCursorState, ImeEvent, KeyModifiers, PlatformReconciler, PointerPhase,
     PointerSource, PopupSurfaceSpec, PressGrant, ScrollAreaKey, WindowChromeState, WindowCommand,
 };
+use ctk::style::text_measure::BundledFontFamily;
 use ctk_render::UiRenderer;
 use ctk_scene::{CursorIcon, SceneTransaction};
 #[cfg(test)] use ctk_scene::Size;
@@ -239,6 +240,9 @@ pub trait CtkApp: MaybeSend + 'static {
     type Query: MaybeSend + 'static;
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate;
+    fn ui_font(&self) -> Option<&'static BundledFontFamily> {
+        None
+    }
 
     fn register_render_nodes(
         _device: &wgpu::Device,
@@ -511,14 +515,11 @@ pub fn start_ui_loop<App: CtkApp>(
     shell: Arc<dyn ShellHandle>,
     services: Arc<dyn PlatformServices>,
 ) -> Result<Box<dyn ShellJoin>, String> {
-    ctk::style::text_measure::preload_resident_fonts();
     let inbox_waker = slot.waker.clone();
+    let font_waker = slot.waker.clone();
     slot.start(Box::new(move || {
         let _ = app.notify(AppEvent::WindowChrome(shared.shell.layout.load().window_chrome()));
-        let font_tx = ui_self_tx.clone();
-        ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| {
-            let _ = font_tx.send(UiMsg::FontsLoaded);
-        })));
+        ctk::style::text_measure::set_font_change_callback(Some(Arc::new(move |_epoch| font_waker.wake())));
         let a11y_action_tx = ui_self_tx.clone();
         let paste_tx = ui_self_tx.clone();
         let a11y = a11y_factory(
@@ -749,16 +750,6 @@ impl<App: CtkApp> UiLoop<App> {
             UiMsg::AccessibilityActivated => {
                 self.a11y_activated = true;
                 self.dirty.a11y = true;
-                return;
-            }
-            UiMsg::FontsLoaded => {
-                let epoch = ctk::style::with_shared_measurer(|measurer| { measurer.sync_fonts(); measurer.font_epoch() });
-                if epoch != self.last_font_epoch {
-                    self.last_font_epoch = epoch;
-                    if self.initialized {
-                        self.dirty.rebuild = true;
-                    }
-                }
                 return;
             }
             UiMsg::App(msg, Delivery::Inline) => DispatchedMsg::event(AppEvent::Custom {
@@ -1039,6 +1030,11 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     }
 
     fn after_messages(&mut self) {
+        let font_epoch = ctk::style::with_shared_measurer(|measurer| { measurer.sync_fonts(); measurer.font_epoch() });
+        if font_epoch != self.last_font_epoch {
+            self.last_font_epoch = font_epoch;
+            self.dirty.rebuild |= self.initialized;
+        }
         self.sync_presented_scene();
         for query in std::mem::take(&mut self.pending_custom) {
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];

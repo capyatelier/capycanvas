@@ -1332,7 +1332,6 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         scene_seq: u64,
     },
     AnimationTick,
-    FontsLoaded,
     TextureReady {
         key: TextureKey,
         texture_id: u64,
