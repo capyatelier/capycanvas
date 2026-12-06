@@ -1105,6 +1105,9 @@ impl ButtonCatalog for CapyTheme {
                 } else if class == CapyButton::Response {
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
                 }
+                if matches!(class, CapyButton::Response | CapyButton::AlertControl) {
+                    set_fg(&mut s, c.view_foreground);
+                }
             }
         }
         if dis {
@@ -1353,6 +1356,7 @@ impl TextInputCatalog for CapyTheme {
             s.focus_ring = None;
             s.text = self.metrics.typography.body;
             s.pad_x = self.metrics.form.spin_pad;
+            s.text_color = self.palette.view_foreground;
             return s;
         }
         if matches!(class, CapyTextInput::Page | CapyTextInput::Alert) {
@@ -1362,6 +1366,7 @@ impl TextInputCatalog for CapyTheme {
             s.radius = self.metrics.form.field_radius;
             s.pad_x = self.metrics.form.entry_pad;
             s.text = self.metrics.typography.body;
+            if class == CapyTextInput::Alert { s.text_color = self.palette.view_foreground; }
             s.focus_ring = self.focus_ring(state);
             s.icon = (kind == TextFieldKind::Search).then_some(("system-search-symbolic", self.metrics.icon.sm));
             return s;

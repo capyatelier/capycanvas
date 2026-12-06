@@ -426,6 +426,9 @@ mod tests {
             let gtk: [u8; 3] = if theme.palette.dark { [63, 63, 63] } else { [217, 217, 220] };
             assert!(bytes.iter().zip(gtk).all(|(a, b)| a.abs_diff(b) <= 1), "{bytes:?} is GTK's {gtk:?}");
             assert_eq!(fill(CapyButton::AlertControl), theme.palette.native_control_fill);
+            let ink = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).text_color;
+            assert_eq!((ink(CapyButton::Response), ink(CapyButton::AlertControl)), (theme.palette.view_foreground, theme.palette.view_foreground), "alert buttons use the dialog ink");
+            assert_eq!(ink(CapyButton::Raised), theme.palette.text, "page-dialog buttons keep the window ink");
             assert_eq!(fill(CapyButton::Response), theme.palette.native_control_fill);
         }
     }
