@@ -29,6 +29,7 @@ pub enum FormControl<'a> {
     Action(&'a str),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Value(&'a str),
+    Grid { columns: usize, options: Vec<FormOption<'a>> },
 }
 
 pub struct FormRow<'a, I> {
@@ -88,13 +89,21 @@ pub struct FormBinding<'b, O, I> {
     pub bind: &'b mut dyn FnMut(FormPart<I>) -> (LocalHit, NodeId),
 }
 
-struct Metrics { control: f32, gap: f32, pad: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, ink: Color, muted: Color }
+struct Metrics { control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, ink: Color, muted: Color }
 
 impl Metrics {
     fn new(theme: &CapyTheme) -> Self {
         let (m, c) = (&theme.metrics, &theme.palette);
-        Self { control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, label: m.typography.body, detail: m.typography.caption,
+        Self { control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: m.typography.body, detail: m.typography.caption,
             heading: m.typography.header, ink: c.text, muted: c.secondary_text }
+    }
+    fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
+        let columns = columns.max(1);
+        let span = |cells: usize| cells as f32 * self.control + cells.saturating_sub(1) as f32 * self.cell_gap;
+        [span(columns.min(count)), span(count.div_ceil(columns))]
+    }
+    fn control_height(&self, control: &FormControl<'_>) -> f32 {
+        match control { FormControl::Grid { columns, options } => self.grid(*columns, options.len())[1].max(self.control), _ => self.control }
     }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
     fn tile_width(&self, width: f32, columns: usize) -> f32 { (width - self.gap * (columns as f32 - 1.0)) / columns as f32 }
@@ -113,20 +122,30 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let span = match control {
             FormControl::Switch(_) => theme.metrics.prop_toggle_width,
             FormControl::Options(options) => options.iter().map(|o| text(o.label) + m.pad * 2.0).sum::<f32>().max(m.control * options.len() as f32),
-            FormControl::Menu(label) => text(label) + m.pad * 2.0 + theme.metrics.icon.md + m.gap,
+            FormControl::Menu(label) => theme.menu_button_natural_width(CapyMenuButton::ChoiceField, ctx.tone,
+                |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Action(label) => text(label) + m.pad * 2.0,
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.control + m.gap) * 2.0 } else { 0.0 },
             FormControl::Value(value) => text(value),
+            FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
         };
         span.min(width * 0.6)
+    }
+
+    pub fn natural_width(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme) -> f32 {
+        let m = Metrics::new(theme);
+        self.blocks.iter().map(|block| match block {
+            FormBlock::Row(row) => ctx.measure_text(row.label, m.label, None).width.ceil() + m.pad + self.control_width(ctx, theme, &row.control, f32::MAX),
+            _ => 0.0,
+        }).fold(0.0, f32::max)
     }
 
     fn row_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme, row: &FormRow<'_, I>, width: f32) -> f32 {
         let m = Metrics::new(theme);
         let label = (width - self.control_width(ctx, theme, &row.control, width) - m.pad).max(m.control);
         let description = if row.description.is_empty() { 0.0 } else { ctx.measure_text(row.description, m.detail, Some(label)).height };
-        (m.label.line_height + description).max(m.control) + m.gap * 2.0
+        (m.label.line_height + description).max(m.control_height(&row.control)) + m.gap * 2.0
     }
 
     fn block_height(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, theme: &CapyTheme, block: &FormBlock<'_, I>, width: f32) -> f32 {
@@ -202,7 +221,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let below = Rect::new(area.x, label.max_y(), label_width, area.max_y() - label.max_y() - m.gap);
             ctx.declare(below).text(row.description, m.detail, m.muted, TextAlign::Start).max_lines(None).finish();
         }
-        let control = Rect::new(area.max_x() - control_width, area.y + (area.height - m.control) * 0.5, control_width, m.control);
+        let control_height = m.control_height(&row.control);
+        let control = Rect::new(area.max_x() - control_width, area.y + (area.height - control_height) * 0.5, control_width, control_height);
         let part = |target| FormPart { item: row.id, target };
         let named = |role: Role, r: Rect| labeled_node(role, "", row.label, Some(r));
         match &row.control {
@@ -266,7 +286,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     ctx.declare(r).text(*unit, m.label, m.muted, TextAlign::Start).max_lines(Some(1)).finish();
                 }
                 if *steps {
-                    for (index, (delta, icon)) in [(-1i8, "list-remove-symbolic"), (1, "list-add-symbolic")].into_iter().enumerate() {
+                    for (index, (delta, icon)) in [(-1i8, "layer-minus-symbolic"), (1, "layer-plus-symbolic")].into_iter().enumerate() {
                         let r = Rect::new(control.max_x() - step * (2 - index) as f32 + m.gap, control.y, m.control, m.control);
                         let state = bind_control(ctx, binding, part(FormTarget::Step(delta)), r, row.enabled, MountedFocus::Button,
                             |r| labeled_node(Role::Button, "", row.label, Some(r)));
@@ -277,6 +297,23 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) => {
                 let r = Rect::new(control.x, control.y + (control.height - m.label.line_height) * 0.5, control.width, m.label.line_height);
                 ctx.declare(r).text(*value, m.label, m.muted, TextAlign::End).max_lines(Some(1)).finish();
+            }
+            FormControl::Grid { columns, options } => {
+                let columns = (*columns).max(1);
+                let pitch = m.control + m.cell_gap;
+                for (index, option) in options.iter().enumerate() {
+                    let cell = Rect::new(control.x + (index % columns) as f32 * pitch, control.y + (index / columns) as f32 * pitch, m.control, m.control);
+                    let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled, MountedFocus::Button, |r| {
+                        let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
+                        node.set_toggled(toggled(option.selected));
+                        node
+                    });
+                    let button = Button::new(CapyButton::PanelAction, cell).state(state.with(Interaction::SELECTED, option.selected));
+                    match option.icon {
+                        Some(icon) => button.icon(icon).paint(ctx, theme),
+                        None => button.paint(ctx, theme),
+                    };
+                }
             }
         }
     }

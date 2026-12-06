@@ -209,6 +209,7 @@ pub struct PageButton<'a, I> {
 
 pub struct PageDialog<'a, I, K> {
     pub title: &'a str,
+    pub frame: layer_ui::DialogFrame,
     pub natural: [f32; 2],
     pub presentation: DialogPresentation,
     pub start: Option<PageButton<'a, I>>,
@@ -291,6 +292,9 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme,
 ) {
+    if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.frame, page.presentation) {
+        return paint_alert_page(out, controls, page, viewport, theme, prefer_wide);
+    }
     let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
     let m = &theme.metrics;
     let frame = page_frame(page.presentation, viewport, page.natural, m.spacing.lg, m.spacing.md);
@@ -310,27 +314,70 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
         DialogSlot::Header => DialogHeaderBar { title: page.title, start: start.take(), end: end.take(), dialog: a11y::PAGE_DIALOG_NODE_ID, owner }
             .paint(ctx, theme, style, rect),
-        DialogSlot::Body => {
-            let body = layout.body;
-            let gap = m.spacing.lg;
-            let pane = page.side.as_ref().map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
-            let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
-            let height = page.form.height(ctx, theme, content.width);
-            let target = controls.hit(OverlayPart::DialogBody);
-            let mut bind = |part: FormPart<I>| {
-                let part = OverlayPart::Form(part);
-                let node = part.node().expect("form parts have nodes");
-                (controls.hit(part), node)
-            };
-            if let (Some(side), Some(pane)) = (&page.side, pane) {
-                side.paint(ctx, theme, pane, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: pane, bind: &mut bind });
-            }
-            let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height };
-            page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
-                page.form.paint(ctx, theme, rect, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: content, bind: &mut bind });
-            });
-        }
+        DialogSlot::Body => paint_page_body(ctx, controls, page, layout.body, theme),
         DialogSlot::Footer => {}
+    });
+}
+
+fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme, prefer_wide: bool,
+) {
+    let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
+    let responses: Vec<_> = page.start.iter().chain(&page.end).map(|button| {
+        let part = OverlayPart::Form(button.item);
+        DialogResponse { label: button.label, class: button.class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
+    }).collect();
+    let owner = controls.owner;
+    let mut content = AlertContent { heading: page.title, body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog: a11y::PAGE_DIALOG_NODE_ID, owner };
+    let widths = content.widths(out, theme, &style);
+    let padding = layer_ui::alert_dialog_padding(viewport[1]);
+    let metrics = AlertMetrics {
+        minimum: widths.responses.iter().copied().fold(0.0, f32::max) + padding,
+        natural: widths.heading.max(page.form.natural_width(out, theme)) + padding,
+        heading: widths.heading + padding,
+        responses: widths.responses,
+    };
+    let alert = layer_ui::alert_dialog_layout(viewport, &metrics, theme.metrics.typography.body.size / UI_FONT_PX, prefer_wide);
+    content.stacked = alert.stacked;
+    let heights = |width: f32| {
+        let [heading, _, footer] = content.heights(out, &style, width);
+        [heading, page.form.height(out, theme, width), footer]
+    };
+    let frame = presented_frame(DialogPresentation::Floating, viewport, alert.width, padding * 0.5, style.gap, heights);
+    let layout = frame.layout(heights(frame.content_width()));
+    let initial = responses.last().map_or(a11y::PAGE_DIALOG_NODE_ID, |response| response.node);
+    DialogSurface {
+        class: CapyDialog::Modal, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: "",
+        parent: a11y::ROOT_NODE_ID, dialog: a11y::PAGE_DIALOG_NODE_ID, initial_focus: initial,
+        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
+    }.paint(out, theme, |ctx, style, slot, rect| match slot {
+        DialogSlot::Body => paint_page_body(ctx, controls, page, layout.body, theme),
+        _ => content.paint(ctx, theme, style, slot, rect),
+    });
+}
+
+fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    page: &PageDialog<'_, I, K>, body: Rect, theme: &CapyTheme,
+) {
+    let owner = controls.owner;
+    let gap = theme.metrics.spacing.lg;
+    let pane = page.side.as_ref().map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
+    let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
+    let height = page.form.height(ctx, theme, content.width);
+    let target = controls.hit(OverlayPart::DialogBody);
+    let mut bind = |part: FormPart<I>| {
+        let part = OverlayPart::Form(part);
+        let node = part.node().expect("form parts have nodes");
+        (controls.hit(part), node)
+    };
+    if let (Some(side), Some(pane)) = (&page.side, pane) {
+        side.paint(ctx, theme, pane, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: pane, bind: &mut bind });
+    }
+    let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height };
+    page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
+        page.form.paint(ctx, theme, rect, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: content, bind: &mut bind });
     });
 }
 
@@ -342,7 +389,7 @@ fn paint_progress<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
     let responses: Vec<_> = dialog.cancel.iter().map(|(label, job)| {
         let part = OverlayPart::ProgressCancel { job: *job };
-        DialogResponse { label, class: CapyButton::Standard, node: part.node().expect("cancel has a node"), hit: controls.hit(part) }
+        DialogResponse { label, class: CapyButton::Standard, node: part.node().expect("cancel has a node"), hit: controls.hit(part), enabled: true }
     }).collect();
     let owner = controls.owner;
     let content = AlertContent { heading: "", body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog: a11y::PROGRESS_DIALOG_NODE_ID, owner };
@@ -389,7 +436,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     };
     let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(labels).map(|(part, (label, class))| {
         let node = part.node().expect("alert responses have accessible nodes");
-        DialogResponse { label, class, hit: controls.hit(part), node }
+        DialogResponse { label, class, hit: controls.hit(part), node, enabled: true }
     }).collect();
     let viewport = view.viewport;
     let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);

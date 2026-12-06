@@ -10724,3 +10724,55 @@ fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cance
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
     assert!(matches!(escaped.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
 }
+
+fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
+    let at = node_center(host, node);
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);
+    let mut actions: Vec<_> = down.into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], t + 1).into_ui_actions());
+    for action in actions { session.dispatch(action).unwrap(); }
+    *snap = snap_from(session, Some(snap), t);
+    host.update_snapshot(snap.clone(), t);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+}
+
+#[test]
+fn canvas_size_alert_anchors_and_applies_the_pending_width_and_image_size_cancels_on_escape() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{CanvasAnchor, DialogHeaderAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    let [width, height] = session.engine().document().composition().size;
+    session.dispatch(UiAction::Invoke { command: CommandId::CanvasSize }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let dialog = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).unwrap();
+    assert_eq!(dialog.1.role(), accesskit::Role::AlertDialog, "a floating alert editor keeps its responses in the footer");
+
+    click_dialog(&mut host, &mut session, dialog_node(D::Anchor, T::Option(8)), &mut snap, 1_000_000);
+    assert_eq!(session.canvas_size_view().unwrap().anchor, CanvasAnchor::BottomRight);
+
+    let field = dialog_node(D::Width, T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, field, Some(accesskit::ActionData::Value((width + 20).to_string().into())), 2_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 3_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 4_000_000);
+    assert!(session.canvas_size_view().unwrap().can_apply);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, field, Some(accesskit::ActionData::Value((width + 40).to_string().into())), 4_500_000);
+
+    click_dialog(&mut host, &mut session, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 5_000_000);
+    assert!(session.canvas_size_view().is_none());
+    assert_eq!(session.engine().document().composition().size, [width + 40, height]);
+
+    session.dispatch(UiAction::Invoke { command: CommandId::ImageSize }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 6_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::Constrain, T::Activate), &mut snap, 7_000_000);
+    assert!(!session.image_size_view().unwrap().constrain);
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 8_000_000);
+    publish_dialog(&mut host, &mut session, escaped, &mut snap, 9_000_000);
+    assert!(session.image_size_view().is_none());
+    assert_eq!(session.engine().document().composition().size, [width + 40, height]);
+}

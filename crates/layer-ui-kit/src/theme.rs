@@ -656,6 +656,11 @@ impl CapyTheme {
         ProgressStyle { track_height: 4.0, track_fill, fill: c.accent }
     }
 
+    pub fn menu_button_natural_width(&self, class: CapyMenuButton, tone: SurfaceTone, label: impl FnOnce(TypeStyle) -> f32) -> f32 {
+        let style = self.menu_button_style(class, tone, Interaction::default());
+        style.metrics.natural_width(false, label(style.text))
+    }
+
     pub fn popup_menu_style(&self, class: CapyMenu, presentation: Option<layer_ui::MenuPresentation>) -> MenuStyle {
         let mut style = self.menu_style(class, SurfaceTone::Opaque, Interaction::default());
         if class == CapyMenu::ChoiceList {

@@ -1,7 +1,7 @@
 use ctk::{ScrollAreaKey, StableTransformPool, TextFieldEvent};
 use layer_ui::{
-    ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape, DialogHeaderAction, DialogPresentation,
-    NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView, Orientation, PreferenceAction,
+    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
+    DialogHeaderAction, DialogPresentation, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView, Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot,
 };
 use layer_ui_kit::CapyButton;
@@ -23,6 +23,7 @@ pub enum DialogItem {
     PaperTiles, Relief, Transparent, PaperColors, AddPaperColor,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
     ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
+    Relative, Anchor, Constrain, Resample,
 }
 
 pub(crate) enum Activation {
@@ -36,6 +37,8 @@ pub(crate) enum OpenDialog<'a> {
     Preferences(&'a PreferencesView),
     ToolPicker(&'a ToolPickerView),
     ToolbarManager(&'a ToolbarManagerView),
+    CanvasSize(&'a CanvasSizeView),
+    ImageSize(&'a ImageSizeView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -49,6 +52,8 @@ fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, 
 fn new_drawing(action: NewDrawingAction) -> UiAction { UiAction::NewDrawing { action } }
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
 fn customize(action: CustomizationAction) -> UiAction { UiAction::Customize { action } }
+fn canvas_size(action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { action } }
+fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { action } }
 
 fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true } }
 
@@ -60,13 +65,15 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
         snap.document.new_drawing.as_ref().map(Self::NewDrawing).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
+            .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
+            .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
         match self {
             Self::NewDrawing(view) => view.drawer.is_some(),
             Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage,
-            Self::ToolPicker(_) | Self::ToolbarManager(_) => false,
+            Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
         }
     }
 
@@ -77,6 +84,8 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => ctk::hash_key((2u8, view.page, self.subpage(single_pane), view.query.is_empty())),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
+            Self::CanvasSize(_) => ctk::hash_key(5u8),
+            Self::ImageSize(_) => ctk::hash_key(6u8),
         }
     }
 
@@ -103,16 +112,26 @@ impl<'a> OpenDialog<'a> {
             Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
                 .into_iter().chain([(DialogItem::ToolSearch, FormValue::Search(&view.query))]).collect(),
             Self::ToolbarManager(_) => Vec::new(),
+            Self::CanvasSize(view) => vec![
+                (DialogItem::Width, FormValue::Number(&view.numeric[0], view.values[0])),
+                (DialogItem::Height, FormValue::Number(&view.numeric[1], view.values[1])),
+            ],
+            Self::ImageSize(view) => vec![
+                (DialogItem::Width, FormValue::Number(&view.numeric[0], view.values[0])),
+                (DialogItem::Height, FormValue::Number(&view.numeric[1], view.values[1])),
+                (DialogItem::Resolution, FormValue::Number(&view.resolution_numeric, view.resolution)),
+            ],
         }
     }
 
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
         let search_item = match self {
-            Self::NewDrawing(_) => DialogItem::PresetSearch,
-            Self::Preferences(_) => DialogItem::Search,
-            Self::ToolPicker(_) | Self::ToolbarManager(_) => DialogItem::ToolSearch,
+            Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
+            Self::Preferences(_) => Some(DialogItem::Search),
+            Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
+            Self::CanvasSize(_) | Self::ImageSize(_) => None,
         };
-        let search = focused.filter(|(item, _)| *item == search_item).map(|(_, text)| text);
+        let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
         let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
         match (self, escape) {
             (Self::NewDrawing(_), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
@@ -121,7 +140,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
             (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
-            (Self::ToolPicker(_) | Self::ToolbarManager(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
+            (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
         }
     }
 
@@ -142,6 +161,10 @@ impl<'a> OpenDialog<'a> {
             (Self::ToolPicker(_), DialogHeaderAction::Primary) => Some(customize(CustomizationAction::ConfirmTools)),
             (Self::ToolPicker(_), _) => Some(customize(CustomizationAction::CancelTools)),
             (Self::ToolbarManager(_), _) => Some(customize(CustomizationAction::CloseToolbarManager)),
+            (Self::CanvasSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| canvas_size(CanvasSizeAction::Apply)),
+            (Self::CanvasSize(_), _) => Some(canvas_size(CanvasSizeAction::Cancel)),
+            (Self::ImageSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| image_size(ImageSizeAction::Apply)),
+            (Self::ImageSize(_), _) => Some(image_size(ImageSizeAction::Cancel)),
         }
     }
 
@@ -219,6 +242,17 @@ impl<'a> OpenDialog<'a> {
             (Self::ToolbarManager(view), D::Toolbars, T::Option(index)) =>
                 Some(Activation::Action(customize(CustomizationAction::SelectManagedToolbar { panel: Some(view.toolbars.get(index)?.panel) }))),
             (Self::ToolbarManager(view), D::DeleteToolbar, _) => view.delete_action.clone().map(|action| Activation::Action(customize(action))),
+            (Self::CanvasSize(view), D::Unit, _) => Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
+                |unit| canvas_size(CanvasSizeAction::Unit { unit }))),
+            (Self::CanvasSize(view), D::Relative, _) => Some(Activation::Action(canvas_size(CanvasSizeAction::Relative { relative: !view.relative }))),
+            (Self::CanvasSize(view), D::Anchor, T::Option(index)) =>
+                Some(Activation::Action(canvas_size(CanvasSizeAction::Anchor { anchor: view.anchors.get(index)?.anchor }))),
+            (Self::ImageSize(view), D::Unit, _) => Some(menu(&view.unit_label, view.units.iter().map(|c| (c.unit, c.label.to_string(), true)), view.unit,
+                |unit| image_size(ImageSizeAction::Unit { unit }))),
+            (Self::ImageSize(view), D::Constrain, _) => Some(Activation::Action(image_size(ImageSizeAction::Constrain { constrain: !view.constrain }))),
+            (Self::ImageSize(view), D::Resample, _) => Some(menu(&view.resample_label,
+                view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
+                |resample| image_size(ImageSizeAction::Resample { resample }))),
             _ => None,
         }
     }
@@ -247,6 +281,11 @@ impl<'a> OpenDialog<'a> {
             (Self::NewDrawing(_), DialogItem::Resolution) => Some(new_drawing(NewDrawingAction::Resolution { value })),
             (Self::NewDrawing(_), DialogItem::Relief) => Some(new_drawing(NewDrawingAction::PaperRelief { value })),
             (Self::Preferences(_), DialogItem::Preference(id)) => Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Number(value as f32) })),
+            (Self::CanvasSize(_), DialogItem::Width) => Some(canvas_size(CanvasSizeAction::Width { value })),
+            (Self::CanvasSize(_), DialogItem::Height) => Some(canvas_size(CanvasSizeAction::Height { value })),
+            (Self::ImageSize(_), DialogItem::Width) => Some(image_size(ImageSizeAction::Width { value })),
+            (Self::ImageSize(_), DialogItem::Height) => Some(image_size(ImageSizeAction::Height { value })),
+            (Self::ImageSize(_), DialogItem::Resolution) => Some(image_size(ImageSizeAction::Resolution { value })),
             _ => None,
         }
     }
@@ -277,6 +316,8 @@ impl<'a> OpenDialog<'a> {
             }
             Self::ToolPicker(view) => (view.dialog, &*view.title, layer_ui::TOOL_PICKER_DIALOG_SIZE, None, tool_picker_form(view, fields)),
             Self::ToolbarManager(view) => (view.dialog, &*view.title, layer_ui::TOOLBAR_MANAGER_DIALOG_SIZE, None, toolbar_manager_form(view)),
+            Self::CanvasSize(view) => (view.dialog, &*view.title, [0.0; 2], None, canvas_size_form(view, fields)),
+            Self::ImageSize(view) => (view.dialog, &*view.title, [0.0; 2], None, image_size_form(view, fields)),
         };
         let header = intent.header(self.subpage(single_pane));
         let button = |action: DialogHeaderAction| {
@@ -285,7 +326,7 @@ impl<'a> OpenDialog<'a> {
             PageButton { item, label, back: action == DialogHeaderAction::Back, class, enabled }
         };
         PageDialog {
-            title, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
+            title, frame: intent.frame, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL),
         }
     }
@@ -310,6 +351,10 @@ impl<'a> OpenDialog<'a> {
             (Self::ToolPicker(view), DialogHeaderAction::Primary) => (&view.confirm_label, view.can_confirm, CapyButton::Accent),
             (Self::ToolPicker(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ToolbarManager(view), _) => (&view.close_label, true, CapyButton::Accent),
+            (Self::CanvasSize(view), DialogHeaderAction::Primary) => (&view.apply_label, view.can_apply, CapyButton::Accent),
+            (Self::CanvasSize(view), _) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::ImageSize(view), DialogHeaderAction::Primary) => (&view.apply_label, view.can_apply, CapyButton::Accent),
+            (Self::ImageSize(view), _) => (&view.cancel_label, true, CapyButton::Standard),
         }
     }
 }
@@ -339,6 +384,42 @@ fn toolbar_manager_form(view: &ToolbarManagerView) -> Form<'_, DialogItem> {
         list,
         FormBlock::Row(FormRow { id: DialogItem::DeleteToolbar, label: "", description: "", control: FormControl::Action(&view.delete_label),
             enabled: view.delete_action.is_some() }),
+    ] }
+}
+
+fn number_row<'a>(fields: &'a FormHost<DialogItem>, id: DialogItem, label: &'a str) -> FormBlock<'a, DialogItem> {
+    row(id, label, FormControl::Field { field: fields.field(id), placeholder: "", unit: "", steps: true })
+}
+
+fn canvas_size_form<'a>(view: &'a CanvasSizeView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    use DialogItem as D;
+    let unit = view.units.iter().find(|choice| choice.unit == view.unit).map_or("", |choice| choice.label.as_ref());
+    let anchors = view.anchors.iter().map(|choice| {
+        let selected = choice.anchor == view.anchor;
+        FormOption { label: &choice.label, icon: selected.then_some("layer-rectangle-fill-symbolic"), selected }
+    }).collect();
+    Form { blocks: vec![
+        number_row(fields, D::Width, &view.labels[0]),
+        number_row(fields, D::Height, &view.labels[1]),
+        row(D::Unit, &view.unit_label, FormControl::Menu(unit)),
+        row(D::Relative, &view.relative_label, FormControl::Switch(view.relative)),
+        row(D::Anchor, &view.anchor_label, FormControl::Grid { columns: 3, options: anchors }),
+        FormBlock::Note(&view.message),
+    ] }
+}
+
+fn image_size_form<'a>(view: &'a ImageSizeView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    use DialogItem as D;
+    let unit = view.units.iter().find(|choice| choice.unit == view.unit).map_or("", |choice| choice.label.as_ref());
+    let resample = view.resamples.iter().find(|choice| choice.resample == view.resample).map_or("", |choice| choice.label.as_ref());
+    Form { blocks: vec![
+        number_row(fields, D::Width, &view.labels[0]),
+        number_row(fields, D::Height, &view.labels[1]),
+        row(D::Unit, &view.unit_label, FormControl::Menu(unit)),
+        row(D::Constrain, &view.constrain_label, FormControl::Switch(view.constrain)),
+        number_row(fields, D::Resolution, &view.resolution_label),
+        row(D::Resample, &view.resample_label, FormControl::Menu(resample)),
+        FormBlock::Note(&view.message),
     ] }
 }
 

@@ -163,6 +163,7 @@ pub struct DialogResponse<'a, B> {
     pub class: B,
     pub hit: LocalHit,
     pub node: NodeId,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -223,9 +224,9 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
                     } else {
                         Rect::new(rect.x + step * (width + self.gap), rect.y, width, style.response_height)
                     };
-                    let state = MountedButton { hit: response.hit, node: response.node, enabled: true }
+                    let state = MountedButton { hit: response.hit, node: response.node, enabled: response.enabled }
                         .bind(ctx, self.owner, button, ButtonParent::Node(self.dialog), || action_button(response.label, button));
-                    Button::new(response.class, button).label(response.label).state(state).paint(ctx, theme);
+                    Button::new(response.class, button).label(response.label).state(state.with(Interaction::DISABLED, !response.enabled)).paint(ctx, theme);
                 }
             }
         }
@@ -521,8 +522,8 @@ mod tests {
         let hit = |key| LocalHit::probe(mount, key);
         let viewport = [800.0, 600.0];
         let responses = [
-            DialogResponse { label: "Cancel", class: DefaultButtonClass::Standard, hit: hit(3), node: NodeId(11) },
-            DialogResponse { label: "Save", class: DefaultButtonClass::Accent, hit: hit(4), node: NodeId(12) },
+            DialogResponse { label: "Cancel", class: DefaultButtonClass::Standard, hit: hit(3), node: NodeId(11), enabled: true },
+            DialogResponse { label: "Save", class: DefaultButtonClass::Accent, hit: hit(4), node: NodeId(12), enabled: true },
         ];
         let alert = AlertContent { heading: "Save?", body: "Unsaved changes", responses: &responses, gap: 12.0, stacked: true, dialog: NodeId(10), owner: 7 };
         let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Center, inset: 24.0, gap: 12.0 };
