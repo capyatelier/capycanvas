@@ -3877,7 +3877,7 @@ impl FramePaceState {
                         ctx.now_ns.saturating_add(ctx.period_ns)
                     } else {
                         let stroke_guard = !ctx.navigating && (self.last_stroke_lead.is_some() || stroke);
-                        stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, ctx.now_ns)
+                        stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, clock.presentation(render_now_ns))
                     };
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
@@ -5035,6 +5035,28 @@ mod tests {
             assert!(renders.iter().all(|render| render % period == grid), "{touch_offset}: renders off the frame target phase");
             assert!(renders.windows(2).all(|pair| pair[1] - pair[0] == period), "{touch_offset}: one render per refresh");
         }
+    }
+
+    #[test]
+    fn a_frame_lead_that_shrinks_mid_gesture_waits_for_the_next_refresh() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let clock = FrameClock::default();
+        clock.observe_target(phase, phase - 2_000_000, period);
+        clock.observe_draw_work(5_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        let mut pace = FramePaceState::default();
+        let mut expedite = false;
+        let mut now = phase + 100_000;
+        let mut targets = Vec::new();
+        while targets.len() < 24 {
+            if pace.should_render(&clock, Demand::Work, ctx(now), false, &mut expedite) {
+                targets.push(clock.presentation(now));
+                clock.observe_draw_work(500_000);
+                pace.arm_after_render(&clock, Demand::Work, ctx(now + 200_000), now, false);
+            }
+            now = pace.next_deadline_ns.max(now + 1);
+        }
+        assert!(targets.windows(2).all(|pair| pair[1] - pair[0] == period), "frame targets: {targets:?}");
     }
 
     #[test]
