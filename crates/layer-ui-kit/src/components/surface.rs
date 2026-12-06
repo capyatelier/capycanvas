@@ -208,14 +208,15 @@ pub fn glass_surface<T, O>(
 
 pub fn dock_panel_shell<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapySurface,
-    geometry: (Rect, Radii), glass: GlassState, tabs_visible: bool, cutout: Option<ShadowCutout>,
+    geometry: (Rect, Radii), glass: GlassState, tabs_visible: bool, cutouts: &[ShadowCutout],
 ) -> Rect {
     let (rect, radii) = geometry;
     let style = theme.surface_style(class, ctx.tone);
     if !tabs_visible {
-        match cutout {
-            Some(c) => ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops, c),
-            None => ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops),
+        if cutouts.is_empty() {
+            ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops);
+        } else {
+            ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops, cutouts);
         }
         return rect;
     }
@@ -226,15 +227,8 @@ pub fn dock_panel_shell<T, O>(
         ctx.push_still_backdrop(rect, backdrop_radii(radii), ShapeKind::Squircle);
     }
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
-        let mut sh = ctx
-            .declare(rect)
-            .radii(radii)
-            .shape(ShapeKind::Squircle)
-            .shadow(style.shadow);
-        if let Some(c) = cutout {
-            sh = sh.shadow_cutout(c);
-        }
-        sh.finish();
+        let shadow = ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).shadow(style.shadow);
+        cutouts.iter().fold(shadow, |d, c| d.shadow_cutout(*c)).finish();
     }
     if !body_rect.is_empty() {
         ctx.declare(body_rect)
@@ -356,18 +350,17 @@ impl PanelBridgeLayout {
     }
     pub fn iter(&self) -> impl Iterator<Item = &PanelBridgeGeometry> { self.0.iter() }
     pub fn is_empty(&self) -> bool { self.0.is_empty() }
-    fn cutout(bounds: impl Iterator<Item = Rect>) -> Option<ShadowCutout> {
-        let rect = bounds.fold(Rect::ZERO, Rect::union);
-        (!rect.is_empty()).then_some(ShadowCutout { rect, radii: Radii::ZERO, shape: ShapeKind::Squircle })
+    fn cutouts(bounds: impl Iterator<Item = Rect>) -> Vec<ShadowCutout> {
+        bounds.filter(|rect| !rect.is_empty()).map(|rect| ShadowCutout { rect, radii: Radii::ZERO, shape: ShapeKind::Squircle }).collect()
     }
-    pub fn group_cutout(&self, group: u32) -> Option<ShadowCutout> {
-        Self::cutout(self.iter().filter(|g| g.group == group).map(|g| g.bounds.union(g.source)))
+    pub fn group_cutouts(&self, group: u32) -> Vec<ShadowCutout> {
+        Self::cutouts(self.iter().filter(|g| g.group == group).map(|g| g.bounds.union(g.source)))
     }
     pub fn column_bounds(&self, column: u32) -> Rect {
         self.iter().filter(|g| g.column == column).map(|g| g.bounds).fold(Rect::ZERO, Rect::union)
     }
-    pub fn column_cutout(&self, column: u32) -> Option<ShadowCutout> {
-        Self::cutout(std::iter::once(self.column_bounds(column)))
+    pub fn column_cutouts(&self, column: u32) -> Vec<ShadowCutout> {
+        Self::cutouts(self.iter().filter(|g| g.column == column).map(|g| g.bounds))
     }
 }
 
@@ -429,7 +422,7 @@ pub fn drawer_surface_clipped<T, O>(
                 .draw(ctx);
             }
         }
-        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, radii), glass, tabs_visible, cutout);
+        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, radii), glass, tabs_visible, cutout.as_slice());
         ctx.set_base_rect(outer, false);
         ctx.push_clip(reveal_clip, rect, radii, transform)
     })
@@ -540,7 +533,7 @@ pub struct CollapsedRailFrame<'a> {
     pub open: bool,
     pub open_drawer: Option<(u32, Panel, layer_ui::DrawerSource)>,
     pub glass: GlassState,
-    pub cutout: Option<ShadowCutout>,
+    pub cutouts: &'a [ShadowCutout],
     pub interactive: bool,
 }
 pub struct RailIconBinding<T> {
@@ -553,7 +546,7 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
     mut record_divider: impl FnMut(Rect),
 ) {
     let (body_hit, grip_hit) = hits;
-    dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), frame.glass, false, frame.cutout);
+    dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), frame.glass, false, frame.cutouts);
     bind_panel_shell(ctx, frame.rect, frame.radii, body_hit, owner.clone(), None);
     ctx.with_clip(frame.content, frame.radii, |ctx| {
         for group in frame.groups {

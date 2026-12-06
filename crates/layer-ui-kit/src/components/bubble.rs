@@ -202,7 +202,7 @@ fn paint_bubble_parts<T, O>(
         let unfold = 0.6 + 0.4 * motion.card;
         let (shell, shell_radii) = (rect.scale(unfold), radii.scale(unfold));
         dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, (shell, shell_radii),
-            glass, false, Some(ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }));
+            glass, false, &[ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }]);
         ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
         if let Some(a11y) = a11y {
             ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));

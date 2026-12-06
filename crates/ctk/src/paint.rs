@@ -785,11 +785,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn glass_surface_with_cutout(
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
-        cutout: ShadowCutout,
+        cutouts: &[ShadowCutout],
     ) {
         if include_in_backdrops { self.push_still_backdrop(rect, radii, shape); }
-        self.declare(rect)
-            .shape(shape).radii(radii).shadow(style.shadow).shadow_cutout(cutout)
+        cutouts.iter().fold(self.declare(rect).shape(shape).radii(radii).shadow(style.shadow), |d, c| d.shadow_cutout(*c))
             .glass(style.tint, mode).border(style.border)
             .finish();
     }
@@ -805,7 +804,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO, ShapeKind::Squircle); }
             let cutout = ShadowCutout { rect: cr, radii: Radii::ZERO, shape: ShapeKind::Squircle };
             self.glass_surface_with_cutout(
-                rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, cutout,
+                rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, &[cutout],
             );
         } else {
             self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops);
@@ -857,7 +856,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             ctx: self, rect, shape: ShapeKind::Squircle, radii: Radii::ZERO,
             fill: None, fill_style: None, concave_fillet: false,
             border: None, stroke: None, focus_ring: None,
-            shadow: None, shadow_spread: 0.0, shadow_cutout: None,
+            shadow: None, shadow_spread: 0.0, shadow_cutouts: Vec::new(),
             glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
             atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None, glyph_fragment: false,
             text: None, text_family: FontFamilyKind::SansSerif, text_wrap: TextWrap::Word,
@@ -867,6 +866,39 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 }
 
 enum ElementHit<T> { Rect(T), Circle(T), Shaped(T) }
+
+fn shadow_cutout_bands(cutouts: &[ShadowCutout], extent: Rect) -> Vec<(Option<Rect>, ShadowCutout)> {
+    let extent = cutouts.iter().fold(extent, |extent, c| extent.union(c.rect));
+    let span = |vertical: bool, r: Rect| if vertical { (r.y, r.max_y()) } else { (r.x, r.max_x()) };
+    let separated = |vertical: bool| {
+        let mut sorted = cutouts.to_vec();
+        sorted.sort_by(|a, b| span(vertical, a.rect).0.total_cmp(&span(vertical, b.rect).0));
+        let mut groups: Vec<ShadowCutout> = Vec::with_capacity(sorted.len());
+        for cutout in sorted {
+            match groups.last_mut() {
+                Some(last) if span(vertical, cutout.rect).0 < span(vertical, last.rect).1 =>
+                    *last = ShadowCutout { rect: last.rect.union(cutout.rect), radii: Radii::ZERO, shape: ShapeKind::Squircle },
+                _ => groups.push(cutout),
+            }
+        }
+        groups
+    };
+    let (vertical, groups) = match separated(true) {
+        groups if groups.len() > 1 => (true, groups),
+        _ => (false, separated(false)),
+    };
+    if groups.len() == 1 {
+        return vec![(None, groups[0])];
+    }
+    let (lo, hi) = span(vertical, extent);
+    (0..groups.len()).map(|i| {
+        let (start, end) = span(vertical, groups[i].rect);
+        let from = if i == 0 { lo } else { (span(vertical, groups[i - 1].rect).1 + start) * 0.5 };
+        let to = if i + 1 == groups.len() { hi } else { (end + span(vertical, groups[i + 1].rect).0) * 0.5 };
+        let band = if vertical { Rect::from_min_max(extent.x, from, extent.max_x(), to) } else { Rect::from_min_max(from, extent.y, to, extent.max_y()) };
+        (Some(band), groups[i])
+    }).collect()
+}
 
 pub struct Element<'p, 'a, T = (), O = ()> {
     ctx: &'p mut PaintCtx<'a, T, O>,
@@ -881,7 +913,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     focus_ring: Option<FocusRing>,
     shadow: Option<Shadow>,
     shadow_spread: f32,
-    shadow_cutout: Option<ShadowCutout>,
+    shadow_cutouts: Vec<ShadowCutout>,
     glass: Option<(Color, GlassMode)>,
     image: Option<(u64, [f32; 4], Color)>,
     text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
@@ -920,7 +952,7 @@ impl<T, O> Element<'_, '_, T, O> {
     pub fn shadow(mut self, shadow: Shadow) -> Self { self.shadow = Some(shadow); self }
     pub fn shadow_spread(mut self, spread: f32) -> Self { self.shadow_spread = spread; self }
     pub fn shadow_cutout(mut self, cutout: ShadowCutout) -> Self {
-        self.shadow_cutout = Some(cutout);
+        self.shadow_cutouts.push(cutout);
         self
     }
     pub fn glass(mut self, tint: Color, mode: GlassMode) -> Self {
@@ -994,15 +1026,23 @@ impl<T, O> Element<'_, '_, T, O> {
         let (tx, clip, effect) = (self.ctx.transform, self.ctx.clip, self.ctx.effect);
         let (border_color, border_width) =
             self.border.map_or(([0.0; 4], 0.0), |b| (b.color.0, b.width));
-        let list = &mut self.ctx.out.list;
         if let Some(sh) = self.shadow {
-            list.push(DrawCmd::ShadowSdf {
-                rect: world, radii: self.radii, shape: self.shape,
-                color: sh.color.0, offset: sh.offset, blur_radius: sh.blur_radius,
-                spread: self.shadow_spread, cutout: self.shadow_cutout,
-                transform: tx, clip, effect,
-            });
+            let (radii, shape, spread) = (self.radii, self.shape, self.shadow_spread);
+            let shadow = |cutout, clip| DrawCmd::ShadowSdf {
+                rect: world, radii, shape, color: sh.color.0, offset: sh.offset, blur_radius: sh.blur_radius,
+                spread, cutout, transform: tx, clip, effect,
+            };
+            if let [_, _, ..] = self.shadow_cutouts.as_slice() {
+                let extent = world.shadow_bounds(sh.offset, sh.blur_radius, spread);
+                for (band, cutout) in shadow_cutout_bands(&self.shadow_cutouts, extent) {
+                    let band_clip = band.map(|band| self.ctx.push_clip(clip, band, Radii::ZERO, tx)).or(clip);
+                    self.ctx.out.list.push(shadow(Some(cutout), band_clip));
+                }
+            } else {
+                self.ctx.out.list.push(shadow(self.shadow_cutouts.first().copied(), clip));
+            }
         }
+        let list = &mut self.ctx.out.list;
         if let Some((tint, mode)) = self.glass {
             list.push(DrawCmd::GlassPanel {
                 rect: world, radii: self.radii, shape: self.shape,
@@ -1085,5 +1125,29 @@ impl<T, O> Element<'_, '_, T, O> {
             }
             None => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cutout(x: f32, y: f32, w: f32, h: f32) -> ShadowCutout {
+        ShadowCutout { rect: Rect::new(x, y, w, h), radii: Radii::ZERO, shape: ShapeKind::Squircle }
+    }
+
+    #[test]
+    fn separated_bridges_cut_their_own_holes_and_keep_the_shadow_between_them() {
+        let extent = Rect::new(0., 0., 100., 400.);
+        let bands = shadow_cutout_bands(&[cutout(80., 200., 30., 40.), cutout(80., 50., 30., 40.)], extent);
+        assert_eq!(bands, vec![
+            (Some(Rect::new(0., 0., 110., 145.)), cutout(80., 50., 30., 40.)),
+            (Some(Rect::new(0., 145., 110., 255.)), cutout(80., 200., 30., 40.)),
+        ]);
+        let overlapping = shadow_cutout_bands(&[cutout(80., 50., 30., 40.), cutout(80., 70., 30., 40.)], extent);
+        assert_eq!(overlapping, vec![(None, cutout(80., 50., 30., 60.))]);
+        let side_by_side = shadow_cutout_bands(&[cutout(60., 380., 10., 30.), cutout(10., 380., 10., 30.)], extent);
+        assert_eq!(side_by_side.iter().map(|(band, c)| (band.map(|b| (b.x, b.max_x())), c.rect.x)).collect::<Vec<_>>(),
+            vec![(Some((0., 40.)), 10.), (Some((40., 100.)), 60.)]);
     }
 }

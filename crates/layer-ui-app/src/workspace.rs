@@ -593,7 +593,7 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, dividers: &mut Vec<Rect>) {
     dividers.clear();
     use WorkspacePart as P;
-    let Some((rect, radii, zen_mode, glass, open_drawer, cutout, content, grip, groups, open)) = inputs.read(move |ctx| {
+    let Some((rect, radii, zen_mode, glass, open_drawer, cutouts, content, grip, groups, open)) = inputs.read(move |ctx| {
         let (f, s) = (ctx.frame(), ctx.state());
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
@@ -608,7 +608,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
         if let Some((_, _, source)) = open_drawer {
             radii = radii.squared(source.corners(column.bounds));
         }
-        Some((rect, radii, f.zen_hidden, GlassState::new(mode, bd), open_drawer, f.bridges.column_cutout(id),
+        Some((rect, radii, f.zen_hidden, GlassState::new(mode, bd), open_drawer, f.bridges.column_cutouts(id),
             column.content, column.grip, column.groups.clone(), column.open.is_some()))
     }) else { return };
     let cid = id;
@@ -625,7 +625,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     out.set_root_transform(tx);
     out.with_transform(tx, |out| out.with_effect(effect, |out| paint_collapsed_rail(out, theme,
         CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
-            groups: &groups, open, open_drawer, glass, cutout, interactive: !zen_mode },
+            groups: &groups, open, open_drawer, glass, cutouts: &cutouts, interactive: !zen_mode },
         (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
         |group, panel| {
             let (label, icon) = inputs.read(move |ctx| {
@@ -792,9 +792,9 @@ impl MountedDockSurface {
         let cls = if elevated { CapySurface::PanelElevated } else { CapySurface::Panel };
         let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gid));
         let loc = &snapshot.settings.localization;
-        let cutout = f.bridges.group_cutout(gid);
+        let cutouts = f.bridges.group_cutouts(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
-            let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, cutout);
+            let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
             let body_hit = surface.bind_body(out, rect, radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
