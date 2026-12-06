@@ -161,7 +161,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         }
     }
     let window_controls = WindowControls {
-        class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,
+        class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::PhoneClose,
         metrics: window_control_metrics(HeaderSize::Medium), viewport_width: 0.0, chrome: content.chrome,
     };
     let labels = window_control_labels(content.loc);

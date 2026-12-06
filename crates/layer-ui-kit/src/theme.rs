@@ -772,6 +772,7 @@ pub enum CapyWindowControl {
     #[default]
     Standard,
     Close,
+    PhoneClose,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1638,16 +1639,17 @@ impl WindowControlsCatalog for CapyTheme {
 
     fn window_controls_style(
         &self,
-        _: Self::Class,
+        class: Self::Class,
         _: SurfaceTone,
         state: Interaction,
     ) -> WindowControlsStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
+        let disc = if class == CapyWindowControl::PhoneClose { ctk::Lerp::lerp(c.surface_subtle, c.text, 0.1) } else { c.surface_subtle };
         let disc_fill = if dis {
             Color::TRANSPARENT
         } else {
-            self.state_tint(c.surface_subtle, state, 0.10, 0.16)
+            self.state_tint(disc, state, 0.10, 0.16)
         };
         WindowControlsStyle {
             disc_fill,
