@@ -76,6 +76,7 @@ pub(crate) enum ComponentKey {
     Drawer(DrawerId),
     Bubble(u32),
     Canvas,
+    BrushSettings,
     Popups,
     Panel(PanelSlot, Panel),
 }

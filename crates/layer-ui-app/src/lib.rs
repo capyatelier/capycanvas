@@ -2,6 +2,7 @@
 
 mod a11y;
 mod bubbles;
+mod brush_settings;
 mod dialogs;
 mod drawers;
 mod glass;

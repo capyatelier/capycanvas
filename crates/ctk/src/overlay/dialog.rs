@@ -117,6 +117,7 @@ pub struct DialogSurface<'a, C, T, O> {
     pub parent: NodeId,
     pub dialog: NodeId,
     pub initial_focus: NodeId,
+    pub modal: bool,
     pub scrim: T,
     pub card: T,
     pub owner: O,
@@ -131,27 +132,34 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
     ) {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
-        if style.scrim.0[3] > 0.0 {
-            ctx.declare(screen).fill(style.scrim).finish();
+        if self.modal {
+            if style.scrim.0[3] > 0.0 {
+                ctx.declare(screen).fill(style.scrim).finish();
+            }
+            ctx.hit_unconditional(screen, self.scrim);
         }
-        ctx.hit_unconditional(screen, self.scrim);
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
         ctx.declare(card)
             .radius(style.radius).fill(style.surface_fill).border(style.surface_border)
             .finish();
         ctx.hit_unconditional(card, self.card);
-        let modal = ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus };
-        ctx.with_modal_focus(modal, |ctx| {
+        let mut slots = |ctx: &mut PaintCtx<'_, T, O>| {
             if header.height > 0.0 { slot(ctx, &style, DialogSlot::Header, header); }
             if body.height > 0.0 {
                 let content = Rect::new(body.x, body.y, body.width, body.height + body_overflow);
                 ctx.with_clip(body, Radii::ZERO, |ctx| slot(ctx, &style, DialogSlot::Body, content));
             }
             if footer.height > 0.0 { slot(ctx, &style, DialogSlot::Footer, footer); }
-        });
+        };
+        if self.modal {
+            ctx.with_modal_focus(ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus }, slots);
+        } else {
+            slots(ctx);
+        }
+        let modal = self.modal;
         ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
             let mut node = container_node(self.role, self.author, self.label, ak_rect(card), Vec::new());
-            node.set_modal();
+            if modal { node.set_modal(); }
             if !self.description.is_empty() { node.set_description(self.description); }
             node
         });
@@ -452,7 +460,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         let surface = DialogSurface {
             class: self.class, viewport: self.viewport, layout, role: Role::Dialog,
             author: ids.dialog_author, label: self.dialog_title, description: "",
-            parent: ids.parent, dialog: ids.dialog, initial_focus: ids.input,
+            parent: ids.parent, dialog: ids.dialog, initial_focus: ids.input, modal: true,
             scrim: self.scrim, card: self.card, owner: self.owner,
         };
         surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
@@ -583,7 +591,7 @@ mod tests {
         assert_eq!((layout.card.width, layout.body_overflow), (320.0, 0.0));
         DialogSurface {
             class: DefaultDialogClass::Modal, viewport, layout, role: Role::AlertDialog, author: "", label: "Save?",
-            description: "Unsaved changes", parent: NodeId(1), dialog: NodeId(10), initial_focus: NodeId(12),
+            description: "Unsaved changes", parent: NodeId(1), dialog: NodeId(10), initial_focus: NodeId(12), modal: true,
             scrim: hit(1), card: hit(2), owner: 7,
         }.paint(&mut ctx, &theme, |ctx, style, slot, rect| alert.paint(ctx, &theme, style, slot, rect));
         let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();

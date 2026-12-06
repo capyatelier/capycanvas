@@ -33,7 +33,7 @@ use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
     Header(Box<HeaderComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
-    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, Popups,
+    Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Popups,
     Panel(PanelSlot, Panel),
 }
 
@@ -53,7 +53,7 @@ impl CapyComponent {
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
             K::Drawer(id) => Self::Drawer(id, MountedDockSurface::default()), K::Bubble(id) => Self::Bubble(BubbleComponent::new(id)),
-            K::Canvas => Self::Canvas, K::Popups => Self::Popups,
+            K::Canvas => Self::Canvas, K::BrushSettings => Self::BrushSettings, K::Popups => Self::Popups,
             K::Panel(slot, panel) => Self::Panel(slot, panel),
         }
     }
@@ -137,7 +137,7 @@ impl Component for CapyComponent {
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
-            Self::Canvas => K::Canvas, Self::Popups => K::Popups,
+            Self::Canvas => K::Canvas, Self::BrushSettings => K::BrushSettings, Self::Popups => K::Popups,
             Self::Panel(slot, p) => K::Panel(*slot, *p),
         }
     }
@@ -149,7 +149,8 @@ impl Component for CapyComponent {
             Self::Group(..) => true, Self::Workspace => workspace::workspace_visible(ctx),
             Self::DropHint => workspace::drop_hint_visible(ctx), Self::Drawer(..) => true,
             Self::Bubble(b) => bubbles::bubble_visible(b.id, ctx),
-            Self::Canvas => canvas_overlay_visible(ctx), Self::Popups => popups_overlay_visible(ctx),
+            Self::Canvas => canvas_overlay_visible(ctx), Self::BrushSettings => crate::brush_settings::visible(ctx),
+            Self::Popups => popups_overlay_visible(ctx),
             Self::Panel(_, _) => false,
         }
     }
@@ -174,6 +175,7 @@ impl Component for CapyComponent {
             Self::Drawer(id, surface) => surface.build_drawer(*id, inputs.current_frame(), out),
             Self::Bubble(b) => b.build(inputs.current_frame(), out),
             Self::Canvas => build_canvas_overlay(inputs, out),
+            Self::BrushSettings => crate::brush_settings::build(inputs, out),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(_, _) => {}
         }
@@ -228,6 +230,7 @@ impl Component for CapyComponent {
             Self::Bubble(b) => bubbles::accessibility_action(b.id, ctx, req),
             Self::Canvas => a11y::canvas::action(ctx, req),
             Self::Popups => a11y::popups::action(ctx, req),
+            Self::BrushSettings => crate::brush_settings::accessibility_action(ctx, req),
             Self::Panel(slot, panel) => a11y::panels::action_panel(*slot, *panel, ctx, req),
             _ => None,
         }
@@ -266,6 +269,12 @@ impl CapyComponent {
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::Scroll(scroll)) => ctx.state_mut().dialogs.wheel(scroll.delta[1]).flat_map(|_| Update::consumed()),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
+            (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, down_hit, ev),
+            (Self::BrushSettings, I::SecondaryClick(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect),
+            (Self::BrushSettings, I::Key(key, _)) => crate::brush_settings::key(ctx, key),
+            (Self::BrushSettings, I::Ime(ime)) => crate::brush_settings::ime(ctx, ime),
+            (Self::BrushSettings, I::Scroll(scroll)) => crate::brush_settings::wheel(ctx, scroll.delta[1]),
+            (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),
             (Self::Panel(slot, panel), input) => {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
@@ -401,6 +410,8 @@ pub(crate) fn update_snapshot(
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
     let values = dialog.as_ref().map(|dialog| dialog.field_values()).unwrap_or_default();
     state.dialogs.sync(dialog.map_or(0, |dialog| dialog.page_key(single_pane)), values, components.focused_node(), CAPY_METRICS.typography.body.size);
+    crate::brush_settings::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
+    reconcile_rename_focus(components, crate::brush_settings::naming_node(state.snapshot.as_deref()), crate::brush_settings::naming_node(Some(&next)));
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
@@ -632,6 +643,7 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
+    actions.extend(crate::brush_settings::measure(state, snapshot.as_deref(), viewport, &theme));
     let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
         .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
     if measure != state.last_canvas_bar_measure {
@@ -656,7 +668,7 @@ pub(crate) fn build_scene_inner(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::Popups]
+    vec![ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Popups]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
@@ -671,7 +683,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     let drawers = all_drawers(snap).chain(retiring);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
-    keys.extend([ComponentKey::Canvas, ComponentKey::Popups]);
+    keys.extend([ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
         let did = DrawerId::from_anchor(drawer.anchor);

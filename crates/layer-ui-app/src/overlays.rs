@@ -206,6 +206,7 @@ pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<Dialo
         (FormEvent::Reorder { from, to, .. }, Some(dialog)) => action(dialog.reorder(from, to)),
         (FormEvent::Escape(focused), Some(dialog)) => action(dialog.escape(single_pane(state), focused)),
         (FormEvent::Contact { item, phase, point, start, rect }, Some(dialog)) => action(dialog.contact(item, phase, point, start, rect)),
+        (FormEvent::Slide(..), Some(_)) => Update::consumed(),
     })
 }
 
@@ -448,6 +449,7 @@ fn menu_is_live(
                 && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
+        AppPopupKey::Dialog(crate::dialogs::DialogItem::Brush(_)) => snap.brush_settings.is_some(),
         AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
     }
 }

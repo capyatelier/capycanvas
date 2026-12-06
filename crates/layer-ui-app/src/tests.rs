@@ -11163,3 +11163,85 @@ fn color_editor_hdr_arc_and_intensity_field_set_the_slot_intensity() {
     assert!(snap.color_editor.is_none());
     assert_eq!(session.state().display_colors().hdr_intensity(), 1.5);
 }
+
+#[test]
+fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_without_blocking_the_canvas() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } }))
+        .expect("the mounted panel reports its extent").clone();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    session.dispatch(measure).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 2_000_000);
+    let view = session.state().brush_settings.clone().unwrap();
+    let working = ["size", "flow", "strength", "watercolor_strength"];
+    let row = view.shown.iter().flat_map(|group| &group.rows)
+        .find(|row| !row.changed && row.setting.numeric.kind == layer_ui::NumericKind::Slider && !working.contains(&row.setting.id))
+        .expect("an unchanged slider row that counts as a change").clone();
+    let id = row.setting.id;
+
+    let slider = node(B::Setting(id), T::Slider);
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("slider row is mounted");
+    let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+    let (left, right) = (bounds.x0 as f32 + 2.0, bounds.x1 as f32 - 2.0);
+    let start = if row.setting.value > row.setting.numeric.soft_min as f32 { left } else { right };
+    let end = (left + right) * 0.5;
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [start, y], viewport, 3_000_000).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [end, y], viewport, 3_100_000).into_ui_actions());
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [end, y], viewport, 3_200_000).into_ui_actions());
+    let edits = actions.iter().filter(|a| !matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }));
+    assert!(edits.clone().count() > 1 && edits.into_iter().all(|a| matches!(a, UiAction::SetToolSetting { id: moved, .. } if moved == id)), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
+    let changed = session.state().brush_settings.as_ref().unwrap().row(id).unwrap().clone();
+    assert!(changed.changed && changed.setting.value != row.setting.value, "the drag edits the brush");
+
+    click_dialog(&mut host, &mut session, node(B::Setting(id), T::Reset), &mut snap, 5_000_000);
+    assert_eq!(session.state().brush_settings.as_ref().unwrap().row(id).unwrap().setting.value, row.setting.value, "the changed dot resets");
+
+    let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
+    click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 6_000_000);
+    assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
+
+    let before = session.state().brush_settings.as_ref().unwrap().bounds;
+    let grip = node_center(&host, layer_ui_kit::components::header::ids::FLOATING_PANEL_NODE_ID);
+    let grip = [grip[0], before.y + 12.0];
+    let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip, viewport, 7_000_000).into_ui_actions().collect();
+    drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_100_000).into_ui_actions());
+    drag.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_200_000).into_ui_actions());
+    for action in drag { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 8_000_000);
+    let after = session.state().brush_settings.as_ref().unwrap().bounds;
+    assert_ne!([after.x, after.y], [before.x, before.y], "the header moves the panel");
+    let outside = if after.x > 200.0 { [after.x - 100.0, 450.0] } else { [after.x + after.width + 100.0, 450.0] };
+    let canvas = host.pointer_event(ContactPhase::Down, PointerButton::Primary, outside, viewport, 9_000_000);
+    assert!(!canvas.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { .. })), "outside the panel input is not taken by it");
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, outside, viewport, 9_100_000);
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 10_000_000);
+    assert!(session.state().brush_settings.as_ref().unwrap().naming);
+    let name = node(B::Name, T::Field);
+    assert_eq!(host.focused_a11y_node(), Some(name), "the copy's name opens for typing in place");
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Soft copy".into())), 10_100_000);
+    let renamed = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 10_200_000);
+    publish_dialog(&mut host, &mut session, renamed, &mut snap, 10_300_000);
+    let view = session.state().brush_settings.clone().unwrap();
+    assert!(!view.naming && &*view.title == "Soft copy");
+
+    click_dialog(&mut host, &mut session, node(B::Close, T::Activate), &mut snap, 11_000_000);
+    assert!(session.state().brush_settings.is_none());
+}

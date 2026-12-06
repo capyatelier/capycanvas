@@ -42,6 +42,7 @@ pub enum DialogItem {
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
+    Brush(crate::brush_settings::BrushItem),
 }
 
 mod shortcuts;
@@ -93,7 +94,7 @@ fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { actio
 fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEditor { action } }
 fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
 
-pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true } }
+pub(super) fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true, marked: false } }
 
 pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
@@ -132,8 +133,8 @@ impl<'a> OpenDialog<'a> {
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
-            Self::CanvasSize(_) => ctk::hash_key(5u8),
-            Self::ImageSize(_) => ctk::hash_key(6u8),
+            Self::CanvasSize(_) => ctk::hash_key("canvas-size"),
+            Self::ImageSize(_) => ctk::hash_key("image-size"),
             Self::Export(export) => ctk::hash_key(("export", export.id, export.view.page.tag(), export.view.page == ExportDialogPage::SavePreset)),
             Self::Properties(properties) => ctk::hash_key(("document-properties", properties.id)),
             Self::Workspace(view) => workspace::page_key(view, single_pane),
@@ -494,11 +495,11 @@ impl<'a> OpenDialog<'a> {
                 Self::Workspace(view) => workspace::header_label(view, action, labels.0, fields),
                 _ => self.header_label(action, labels),
             };
-            PageButton { item, label, back: action == DialogHeaderAction::Back, class, enabled }
+            PageButton { item, label, icon: None, back: action == DialogHeaderAction::Back, class, enabled }
         };
         PageDialog {
             title, frame: intent.frame, natural, presentation, start: header.start.map(button), end: header.end.map(button), side, form,
-            scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL),
+            scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
         }
     }
 
@@ -808,7 +809,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
                 .map(|(label, icon, value)| FormOption { label, icon: Some(icon), selected: view.page.orientation == value }).into();
             (&copy.title, Form { blocks: vec![
                 FormBlock::Tiles { id: D::Presets, entries: vec![FormEntry { label: &view.page.preset, detail: &view.page.size,
-                    icon: None, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), selected: false, enabled: true }], size: TileSize::Preview },
+                    icon: None, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), selected: false, enabled: true, marked: false }], size: TileSize::Preview },
                 row(D::Name, &copy.name, field(D::Name, &view.untitled, "", false)),
                 FormBlock::Heading(&copy.size),
                 row(D::Width, &copy.width_name, field(D::Width, "", "", true)),
@@ -845,7 +846,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
                     blocks.extend(browser.empty.as_deref().map(FormBlock::Note));
                     blocks.push(FormBlock::Tiles { id: D::PresetTiles, size: TileSize::Large, entries: browser.tiles.iter().map(|tile| FormEntry {
                         label: &tile.name, detail: &tile.dimensions, icon: None, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
-                        selected: tile.selected, enabled: tile.enabled,
+                        selected: tile.selected, enabled: tile.enabled, marked: false,
                     }).collect() });
                     blocks.push(FormBlock::Note(&browser.summary.details));
                     blocks.push(row(D::SavePreset, &browser.summary.name, FormControl::Action(&browser.save_label)));
@@ -864,6 +865,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
             FormBlock::Heading(&copy.paper_colors),
             FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
                 label: &choice.name, detail: "", icon: None, swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, enabled: true,
+                marked: false,
             }).collect() },
             FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
         ] }),
