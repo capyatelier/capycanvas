@@ -722,7 +722,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
-            (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Accent),
+            (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Standard),
             (Self::Refine(_) | Self::Separation(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. }), DialogHeaderAction::Primary) => (confirm, true, CapyButton::Accent),
             (Self::ImportPrompt(ImportPromptView::Interpret { cancel, .. }), _) => (cancel, true, CapyButton::Standard),

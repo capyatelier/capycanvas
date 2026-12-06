@@ -12036,6 +12036,13 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
     let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("radius slider");
     let card = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).and_then(|(_, n)| n.bounds()).unwrap();
     assert!(card.y1 > f64::from(viewport[1]) * 0.75, "the sheet sits at the bottom so the canvas preview stays visible");
+    let accent = layer_ui_kit::CapyTheme::light_default().palette.accent.0;
+    let built = host.build_scene(viewport, 1.0, Some(true), 1);
+    assert!(!built.scene.display_list.commands.iter().any(|cmd| {
+        let DrawCmd::QuadSdf { rect, transform, fill, .. } = cmd else { return false };
+        let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+        *fill == accent && f64::from(r.y) >= card.y0 && f64::from(r.max_y()) <= card.y1 + 1.0
+    }), "like GTK's preview sheet, Apply is a plain response");
     let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
     let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_000_000).into_ui_actions().collect();
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [bounds.x1 as f32 - 2.0, y], viewport, 1_100_000).into_ui_actions());
