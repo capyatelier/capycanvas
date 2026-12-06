@@ -17,7 +17,15 @@ pub(crate) fn dropped_paths(dropfiles: &[u8]) -> Vec<Vec<u16>> {
     let field = |offset: usize| dropfiles.get(offset..offset + 4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
     let (Some(start), Some(1)) = (field(0), field(DROPFILES_WIDE_OFFSET)) else { return Vec::new() };
     let list: Vec<u16> = units(dropfiles.get(start as usize..).unwrap_or_default()).collect();
-    list.split(|unit| *unit == 0).take_while(|path| !path.is_empty()).map(<[u16]>::to_vec).collect()
+    multi_string(&list).map(<[u16]>::to_vec).collect()
+}
+
+fn multi_string(list: &[u16]) -> impl Iterator<Item = &[u16]> {
+    list.split(|unit| *unit == 0).take_while(|item| !item.is_empty())
+}
+
+pub(crate) fn language_list(list: &[u16]) -> Vec<String> {
+    multi_string(list).map(String::from_utf16_lossy).collect()
 }
 
 #[cfg(test)]
@@ -37,6 +45,13 @@ mod tests {
     fn unicode_text_round_trips_and_stops_at_its_terminator() {
         assert_eq!(text(&text_bytes("Layer 2 ✓")), "Layer 2 ✓");
         assert_eq!(text(&[b'A', 0, 0, 0, b'B', 0]), "A");
+    }
+
+    #[test]
+    fn preferred_ui_language_lists_read_every_tag_in_order() {
+        let list: Vec<u16> = "ja-JP\0zh-Hant-TW\0en-US\0\0".encode_utf16().collect();
+        assert_eq!(language_list(&list), ["ja-JP", "zh-Hant-TW", "en-US"]);
+        assert!(language_list(&[0, 0]).is_empty());
     }
 
     #[test]

@@ -13,6 +13,16 @@ pub(crate) enum DataRequest {
     Hovered { offer: WlDataOffer, payload: DataPayload },
 }
 
+pub(crate) fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| var(name).filter(|value| !value.is_empty()));
+    let posix = locale.as_deref().is_none_or(|locale| matches!(locale.split('.').next(), Some("C" | "POSIX")));
+    let mut languages = if posix { Vec::new() } else {
+        var("LANGUAGE").map(|list| list.split(':').filter(|tag| !tag.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
+    };
+    languages.extend(locale);
+    languages
+}
+
 pub(crate) struct WaylandServices {
     portal_parent: OnceLock<String>,
     data: calloop::channel::Sender<DataRequest>,
@@ -22,7 +32,9 @@ pub(crate) struct WaylandServices {
 
 impl WaylandServices {
     pub(crate) fn new(data: calloop::channel::Sender<DataRequest>) -> Self {
-        Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), settings: SystemSettingsSource::default() }
+        let languages = posix_languages(|name| std::env::var(name).ok());
+        let settings = SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() });
+        Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), settings }
     }
 
     pub(crate) fn exported(&self, handle: String) {
@@ -76,4 +88,17 @@ impl PlatformServices for WaylandServices {
     }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn posix_locale_variables_give_the_preferred_languages_in_gettext_order() {
+        let languages = |vars: &[(&str, &str)]| super::posix_languages(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned()));
+        assert_eq!(languages(&[("LANGUAGE", "ja:fr"), ("LANG", "de_DE.UTF-8")]), ["ja", "fr", "de_DE.UTF-8"]);
+        assert_eq!(languages(&[("LC_ALL", "zh_TW.UTF-8"), ("LC_MESSAGES", "fr_FR"), ("LANG", "de_DE")]), ["zh_TW.UTF-8"]);
+        assert_eq!(languages(&[("LC_MESSAGES", ""), ("LANG", "es_ES.UTF-8")]), ["es_ES.UTF-8"]);
+        assert_eq!(languages(&[("LANGUAGE", "ja"), ("LANG", "C.UTF-8")]), ["C.UTF-8"], "gettext ignores LANGUAGE in the C locale");
+        assert!(languages(&[("LANGUAGE", "ja")]).is_empty());
+    }
 }

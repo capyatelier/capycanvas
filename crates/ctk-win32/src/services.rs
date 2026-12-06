@@ -6,6 +6,17 @@ use ctk_runtime::services::{
     PlatformServices, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 
+fn preferred_ui_languages() -> Vec<String> {
+    const MUI_LANGUAGE_NAME: u32 = 8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, buffer: *mut u16, length: *mut u32) -> i32; }
+    let (mut count, mut length) = (0, 0);
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, std::ptr::null_mut(), &mut length) } == 0 || length == 0 { return Vec::new(); }
+    let mut buffer = vec![0; length as usize];
+    if unsafe { GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, buffer.as_mut_ptr(), &mut length) } == 0 { return Vec::new(); }
+    crate::transfer::language_list(&buffer)
+}
+
 pub(crate) struct Win32Services {
     hwnd: Arc<AtomicUsize>,
     app: Mutex<Option<&'static str>>,
@@ -14,7 +25,9 @@ pub(crate) struct Win32Services {
 
 impl Win32Services {
     pub(crate) fn new(hwnd: Arc<AtomicUsize>) -> Self {
-        Self { hwnd, app: Mutex::default(), settings: SystemSettingsSource::default() }
+        let languages = preferred_ui_languages();
+        let settings = SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() });
+        Self { hwnd, app: Mutex::default(), settings }
     }
 
     pub(crate) fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }

@@ -545,7 +545,7 @@ fn spawn_shell_thread(
                 },
                 compositor: Box::new(AndroidCompositorPlatform { host, requests }),
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
-                services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+                services: Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(host.languages())),
                 initial_scale: f64::from(view.density).max(0.5),
                 form_factor: FormFactor::from_smallest_display_width(view.smallest_display_dp),
             };

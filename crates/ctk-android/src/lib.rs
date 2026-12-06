@@ -17,12 +17,22 @@ pub use looper::FrameTimeline;
 #[cfg(target_os = "android")]
 pub use shell::{AndroidEmbeddedSurface, AndroidRuntimePlatform};
 
+pub(crate) fn locale_tags(list: &str) -> Vec<String> {
+    list.split(',').map(str::trim).filter(|tag| !tag.is_empty()).map(str::to_owned).collect()
+}
+
 pub fn jni_entry<T>(fallback: T, body: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(fallback)
 }
 
 #[cfg(test)]
 mod jni_tests {
+    #[test]
+    fn a_locale_list_gives_its_language_tags_in_order() {
+        assert_eq!(super::locale_tags("ja-JP,zh-Hant-TW,en-US"), ["ja-JP", "zh-Hant-TW", "en-US"]);
+        assert!(super::locale_tags("").is_empty());
+    }
+
     #[test]
     fn a_panicking_jni_call_returns_its_fallback_instead_of_unwinding_into_java() {
         assert_eq!(super::jni_entry(-1, || -> i32 { std::panic::resume_unwind(Box::new("load failed")) }), -1);

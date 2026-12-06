@@ -37,7 +37,7 @@ use layer_ui::proof_panel::ProofAction;
 use layer_ui::{
     BubbleAction, CanvasCursor, ColorAction, ColorWheelPart, ContactPhase, DocumentLocation,
     EffectAction, Localizer, NumericOperation, PointerButton, PointerKind, ResizeEdge,
-    TouchPolicy, UiAction, UiChange, UiInput, UiLanguage, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
+    TouchPolicy, UiAction, UiChange, UiInput, UiSession, UiSnapshot, WorkspacePreset, format_window_title,
 };
 use layer_workspace::{Owner as WorkspaceOwner, StoreWorker, WorkspaceController, WorkspaceInput};
 use std::collections::{BTreeMap, HashMap};
@@ -413,13 +413,11 @@ struct OwnerExit {
     comp_tx: CompSender,
 }
 
-fn saved_launch_settings(services: &dyn HostServices) -> (Option<String>, Arc<Localizer>) {
+fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime::services::PlatformServices) -> (Option<String>, Arc<Localizer>) {
     let saved = services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
-    let localization = match saved.as_deref() {
-        Some(saved) => layer_ui::launch_localization(saved, &[]),
-        None => Localizer::shared(UiLanguage::English),
-    };
-    (saved, localization)
+    let languages = platform.system_settings().current().languages.clone();
+    let preferred: Vec<&str> = languages.iter().map(String::as_str).collect();
+    (saved.clone(), layer_ui::launch_localization(saved.as_deref().unwrap_or_default(), &preferred))
 }
 
 impl Drop for OwnerExit {
@@ -2805,7 +2803,7 @@ impl OwnerRuntime {
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Self, String> {
-        let (saved_settings, localization) = saved_launch_settings(init.services.as_ref());
+        let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
@@ -4140,6 +4138,7 @@ fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_ui::UiLanguage;
     use super::requests::{Opened, read_open};
     use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;
@@ -5029,6 +5028,27 @@ mod tests {
         for keysym in [0x1008ff11, 0x1008ff12, 0x1008ff13, 0x1008ff16, 0x1008ff17] {
             let Some(layer_ui::UiInput::Key { key, .. }) = key_press_to_ui_input(&key(keysym), true, Default::default()) else { panic!("{keysym:#x} is dropped") };
             assert!(layer_ui::KeyChord::new(&key, Default::default()).validate().is_ok(), "{keysym:#x} -> {key}");
+        }
+    }
+
+    #[test]
+    fn launch_follows_the_system_languages_unless_the_saved_settings_choose_one() {
+        let explicit = br#"{"language":{"Explicit":"en"}}"#.to_vec();
+        for (saved, languages, expected) in [
+            (None, vec!["ja-JP", "en-US"], UiLanguage::Japanese),
+            (None, vec!["xx-XX", "zh_TW.UTF-8"], UiLanguage::TraditionalChinese),
+            (None, vec![], UiLanguage::English),
+            (Some(explicit), vec!["ja-JP"], UiLanguage::English),
+        ] {
+            let dir = std::env::temp_dir().join(format!("capy-launch-language-{}", layer_core::PortableId::random()));
+            let roots = layer_host::StorageRoots::within(&dir);
+            if let Some(saved) = &saved {
+                std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+                std::fs::write(roots.settings(), saved).unwrap();
+            }
+            let owner = super::fixture::OwnerFixture::launch([1200, 800], Some(roots), languages.iter().map(|tag| (*tag).to_owned()).collect());
+            assert_eq!(owner.language(), expected, "{languages:?}");
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

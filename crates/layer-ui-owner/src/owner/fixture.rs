@@ -1,4 +1,5 @@
 use super::*;
+use layer_ui::UiLanguage;
 use ctk_headless::SyntheticClock;
 use layer_canvas_host::platform::CanvasPlatform;
 use layer_canvas_host::render_thread::DetachedWorker;
@@ -57,6 +58,10 @@ impl OwnerFixture {
     }
 
     pub(super) fn with_storage(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>) -> Self {
+        Self::launch(initial_logical, storage, Vec::new())
+    }
+
+    pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -80,7 +85,8 @@ impl OwnerFixture {
         });
         let (status_activity, status) = mpsc::channel();
         let services = FixtureServices(storage);
-        let (saved_settings, localization) = saved_launch_settings(&services);
+        let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
+        let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let init = OwnerInit {
@@ -88,7 +94,7 @@ impl OwnerFixture {
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
             services: Arc::new(services),
-            platform: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            platform,
             shell: Arc::new(DetachedShell),
             waker: waker.clone(),
             initial_logical,
@@ -122,6 +128,10 @@ impl OwnerFixture {
         self.deliver();
         let _ = self.body.render();
         self.worker.handle_commands();
+    }
+
+    pub(super) fn language(&self) -> UiLanguage {
+        self.body.app().rt.session.localization().language()
     }
 
     pub(super) fn host_requests_busy(&self) -> bool {

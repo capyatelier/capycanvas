@@ -283,6 +283,7 @@ pub struct SystemSettings {
     pub caret_blink_ms: Option<u32>,
     pub clock_24h: Option<bool>,
     pub window_controls: Option<ctk::WindowControlOrder>,
+    pub languages: Vec<String>,
 }
 
 impl Default for SystemSettings {
@@ -297,6 +298,7 @@ impl Default for SystemSettings {
             caret_blink_ms: None,
             clock_24h: None,
             window_controls: None,
+            languages: Vec::new(),
         }
     }
 }
@@ -332,6 +334,12 @@ impl SystemSettingsSource {
 #[derive(Default)]
 pub struct UnsupportedServices {
     settings: SystemSettingsSource,
+}
+
+impl UnsupportedServices {
+    pub fn with_languages(languages: Vec<String>) -> Self {
+        Self { settings: SystemSettingsSource::new(SystemSettings { languages, ..SystemSettings::default() }) }
+    }
 }
 
 impl PlatformServices for UnsupportedServices {

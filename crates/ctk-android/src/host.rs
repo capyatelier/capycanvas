@@ -174,6 +174,22 @@ impl Host {
         ]);
     }
 
+    pub(crate) fn languages(&self) -> Vec<String> {
+        let Ok(mut env) = self.vm.attach_current_thread_permanently() else { return Vec::new() };
+        let tags = env.call_static_method("android/os/LocaleList", "getDefault", "()Landroid/os/LocaleList;", &[])
+            .and_then(|list| list.l())
+            .and_then(|list| env.call_method(&list, "toLanguageTags", "()Ljava/lang/String;", &[]))
+            .and_then(|tags| tags.l())
+            .and_then(|tags| env.get_string(&JString::from(tags)).map(String::from));
+        match tags {
+            Ok(tags) => crate::locale_tags(&tags),
+            Err(_) => {
+                let _ = env.exception_clear();
+                Vec::new()
+            }
+        }
+    }
+
     pub(crate) fn finish(&self) {
         self.call_static("finish", "()V", &[]);
     }

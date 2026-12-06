@@ -124,7 +124,8 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             },
             compositor,
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
-            services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+            services: Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(
+                objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()).collect())),
             initial_scale: opened.scale,
             form_factor: opened.form_factor,
         };
