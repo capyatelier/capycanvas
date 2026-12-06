@@ -3226,7 +3226,7 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
 }
 
 #[test]
-fn a_tap_only_control_yields_unclaimed_drags_to_its_draggable_ancestor_and_keeps_its_taps() {
+fn a_tap_only_control_shows_its_press_yields_unclaimed_drags_to_its_ancestor_and_keeps_its_taps() {
     use crate::{Component, ComponentInput, Components, GestureOffers};
 
     const BODY: u8 = 1;
@@ -3260,26 +3260,34 @@ fn a_tap_only_control_yields_unclaimed_drags_to_its_draggable_ancestor_and_keeps
         }
     }
 
-    for (body, drag_owner) in [(GestureOffers::DRAG, BODY), (GestureOffers::NONE, BUTTON)] {
+    let pressed = |components: &Components<Panel>| components.pressed().map(|(_, target)| *target);
+    for (body, axis, drag_owner) in [(GestureOffers::DRAG, [1., 0.], BODY), (GestureOffers::SCROLL, [0., 1.], BODY), (GestureOffers::NONE, [1., 0.], BUTTON)] {
         let mut components = Components::new();
         components.push(Panel);
         let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200., 100.], 1., 0.);
         components.build_scene(&(), [200., 100.], 1., &mut assembly.splice_target());
         let mut probe = Probe { body, received: Vec::new() };
-        let mut route = |phase, x: f32, ms: u64| {
-            let event = PointerEvent::touch(1, phase, [x, 40.], [200., 100.], ms * 1_000_000);
+        let mut route = |components: &mut Components<Panel>, phase, travel: f32, ms: u64| {
+            let event = PointerEvent::touch(1, phase, [40. + axis[0] * travel, 40. + axis[1] * travel], [200., 100.], ms * 1_000_000);
             let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
             let _ = components.route_mounted_pointer(&mut probe, &assembly.hits, &[], event, hit);
             std::mem::take(&mut probe.received)
         };
 
-        let dragged: Vec<_> = [(PointerPhase::Down, 40., 10), (PointerPhase::Move, 70., 20), (PointerPhase::Up, 90., 30)]
-            .into_iter().flat_map(|(phase, x, ms)| route(phase, x, ms)).collect();
+        let mut dragged = route(&mut components, PointerPhase::Down, 0., 10);
+        assert_eq!(pressed(&components), Some(BUTTON), "{body:?}: a finger press shows on the control at once");
+        dragged.extend(route(&mut components, PointerPhase::Move, 30., 20));
+        assert_eq!(pressed(&components) == Some(BUTTON), drag_owner == BUTTON, "{body:?}: a drag won elsewhere drops the press");
+        dragged.extend(route(&mut components, PointerPhase::Up, 50., 30));
         assert_eq!(dragged.first(), Some(&(drag_owner, PointerPhase::Down)), "{body:?}: {dragged:?}");
         assert!(dragged.iter().all(|(target, _)| *target == drag_owner), "{body:?}: {dragged:?}");
+        assert_eq!(pressed(&components), None);
 
-        let tapped: Vec<_> = [(PointerPhase::Down, 40., 1_000), (PointerPhase::Up, 41., 1_050)]
-            .into_iter().flat_map(|(phase, x, ms)| route(phase, x, ms)).collect();
+        let mut tapped = route(&mut components, PointerPhase::Down, 0., 1_000);
+        assert_eq!(pressed(&components), Some(BUTTON));
+        assert!(tapped.is_empty() || drag_owner == BUTTON, "{body:?}: activation waits for the release");
+        tapped.extend(route(&mut components, PointerPhase::Up, 1., 1_050));
         assert_eq!(tapped, [(BUTTON, PointerPhase::Down), (BUTTON, PointerPhase::Up)], "{body:?}: a tap stays on the control");
+        assert_eq!(pressed(&components), None);
     }
 }

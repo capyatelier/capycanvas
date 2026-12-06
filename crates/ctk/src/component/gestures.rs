@@ -81,6 +81,7 @@ pub(super) struct MountedContacts<C: Component> {
     down: Option<PointerEvent>,
     paths: Vec<OfferPath<C>>,
     winner: Option<(ComponentHit<C>, Intent)>,
+    press: Option<(C::Key, C::Target)>,
     directional: Option<DirectionalClaim<C>>,
     hold_drag: bool,
     held: bool,
@@ -91,7 +92,7 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false }
+            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false }
     }
     pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy, context: bool) -> Self {
         let mut group = Self::new(event.source, policy);
@@ -192,9 +193,16 @@ impl<C: Component> Components<C> {
                 g.held = g.hold_drag && handled;
                 out.0.merge(update);
             }
+            self.settle_press(&mut g);
         }
         self.gestures = Some(g);
         out
+    }
+
+    fn settle_press(&mut self, g: &mut MountedContacts<C>) where C::Target: PartialEq {
+        if let Some(press) = g.press.take() && self.interaction.pressed.as_ref() == Some(&press) {
+            self.interaction.take_pressed();
+        }
     }
 
     pub(crate) fn route_mounted_pointer(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
@@ -221,6 +229,10 @@ impl<C: Component> Components<C> {
             }
             let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));
             group.directional = directional;
+            if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0) {
+                group.press = Some((leaf.owner.clone(), leaf.target.clone()));
+                self.interaction.set_pressed(group.press.clone());
+            }
             down_path = Some(path);
             self.gestures = Some(group);
         }
@@ -302,6 +314,7 @@ impl<C: Component> Components<C> {
                 }
             }
         }
+        if ended || g.winner.is_some() || g.suppressed { self.settle_press(&mut g); }
         if !ended { self.gestures = Some(g); }
         (out, transition)
     }
