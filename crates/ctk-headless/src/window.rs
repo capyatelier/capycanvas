@@ -201,10 +201,8 @@ impl HeadlessWindowState {
         opened_input_ns: u64,
     ) -> (Vec<(PopupSlot, u64)>, u32, [u32; 2]) {
         let mut closed = Vec::new();
-        if slot == PopupSlot::Menu {
-            if let Some(prev) = self.active_tooltip.take() {
-                closed.push((PopupSlot::Tooltip, prev.generation));
-            }
+        if slot == PopupSlot::Menu && let Some(prev) = self.active_tooltip.take() {
+            closed.push((PopupSlot::Tooltip, prev.generation));
         }
         if let Some(prev) = self.popup_mut(slot).take()
             && prev.generation != generation

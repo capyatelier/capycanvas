@@ -114,7 +114,7 @@ impl ToplevelStateFlags {
 
 pub(crate) fn parse_toplevel_states(states: &[u8]) -> ToplevelStateFlags {
     let mut flags = ToplevelStateFlags::default();
-    for chunk in states.chunks_exact(4) {
+    for chunk in states.as_chunks::<4>().0 {
         let raw = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if raw == xdg_toplevel::State::Maximized as u32 {
             flags.maximized = true;
@@ -145,7 +145,7 @@ pub(crate) fn parse_wm_capabilities(raw: &[u8]) -> WindowCapabilities {
         maximize: false,
         minimize: false,
     };
-    for chunk in raw.chunks_exact(4) {
+    for chunk in raw.as_chunks::<4>().0 {
         let value = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         if value == xdg_toplevel::WmCapabilities::WindowMenu as u32 {
             caps.window_menu = true;
@@ -2236,18 +2236,17 @@ impl ShellState {
                 }
             }
             ShellCmd::ShowWindowMenu(pos) => {
-                if self.pending_capabilities.window_menu {
-                    if let (Some(seat), Some(serial)) =
+                if self.pending_capabilities.window_menu
+                    && let (Some(seat), Some(serial)) =
                         (&self.seat, self.serials.window_menu_serial())
-                    {
-                        self.xdg_toplevel.show_window_menu(
-                            seat,
-                            serial,
-                            pos[0].round() as i32,
-                            pos[1].round() as i32,
-                        );
-                        let _ = conn.flush();
-                    }
+                {
+                    self.xdg_toplevel.show_window_menu(
+                        seat,
+                        serial,
+                        pos[0].round() as i32,
+                        pos[1].round() as i32,
+                    );
+                    let _ = conn.flush();
                 }
             }
             ShellCmd::SetLogicalSize(size) => {
@@ -2718,16 +2717,17 @@ impl Dispatch<WlSurface, ()> for ShellState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_surface::Event::PreferredBufferScale { factor } = event {
-            if !state.has_fractional_scale && factor > 0 {
-                let new_scale = factor as f64;
-                if (state.scale - new_scale).abs() > 1e-4 {
-                    state.scale = new_scale;
-                    let configured = state.shared.shell.layout.load().configured;
-                    state.update_layout(configured, configured);
-                    if configured {
-                        state.send_configure(0, state.pending_resizing, 0);
-                    }
+        if let wl_surface::Event::PreferredBufferScale { factor } = event
+            && !state.has_fractional_scale
+            && factor > 0
+        {
+            let new_scale = factor as f64;
+            if (state.scale - new_scale).abs() > 1e-4 {
+                state.scale = new_scale;
+                let configured = state.shared.shell.layout.load().configured;
+                state.update_layout(configured, configured);
+                if configured {
+                    state.send_configure(0, state.pending_resizing, 0);
                 }
             }
         }
@@ -2855,17 +2855,15 @@ impl Dispatch<WpFractionalScaleV1, ()> for ShellState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            if scale > 0 {
-                state.has_fractional_scale = true;
-                let new_scale = scale as f64 / 120.0;
-                if (state.scale - new_scale).abs() > 1e-4 {
-                    state.scale = new_scale;
-                    let configured = state.shared.shell.layout.load().configured;
-                    state.update_layout(configured, configured);
-                    if configured {
-                        state.send_configure(0, state.pending_resizing, 0);
-                    }
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event && scale > 0 {
+            state.has_fractional_scale = true;
+            let new_scale = scale as f64 / 120.0;
+            if (state.scale - new_scale).abs() > 1e-4 {
+                state.scale = new_scale;
+                let configured = state.shared.shell.layout.load().configured;
+                state.update_layout(configured, configured);
+                if configured {
+                    state.send_configure(0, state.pending_resizing, 0);
                 }
             }
         }
@@ -2893,31 +2891,27 @@ impl Dispatch<WlOutput, ()> for ShellState {
                 height,
                 refresh,
             } => {
-                if let WEnum::Value(f) = flags {
-                    if f.contains(wl_output::Mode::Current) {
-                        if width > 0 && height > 0 && state.output_extent.is_none() {
-                            state.output_extent = Some([width as u32, height as u32]);
-                        }
-                        if refresh > 0 {
-                            let hz = refresh as f64 / 1000.0;
-                            if hz >= 30.0 {
-                                state.refresh_hz = hz;
-                                state.update_layout(state.shared.shell.layout.load().configured, false);
-                            }
+                if let WEnum::Value(f) = flags && f.contains(wl_output::Mode::Current) {
+                    if width > 0 && height > 0 && state.output_extent.is_none() {
+                        state.output_extent = Some([width as u32, height as u32]);
+                    }
+                    if refresh > 0 {
+                        let hz = refresh as f64 / 1000.0;
+                        if hz >= 30.0 {
+                            state.refresh_hz = hz;
+                            state.update_layout(state.shared.shell.layout.load().configured, false);
                         }
                     }
                 }
             }
-            wl_output::Event::Scale { factor } => {
-                if !state.has_fractional_scale && factor > 0 {
-                    let new_scale = factor as f64;
-                    if (state.scale - new_scale).abs() > 1e-4 {
-                        state.scale = new_scale;
-                        let configured = state.shared.shell.layout.load().configured;
-                        state.update_layout(configured, configured);
-                        if configured {
-                            state.send_configure(0, state.pending_resizing, 0);
-                        }
+            wl_output::Event::Scale { factor } if !state.has_fractional_scale && factor > 0 => {
+                let new_scale = factor as f64;
+                if (state.scale - new_scale).abs() > 1e-4 {
+                    state.scale = new_scale;
+                    let configured = state.shared.shell.layout.load().configured;
+                    state.update_layout(configured, configured);
+                    if configured {
+                        state.send_configure(0, state.pending_resizing, 0);
                     }
                 }
             }
@@ -3119,17 +3113,13 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
                 bound = true;
             }
-            if state.tablet_seat.is_none() {
-                if let Some(mgr) = &state.tablet_manager {
-                    state.tablet_seat = Some(mgr.get_tablet_seat(seat, qh, ()));
-                    bound = true;
-                }
+            if state.tablet_seat.is_none() && let Some(mgr) = &state.tablet_manager {
+                state.tablet_seat = Some(mgr.get_tablet_seat(seat, qh, ()));
+                bound = true;
             }
-            if state.text_input.is_none() {
-                if let Some(mgr) = &state.text_input_manager {
-                    state.text_input = Some(mgr.get_text_input(seat, qh, ()));
-                    bound = true;
-                }
+            if state.text_input.is_none() && let Some(mgr) = &state.text_input_manager {
+                state.text_input = Some(mgr.get_text_input(seat, qh, ()));
+                bound = true;
             }
             if bound {
                 let _ = conn.flush();

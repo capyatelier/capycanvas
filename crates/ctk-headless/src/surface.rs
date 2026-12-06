@@ -174,6 +174,8 @@ pub(crate) struct PresentationCompletion {
     pub(crate) fire_frame_callback: bool,
 }
 
+type Viewport = ((f64, f64, f64, f64), (i32, i32));
+
 #[derive(Default)]
 struct CanvasFeedback {
     pending: Vec<u64>,
@@ -200,8 +202,8 @@ struct PresentationDriverInner {
     main_frame_callback_pending: AtomicBool,
     main_presents: AtomicU64,
     popup_presents: AtomicU64,
-    main_viewport: Mutex<Option<((f64, f64, f64, f64), (i32, i32))>>,
-    popup_viewports: Mutex<HashMap<PopupSlot, ((f64, f64, f64, f64), (i32, i32))>>,
+    main_viewport: Mutex<Option<Viewport>>,
+    popup_viewports: Mutex<HashMap<PopupSlot, Viewport>>,
     acked_main_configure: Mutex<Option<(u32, [u32; 2])>>,
     acked_popup_configures: Mutex<Vec<(PopupSlot, u32, [u32; 2])>>,
     last_main_frame: Mutex<Option<OffscreenFrameSnapshot>>,

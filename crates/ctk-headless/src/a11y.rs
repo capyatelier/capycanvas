@@ -41,23 +41,23 @@ impl AccessibilityShared {
         for (id, node) in &update.nodes {
             self.nodes.insert(*id, node.clone());
         }
-        if let Some(root) = self.tree.as_ref().map(|tree| tree.root) {
-            if self.nodes.contains_key(&root) {
-                let mut reachable = HashSet::with_capacity(self.nodes.len());
-                let mut queue = VecDeque::new();
-                reachable.insert(root);
-                queue.push_back(root);
-                while let Some(id) = queue.pop_front() {
-                    if let Some(node) = self.nodes.get(&id) {
-                        for &child in node.children() {
-                            if reachable.insert(child) {
-                                queue.push_back(child);
-                            }
+        if let Some(root) = self.tree.as_ref().map(|tree| tree.root)
+            && self.nodes.contains_key(&root)
+        {
+            let mut reachable = HashSet::with_capacity(self.nodes.len());
+            let mut queue = VecDeque::new();
+            reachable.insert(root);
+            queue.push_back(root);
+            while let Some(id) = queue.pop_front() {
+                if let Some(node) = self.nodes.get(&id) {
+                    for &child in node.children() {
+                        if reachable.insert(child) {
+                            queue.push_back(child);
                         }
                     }
                 }
-                self.nodes.retain(|id, _| reachable.contains(id));
             }
+            self.nodes.retain(|id, _| reachable.contains(id));
         }
         self.updates.push(update);
     }
