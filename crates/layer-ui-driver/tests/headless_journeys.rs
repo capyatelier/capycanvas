@@ -1614,7 +1614,11 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
             payload: Some(DataPayload { files: files.iter().map(FileHandle::local).collect(), ..DataPayload::default() }),
             feedback: feedback.clone(), time_ns: headless.clock().now_ns(),
         }));
+        headless.sync_shell();
         headless.advance_frame();
+        if matches!(phase, DropPhase::Enter | DropPhase::Move) {
+            assert!(wait_until(Duration::from_secs(10), || feedback.accepts().is_some()), "the app answers the drag over {at:?}");
+        }
         headless.wait_idle(Duration::from_secs(10)).unwrap();
         feedback.accepts()
     };
@@ -1652,8 +1656,7 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
         s.document.tabs.len() == tabs && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
     });
     let header_text = |starts: &str| {
-        headless.advance_frame();
-        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
         let header = app.query_inventory().unwrap().header.rect;
         let run = app.query_inventory().unwrap().text_runs.into_iter().find(|run| run.text.starts_with(starts) && run.rect[1] < header[1] + header[3])
             .unwrap_or_else(|| panic!("{starts} is painted in the header"));
