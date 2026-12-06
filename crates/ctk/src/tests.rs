@@ -3665,3 +3665,44 @@ fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handle
     assert_eq!(press(&[(Down, 150.), (Up, 150.)]), vec![(2, Down, false, Some(ContainerHandle::Grip)), (2, Up, true, None)]);
     assert_eq!(press(&[(Down, 250.), (Up, 250.)]), vec![(3, Down, true, None), (3, Up, false, None)]);
 }
+
+#[test]
+fn a_mouse_press_holds_only_on_parts_that_declare_a_mouse_hold() {
+    use crate::{Component, ComponentInput, Components, WindowShell};
+
+    type Held = std::rc::Rc<std::cell::RefCell<Vec<u8>>>;
+    struct Rows(Held);
+    impl Component for Rows {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
+        fn holds_from_mouse(_: &(), target: &u8) -> bool { *target == 2 }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(event, _) if event.phase == PointerPhase::Down => Update::consumed().with_capture().with_long_press(),
+                ComponentInput::LongPress(_) => { self.0.borrow_mut().extend(hit.map(|h| h.target)); Update::consumed() }
+                _ => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    let mut hits = OwnedHits::new();
+    for (target, x) in [(1u8, 0.), (2, 100.)] {
+        hits.push_shaped_cursor(Rect::new(x, 0., 100., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, target);
+    }
+    for (x, expected) in [(50., vec![]), (150., vec![2u8])] {
+        let held = Held::default();
+        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut components = Components::new();
+        components.push(Rows(held.clone()));
+        let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
+            PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x, 50.], [400., 100.], 10_000_000), |_, _, _, _, _| false, |_, _| ());
+        let _ = components.tick_gesture(&mut (), 10_000_000 + crate::LONG_PRESS_NS);
+        assert_eq!(held.take(), expected, "mouse hold at x {x}");
+    }
+}

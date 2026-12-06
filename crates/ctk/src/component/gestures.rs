@@ -103,8 +103,9 @@ impl<C: Component> MountedContacts<C> {
         group
     }
     pub(super) fn held_for_drag(&self) -> bool { self.held }
+    fn holds(&self) -> bool { crate::allows_long_press(self.source) || self.direct }
     pub(super) fn deadline(&self) -> Option<u64> {
-        (!self.suppressed && self.winner.is_none() && (crate::allows_long_press(self.source) || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&
+        (!self.suppressed && self.winner.is_none() && (self.holds() || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&
             self.paths.first()?.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len())))
             .then(|| self.recognizer.repeat_deadline()).flatten()
     }
@@ -177,7 +178,7 @@ impl<C: Component> Components<C> {
         if g.deadline().is_some() && let Some(intent) = g.recognizer.advance(now_ns) {
             let first = g.winner.is_none();
             if first { g.select(intent); }
-            if (!g.hold_drag || crate::allows_long_press(g.source)) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
+            if (!g.hold_drag || g.holds()) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
                 let ev = g.event(intent, PointerPhase::Move, first);
                 let input = if g.paths.len() == 1 && let Some(down) = &g.down {
                     let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);

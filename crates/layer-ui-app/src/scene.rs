@@ -76,6 +76,9 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
+    fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
+        ctx.layout().parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
+    }
     fn container_handle(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ContainerHandle> {
         use workspace::WorkspacePart as W;
         Some(match ctx.layout().parts.workspace(*hit)? {

@@ -120,6 +120,7 @@ pub trait Component: Sized {
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
     fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn activate_on(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> crate::ActivateOn { crate::ActivateOn::Release }
+    fn holds_from_mouse(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn container_handle(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<crate::ContainerHandle> { None }
     fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
         contact_gestures::Policy::logical(1.)
@@ -1009,8 +1010,8 @@ impl<C: Component> Components<C> {
                 }
             },
         );
-        if is_down && resp.requests_capture() && event.gesture.is_none() && crate::allows_long_press(event.source)
-            && let Some(hit) = hit {
+        if is_down && resp.requests_capture() && event.gesture.is_none()
+            && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
             let context = C::holds_for_context(ctx, &hit.0.target);
             if context || resp.long_press {
                 self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, C::gesture_policy(ctx), context));
