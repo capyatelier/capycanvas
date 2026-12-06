@@ -198,17 +198,17 @@ fn run_recipe(
             }
             continue;
         }
-        if kind == "show-panel" {
-            let (tab, label) = target.split_once('/').expect("panel search recipe");
-            if locate(query).is_some() { continue; }
-            if let Some(rect) = locate(&format!("tab:{tab}")) {
+        if kind == "show-panel" || kind == "command" {
+            let (tab, label) = if kind == "command" { ("", target) } else { target.split_once('/').expect("panel search recipe") };
+            if kind == "show-panel" && locate(query).is_some() { continue; }
+            if let Some(rect) = (!tab.is_empty()).then(|| locate(&format!("tab:{tab}"))).flatten() {
                 click(&mut perform, center(rect));
                 continue;
             }
             perform(&[Event::Key(0xffe3, true), Event::Key(0xffe1, true), Event::Key(0x70, true), Event::Key(0x70, false), Event::Key(0xffe1, false), Event::Key(0xffe3, false), Event::Wait(300)]);
             if locate("command-search").is_none() { return Some(outcome) }
             let mut keys = Vec::new();
-            for ch in label.to_ascii_lowercase().chars() {
+            for ch in label.to_lowercase().chars().filter(char::is_ascii) {
                 keys.push(Event::Key(ch as u32, true));
                 keys.push(Event::Key(ch as u32, false));
             }
@@ -216,6 +216,7 @@ fn run_recipe(
             perform(&keys);
             let Some(rect) = locate(&format!("search-result:{label}")) else { outcome.cleanup.splice(..0, escape()); return Some(outcome) };
             click(&mut perform, center(rect));
+            perform(&[Event::Wait(400)]);
             continue;
         }
         if kind == "activate" {
