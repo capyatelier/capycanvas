@@ -359,6 +359,13 @@ impl PopupSlotTracker {
         }
     }
 
+    pub fn on_detach(&mut self) {
+        self.pending_configure = None;
+        self.current_extent = None;
+        self.shown_gen = None;
+        self.dirty = false;
+    }
+
     pub fn on_close(&mut self, generation: u64) {
         self.closed_gen = self.closed_gen.max(generation);
         self.shown_gen = self.shown_gen.filter(|shown| *shown > self.closed_gen);
@@ -1226,6 +1233,16 @@ impl<App: CtkApp> CompositorLoop<App> {
                     PopupSlot::Tooltip => &mut self.tooltip_popup,
                 };
                 target.close(generation, &self.shared.telemetry);
+                self.platform.popup_closed(slot, generation);
+            }
+            CompMsg::PopupDetach { slot, generation } => {
+                let target = match slot {
+                    PopupSlot::Menu => &mut self.menu_popup,
+                    PopupSlot::Tooltip => &mut self.tooltip_popup,
+                };
+                target.tracker.on_detach();
+                target.publish_shown(&self.shared.telemetry);
+                self.platform.popup_closed(slot, generation);
             }
             CompMsg::Lifecycle(_) | CompMsg::Shutdown => {}
         }

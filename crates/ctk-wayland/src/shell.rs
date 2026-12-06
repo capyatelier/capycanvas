@@ -1167,6 +1167,8 @@ pub(crate) trait PopupSurfaceOps<S, P> {
 pub(crate) struct WaylandPopupSlots<S, P> {
     menu: Option<ActivePopupMapping<S, P>>,
     tooltip: Option<ActivePopupMapping<S, P>>,
+    draining: [Option<u64>; 2],
+    deferred: [Option<PopupOpenSpec>; 2],
     next_mapping_id: u64,
     next_reposition_token: u32,
 }
@@ -1176,9 +1178,18 @@ impl<S, P> Default for WaylandPopupSlots<S, P> {
         Self {
             menu: None,
             tooltip: None,
+            draining: [None; 2],
+            deferred: [None, None],
             next_mapping_id: 1,
             next_reposition_token: 1,
         }
+    }
+}
+
+fn slot_index(slot: PopupSlot) -> usize {
+    match slot {
+        PopupSlot::Menu => 0,
+        PopupSlot::Tooltip => 1,
     }
 }
 
@@ -1232,29 +1243,57 @@ impl<S, P> WaylandPopupSlots<S, P> {
         mut set_mapped: impl FnMut(PopupSlot, bool),
         ops: &mut impl PopupSurfaceOps<S, P>,
     ) {
+        let index = slot_index(slot);
+        let deferred = self.deferred[index].as_ref().map(|spec| spec.generation);
         if let Some(expected) = expected_generation
-            && self
-                .slot(slot)
-                .as_ref()
-                .is_none_or(|active| active.generation != expected)
+            && self.slot(slot).as_ref().is_none_or(|active| active.generation != expected)
+            && deferred != Some(expected)
         {
             return;
         }
         let removed = self.slot_mut(slot).take();
         set_mapped(slot, false);
         router.set_popup_generation(slot, None);
+        if let Some(generation) = self.deferred[index].take().map(|spec| spec.generation)
+            && notify_ui
+        {
+            ui_tx.send(ShellUiMsg::PopupDismissed { slot, generation });
+        }
         if let Some(active) = removed {
             let _ = comp_tx.send(CompMsg::PopupClose {
                 slot,
                 generation: active.generation,
             });
             ops.destroy_popup(slot, active.xdg_surface, active.xdg_popup);
+            self.draining[index] = Some(active.generation);
             if notify_ui {
                 ui_tx.send(ShellUiMsg::PopupDismissed {
                     slot,
                     generation: active.generation,
                 });
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_popup_cleared(
+        &mut self,
+        slot: PopupSlot,
+        generation: u64,
+        configured: bool,
+        comp_tx: &CompSender,
+        ui_tx: &ShellUiSender,
+        router: &mut InputRouter,
+        set_mapped: impl FnMut(PopupSlot, bool),
+        ops: &mut impl PopupSurfaceOps<S, P>,
+    ) {
+        let index = slot_index(slot);
+        if self.draining[index] != Some(generation) {
+            return;
+        }
+        self.draining[index] = None;
+        if let Some(spec) = self.deferred[index].take() {
+            self.open_popup(spec, configured, comp_tx, ui_tx, router, set_mapped, ops);
         }
     }
 
@@ -1315,7 +1354,9 @@ impl<S, P> WaylandPopupSlots<S, P> {
                 return;
             }
             if let Some(old) = self.slot_mut(spec.slot).take() {
+                let _ = comp_tx.send(CompMsg::PopupDetach { slot: spec.slot, generation: old.generation });
                 ops.destroy_popup(spec.slot, old.xdg_surface, old.xdg_popup);
+                self.draining[slot_index(spec.slot)] = Some(old.generation);
             }
         } else if self.slot(spec.slot).is_some() {
             self.close_if_generation(
@@ -1328,6 +1369,12 @@ impl<S, P> WaylandPopupSlots<S, P> {
                 &mut set_mapped,
                 ops,
             );
+        }
+        let index = slot_index(spec.slot);
+        if self.draining[index].is_some() {
+            router.set_popup_generation(spec.slot, None);
+            self.deferred[index] = Some(spec);
+            return;
         }
         let mapping_id = self.alloc_mapping_id();
         let tag = PopupTag {
@@ -1483,12 +1530,9 @@ impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
         let _ = self.conn.flush();
     }
 
-    fn destroy_popup(&mut self, slot: PopupSlot, xdg_surface: XdgSurface, xdg_popup: XdgPopup) {
+    fn destroy_popup(&mut self, _: PopupSlot, xdg_surface: XdgSurface, xdg_popup: XdgPopup) {
         xdg_popup.destroy();
         xdg_surface.destroy();
-        let surf = self.surface_for(slot);
-        surf.attach(None, 0, 0);
-        surf.commit();
         let _ = self.conn.flush();
     }
 }
@@ -1577,6 +1621,7 @@ struct WaylandCompositorPlatform {
     menu_viewport: Option<WpViewport>,
     tooltip_surface: WlSurface,
     tooltip_viewport: Option<WpViewport>,
+    popup_cleared: calloop::channel::Sender<(PopupSlot, u64)>,
 }
 
 impl WaylandCompositorPlatform {
@@ -1677,6 +1722,17 @@ impl CompositorPlatform for WaylandCompositorPlatform {
             viewport.set_source(source.0, source.1, source.2, source.3);
             viewport.set_destination(dest.0, dest.1);
         }
+    }
+
+    fn popup_closed(&self, slot: PopupSlot, generation: u64) {
+        let surface = match slot {
+            PopupSlot::Menu => &self.menu_surface,
+            PopupSlot::Tooltip => &self.tooltip_surface,
+        };
+        surface.attach(None, 0, 0);
+        surface.commit();
+        let _ = self.conn.flush();
+        let _ = self.popup_cleared.send((slot, generation));
     }
 
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
@@ -2109,6 +2165,36 @@ impl ShellState {
         );
     }
 
+    fn popup_cleared(&mut self, slot: PopupSlot, generation: u64, conn: &Connection) {
+        let configured = self.shared.shell.layout.load().configured;
+        let grab_serial = self.serials.popup_grab_serial();
+        let telemetry = Arc::clone(&self.shared.telemetry);
+        let mut backend = WaylandPopupBackend {
+            compositor: &self.wl_compositor,
+            wm_base: &self.wm_base,
+            qh: &self.qh,
+            parent_xdg: &self.xdg_surface,
+            menu_surface: &self.menu_surface,
+            tooltip_surface: &self.tooltip_surface,
+            seat: self.seat.as_ref(),
+            grab_serial,
+            conn,
+        };
+        self.popups.on_popup_cleared(
+            slot,
+            generation,
+            configured,
+            &self.comp_tx,
+            &self.ui_tx,
+            &mut self.router,
+            |s, mapped| match s {
+                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
+                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
+            },
+            &mut backend,
+        );
+    }
+
     fn close_all_popups(&mut self, conn: &Connection, notify_ui: bool) {
         self.close_popup(PopupSlot::Tooltip, conn, notify_ui);
         self.close_popup(PopupSlot::Menu, conn, notify_ui);
@@ -2410,6 +2496,15 @@ fn run_shell(
             }
         })
         .map_err(|e| e.to_string())?;
+    let (popup_cleared, popup_cleared_rx) = calloop::channel::channel::<(PopupSlot, u64)>();
+    let conn_for_popups = conn.clone();
+    loop_handle
+        .insert_source(popup_cleared_rx, move |event, _, state| {
+            if let ChannelEvent::Msg((slot, generation)) = event {
+                state.popup_cleared(slot, generation, &conn_for_popups);
+            }
+        })
+        .map_err(|e| e.to_string())?;
     let (data_tx, data_rx) = calloop::channel::channel::<crate::services::DataRequest>();
     let conn_for_data = conn.clone();
     loop_handle
@@ -2436,6 +2531,7 @@ fn run_shell(
         menu_viewport: menu_viewport.clone(),
         tooltip_surface: tooltip_surface.clone(),
         tooltip_viewport: tooltip_viewport.clone(),
+        popup_cleared,
     });
 
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
@@ -4589,6 +4685,7 @@ mod tests {
                         );
                     }
                     CompMsg::PopupClose { generation, .. } => tracker.on_close(generation),
+                    CompMsg::PopupDetach { .. } => tracker.on_detach(),
                     _ => {}
                 }
             }
@@ -4646,6 +4743,10 @@ mod tests {
                 opened_input_ns: 2_000,
             };
             slots.open_popup(spec2, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+            if !supports_reposition {
+                drain_into_tracker(&comp_rx, &mut tracker);
+                slots.on_popup_cleared(PopupSlot::Menu, 7, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+            }
             assert_eq!(router.popup_generation(PopupSlot::Menu), Some(7));
 
             let active_tag = if supports_reposition {

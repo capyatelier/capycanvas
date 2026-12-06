@@ -70,6 +70,7 @@ pub trait CompositorPlatform: Send + 'static {
         dest: (i32, i32),
     );
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool;
+    fn popup_closed(&self, _slot: PopupSlot, _generation: u64) {}
     fn commit_main_only(&self);
     fn flush(&self);
 }

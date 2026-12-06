@@ -1018,6 +1018,10 @@ pub enum CompMsg {
         slot: PopupSlot,
         generation: u64,
     },
+    PopupDetach {
+        slot: PopupSlot,
+        generation: u64,
+    },
     Shutdown,
 }
 

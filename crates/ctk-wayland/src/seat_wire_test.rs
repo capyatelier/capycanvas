@@ -245,6 +245,108 @@ fn fingers_moving_in_one_touch_frame_reach_the_canvas_together() {
     shell.shell.join().unwrap().unwrap();
 }
 
+struct PopupShell {
+    server: SeatServer,
+    shell: WireShell,
+    ready: ShellReady<WaylandEmbeddedSurface>,
+    top: u32,
+    surfaces: Vec<u32>,
+}
+
+impl PopupShell {
+    fn new() -> Self {
+        let (client, socket) = UnixStream::pair().unwrap();
+        let mut server = SeatServer::new(socket);
+        let (contact_tx, _) = mpsc::channel();
+        let (time_tx, _) = mpsc::channel();
+        let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(contact_tx, time_tx)));
+        let mut surfaces = Vec::new();
+        let xdg = loop {
+            let (object, opcode, args) = server.request();
+            if object == server.globals[0] && opcode == wl_compositor::REQ_CREATE_SURFACE_OPCODE { surfaces.push(args[0]); }
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+        };
+        let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+        while server.devices.contains(&0) { server.request(); }
+        let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
+        server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
+        server.roundtrip(101);
+        Self { server, shell, ready, top, surfaces }
+    }
+
+    fn surface(&self, slot: PopupSlot) -> u32 {
+        self.surfaces[match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }]
+    }
+
+    fn open(&mut self, slot: PopupSlot, generation: u64) {
+        self.ready.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
+            slot, generation, grab: false, input_region: None, placed_origin: Some([60., 60.]),
+            logical_size: [120, 120], anchor_rect: ctk_scene::Rect::new(50., 50., 10., 10.), opened_input_ns: 1000,
+        }));
+    }
+
+    fn role(&mut self) -> u32 {
+        self.server.wait_request(self.server.globals[1], xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[1]
+    }
+
+    fn reopen_waits_for_the_compositor(&mut self, slot: PopupSlot, closed: u64, generation: u64) {
+        use wayland_client::protocol::wl_surface;
+        let surface = self.surface(slot);
+        self.open(slot, generation);
+        self.ready.shell.send(ShellCmd::SetTitle("barrier".into()));
+        let mut early = Vec::new();
+        loop {
+            let (object, opcode, args) = self.server.request();
+            if object == self.server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { early.push(args[1]); }
+            if object == self.top && opcode == xdg_toplevel::REQ_SET_TITLE_OPCODE { break; }
+        }
+        assert!(!early.contains(&surface), "the {slot:?} surface took a new role while the compositor could still present to it");
+        let retired = self.shell.comp_rx.try_iter().find_map(|msg| match msg {
+            CompMsg::PopupClose { slot: closed_slot, generation } if closed_slot == slot => Some(generation),
+            _ => None,
+        });
+        assert_eq!(retired, Some(closed));
+        self.ready.compositor.popup_closed(slot, closed);
+        let mut cleared = Vec::new();
+        let remapped = loop {
+            let (object, opcode, args) = self.server.request();
+            if object == surface && matches!(opcode, wl_surface::REQ_ATTACH_OPCODE | wl_surface::REQ_COMMIT_OPCODE) {
+                cleared.push((opcode, args.first().copied()));
+            }
+            if object == self.server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[1]; }
+        };
+        assert_eq!(remapped, surface);
+        assert_eq!(cleared[..2], [(wl_surface::REQ_ATTACH_OPCODE, Some(0)), (wl_surface::REQ_COMMIT_OPCODE, None)],
+            "the compositor detaches the {slot:?} surface's buffer before the shell gives it a new role");
+    }
+
+    fn close(self) {
+        self.ready.shell.send(ShellCmd::CloseWindow);
+        self.shell.shell.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_reopened_popup_takes_its_role_only_after_the_compositor_clears_the_slot_surface() {
+    let mut popups = PopupShell::new();
+    popups.open(PopupSlot::Menu, 3);
+    assert_eq!(popups.role(), popups.surface(PopupSlot::Menu));
+    popups.reopen_waits_for_the_compositor(PopupSlot::Menu, 3, 4);
+    popups.close();
+}
+
+#[test]
+fn a_tooltip_closed_by_an_opening_menu_takes_its_role_again_only_after_the_compositor_clears_it() {
+    let mut popups = PopupShell::new();
+    popups.open(PopupSlot::Tooltip, 5);
+    assert_eq!(popups.role(), popups.surface(PopupSlot::Tooltip));
+    popups.open(PopupSlot::Menu, 7);
+    assert_eq!(popups.role(), popups.surface(PopupSlot::Menu), "the menu's own slot is clear, so it maps at once");
+    popups.reopen_waits_for_the_compositor(PopupSlot::Tooltip, 5, 6);
+    popups.close();
+}
+
 #[test]
 fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_owns_input() {
     use wayland_client::protocol::{wl_region, wl_surface};
@@ -317,6 +419,12 @@ fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_ow
     let mut menu_hits = ctk_scene::HitRegionBuilder::new();
     menu_hits.push(ctk_scene::Rect::new(0., 0., 120., 120.), true, None);
     open(4, true, menu_hits.build());
+    let closed = shell.comp_rx.iter().find_map(|msg| match msg {
+        CompMsg::PopupClose { slot: PopupSlot::Menu, generation } => Some(generation),
+        _ => None,
+    });
+    assert_eq!(closed, Some(3));
+    ready.compositor.popup_closed(PopupSlot::Menu, 3);
     let region = server.wait_request(server.globals[0], wl_compositor::REQ_CREATE_REGION_OPCODE)[0];
     assert_eq!(server.wait_request(region, wl_region::REQ_ADD_OPCODE), [0, 0, 120, 120]);
     assert_eq!(server.wait_request(menu, wl_surface::REQ_SET_INPUT_REGION_OPCODE), [region]);
