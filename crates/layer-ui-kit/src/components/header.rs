@@ -86,7 +86,8 @@ impl HeaderModel<'_> {
             },
         }).collect();
         let native = window_control_metrics(size).insets_for(chrome, order);
-        let insets = std::array::from_fn(|i| self.insets[i].max(native[i]));
+        let safe_area = [chrome.insets.safe_area.left, chrome.insets.safe_area.right];
+        let insets = std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i]));
         projected.resolve_documents(viewport_width, insets, &item_metrics, editing, docs)
     }
 }
@@ -1383,6 +1384,24 @@ mod tests {
             assert_eq!(tint, theme.palette.text.with_alpha(0.7).0);
             assert_eq!(rect, Rect::new(well.max_x() - 23., 24., 16., 16.));
         }
+    }
+
+    #[test]
+    fn header_items_stay_clear_of_the_horizontal_safe_area() {
+        let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Ios);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let model = HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[],
+            platform: layer_ui::Platform::Ios, insets: [0.; 3], fullscreen: false, editing: false, has_options: true };
+        let safe_area = ctk::EdgeInsets { top: 0., right: 40., bottom: 0., left: 72. };
+        let chrome = WindowChromeState::default().with_insets(ctk::WindowInsets { safe_area, ..Default::default() });
+        let metrics = CapyTheme::light_default().metrics;
+        let bare = model.resolve(1376., WindowChromeState::default(), &metrics, None, WindowControlOrder::from_decoration_layout("").unwrap());
+        let inset = model.resolve(1376., chrome, &metrics, None, WindowControlOrder::from_decoration_layout("").unwrap());
+        let span = |geometry: &HeaderGeometry| geometry.items.iter().fold((f32::MAX, f32::MIN), |(lo, hi), item|
+            (lo.min(item.bounds.x), hi.max(item.bounds.x + item.bounds.width)));
+        assert!(span(&bare).0 < 72.);
+        assert!(span(&inset).0 >= 72.);
+        assert!(span(&inset).1 <= 1376. - 40.);
     }
 
     #[test]
