@@ -41,7 +41,7 @@ pub enum DialogItem {
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifier(u16),
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
-    ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
+    KeymapLink(u8), ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -66,7 +66,7 @@ pub(crate) enum Activation {
     Action(UiAction),
     Sequence(Vec<UiAction>),
     Menu(ContextMenu),
-    Copy(String),
+    Effect(ctk::Effect),
 }
 
 pub fn page_dialog_dismissal(snap: &UiSnapshot) -> Option<UiAction> {
@@ -487,8 +487,8 @@ impl<'a> OpenDialog<'a> {
                     }
                     (D::ColorRecent, T::Option(index)) => edit(ColorEditorAction::Color { color: view.recent.get(index)?.color }),
                     (D::ColorSwatches, _) => edit(ColorEditorAction::ToggleSwatches),
-                    (D::ColorHex, T::Activate) => Some(Activation::Copy(editor.hex.clone())),
-                    (D::ColorValues(row), T::Activate) => Some(Activation::Copy(editor.rows.get(row)?.copy.clone())),
+                    (D::ColorHex, T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.hex.clone()))),
+                    (D::ColorValues(row), T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.rows.get(row)?.copy.clone()))),
                     (D::ColorSheet(section), T::Option(index)) =>
                         edit(ColorEditorAction::Color { color: view.sheet.as_ref()?.sections.get(section)?.tiles.get(index)?.color }),
                     (D::ColorSheet(section), T::Activate) => {
@@ -1164,7 +1164,6 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
         }
         return Form { blocks };
     }
-    let pair = |label, color| FormEntry { swatch: Some(FormSwatch::rgb(color, None)), ..entry(label) };
     let lead = Form { blocks: vec![
         FormBlock::Picker { id: D::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
         cells(vec![cell(D::ColorShapes, &copy.wheel, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, face: OptionFace::IconLabel(shape.shape.icon()),
@@ -1174,9 +1173,10 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
     let input = |item, name, invalid| FormField { item, field: fields.field(item), name, invalid };
     let copy_icon = || Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
     let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
+    let pair = FormControl::Pair { swatches: [FormSwatch::rgb(editor.current_value, None), FormSwatch::rgb(editor.value, None)], captions: [&copy.current, &copy.new] };
     let mut values = vec![
-        FormBlock::Tiles { id: D::ColorPair, size: TileSize::Small, entries: vec![pair(&copy.current, editor.current_value), pair(&copy.new, editor.value)] },
         cells(vec![
+            cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
             cell(D::ColorHex, note, FormControl::Status { text: note, problem: false }, Caption::Hidden, 0.0),
             cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex))], copy_icon()), Caption::Hidden, 1.0),
         ]),

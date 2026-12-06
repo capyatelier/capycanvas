@@ -112,6 +112,7 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             [(&copy.import_menu, PreferenceAction::ChooseKeymapFile), (&copy.export_menu, PreferenceAction::ExportKeymap),
                 (&copy.differences, PreferenceAction::KeymapDetails { open: true }), (&copy.reset_all, PreferenceAction::ResetAllShortcuts)]
                 .into_iter().map(|(label, action)| ContextMenuItem::command(label.to_string(), preference(action))).collect()] })),
+        (D::KeymapLink(index), _) => Some(Activation::Effect(ctk::Effect::OpenUri(view.keymap.links.get(usize::from(index))?.url.clone()))),
         (D::ShortcutKeymap, _) => Some(menu(&copy.keymap, view.keymap.presets.iter().map(|p| (p.id.clone(), p.title.clone())), &view.keymap.selected,
             |id| PreferenceAction::SelectKeymap { id })),
         (D::ShortcutContext, _) => Some(menu(&copy.tool_shortcuts, page.contexts.iter().map(|c| (c.category, c.label.clone())), &page.context,
@@ -323,7 +324,9 @@ fn capture_blocks<'a>(view: &'a PreferencesView, capture: &'a ShortcutCapture, b
 fn details_form(view: &PreferencesView) -> Form<'_, D> {
     let (keymap, copy) = (&view.keymap, &view.shortcut_copy);
     let mut blocks = vec![FormBlock::Note(&keymap.source)];
-    blocks.extend(keymap.links.iter().map(|link| FormBlock::Note(link)));
+    blocks.extend(keymap.links.iter().enumerate().map(|(index, link)| FormBlock::Row(FormRow {
+        id: D::KeymapLink(index as u8), label: &link.label, description: "", control: FormControl::Next, enabled: true,
+    })));
     blocks.push(if keymap.differences.is_empty() {
         FormBlock::List { id: D::KeymapDifferences, entries: vec![FormEntry { detail: &copy.defaults_help, ..entry(&copy.no_differences) }] }
     } else {
@@ -727,6 +730,19 @@ mod tests {
             if *label == capture.shortcut && *description == capture.notice)), "the recording row shows the shortcut and its notice");
         assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Inline { cells, .. }
             if cells.iter().map(|cell| cell.row.id).collect::<Vec<_>>() == [D::CancelCapture, D::ConfirmCapture])), "Cancel and Confirm share a line");
+    }
+
+    #[test]
+    fn s5_keymap_details_open_the_source_links() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let preset = m.view().keymap.presets.iter().find(|preset| preset.id != "capy").expect("a borrowed keymap").id.clone();
+        m.sync([PreferenceAction::SelectKeymap { id: preset }, PreferenceAction::KeymapDetails { open: true }].map(preference));
+        let link = m.view().keymap.links.first().expect("a source link").clone();
+        assert!(!link.label.contains('/') && !link.label.is_empty());
+        let view = m.view();
+        let (item, target) = (D::KeymapLink(0), FormTarget::Activate);
+        assert!(matches!(activate(&view, item, target), Some(Activation::Effect(ctk::Effect::OpenUri(url))) if url == link.url));
+        assert!(m.hit(item, target).is_some(), "the link is a row in the details sheet");
     }
 
     #[test]

@@ -663,8 +663,8 @@ private struct KeymapDetailsSheet: View {
                 if !keymap["links"].array.isEmpty {
                     Section {
                         ForEach(keymap["links"].array.indices, id: \.self) { index in
-                            let link = keymap["links"][index].string
-                            if let url = URL(string: link) { Link(Self.name(link), destination: url) }
+                            let link = keymap["links"][index]
+                            if let url = URL(string: link["url"].string) { Link(link["label"].string, destination: url) }
                         }
                     }
                 }
@@ -692,11 +692,6 @@ private struct KeymapDetailsSheet: View {
             Text(trigger)
             Text(note).font(.caption).foregroundStyle(.secondary)
         }
-    }
-    private static func name(_ link: String) -> String {
-        let last = link.split(separator: "/").last.map(String.init) ?? link
-        return (last.split(separator: ".").first.map(String.init) ?? last).replacingOccurrences(of: "_", with: " ")
-            .replacingOccurrences(of: "-", with: " ")
     }
 }
 

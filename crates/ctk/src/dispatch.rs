@@ -360,6 +360,7 @@ pub enum Effect {
     ReadClipboardText(accesskit::NodeId),
     WritePrimaryText(String),
     ReadPrimaryText(accesskit::NodeId),
+    OpenUri(String),
 }
 
 #[derive(Clone, Copy, Debug)]

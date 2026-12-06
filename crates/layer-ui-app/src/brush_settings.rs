@@ -457,7 +457,7 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
             let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
             Update::intent(MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model)).open(anchor, Some((hit.mount, node))))
         }
-        Some(Activation::Copy(text)) => Update::consumed().with_effect(ctk::Effect::WriteClipboardText(text)),
+        Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
         None => Update::consumed(),
     };
     match node { Some(node) => update.with_focus(node), None => update }

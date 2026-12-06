@@ -12002,6 +12002,27 @@ fn document_properties_dialog_lists_the_inspected_rows_and_done_completes_the_re
 }
 
 #[test]
+fn ce4_the_current_and_new_pair_shares_a_line_with_the_hex_field_and_reverts() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorAction, ColorEditorDialogAction, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap_from(&mut session, None, 1), 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let at = |item, target| node_bounds(&host, dialog_node(item, target));
+    let (current, new, hex) = (at(D::ColorPair, T::Option(0)), at(D::ColorPair, T::Option(1)), at(D::ColorHex, T::Field));
+    assert!((current.max_x() - new.x).abs() < 0.5 && current.y == new.y, "the patches are joined: {current:?} {new:?}");
+    assert!(new.max_x() < hex.x && current.y < hex.max_y() && hex.y < current.max_y(), "the pair sits on the hex line: {current:?} {hex:?}");
+    assert_eq!(click_actions(&mut host, dialog_node(D::ColorPair, T::Option(0)), 1_000_000_000),
+        [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::Revert } }]);
+}
+
+#[test]
 fn ce_1_color_editor_puts_its_wheel_pane_beside_one_line_value_rows_and_its_responses_in_the_footer() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};
@@ -13717,6 +13738,42 @@ fn bs8_the_wide_brush_settings_rail_is_gtks_fixed_sidebar_pane() {
         .expect("a section entry");
     let margin = layer_ui_kit::CapyTheme::light_default().metrics.form.nav_row_margin;
     assert!((entry.width - (layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH - margin * 2.0)).abs() < 0.5, "sections fill GTK's 176 px rail: {entry:?}");
+}
+
+#[test]
+fn bs9_the_narrow_brush_settings_rail_stays_above_the_scrolling_form() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [412.0, 860.0];
+    let mut session = test_session();
+    session.set_viewport(viewport, [412, 860]).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    if let Some(measure) = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).cloned() {
+        session.dispatch(measure).unwrap();
+    }
+    snap = snap_from(&mut session, Some(&snap), 1_000_000);
+    host.update_snapshot(snap.clone(), 1_000_000);
+    for step in 0..20 { host.build_scene(viewport, 1.0, Some(true), 1_000_000 + step * 20_000_000); }
+    let view = session.state().brush_settings.clone().unwrap();
+    assert!(view.narrow || view.phone, "a narrow brush settings panel");
+    let rect = |host: &WorkspaceHost, wanted: &dyn Fn(&crate::overlays::OverlayPart) -> bool| {
+        let layout = host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| wanted(part).then_some(*rect)).flatten())
+    };
+    let search = |part: &crate::overlays::OverlayPart| *part == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: DialogItem::Brush(B::Search), target: T::Field });
+    let before = rect(&host, &search).expect("the rail search field");
+    let body = rect(&host, &|part| matches!(part, crate::overlays::OverlayPart::DialogBody)).expect("the scrolling form");
+    assert!(body.y >= before.max_y(), "the form scrolls below the rail: {body:?} {before:?}");
+    host.scroll_event([body.x + body.width * 0.5, body.y + 40.0], [0.0, 200.0], 2_000_000_000);
+    for step in 0..20 { host.build_scene(viewport, 1.0, Some(true), 2_000_000_001 + step * 20_000_000); }
+    assert_eq!(rect(&host, &search), Some(before), "the search field stays put while the form scrolls");
 }
 
 #[test]

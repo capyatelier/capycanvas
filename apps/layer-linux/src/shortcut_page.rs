@@ -1497,9 +1497,7 @@ impl ShortcutPage {
             self.details_body.append(&source);
             let links = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).max_children_per_line(3).build();
             for link in &keymap.links {
-                let name = link.trim_end_matches('/').rsplit('/').next().unwrap_or(link);
-                let name = name.split('.').next().unwrap_or(name).replace(['_', '-'], " ");
-                links.append(&gtk::LinkButton::with_label(link, &name));
+                links.append(&gtk::LinkButton::with_label(&link.url, &link.label));
             }
             links.set_visible(!keymap.links.is_empty());
             self.details_body.append(&links);

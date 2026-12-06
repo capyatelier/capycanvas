@@ -66,6 +66,7 @@ pub enum FormControl<'a, I> {
     Toggle { icon: &'static str, on: bool },
     Status { text: &'a str, problem: bool },
     Tile(FormEntry<'a>),
+    Pair { swatches: [FormSwatch; 2], captions: [&'a str; 2] },
     Summary(FormEntry<'a>),
 }
 
@@ -278,6 +279,7 @@ impl Metrics {
             FormControl::Check(_) => self.label.line_height.max(self.check().1),
             FormControl::Tile(_) | FormControl::Summary(_) => self.f.tile_thumb + self.f.tile_pad[0] * 2.0,
             FormControl::Status { .. } => self.detail.line_height,
+            FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
             _ => self.f.field_height,
         }
     }
@@ -425,6 +427,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Affixed { prefix, unit, chars, menu, .. } => m.affixed_width(ctx, prefix, unit, *chars, *menu),
             FormControl::Toggle { .. } => m.f.toggle_width,
             FormControl::Status { text, .. } => ctx.measure_text(text, m.detail, None).width.ceil(),
+            FormControl::Pair { .. } => m.f.pair_patch[0] * 2.0,
             FormControl::Tile(entry) | FormControl::Summary(entry) => m.f.tile_thumb + m.f.caption_gap + m.f.tile_pad[0] + m.f.tile_pad[1]
                 + ctx.measure_text(entry.label, m.heading, None).width.ceil().max(ctx.measure_text(entry.detail, m.detail, None).width.ceil()),
         };
@@ -1263,6 +1266,22 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let ink = if *problem { theme.palette.error } else if row.enabled { m.dim } else { m.off };
                 let r = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
                 ctx.declare(r).text(*text, m.detail, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            }
+            FormControl::Pair { swatches, captions } => {
+                let [width, height] = m.f.pair_patch;
+                let top = control.y + ((control.height - m.control_height(&row.control)) * 0.5).round();
+                let frame = Rect::new(control.x, top, width * 2.0, height);
+                let radius = theme.metrics.radius.control;
+                for (index, (swatch, caption)) in swatches.iter().zip(captions).enumerate() {
+                    let patch = Rect::new(frame.x + width * index as f32, top, width, height);
+                    let corners = if index == 0 { Radii::new(radius, 0.0, 0.0, radius) } else { Radii::new(0.0, radius, radius, 0.0) };
+                    let state = bind_control(ctx, binding, part(FormTarget::Option(index)), patch, row.enabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Button, "", *caption, Some(r)));
+                    ctx.declare(patch).radii(corners).fill(theme.state_tint(swatch.color, state, 0.08, 0.16)).finish();
+                    let line = Rect::new(patch.x, frame.max_y() + m.f.subtitle_gap, width, m.detail.line_height);
+                    ctx.declare(line).text(*caption, m.detail, m.dim, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                }
+                ctx.declare(frame).radius(radius).border(Border::new(theme.palette.border, theme.metrics.border.thin)).finish();
             }
             FormControl::Tile(entry) => {
                 let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));

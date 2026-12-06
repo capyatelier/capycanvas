@@ -378,6 +378,19 @@ pub struct KeymapImportPreview {
     pub unavailable: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct KeymapLink {
+    pub label: String,
+    pub url: String,
+}
+
+impl KeymapLink {
+    fn new(url: &str) -> Self {
+        let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(url);
+        Self { label: name.split('.').next().unwrap_or(name).replace(['_', '-'], " "), url: url.to_owned() }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct KeymapView {
     pub dialog: crate::DialogIntent,
@@ -387,7 +400,7 @@ pub struct KeymapView {
     pub title: String,
     pub app: String,
     pub source: String,
-    pub links: Vec<String>,
+    pub links: Vec<KeymapLink>,
     pub outdated: bool,
     pub differences: Vec<KeymapDifference>,
     pub import: Option<KeymapImportPreview>,
@@ -517,7 +530,7 @@ pub(crate) fn view(settings: &Settings, import: Option<&KeymapImport>, details: 
         title: current.title.into(),
         app: current.app.into(),
         source: current.source.into(),
-        links: current.links.iter().map(|l| l.to_string()).collect(),
+        links: current.links.iter().map(|url| KeymapLink::new(url)).collect(),
         outdated: settings.keymap.as_ref().is_some_and(|k| k.revision < current.revision),
         differences: current
             .differences

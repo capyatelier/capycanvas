@@ -976,6 +976,10 @@ impl<App: CtkApp> UiLoop<App> {
                 self.services.write_clipboard(effect_source, DataPayload::text(text), Box::new(|_| {}));
                 Ok(())
             }
+            Effect::OpenUri(uri) => {
+                self.services.open_uri(&uri, Box::new(|_| {}));
+                Ok(())
+            }
             Effect::ReadClipboardText(node) | Effect::ReadPrimaryText(node) => {
                 let paste = self.paste_tx.clone();
                 let _ = self.services.read_clipboard(effect_source, DataKinds::TEXT, Box::new(move |result| {

@@ -424,8 +424,7 @@ export function createShortcutPage({ onKey, app, element, button, icon, send, vi
       details.title.textContent = keymap.title;
       const links = element("div", "keymap-links");
       for (const link of keymap.links) {
-        const name = (link.replace(/\/$/, "").split("/").at(-1) || link).split(".")[0].replaceAll(/[_-]/g, " ");
-        const anchor = element("a", "settings-link", name); anchor.href = link; anchor.target = "_blank"; anchor.rel = "noopener noreferrer"; links.append(anchor);
+        const anchor = element("a", "settings-link", link.label); anchor.href = link.url; anchor.target = "_blank"; anchor.rel = "noopener noreferrer"; links.append(anchor);
       }
       links.hidden=!keymap.links.length;
       const list = group();

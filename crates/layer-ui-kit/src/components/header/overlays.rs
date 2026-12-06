@@ -664,8 +664,14 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let gap = theme.metrics.spacing.lg;
     let width = page.rail.unwrap_or((body.width * 0.32).clamp(120.0, 220.0)).min(body.width);
     let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, width, body.height));
-    let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
-    let leading = page.side.filter(|_| page.stacked).map(|side| (side, side.height(ctx, theme, content.width, page.style)));
+    let head = page.side.filter(|_| page.stacked && page.rail.is_some())
+        .map(|side| (side, Rect::new(body.x, body.y, body.width, side.height(ctx, theme, body.width, page.style).min(body.height))));
+    let content = match (pane, head) {
+        (Some(pane), _) => Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height),
+        (None, Some((_, head))) => Rect::new(body.x, head.max_y() + gap, body.width, (body.max_y() - head.max_y() - gap).max(0.0)),
+        (None, None) => body,
+    };
+    let leading = page.side.filter(|_| page.stacked && page.rail.is_none()).map(|side| (side, side.height(ctx, theme, content.width, page.style)));
     let lead = leading.map_or(0.0, |(_, height)| height + gap);
     let height = lead + page.form.height(ctx, theme, content.width, page.style);
     let target = controls.hit(OverlayPart::DialogBody);
@@ -684,6 +690,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
         }
         side.paint(ctx, theme, pane, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
+    }
+    if let Some((side, head)) = head {
+        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         shows_scrollbar: page.shows_scrollbar };
