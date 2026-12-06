@@ -96,18 +96,20 @@ impl Scope {
         self.with_queue(Queue::input);
     }
     pub fn idle(&self, idle: bool, speculative_idle: bool) {
-        let changed = self.with_queue(|q| {
+        let (changed, wakes) = self.with_queue(|q| {
+            let was_idle = q.idle();
             let o = q.owners.get_mut(&self.0.id).unwrap();
             if (o.idle, o.speculative_idle) == (idle, speculative_idle) {
-                return false;
+                return (false, Vec::new());
             }
             o.idle = idle;
             o.speculative_idle = speculative_idle;
-            true
+            (true, if !was_idle && q.idle() { q.wakes() } else { Vec::new() })
         });
         if changed {
             self.0.coordinator.notify();
         }
+        wake_owners(wakes, |owner, error| self.with_queue(|q| { q.fail(owner, error); }));
     }
     pub fn is_idle(&self) -> bool {
         self.with_queue(|q| q.idle())
@@ -417,6 +419,9 @@ impl<W> Queue<W> {
     }
     fn idle(&self) -> bool {
         self.owners.values().all(|owner| owner.idle)
+    }
+    fn wakes(&self) -> Vec<(u64, Arc<dyn Fn() + Send + Sync>)> {
+        self.owners.iter().filter_map(|(&id, owner)| owner.wake.clone().map(|wake| (id, wake))).collect()
     }
     fn allows(&self, class: Class, now: Instant) -> bool {
         class.required()

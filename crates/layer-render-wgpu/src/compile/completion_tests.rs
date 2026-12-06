@@ -165,3 +165,23 @@ fn optional_known_compile_errors_remain_durable_without_waking_the_host() {
         assert!(observed.try_recv().is_err(),"{class:?} warming dirtied a host without required work");
     }
 }
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn compilation_turning_idle_wakes_owners_whose_work_waits_for_it() {
+    for other_owner_turns_idle in [false,true] {
+        let waiting=super::tests::scope(1);
+        let toggling=if other_owner_turns_idle {waiting.0.coordinator.scope().unwrap()}else {waiting.clone()};
+        let (notify,woken)=std::sync::mpsc::channel();
+        waiting.set_wake(Arc::new(move||{let _=notify.send(());}));
+        while woken.try_recv().is_ok() {}
+        toggling.idle(false,false);
+        assert!(!waiting.is_idle());
+        assert!(woken.try_recv().is_err(),"compilation turning busy wakes nobody");
+        toggling.idle(true,false);
+        assert!(waiting.is_idle());
+        woken.try_recv().expect("compilation turning idle wakes the owners that wait for it");
+        toggling.idle(true,true);
+        assert!(woken.try_recv().is_err(),"only the turn to idle wakes owners");
+    }
+}
