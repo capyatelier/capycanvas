@@ -240,6 +240,27 @@ impl PartialEq for DropFeedback {
     fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DragSession {
+    kinds: DataKinds,
+    feedback: DropFeedback,
+}
+
+impl DragSession {
+    pub fn new(kinds: DataKinds) -> Self { Self { kinds, feedback: DropFeedback::default() } }
+
+    pub fn kinds(&self) -> DataKinds { self.kinds }
+
+    pub fn wanted(&self) -> bool { !self.kinds.is_empty() }
+
+    pub fn accepts(&self) -> bool { self.wanted() && self.feedback.accepts() != Some(false) }
+
+    pub fn input(&self, phase: DropPhase, position_logical: [f32; 2], files: Option<Vec<FileHandle>>, time_ns: u64) -> DropInput {
+        let payload = files.map(|files| DataPayload { files, ..DataPayload::default() });
+        DropInput { phase, surface: None, position_logical, kinds: self.kinds, payload, feedback: self.feedback.clone(), time_ns }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DropInput {
     pub phase: DropPhase,

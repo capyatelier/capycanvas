@@ -357,6 +357,10 @@ impl ShellState {
                     self.apply_view(view, ctk_runtime::linux::monotonic_ns());
                 }
                 ShellEvent::Motion(event) => self.route_motion(&event),
+                ShellEvent::Drop { drag, phase, physical, files } => {
+                    let input = drag.input(phase, self.logical(physical), files, ctk_runtime::linux::monotonic_ns());
+                    self.route_input(RouterInput::Drop(input));
+                }
             }
         }
     }

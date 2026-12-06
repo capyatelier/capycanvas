@@ -1,5 +1,7 @@
+use crate::drag;
 use crate::motion::MotionEvent;
-use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JValue};
+use ctk_runtime::services::{DragSession, DropPhase, FileHandle, PlatformFile, ReadSeek};
+use jni::objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint};
 use jni::{JNIEnv, JavaVM};
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -55,6 +57,7 @@ pub(crate) struct ViewState {
 pub(crate) enum ShellEvent {
     View,
     Motion(MotionEvent),
+    Drop { drag: DragSession, phase: DropPhase, physical: [f32; 2], files: Option<Vec<FileHandle>> },
 }
 
 pub(crate) trait Wake: Send + Sync {
@@ -64,6 +67,7 @@ pub(crate) trait Wake: Send + Sync {
 #[derive(Default)]
 struct Inbox {
     view: ViewState,
+    drag: DragSession,
     events: Vec<ShellEvent>,
     wake: Option<Arc<dyn Wake>>,
 }
@@ -116,11 +120,46 @@ impl Host {
         }
     }
 
-    fn post_motion(&self, event: MotionEvent) {
+    fn post(&self, event: ShellEvent) {
         let mut inbox = self.inbox.lock().unwrap();
         if let Some(wake) = inbox.wake.clone() {
-            inbox.events.push(ShellEvent::Motion(event));
+            inbox.events.push(event);
             wake.wake();
+        }
+    }
+
+    fn drag(&self, action: i32, physical: [f32; 2], mime_types: Vec<String>) -> bool {
+        let drag = {
+            let mut inbox = self.inbox.lock().unwrap();
+            if action == drag::ACTION_DRAG_STARTED { inbox.drag = drag::started(&mime_types); }
+            inbox.drag.clone()
+        };
+        match drag::phase(action) {
+            Some(DropPhase::Drop) => return drag.accepts(),
+            Some(phase) if drag.wanted() => self.post(ShellEvent::Drop { drag: drag.clone(), phase, physical, files: None }),
+            _ => {}
+        }
+        drag.wanted()
+    }
+
+    fn dropped(&self, physical: [f32; 2], files: Vec<FileHandle>) {
+        let drag = self.inbox.lock().unwrap().drag.clone();
+        self.post(ShellEvent::Drop { drag, phase: DropPhase::Drop, physical, files: Some(files) });
+    }
+
+    fn open_content(&self, uri: &str, mode: &str) -> std::io::Result<std::fs::File> {
+        let failed = |error: jni::errors::Error| std::io::Error::other(error.to_string());
+        let mut env = self.vm.attach_current_thread_permanently().map_err(failed)?;
+        let (uri, mode) = (env.new_string(uri).map_err(failed)?, env.new_string(mode).map_err(failed)?);
+        let class: &JClass = self.shell.as_obj().into();
+        let opened = env.call_static_method(class, "openContent", "(Ljava/lang/String;Ljava/lang/String;)I",
+            &[JValue::Object(&uri), JValue::Object(&mode)]).and_then(|fd| fd.i());
+        if opened.is_err() {
+            let _ = env.exception_clear();
+        }
+        match opened.map_err(failed)? {
+            fd if fd >= 0 => Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) }),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "The dropped file can no longer be read")),
         }
     }
 
@@ -225,6 +264,57 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     let Some(host) = HOST.get() else { return };
     let receipt_ns = ctk_runtime::linux::monotonic_ns();
     if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
-        host.post_motion(event);
+        host.post(ShellEvent::Motion(event));
     }
+}
+
+struct ContentFile {
+    uri: String,
+    name: String,
+}
+
+impl PlatformFile for ContentFile {
+    fn name(&self) -> &str { &self.name }
+    fn uri(&self) -> &str { &self.uri }
+    fn local_path(&self) -> Option<&std::path::Path> { None }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { Ok(Box::new(host().map_err(std::io::Error::other)?.open_content(&self.uri, "r")?)) }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        Ok(Box::new(host().map_err(std::io::Error::other)?.open_content(&self.uri, "rwt")?))
+    }
+}
+
+fn strings(env: &mut JNIEnv, array: &JObjectArray) -> Vec<String> {
+    let length = env.get_array_length(array).unwrap_or(0);
+    (0..length).filter_map(|index| {
+        let item = JString::from(env.get_object_array_element(array, index).ok()?);
+        env.get_string(&item).ok().map(String::from)
+    }).collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDrag<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    action: jint,
+    x: jfloat,
+    y: jfloat,
+    mime_types: JObjectArray<'local>,
+) -> jboolean {
+    let Some(host) = HOST.get() else { return 0 };
+    host.drag(action, [x, y], strings(&mut env, &mime_types)).into()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeDropped<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    x: jfloat,
+    y: jfloat,
+    uris: JObjectArray<'local>,
+    names: JObjectArray<'local>,
+) {
+    let Some(host) = HOST.get() else { return };
+    let files = strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names))
+        .map(|(uri, name)| FileHandle::new(ContentFile { uri, name })).collect();
+    host.dropped([x, y], files);
 }

@@ -2,7 +2,10 @@ package art.capycanvas.ctk
 
 import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
+import android.view.DragEvent
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.MotionPredictor
@@ -78,6 +81,27 @@ object CtkShell : SurfaceHolder.Callback {
             nativeMotion(event, false, false)
             return true
         }
+
+        override fun onDragEvent(event: DragEvent): Boolean {
+            val description = event.clipDescription
+            val types = Array(description?.mimeTypeCount ?: 0) { description!!.getMimeType(it) }
+            val wanted = nativeDrag(event.action, event.x, event.y, types)
+            if (event.action != DragEvent.ACTION_DROP || !wanted) return wanted
+            val activity = context as? Activity ?: return false
+            activity.requestDragAndDropPermissions(event) ?: return false
+            val clip = event.clipData ?: return false
+            val uris = (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
+            val (x, y) = event.x to event.y
+            Thread({
+                val names = uris.map { uri -> displayName(activity, uri) }
+                nativeDropped(x, y, Array(uris.size) { uris[it].toString() }, names.toTypedArray())
+            }, "ctk-drop-read").start()
+            return true
+        }
+
+        private fun displayName(context: Context, uri: Uri): String = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull() ?: uri.lastPathSegment.orEmpty()
 
         private fun predictorFor(event: MotionEvent): MotionPredictor? {
             if (Build.VERSION.SDK_INT < 34 || !event.isFromSource(InputDevice.SOURCE_STYLUS)) return null
@@ -168,6 +192,13 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic
+    fun openContent(uri: String, mode: String): Int = try {
+        activity?.contentResolver?.openFileDescriptor(Uri.parse(uri), mode)?.detachFd() ?: -1
+    } catch (_: Exception) {
+        -1
+    }
+
+    @JvmStatic
     fun finish() {
         activity?.let { it.runOnUiThread { it.finishAndRemoveTask() } }
     }
@@ -175,4 +206,6 @@ object CtkShell : SurfaceHolder.Callback {
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
     @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
+    @JvmStatic private external fun nativeDrag(action: Int, x: Float, y: Float, mimeTypes: Array<String>): Boolean
+    @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
 }
