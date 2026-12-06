@@ -521,7 +521,7 @@ pub(crate) fn build_scene_inner(
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
     state.panels.sync_mounts(
-        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount,
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, state.shell.mouse_input() == Some(true),
     );
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     if state.popups.is_opener_stale(components.mounts()) {
@@ -537,7 +537,7 @@ pub(crate) fn build_scene_inner(
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
-        show_scrollbars: state.show_scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
+        scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();

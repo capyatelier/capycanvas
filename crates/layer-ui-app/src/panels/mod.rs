@@ -597,7 +597,6 @@ struct BubbleScrollAnchor {
 #[derive(Default)]
 pub(crate) struct PanelRegistry {
     instances: HashMap<MountId, PanelInstance>,
-    mouse_input: Option<bool>,
     hovered_mount: Option<MountId>,
     rename_owner: Option<MountId>,
     pending_rename_mount: Option<MountId>,
@@ -608,15 +607,12 @@ pub(crate) struct PanelRegistry {
 }
 
 impl PanelRegistry {
-    pub(crate) fn observe_pointer(&mut self, source: ctk::PointerSource) -> bool {
-        let mouse = matches!(source, ctk::PointerSource::Mouse { .. });
-        let prior = self.mouse_input.replace(mouse);
-        if prior == Some(mouse) { return false; }
+    pub(crate) fn show_scroll_indicators(&mut self, mouse: bool) -> bool {
         let mut changed = false;
         for panel in self.instances.values_mut().filter(|p| p.body.scroll().is_some()) {
             changed |= std::mem::replace(&mut panel.show_indicator, mouse) != mouse;
         }
-        prior.is_some() && (changed || self.hovered_mount.is_some_and(|id| self.instances.get(&id).is_some_and(|p| p.body.scroll().is_some())))
+        changed || self.hovered_mount.is_some_and(|id| self.instances.get(&id).is_some_and(|p| p.body.scroll().is_some()))
     }
 
     pub(crate) fn update_scroll_hover(&mut self, mount: Option<MountId>) -> bool {
@@ -701,7 +697,7 @@ impl PanelRegistry {
 
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
-        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
+        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>, mouse_scrollbars: bool,
     ) {
         let rename_requested = snapshot.is_some_and(|s| s.document.layer_tools.rename_layer.is_some());
         let had_layers = rename_requested && self.instances.values().any(|i| i.panel == Panel::Layers);
@@ -751,7 +747,7 @@ impl PanelRegistry {
                 scroll.sync_offset(index as f32 * CAPY_METRICS.layer_row_height + anchor.within, None);
             }
             new_mounts.push(mount);
-            let show_indicator = self.mouse_input == Some(true) && body.scroll().is_some();
+            let show_indicator = mouse_scrollbars && body.scroll().is_some();
             self.mounted += 1;
             self.instances.insert(mount, PanelInstance { slot, panel, is_primary, show_indicator, body, order: self.mounted });
             created.push(mount);
@@ -819,9 +815,7 @@ impl PanelRegistry {
     pub fn paint_panel<'a>(&'a self, mount: MountId, ctx: &mut PanelContentContext<'a>, body: Rect) {
         let Some(inst) = self.instances.get(&mount) else { return };
         ctx.scroll_state = inst.body.scroll();
-        if self.mouse_input == Some(false) {
-            ctx.scrollbar = None;
-        } else if let Some(presentation) = &mut ctx.scrollbar && inst.show_indicator {
+        if let Some(presentation) = &mut ctx.scrollbar && inst.show_indicator {
             *presentation = ctk::widget::ScrollbarPresentation::Always;
         }
         ctx.slider_overrides = inst.body.sliders();

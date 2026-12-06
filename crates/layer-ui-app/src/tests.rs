@@ -7430,7 +7430,7 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
     }
     let viewport = [1100.0, 760.0];
     let snap = snap_from(&mut session, None, 1);
-    let mut host = WorkspaceHost::new();
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
     host.update_snapshot(snap, 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
 
@@ -11642,4 +11642,32 @@ fn mounted_panel_controls_claim_only_their_own_drag_and_a_finger_moves_the_panel
         }
     }
     assert_eq!(checked.len(), 6, "{checked:?}");
+}
+
+#[test]
+fn scrollbars_follow_the_last_input_device_on_every_platform_and_a_wheel_counts_as_a_mouse() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    for _ in 0..24 { session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap(); }
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let canvas = [800., 500.];
+    let pen = Some(ctk::PointerSource::Pen { tool_id: 1 });
+    for platform in [Platform::Gtk, Platform::Android] {
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.update_snapshot(snap.clone(), 0);
+        let scrollbar = |host: &mut WorkspaceHost, now| {
+            host.build_scene(viewport, 1.0, Some(true), now);
+            host.latest_layout().hits.iter().any(|(_, hit)| matches!(host.latest_layout().parts.panel(*hit),
+                Some((_, PanelPart::Scrollbar { key, .. })) if key == crate::panel_ctx::scroll_keys::LAYERS))
+        };
+        assert_eq!(scrollbar(&mut host, 0), platform == Platform::Gtk, "{platform:?}: touch-first platforms start without scrollbars");
+        assert_eq!(host.pointer_hover_with(Some(canvas), pen, KeyModifiers::default(), 1).needs_rebuild, platform == Platform::Gtk);
+        assert!(!scrollbar(&mut host, 2), "{platform:?}: a pen hides them");
+        assert!(host.scroll_event(canvas, [0., 4.], 3).needs_rebuild);
+        assert!(scrollbar(&mut host, 4), "{platform:?}: a wheel or touchpad scroll brings them back");
+        assert!(host.pointer_hover_with(Some(canvas), pen, KeyModifiers::default(), 5).needs_rebuild);
+        assert!(!scrollbar(&mut host, 6));
+        assert!(host.pointer_hover(Some(canvas), 7).needs_rebuild);
+        assert!(scrollbar(&mut host, 8), "{platform:?}: so does a mouse");
+    }
 }

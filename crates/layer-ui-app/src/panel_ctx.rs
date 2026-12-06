@@ -106,7 +106,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme: &f.theme, drawers: f.drawers,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, panel_clip: body, viewport: f.viewport, scrollbar: f.show_scrollbars.then_some(ctk::widget::ScrollbarPresentation::Overlay),
+            output, panel_clip: body, viewport: f.viewport, scrollbar: f.scrollbars,
         };
         let card = pctx.bubble_card().map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
             card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));

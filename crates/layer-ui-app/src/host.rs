@@ -148,8 +148,10 @@ impl HostState {
 
     fn with_platform(platform: Platform, header_mount: MountId) -> Self {
         let probes = window_control_probes(header_mount);
+        let mut shell = WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes);
+        if matches!(platform, Platform::Ios | Platform::Android) { shell.observe_input_device(PointerSource::Touch { id: 0 }); }
         Self {
-            shell: WindowShell::new(ComponentKey::Header, ComponentKey::Popups, probes),
+            shell,
             parts_builder: crate::targets::ScenePartBuilder::default(),
             snapshot: None, platform, layout: Arc::default(),
             panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(),
@@ -168,7 +170,20 @@ impl HostState {
             cached_theme: RefCell::new(None),
         }
     }
-    pub(crate) fn show_scrollbars(&self) -> bool { !matches!(self.platform, Platform::Ios | Platform::Android) }
+    pub(crate) fn observe_input_device(&mut self, source: PointerSource) -> bool {
+        let prior = self.shell.observe_input_device(source);
+        self.follow_input_device(prior)
+    }
+    pub(crate) fn observe_wheel(&mut self) -> bool {
+        let prior = self.shell.observe_wheel();
+        self.follow_input_device(prior)
+    }
+    fn follow_input_device(&mut self, prior: Option<bool>) -> bool {
+        let mouse = self.shell.mouse_input() == Some(true);
+        if prior == Some(mouse) { return false; }
+        let indicators = self.panels.show_scroll_indicators(mouse);
+        !mouse || prior.is_some() && indicators
+    }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
         self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))
     }
@@ -236,7 +251,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) chrome: WindowChromeState,
     pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
-    pub(crate) want_inventory: bool, pub(crate) show_scrollbars: bool,
+    pub(crate) want_inventory: bool, pub(crate) scrollbars: Option<ctk::widget::ScrollbarPresentation>,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,
 }
@@ -789,7 +804,7 @@ impl WorkspaceHost {
         self.sync_popup_viewport(layout.viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let ctx_layout = layout.clone();
-        let scrollbar_changed = self.state.panels.observe_pointer(event.source);
+        let scrollbar_changed = self.state.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion)),
@@ -803,7 +818,7 @@ impl WorkspaceHost {
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let scrollbar_changed = source.is_some_and(|s| self.state.panels.observe_pointer(s));
+        let scrollbar_changed = source.is_some_and(|s| self.state.observe_input_device(s));
         let drag = self.has_active_drag();
         if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
@@ -1029,6 +1044,12 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event_for_scene(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+        let revealed = self.state.observe_wheel();
+        let mut out = self.route_scroll(pos, delta, modifiers, now_ns, scene_seq, captured);
+        out.needs_rebuild |= revealed;
+        out
+    }
+    fn route_scroll(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome::default(); };
         let top = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets);
         if top.as_ref().is_some_and(|(h, _)| !self.components.target_is_live(&h.target)) {
@@ -1141,7 +1162,7 @@ impl WorkspaceHost {
         let had_capture = self.components.has_capture();
         let geometry_seq = if down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at(geometry_seq, captured) else { return UiEventOutcome::default() };
-        let scrollbar_changed = self.state.panels.observe_pointer(event.source);
+        let scrollbar_changed = self.state.observe_input_device(event.source);
         let origin = if down {
             self.pending_layer_context = None;
             self.sync_popup_viewport(layout.viewport);

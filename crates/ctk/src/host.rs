@@ -17,6 +17,7 @@ use crate::pointer::{CURSOR_DEVICES, CursorDecision, CursorDevice, SecondaryClic
 use crate::style::{MenuStyle, TooltipStyle};
 use crate::text_edit::KeyModifiers;
 use crate::update::{Update, UpdateOp};
+use crate::widget::ScrollbarPresentation;
 use crate::window_chrome::{
     WindowChromeInteraction, WindowChromeState, WindowControlButton,
 };
@@ -145,6 +146,7 @@ pub struct WindowShell<PK, PM, G, T, O> {
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
     cursor_device: Option<CursorDevice>,
+    mouse_input: Option<bool>,
     resting_cursors: Vec<(CursorDevice, Option<CursorIcon>)>,
     capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
@@ -180,6 +182,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
             cursor_device: None,
+            mouse_input: None,
             resting_cursors: Vec::new(),
             capture_cursor: None,
             hover_sample: None,
@@ -218,6 +221,18 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             }
         }
     }
+
+    pub fn scrollbars(&self) -> Option<ScrollbarPresentation> {
+        (self.mouse_input != Some(false)).then_some(ScrollbarPresentation::Overlay)
+    }
+
+    pub fn mouse_input(&self) -> Option<bool> { self.mouse_input }
+
+    pub fn observe_input_device(&mut self, source: PointerSource) -> Option<bool> {
+        self.mouse_input.replace(matches!(source, PointerSource::Mouse { .. }))
+    }
+
+    pub fn observe_wheel(&mut self) -> Option<bool> { self.mouse_input.replace(true) }
 
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> {
         self.hover_sample.map(|sample| (sample.pos, sample.source, sample.modifiers))
