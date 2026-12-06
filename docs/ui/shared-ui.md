@@ -244,6 +244,10 @@ the active name (default), names only, or icons only. Rust supplies resolved
 icon/name visibility to each host; individual tabs have no style override.
 Whole-group moves preserve style, merges use the destination's style, and a
 new group split off from an existing group starts with the default.
+Field, choice-well, boxed-list and corner-fit values come from `FIELD_METRICS`,
+`SEGMENTED_METRICS`, `BOXED_LIST_METRICS` and `CORNER_FIT` in `layer-ui`: GTK's
+stylesheet injects them as CSS variables and the kit's `CapyMetrics` carries them,
+and the kit boundary scan rejects component colour, radius or input-fill literals.
 UI text uses the Rust `UI_TEXT_PT` base size (11 pt), including panel text,
 tabs, headings, menus and zoom/rotation status labels. GTK and web settings
 row descriptions follow Adwaita's smaller subtitle role (5/6 of the base size,

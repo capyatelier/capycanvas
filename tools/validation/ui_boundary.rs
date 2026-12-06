@@ -11,6 +11,13 @@ const SHARED_METRICS: &[&str] = &["PANEL_CONTROL_METRICS", "TILE_SIZE", "TILE_GA
 const STYLED_WIDGETS: &[&str] = &["Button", "IconButton", "Checkbox", "ToggleSwitch", "WindowControls",
     "Separator", "SegmentedControl", "AxisSlider", "CompactSlider", "LabeledSlider", "MenuButton",
     "MenuBar", "GripDots", "PillStrip", "TextInput", "TabBar", "Dial", "Scrollbar"];
+const KIT_STYLE_RULES: [&str; 3] = ["component reads text input tokens outside the text input catalog",
+    "component paints a literal colour", "component paints a literal radius"];
+const KIT_STYLE_ALLOWANCE: &[(&str, usize, usize)] = &[
+    ("components/bubble.rs", 1, 2), ("components/charts.rs", 0, 2), ("components/charts.rs", 1, 1), ("components/charts.rs", 2, 3),
+    ("components/curve.rs", 2, 1), ("components/form.rs", 1, 3), ("components/header/overlays.rs", 1, 1),
+    ("components/layer_row.rs", 0, 1), ("components/layer_row.rs", 2, 4), ("components/number_row.rs", 1, 1),
+];
 const RETIRED_APP_TYPES: &[&str] = &["DrawCmd", "CustomRenderNode", "CapyTokens", "PanelView",
     "SubtreePaint", "push_scrolled_action_hit", "HitTarget", "EventResponse", "AppMsg", "SetInlineRename",
     "CommitInlineRename", "drawer_key"];
@@ -110,6 +117,16 @@ fn violations(layer: &str, path: &Path, source: &str) -> Vec<String> {
                 if path == Path::new("theme.rs") && tail.starts_with(&["Color", "(", "["]) {
                     report("derive theme colors from ThemePalette");
                 }
+                if components && matches!(w, "text_input_fill" | "alert_controls") { report(KIT_STYLE_RULES[0]); }
+                if components && (tail.starts_with(&["Color", "(", "["]) || tail.starts_with(&["Color", ":", ":", "rgba"])) {
+                    report(KIT_STYLE_RULES[1]);
+                }
+                let literal_arg = |at: usize| words.get(at).is_some_and(|n| n.contains('.') && n.trim_end_matches("f32").parse::<f64>().is_ok())
+                    && words.get(at + 1) == Some(&")");
+                if components && (tail.starts_with(&[".", "radius", "("]) && literal_arg(i + 3)
+                    || tail.starts_with(&["Radii", ":", ":", "uniform", "("]) && literal_arg(i + 5)) {
+                    report(KIT_STYLE_RULES[2]);
+                }
                 if components && tail.starts_with(&["Interaction", ":", ":", "NONE"])
                     && (path.parent() == Some(Path::new("components")) || i >= 2 && words[i-2..i] == ["state", ":"]) {
                     report("control ignores the mounted interaction");
@@ -183,8 +200,45 @@ pub fn scan() {
             }
         }
     }
+    if layer == "layer-ui-kit" { errors = kit_style_allowance(errors); }
     errors.sort();
     assert!(errors.is_empty(), "{layer} boundary violations:\n{}", errors.join("\n"));
+}
+
+fn kit_style_allowance(errors: Vec<String>) -> Vec<String> {
+    let (style, mut other): (Vec<_>, Vec<_>) = errors.into_iter().partition(|e| KIT_STYLE_RULES.iter().any(|rule| e.contains(rule)));
+    let mut found = std::collections::BTreeMap::<(String, usize), usize>::new();
+    for error in &style {
+        let rule = KIT_STYLE_RULES.iter().position(|rule| error.contains(rule)).unwrap();
+        *found.entry((error.split(':').next().unwrap().to_owned(), rule)).or_default() += 1;
+    }
+    for &(path, rule, allowed) in KIT_STYLE_ALLOWANCE {
+        if found.get(&(path.to_owned(), rule)).copied().unwrap_or(0) < allowed {
+            other.push(format!("{path}: shrink the allowance for \"{}\" to the {} sites left", KIT_STYLE_RULES[rule], found.get(&(path.to_owned(), rule)).copied().unwrap_or(0)));
+        }
+    }
+    other.extend(style.into_iter().filter(|error| {
+        let path = error.split(':').next().unwrap();
+        let rule = KIT_STYLE_RULES.iter().position(|rule| error.contains(rule)).unwrap();
+        let allowed = KIT_STYLE_ALLOWANCE.iter().find(|entry| entry.0 == path && entry.1 == rule).map_or(0, |entry| entry.2);
+        found[&(path.to_owned(), rule)] > allowed
+    }));
+    other
+}
+
+#[test]
+fn kit_components_read_style_tokens_only() {
+    let component = Path::new("components/chip.rs");
+    let source = "fn paint() { ctx.declare(r).radius(4.0).fill(c.text_input_fill).finish(); ctx.declare(r).radii(Radii::uniform(2.0)).fill(Color::rgba(0.1, 0.1, 0.1, 1.0)).finish(); }";
+    let errors = violations("layer-ui-kit", component, source);
+    for (rule, count) in KIT_STYLE_RULES.iter().zip([1, 1, 2]) {
+        assert_eq!(errors.iter().filter(|error| error.contains(rule)).count(), count, "{errors:?}");
+    }
+    assert!(violations("layer-ui-kit", component, "fn paint() { ctx.declare(r).radius(m.radius.control).fill(style.fill).finish(); }").is_empty());
+    assert!(violations("layer-ui-kit", Path::new("theme.rs"), source).iter().all(|error| !KIT_STYLE_RULES.iter().any(|rule| error.contains(rule))));
+    let over = kit_style_allowance(violations("layer-ui-kit", component, source));
+    assert_eq!(over.iter().filter(|error| error.starts_with("components/chip.rs:")).count(), 4, "{over:?}");
+    assert!(over.iter().any(|error| error.starts_with("components/layer_row.rs: shrink")), "{over:?}");
 }
 
 #[test]
