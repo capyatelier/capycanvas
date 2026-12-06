@@ -4203,7 +4203,7 @@ mod tests {
     use layer_ui::Platform;
 
     #[test]
-    fn test_3_core_document_commands_apply_undo_and_redo_through_the_owner_and_settle() {
+    fn test_3_core_document_commands_schedule_one_owner_turn_apply_undo_and_redo_and_settle() {
         use layer_ui::CommandId;
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
@@ -4215,7 +4215,10 @@ mod tests {
         for (command, expected) in [(CommandId::AddLayer, initial + 1), (CommandId::AddLayer, initial + 2), (CommandId::Undo, initial + 1),
             (CommandId::Undo, initial), (CommandId::Redo, initial + 1)] {
             owner.dispatch(UiAction::Invoke { command });
+            owner.deliver();
+            assert_eq!(owner.frame_demand(), Demand::Work, "{command:?} is pending work, so the owner wants a turn");
             owner.settle(64);
+            assert_eq!(owner.frame_demand(), Demand::Wait, "{command:?} applied, so the owner wants no further turn");
             assert_eq!(layers(&owner), expected, "{command:?}");
             assert_eq!(owner.host_error(), None, "{command:?}");
         }

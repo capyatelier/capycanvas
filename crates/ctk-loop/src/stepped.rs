@@ -211,6 +211,57 @@ mod tests {
         }
     }
 
+    struct Relay {
+        inbox: mpsc::Receiver<u32>,
+        next: crate::ChannelSender<u32>,
+        handled: Arc<AtomicU64>,
+    }
+
+    impl LoopBody for Relay {
+        fn handle(&mut self) -> Handled {
+            let mut stop = false;
+            for token in self.inbox.try_iter() {
+                self.handled.fetch_add(1, Ordering::AcqRel);
+                match token {
+                    u32::MAX => stop = true,
+                    0 => {}
+                    token => self.next.send(token - 1).unwrap(),
+                }
+            }
+            if stop { Handled::Stop } else { Handled::Idle }
+        }
+
+        fn render(&mut self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn test_3_settle_returns_only_after_every_woken_loop_ran_and_a_stopped_loop_has_exited() {
+        let host = SteppedLoopHost::new(Arc::new(Clock(AtomicU64::new(0)))).unwrap();
+        let (first, second) = (host.register(LoopStage(100), "first").unwrap(), host.register(LoopStage(200), "second").unwrap());
+        let (to_first, first_inbox) = crate::channel(first.waker.clone());
+        let (to_second, second_inbox) = crate::channel(second.waker.clone());
+        let handled = Arc::new(AtomicU64::new(0));
+        let start = |slot: LoopSlot, inbox, next| {
+            let handled = handled.clone();
+            slot.start(Box::new(move || Some(Box::new(Relay { inbox, next, handled }) as Box<dyn LoopBody>))).unwrap()
+        };
+        let first_join = start(first, first_inbox, to_second.clone());
+        let _second_join = start(second, second_inbox, to_first.clone());
+        to_first.send(9).unwrap();
+        assert_eq!(host.settle(), None);
+        assert_eq!(handled.load(Ordering::Acquire), 10);
+        let exited = Arc::new(AtomicU64::new(0));
+        let exit = exited.clone();
+        first_join.on_exit(Box::new(move || {
+            exit.store(1, Ordering::Release);
+        }));
+        to_first.send(u32::MAX).unwrap();
+        host.settle();
+        assert_eq!(exited.load(Ordering::Acquire), 1);
+    }
+
     #[test]
     fn test_3_stepped_loops_render_only_when_virtual_time_reaches_their_deadline() {
         let clock = Arc::new(Clock(AtomicU64::new(10_000)));
