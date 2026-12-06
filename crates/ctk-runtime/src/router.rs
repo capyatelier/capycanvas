@@ -330,6 +330,11 @@ impl InputRouter {
         self.shared.ui.presented_hits.load().regions.opaque_at(pos)
     }
 
+    pub fn drags_window_at(&self, pos: [f32; 2]) -> bool {
+        let regions = &self.shared.ui.presented_hits.load().regions;
+        self.menu_generation.is_none() && regions.1.is_none() && regions.window_drag_at(pos)
+    }
+
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {
         self.shared.ui.pin_presented_scene_at(pos)
     }

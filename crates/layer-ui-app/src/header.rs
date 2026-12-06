@@ -826,6 +826,24 @@ mod tests {
     }
 
     #[test]
+    fn the_presented_scene_marks_exactly_the_empty_header_as_window_drag() {
+        let (mut host, _) = make_host_with_tabs(3);
+        let row = tab_bounds(&mut host, "drawing-tab-tab-1").y + 4.0;
+        let built = host.build_scene([1400.0, 800.0], 1.0, Some(true), 2_000);
+        let layout = host.latest_layout();
+        let parts: Vec<_> = (0..1400).step_by(4).map(|x| {
+            let pt = [x as f32, row];
+            let part = layout.hits.hit_test(pt).and_then(|(_, hit, _)| layout.parts.header(*hit));
+            assert_eq!(built.scene.hit_regions.window_drag_at(pt), matches!(part, Some(HeaderPart::DragRegion)), "{pt:?} {part:?}");
+            part
+        }).collect();
+        for expected in [|p: &HeaderPart| matches!(p, HeaderPart::DragRegion), |p: &HeaderPart| matches!(p, HeaderPart::DrawingTab { .. }),
+            |p: &HeaderPart| matches!(p, HeaderPart::WindowControl(_))] {
+            assert!(parts.iter().flatten().any(expected));
+        }
+    }
+
+    #[test]
     fn touch_and_pen_tab_drags_repaint_every_move_and_stay_tab_drags_outside_the_strip() {
         for source in [PointerSource::Touch { id: 9 }, PointerSource::Pen { tool_id: 3 }] {
             let (mut host, _) = make_host_with_tabs(3);

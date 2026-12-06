@@ -188,7 +188,7 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     let bounds = if let Some(content) = content.as_ref() {
         paint_header_into(glass, &mut controls, f, content, out, &mut ch, &mut painted)
     } else {
-        if !painted.rect.is_empty() { out.hit_unconditional(painted.rect, controls.hit(HeaderPart::DragRegion)); }
+        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(HeaderPart::DragRegion)); }
         let m = &f.theme.metrics;
         let i = m.header_fallback_inset;
         let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
@@ -240,10 +240,10 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };
     if !zen {
-        if !painted.rect.is_empty() { out.hit_unconditional(painted.rect, controls.hit(P::DragRegion)); }
+        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(P::DragRegion)); }
         for region in &geom.native_drag_regions {
             let r = bounds_to_rect(*region);
-            if !r.is_empty() { out.hit_unconditional(r, controls.hit(P::DragRegion)); }
+            if !r.is_empty() { out.window_drag_hit(r, controls.hit(P::DragRegion)); }
         }
     }
     for bar in &geom.bars {

@@ -99,6 +99,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) shape: ShapeKind,
     pub(crate) radii: Radii,
     pub(crate) mask: Option<HitMask>,
+    pub(crate) window_drag: bool,
     pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -208,6 +209,12 @@ impl<T> HitRegistry<T> {
         id
     }
 
+    pub fn push_window_drag(&mut self, rect: Rect, target: T) -> NodeId {
+        let id = self.push(rect, true, None, target);
+        self.regions.set_window_drag(id);
+        id
+    }
+
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
         self.push_entry(
             rect,
@@ -258,6 +265,7 @@ impl<T> HitRegistry<T> {
                 shape: r.shape,
                 radii: r.radii,
                 mask: r.mask,
+                window_drag: r.window_drag,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -496,6 +504,7 @@ impl<T, O> OwnedHits<T, O> {
             let index = self.inner.len() - 1;
             self.inner.parents[index] = entry.parent.map(&parent_index);
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
+            if entry.window_drag { self.inner.regions.set_window_drag(id); }
         }
     }
 

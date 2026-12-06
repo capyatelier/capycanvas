@@ -902,6 +902,10 @@ impl ShellState {
         true
     }
 
+    fn drags_window_at(&self, screen: POINT) -> bool {
+        self.router.drags_window_at(self.client_point_logical(self.screen_to_client_phys(screen)))
+    }
+
     fn clear_pointer_grant(&mut self, pointer_id: u32) {
         if let Some(press_gen) = self.pointer_grant_gens.remove(&pointer_id) {
             self.active_win32_grants.remove(&press_gen);
@@ -1684,23 +1688,22 @@ unsafe extern "system" fn wnd_proc(
         params.rgrc[0].bottom -= insets.bottom;
         return LRESULT(0);
     }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ShellState>;
     if msg == WM_NCHITTEST {
         if fullscreen_style(window_style(hwnd)) { return LRESULT(HTCLIENT as isize); }
         let default = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
-        if default.0 as u32 == HTCLIENT && !unsafe { IsZoomed(hwnd) }.as_bool() {
-            let mut rect = RECT::default();
-            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                let top_frame = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96)).bottom;
-                let y = signed_hi_word(lparam);
-                if y >= rect.top && y < rect.top + top_frame {
-                    return LRESULT(HTTOP as isize);
-                }
+        if default.0 as u32 != HTCLIENT { return default; }
+        let point = POINT { x: signed_lo_word(lparam), y: signed_hi_word(lparam) };
+        let mut rect = RECT::default();
+        if !unsafe { IsZoomed(hwnd) }.as_bool() && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+            let top_frame = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96)).bottom;
+            if point.y >= rect.top && point.y < rect.top + top_frame {
+                return LRESULT(HTTOP as isize);
             }
         }
-        return default;
+        let caption = unsafe { ptr.as_ref() }.and_then(|cell| cell.try_borrow().ok()).is_some_and(|state| state.drags_window_at(point));
+        return LRESULT(if caption { HTCAPTION } else { HTCLIENT } as isize);
     }
-
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ShellState>;
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }

@@ -561,6 +561,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.hits.push(rect, true, None, target);
     }
 
+    pub fn window_drag_hit(&mut self, rect: Rect, target: T) {
+        self.last_control_key = None;
+        self.out.hits.push_window_drag(rect, target);
+    }
+
     pub fn hit_unconditional_cursor(&mut self, rect: Rect, cursor: CursorIcon, target: T) {
         self.last_control_key = None;
         self.out.hits.push_cursor(rect, cursor, true, None, target);

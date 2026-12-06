@@ -808,6 +808,7 @@ pub struct HitRegion {
     pub radii: Radii,
     pub opaque: bool,
     pub scroll_id: Option<ScrollId>,
+    pub window_drag: bool,
 }
 
 impl HitRegion {
@@ -840,12 +841,17 @@ impl HitRegionBuilder {
         scroll_id: Option<ScrollId>,
     ) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, mask: None });
+        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, mask: None, window_drag: false });
         id
     }
     pub fn set_mask(&mut self, id: NodeId, mask: HitMask) {
         if let Some(index) = self.index_of(id) {
             self.regions[index].mask = Some(mask);
+        }
+    }
+    pub fn set_window_drag(&mut self, id: NodeId) {
+        if let Some(index) = self.index_of(id) {
+            self.regions[index].window_drag = true;
         }
     }
 
@@ -979,6 +985,9 @@ impl HitTestRegions {
     }
     pub fn opaque_at(&self, point: [f32; 2]) -> bool {
         self.0.iter().rev().any(|r| r.opaque && r.contains(point))
+    }
+    pub fn window_drag_at(&self, point: [f32; 2]) -> bool {
+        self.0.iter().rev().find(|r| r.opaque && r.contains(point)).is_some_and(|r| r.window_drag)
     }
 }
 

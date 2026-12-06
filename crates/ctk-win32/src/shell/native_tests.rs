@@ -37,6 +37,15 @@ impl NativeWindow {
         Self { ready, shared, ui: ui_rx, thread: Some(thread) }
     }
     fn hwnd(&self) -> HWND { HWND(self.ready.embedded.hwnd as _) }
+    fn screen_point(&self, [x, y]: [f32; 2]) -> POINT {
+        let (client, scale) = (self.client_rect(), self.shared.shell.layout.load().scale as f32);
+        POINT { x: client.left + (x * scale).round() as i32, y: client.top + (y * scale).round() as i32 }
+    }
+    fn hit_test(&self, logical: [f32; 2]) -> u32 {
+        let POINT { x, y } = self.screen_point(logical);
+        let lparam = ((x & 0xFFFF) | ((y & 0xFFFF) << 16)) as isize;
+        unsafe { SendMessageW(self.hwnd(), WM_NCHITTEST, None, Some(LPARAM(lparam))) }.0 as u32
+    }
     fn message(&self, msg: u32, w: usize, l: isize) {
         unsafe { SendMessageW(self.hwnd(), msg, Some(WPARAM(w)), Some(LPARAM(l))); }
     }
@@ -226,4 +235,25 @@ fn recorded_surface_pro_button_tab_and_rail_use_the_hwnd_origin_and_monitor_dpi(
         }
     }
     unsafe { UnhookWindowsHookEx(hook) }.unwrap();
+}
+
+#[test]
+fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_keep_theirs() {
+    let window = NativeWindow::new("ctk.test.caption-hit-test");
+    let mut hits = ctk_scene::HitRegionBuilder::new();
+    let caption = hits.push(Rect::new(0., 0., 640., 48.), true, None);
+    hits.set_window_drag(caption);
+    hits.push(Rect::new(100., 8., 120., 32.), true, None);
+    window.shared.ui.publish_presented_hits(23, hits.build());
+    assert_eq!(window.hit_test([400., 30.]), HTCAPTION);
+    assert_eq!(window.hit_test([150., 30.]), HTCLIENT);
+    assert_eq!(window.hit_test([400., 200.]), HTCLIENT);
+    assert_eq!(window.hit_test([400., 0.]), HTTOP);
+    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
+    menu_hits.push(Rect::new(0., 0., 120., 120.), true, None);
+    window.command(ShellCmd::OpenPopup(PopupOpenSpec {
+        slot: PopupSlot::Menu, generation: 5, grab: true, input_region: Some(menu_hits.build()), placed_origin: Some([300., 100.]),
+        logical_size: [120, 120], anchor_rect: Rect::new(300., 90., 10., 10.), opened_input_ns: 1000,
+    }));
+    assert_eq!(window.hit_test([400., 30.]), HTCLIENT, "a press outside an open menu dismisses it before any window move");
 }
