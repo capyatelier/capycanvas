@@ -1823,6 +1823,7 @@ struct QuietWorker {
     presented_rx: mpsc::Receiver<()>,
     woke_rx: mpsc::Receiver<()>,
     pause_before_sleep: Arc<AtomicUsize>,
+    present_ms: Arc<AtomicU64>,
 }
 
 impl QuietWorker {
@@ -1843,6 +1844,7 @@ impl QuietWorker {
         struct QuietSurface {
             presented: mpsc::Sender<()>,
             pause_before_sleep: Arc<AtomicUsize>,
+            present_ms: Arc<AtomicU64>,
             initial_applied: bool,
             native_initial_callback: bool,
         }
@@ -1851,6 +1853,7 @@ impl QuietWorker {
                 Some(wgpu::TextureFormat::Rgba8UnormSrgb)
             }
             fn on_offscreen_present(&mut self, _: [u32; 2]) {
+                std::thread::sleep(Duration::from_millis(self.present_ms.load(Ordering::Acquire)));
                 if std::mem::take(&mut self.native_initial_callback) {
                     self.initial_applied = true;
                 }
@@ -1882,14 +1885,15 @@ impl QuietWorker {
             fn feedback(&mut self, _: u64, _: Option<StrokeFrame>) {}
             fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
         }
-        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, bool);
+        struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, Arc<AtomicU64>, bool);
         impl CanvasParent for QuietParent {
             fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
                 Ok(Box::new(QuietSurface {
                     presented: self.0.clone(),
                     pause_before_sleep: self.1.clone(),
+                    present_ms: self.2.clone(),
                     initial_applied: false,
-                    native_initial_callback: self.2,
+                    native_initial_callback: self.3,
                 }))
             }
         }
@@ -1923,10 +1927,11 @@ impl QuietWorker {
         let (presented_tx, presented_rx) = mpsc::channel();
         let (woke_tx, woke_rx) = mpsc::channel();
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
+        let present_ms = Arc::new(AtomicU64::new(0));
         let mut worker = RenderWorker::new_with_host(
             &ctk_loop::ThreadLoopHost,
             platform,
-            QuietParent(presented_tx, pause_before_sleep.clone(), epoch == 0),
+            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0),
             None,
             Arc::new(SignalWake(woke_tx)),
             color,
@@ -1974,6 +1979,7 @@ impl QuietWorker {
             presented_rx,
             woke_rx,
             pause_before_sleep,
+            present_ms,
         };
         harness.submit_doc(&[], true);
         let chrome_status = harness.worker.chrome_status().clone();
@@ -2079,6 +2085,35 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
     });
     assert!(harness.worker.frames_idle());
     harness.stop();
+}
+
+#[test]
+fn diagnostics_publish_timings_while_a_held_present_keeps_the_next_frame_queued() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    harness.worker.set_telemetry_enabled(true);
+    harness.submit_doc(&[], true);
+    let settle = std::time::Instant::now() + Duration::from_secs(5);
+    while harness.worker.telemetry().cpu.count == 0 && std::time::Instant::now() < settle {
+        let _ = harness.worker.ready();
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
+    }
+    let idle = harness.worker.telemetry().cpu.count;
+    harness.present_ms.store(6, Ordering::Release);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut submitted = 0;
+    while submitted < 40 && std::time::Instant::now() < deadline {
+        let _ = harness.worker.ready().unwrap();
+        if harness.worker.can_submit() {
+            submitted += 1;
+            harness.view.document_to_surface[4] = submitted as f32;
+            harness.submit_doc(&[], false);
+        } else {
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(1));
+        }
+    }
+    let streaming = harness.worker.telemetry().cpu.count;
+    harness.stop();
+    assert!(idle > 0 && streaming >= idle + 30, "timings published while frames streamed: idle {idle}, streaming {streaming}");
 }
 
 #[test]

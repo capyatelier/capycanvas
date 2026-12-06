@@ -2270,6 +2270,7 @@ impl Worker {
         let mut pending_stamp = None;
         let mut stamp_flight = false;
         let mut last_canvas_frame = web_time::Instant::now();
+        let mut unsampled_frame = false;
         let mut filter_preview_generation = 0;
         let mut document_drawn = false;
         #[cfg(any(test, feature = "test-support"))]
@@ -2376,6 +2377,7 @@ impl Worker {
             if admitted != 0 {
                 last_canvas_frame = web_time::Instant::now();
                 document_drawn = true;
+                unsampled_frame = true;
                 self.release_frames(count, admitted);
                 self.check_backing_publications();
             }
@@ -2400,12 +2402,13 @@ impl Worker {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                 }
             }
+            let sample_due = std::mem::take(&mut unsampled_frame) || queued.is_none();
+            if telemetry_enabled && sample_due {
+                let mut sample = self.renderer.telemetry();
+                sample.resident_bytes += self.presenter.proof_storage_bytes();
+                if let Ok(mut latest) = worker_telemetry.try_lock() { *latest = sample; }
+            }
             if queued.is_none() {
-                if telemetry_enabled {
-                    let mut sample = self.renderer.telemetry();
-                    sample.resident_bytes += self.presenter.proof_storage_bytes();
-                    if let Ok(mut latest) = worker_telemetry.try_lock() { *latest = sample; }
-                }
                 #[cfg(any(test, feature = "test-support"))]
                 timing.presented(self.child.take_presented());
                 #[cfg(any(test, feature = "test-support"))]
@@ -2852,6 +2855,7 @@ impl Worker {
                     if admitted != 0 {
                         last_canvas_frame = web_time::Instant::now();
                         document_drawn = true;
+                        unsampled_frame = true;
                         self.release_frames(count, admitted);
                     }
                 }
