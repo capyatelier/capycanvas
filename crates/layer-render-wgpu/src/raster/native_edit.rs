@@ -267,6 +267,8 @@ impl WgpuRasterizer {
         let mut r = Self::from_factory_inner(factory, device, Initialization::Interactive)?;
         r.startup.as_mut().unwrap().host_catalog_pending = !cfg!(target_arch = "wasm32");
         r.initialize_native(color)?;
+        #[cfg(target_arch = "wasm32")]
+        if let Some(setup) = r.factory.renderer_setup() { setup(&mut r); }
         Ok(r)
     }
 

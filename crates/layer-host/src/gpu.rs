@@ -60,25 +60,37 @@ impl GpuContext {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn native_instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+pub fn process_instance(descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    let create = |instance: &OnceLock<wgpu::Instance>| instance.get_or_init(|| wgpu::Instance::new(descriptor)).clone();
+    #[cfg(not(target_arch = "wasm32"))]
     static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
-    INSTANCE.get_or_init(|| wgpu::Instance::new(descriptor)).clone()
+    #[cfg(not(target_arch = "wasm32"))]
+    { create(&INSTANCE) }
+    #[cfg(target_arch = "wasm32")]
+    thread_local! { static INSTANCE: OnceLock<wgpu::Instance> = const { OnceLock::new() }; }
+    #[cfg(target_arch = "wasm32")]
+    { INSTANCE.with(create) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub struct ProcessGpu {
     pub factory: RendererFactory,
     pub watch: DeviceWatch,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-static PROCESS_GPU: std::sync::Mutex<Option<ProcessGpu>> = std::sync::Mutex::new(None);
-#[cfg(not(target_arch = "wasm32"))]
+type ProcessGpuCache = std::sync::Mutex<Option<ProcessGpu>>;
+fn with_process_gpu<T>(work: impl FnOnce(&ProcessGpuCache) -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    static PROCESS_GPU: ProcessGpuCache = std::sync::Mutex::new(None);
+    #[cfg(not(target_arch = "wasm32"))]
+    { work(&PROCESS_GPU) }
+    #[cfg(target_arch = "wasm32")]
+    thread_local! { static PROCESS_GPU: ProcessGpuCache = const { std::sync::Mutex::new(None) }; }
+    #[cfg(target_arch = "wasm32")]
+    { PROCESS_GPU.with(work) }
+}
 static INITIALIZING: futures_util::lock::Mutex<()> = futures_util::lock::Mutex::new(());
 
-#[cfg(not(target_arch = "wasm32"))]
 fn healthy_cached<T: Clone>(cache: &std::sync::Mutex<Option<T>>, healthy: impl FnOnce(&T) -> bool, retire: impl FnOnce(T) -> Result<(), String>) -> Result<Option<T>, String> {
     let mut cached = cache.lock().map_err(|e| e.to_string())?;
     if cached.as_ref().is_some_and(healthy) { return Ok(cached.clone()); }
@@ -88,21 +100,20 @@ fn healthy_cached<T: Clone>(cache: &std::sync::Mutex<Option<T>>, healthy: impl F
     Ok(None)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub fn finish_process_gpu() -> Result<(), String> { finish_cached_gpu(&PROCESS_GPU) }
+pub fn finish_process_gpu() -> Result<(), String> { with_process_gpu(finish_cached_gpu) }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn finish_cached_gpu(cache: &std::sync::Mutex<Option<ProcessGpu>>) -> Result<(), String> {
+fn finish_cached_gpu(cache: &ProcessGpuCache) -> Result<(), String> {
     let retirement = (|| {
         let gpu = cache.lock().map_err(|error| error.to_string())?.take();
         if let Some(gpu) = gpu { gpu.factory.retire_device_services().map_err(|error| error.to_string())?; }
         Ok(())
     })();
+    #[cfg(not(target_arch = "wasm32"))]
     layer_render_wgpu::finish_shader_compiler_shutdown();
     retirement
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+
 fn preferred_candidate<T>(candidates: impl IntoIterator<Item = T>, admitted: impl Fn(&T) -> bool, prefer: impl Fn(&T) -> bool, required: bool) -> Option<T> {
     let mut first = None;
     for candidate in candidates {
@@ -113,7 +124,6 @@ fn preferred_candidate<T>(candidates: impl IntoIterator<Item = T>, admitted: imp
     if required { None } else { first }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy)]
 pub enum AdapterChoice<'a> {
     Request(wgpu::PowerPreference),
@@ -121,15 +131,12 @@ pub enum AdapterChoice<'a> {
     Require(&'a dyn Fn(&wgpu::Adapter) -> bool),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 impl From<wgpu::PowerPreference> for AdapterChoice<'_> {
     fn from(preference: wgpu::PowerPreference) -> Self { Self::Request(preference) }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub type SurfaceRefusal<'a> = &'a dyn Fn(&wgpu::SurfaceCapabilities) -> Option<String>;
 
-#[cfg(not(target_arch = "wasm32"))]
 fn surface_refusal(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>, refusal: SurfaceRefusal<'_>) -> Option<String> {
     if !adapter.is_surface_supported(surface) {
         return Some(format!("{} cannot present this window's surface", adapter.get_info().name));
@@ -137,7 +144,6 @@ fn surface_refusal(adapter: &wgpu::Adapter, surface: &wgpu::Surface<'_>, refusal
     refusal(&surface.get_capabilities(adapter))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 async fn select_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -179,26 +185,21 @@ async fn select_adapter(
         .map_err(|error| error.to_string())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn surface_adapter(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, choice: AdapterChoice<'_>,
     refusal: SurfaceRefusal<'_>) -> Result<wgpu::Adapter, String> {
     select_adapter(instance, Some(surface), choice, refusal).await
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const LAUNCHER_GPU_REQUESTS: [&str; 4] = ["DRI_PRIME", "MESA_VK_DEVICE_SELECT", "__NV_PRIME_RENDER_OFFLOAD", "VK_LOADER_DEVICE_SELECT"];
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn launcher_chose_gpu(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     LAUNCHER_GPU_REQUESTS.into_iter().any(|name| var(name).is_some_and(|value| !value.is_empty()))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn prefers_compositor_adapter(info: &wgpu::AdapterInfo, compositor_bus: Option<&str>, launcher_choice: bool) -> bool {
     launcher_choice || compositor_bus.is_some_and(|bus| !bus.is_empty() && info.device_pci_bus_id == bus)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 async fn process_gpu_optional_surface<'a>(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
@@ -212,7 +213,7 @@ async fn process_gpu_optional_surface<'a>(
             .and_then(|s| surface_refusal(adapter, s, refusal))
             .map_or(Ok(()), |cause| Err(layer_ui::gpu_unsupported(localization, &cause)))
     };
-    if let Some(gpu) = healthy_cached(&PROCESS_GPU, |gpu| gpu.watch.failure().is_none(), |gpu| gpu.factory.retire_device_services().map_err(|error| error.to_string()))? {
+    if let Some(gpu) = with_process_gpu(|cache| healthy_cached(cache, |gpu| gpu.watch.failure().is_none(), |gpu| gpu.factory.retire_device_services().map_err(|error| error.to_string())))? {
         return refused(gpu.factory.adapter()).map(|()| gpu);
     }
     let adapter = select_adapter(instance, surface, choice, refusal).await
@@ -220,6 +221,7 @@ async fn process_gpu_optional_surface<'a>(
     let limits = layer_render_wgpu::rendering_limits(adapter.limits());
     admit_adapter(localization, &adapter, &limits)?;
     refused(&adapter)?;
+    #[cfg(not(target_arch = "wasm32"))]
     let saved = std::thread::spawn({
         let info = adapter.get_info();
         move || layer_render_wgpu::SavedPipelines::read_file(&info)
@@ -230,20 +232,23 @@ async fn process_gpu_optional_surface<'a>(
             & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS | wgpu::Features::VULKAN_GOOGLE_DISPLAY_TIMING),
         required_limits: limits, memory_hints: layer_render_wgpu::memory_hints(), ..Default::default()
     }).await.map_err(|e| e.to_string())?;
-    let data = saved.join().unwrap_or(None);
-    let saved = layer_render_wgpu::SavedPipelines::open(&device, &adapter.get_info(), data);
-    let gpu = ProcessGpu { factory: RendererFactory::new_saved(adapter, device, queue, saved), watch };
-    *PROCESS_GPU.lock().map_err(|e| e.to_string())? = Some(gpu.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let factory = {
+        let saved = layer_render_wgpu::SavedPipelines::open(&device, &adapter.get_info(), saved.join().unwrap_or(None));
+        RendererFactory::new_saved(adapter, device, queue, saved)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let factory = RendererFactory::new(adapter, device, queue);
+    let gpu = ProcessGpu { factory, watch };
+    with_process_gpu(|cache| cache.lock().map(|mut cache| *cache = Some(gpu.clone())).map_err(|e| e.to_string()))?;
     Ok(gpu)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn process_gpu<'a>(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>,
     localization: &layer_ui::Localizer, choice: impl Into<AdapterChoice<'a>>, refusal: SurfaceRefusal<'_>) -> Result<ProcessGpu, String> {
     process_gpu_optional_surface(instance, Some(surface), localization, choice.into(), refusal).await
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub async fn process_gpu_headless<'a>(
     instance: &wgpu::Instance,
     localization: &layer_ui::Localizer,
@@ -293,9 +298,8 @@ pub struct FailureWake {
 pub struct DeviceWatch(Arc<Watched>);
 impl DeviceWatch {
     pub fn for_device(device: &wgpu::Device) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(watch) = PROCESS_GPU.lock().unwrap().as_ref()
-            .filter(|gpu| gpu.factory.device() == device).map(|gpu| gpu.watch.clone()) { return watch; }
+        if let Some(watch) = with_process_gpu(|cache| cache.lock().unwrap().as_ref()
+            .filter(|gpu| gpu.factory.device() == device).map(|gpu| gpu.watch.clone())) { return watch; }
         Self::observe(device)
     }
     pub fn observe(device: &wgpu::Device) -> Self {

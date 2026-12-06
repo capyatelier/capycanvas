@@ -208,7 +208,7 @@ impl MetalHost {
         let instance = self.instance.get_or_insert_with(|| {
             let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
             descriptor.backends = wgpu::Backends::METAL;
-            layer_host::gpu::native_instance(descriptor)
+            layer_host::gpu::process_instance(descriptor)
         });
         let surface = unsafe {
             instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))

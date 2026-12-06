@@ -25,7 +25,7 @@ impl CanvasPlatform {
     pub fn create_instance(self) -> wgpu::Instance {
         let mut descriptor = (self.instance_descriptor)();
         descriptor.flags = descriptor.flags.with_env();
-        layer_host::gpu::native_instance(descriptor)
+        layer_host::gpu::process_instance(descriptor)
     }
 
     pub fn surface_refusal(self, caps: &wgpu::SurfaceCapabilities) -> Option<String> {

@@ -6,7 +6,6 @@ pub mod bubbles;
 pub mod clipboard;
 #[cfg(not(target_arch="wasm32"))]
 pub mod export;
-#[cfg(not(target_arch="wasm32"))]
 pub mod gpu;
 #[cfg(not(target_arch="wasm32"))]
 pub mod handles;
@@ -28,11 +27,9 @@ pub mod open;
 pub mod papers;
 #[cfg(not(target_arch="wasm32"))]
 pub mod photo_reader;
-#[cfg(not(target_arch="wasm32"))]
 pub mod preparation;
 #[cfg(not(target_arch="wasm32"))]
 pub mod profiles;
-#[cfg(not(target_arch="wasm32"))]
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]
 pub mod scene;
@@ -53,7 +50,6 @@ use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render::CanvasRenderer;
 #[cfg(not(target_arch="wasm32"))]
 use layer_ui::{ContactPhase, PointerButton, PointerKind, UiAction, UiInput, UiSession};
-#[cfg(not(target_arch="wasm32"))]
 pub use gpu::{DeviceWatch, GpuContext, RendererOptions, UiColor, admit_adapter, request_device, unsupported_adapter};
 #[cfg(not(target_arch="wasm32"))]
 pub use storage::StorageRoots;

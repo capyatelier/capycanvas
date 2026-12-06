@@ -135,7 +135,6 @@ impl WgpuRasterizer {
     }
 }
 impl SnapshotGpu {
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn memory_snapshot(&self) -> Option<layer_render::MemorySnapshot> { self.factory.memory_snapshot() }
     pub fn budget_snapshot(&self) -> Option<std::sync::Arc<layer_render::MemoryBudgetSummary>> { self.factory.budget_snapshot() }
     /// A host observation for stale asynchronous candidates; policy lives in

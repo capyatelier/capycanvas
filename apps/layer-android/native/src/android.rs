@@ -466,7 +466,7 @@ impl App {
             .get_or_insert_with(|| {
                 let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
                 descriptor.backends = wgpu::Backends::VULKAN;
-                layer_host::gpu::native_instance(descriptor)
+                layer_host::gpu::process_instance(descriptor)
             })
             .clone();
         let surface = unsafe {

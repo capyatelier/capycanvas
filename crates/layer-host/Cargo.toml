@@ -17,9 +17,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 web-time = "1.1.0"
 wgpu.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
 pollster = "0.4"
 
 [dev-dependencies]

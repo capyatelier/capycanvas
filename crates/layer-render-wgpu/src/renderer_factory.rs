@@ -3,6 +3,8 @@ use std::sync::{Mutex, OnceLock};
 
 const MEMORY_SAMPLE_AGE: std::time::Duration = std::time::Duration::from_millis(500);
 
+#[cfg(target_arch = "wasm32")]
+pub type RendererSetup = std::rc::Rc<dyn Fn(&mut WgpuRasterizer)>;
 #[derive(Clone)]
 pub struct RendererFactory(Arc<Factory>);
 struct Factory {
@@ -16,6 +18,8 @@ struct Factory {
     memory_device: layer_core::MemoryDevice,
     #[cfg(target_arch = "wasm32")]
     memory_summary: Mutex<Option<Arc<layer_render::MemoryBudgetSummary>>>,
+    #[cfg(target_arch = "wasm32")]
+    renderer_setup: Mutex<Option<RendererSetup>>,
     #[cfg(not(target_arch = "wasm32"))]
     memory: Mutex<std::sync::Weak<crate::memory_sample::MemorySampler>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -38,6 +42,7 @@ pub(crate) fn fixture_factory(hardware: &RendererFactory, budget: layer_core::Me
     RendererFactory(Arc::new(Factory { adapter: hardware.adapter().clone(), adapter_summary: hardware.0.adapter_summary.clone(), device: hardware.device().clone(), queue: hardware.queue().clone(),
         choices: Default::default(), shared, budget: budget.clone(), memory_device,
         #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
+        #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
         #[cfg(not(target_arch = "wasm32"))] memory: Mutex::new(Arc::downgrade(&memory)),
         #[cfg(not(target_arch = "wasm32"))] allocator_memory: budget.register_owner(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned, Some(memory_device)),
         #[cfg(not(target_arch = "wasm32"))] _memory_fixture: Some(memory),
@@ -74,6 +79,7 @@ impl RendererFactory {
         
         Self(Arc::new(Factory { adapter_summary: Arc::new(adapter_summary(&adapter.get_info())), adapter, device: (**device).clone(), queue, choices: Default::default(), shared, budget, memory_device,
             #[cfg(target_arch = "wasm32")] memory_summary: Default::default(),
+            #[cfg(target_arch = "wasm32")] renderer_setup: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] memory: Default::default(),
             #[cfg(not(target_arch = "wasm32"))] allocator_memory,
             #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))] _memory_fixture: None }))
@@ -85,6 +91,16 @@ impl RendererFactory {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn retire_device_services(self) -> std::io::Result<()> {
         crate::compile::retire_device_services(self.0.shared.poll_binding(), self)
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub fn retire_device_services(self) -> std::io::Result<()> { Ok(()) }
+    #[cfg(target_arch = "wasm32")]
+    pub fn set_renderer_setup(&self, setup: RendererSetup) {
+        *self.0.renderer_setup.lock().unwrap() = Some(setup);
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn renderer_setup(&self) -> Option<RendererSetup> {
+        self.0.renderer_setup.lock().unwrap().clone()
     }
     pub fn adapter(&self) -> &wgpu::Adapter { &self.0.adapter }
     pub(super) fn adapter_summary(&self) -> Arc<layer_render::GpuAdapter> { self.0.adapter_summary.clone() }
@@ -103,8 +119,12 @@ impl RendererFactory {
         *cached=Arc::downgrade(&memory);
         memory
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn memory_snapshot(&self) -> Option<layer_render::MemorySnapshot> { self.0.memory.lock().unwrap().upgrade().and_then(|memory| memory.snapshot()) }
+    pub(super) fn memory_snapshot(&self) -> Option<layer_render::MemorySnapshot> {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.0.memory.lock().unwrap().upgrade().and_then(|memory| memory.snapshot()) }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
     pub(super) fn memory_budget(&self) -> &layer_core::MemoryBudget { &self.0.budget }
     pub(super) fn device_memory_limit(&self)->Option<u64> {
         self.0.budget.snapshot().devices.into_iter().find(|device|device.device==self.0.memory_device)

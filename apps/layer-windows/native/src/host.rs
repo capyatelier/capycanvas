@@ -326,7 +326,7 @@ impl CapyHost {
         // fragment storage-buffer code can be rejected by drivers; retain API
         // validation while using the same optimized shaders as Release.
         descriptor.flags.remove(wgpu::InstanceFlags::DEBUG);
-        let instance = layer_host::gpu::native_instance(descriptor);
+        let instance = layer_host::gpu::process_instance(descriptor);
         let (surface, surface_handle) = Self::composition_surface(&instance)?;
         // GPU allocation and shader work happen after ownership moves to the
         // render worker. No swap chain is attached during CPU/UI initialization.
