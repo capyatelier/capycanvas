@@ -1652,8 +1652,9 @@ fn mounted_menu_and_action_faces_follow_their_native_control_roles() {
             for (panel, name) in [("Properties", "Normal"), ("Properties", "Full color")] {
                 face(panel, name, ElementKind::MenuButton, input);
             }
-            face("Layers", "Normal", ElementKind::MenuButton, color(palette.controls.fill));
-            face("Properties", "Add Filter", ElementKind::MenuButton, color(palette.controls.fill));
+            let window_fill = ctk_scene::Color::from_rgb_u8(palette.text.0, 0.10).0;
+            face("Layers", "Normal", ElementKind::MenuButton, window_fill);
+            face("Properties", "Add Filter", ElementKind::MenuButton, window_fill);
             if preset == WorkspacePreset::Illustrator {
                 face("ToolSettings", "Edit Brush…", ElementKind::Button, color(palette.control_fill));
             } else {

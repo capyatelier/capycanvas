@@ -80,6 +80,14 @@ mod tests {
     }
 
     #[test]
+    fn button_fills_use_the_window_foreground_like_gtk() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let c = theme.palette;
+            assert_eq!([c.native_control_fill, c.control_hover, c.control_active], [0.10, 0.15, 0.30].map(|alpha| c.text.with_alpha(alpha)));
+        }
+    }
+
+    #[test]
     fn focus_rings_follow_libadwaita_half_accent_inside_outline() {
         let mut contrast = CapyTheme::light_default();
         contrast.high_contrast = true;
