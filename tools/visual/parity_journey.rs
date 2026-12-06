@@ -218,6 +218,11 @@ fn run_recipe(
             click(&mut perform, center(rect));
             continue;
         }
+        if kind == "activate" {
+            if locate(&format!("activate:{target}")).is_none() { return Some(outcome); }
+            perform(&[Event::Wait(400)]);
+            continue;
+        }
         if kind == "key" {
             if target == "fullscreen" { perform(&fullscreen()); continue; }
             let (key, shift) = match target { "select-all" => (0x61, false), "close-document" => (0x77, false), "preferences" => (0x2c, false),

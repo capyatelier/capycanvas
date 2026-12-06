@@ -276,9 +276,11 @@ for spec in (
     journey_state("p3", "document-tab-hover", "previous-document-tab", "hover", setup="open-second:"),
     journey_state("p3", "document-tab-press", "previous-document-tab", "press", setup="open-second:"),
     journey_state("p3", "press-header-tool", "header-zen", "press", cleanup="escape", cursor="default"),
-    journey_state("dialogs", "preferences-dialog", "dialog:Preferences", "view", setup="key:preferences", cleanup="escape", cursor="none"),
-    journey_state("dialogs", "new-drawing-dialog", "dialog:New", "view", setup="key:new-document", cleanup="escape", cursor="none"),
-    journey_state("dialogs", "export-dialog", "dialog:Export", "view", setup="key:export", cleanup="escape", cursor="none"),
+    journey_state("dialogs", "preferences-dialog", "dialog:Preferences", "view", setup="key:preferences", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "new-drawing-dialog", "dialog:New", "view", setup="key:new-document", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "export-dialog", "dialog:Export", "view", setup="key:export", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "color-editor-dialog", "dialog:Edit Color", "view", setup="click:tab:Color|click:button:Edit Color", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "color-editor-swatches", "dialog:Edit Color|All recent colors and palettes", "view", setup="click:tab:Color|click:button:Edit Color|activate:button:All recent colors and palettes", cleanup="escape", cursor="default"),
     journey_state("p4", "hover-tab", "tab:Layers", "hover", cursor="default"),
     journey_state("p4", "press-tab", "tab:Layers", "press", cursor="default"),
     journey_state("p4", "cursor-panel-edge", "dock-right-edge", "hover", cursor="col-resize"),
@@ -785,8 +787,10 @@ def _capture_arm(host, theme, width, height, scale, states, fixture, capture_dir
     try:
         if use_lock and gpu_lock is not None:
             Path(gpu_lock).parent.mkdir(parents=True, exist_ok=True)
+            with open(Path(gpu_lock).with_suffix(".gate"), "w") as gate:
+                fcntl.flock(gate.fileno(), fcntl.LOCK_SH)
             lock_file = open(gpu_lock, "w")
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
         with log_path.open("w") as log_handle:
             proc = subprocess.run(cmd, cwd=root, env=env, stdout=log_handle, stderr=subprocess.STDOUT)
     finally:
@@ -3014,7 +3018,7 @@ def build_arg_parser():
     parser.add_argument("--channel-tolerance", type=int, default=2, help="Per-channel tolerance 0..255")
     parser.add_argument("--gtk-exe", type=Path, help="Prebuilt layer-linux parity_capture test executable")
     parser.add_argument("--gpu-exe", type=Path, help="Prebuilt layer-linux-gpu parity_capture test executable")
-    parser.add_argument("--gpu-lock", type=Path, default=DEFAULT_GPU_LOCK, help="Exclusive lock file for GPU runs")
+    parser.add_argument("--gpu-lock", type=Path, default=DEFAULT_GPU_LOCK, help="GPU lock file, taken shared through its .gate like other correctness runs")
     parser.add_argument("--no-lock", action="store_true", help="Skip acquiring the GPU lock file")
     parser.add_argument("--timeout-ms", type=int, default=600000, help="Per-host capture timeout in milliseconds")
     parser.add_argument("--window-sizes", nargs="?", const="all", choices=("all","live","cold"),

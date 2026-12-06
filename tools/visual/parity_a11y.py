@@ -60,6 +60,7 @@ def _node_result(node, extra=None):
         "editable": "editable" in states,
         "actions": node.get("actions") or [],
         "text": node.get("text"),
+        "path": node.get("path"),
     }
     if extra:
         result.update(extra)
@@ -237,8 +238,8 @@ def select_node(nodes, query_kind):
                       if point is not None else _named(n, "Open individual panels"))]
         return _node_result(nodes[0]) if len(nodes) == 1 else {"found": False}
     if query_kind.startswith("dialog:"):
-        title = query_kind.split(":", 1)[1].casefold()
-        node = next((n for n in visible if normalize_role(n.get("role")) in ("dialog", "alert") and (n.get("name") or "").casefold().startswith(title)), None)
+        titles = tuple(query_kind.split(":", 1)[1].casefold().split("|"))
+        node = next((n for n in visible if normalize_role(n.get("role")) in ("dialog", "alert") and (n.get("name") or "").casefold().startswith(titles)), None)
         return _node_result(node) if node else {"found": False}
     if query_kind.startswith("author-id:"):
         author_id = query_kind.split(":", 1)[1]
@@ -756,6 +757,20 @@ def collect_atspi_tree(pid, wait_secs=5.0, max_nodes=10000, max_depth=60, includ
     }
 
 
+def activate_atspi_node(pid, path):
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    Atspi.init()
+    desktop = Atspi.get_desktop(0)
+    node = next((child for child in (desktop.get_child_at_index(i) for i in range(desktop.get_child_count())) if child and child.get_process_id() == pid), None)
+    for index in path:
+        node = node.get_child_at_index(index) if node is not None else None
+    return node is not None and Atspi.Action.do_action(node, 0)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -789,7 +804,10 @@ def main(argv=None):
 
     if args.command == "query":
         tree = collect_atspi_tree(args.pid, wait_secs=args.wait, include_text_bounds=False)
-        result = select_node(tree["nodes"], args.kind) if tree["found"] else {"found": False}
+        activate, kind = args.kind.startswith("activate:"), args.kind.removeprefix("activate:")
+        result = select_node(tree["nodes"], kind) if tree["found"] else {"found": False}
+        if activate and result.get("found") and not tree["truncated"]:
+            result["found"] = activate_atspi_node(args.pid, result["path"])
         result["truncated"] = bool(tree["truncated"])
         if args.format == "rect":
             if not result.get("found") or result["truncated"]:

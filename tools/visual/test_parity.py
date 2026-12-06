@@ -456,6 +456,12 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertTrue(parity_a11y.select_node(nodes, "drawer-setting-on@1323.5,681")["found"])
         self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-off@nan,636")["found"])
 
+    def test_dialog_query_accepts_any_listed_title_and_returns_the_node_path(self):
+        nodes = [dict(role="dialog", name="All recent colors and palettes", path=[0, 3], window_bounds=[360, 150, 720, 600], states=["showing", "visible"])]
+        found = parity_a11y.select_node(nodes, "dialog:Edit Color|All recent colors")
+        self.assertEqual((found["bounds"], found["path"]), ([360.0, 150.0, 720.0, 600.0], [0, 3]))
+        self.assertFalse(parity_a11y.select_node(nodes, "dialog:Edit Color|Export")["found"])
+
     def test_brush_scroller_locator_survives_scrolling_initial_preset_out_of_view(self):
         def node(role, name, path, bounds, **extra):
             return dict(role=role, name=name, path=path, window_bounds=bounds, states=["showing", "visible"], **extra)
