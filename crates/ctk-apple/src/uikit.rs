@@ -1,5 +1,6 @@
 use crate::clock::{seconds_to_ns, uptime_ns};
 use crate::native::{NativeWindow, OpenedWindow};
+use crate::fingers::FingerInput;
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::vsync::{FALLBACK_PERIOD_NS, Vsync, VsyncTarget};
@@ -23,15 +24,13 @@ use objc2_ui_kit::{
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
 };
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 pub(crate) struct ViewIvars {
-    slots: RefCell<HashMap<usize, i32>>,
-    next_slot: Cell<i32>,
+    fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
 }
 
@@ -186,20 +185,6 @@ impl CtkView {
         });
     }
 
-    fn slot(&self, touch: &UITouch, phase: PointerPhase) -> i32 {
-        let key = touch as *const UITouch as usize;
-        let mut slots = self.ivars().slots.borrow_mut();
-        let slot = *slots.entry(key).or_insert_with(|| {
-            let next = self.ivars().next_slot.get().wrapping_add(1).max(1);
-            self.ivars().next_slot.set(next);
-            next
-        });
-        if matches!(phase, PointerPhase::Up | PointerPhase::Cancel) {
-            slots.remove(&key);
-        }
-        slot
-    }
-
     fn route(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>, phase: PointerPhase) {
         let mut fingers = Vec::new();
         for touch in touches.iter() {
@@ -207,19 +192,20 @@ impl CtkView {
                 self.route_pencil(&touch, event, phase);
                 continue;
             }
-            let slot = self.slot(&touch, phase);
             let coalesced = (phase == PointerPhase::Move)
                 .then(|| event.and_then(|event| event.coalescedTouchesForTouch(&touch)))
                 .flatten()
                 .filter(|samples| samples.count() > 0);
             let samples = coalesced.map_or_else(|| vec![touch.clone()], |samples| samples.to_vec());
-            fingers.extend(samples.into_iter().map(|sample| {
+            fingers.push((&*touch as *const UITouch as usize, samples.into_iter().map(|sample| {
                 let point = sample.locationInView(Some(self));
-                (slot, phase, [point.x as f32, point.y as f32], seconds_to_ns(sample.timestamp()))
-            }));
+                ([point.x as f32, point.y as f32], seconds_to_ns(sample.timestamp()))
+            }).collect()));
         }
-        if !fingers.is_empty() {
-            with_state(|state| state.touches(fingers));
+        let lifted = matches!(phase, PointerPhase::Up | PointerPhase::Cancel);
+        let frame = self.ivars().fingers.borrow_mut().frame(lifted, fingers);
+        if !frame.is_empty() {
+            with_state(|state| state.touches(frame.into_iter().map(|sample| (sample.slot, phase, sample.position, sample.time_ns)).collect()));
         }
     }
 }
