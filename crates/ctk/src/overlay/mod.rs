@@ -12,8 +12,8 @@ use crate::paint::PaintCtx;
 use crate::retained::SubtreeBuilder;
 
 pub use dialog::{
-    AlertContent, AlertWidths, DialogAlign, DialogFrame, DialogKey, DialogLayout, DialogResponse,
-    DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
+    AlertContent, AlertWidths, DialogAlign, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogKey,
+    DialogLayout, DialogResponse, DialogScroll, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
     dialog_key,
 };
 pub use menu::MenuPopup;

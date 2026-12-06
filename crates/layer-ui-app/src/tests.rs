@@ -10505,3 +10505,117 @@ fn mounted_g_pen_taper_segments_follow_all_four_modes_in_both_themes() {
         }
     }
 }
+
+fn dialog_node(item: crate::dialogs::DialogItem, target: layer_ui_kit::components::form::FormTarget) -> accesskit::NodeId {
+    crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target }).node().unwrap()
+}
+
+fn node_center(host: &WorkspaceHost, node: accesskit::NodeId) -> [f32; 2] {
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).expect("mounted dialog control");
+    [((bounds.x0 + bounds.x1) * 0.5) as f32, ((bounds.y0 + bounds.y1) * 0.5) as f32]
+}
+
+fn publish_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, prev: &mut Arc<UiSnapshot>, t: u64) {
+    for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+    *prev = snap_from(session, Some(prev), t);
+    host.update_snapshot(prev.clone(), t);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+}
+
+fn key(host: &mut WorkspaceHost, keysym: u32, utf8: &str, t: u64) -> crate::UiEventOutcome {
+    host.key_event(&KeyPress { keysym, utf8: utf8.into(), modifiers: KeyModifiers::default() }, t)
+}
+
+#[test]
+fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_then_creates() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, NewDrawingAction, Orientation};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+
+    let landscape = session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape;
+    let option = dialog_node(D::Orientation, T::Option(usize::from(!landscape)));
+    let at = node_center(&host, option);
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, [1200.0, 900.0], 1_100_000);
+    publish_dialog(&mut host, &mut session, down, &mut snap, 2_000_000);
+    assert_ne!(session.new_drawing_view().unwrap().page.orientation == Orientation::Landscape, landscape);
+
+    let resolution = dialog_node(D::Resolution, T::Field);
+    let typed = a11y_action(&mut host, accesskit::Action::SetValue, resolution, Some(accesskit::ActionData::Value("150".into())), 3_000_000);
+    assert_eq!(typed.ui_actions().count(), 0, "numeric rows commit on Enter or focus loss");
+    assert_eq!(host.focused_a11y_node(), Some(resolution));
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
+    assert_eq!(session.new_drawing_view().unwrap().setup.resolution, 150);
+
+    let create = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, create, None, 6_000_000);
+    let created = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 7_000_000);
+    assert!(created.ui_actions().any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Create }));
+    publish_dialog(&mut host, &mut session, created, &mut snap, 8_000_000);
+    assert!(session.new_drawing_view().is_none());
+    let order = session.new_drawing_order().expect("Create leaves an order for the owner");
+    assert_eq!(order.setup.resolution, 150);
+    assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != create));
+}
+
+#[test]
+fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cancels_its_job() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{HostRequestKind, PreferenceKind, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let view = session.preferences().unwrap();
+    let (page, id, active) = view.pages.iter().enumerate().find_map(|(index, page)| page.groups.iter().flat_map(|g| &g.rows)
+        .find_map(|row| match row.kind { PreferenceKind::Switch { active } if row.enabled && row.visible => Some((index, row.id, active)), _ => None }))
+        .expect("a preferences page with a switch");
+
+    let at = node_center(&host, dialog_node(D::Pages, T::Option(page)));
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
+    assert_eq!(session.preferences().unwrap().page, view.pages[page].id);
+
+    let switch = dialog_node(D::Preference(id), T::Activate);
+    for step in 1..=20 {
+        if host.build_accessibility_tree().nodes.iter().any(|(node, n)| *node == switch && n.bounds().is_some()) { break; }
+        assert!(host.scroll_event([700.0, 450.0], [0.0, 60.0], 2_000_000 + step).needs_rebuild, "the dialog body owns wheel input");
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), 2_000_000 + step);
+    }
+    let at = node_center(&host, switch);
+    let toggled = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    publish_dialog(&mut host, &mut session, toggled, &mut snap, 4_000_000);
+    let now = session.preferences().unwrap().pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows)
+        .find(|row| row.id == id).map(|row| matches!(row.kind, PreferenceKind::Switch { active } if active)).unwrap();
+    assert_eq!(now, !active);
+    assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::SaveSettings { .. })));
+
+    let closed = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 5_000_000);
+    assert!(closed.ui_actions().any(|a| *a == UiAction::CloseSettings));
+    publish_dialog(&mut host, &mut session, closed, &mut snap, 6_000_000);
+    assert!(!session.state().settings_open);
+
+    let mut saving = (*snap).clone();
+    saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
+    host.update_snapshot(Arc::new(saving), 7_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 7_000_000);
+    let cancel = node_center(&host, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID);
+    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, [1200.0, 900.0], 8_000_000);
+    assert!(matches!(pressed.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
+    let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 9_000_000);
+    assert!(matches!(escaped.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]));
+}

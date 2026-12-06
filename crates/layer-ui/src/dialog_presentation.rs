@@ -69,7 +69,7 @@ pub enum DialogRole { Editor, Alert, CanvasPanel }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogPrimary { Action, Close }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DialogHeaderAction { Cancel, Back, Primary, Close }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

@@ -1176,7 +1176,14 @@ impl OwnerRuntime {
         self.publish_snapshot(UiChange { revision: self.session.state().revision, regions, ..Default::default() }, SnapshotSource::Action);
     }
 
+    fn publish_progress(&mut self) {
+        if self.snapshot.progress != self.requests.progress(self.drawing_tabs.selected()) {
+            self.publish_snapshot(UiChange { revision: self.session.state().revision, ..Default::default() }, SnapshotSource::Action);
+        }
+    }
+
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
+        snap.progress = self.requests.progress(self.drawing_tabs.selected());
         self.drawing_tabs.sync_snapshot(&self.session, snap, Some(&self.snapshot));
         let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
         if snap.workspace_switcher_menu.as_deref() != menu {
@@ -1272,7 +1279,7 @@ impl OwnerRuntime {
 
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
-        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref()) {
+        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref(), self.screen, self.drawing_tabs.tabs.upcoming()) {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -3060,7 +3067,7 @@ impl OwnerLoopState {
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.service_document_close(inbox);
                     }
-                    Ok(None) => {}
+                    Ok(None) => self.rt.publish_progress(),
                     Err(error) => self.rt.surface_host_error(error),
                 }
                 self.rt.drain_queued_window_close();
@@ -3156,6 +3163,7 @@ impl OwnerLoopState {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
                     let size = self.rt.adopt_project(project, location.clone(), false, inbox)?;
+                    if let Some(name) = origin.drawing_name() { self.rt.session.name_new_drawing(name); }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
                     }
@@ -3166,7 +3174,7 @@ impl OwnerLoopState {
                         self.rt.action_seq += 1;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
                     }
-                    Ok(None) => {}
+                    Ok(None) => self.rt.publish_progress(),
                     Err(error) => self.rt.surface_host_error(error),
                 }
                 self.rt.drain_queued_window_close();
@@ -3189,8 +3197,8 @@ impl OwnerLoopState {
                 self.rt.respond_workspace_close_recovery(discard);
                 *immediate_expedite = true;
             }
-            OwnerMsg::CancelRequest(id) => {
-                self.rt.requests.cancel(self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner, id);
+            OwnerMsg::CancelRequest(job) => {
+                self.rt.requests.cancel(job);
             }
             OwnerMsg::Key { key, input_ns: _ } => {
                 if self.rt.handle_key(&key, inbox) {

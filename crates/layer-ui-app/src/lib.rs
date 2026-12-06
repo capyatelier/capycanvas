@@ -2,6 +2,7 @@
 
 mod a11y;
 mod bubbles;
+mod dialogs;
 mod drawers;
 mod glass;
 mod header;

@@ -34,6 +34,10 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
         let _ = field.set_text(value);
         return Some(crate::overlays::search_update(state, Some(ctk::SearchKeyAction::QueryEdited)));
     }
+    if req.action == Action::SetValue && let Some(ActionData::Value(value)) = req.data.as_ref()
+        && let Some(form) = ctx.state_mut().dialogs.set_text(req.target_node, value) {
+        return Some(crate::overlays::form_update(ctx, form));
+    }
     let state = ctx.state_mut();
     if let Some(update) = POPUP_A11Y_IDS.handle_action(&mut state.popups, req.target_node, req.action, AppIntent::from) {
         return Some(update);

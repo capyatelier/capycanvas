@@ -45,7 +45,7 @@ pub enum SessionCommand {
     SelectDrawingTab(String), CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },
     StrokeRecording, RestartCanvas,
-    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), CancelRequest(u32),
+    CloseConfirm(u32, CloseDecision), WorkspaceCloseRecovery(bool), CancelRequest(u64),
 }
 
 #[derive(Debug)]

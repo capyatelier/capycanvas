@@ -5,19 +5,23 @@ use super::mounted::{ChromeMount, ChromeControl};
 use ctk::paint::ButtonParent;
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
-use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogResponse, DialogSurface, Interaction, LocalHit,
-    MountId, PaintCtx, SearchDialog, SearchDialogIds, hash_key};
+use ctk::{AlertContent, DialogAlign, DialogCatalog, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogResponse, DialogScroll,
+    DialogSlot, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, StableTransformPool, hash_key};
+use crate::components::form::{Form, FormBinding, FormPart};
+use crate::components::progress::Progress;
+use std::hash::Hash;
 use ctk_scene::Rect;
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
 use crate::components::surface::GlassState;
-use crate::{CapyButton, CapyDialog, CapyTheme, UI_FONT_PX, bounds_to_rect, rect_to_bounds};
+use crate::{CapyButton, CapyClass, CapyDialog, CapyTheme, UI_FONT_PX, bounds_to_rect, rect_to_bounds};
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
+const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum OverlayPart<A> {
+pub enum OverlayPart<A, I = ()> {
     CanvasBarAction { key: u64, context: CanvasBarContext, action: A, enabled: bool },
     CanvasBarMenu { key: u64, context: CanvasBarContext, id: CanvasBarMenuId, enabled: bool },
     NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
@@ -27,8 +31,11 @@ pub enum OverlayPart<A> {
     WorkspaceCloseRecoveryAction { discard: bool },
     CommandSearchInput, CommandSearchClose,
     CommandSearchResult(String),
+    Form(FormPart<I>),
+    DialogBody,
+    ProgressCancel { job: u64 },
 }
-impl<A> OverlayPart<A> {
+impl<A, I: Hash> OverlayPart<A, I> {
     pub fn node(&self) -> Option<NodeId> {
         match self {
             Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
@@ -43,6 +50,8 @@ impl<A> OverlayPart<A> {
             Self::CommandSearchResult(_) => Some(ctk::a11y::keyed_node(a11y::COMMAND_RESULT_BASE, self.part_key())),
             Self::CommandSearchClose => Some(a11y::COMMAND_SEARCH_CLOSE_NODE_ID),
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
+            Self::Form(_) => Some(ctk::a11y::keyed_node(FORM_NODE_BASE, self.part_key())),
+            Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
             _ => None,
         }
     }
@@ -60,11 +69,14 @@ impl<A> OverlayPart<A> {
                 hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
             }
             Self::RestartCanvas => hash_key(12u8),
+            Self::Form(part) => hash_key((13u8, part)),
+            Self::DialogBody => hash_key(14u8),
+            Self::ProgressCancel { job } => hash_key((15u8, *job)),
         }
     }
 }
 
-impl<A> ChromeControl for OverlayPart<A> {
+impl<A, I: Hash> ChromeControl for OverlayPart<A, I> {
     fn key(&self) -> u64 { self.part_key() }
     fn focus_node(&self) -> Option<NodeId> { self.node() }
 }
@@ -82,9 +94,9 @@ pub struct CanvasOverlayView<'a> {
     pub open_menu: Option<CanvasBarMenuId>,
 }
 
-pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A>,
-) -> ctk::PartTable<OverlayPart<A>> {
+pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
+) -> ctk::PartTable<OverlayPart<A, I>> {
     let (loc, theme, glass) = (view.loc, view.theme, view.glass);
     let mut controls = ChromeMount::new(owner, mount);
     let mut bounds = Rect::ZERO;
@@ -153,7 +165,7 @@ impl AlertPrompt {
         pending.map(|(id, heading)| Self::CloseConfirm { id, heading })
     }
 
-    pub fn responses<A>(&self) -> Vec<OverlayPart<A>> {
+    pub fn responses<A, I>(&self) -> Vec<OverlayPart<A, I>> {
         match self {
             Self::CloseConfirm { id, .. } => [CloseDecision::Cancel, CloseDecision::Discard, CloseDecision::Save]
                 .map(|decision| OverlayPart::CloseConfirmAction { id: *id, decision }).into(),
@@ -166,11 +178,11 @@ impl AlertPrompt {
         match self { Self::CloseConfirm { .. } => 2, Self::WorkspaceCloseRecovery => 0 }
     }
 
-    pub fn escape<A>(&self, escape: DialogEscape) -> Option<OverlayPart<A>> {
+    pub fn escape<A, I>(&self, escape: DialogEscape) -> Option<OverlayPart<A, I>> {
         (escape == DialogEscape::Cancel).then(|| self.responses().swap_remove(0))
     }
 
-    pub fn activate<A>(&self, focused: Option<NodeId>) -> OverlayPart<A> {
+    pub fn activate<A, I: Hash>(&self, focused: Option<NodeId>) -> OverlayPart<A, I> {
         let mut responses = self.responses();
         let index = responses.iter().position(|part| focused.is_some() && part.node() == focused)
             .unwrap_or(self.default_response());
@@ -178,21 +190,51 @@ impl AlertPrompt {
     }
 }
 
-pub struct DialogView<'a> {
+pub struct PageButton<'a, I> {
+    pub item: FormPart<I>,
+    pub label: &'a str,
+    pub icon: Option<&'static str>,
+    pub class: CapyButton,
+    pub enabled: bool,
+}
+
+pub struct PageDialog<'a, I, K> {
+    pub title: &'a str,
+    pub natural: [f32; 2],
+    pub presentation: DialogPresentation,
+    pub start: Option<PageButton<'a, I>>,
+    pub end: Option<PageButton<'a, I>>,
+    pub side: Option<Form<'a, I>>,
+    pub form: Form<'a, I>,
+    pub scroll: &'a DialogScroll,
+    pub pool: &'a StableTransformPool<K>,
+    pub scroll_key: K,
+}
+
+pub struct ProgressDialog<'a> {
+    pub progress: Progress,
+    pub cancel: Option<(&'a str, u64)>,
+}
+
+pub struct DialogView<'a, I = (), K = ()> {
     pub area: Bounds,
     pub viewport: [f32; 2],
     pub presentation: DialogPresentation,
     pub search: Option<(&'a CommandSearchView, &'a ctk::TextField)>,
     pub alert: Option<AlertPrompt>,
+    pub page: Option<PageDialog<'a, I, K>>,
+    pub progress: Option<ProgressDialog<'a>>,
 }
 
-pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_>,
-) -> ctk::PartTable<OverlayPart<A>> {
+pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_, I, K>,
+) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
+    if let Some(page) = &view.page { paint_page(out, &mut controls, page, view.viewport, theme); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
+    if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
-    if view.search.is_some() || view.alert.is_some() {
+    if view.search.is_some() || view.alert.is_some() || view.page.is_some() || view.progress.is_some() {
         out.set_base_rect(Rect::new(0.0, 0.0, view.viewport[0], view.viewport[1]), false);
     }
     controls.parts
@@ -218,9 +260,93 @@ pub fn presented_frame(
     }
 }
 
-fn paint_alert<O: Copy + Eq + std::hash::Hash, A>(
-    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A>>,
-    prompt: &AlertPrompt, view: &DialogView<'_>, loc: &Localizer, theme: &CapyTheme,
+fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f32; 2], inset: f32, gap: f32) -> DialogFrame {
+    let area = match presentation {
+        DialogPresentation::Floating => {
+            let [width, height] = [0, 1].map(|axis| layer_ui::floating_dialog_width(viewport[axis], natural[axis]));
+            Rect::new(((viewport[0] - width) * 0.5).round(), ((viewport[1] - height) * 0.5).round(), width, height)
+        }
+        DialogPresentation::Page(bounds) | DialogPresentation::CanvasPanel(bounds) => bounds_to_rect(bounds),
+    };
+    DialogFrame { area, width: area.width, align: DialogAlign::Fill, inset, gap }
+}
+
+fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme,
+) {
+    let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
+    let m = &theme.metrics;
+    let frame = page_frame(page.presentation, viewport, page.natural, m.spacing.lg, m.spacing.md);
+    let layout = frame.layout([style.response_height, frame.area.height, 0.0]);
+    let header = |button: &PageButton<'p, I>, controls: &mut ChromeMount<O, OverlayPart<A, I>>| -> DialogHeaderButton<'p, CapyButton> {
+        let part = OverlayPart::Form(button.item);
+        DialogHeaderButton { label: button.label, icon: button.icon, class: button.class, node: part.node().expect("form parts have nodes"),
+            hit: controls.hit(part), enabled: button.enabled }
+    };
+    let (mut start, mut end) = (page.start.as_ref().map(|b| header(b, controls)), page.end.as_ref().map(|b| header(b, controls)));
+    let initial = end.as_ref().or(start.as_ref()).map_or(a11y::PAGE_DIALOG_NODE_ID, |b| b.node);
+    let owner = controls.owner;
+    DialogSurface {
+        class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.title, description: "",
+        parent: a11y::ROOT_NODE_ID, dialog: a11y::PAGE_DIALOG_NODE_ID, initial_focus: initial,
+        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
+    }.paint(out, theme, |ctx, style, slot, rect| match slot {
+        DialogSlot::Header => DialogHeaderBar { title: page.title, start: start.take(), end: end.take(), dialog: a11y::PAGE_DIALOG_NODE_ID, owner }
+            .paint(ctx, theme, style, rect),
+        DialogSlot::Body => {
+            let body = layout.body;
+            let gap = m.spacing.lg;
+            let pane = page.side.as_ref().map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
+            let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
+            let height = page.form.height(ctx, theme, content.width);
+            let target = controls.hit(OverlayPart::DialogBody);
+            let mut bind = |part: FormPart<I>| {
+                let part = OverlayPart::Form(part);
+                let node = part.node().expect("form parts have nodes");
+                (controls.hit(part), node)
+            };
+            if let (Some(side), Some(pane)) = (&page.side, pane) {
+                side.paint(ctx, theme, pane, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: pane, bind: &mut bind });
+            }
+            page.scroll.paint(ctx, theme, CapyClass, page.pool, page.scroll_key.clone(), content, height, target, |ctx, rect| {
+                page.form.paint(ctx, theme, rect, &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: content, bind: &mut bind });
+            });
+        }
+        DialogSlot::Footer => {}
+    });
+}
+
+fn paint_progress<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    dialog: &ProgressDialog<'_>, view: &DialogView<'_, I, K>, theme: &CapyTheme,
+) {
+    let viewport = view.viewport;
+    let style = theme.dialog_style(CapyDialog::Modal, out.tone, Interaction::NONE);
+    let responses: Vec<_> = dialog.cancel.iter().map(|(label, job)| {
+        let part = OverlayPart::ProgressCancel { job: *job };
+        DialogResponse { label, class: CapyButton::Standard, node: part.node().expect("cancel has a node"), hit: controls.hit(part) }
+    }).collect();
+    let owner = controls.owner;
+    let content = AlertContent { heading: "", body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog: a11y::PROGRESS_DIALOG_NODE_ID, owner };
+    let padding = layer_ui::alert_dialog_padding(viewport[1]);
+    let bar = Progress::height(theme, out.tone);
+    let heights = [0.0, bar, content.heights(out, &style, 0.0)[2]];
+    let frame = presented_frame(view.presentation, viewport, layer_ui::floating_dialog_width(viewport[0], 360.0), padding * 0.5, style.gap, |_| heights);
+    DialogSurface {
+        class: CapyDialog::Modal, viewport, layout: frame.layout(heights), role: Role::AlertDialog, author: "progress-dialog",
+        label: &dialog.progress.title, description: "", parent: a11y::ROOT_NODE_ID, dialog: a11y::PROGRESS_DIALOG_NODE_ID,
+        initial_focus: responses.first().map_or(a11y::PROGRESS_DIALOG_NODE_ID, |r| r.node),
+        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
+    }.paint(out, theme, |ctx, style, slot, rect| match slot {
+        DialogSlot::Body => dialog.progress.paint(ctx, theme, rect, a11y::PROGRESS_NODE_ID),
+        _ => content.paint(ctx, theme, style, slot, rect),
+    });
+}
+
+fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    prompt: &AlertPrompt, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
     let (spec, copy, save);
     let (heading, body, dialog, labels) = match prompt {
@@ -240,7 +366,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A>(
             ])
         }
     };
-    let responses: Vec<_> = prompt.responses::<A>().into_iter().zip(labels).map(|(part, (label, class))| {
+    let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(labels).map(|(part, (label, class))| {
         let node = part.node().expect("alert responses have accessible nodes");
         DialogResponse { label, class, hit: controls.hit(part), node }
     }).collect();
@@ -268,9 +394,9 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A>(
     }.paint(out, theme, |ctx, style, slot, rect| content.paint(ctx, theme, style, slot, rect));
 }
 
-fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A>(
-    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A>>,
-    bar: &CanvasBarView, view: &CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A>,
+fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    bar: &CanvasBarView, view: &CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
 ) -> Option<Rect> {
     let (owner, loc, theme, glass) = (controls.owner, view.loc, view.theme, view.glass);
     let layout = view.presentation.filter(|p| p.context == bar.context)?.layout?;
@@ -319,9 +445,9 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A>(
     Some(bar_rect)
 }
 
-fn paint_command_search<O: Copy + Eq + std::hash::Hash, A>(
-    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A>>,
-    (search, field): (&CommandSearchView, &ctk::TextField), view: &DialogView<'_>, loc: &Localizer, theme: &CapyTheme,
+fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    (search, field): (&CommandSearchView, &ctk::TextField), view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
     let viewport = view.viewport;
     let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(viewport, view.area, false));

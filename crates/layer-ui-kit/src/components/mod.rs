@@ -3,6 +3,7 @@ pub mod bubble;
 pub mod charts;
 pub mod controls;
 pub mod dock;
+pub mod form;
 pub mod header;
 pub mod layer_row;
 pub mod menu;

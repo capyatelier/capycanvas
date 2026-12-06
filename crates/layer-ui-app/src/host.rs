@@ -121,6 +121,7 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState,
+    pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
@@ -140,6 +141,7 @@ impl HostState {
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
+            || self.snapshot.as_ref().is_some_and(|s| s.progress.is_some())
     }
 
     fn with_platform(platform: Platform, header_mount: MountId) -> Self {
@@ -154,6 +156,7 @@ impl HostState {
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             canvas_camera_moving: false, workspace_close_recovery_open: false,
             command_search: SearchDialogState::default(),
+            dialogs: Default::default(),
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
@@ -469,15 +472,24 @@ impl WorkspaceHost {
         let (mount, node) = self.focused_mount_node()?;
         self.state.panels.active_editor(mount, node)
     }
-    fn has_ime_preedit(&self) -> bool {
+    fn focused_dialog_field(&mut self) -> Option<&mut TextField> {
+        let focused = self.components.focused_node();
+        self.state.dialogs.focused_field(focused)
+    }
+    fn has_ime_preedit(&mut self) -> bool {
         (self.search_input_focused() && self.state.command_search.field().is_composing())
             || self.focused_panel_editor().is_some_and(TextField::is_composing)
+            || self.focused_dialog_field().is_some_and(|field| field.is_composing())
     }
     fn sync_ime_composing(&mut self) {
         let composing = self.has_ime_preedit();
         self.components.focus_mut().set_ime_composing(composing);
     }
-    pub fn text_input_active(&self) -> bool { self.search_input_focused() || self.focused_panel_editor().is_some() }
+    pub fn text_input_active(&self) -> bool {
+        let focused = self.components.focused_node();
+        self.search_input_focused() || self.focused_panel_editor().is_some()
+            || self.state.dialogs.field_focused(focused)
+    }
     pub fn update_renderer_stats(&mut self, sample: &layer_ui::snapshot::RendererStatsUpdate) -> bool {
         self.state.panels.contains(Panel::Stats) && self.state.snapshot.as_mut().is_some_and(|current| sample.apply(current))
     }
@@ -505,6 +517,7 @@ impl WorkspaceHost {
         if self.search_input_focused() && let Some(state) = self.state.command_search.field_mut().ime_state() {
             return state;
         }
+        if let Some(state) = self.focused_dialog_field().and_then(TextField::ime_state) { return state; }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
     }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> {
@@ -678,7 +691,8 @@ impl WorkspaceHost {
     }
     fn popup_takes_keys(&self) -> bool {
         self.active_menu_popup().is_some() || self.state.workspace_close_recovery_open
-            || self.state.pending_close_confirm().is_some() || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some())
+            || self.state.pending_close_confirm().is_some()
+            || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s))
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
         self.components.focus().control_takes_key(key) || self.text_input_active() || self.state.panels.inline_rename_editor().is_some() || self.popup_takes_keys()
@@ -1009,6 +1023,10 @@ impl WorkspaceHost {
             win.needs_rebuild |= self.state.panels.state_revision(mount) != before;
             win
         };
+        if let Some((hit, rect)) = top.clone() && hit.owner == ComponentKey::Popups {
+            let win = dispatch(hit, rect);
+            return self.finish_outcome(win, now_ns);
+        }
         if let Some((hit, rect)) = top && layout.parts.with_panel(hit.target, |_, p|
             matches!(p, PanelPart::NumericReadout { .. } | PanelPart::NumericDial { .. } | PanelPart::Slider { .. })) == Some(true)
         {

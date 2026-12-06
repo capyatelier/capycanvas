@@ -6,7 +6,9 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, DialogEscape,
-    DialogPresentation, DialogRole, NoticePlacement, UiAction, dialog_escape, pending_close_confirm};
+    DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
+use layer_ui_kit::components::form::{FormEvent, FormPart};
+use crate::dialogs::{Activation, DialogItem, OpenDialog};
 use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
@@ -18,7 +20,7 @@ use crate::{
 };
 
 pub(crate) const NOTICE_TIMEOUT_NS: u64 = 4_000_000_000;
-pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<UiAction>;
+pub type OverlayPart = layer_ui_kit::components::header::overlays::OverlayPart<UiAction, DialogItem>;
 
 pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
@@ -111,9 +113,11 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
 
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.frame().snapshot.is_some_and(|s| {
-        s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some()
+        s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
     })
 }
+
+pub(crate) fn modal_open(snap: &UiSnapshot) -> bool { OpenDialog::of(snap).is_some() || snap.progress.is_some() }
 pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let loc = loc.as_ref();
@@ -127,10 +131,17 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
-    let presentation = inputs.read(alert_presentation);
+    let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .and_then(|search| Some((search, inputs.current_frame().state().command_search.field())).filter(|(_, field)| field.is_open()));
-    let view = DialogView { area: wa, viewport, presentation, search: active_editor, alert: AlertPrompt::top(pending, recovery) };
+    let ctx = inputs.current_frame();
+    let (frame, state) = (ctx.frame(), ctx.state());
+    let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
+    let (back, cancel) = (crate::dialogs::back_label(loc), loc.text(layer_ui::MessageId::COMMON_CANCEL));
+    let dialog = frame.snapshot.and_then(OpenDialog::of);
+    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, &back, editor, &state.allocator));
+    let progress = frame.snapshot.and_then(|snap| crate::dialogs::progress(snap, &cancel, frame.now_ns));
+    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: AlertPrompt::top(pending, recovery), page, progress };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     out.end_overlay(overlay);
@@ -143,17 +154,36 @@ pub(crate) fn handle_popups_pointer(
     let over_input = ev.phase == PointerPhase::Down
         && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
     let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
-    if selection.consumed || ev.phase != PointerPhase::Down { return selection; }
-    hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx.state(), p))).unwrap_or_else(Update::ignored)
+    if selection.consumed { return selection; }
+    let pressed = hit.and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
+    let form = ctx.state_mut().dialogs.pointer(pressed, ev);
+    let mut update = form_update(ctx, form);
+    if update.consumed || ev.phase != PointerPhase::Down { return update; }
+    update.merge(hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx, p, h))).unwrap_or_else(Update::ignored));
+    update
 }
 
-fn alert_presentation(ctx: &CapyCtx<'_>) -> DialogPresentation {
-    let frame = ctx.frame();
-    let [width, height] = frame.viewport;
-    let phone = frame.snapshot.map(|snap| &snap.layout.phone);
-    layer_ui::dialog_presentation_in(DialogRole::Alert, frame.viewport,
+pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {
+    let state = ctx.state();
+    let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return update.flat_map(|_| Update::consumed()) };
+    let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
+    update.flat_map(|event| match event {
+        FormEvent::Text(item, event) => action(dialog.commit(item, &event)),
+        FormEvent::Escape(focused) => action(dialog.escape(single_pane(state), focused)),
+        FormEvent::Press(node) => overlay_click(ctx, node).unwrap_or_else(Update::consumed),
+    })
+}
+
+pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui::ResolvedLayout>, viewport: [f32; 2], role: DialogRole) -> DialogPresentation {
+    let [width, height] = viewport;
+    let phone = snap.map(|snap| &snap.layout.phone);
+    layer_ui::dialog_presentation_in(role, viewport,
         phone.map_or([0.; 4], |p| p.insets), phone.map_or([0.; 4], |p| p.safe_area),
-        frame.resolved.and_then(|r| r.phone.as_ref()).map(|p| p.work_area), Bounds { x: 0., y: 0., width, height })
+        resolved.and_then(|r| r.phone.as_ref()).map(|p| p.work_area), Bounds { x: 0., y: 0., width, height })
+}
+
+fn single_pane(state: &HostState) -> bool {
+    presentation(state.snapshot.as_deref(), state.layout.resolved.as_deref(), state.last_viewport, DialogRole::Editor).single_pane()
 }
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
@@ -171,12 +201,37 @@ fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppInten
     Update::intent(AppIntent::Session(command))
 }
 
-fn popup_part_update(state: &HostState, part: &OverlayPart) -> Update<AppIntent> {
+fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: LocalHit) -> Update<AppIntent> {
+    let state = ctx.state();
+    let Some(dialog) = state.snapshot.as_deref().and_then(OpenDialog::of) else { return Update::consumed() };
+    let node = OverlayPart::Form(part).node();
+    let update = match dialog.activate(part, single_pane(state)) {
+        Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
+        Some(Activation::Menu(model)) => {
+            let anchor = ctx.hits().iter().find_map(|(rect, h)| (*h == hit).then_some(*rect)).unwrap_or_default();
+            let source = MenuSource::Frozen(AppPopupKey::Dialog(part.item), std::sync::Arc::new(model));
+            Update::intent(source.open(anchor, Some((hit.mount, node))))
+        }
+        None => Update::consumed(),
+    };
+    match node { Some(node) => update.with_focus(node), None => update }
+}
+
+fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) -> Update<AppIntent> {
     use OverlayPart as P;
+    let state = ctx.state();
     if let Some(prompt) = alert_prompt(state) {
         let part = if *part == P::DialogScrim { prompt.escape(DialogEscape::Cancel) } else { Some(part.clone()) };
         return alert_update(state, part);
     }
+    if let Some(job) = state.snapshot.as_deref().and_then(|s| s.progress.as_deref()) {
+        return match part {
+            P::ProgressCancel { job: cancel } if *cancel == job.job && job.cancellable => Update::intent(AppIntent::Session(SessionCommand::CancelRequest(job.job))),
+            _ => Update::consumed(),
+        };
+    }
+    if let P::Form(form) = part { return dialog_part_update(ctx, *form, hit); }
+    if state.snapshot.as_deref().is_some_and(modal_open) { return Update::consumed(); }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
         P::DialogScrim | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
@@ -195,9 +250,37 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
         match part {
             OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas =>
                 canvas_part_intent(state, ctx.hits(), part, *hit).map_or_else(Update::consumed, Update::intent),
-            _ => popup_part_update(state, part),
+            _ => popup_part_update(ctx, part, *hit),
         }
     })).flatten())
+}
+
+fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppIntent>> {
+    let focused = ctx.focused();
+    let snap = ctx.state().snapshot.clone()?;
+    if snap.progress.is_some() {
+        return Some(match dialog_key(key) {
+            DialogKey::Escape => overlay_click(ctx, layer_ui_kit::components::header::ids::PROGRESS_CANCEL_NODE_ID).unwrap_or_else(Update::consumed),
+            DialogKey::Traverse => Update::ignored(),
+            _ => Update::consumed(),
+        });
+    }
+    OpenDialog::of(&snap)?;
+    let form = ctx.state_mut().dialogs.key(focused, key);
+    Some(form_update(ctx, form))
+}
+
+pub(crate) fn handle_popups_ime(ctx: &mut CapyEventCtx<'_>, ime: &ctk::ImeEvent) -> Update<AppIntent> {
+    let focused = ctx.focused();
+    if let Some(form) = ctx.state_mut().dialogs.ime(focused, ime) { return form_update(ctx, form); }
+    let state = ctx.state_mut();
+    let action = state.command_search.handle_ime(ime);
+    search_update(state, action)
+}
+
+pub(crate) fn handle_popups_focus_lost(ctx: &mut CapyEventCtx<'_>, node: NodeId) -> Update<AppIntent> {
+    let form = ctx.state_mut().dialogs.blur(node);
+    form_update(ctx, form)
 }
 
 fn menu_style_for_state(state: &HostState, key: Option<&AppPopupKey>) -> ctk::MenuStyle {
@@ -225,6 +308,8 @@ pub(crate) fn handle_popups_key(
         };
         return alert_update(s, part);
     }
+    if s.popups.top_menu().is_none() && let Some(update) = modal_key(ctx, key) { return update; }
+    let s = ctx.state_mut();
     if s.popups.top_menu().is_some() && !(search_focused && s.command_search.field().is_composing()) {
         let style = menu_style_for_state(s, s.popups.open_menu_key());
         let vp = s.popups.viewport();
@@ -323,6 +408,7 @@ fn menu_is_live(
                     OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
         }
         AppPopupKey::HeaderTool(id) => key.model(snap, None).is_some() && opener_live(&|p| matches!(p, H::Item { id: current, .. } if current == id)),
+        AppPopupKey::Dialog(_) => OpenDialog::of(snap).is_some(),
     }
 }
 

@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::hash::Hash;
 
 use accesskit::{NodeId, Role};
@@ -10,7 +11,10 @@ use crate::focus::{FocusScopeId, ModalFocus};
 use crate::interaction::Interaction;
 use crate::mount::LocalHit;
 use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
-use crate::style::{ButtonCatalog, DialogCatalog, DialogStyle, TextInputCatalog, TypeStyle};
+use crate::paint::ScrollSpec;
+use crate::style::{ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TypeStyle};
+use crate::tree::StableTransformPool;
+use crate::widget::ScrollbarPresentation;
 use crate::text_edit::{
     KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP, ImeEvent, KeyPress,
     activation_key,
@@ -225,6 +229,89 @@ impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
                 }
             }
         }
+    }
+}
+
+pub struct DialogHeaderButton<'a, B> {
+    pub label: &'a str,
+    pub icon: Option<&'static str>,
+    pub class: B,
+    pub hit: LocalHit,
+    pub node: NodeId,
+    pub enabled: bool,
+}
+
+pub struct DialogHeaderBar<'a, B, O> {
+    pub title: &'a str,
+    pub start: Option<DialogHeaderButton<'a, B>>,
+    pub end: Option<DialogHeaderButton<'a, B>>,
+    pub dialog: NodeId,
+    pub owner: O,
+}
+
+impl<B: Copy, O: Copy + Eq + Hash> DialogHeaderBar<'_, B, O> {
+    pub fn paint<Th: ButtonCatalog<Class = B>>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect) {
+        let height = style.response_height.min(rect.height);
+        let y = rect.y + (rect.height - height) * 0.5;
+        let width = |button: &DialogHeaderButton<'_, B>, ctx: &PaintCtx<'_, LocalHit, O>| match button.icon {
+            Some(_) => height,
+            None => {
+                let style = theme.button_style(button.class, ctx.tone, Interaction::NONE);
+                ctx.measure_text(button.label, style.text, None).width.ceil() + style.pad_x * 2.0
+            }
+        };
+        let start = self.start.as_ref().map(|button| (button, Rect::new(rect.x, y, width(button, ctx), height)));
+        let end = self.end.as_ref().map(|button| {
+            let w = width(button, ctx);
+            (button, Rect::new(rect.max_x() - w, y, w, height))
+        });
+        let side = start.map_or(0.0, |(_, r)| r.width).max(end.map_or(0.0, |(_, r)| r.width)) + style.gap;
+        let title = Rect::new(rect.x + side, rect.y + (rect.height - style.heading.line_height) * 0.5,
+            (rect.width - side * 2.0).max(0.0), style.heading.line_height);
+        ctx.declare(title).text(self.title, style.heading, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
+        for (button, r) in start.into_iter().chain(end) {
+            let state = MountedButton { hit: button.hit, node: button.node, enabled: button.enabled }
+                .bind(ctx, self.owner, r, ButtonParent::Node(self.dialog), || action_button(button.label, r));
+            let painted = Button::new(button.class, r).state(state.with(Interaction::DISABLED, !button.enabled));
+            match button.icon {
+                Some(icon) => painted.icon(icon).paint(ctx, theme),
+                None => painted.label(button.label).paint(ctx, theme),
+            };
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DialogScroll {
+    page: u64,
+    offset: f32,
+    max: Cell<f32>,
+}
+
+impl DialogScroll {
+    pub fn offset(&self) -> f32 { self.offset }
+
+    pub fn show(&mut self, page: u64) {
+        if self.page != page { *self = Self { page, ..Self::default() }; }
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) -> bool {
+        let next = (self.offset + delta).clamp(0.0, self.max.get());
+        let moved = next != self.offset;
+        self.offset = next;
+        moved
+    }
+
+    pub fn paint<K: Eq + Hash, T, O, C: Copy, Th: ScrollbarCatalog<Class = C>, R>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, class: C, pool: &StableTransformPool<K>, key: K,
+        viewport: Rect, content_height: f32, target: T, content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
+    ) -> R {
+        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset };
+        self.max.set((content_height - viewport.height).max(0.0));
+        let guard = ctx.begin_scroll(pool, spec, |_, _| target);
+        let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
+        ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, ScrollbarPresentation::Overlay, theme);
+        result
     }
 }
 

@@ -2,8 +2,9 @@ use super::{DrawingTabStore, OwnerSender};
 use crate::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, HostServices, OwnerMsg, worker::SerialWorker};
 use ctk_runtime::platform::ShellHandle;
 use layer_render::CanvasRenderer;
-use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, PhotoOpenPolicy, UiAction, UiChange, UiSession};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, NewDrawingAction,
+    PhotoOpenPolicy, ScreenInfo, UiAction, UiChange, UiSession, snapshot::RequestProgress};
+use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
@@ -86,12 +87,19 @@ pub(super) struct OpenBatch {
     id: RequestId,
     rest: std::vec::IntoIter<PathBuf>,
     error: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Clone)]
 pub(super) enum OpenOrigin {
     External(OpenReply),
     Request(OpenBatch),
+}
+
+impl OpenOrigin {
+    pub(super) fn drawing_name(&self) -> Option<&str> {
+        match self { Self::Request(batch) => batch.name.as_deref(), Self::External(_) => None }
+    }
 }
 
 pub struct OpenedPath {
@@ -118,12 +126,31 @@ pub(super) struct HostRequests {
     owner: OwnerSender,
     services: Arc<dyn HostServices>,
     running: HashMap<RequestId, Arc<AtomicBool>>,
+    progress: HashMap<RequestId, Arc<RequestProgress>>,
+    dialogs: HashSet<RequestId>,
+    next_job: u64,
     opening: usize,
 }
 
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, running: HashMap::new(), opening: 0 })
+        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, running: HashMap::new(),
+            progress: HashMap::new(), dialogs: HashSet::new(), next_job: 0, opening: 0 })
+    }
+
+    pub(super) fn progress(&self, tab: u64) -> Option<Arc<RequestProgress>> {
+        self.progress.iter().find(|(id, _)| id.tab == tab).map(|(_, job)| job.clone())
+    }
+
+    fn track(&mut self, id: RequestId, session: &Session) {
+        let Ok(request) = session.document_request(id.request) else { return };
+        self.next_job += 1;
+        self.progress.insert(id, Arc::new(RequestProgress { job: self.next_job, title: request.progress_title(session.localization()), cancellable: true }));
+    }
+
+    fn retire(&mut self, id: &RequestId) -> Option<Arc<AtomicBool>> {
+        self.progress.remove(id);
+        self.running.remove(id)
     }
 
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
@@ -133,14 +160,18 @@ impl HostRequests {
     }
 
     fn open(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
+        self.load(origin, move |services| if is_capy_package(&path) {
+            open_capy_package(&path, policy, &localization)
+        } else {
+            services.import_photo(&path, policy, &localization).map(|(drawing, location)| (drawing, location, None))
+        });
+    }
+
+    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices) -> Result<OpenedDrawing, String> + Send + 'static) {
         let (owner, services, fallback) = (self.owner.clone(), self.services.clone(), origin.clone());
         self.opening += 1;
         if !self.worker.submit(move || {
-            let result = if is_capy_package(&path) {
-                open_capy_package(&path, policy, &localization)
-            } else {
-                services.import_photo(&path, policy, &localization).map(|(drawing, location)| (drawing, location, None))
-            };
+            let result = job(services.as_ref());
             owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
         }) {
             self.owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result: Err("File worker stopped".into()), origin: fallback })));
@@ -163,7 +194,7 @@ impl HostRequests {
             self.open(path, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
             return Ok(None);
         }
-        self.running.remove(&batch.id);
+        self.retire(&batch.id);
         let shown = match requester(tabs, active, batch.id) {
             Some((session, selected)) => {
                 let change = session.complete_document_request(batch.id.request, batch.error.clone().map_or(Ok(!cancelled), Err))?;
@@ -186,10 +217,13 @@ impl HostRequests {
         }
     }
 
-    pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle) -> Result<u32, String> {
-        let regions = super::service_fullscreen_requests(session, shell)?;
+    pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled: u64,
+    ) -> Result<u32, String> {
+        let mut regions = super::service_fullscreen_requests(session, shell)?;
+        let drawing = session.engine().document().owner;
+        let mut new = Vec::new();
         for req in &session.state().requests {
-            let id = RequestId { tab, drawing: session.engine().document().owner, request: req.id };
+            let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
             let services = self.services.clone();
             match &req.kind {
@@ -213,15 +247,38 @@ impl HostRequests {
                     let chooser = document_chooser(request, session);
                     self.submit(id, move || ResultKind::Picked(services.choose_files(&chooser)));
                 }
+                HostRequestKind::Document { request: DocumentRequest::New } => {
+                    new.push(id);
+                    continue;
+                }
                 _ => continue,
             }
             self.running.insert(id, Arc::default());
         }
+        self.dialogs.retain(|id| id.tab != tab || id.drawing != drawing || new.contains(id));
+        for id in new {
+            if self.dialogs.insert(id) {
+                regions |= session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen, untitled } })?.regions;
+            } else if session.new_drawing_view().is_none() {
+                self.dialogs.remove(&id);
+                regions |= self.create(id, session)?;
+            }
+        }
         Ok(regions)
     }
 
-    pub(super) fn cancel(&self, tab: u64, drawing: u64, request: u32) -> bool {
-        self.running.get(&RequestId { tab, drawing, request }).inspect(|job| job.store(true, Ordering::Relaxed)).is_some()
+    fn create(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
+        let Some(order) = session.new_drawing_order().cloned() else { return Ok(session.complete_document_request(id.request, Ok(false))?.regions) };
+        let localization = session.localization().clone();
+        self.running.insert(id, Arc::default());
+        let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
+        self.load(OpenOrigin::Request(batch), move |_| order.project(order.paper.fallback(), &localization).map(|drawing| (drawing, None, None)));
+        Ok(0)
+    }
+
+    pub(super) fn cancel(&self, job: u64) -> bool {
+        self.progress.iter().find(|(_, progress)| progress.job == job)
+            .and_then(|(id, _)| self.running.get(id)).inspect(|flag| flag.store(true, Ordering::Relaxed)).is_some()
     }
 
     fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: Arc<AtomicBool>) {
@@ -240,11 +297,12 @@ impl HostRequests {
     pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
-        let Some(job) = self.running.remove(&id) else { return Ok(None) };
+        let Some(job) = self.retire(&id) else { return Ok(None) };
         let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
         let result = match completion.result {
             ResultKind::Chosen(Ok(Some(destination))) if !job.load(Ordering::Relaxed) => {
                 self.running.insert(id, job.clone());
+                self.track(id, session);
                 self.save(session, id, destination, job);
                 return Ok(None);
             }
@@ -254,8 +312,9 @@ impl HostRequests {
                 match rest.next() {
                     Some(path) => {
                         self.running.insert(id, job);
+                        self.track(id, session);
                         let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
-                        self.open(path, policy, localization, OpenOrigin::Request(OpenBatch { id, rest, error: None }));
+                        self.open(path, policy, localization, OpenOrigin::Request(OpenBatch { id, rest, error: None, name: None }));
                         return Ok(None);
                     }
                     None => session.complete_document_request(id.request, Ok(false)),

@@ -31,6 +31,10 @@ pub const CLOSE_CONFIRM_SAVE_NODE_ID: NodeId = NodeId(80_003);
 pub const WORKSPACE_CLOSE_DIALOG_NODE_ID: NodeId = NodeId(80_100);
 pub const WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID: NodeId = NodeId(80_101);
 pub const WORKSPACE_CLOSE_DISCARD_NODE_ID: NodeId = NodeId(80_102);
+pub const PAGE_DIALOG_NODE_ID: NodeId = NodeId(80_200);
+pub const PROGRESS_DIALOG_NODE_ID: NodeId = NodeId(80_300);
+pub const PROGRESS_NODE_ID: NodeId = NodeId(80_301);
+pub const PROGRESS_CANCEL_NODE_ID: NodeId = NodeId(80_302);
 
 pub fn drawing_tab_node_id(id: &str) -> NodeId { keyed_node(DRAWING_TAB_BASE, id) }
 pub fn command_id_slug(command: CommandId) -> String { slugify_camel(&format!("{command:?}")) }

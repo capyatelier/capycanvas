@@ -4,7 +4,7 @@ use crate::{
     CustomizationState, DocumentFileState, DocumentTab, FillGestureView, FilterCategoryChoice,
     FilterLoadState, FilterPickerState, HistogramView, HostRequest, LayerPropertiesView,
     LayerState, LayersView, Localizer, NewDrawingDialogView, Notice, PhoneState, Platform,
-    PreferencesState, PressureCalibrationView, ScreenState, Settings, Theme, ThemePalette,
+    PreferencesState, PreferencesView, PressureCalibrationView, ScreenState, Settings, Theme, ThemePalette,
     TiltCalibrationView, ToolOption, ToolPanels, ToolSetView, ToolSetting, ToolSettingAction,
     UiChange, UiSession, UiState, WorkspaceChoice, WorkspaceState, WorkspaceUpdate, regions,
 };
@@ -131,6 +131,13 @@ struct PrintProofInputs {
     language: crate::UiLanguage,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestProgress {
+    pub job: u64,
+    pub title: Arc<str>,
+    pub cancellable: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RecordingButton {
     pub phase: RecordingPhase,
@@ -161,6 +168,8 @@ pub struct UiSnapshot {
     pub host: Arc<HostSnapshot>,
     pub customization: Arc<CustomizationState>,
     pub command_search: Arc<Option<CommandSearchView>>,
+    pub preferences: Arc<Option<PreferencesView>>,
+    pub progress: Option<Arc<RequestProgress>>,
     pub canvas_bar: Arc<Option<CanvasBarView>>,
     pub histograms: Arc<HistogramSnapshot>,
     pub pressure_calibration: Arc<Option<PressureCalibrationView>>,
@@ -412,6 +421,8 @@ impl UiSnapshot {
             }),
             customization: Arc::new(state.customization.clone()),
             command_search: Arc::new(state.command_search.clone()),
+            preferences: Arc::new(None),
+            progress: None,
             canvas_bar: Arc::new(state.canvas_bar.clone()),
             histograms: Arc::new(HistogramSnapshot {
                 histogram: state.histogram.clone(),
@@ -478,8 +489,8 @@ impl UiSnapshot {
             || self.fullscreen != state.fullscreen;
         let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation;
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
-        let doc_dirty =
-            has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision;
+        let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
+            || (has(regions::HOST) && self.document.new_drawing != state.new_drawing);
         let host_dirty = has(regions::HOST)
             || (has(regions::SETTINGS | regions::DOCUMENT | regions::LAYOUT)
                 && self.host.screen != state.screen);
@@ -596,6 +607,8 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.command_search)
             },
+            preferences: Arc::clone(&self.preferences),
+            progress: self.progress.clone(),
             canvas_bar: if has(regions::CANVAS_BAR) {
                 Arc::new(state.canvas_bar.clone())
             } else {
@@ -743,6 +756,9 @@ impl UiSnapshot {
         }
         next.layer_drop_receipt = session.layer_drop_receipt.clone();
         next.layer_context_receipt = session.layer_context_receipt.clone();
+        if mask & regions::SETTINGS != 0 || self.settings_open != next.settings_open {
+            next.preferences = Arc::new(session.preferences());
+        }
         if (mask & (regions::DOCUMENT | regions::SETTINGS | regions::COMMANDS)) != 0 || self.revision == 0 {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();

@@ -253,11 +253,9 @@ impl CapyComponent {
             (Self::Canvas, I::Pointer(ev, inter)) => handle_canvas_pointer(ctx, hit_target, ev, inter),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, ev),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
-            (Self::Popups, I::Ime(ime)) => {
-                let s = ctx.state_mut();
-                let action = s.command_search.handle_ime(ime);
-                crate::overlays::search_update(s, action)
-            }
+            (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
+            (Self::Popups, I::Scroll(scroll)) => ctx.state_mut().dialogs.wheel(scroll.delta[1]).flat_map(|_| Update::consumed()),
+            (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::Panel(slot, panel), input) => {
                 let Some(mount) = hit_target.map(|h| h.mount)
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
@@ -381,6 +379,11 @@ pub(crate) fn update_snapshot(
     let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
         .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
     state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
+    let dialog = crate::dialogs::OpenDialog::of(&next);
+    let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
+    let values = dialog.as_ref().map(|dialog| dialog.field_values()).unwrap_or_default();
+    state.dialogs.sync(dialog.map_or(0, |dialog| dialog.page_key(single_pane)), values.iter().map(|(item, kind, text)| (*item, *kind, text.as_str())),
+        components.focused_node(), CAPY_METRICS.typography.body.size);
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {
