@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::{Arc, OnceLock}, time::Duration};
 
 use ctk::{AnimProp, Curve, Lerp, PaintCtx, StyleTweens, Transition};
 use ctk::widget::tab_bar::{DockTabAllocation, TabSlideTracker};
-use layer_ui::{Bounds, Edge, Panel, ResolvedLayout, TabHit};
+use layer_ui::{Bounds, Edge, GroupPlacement, Panel, ResolvedLayout, TabHit};
 use crate::{CapyTheme, DRAWER_ANIM_DURATION_NS, bounds_to_rect, rect_to_bounds};
 use super::surface::{DockTabFrame, DockTabNodes, paint_dock_tabs};
 
@@ -116,12 +116,12 @@ fn beside_rail(bounds: Bounds, rail: Bounds) -> Bounds {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds> }
+pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds>, retiring: Vec<GroupPlacement> }
 impl DockLayoutMotion {
     pub fn is_active(&self) -> bool { !self.tweens.is_empty() }
     pub fn contains(&self, id: DockMotionId) -> bool { self.tweens.contains_key(&id) }
     pub fn active(&self) -> impl Iterator<Item=DockMotionId> + '_ { self.tweens.keys().copied() }
-    pub fn clear(&mut self) { self.tweens.clear(); }
+    pub fn clear(&mut self) { self.tweens.clear(); self.retiring.clear(); }
     pub fn interpolate(&mut self, previous: &ResolvedLayout, resolved: &mut ResolvedLayout,
         edge_for_group: impl Fn(u32) -> Option<Edge>, now_ns: u64, resize: Option<(u32, Bounds)>,
     ) {
@@ -137,11 +137,13 @@ impl DockLayoutMotion {
         }).collect();
         let rail_starts: Vec<_> = resolved.collapsed.iter().map(|column| {
             let mut absorbed = previous.groups.iter().filter(|g| column.groups.iter().any(|c| c.group == g.id)
-                && !shown(resolved, g.id)).map(|g| bounds_to_rect(g.bounds)).peekable();
+                && !shown(resolved, g.id) && rail(previous, g.id).is_none()).map(|g| bounds_to_rect(g.bounds)).peekable();
             absorbed.peek().is_some().then(|| previous.collapsed.iter().find(|c| c.id == column.id)
                 .map(|c| bounds_to_rect(c.bounds)).into_iter().chain(absorbed).reduce(ctk_scene::Rect::union).map(rect_to_bounds)).flatten()
         }).collect();
-        let started = group_starts.iter().zip(&resolved.groups).any(|(from, g)| from.is_some_and(|from| from != g.bounds))
+        let closing: Vec<_> = previous.groups.iter().filter(|g| !shown(resolved, g.id) && rail(previous, g.id).is_some()
+            && !self.retiring.iter().any(|r| r.id == g.id)).filter_map(|g| Some((g.clone(), beside_rail(g.bounds, rail(resolved, g.id)?)))).collect();
+        let started = !closing.is_empty() || group_starts.iter().zip(&resolved.groups).any(|(from, g)| from.is_some_and(|from| from != g.bounds))
             || rail_starts.iter().zip(&resolved.collapsed).any(|(from, c)| from.is_some_and(|from| from != c.bounds));
         let tweens = &mut self.tweens;
         let mut advance = |id, target: Bounds, start: Option<Bounds>, before: Option<Bounds>| {
@@ -171,11 +173,21 @@ impl DockLayoutMotion {
         for (id, area, before) in [(M::WorkArea, &mut resolved.work_area, previous.work_area), (M::Status, &mut resolved.status, previous.status)] {
             if let Some(bounds) = advance(id, *area, None, Some(before)) { *area = bounds; }
         }
+        for (group, closed) in closing {
+            advance(M::Group(group.id), closed, Some(group.bounds), None);
+            self.retiring.push(group);
+        }
         self.tweens.step_retaining(now_ns, |id| match *id {
-            M::Group(id) => resolved.groups.iter().any(|g| g.id == id),
+            M::Group(id) => resolved.groups.iter().chain(&self.retiring).any(|g| g.id == id),
             M::CollapsedColumn(id) => resolved.collapsed.iter().any(|c| c.id == id),
             M::Divider(id) => resolved.dividers.iter().any(|d| d.id == id),
             M::WorkArea | M::Status => true,
         });
+        self.retiring.retain(|group| !shown(resolved, group.id) && self.tweens.contains_key(&M::Group(group.id)));
+        for group in &self.retiring {
+            let mut placement = group.clone();
+            placement.interpolate_from(self.tweens.sample(&M::Group(group.id), DockBounds(group.bounds), now_ns).0, 0.0);
+            resolved.groups.push(placement);
+        }
     }
 }

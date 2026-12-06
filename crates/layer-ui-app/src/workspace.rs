@@ -1368,15 +1368,14 @@ mod tests {
     }
 
     #[test]
-    fn the_toolbar_and_canvas_follow_the_animated_column_and_a_rail_stays_put_while_its_member_opens() {
+    fn the_toolbar_and_canvas_follow_the_animated_column_and_a_rail_stays_put_while_its_member_opens_and_closes() {
         use ctk::{PointerEvent, PointerPhase as Phase, PointerSource};
         let viewport = [1600., 1000.];
         let ns = |ms: u64| 10_000_000 + ms * 1_000_000;
         for start in [SwipeStart::ColumnBody, SwipeStart::RailBody, SwipeStart::OpenMember] {
             let Swipe { mut session, mut host, mut snapshot, from, travel, panel } = swipe_from(start, viewport);
             let rail_x = host.resolved_layout().unwrap().collapsed.first().map(|c| c.bounds.x);
-            let mut contact = vec![(Phase::Down, from, 0)];
-            if let SwipeStart::OpenMember = start {
+            let rounds = if let SwipeStart::OpenMember = start {
                 let icon = host.target_rect(TargetQuery::Collapsed(panel)).unwrap();
                 session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer {
                     group: session.state().workspace.layout.panel_group(panel).unwrap(), panel } }).unwrap();
@@ -1385,11 +1384,11 @@ mod tests {
                 host.build_scene(viewport, 1.5, Some(true), ns(0));
                 host.build_scene(viewport, 1.5, Some(true), ns(400));
                 let center = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
-                contact = vec![(Phase::Down, center, 500), (Phase::Up, center, 520)];
+                vec![vec![(Phase::Down, center, 500), (Phase::Up, center, 520)], vec![(Phase::Down, center, 1000), (Phase::Up, center, 1020)]]
             } else {
-                contact.extend([0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1., 1.5, 2., 2.5].into_iter().enumerate()
-                    .map(|(step, part)| (Phase::Move, [from[0] + travel * part, from[1]], step as u64 * 16 + 16)));
-            }
+                vec![std::iter::once((Phase::Down, from, 0)).chain([0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1., 1.5, 2., 2.5].into_iter().enumerate()
+                    .map(|(step, part)| (Phase::Move, [from[0] + travel * part, from[1]], step as u64 * 16 + 16))).collect()]
+            };
             let frame = |host: &mut WorkspaceHost, ms: u64| {
                 host.build_scene(viewport, 1.5, Some(true), ns(ms));
                 let r = host.resolved_layout().unwrap();
@@ -1401,21 +1400,27 @@ mod tests {
                 assert!((canvas - toolbar).abs() < 1., "{start:?} at {ms} ms: canvas edge {canvas} against toolbar {toolbar}");
                 (column, member, r.collapsed.first().map(|c| c.bounds.x))
             };
-            let last = contact.last().unwrap().2;
-            for (step, (phase, point, ms)) in contact.into_iter().enumerate() {
-                let pen = PointerEvent::from_source(PointerSource::Pen { tool_id: 3 }, phase, point, viewport, ns(ms));
-                for action in host.dispatch_pointer(pen).into_ui_actions() { session.dispatch(action).unwrap(); }
-                snapshot = snap(&mut session, Some(&snapshot), step as u64 + 3);
-                host.update_snapshot(snapshot.clone(), ns(ms));
-                frame(&mut host, ms);
-            }
-            let frames = [16, 64, 400].map(|ms| frame(&mut host, last + ms));
-            assert_ne!(frames[0].0, frames[2].0, "{start:?}: the column was still moving");
-            if let SwipeStart::OpenMember = start {
-                let members = frames.map(|(_, member, rail)| (member.unwrap(), rail));
-                assert!(members.iter().all(|(member, rail)| *rail == rail_x && (member.x + member.width + layer_ui::WORKSPACE_SPACING - rail_x.unwrap()).abs() < 0.01),
-                    "the rail stays put and the member grows out beside it: {members:?}");
-                assert!(members[0].0.width < members[1].0.width && members[1].0.width < members[2].0.width);
+            let mut seq = 3;
+            for (round, contact) in rounds.into_iter().enumerate() {
+                let last = contact.last().unwrap().2;
+                for (phase, point, ms) in contact {
+                    let pen = PointerEvent::from_source(PointerSource::Pen { tool_id: 3 }, phase, point, viewport, ns(ms));
+                    for action in host.dispatch_pointer(pen).into_ui_actions() { session.dispatch(action).unwrap(); }
+                    seq += 1;
+                    snapshot = snap(&mut session, Some(&snapshot), seq);
+                    host.update_snapshot(snapshot.clone(), ns(ms));
+                    frame(&mut host, ms);
+                }
+                let frames = [16, 64, 400].map(|ms| frame(&mut host, last + ms));
+                assert_ne!(frames[0].0, frames[2].0, "{start:?}: the column was still moving");
+                if let SwipeStart::OpenMember = start {
+                    let members: Vec<_> = frames.iter().filter_map(|&(_, member, rail)| member.map(|m| (m.width, rail, m.x + m.width))).collect();
+                    assert!(members.iter().all(|(_, rail, inner)| *rail == rail_x && (inner + layer_ui::WORKSPACE_SPACING - rail_x.unwrap()).abs() < 0.01),
+                        "the rail stays put and the member moves beside it: {members:?}");
+                    let opening = round == 0;
+                    assert_eq!(members.len(), if opening { 3 } else { 2 }, "{members:?}");
+                    assert!(members.windows(2).all(|w| if opening { w[0].0 < w[1].0 } else { w[0].0 > w[1].0 }), "round {round}: {members:?}");
+                }
             }
         }
     }
