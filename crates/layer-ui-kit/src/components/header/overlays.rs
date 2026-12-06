@@ -479,8 +479,9 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
 }
 
 fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
-    controls: &mut ChromeMount<O, OverlayPart<A, I>>, button: &PageButton<'p, I>, theme: &CapyTheme,
+    controls: &mut ChromeMount<O, OverlayPart<A, I>>, button: &PageButton<'p, I>, theme: &CapyTheme, pane: bool,
 ) -> DialogHeaderButton<'p, CapyButton> {
+    let header = if pane { CapyButton::PaneHeader } else { CapyButton::Header };
     let part = OverlayPart::Form(button.item);
     let f = &theme.metrics.form;
     let (icon, class, inset) = match button.kind {
@@ -488,9 +489,9 @@ fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
         PageButtonKind::Text if button.class == CapyButton::Standard => (None, CapyButton::Raised, 0.0),
         PageButtonKind::Text if button.class == CapyButton::Accent => (None, CapyButton::Suggested, 0.0),
         PageButtonKind::Text => (None, button.class, 0.0),
-        PageButtonKind::Back => (Some(theme.metrics.icons.submenu_back), CapyButton::Header, 0.0),
+        PageButtonKind::Back => (Some(theme.metrics.icons.submenu_back), header, 0.0),
         PageButtonKind::Close => (Some(theme.metrics.icons.window_close), CapyButton::WindowClose, (f.header_button - f.close_diameter) * 0.5),
-        PageButtonKind::Search { active } => (Some("system-search-symbolic"), if active { CapyButton::Raised } else { CapyButton::Header }, 0.0),
+        PageButtonKind::Search { active } => (Some("system-search-symbolic"), if active { CapyButton::Raised } else { header }, 0.0),
     };
     DialogHeaderButton { label: button.label, icon, inset, class, node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
 }
@@ -499,6 +500,7 @@ struct PageHeader<'p, I> {
     title: &'p str,
     dialog: NodeId,
     buttons: [Option<&'p PageButton<'p, I>>; 2],
+    pane: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -510,12 +512,13 @@ struct PageSurface {
 
 fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect,
-    PageHeader { title, dialog, buttons: [start, end] }: PageHeader<'p, I>, style: &ctk::DialogStyle, theme: &CapyTheme,
+    PageHeader { title, dialog, buttons: [start, end], pane }: PageHeader<'p, I>, style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
     let [pad_x, pad_y] = theme.metrics.form.header_pad;
     let bar = Rect::new(rect.x + pad_x, rect.y + pad_y, rect.width - pad_x * 2.0, rect.height - pad_y * 2.0);
-    let (start, end) = (start.map(|b| header_button(controls, b, theme)), end.map(|b| header_button(controls, b, theme)));
-    DialogHeaderBar { title, start, end, dialog, owner: controls.owner }.paint(ctx, theme, style, bar);
+    let (start, end) = (start.map(|b| header_button(controls, b, theme, pane)), end.map(|b| header_button(controls, b, theme, pane)));
+    let style = if pane { ctk::DialogStyle { heading_color: theme.palette.view_foreground, ..*style } } else { *style };
+    DialogHeaderBar { title, start, end, dialog, owner: controls.owner }.paint(ctx, theme, &style, bar);
 }
 
 fn alert_response(class: CapyButton) -> CapyButton {
@@ -634,13 +637,13 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(c.sidebar).finish();
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
-        paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None] }, style, theme);
+        paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, bar.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
             &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }
     paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header),
-        PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()] }, style, theme);
+        PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
     let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header).max(0.0));
     if let Some(side) = page.side.as_ref().filter(|side| side.kind == PaneKind::Aside) {
         let margin = f.sheet_margin;

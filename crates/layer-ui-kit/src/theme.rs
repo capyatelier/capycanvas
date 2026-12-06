@@ -703,6 +703,7 @@ pub enum CapyButton {
     Response,
     ResponseSuggested,
     WindowClose,
+    PaneHeader,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1004,7 +1005,7 @@ impl ButtonCatalog for CapyTheme {
             transition: Some(m.motion.control_state()),
         };
         let (hover_a, press_a) = match class {
-            CapyButton::Header => (0.10, 0.16),
+            CapyButton::Header | CapyButton::PaneHeader => (0.10, 0.16),
             _ => (0.08, 0.16),
         };
         match class {
@@ -1028,10 +1029,11 @@ impl ButtonCatalog for CapyTheme {
                 set_fg(&mut s, c.destructive);
                 s.text = t.header;
             }
-            CapyButton::Header => {
+            CapyButton::Header | CapyButton::PaneHeader => {
                 s.fill = if sel { c.header_selection } else { Color::TRANSPARENT };
                 s.text = t.label;
                 s.pad_x = m.spacing.lg;
+                if class == CapyButton::PaneHeader { set_fg(&mut s, c.view_foreground); }
             }
             CapyButton::Pill => {
                 s.fill = if sel {

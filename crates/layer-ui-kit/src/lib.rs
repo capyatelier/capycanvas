@@ -396,6 +396,15 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_pane_header_icons_use_the_sidebar_ink() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let icon = |class| theme.button_style(class, SurfaceTone::Opaque, Interaction::NONE).icon_color;
+            assert_eq!(icon(CapyButton::PaneHeader), theme.palette.view_foreground);
+            assert_eq!(icon(CapyButton::Header), theme.palette.text);
+        }
+    }
+
+    #[test]
     fn dialog_checks_are_adwaita_checks_and_panel_checks_stay_compact() {
         let theme = CapyTheme::light_default();
         let [dialog, panel] = [CapyCheckbox::Dialog, CapyCheckbox::Standard].map(|class| theme.checkbox_style(class, SurfaceTone::Opaque, Interaction::NONE));
