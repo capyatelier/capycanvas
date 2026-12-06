@@ -32,8 +32,11 @@ pub enum DialogItem {
     PropertyRow, PropertiesAppearance,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice,
+    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifier,
+    ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
 }
 
+mod shortcuts;
 mod workspace;
 
 const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
@@ -99,7 +102,8 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
         match self {
             Self::NewDrawing(view) => view.drawer.is_some(),
-            Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage,
+            Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage || shortcuts::editor(view).is_some(),
+                view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
             Self::Properties(_) => false,
@@ -111,7 +115,8 @@ impl<'a> OpenDialog<'a> {
         match self {
             Self::NewDrawing(view) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
-            Self::Preferences(view) => ctk::hash_key((2u8, view.page, self.subpage(single_pane), view.query.is_empty())),
+            Self::Preferences(view) => ctk::hash_key(("preferences", view.page, self.subpage(single_pane), view.query.is_empty(),
+                shortcuts::editor(view).map(|editor| editor.id.as_str()), view.shortcut_page.category.as_deref())),
             Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
             Self::CanvasSize(_) => ctk::hash_key(5u8),
@@ -137,6 +142,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::PaperColor(_)) => Vec::new(),
             },
             Self::Preferences(view) => std::iter::once((DialogItem::Search, FormValue::Search(&view.query)))
+                .chain(shortcuts::field_values(view))
                 .chain(view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).flat_map(|group| &group.rows)
                     .filter_map(|row| match &row.kind {
                         PreferenceKind::Number { control, value } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
@@ -207,6 +213,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Paper { .. }) => NewDrawingAction::UsePaper,
                 Some(NewDrawingDrawerView::PaperColor(_)) => NewDrawingAction::UsePaperColor,
             })),
+            (Self::Preferences(view), DialogHeaderAction::Back) if shortcuts::editor(view).is_some() => Some(preference(PreferenceAction::CloseShortcutEditor)),
             (Self::Preferences(view), DialogHeaderAction::Back) => view.navigation.back.clone()
                 .or_else(|| single_pane.then_some(PreferenceAction::PageList)).map(preference),
             (Self::Preferences(_), _) => Some(UiAction::CloseSettings),
@@ -285,6 +292,7 @@ impl<'a> OpenDialog<'a> {
                     _ => None,
                 }
             }
+            (Self::Preferences(view), item, target) if shortcuts::shown(view) && let Some(activation) = shortcuts::activate(view, item, target) => Some(activation),
             (Self::Preferences(view), D::Pages, T::Option(index)) => Some(Activation::Action(preference(PreferenceAction::Page { page: view.pages.get(index)?.id }))),
             (Self::Preferences(view), D::Results, T::Option(index)) => Some(Activation::Action(preference(view.search_results.get(index)?.action.clone()))),
             (Self::Preferences(view), D::Preference(id), target) => {
@@ -333,6 +341,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
             _ => {}
         }
+        if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
@@ -389,7 +398,11 @@ impl<'a> OpenDialog<'a> {
                 let pages = FormBlock::List { id: DialogItem::Pages, entries: view.pages.iter().map(|page| FormEntry { selected: page.id == view.page, ..entry(&page.title) }).collect() };
                 let search = row(DialogItem::Search, "", FormControl::Field { field: fields.field(DialogItem::Search), placeholder: &view.search_placeholder, unit: "", steps: false });
                 let subpage = self.subpage(single_pane);
-                let title = if subpage { view.navigation.title.as_deref().unwrap_or(&view.title) } else { &view.title };
+                let title = match shortcuts::editor(view) {
+                    Some(editor) => editor.label.as_str(),
+                    None if subpage => view.navigation.title.as_deref().unwrap_or(&view.title),
+                    None => &view.title,
+                };
                 let (side, form) = if single_pane && !subpage {
                     (None, Form { blocks: vec![search, pages] })
                 } else if single_pane {
@@ -728,6 +741,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
 }
 
 fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    if shortcuts::shown(view) { return shortcuts::form(view, fields); }
     if !view.query.is_empty() {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Note(&view.no_results)] }; }
         return Form { blocks: vec![FormBlock::List { id: DialogItem::Results, entries: view.search_results.iter()

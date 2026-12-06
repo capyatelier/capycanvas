@@ -766,6 +766,7 @@ pub struct PreferencesView {
     pub shortcut_page: crate::shortcut_page::ShortcutPageView,
     pub shortcuts: Vec<ShortcutRow>,
     pub keymap: crate::keymaps::KeymapView,
+    pub shortcut_copy: crate::native_copy::ShortcutCopy,
     pub capture: Option<ShortcutCapture>,
     pub capture_icon: Option<crate::ShortcutCaptureIcon>,
     pub error: Option<String>,
@@ -845,6 +846,7 @@ pub struct ShortcutEditor {
     pub keys: Vec<Vec<String>>,
     pub gestures: Vec<String>,
     pub defaults: Vec<String>,
+    pub caption: String,
     pub modified: bool,
     pub can_add: bool,
 }
@@ -1806,6 +1808,9 @@ impl PreferencesState {
                 .map(|k| k.localized_label(platform, localizer))
                 .collect();
             let (scope, overlaps) = settings.shortcut_scope_localized(id, platform, localizer);
+            let defaults: Vec<_> = settings.base_keys(id).iter().map(|k| k.localized_label(platform, localizer)).collect();
+            let caption = std::iter::once(crate::keymaps::shortcut_default_caption(localizer, &defaults)).chain(overlaps.iter().cloned())
+                .collect::<Vec<_>>().join("\n");
             Some(ShortcutEditor {
                 dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Close)),
                 id: id.clone(),
@@ -1831,11 +1836,8 @@ impl PreferencesState {
                 bindings,
                 keys: settings.keys(id).iter().map(|k| k.localized_label_parts(platform, localizer)).collect(),
                 gestures: row.gestures.clone(),
-                defaults: settings
-                    .base_keys(id)
-                    .iter()
-                    .map(|k| k.localized_label(platform, localizer))
-                    .collect(),
+                defaults,
+                caption,
                 modified: row.modified,
             })
         });
@@ -1900,6 +1902,7 @@ impl PreferencesState {
             pen_button_editor,
             shortcut_page,
             keymap: crate::keymaps::view(settings, self.keymap_import.as_ref(), self.keymap_details),
+            shortcut_copy: crate::native_copy::ShortcutCopy::new(localizer),
             shortcuts,
             capture_icon: capture.as_ref().map(ShortcutCapture::icon),
             capture,

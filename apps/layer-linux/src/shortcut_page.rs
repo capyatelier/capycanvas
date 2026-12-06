@@ -477,11 +477,7 @@ fn refresh_recording(recording: &Recording, capture: &ShortcutCapture, localizat
     crate::text_language::visit(root, &mut |widget| match widget.widget_name().as_str() {
         "cancel-shortcut" => if let Some(button) = widget.downcast_ref::<gtk::Button>() { button.set_label(&localization.text(MessageId::COMMON_CANCEL)); },
         "confirm-shortcut" => if let Some(button) = widget.downcast_ref::<gtk::Button>() {
-            button.set_label(&localization.text(match (capture.existing, capture.conflict.is_some()) {
-                (true, _) => MessageId::NATIVE_SHORTCUTS_OPEN,
-                (false, true) => MessageId::NATIVE_SHORTCUTS_REASSIGN,
-                (false, false) => MessageId::NATIVE_SHORTCUTS_ADD,
-            }));
+            button.set_label(&localization.text(capture.confirm_message()));
             button.set_sensitive(capture.chord.is_some() && capture.error.is_none());
         },
         "shortcut-recording-icon" => if let Some(icon) = widget.downcast_ref::<gtk::Image>() {
@@ -1179,9 +1175,7 @@ impl ShortcutPage {
         let signature = w.gpu.borrow().as_ref().map(|g| serde_json::to_string(&(&editor.id, &g.session.state().settings.shortcuts, &g.session.state().settings.keymap, &g.session.state().settings.gestures, &g.session.state().settings.pen_buttons, editor.modified, editor.can_add, capture.is_some())).unwrap()).unwrap_or_default();
         self.editor.rebuild(signature, || {
             let keys = adw::PreferencesGroup::new();
-            let default = shortcut_default_caption(&localization, &editor.defaults);
-            let description: Vec<_> = std::iter::once(default).chain(editor.overlaps.iter().cloned()).collect();
-            keys.set_description(Some(&glib::markup_escape_text(&description.join("\n"))));
+            keys.set_description(Some(&glib::markup_escape_text(&editor.caption)));
             let reset = icon_button("edit-undo-symbolic", "", "shortcut-editor-reset");
             reset.set_visible(editor.modified);
             let id = editor.id.clone();
@@ -1234,8 +1228,7 @@ impl ShortcutPage {
             groups
         });
         if let Some(group) = self.editor.groups.borrow().first() {
-            let description: Vec<_> = std::iter::once(shortcut_default_caption(&localization, &editor.defaults)).chain(editor.overlaps.iter().cloned()).collect();
-            group.set_description(Some(&glib::markup_escape_text(&description.join("\n"))));
+            group.set_description(Some(&glib::markup_escape_text(&editor.caption)));
         }
         relabel_controls(self.editor.body.upcast_ref(), &localization);
         crate::text_language::visit(self.editor.body.upcast_ref(), &mut |widget| {

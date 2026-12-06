@@ -318,6 +318,8 @@ copy_struct! { ShortcutCopy {
     open: NATIVE_SHORTCUTS_OPEN,
     add: NATIVE_SHORTCUTS_ADD,
     reassign: NATIVE_SHORTCUTS_REASSIGN,
+    cancel: COMMON_CANCEL,
+    disabled: SHORTCUT_DISABLED,
     pen_touch: NATIVE_SHORTCUTS_PEN_TOUCH,
     pen_page_help: NATIVE_SHORTCUTS_PEN_PAGE_HELP,
     no_results: SHORTCUT_SEARCH_EMPTY_TITLE,
@@ -326,6 +328,16 @@ copy_struct! { ShortcutCopy {
     updated: NATIVE_SHORTCUTS_UPDATED,
     keymap_invalid: SETTINGS_KEYMAP_INVALID,
 } }
+
+impl ShortcutCopy {
+    pub fn confirm(&self, capture: &crate::ShortcutCapture) -> &str {
+        match capture.confirm_message() {
+            MessageId::NATIVE_SHORTCUTS_OPEN => &self.open,
+            MessageId::NATIVE_SHORTCUTS_REASSIGN => &self.reassign,
+            _ => &self.add,
+        }
+    }
+}
 
 copy_struct! { ToolControlCopy {
     selection_mode: TOOL_ACTION_GROUP_SELECTION_MODE,

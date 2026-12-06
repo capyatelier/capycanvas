@@ -532,6 +532,13 @@ pub struct ShortcutCapture {
 #[serde(rename_all = "snake_case")]
 pub enum ShortcutCaptureIcon { Information, Keyboard, Warning }
 impl ShortcutCapture {
+    pub fn confirm_message(&self) -> crate::MessageId {
+        match (self.existing, self.conflict.is_some()) {
+            (true, _) => crate::MessageId::NATIVE_SHORTCUTS_OPEN,
+            (false, true) => crate::MessageId::NATIVE_SHORTCUTS_REASSIGN,
+            (false, false) => crate::MessageId::NATIVE_SHORTCUTS_ADD,
+        }
+    }
     pub fn icon(&self) -> ShortcutCaptureIcon {
         if self.existing { ShortcutCaptureIcon::Information }
         else if self.notice.is_empty() { ShortcutCaptureIcon::Keyboard }

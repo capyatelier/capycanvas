@@ -2301,7 +2301,7 @@ pub use common_copy::CommonCopy;
 pub use keymaps::{shortcut_default_caption, modifier_hold_help};
 
 pub mod native_copy;
-pub use native_copy::{NativeCopy, NativeCaption, RecoveryCopy};
+pub use native_copy::{NativeCopy, NativeCaption, RecoveryCopy, ShortcutCopy};
 pub mod document_properties;
 pub use document_properties::{DocumentPropertiesPublished, DocumentPropertiesView, document_properties};
 pub use layer_color::{DocumentInfo, InspectedDocumentInfo};

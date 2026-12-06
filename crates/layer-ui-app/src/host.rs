@@ -697,6 +697,7 @@ impl WorkspaceHost {
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s))
     }
     pub fn control_takes_key(&self, key: &KeyPress) -> bool {
+        if self.state.snapshot.as_deref().is_some_and(crate::overlays::key_capture) { return false; }
         self.components.focus().control_takes_key(key) || self.text_input_active() || self.state.panels.inline_rename_editor().is_some() || self.popup_takes_keys()
     }
     pub fn has_active_drag(&self) -> bool {

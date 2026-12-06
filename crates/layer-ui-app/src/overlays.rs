@@ -117,6 +117,7 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     })
 }
 
+pub(crate) fn key_capture(snap: &UiSnapshot) -> bool { snap.preferences.as_ref().as_ref().is_some_and(|view| view.capture.is_some()) }
 pub(crate) fn modal_open(snap: &UiSnapshot) -> bool { OpenDialog::of(snap).is_some() || snap.progress.is_some() || snap.toolbar_prompt.is_some() }
 pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
@@ -288,6 +289,7 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
 }
 
 fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppIntent>> {
+    if ctx.state().snapshot.as_deref().is_some_and(key_capture) { return Some(Update::ignored()); }
     let focused = ctx.focused();
     ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
         let form = ctx.state_mut().dialogs.key(focused, key);
