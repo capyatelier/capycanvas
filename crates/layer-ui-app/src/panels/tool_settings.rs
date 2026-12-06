@@ -9,13 +9,12 @@ use layer_ui::{
     NumericControl, NumericKind, Panel, UiAction,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsList, build_tool_settings_rows,
+    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsList,
     labeled_control_rows,
 };
 use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowLayout, NumberRowMode,
 };
-use layer_ui_kit::metrics::tool_settings::*;
 
 use crate::SliderId;
 use crate::a11y::slider_input_node_id;
@@ -28,15 +27,14 @@ use crate::panels::{
 };
 
 fn tool_list(snapshot: &layer_ui::UiSnapshot, width: f32, gap: f32) -> ToolSettingsList<'_> {
-    let brush = &snapshot.brush;
-    let rows = build_tool_settings_rows(brush.tool_panel_settings(), &brush.tool_extra, &brush.tool_actions, &snapshot.commands, &snapshot.settings.localization);
-    ToolSettingsList::new(rows, width, gap)
+    ToolSettingsList::new(&snapshot.tool_panel.rows, width, gap)
 }
 
 pub(crate) fn choice_action(choice: ToolChoiceItem<'_>) -> UiAction {
     match choice {
         ToolChoiceItem::Choice(i) => i.action.clone(),
         ToolChoiceItem::Command(i) => UiAction::Invoke { command: i.id },
+        ToolChoiceItem::Panel(i) => i.action.clone(),
     }
 }
 
@@ -89,14 +87,7 @@ impl ToolSettingsPanel {
 }
 
 pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metrics: &layer_ui_kit::CapyMetrics) -> f32 {
-    let gap = metrics.spacing.sm;
-    let content = if snapshot.document.layer_tools.tool.picks_color() {
-        let rows = if snapshot.brush.color_picker.calibrating { 1. } else { 2. };
-        rows * MEASURE_ROW_HEIGHT
-    } else {
-        tool_list(snapshot, width, gap).height()
-    };
-    metrics.spacing.panel_inset * 2. + content
+    metrics.spacing.panel_inset * 2. + tool_list(snapshot, width, metrics.spacing.sm).height()
 }
 
 impl PanelModule for ToolSettingsPanel {
@@ -109,24 +100,11 @@ impl PanelModule for ToolSettingsPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let Some(viewport) = ToolSettingsList::viewport(body) else { return };
         let m = ctx.theme.metrics;
-        if ctx.snapshot.document.layer_tools.tool.picks_color() {
-            let menus: Vec<_> = ctx.snapshot.brush.color_picker.panel_choices(&ctx.snapshot.settings.localization).collect();
-            let rows = labeled_control_rows(&ctx.paint, ctx.theme, viewport, menus.iter().map(|(_, label, _)| label.as_ref()));
-            for ((id, label, items), (caption, button)) in menus.iter().zip(rows) {
-                ctx.text(caption, label, TextRole::Body, TextAlign::Start);
-                let Some(selected) = items.iter().find(|item| item.selected).or_else(|| items.first()) else { continue };
-                let menu = tool_choice_menu(label, ToolChoices::Items(items).iter());
-                paint_labeled_context_menu_button(ctx, button, layer_ui_kit::CapyMenuButton::ChoiceField, None, [&selected.label, label], hash_key(("color-picker", id)), menu);
-            }
-            return;
-        }
         let rows = tool_list(ctx.snapshot, viewport.width, m.spacing.sm);
-        let brush_changed = ctx.snapshot.brush.tool_set.subtools.iter().any(|i| i.selected && i.changed)
-            || ctx.snapshot.brush.tool_panels.tools.subtools.iter().any(|i| i.selected && i.changed);
 
         let opener = ctx.with_scroll(viewport, rows.height(), |ctx, scope| {
             let mut opener = None;
-            rows.fields(viewport, scope.offset_y, &m, brush_changed, |idx, r, field| {
+            rows.fields(viewport, scope.offset_y, &m, |idx, r, field| {
                 if let Some((id, anchor)) = self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient))
                     && Some(id) == self.dynamics.open_key() {
                     let anchor = anchor.translate(0., -scope.offset_y);
@@ -261,6 +239,19 @@ impl NumericPanelControls {
             ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
             ToolField::Menu(label, items, kind, class) => paint_tool_choice_menu(ctx, rect, class, label, key(kind, None), items.iter()),
+            ToolField::Choices(choices) => {
+                let rows = labeled_control_rows(&ctx.paint, ctx.theme, rect, choices.iter().map(|choice| choice.label.as_ref()));
+                for (choice, (caption, button)) in choices.iter().zip(rows) {
+                    ctx.text(caption, &choice.label, TextRole::Body, TextAlign::Start);
+                    let Some(selected) = choice.items.iter().find(|item| item.selected).or_else(|| choice.items.first()) else { continue };
+                    let menu = tool_choice_menu(&choice.label, ToolChoices::Items(&choice.items).iter());
+                    paint_labeled_context_menu_button(ctx, button, layer_ui_kit::CapyMenuButton::ChoiceField, None, [&selected.label, &choice.label], hash_key(("color-picker", choice.id)), menu);
+                }
+            }
+            ToolField::SelectMenu(label) => {
+                let menu = ctx.snapshot.application_menu(layer_ui::ApplicationMenu::Select).cloned();
+                paint_labeled_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, [label, label], key(10, None), menu);
+            }
         }
         None
     }
@@ -339,13 +330,11 @@ mod tests {
     use ctk::text_edit::{KEYSYM_ESCAPE, KEYSYM_RETURN};
     use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerEvent, PointerPhase};
     use layer_ui::{
-        ColorPickerAction, CommandId, Localizer, Platform, ToolActionRow, ToolOption, ToolSetItem, UiAction, UiChange,
+        ColorPickerAction, CommandId, Localizer, Platform, ToolOption, UiAction, UiChange,
         UiLanguage, UiSession, UiSnapshot, regions,
     };
-    use layer_ui_kit::components::controls::push_tool_option_rows;
 
     use super::*;
-    use layer_ui_kit::components::controls::ToolSettingsRow;
     use crate::a11y::DRAWING_CANVAS_NODE_ID;
     use crate::host::WorkspaceHost;
 
@@ -426,50 +415,52 @@ mod tests {
     }
 
     #[test]
-    fn checklist_renders_all_items_and_tonal_select_uses_range_and_selection_mode() {
-        let make_item = |n: usize| ToolSetItem {
-            enabled: true, disabled_reason: None, label: format!("Item {n}").into(), icon: "",
-            action: UiAction::Invoke { command: CommandId::SelectionNew },
-            tap_action: None, selected: n.is_multiple_of(2), preview: None, changed: false,
-        };
-        let checklist = ToolOption::Checklist {
-            id: "channels", label: "Channels".into(), items: (0..6).map(make_item).collect(),
-        };
-        let mut rows = Vec::new();
-        push_tool_option_rows(&mut rows, &checklist);
-        assert_eq!(rows.len(), 6);
-
-        let mut s = session();
-        let brush_snap = snapshot_of(&s);
-        let brush_rows = layer_ui_kit::components::controls::build_tool_settings_rows(
-            &brush_snap.brush.tool_settings, &brush_snap.brush.tool_extra,
-            &brush_snap.brush.tool_actions, &brush_snap.commands, &brush_snap.settings.localization,
-        );
-        assert!(brush_rows.iter().any(|r| matches!(
-            r,
-            ToolSettingsRow::ActionRow { row_kind: ToolActionRow::Brush, commands }
-                if commands.iter().any(|c| c.id == CommandId::EditBrush)
-        )));
-
-        s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
-        let custom_action = s.state().tool_extra.iter().find_map(|opt| match opt {
-            ToolOption::Choice { items, .. } => items.last().map(|item| item.action.clone()),
-            _ => None,
-        });
-        if let Some(act) = custom_action {
-            let _ = s.dispatch(act);
+    fn every_declared_tool_panel_row_is_painted_and_dispatches_its_action() {
+        let (mut s, mut host) = build_host();
+        let mut snapshot = Arc::new(snapshot_of(&s));
+        let size = [1440.0, 2400.0];
+        for (step, command) in [CommandId::Pen, CommandId::Clone, CommandId::Heal, CommandId::Eyedropper, CommandId::PolygonSelect,
+            CommandId::TonalSelect, CommandId::Fill, CommandId::Crop, CommandId::Move, CommandId::Gradient].into_iter().enumerate() {
+            let revision = 10 + step as u64 * 4;
+            let change = s.dispatch(UiAction::Invoke { command }).unwrap();
+            snapshot = Arc::new(snapshot.publish_session(&mut s, change, revision));
+            host.update_snapshot(snapshot.clone(), revision);
+            host.build_scene(size, 1.0, Some(true), revision);
+            let view = &snapshot.tool_panel;
+            assert!(!view.rows.is_empty(), "{command:?}");
+            let parts: Vec<(Rect, PanelPart)> = host.latest_layout().hits.iter().filter_map(|(r, hit)| host.latest_layout().parts
+                .with_panel(*hit, |p, part| (p == Panel::ToolSettings).then(|| (*r, part.clone()))).flatten()).collect();
+            let bound = |action: &UiAction| parts.iter().find(|(_, part)| part.button_action() == Some(action)).map(|(r, _)| *r);
+            let menu = |action: &UiAction| parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { model, .. }
+                if model.sections.iter().flatten().any(|item| item.action.as_ref() == Some(action))));
+            let number = |id: &str| parts.iter().any(|(_, part)| matches!(part, PanelPart::NumericReadout { id: SliderId::ToolSetting(n), .. } if *n == id));
+            let mut clicks = Vec::new();
+            for row in &view.rows {
+                use layer_ui::ToolPanelRow as R;
+                let mut commands = |items: &[layer_ui::ToolPanelCommand]| for item in items.iter().filter(|i| i.visible && i.enabled) {
+                    clicks.push(bound(&item.action).unwrap_or_else(|| panic!("{command:?}: {:?} is not painted", item.command)));
+                };
+                match row {
+                    R::Modes { items, .. } | R::Buttons { items, .. } => commands(items),
+                    R::Check(item) | R::Button(item) => commands(std::slice::from_ref(item)),
+                    R::Dropdown { items, .. } => assert!(items.iter().all(|i| menu(&i.action)), "{command:?}: {row:?}"),
+                    R::Sampler { source, size } => assert!(source.iter().chain([size]).flat_map(|c| &c.items).all(|i| menu(&i.action)), "{command:?}"),
+                    R::SelectMenu { .. } => assert!(parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { model, .. }
+                        if Some(&**model) == snapshot.application_menu(layer_ui::ApplicationMenu::Select))), "{command:?}: Select menu"),
+                    R::Number(n) => assert!(number(n.setting.id), "{command:?}: {}", n.setting.id),
+                    R::Range { bounds, .. } => assert!(bounds.iter().all(|n| number(n.setting.id)), "{command:?}: range"),
+                    R::Grid { numbers, .. } => assert!(numbers.iter().all(|n| number(n.setting.id)), "{command:?}: grid"),
+                    R::Option(ToolOption::Choice { items, segmented, .. }) => assert!(items.iter().filter(|i| i.enabled).all(|i|
+                        if *segmented { bound(&i.action).is_some() } else { menu(&i.action) }), "{command:?}: {row:?}"),
+                    R::Option(_) | R::Heading { .. } => {}
+                }
+            }
+            if let Some(rect) = clicks.first() {
+                let action = parts.iter().find(|(r, _)| r == rect).and_then(|(_, part)| part.button_action().cloned()).unwrap();
+                assert!(matches!(&action, UiAction::ToolbarEdit { context, .. } if *context == view.context), "{command:?}: {action:?}");
+                assert!(click_center(&mut host, *rect, revision * 10).ui_actions().eq([&action]), "{command:?}: {action:?}");
+            }
         }
-        let tonal_snap = snapshot_of(&s);
-        let tonal_rows = layer_ui_kit::components::controls::build_tool_settings_rows(
-            &tonal_snap.brush.tool_settings, &tonal_snap.brush.tool_extra,
-            &tonal_snap.brush.tool_actions, &tonal_snap.commands, &tonal_snap.settings.localization,
-        );
-        assert!(tonal_rows.iter().any(|r| matches!(r, ToolSettingsRow::Range { .. })));
-        assert!(tonal_rows.iter().any(|r| matches!(r, ToolSettingsRow::CommandGroup { segmented: true, .. })));
-
-        s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Toggle }).unwrap();
-        let picker_snap = snapshot_of(&s);
-        assert!(picker_snap.document.layer_tools.tool.picks_color());
     }
 
     #[test]
@@ -481,15 +472,16 @@ mod tests {
         assert_eq!(next.brush.tool_panel_settings().map(|s| s.id).collect::<Vec<_>>(),
             session.state().tool_panel_settings().map(|s| s.id).collect::<Vec<_>>());
         assert!(next.brush.tool_panel_settings().count() < next.brush.tool_settings.len());
+        let edit = next.tool_panel.edit(UiAction::Invoke { command: CommandId::EditBrush });
         host.update_snapshot(Arc::new(next), 2);
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 2);
         let rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
             host.latest_layout().parts.with_panel(*hit, |p, part| (p == Panel::ToolSettings
-                && matches!(part.button_action(), Some(UiAction::Invoke { command: CommandId::EditBrush }))).then_some(*r)).flatten()
+                && part.button_action() == Some(&edit)).then_some(*r)).flatten()
         }).expect("Edit Brush must be reachable without scrolling past advanced settings");
         assert!(session.state().brush_settings.is_none());
         let opened = click_center(&mut host, rect, 3);
-        assert!(opened.ui_actions().eq([&UiAction::Invoke { command: CommandId::EditBrush }]));
+        assert!(opened.ui_actions().eq([&edit]));
         for action in opened.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert!(session.state().brush_settings.is_some());
     }
@@ -509,8 +501,8 @@ mod tests {
         }).collect::<Vec<_>>();
         let picker = menus(&host);
         assert_eq!(picker.len(), 2);
-        let (node, size) = picker.iter().find(|(_, m)| matches!(m.sections[0][0].action,
-            Some(UiAction::SetColorSampleSize { .. }))).unwrap();
+        let (node, size) = picker.iter().find(|(_, m)| matches!(&m.sections[0][0].action,
+            Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. }))).unwrap();
         assert_eq!(size.sections[0].len(), session.state().color_picker.sample_sizes.len());
         let tree = host.build_accessibility_tree();
         for (id, model) in &picker {
@@ -528,7 +520,8 @@ mod tests {
         let selected = host.apply_accessibility_action(click(item), 5);
         assert!(selected.ui_actions().eq([other.action.as_ref().unwrap()]));
         for a in selected.into_ui_actions() { session.dispatch(a).unwrap(); }
-        assert_eq!(other.action, Some(UiAction::SetColorSampleSize { width: session.state().color_picker.sample_width }));
+        let context = session.state().toolbar_context();
+        assert_eq!(other.action, Some(UiAction::ToolbarEdit { context, action: Box::new(UiAction::SetColorSampleSize { width: session.state().color_picker.sample_width }) }));
 
         session.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "white_balance".into() } }).unwrap();
         session.frame(1, 1).unwrap();
@@ -540,7 +533,7 @@ mod tests {
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 6);
         let calibration = menus(&host);
         assert_eq!(calibration.len(), 1);
-        assert!(matches!(calibration[0].1.sections[0][0].action, Some(UiAction::SetColorSampleSize { .. })));
+        assert!(matches!(&calibration[0].1.sections[0][0].action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. })));
 
         let node = calibration[0].0;
         host.record_submitted_scene(1);

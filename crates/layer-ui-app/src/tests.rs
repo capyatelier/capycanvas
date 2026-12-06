@@ -1887,7 +1887,7 @@ fn tool_panel_places_edit_brush_at_its_natural_width_and_forwards_activation() {
     assert!((edit.width() - f64::from(expected)).abs() <= 1. && (edit.height() - 26.).abs() <= 1., "Edit Brush {edit:?}, natural width {expected}");
     assert!((edit.x0 - f64::from(panel.rect[0] + layer_ui::PANEL_CONTROL_METRICS.inset)).abs() <= 1.);
     let click = a11y_action(&mut host, accesskit::Action::Click, *button, None, 1);
-    assert!(click.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::EditBrush })));
+    assert!(click.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::Invoke { command: CommandId::EditBrush }))));
 }
 
 #[test]
@@ -11248,14 +11248,14 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
             host.update_snapshot(apply_host_measurements(&mut session, vp, 1., t), t);
             host.build_scene(vp, 1., Some(dark), t);
             let opener = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
-                Some((Panel::ToolSettings, PanelPart::Menu { model, node, .. })) if model.sections.iter().flatten().any(|row| matches!(row.action, Some(UiAction::SetColorSampleSize { .. }))) => Some(node),
+                Some((Panel::ToolSettings, PanelPart::Menu { model, node, .. })) if model.sections.iter().flatten().any(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. }))) => Some(node),
                 _ => None,
             }).expect("mounted Sample size field");
             assert!(a11y_click(&mut host, opener, t + 1).popup_changed);
             let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(dark), 1.).unwrap();
             let tree = host.native_popup_a11y().unwrap();
             let rows = &host.active_menu_popup().unwrap().items;
-            let label = |width| rows.iter().find(|row| row.action == Some(UiAction::SetColorSampleSize { width })).unwrap().label.as_str();
+            let label = |width| rows.iter().find(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if **action == UiAction::SetColorSampleSize { width })).unwrap().label.as_str();
             let (active, target) = (label(current), label(next));
             let text = scene.text_runs_in_view().find(|(run, _)| run.text.as_ref() == active).unwrap().1;
             let dots: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {

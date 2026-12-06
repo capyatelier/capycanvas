@@ -11,9 +11,9 @@ use layer_core::color::RgbSpace;
 use layer_core::{ColorMixSpace, GradientDefinition};
 use layer_ui::{
     Axis, CommandId, CommandState, Localizer, PANEL_CONTROL_METRICS, Panel, PropertyControl,
-    TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET, TRANSPARENCY_CHECKER_CELL, ToolActionGroup,
+    TOOL_PREVIEW_METRICS, TOOLBAR_DIVIDER_INSET, TRANSPARENCY_CHECKER_CELL,
     ToolActionRow, ToolOption, ToolOptionsStyle, ToolSetItem, ToolSetPresentation, ToolSetting,
-    ToolSettingAction, ToolbarControl,
+    ToolPanelChoice, ToolPanelCommand, ToolPanelEntry, ToolPanelRow, ToolbarControl,
     tool_set_columns,
 };
 
@@ -1066,118 +1066,21 @@ impl<'a> ToolSetMounted<'a> {
     }
 }
 
-pub enum ToolSettingsRow<'a> {
-    Heading(&'a str),
-    Setting(&'a ToolSetting),
-    Range { label: &'a str, bounds: [&'a ToolSetting; 2] },
-    Beside { choice_items: &'a [ToolSetItem], columns: u8, settings: Vec<&'a ToolSetting> },
-    Choice {
-        label: &'a str,
-        labeled: bool,
-        segmented: bool,
-        columns: Option<u8>,
-        items: &'a [ToolSetItem],
-    },
-    CheckItem(&'a ToolSetItem),
-    Gradient(&'a PropertyControl),
-    Action { state: &'a CommandState, checkable: bool },
-    CommandGroup { label: String, segmented: bool, commands: Vec<&'a CommandState> },
-    ActionRow { row_kind: ToolActionRow, commands: Vec<&'a CommandState> },
-}
-
-pub struct ToolSettingsList<'a> {
-    rows: Vec<ToolSettingsRow<'a>>,
-    width: f32,
-    gap: f32,
-}
-
-impl<'a> ToolSettingsList<'a> {
-    pub fn viewport(body: Rect) -> Option<Rect> {
-        (body.width >= tsm::MIN_BODY_SIZE && body.height >= tsm::MIN_BODY_SIZE).then(||
-            place(body, Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_WIDTH), Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_HEIGHT)))
-    }
-
-    pub fn new(rows: Vec<ToolSettingsRow<'a>>, width: f32, gap: f32) -> Self {
-        Self { rows, width, gap }
-    }
-
-    fn row_extent(&self, row: &ToolSettingsRow<'_>, top: f32) -> (f32, f32) {
-        let height = row.height(self.width, self.gap);
-        (height, top + height + self.gap)
-    }
-
-    pub fn height(&self) -> f32 {
-        self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1)
-    }
-
-    pub fn fields(&self, viewport: Rect, scroll: f32, m: &CapyMetrics, brush_changed: bool, mut visit: impl FnMut(usize, Rect, ToolField<'_>)) {
-        const OVERSCAN: f32 = 80.;
-        let mut top = 0.;
-        for (i, row) in self.rows.iter().enumerate() {
-            if top > scroll + viewport.height + OVERSCAN { break; }
-            let (height, next_top) = self.row_extent(row, top);
-            if top + height >= scroll - OVERSCAN {
-                let rect = Rect::new(viewport.x, viewport.y + top, self.width, height);
-                row.place(rect, m, brush_changed, |bounds, field| visit(i, bounds, field));
-            }
-            top = next_top;
-        }
-    }
-}
-
-impl ToolSettingsRow<'_> {
-    pub fn height(&self, width: f32, gap: f32) -> f32 {
-        match self {
-            Self::Heading(_) => tsm::HEADING_HEIGHT,
-            Self::Setting(_) => NUMBER_ROW_HEIGHT,
-            Self::Range { .. } => RANGE_ROW_HEIGHT,
-            Self::Beside { choice_items, columns, settings } => {
-                let grid_rows = choice_items.len().div_ceil((*columns).max(1) as usize).max(1);
-                let grid_h = grid_rows as f32 * tsm::SEG_BTN_SIZE
-                    + grid_rows.saturating_sub(1) as f32 * gap;
-                let set_h = settings.len() as f32 * NUMBER_ROW_HEIGHT
-                    + settings.len().saturating_sub(1) as f32 * gap;
-                if width < MIN_BESIDE_WIDTH {
-                    grid_h + gap + set_h
-                } else {
-                    grid_h.max(set_h)
-                }
-            }
-            Self::Choice { labeled: true, segmented: true, .. }
-            | Self::Choice { label: "", segmented: true, .. } => tsm::SEGMENTED_HEIGHT,
-            Self::Choice { columns: Some(cols), items, .. } => {
-                let rows = items.len().div_ceil((*cols).max(1) as usize).max(1);
-                tsm::HEADING_HEIGHT
-                    + rows as f32 * tsm::SEG_BTN_SIZE
-                    + rows.saturating_sub(1) as f32 * gap
-            }
-            Self::Choice { .. } => tsm::CHOICE_HEIGHT,
-            Self::CheckItem(_) | Self::Action { .. } => tsm::CHECK_HEIGHT,
-            Self::Gradient(_) => gradient_editor_height(&crate::CAPY_METRICS),
-            Self::CommandGroup { label, segmented: true, .. } if label.is_empty() => {
-                tsm::SEGMENTED_HEIGHT
-            }
-            Self::CommandGroup { .. } => tsm::CHOICE_HEIGHT,
-            Self::ActionRow { .. } => tsm::SEGMENTED_HEIGHT,
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum ToolChoices<'a> {
     Items(&'a [ToolSetItem]),
-    Commands(&'a [&'a CommandState]),
+    Panel(&'a [ToolPanelCommand]),
     One(ToolChoiceItem<'a>),
 }
 
 impl<'a> ToolChoices<'a> {
     pub fn iter(self) -> impl Iterator<Item = ToolChoiceItem<'a>> + Clone {
-        let len = match self { Self::Items(v) => v.len(), Self::Commands(v) => v.len(), Self::One(_) => 1 };
+        let len = match self { Self::Items(v) => v.len(), Self::Panel(v) => v.len(), Self::One(_) => 1 };
         (0..len).map(move |i| match self {
             Self::Items(items) => ToolChoiceItem::Choice(&items[i]),
-            Self::Commands(commands) => ToolChoiceItem::Command(commands[i]),
+            Self::Panel(items) => ToolChoiceItem::Panel(&items[i]),
             Self::One(choice) => choice,
-        })
+        }).filter(|choice| choice.visible())
     }
 }
 
@@ -1193,36 +1096,117 @@ pub enum ToolField<'a> {
     Gradient(&'a PropertyControl),
     Buttons(ToolChoices<'a>, ToolControlStyle, u8),
     Menu(&'a str, ToolChoices<'a>, u8, CapyMenuButton),
+    Choices(Vec<&'a ToolPanelChoice>),
+    SelectMenu(&'a str),
 }
 
-impl ToolSettingsRow<'_> {
-    pub fn place<'a>(&'a self, rect: Rect, m: &CapyMetrics, brush_changed: bool, mut field: impl FnMut(Rect, ToolField<'a>)) {
-        use ToolField as F;
-        let titled = |field: &mut dyn FnMut(Rect, ToolField<'a>), label: &'a str, height| {
-            if label.is_empty() { return rect; }
-            let caption = place(rect, Span::FILL, Span::start(0.0, m.typography.sm.line_height));
-            field(caption, F::Text(label, TextRole::CaptionSecondary));
-            Rect::new(rect.x, rect.y + m.typography.label.line_height, rect.width, height)
-        };
-        let segmented = ToolControlStyle::Segmented { vertical: false };
-        match self {
-            Self::Heading(title) => field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(title, TextRole::SectionHeading)),
-            Self::Setting(s) => field(rect, F::Number(s, ToolNumberStyle::Panel)),
-            Self::Range { label, bounds } => field(rect, F::Range(label, *bounds, false)),
-            Self::Gradient(control) => field(rect, F::Gradient(control)),
-            Self::Beside { choice_items, columns, settings } => {
-                let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, choice_items.len(), settings.len(), m.spacing.sm, m.spacing.lg);
-                field(grid, F::Buttons(ToolChoices::Items(choice_items), ToolControlStyle::Grid { columns: *columns as usize }, 8));
-                for (s, r) in settings.iter().zip(slots) { field(r, F::Number(s, ToolNumberStyle::Panel)); }
+pub struct ToolSettingsList<'a> {
+    rows: &'a [ToolPanelRow],
+    width: f32,
+    gap: f32,
+}
+
+impl<'a> ToolSettingsList<'a> {
+    pub fn viewport(body: Rect) -> Option<Rect> {
+        (body.width >= tsm::MIN_BODY_SIZE && body.height >= tsm::MIN_BODY_SIZE).then(||
+            place(body, Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_WIDTH), Span::inset(tsm::PAD, tsm::MIN_VIEWPORT_HEIGHT)))
+    }
+
+    pub fn new(rows: &'a [ToolPanelRow], width: f32, gap: f32) -> Self {
+        Self { rows, width, gap }
+    }
+
+    fn row_extent(&self, row: &ToolPanelRow, top: f32) -> (f32, f32) {
+        let height = tool_row_height(row, self.width, self.gap);
+        (height, top + height + self.gap)
+    }
+
+    pub fn height(&self) -> f32 {
+        self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1)
+    }
+
+    pub fn fields(&self, viewport: Rect, scroll: f32, m: &CapyMetrics, mut visit: impl FnMut(usize, Rect, ToolField<'a>)) {
+        const OVERSCAN: f32 = 80.;
+        let mut top = 0.;
+        for (i, row) in self.rows.iter().enumerate() {
+            if top > scroll + viewport.height + OVERSCAN { break; }
+            let (height, next_top) = self.row_extent(row, top);
+            if top + height >= scroll - OVERSCAN {
+                let rect = Rect::new(viewport.x, viewport.y + top, self.width, height);
+                place_tool_row(row, rect, m, |bounds, field| visit(i, bounds, field));
             }
-            Self::Choice { label, labeled, segmented: is_segmented, columns, items } => {
+            top = next_top;
+        }
+    }
+}
+
+fn stacked(count: usize, size: f32, gap: f32) -> f32 {
+    count as f32 * size + count.saturating_sub(1) as f32 * gap
+}
+
+fn number_style(entry: ToolPanelEntry) -> ToolNumberStyle {
+    if entry == ToolPanelEntry::Slider { ToolNumberStyle::Panel } else { ToolNumberStyle::Inline }
+}
+
+pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
+    use ToolPanelRow as R;
+    match row {
+        R::Heading { .. } => tsm::HEADING_HEIGHT,
+        R::Number(_) => NUMBER_ROW_HEIGHT,
+        R::Range { .. } => RANGE_ROW_HEIGHT,
+        R::Grid { choice: ToolOption::Choice { items, columns, .. }, numbers } => {
+            let grid_h = stacked(items.len().div_ceil(columns.unwrap_or(1).max(1) as usize).max(1), tsm::SEG_BTN_SIZE, gap);
+            let set_h = stacked(numbers.len(), NUMBER_ROW_HEIGHT, gap);
+            if width < MIN_BESIDE_WIDTH { grid_h + gap + set_h } else { grid_h.max(set_h) }
+        }
+        R::Grid { choice, .. } | R::Option(choice) => match choice {
+            ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => tsm::SEGMENTED_HEIGHT,
+            ToolOption::Choice { columns: Some(cols), items, .. } =>
+                tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), tsm::SEG_BTN_SIZE, gap),
+            ToolOption::Choice { .. } => tsm::CHOICE_HEIGHT,
+            ToolOption::Checklist { label, items, .. } =>
+                (if label.is_empty() { 0. } else { tsm::HEADING_HEIGHT + gap }) + stacked(items.len(), tsm::CHECK_HEIGHT, gap),
+            ToolOption::Gradient(_) => gradient_editor_height(&crate::CAPY_METRICS),
+            ToolOption::Numeric(_) => NUMBER_ROW_HEIGHT,
+            ToolOption::Range { .. } => RANGE_ROW_HEIGHT,
+            ToolOption::Action { .. } => tsm::CHECK_HEIGHT,
+        },
+        R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * tsm::MEASURE_ROW_HEIGHT - gap,
+        R::Modes { .. } | R::Buttons { .. } => tsm::SEGMENTED_HEIGHT,
+        R::SelectMenu { .. } => tsm::SEG_BTN_SIZE,
+        R::Dropdown { .. } => tsm::CHOICE_HEIGHT,
+        R::Check(_) | R::Button(_) => tsm::CHECK_HEIGHT,
+    }
+}
+
+pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mut field: impl FnMut(Rect, ToolField<'a>)) {
+    use ToolField as F;
+    use ToolPanelRow as R;
+    let titled = |field: &mut dyn FnMut(Rect, ToolField<'a>), label: &'a str, height| {
+        if label.is_empty() { return rect; }
+        let caption = place(rect, Span::FILL, Span::start(0.0, m.typography.sm.line_height));
+        field(caption, F::Text(label, TextRole::CaptionSecondary));
+        Rect::new(rect.x, rect.y + m.typography.label.line_height, rect.width, height)
+    };
+    let segmented = ToolControlStyle::Segmented { vertical: false };
+    match row {
+        R::Heading { text, .. } => field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(text, TextRole::SectionHeading)),
+        R::Number(n) => field(rect, F::Number(&n.setting, number_style(n.entry))),
+        R::Range { label, bounds: [lo, hi], .. } => field(rect, F::Range(label, [&lo.setting, &hi.setting], false)),
+        R::Grid { choice: ToolOption::Choice { items, columns: Some(columns), .. }, numbers } => {
+            let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, items.len(), numbers.len(), m.spacing.sm, m.spacing.lg);
+            field(grid, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Grid { columns: *columns as usize }, 8));
+            for (n, r) in numbers.iter().zip(slots) { field(r, F::Number(&n.setting, number_style(n.entry))); }
+        }
+        R::Grid { choice, .. } | R::Option(choice) => match choice {
+            ToolOption::Choice { label, labeled, segmented: is_segmented, columns, items, .. } => {
                 let choices = ToolChoices::Items(items);
-                let (r, control) = if *is_segmented {
+                let (r, control) = if *is_segmented && columns.is_none() {
                     let r = if *labeled {
                         let (caption, buttons) = labeled_segmented_rects(rect, items.len(), m);
                         field(caption, F::Text(label, TextRole::Body));
                         buttons
-                    } else { titled(&mut field, label, tsm::CHOICE_SEG_HEIGHT) };
+                    } else { rect };
                     (r, F::Buttons(choices, segmented, 4))
                 } else if let Some(columns) = columns {
                     let height = (rect.height - m.typography.label.line_height).max(tsm::SEG_BTN_SIZE);
@@ -1232,19 +1216,29 @@ impl ToolSettingsRow<'_> {
                 };
                 field(r, control);
             }
-            Self::CheckItem(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Check { compact: false }, 1)),
-            Self::Action { state, checkable } => {
-                let (style, key) = if *checkable { (ToolControlStyle::Check { compact: false }, 2) } else { (ToolControlStyle::Button, 3) };
-                field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), style, key));
+            ToolOption::Checklist { label, items, .. } => {
+                let top = if label.is_empty() { rect.y } else {
+                    field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(label, TextRole::Body));
+                    rect.y + tsm::HEADING_HEIGHT + m.spacing.sm
+                };
+                for (i, item) in items.iter().enumerate() {
+                    let r = Rect::new(rect.x, top + i as f32 * (tsm::CHECK_HEIGHT + m.spacing.sm), rect.width, tsm::CHECK_HEIGHT);
+                    field(r, F::Buttons(ToolChoices::One(ToolChoiceItem::Choice(item)), ToolControlStyle::Check { compact: false }, 1));
+                }
             }
-            Self::CommandGroup { label, segmented: bars, commands } => {
-                let r = titled(&mut field, label, tsm::SEG_BTN_SIZE);
-                let choices = ToolChoices::Commands(commands);
-                field(r, if *bars { F::Buttons(choices, segmented, 7) } else { F::Menu(label, choices, 6, CapyMenuButton::ChoiceField) });
-            }
-            Self::ActionRow { row_kind, commands } => field(rect, F::Buttons(ToolChoices::Commands(commands),
-                ToolControlStyle::ActionRow { kind: *row_kind, brush_changed }, 9)),
+            ToolOption::Gradient(control) => field(rect, F::Gradient(control)),
+            ToolOption::Numeric(_) | ToolOption::Range { .. } | ToolOption::Action { .. } => {}
+        },
+        R::Sampler { source, size } => field(rect, F::Choices(source.iter().chain([size]).collect())),
+        R::Modes { items, .. } => field(rect, F::Buttons(ToolChoices::Panel(items), segmented, 7)),
+        R::SelectMenu { label } => field(rect, F::SelectMenu(label)),
+        R::Dropdown { label, items, .. } => {
+            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE);
+            field(r, F::Menu(label, ToolChoices::Panel(items), 6, CapyMenuButton::ChoiceField));
         }
+        R::Check(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Check { compact: false }, 2)),
+        R::Button(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Button, 3)),
+        R::Buttons { row, items } => field(rect, F::Buttons(ToolChoices::Panel(items), ToolControlStyle::ActionRow { kind: *row }, 9)),
     }
 }
 
@@ -1282,138 +1276,6 @@ pub fn place_tool_options<'a>(
         place(i, r, field);
     }
     bounds_to_rect(fit.more).translate(rect.x, rect.y)
-}
-
-pub fn build_tool_settings_rows<'a>(
-    settings: impl IntoIterator<Item = &'a ToolSetting>,
-    extra: &'a [ToolOption],
-    actions: &'a [ToolSettingAction],
-    commands: &'a [CommandState],
-    loc: &Localizer,
-) -> Vec<ToolSettingsRow<'a>> {
-    let mut settings = settings.into_iter().peekable();
-    let find_cmd = |id: CommandId| commands.iter().find(|c| c.id == id);
-    let mut rows = Vec::with_capacity(settings.size_hint().1.unwrap_or_default() + extra.len() + actions.len());
-
-    for &group in ToolActionGroup::ALL {
-        let cmds: Vec<&CommandState> = group
-            .commands()
-            .iter()
-            .filter(|&&c| actions.iter().any(|a| a.command == c))
-            .filter_map(|&c| find_cmd(c))
-            .collect();
-        if cmds.is_empty() {
-            continue;
-        }
-        let label = if group.segmented() {
-            String::new()
-        } else {
-            group.localized_label(loc).to_string()
-        };
-        rows.push(ToolSettingsRow::CommandGroup { label, segmented: group.segmented(), commands: cmds });
-    }
-    for opt in extra.iter().filter(|o| o.anchor().is_none()) {
-        push_tool_option_rows(&mut rows, opt);
-    }
-
-    let mut current_group = "";
-    while let Some(setting) = settings.next() {
-        if current_group != setting.group_id {
-            current_group = setting.group_id;
-            push_before_rows(&mut rows, extra, setting.id, true);
-            let beside = extra.iter().find(|o| {
-                matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == setting.id)
-            });
-            if !current_group.is_empty() {
-                let title = beside.map_or(setting.group.as_ref(), |opt| match opt {
-                    ToolOption::Choice { label, .. } => label.as_ref(),
-                    _ => setting.group.as_ref(),
-                });
-                rows.push(ToolSettingsRow::Heading(title));
-            }
-            push_before_rows(&mut rows, extra, setting.id, false);
-            if let Some(ToolOption::Choice { columns: Some(cols), items, .. }) = beside {
-                let mut grouped = vec![setting];
-                while let Some(s) = settings.next_if(|s| s.group_id == current_group) { grouped.push(s); }
-                rows.push(ToolSettingsRow::Beside {
-                    choice_items: items.as_slice(),
-                    columns: *cols,
-                    settings: grouped,
-                });
-                continue;
-            } else if let Some(opt) = beside {
-                push_tool_option_rows(&mut rows, opt);
-            }
-        }
-        if setting.id == "tonal_lower" && let Some(upper) = settings.next_if(|s| s.id == "tonal_upper") {
-            rows.push(ToolSettingsRow::Range { label: &setting.group, bounds: [setting, upper] });
-        } else {
-            rows.push(ToolSettingsRow::Setting(setting));
-        }
-    }
-
-    for a in actions.iter().filter(|a| a.group().is_none() && a.row().is_none()) {
-        if let Some(cmd) = find_cmd(a.command) {
-            rows.push(ToolSettingsRow::Action { state: cmd, checkable: a.checkable });
-        }
-    }
-    for &row_kind in ToolActionRow::ALL {
-        let cmds: Vec<&CommandState> = row_kind
-            .commands()
-            .iter()
-            .filter(|&&c| actions.iter().any(|a| a.command == c))
-            .filter_map(|&c| find_cmd(c))
-            .filter(|cmd| !row_kind.hides_disabled() || cmd.enabled)
-            .collect();
-        if !cmds.is_empty() {
-            rows.push(ToolSettingsRow::ActionRow { row_kind, commands: cmds });
-        }
-    }
-    rows
-}
-
-fn push_before_rows<'a>(
-    rows: &mut Vec<ToolSettingsRow<'a>>,
-    extra: &'a [ToolOption],
-    setting_id: &str,
-    want_heading: bool,
-) {
-    for opt in extra {
-        if let ToolOption::Choice { before: Some(id), heading, .. } = opt
-            && *id == setting_id
-            && heading.is_some() == want_heading
-        {
-            if let Some(t) = heading {
-                rows.push(ToolSettingsRow::Heading(t.as_ref()));
-            }
-            push_tool_option_rows(rows, opt);
-        }
-    }
-}
-
-pub fn push_tool_option_rows<'a>(rows: &mut Vec<ToolSettingsRow<'a>>, opt: &'a ToolOption) {
-    match opt {
-        ToolOption::Numeric(s) => rows.push(ToolSettingsRow::Setting(s)),
-        ToolOption::Range { label, bounds: [lo, hi], .. } => {
-            rows.push(ToolSettingsRow::Range { label: label.as_ref(), bounds: [lo, hi] });
-        }
-        ToolOption::Choice { label, segmented, labeled, columns, items, .. } => {
-            rows.push(ToolSettingsRow::Choice {
-                label: label.as_ref(),
-                labeled: *labeled,
-                segmented: *segmented,
-                columns: *columns,
-                items: items.as_slice(),
-            });
-        }
-        ToolOption::Checklist { items, .. } => {
-            rows.extend(items.iter().map(ToolSettingsRow::CheckItem));
-        }
-        ToolOption::Gradient(c) => rows.push(ToolSettingsRow::Gradient(c)),
-        ToolOption::Action { state, checkable } => {
-            rows.push(ToolSettingsRow::Action { state, checkable: *checkable });
-        }
-    }
 }
 
 pub fn labeled_segmented_rects(
@@ -1500,13 +1362,17 @@ pub fn labeled_control_rows<'a, T, O, I: ExactSizeIterator<Item = &'a str>>(
 pub enum ToolChoiceItem<'a> {
     Choice(&'a ToolSetItem),
     Command(&'a CommandState),
+    Panel(&'a ToolPanelCommand),
 }
 
 impl<'a> ToolChoiceItem<'a> {
-    pub fn label(self) -> &'a str { match self { Self::Choice(i) => &i.label, Self::Command(i) => &i.label } }
-    pub fn icon(self) -> Option<&'static str> { match self { Self::Choice(i) => (!i.icon.is_empty()).then_some(i.icon), Self::Command(i) => i.icon } }
-    pub fn enabled(self) -> bool { match self { Self::Choice(i) => i.enabled, Self::Command(i) => i.enabled } }
-    pub fn selected(self) -> bool { match self { Self::Choice(i) => i.selected, Self::Command(i) => i.selected } }
+    pub fn label(self) -> &'a str { match self { Self::Choice(i) => &i.label, Self::Command(i) => &i.label, Self::Panel(i) => &i.label } }
+    pub fn icon(self) -> Option<&'static str> { match self { Self::Choice(i) => (!i.icon.is_empty()).then_some(i.icon), Self::Command(i) => i.icon, Self::Panel(i) => i.icon } }
+    pub fn enabled(self) -> bool { match self { Self::Choice(i) => i.enabled, Self::Command(i) => i.enabled, Self::Panel(i) => i.enabled } }
+    pub fn selected(self) -> bool { match self { Self::Choice(i) => i.selected, Self::Command(i) => i.selected, Self::Panel(i) => i.selected } }
+    pub fn visible(self) -> bool { match self { Self::Panel(i) => i.visible, _ => true } }
+    pub fn changed(self) -> bool { match self { Self::Choice(i) => i.changed, Self::Command(_) => false, Self::Panel(i) => i.changed } }
+    pub fn command(self) -> Option<CommandId> { match self { Self::Choice(_) => None, Self::Command(i) => Some(i.id), Self::Panel(i) => Some(i.command) } }
 
 }
 
@@ -1516,7 +1382,7 @@ pub enum ToolControlStyle {
     Grid { columns: usize },
     Check { compact: bool },
     Button,
-    ActionRow { kind: ToolActionRow, brush_changed: bool },
+    ActionRow { kind: ToolActionRow },
 }
 
 pub struct ToolControlItem<'a> {
@@ -1573,12 +1439,12 @@ pub fn paint_tool_controls<T, O>(
                 let w = (rect.width / count as f32).max(tbm::OPTION_SEG_MIN_SIZE);
                 Rect::new(rect.x + index as f32 * w, rect.y, w, rect.height)
             }
-            ToolControlStyle::ActionRow { kind: ToolActionRow::Brush, brush_changed } => {
-                let edit = matches!(item.choice, ToolChoiceItem::Command(c) if c.id == CommandId::EditBrush);
+            ToolControlStyle::ActionRow { kind: ToolActionRow::Brush } => {
+                let edit = item.choice.command() == Some(CommandId::EditBrush);
                 let font = if edit { m.typography.header } else { m.typography.body };
                 let text = ctx.measure_text(item.choice.label(), font, None).width.ceil();
                 let icon = if item.choice.icon().is_some() { m.icon.md + m.spacing.md } else { 0. };
-                let dot = if edit && brush_changed { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0. };
+                let dot = if edit && item.choice.changed() { BRUSH_SETTING_DOT_SIZE + m.spacing.md } else { 0. };
                 let width = (text + icon + dot + 2. * PANEL_CONTROL_METRICS.field_padding).min((rect.max_x() - next_x).max(0.));
                 let r = Rect::new(next_x, rect.y, width, m.control_height);
                 next_x = r.max_x() + gap;
@@ -1600,12 +1466,12 @@ pub fn paint_tool_controls<T, O>(
                 (None, Some(r))
             }
             ToolControlStyle::Button => (None, Some(paint_control_button(ctx, theme, r, choice.label(), true, state))),
-            ToolControlStyle::ActionRow { kind, brush_changed } => {
+            ToolControlStyle::ActionRow { kind } => {
                 if kind.icon_only() && let Some(icon) = choice.icon() {
                     (Some(paint_control_icon_button(ctx, theme, r, icon, state)), None)
                 } else {
-                    let edit = matches!(choice, ToolChoiceItem::Command(c) if c.id == CommandId::EditBrush);
-                    (None, Some(paint_tool_action_button(ctx, theme, r, choice.icon(), choice.label(), edit, edit && brush_changed, state)))
+                    let edit = choice.command() == Some(CommandId::EditBrush);
+                    (None, Some(paint_tool_action_button(ctx, theme, r, choice.icon(), choice.label(), edit, edit && choice.changed(), state)))
                 }
             }
             ToolControlStyle::Segmented { .. } => unreachable!(),
