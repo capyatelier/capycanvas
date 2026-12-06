@@ -338,6 +338,9 @@ for spec in (
     journey_state("phone", "phone-capy-menu", "button:Main Menu", "menu", cleanup="escape"),
     journey_state("phone", "phone-tool-drawer", "button:Tool panel", "click", cleanup="escape"),
     journey_state("phone", "phone-layers-drawer", "button:Layers panel", "click", cleanup="escape"),
+    journey_state("phone", "phone-slider-drag", "phone-slider:0", "drag-size"),
+    journey_state("phone", "phone-hold-tile", "button:Eraser", "hold", cleanup="escape"),
+    journey_state("phone", "phone-menu-page", "menuitem:File", "click", setup="click:button:Main Menu", cleanup="escape"),
     journey_state("phone", "phone-press-tool", "button:Eraser", "press"),
 ):
     STATE_SPECS[spec.name] = spec

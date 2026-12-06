@@ -284,6 +284,21 @@ def select_node(nodes, query_kind):
                 if parent:
                     return _node_result(parent)
         return {"found": False}
+    if query_kind.startswith("menuitem:"):
+        name = query_kind.split(":", 1)[1]
+        node = next((n for n in visible if normalize_role(n.get("role")) in ("menuitem", "button") and _named(n, name)), None)
+        return _node_result(node) if node else {"found": False}
+    if query_kind.startswith("phone-slider:"):
+        ends = [select_node(visible, f"button:{name}") for name in ("Main Menu", "Tool panel")]
+        if not all(end.get("found") for end in ends):
+            return {"found": False}
+        (left, _, lw, _), (right, top, _, height) = (end["bounds"] for end in ends)
+        sliders = sorted((n for n in visible if normalize_role(n.get("role")) in ("slider", "panel")
+                          and left + lw <= n["window_bounds"][0] and n["window_bounds"][0] + n["window_bounds"][2] <= right
+                          and abs(n["window_bounds"][1] + n["window_bounds"][3] * 0.5 - (top + height * 0.5)) < height * 0.5
+                          and n["window_bounds"][2] > n["window_bounds"][3] * 2), key=lambda n: n["window_bounds"][0])
+        index = int(query_kind.split(":", 1)[1])
+        return _node_result(sliders[index]) if index < len(sliders) else {"found": False}
     if query_kind in ("document-tabs", "previous-document-tab"):
         tabs = sorted((n for n in visible if (n.get("id") or "").startswith("drawing-tab-") and normalize_role(n.get("role")) == "tab"), key=lambda n: n["window_bounds"][0])
         if len(tabs) < 2:

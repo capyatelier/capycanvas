@@ -296,6 +296,7 @@ fn run_recipe(
         }
         "hover" | "switch-menu" => perform(&[Event::Point(point), Event::Wait(250)]),
         "tooltip" => perform(&[Event::Point(point), Event::Wait(750)]),
+        "hold" => perform(&[Event::Point(point), Event::Wait(140), Event::Button(true), Event::Wait(800), Event::Button(false), Event::Wait(400)]),
         "menu" | "click" => click(&mut perform, point),
         "context" => perform(&[Event::Point(point), Event::Wait(100), Event::Secondary(true), Event::Wait(50), Event::Secondary(false), Event::Wait(300)]),
         "press" | "drag-size" | "scrub-size" => {
