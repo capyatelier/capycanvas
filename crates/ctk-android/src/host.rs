@@ -216,10 +216,12 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeMotion<'local>(
     env: JNIEnv<'local>,
     _: JClass<'local>,
     event: JObject<'local>,
+    predicted: jboolean,
+    prediction_available: jboolean,
 ) {
     let Some(host) = HOST.get() else { return };
     let receipt_ns = ctk_runtime::linux::monotonic_ns();
-    if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns) {
+    if let Some(event) = MotionEvent::from_java(&env, &event, receipt_ns, predicted != 0, prediction_available != 0) {
         host.post_motion(event);
     }
 }

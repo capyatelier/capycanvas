@@ -100,6 +100,8 @@ mod event {
     pub(crate) struct MotionEvent {
         raw: NonNull<ndk_sys::AInputEvent>,
         pub(crate) receipt_ns: u64,
+        pub(crate) predicted: bool,
+        pub(crate) prediction_available: bool,
     }
 
     unsafe impl Send for MotionEvent {}
@@ -111,9 +113,9 @@ mod event {
     }
 
     impl MotionEvent {
-        pub(crate) fn from_java(env: &jni::JNIEnv, event: &jni::objects::JObject, receipt_ns: u64) -> Option<Self> {
+        pub(crate) fn from_java(env: &jni::JNIEnv, event: &jni::objects::JObject, receipt_ns: u64, predicted: bool, prediction_available: bool) -> Option<Self> {
             let raw = unsafe { ndk_sys::AMotionEvent_fromJava(env.get_native_interface().cast(), event.as_raw().cast()) };
-            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, receipt_ns })
+            NonNull::new(raw.cast_mut()).map(|raw| Self { raw, receipt_ns, predicted, prediction_available })
         }
 
         fn ptr(&self) -> *const ndk_sys::AInputEvent {

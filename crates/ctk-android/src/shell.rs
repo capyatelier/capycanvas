@@ -169,7 +169,7 @@ struct ShellState {
     configure_serial: u32,
     menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
-    pens: HashMap<i32, Arc<content_input::InputDevice>>,
+    pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
     mouse_down: bool,
 }
 
@@ -371,8 +371,8 @@ impl ShellState {
             let samples = event.samples(pointer, contact);
             match motion::tool(event.tool_type(pointer)) {
                 tool @ (Tool::Pen | Tool::Eraser) => {
-                    let device = self.pen_device(event.device_id());
-                    self.route_pen(&device, tool, contact, &samples, modifiers, event.receipt_ns);
+                    let device = self.pen_device(event.device_id(), event.prediction_available);
+                    self.route_pen(&device, tool, contact, &samples, event.predicted, modifiers, event.receipt_ns);
                 }
                 Tool::Finger => {
                     for sample in &samples {
@@ -388,14 +388,15 @@ impl ShellState {
         }
     }
 
-    fn pen_device(&mut self, device_id: i32) -> Arc<content_input::InputDevice> {
-        Arc::clone(self.pens.entry(device_id).or_insert_with(|| {
+    fn pen_device(&mut self, device_id: i32, predicts: bool) -> Arc<content_input::InputDevice> {
+        Arc::clone(self.pens.entry((device_id, predicts)).or_insert_with(|| {
+            let prediction = if predicts { content_input::DeviceFeatures::PREDICTION.0 } else { 0 };
             Arc::new(content_input::InputDevice {
                 id: u64::from(device_id.unsigned_abs()).max(1),
                 class: content_input::DeviceClass::Pen,
                 identity: content_input::DeviceIdentity::default(),
                 axes: content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::DISTANCE.0),
-                features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0),
+                features: content_input::DeviceFeatures(content_input::DeviceFeatures::HISTORY.0 | content_input::DeviceFeatures::HOVER.0 | prediction),
                 buttons: 2,
                 tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
             })
@@ -409,6 +410,7 @@ impl ShellState {
         tool: Tool,
         contact: Contact,
         samples: &[Sample],
+        predicted: bool,
         modifiers: KeyModifiers,
         receipt_ns: u64,
     ) {
@@ -431,10 +433,11 @@ impl ShellState {
             tilt: sample.tilt,
             twist: 0.0,
             distance: sample.distance,
-            time_ns: sample.time_ns.min(receipt_ns),
+            time_ns: if predicted { sample.time_ns } else { sample.time_ns.min(receipt_ns) },
             phase: if index == last || matches!(phase, PenPhase::Hover) { phase } else { PenPhase::Move },
             estimate: None,
         }).collect();
+        let kind = if predicted { content_input::BatchKind::Predicted } else { content_input::BatchKind::Real };
         let tool = if tool == Tool::Eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
         let scale = self.scale() as f32;
         for mut run in content_input::SampleRun::runs(&content) {
@@ -448,7 +451,7 @@ impl ShellState {
                 }).collect();
                 run = content_input::SampleRun::runs(&moved).next().unwrap_or(run);
             }
-            let batch = content_input::ContentBatch::new(Arc::clone(device), device.id, tool, content_input::BatchKind::Real,
+            let batch = content_input::ContentBatch::new(Arc::clone(device), device.id, tool, kind,
                 content_input::SampleFlags::MEASURED_TILT, receipt_ns, run);
             let surface = popup.map(|(surface, _)| surface);
             self.route_input(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers, press_grant: None }));

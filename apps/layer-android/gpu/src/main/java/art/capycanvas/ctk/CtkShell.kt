@@ -3,7 +3,9 @@ package art.capycanvas.ctk
 import android.app.Activity
 import android.content.Context
 import android.os.Build
+import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.MotionPredictor
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.SurfaceHolder
@@ -56,20 +58,48 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     private class InputView(context: Context) : SurfaceView(context) {
+        private var predictor: MotionPredictor? = null
+        private var predictorDevice: Int? = null
+
         override fun onTouchEvent(event: MotionEvent): Boolean {
             if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
-            nativeMotion(event)
+            val predictor = predictorFor(event)
+            nativeMotion(event, false, predictor != null)
+            if (predictor != null) predict(predictor, event)
             return true
         }
 
         override fun onHoverEvent(event: MotionEvent): Boolean {
-            nativeMotion(event)
+            nativeMotion(event, false, false)
             return true
         }
 
         override fun onGenericMotionEvent(event: MotionEvent): Boolean {
-            nativeMotion(event)
+            nativeMotion(event, false, false)
             return true
+        }
+
+        private fun predictorFor(event: MotionEvent): MotionPredictor? {
+            if (Build.VERSION.SDK_INT < 34 || !event.isFromSource(InputDevice.SOURCE_STYLUS)) return null
+            if (event.actionMasked == MotionEvent.ACTION_DOWN && predictorDevice != event.deviceId) {
+                predictor = MotionPredictor(context).takeIf { it.isPredictionAvailable(event.deviceId, event.source) }
+                predictorDevice = event.deviceId
+            }
+            return predictor
+        }
+
+        private fun predict(predictor: MotionPredictor, event: MotionEvent) {
+            try {
+                predictor.record(event)
+                if (event.actionMasked != MotionEvent.ACTION_MOVE) return
+                val target = System.nanoTime() + (1_000_000_000 / (display?.refreshRate ?: 60f)).toLong()
+                predictor.predict(target)?.let { predicted ->
+                    try { nativeMotion(predicted, true, true) } finally { predicted.recycle() }
+                }
+            } catch (_: IllegalArgumentException) {
+                this.predictor = null
+                predictorDevice = null
+            }
         }
     }
 
@@ -139,5 +169,5 @@ object CtkShell : SurfaceHolder.Callback {
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
     @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
-    @JvmStatic private external fun nativeMotion(event: MotionEvent)
+    @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
 }
