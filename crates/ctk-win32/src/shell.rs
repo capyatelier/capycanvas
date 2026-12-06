@@ -62,7 +62,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SendMessageW,
+    SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
@@ -83,9 +84,9 @@ use crate::clock::{
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
 use crate::protocol::{
-    SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
+    FramelessInsets, SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
     encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
-    rotation_deg_to_rad, tilt_deg_to_rad,
+    rotation_deg_to_rad, tilt_deg_to_rad, workspace_work_area,
 };
 
 const IACE_DEFAULT: u32 = 0x0010;
@@ -217,16 +218,49 @@ fn query_dwm_timing() -> Option<(u64, u64)> {
     Some((vblank_ns, period_ns))
 }
 
-fn resize_frame_insets(dpi: u32) -> (i32, i32) {
+fn resize_frame_insets(dpi: u32) -> FramelessInsets {
     let pad = unsafe { GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) };
-    let fx = unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) } + pad;
-    let fy = unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) } + pad;
-    (fx, fy)
+    FramelessInsets {
+        side: unsafe { GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) } + pad,
+        bottom: unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) } + pad,
+    }
 }
 
-fn frameless_window_outer_size(client_w: i32, client_h: i32, dpi: u32) -> (i32, i32) {
-    let (fx, fy) = resize_frame_insets(dpi);
-    (client_w + fx * 2, client_h + fy)
+fn rect_edges(rect: RECT) -> [i32; 4] {
+    [rect.left, rect.top, rect.right, rect.bottom]
+}
+
+fn monitor_areas(hwnd: HWND) -> Option<([i32; 4], [i32; 4])> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    (!monitor.is_invalid() && unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool())
+        .then(|| (rect_edges(info.rcWork), rect_edges(info.rcMonitor)))
+}
+
+fn place_client_in_work_area(hwnd: HWND, client_px: [i32; 2], flags: SET_WINDOW_POS_FLAGS) {
+    let mut window = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut window) };
+    let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
+    let left = window.left + insets.side;
+    let outer = insets.outer_for_client([left, window.top, left + client_px[0], window.top + client_px[1]]);
+    let [l, t, r, b] = monitor_areas(hwnd).map_or(outer, |(work, _)| insets.fit_to_work_area(outer, work));
+    let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, flags | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+fn restore_within_work_area(hwnd: HWND) {
+    let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let (Ok(()), Some((work, monitor))) = (unsafe { GetWindowPlacement(hwnd, &mut placement) }, monitor_areas(hwnd)) else {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        return;
+    };
+    let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
+    let [left, top, right, bottom] =
+        insets.fit_to_work_area(rect_edges(placement.rcNormalPosition), workspace_work_area(work, monitor));
+    placement.rcNormalPosition = RECT { left, top, right, bottom };
+    placement.showCmd = SW_RESTORE.0 as u32;
+    if unsafe { SetWindowPlacement(hwnd, &placement) }.is_err() {
+        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
 }
 
 fn query_monitor_info(hwnd: HWND) -> (Option<[u32; 2]>, Option<f32>) {
@@ -1128,14 +1162,13 @@ impl ShellState {
                 ShellCmd::Maximize => {
                     let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
                 }
-                ShellCmd::Unmaximize => {
-                    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-                }
+                ShellCmd::Unmaximize => restore_within_work_area(hwnd),
                 ShellCmd::ToggleMaximize => {
-                    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
-                    let _ = unsafe {
-                        ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE })
-                    };
+                    if unsafe { IsZoomed(hwnd) }.as_bool() {
+                        restore_within_work_area(hwnd);
+                    } else {
+                        let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+                    }
                 }
                 ShellCmd::SetFullscreen(fullscreen) => {
                     if fullscreen == fullscreen_style(window_style(hwnd)) { continue; }
@@ -1182,19 +1215,7 @@ impl ShellState {
                     let (s, min_size) = { let state = cell.borrow(); (state.scale.max(0.5), state.min_size) };
                     let w = (f64::from(size[0].max(min_size[0])) * s).round() as i32;
                     let h = (f64::from(size[1].max(min_size[1])) * s).round() as i32;
-                    let dpi = (s * 96.0).round() as u32;
-                    let (outer_w, outer_h) = frameless_window_outer_size(w, h, dpi);
-                    let _ = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            None,
-                            0,
-                            0,
-                            outer_w,
-                            outer_h,
-                            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                    };
+                    place_client_in_work_area(hwnd, [w, h], SET_WINDOW_POS_FLAGS(0));
                 }
                 ShellCmd::SetTitle(title) => {
                     let wide = to_wide_null(&title);
@@ -1661,11 +1682,10 @@ unsafe extern "system" fn wnd_proc(
                 }
             }
         }
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let (fx, fy) = resize_frame_insets(dpi);
-        params.rgrc[0].left += fx;
-        params.rgrc[0].right -= fx;
-        params.rgrc[0].bottom -= fy;
+        let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
+        params.rgrc[0].left += insets.side;
+        params.rgrc[0].right -= insets.side;
+        params.rgrc[0].bottom -= insets.bottom;
         return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
@@ -1674,10 +1694,9 @@ unsafe extern "system" fn wnd_proc(
         if default.0 as u32 == HTCLIENT && !unsafe { IsZoomed(hwnd) }.as_bool() {
             let mut rect = RECT::default();
             if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-                let (_, fy) = resize_frame_insets(dpi);
+                let top_frame = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96)).bottom;
                 let y = signed_hi_word(lparam);
-                if y >= rect.top && y < rect.top + fy {
+                if y >= rect.top && y < rect.top + top_frame {
                     return LRESULT(HTTOP as isize);
                 }
             }
@@ -2046,10 +2065,7 @@ fn spawn_win32_shell_thread(
 
                 let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64;
                 let scale = dpi / 96.0;
-                let client_w = (f64::from(config.initial_size[0]) * scale).round() as i32;
-                let client_h = (f64::from(config.initial_size[1]) * scale).round() as i32;
-                let (outer_w, outer_h) =
-                    frameless_window_outer_size(client_w, client_h, dpi.round() as u32);
+                let client_px = config.initial_size.map(|logical| (f64::from(logical) * scale).round() as i32);
                 let margins = MARGINS {
                     cxLeftWidth: 0,
                     cxRightWidth: 0,
@@ -2057,17 +2073,7 @@ fn spawn_win32_shell_thread(
                     cyBottomHeight: 0,
                 };
                 let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        outer_w,
-                        outer_h,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    )
-                };
+                place_client_in_work_area(hwnd, client_px, SWP_FRAMECHANGED);
 
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
                 let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);

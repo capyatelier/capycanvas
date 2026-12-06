@@ -76,6 +76,31 @@ pub(crate) fn place_popup_logical(
     [placed.x, placed.y, placed.width, placed.height]
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FramelessInsets {
+    pub side: i32,
+    pub bottom: i32,
+}
+
+impl FramelessInsets {
+    pub(crate) fn outer_for_client(self, [left, top, right, bottom]: [i32; 4]) -> [i32; 4] {
+        [left - self.side, top, right + self.side, bottom + self.bottom]
+    }
+
+    pub(crate) fn fit_to_work_area(self, outer: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+        let client = [outer[0] + self.side, outer[1], outer[2] - self.side, outer[3] - self.bottom];
+        let width = (client[2] - client[0]).clamp(0, work[2] - work[0]);
+        let height = (client[3] - client[1]).clamp(0, work[3] - work[1]);
+        let left = client[0].clamp(work[0], work[2] - width);
+        let top = client[1].clamp(work[1], work[3] - height);
+        self.outer_for_client([left, top, left + width, top + height])
+    }
+}
+
+pub(crate) fn workspace_work_area(work: [i32; 4], monitor: [i32; 4]) -> [i32; 4] {
+    [monitor[0], monitor[1], monitor[0] + work[2] - work[0], monitor[1] + work[3] - work[1]]
+}
+
 pub(crate) fn apply_dpi_scale_to_tree_update(
     update: &mut TreeUpdate,
     known_root: Option<NodeId>,
@@ -163,6 +188,22 @@ pub(crate) fn extract_cur_resource(data: &[u8], target_px: u32) -> Option<Parsed
 mod tests {
     use super::*;
     use accesskit::{Node, Role, TreeId, TreeInfo};
+
+    #[test]
+    fn restored_and_initial_frameless_windows_keep_their_client_inside_the_work_area() {
+        let insets = FramelessInsets { side: 16, bottom: 16 };
+        let surface_pro = [0, 0, 2880, 1824];
+        let oversized = insets.outer_for_client([258, 245, 258 + 2880, 245 + 1920]);
+        assert_eq!(insets.fit_to_work_area(oversized, surface_pro), [-16, 0, 2896, 1840]);
+        let offscreen = insets.outer_for_client([2000, 1500, 3200, 2300]);
+        assert_eq!(insets.fit_to_work_area(offscreen, surface_pro), insets.outer_for_client([1680, 1024, 2880, 1824]));
+        let inside = insets.outer_for_client([100, 80, 1300, 880]);
+        assert_eq!(insets.fit_to_work_area(inside, surface_pro), inside);
+        let top_taskbar = workspace_work_area([1920, 48, 3840, 1080], [1920, 0, 3840, 1080]);
+        assert_eq!(top_taskbar, [1920, 0, 3840, 1032]);
+        assert_eq!(insets.fit_to_work_area(insets.outer_for_client([1900, -10, 4000, 1200]), top_taskbar),
+            insets.outer_for_client([1920, 0, 3840, 1032]));
+    }
 
     #[test]
     fn encodes_and_decodes_open_paths_roundtrip() {
