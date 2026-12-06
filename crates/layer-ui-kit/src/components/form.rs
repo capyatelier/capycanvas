@@ -257,14 +257,8 @@ impl Metrics {
     fn comparison_cells(&self, width: f32) -> [Rect; 2] {
         let layout = layer_ui::comparison_layout(width);
         let height = self.label.line_height + layer_ui::color_comparison::LABEL_GAP as f32 + layout.height;
-        let cell = layout.width.min(width);
-        if layout.split {
-            let left = ((width - cell * 2.0 - layout.gap) * 0.5).floor();
-            [Rect::new(left, 0.0, cell, height), Rect::new(left + cell + layout.gap, 0.0, cell, height)]
-        } else {
-            let left = ((width - cell) * 0.5).floor();
-            [Rect::new(left, 0.0, cell, height), Rect::new(left, height + self.gap, cell, height)]
-        }
+        let left = ((width - layout.width * 2.0 - layout.gap) * 0.5).floor();
+        [Rect::new(left, 0.0, layout.width, height), Rect::new(left + layout.width + layout.gap, 0.0, layout.width, height)]
     }
     fn tile_height(&self, tile: f32) -> f32 { self.stage_height(tile) + self.label.line_height + self.detail.line_height + self.gap * 2.0 }
     fn chip_columns(&self, width: f32) -> usize { self.tile_columns(width, self.control) }
@@ -599,7 +593,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let label = Rect::new(cell.x, cell.y, cell.width, m.label.line_height);
                         ctx.declare(label).text(labels[index], m.label, m.ink, TextAlign::Center).max_lines(Some(1)).finish();
                         let stage = Rect::new(cell.x, label.max_y() + layer_ui::color_comparison::LABEL_GAP as f32, cell.width, layer_ui::comparison_layout(area.width).height);
-                        paint_stage(ctx, theme, stage, textures.map(|textures| textures[index]), *aspect);
+                        if let Some(textures) = textures { paint_stage(ctx, theme, stage, Some(textures[index]), *aspect); }
                     }
                 }
                 FormBlock::Swatches { id, chips, add, layout } => {

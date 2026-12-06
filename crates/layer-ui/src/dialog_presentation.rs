@@ -176,10 +176,10 @@ pub fn dialog_panes_fit(width: f32, minimum: [f32; 2], gap: f32) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct ComparisonLayout { pub split: bool, pub width: f32, pub height: f32, pub gap: f32 }
+pub struct ComparisonLayout { pub width: f32, pub height: f32, pub gap: f32 }
 pub fn comparison_layout(width: f32) -> ComparisonLayout {
     use crate::color_comparison::{GAP, HEIGHT, WIDTH};
-    ComparisonLayout { split: dialog_panes_fit(width, [WIDTH as f32; 2], GAP as f32), width: WIDTH as f32, height: HEIGHT as f32, gap: GAP as f32 }
+    ComparisonLayout { width: ((width - GAP as f32) * 0.5).floor().clamp(0., WIDTH as f32), height: HEIGHT as f32, gap: GAP as f32 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -258,8 +258,8 @@ mod tests {
             (json!({"kind":"floating_width","window":1024.,"natural":1000.}),json!(888.)),
             (json!({"kind":"calibration_extent","area":[280.,280.],"natural":[100.,100.]}),json!([280.,280.])),
             (json!({"kind":"panes_fit","width":500.,"minimum":[200.,320.],"gap":8.}),json!(false)),
-            (json!({"kind":"comparison_layout","width":331.}),json!({"split":false,"width":160.,"height":120.,"gap":12.})),
-            (json!({"kind":"comparison_layout","width":332.}),json!({"split":true,"width":160.,"height":120.,"gap":12.})),
+            (json!({"kind":"comparison_layout","width":324.}),json!({"width":156.,"height":120.,"gap":12.})),
+            (json!({"kind":"comparison_layout","width":332.}),json!({"width":160.,"height":120.,"gap":12.})),
             (json!({"kind":"document_color_suggested_depth","depth":"U16"}),json!("U8")),
             (json!({"kind":"document_color_dither","depth":"U8","active":true}),json!({"available":true,"value":"Stochastic8"})),
             (json!({"kind":"preferences_content_width","width":280.,"minimum":200.}),json!(256.)),

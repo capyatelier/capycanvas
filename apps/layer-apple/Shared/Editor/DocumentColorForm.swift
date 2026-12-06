@@ -151,7 +151,7 @@ struct DocumentColorForm: View {
 private struct ComparisonPanes: Layout {
     private func frames(_ width: CGFloat, _ subviews: Subviews) -> [CGRect] {
         let fit = DialogUI.resolve(["kind": "comparison_layout", "width": width]), gap = fit["gap"].number
-        let split = fit["split"].bool && subviews.count == 2, column = split ? (width - gap) / 2 : width
+        let split = subviews.count == 2, column = split ? (width - gap) / 2 : width
         var frames: [CGRect] = [], y: CGFloat = 0
         for (index, view) in subviews.enumerated() {
             let height = view.sizeThatFits(ProposedViewSize(width: column, height: nil)).height
