@@ -1,5 +1,6 @@
-//! The recovery seam the owner drives. Native hosts recover from the
-//! released session folders; a target without that storage recovers nothing.
+//! The recovery seam the owner drives. Every call that touches storage is
+//! async, so a browser store can answer it; native hosts recover from the
+//! released session folders, and a target without storage recovers nothing.
 use crate::session_stores::{CapturePreparation, SessionStores};
 use layer_ui::session_recovery::{RecoveryStep, RestoreChoice, RestoreTicket, SessionCapture, SessionDrawing, SessionRestore, SessionStamp};
 use std::path::{Path, PathBuf};
@@ -47,27 +48,38 @@ pub struct Restored { pub drawing: SessionDrawing, pub restore: Box<SessionResto
 
 pub struct Capture { pub drawing: SessionDrawing, pub capture: SessionCapture, pub stamp: SessionStamp, pub prepare: Option<CapturePreparation> }
 
-pub trait RecoverySession: Send {
+pub type Pending<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + 'a>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait SessionThread: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send> SessionThread for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait SessionThread {}
+#[cfg(target_arch = "wasm32")]
+impl<T> SessionThread for T {}
+
+pub trait RecoverySession: SessionThread {
     fn stores(&self) -> &SessionStores;
     fn next(&self, live: &[&str]) -> RecoveryStep;
-    fn begin(&mut self, key: &str) -> Result<RestoreTicket, String>;
-    fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String>;
-    fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, String>) -> Result<(), String>;
-    fn choose(&mut self, key: &str, choice: RestoreChoice) -> Result<(), String>;
-    fn checkpoint(&mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Result<(), String>;
-    fn close(&mut self, key: &str) -> Result<(), String>;
-    fn discard_set_aside(&self, list: &Path) -> Result<(), String>;
+    fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>>;
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Restored, String>>;
+    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>>;
+    fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>>;
+    fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>>;
+    fn close<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<(), String>>;
+    fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>>;
     fn take_warnings(&mut self) -> Vec<String>;
 }
 
 pub type Opened = Result<(Box<dyn RecoverySession>, Opening), OpenFailure>;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn open(sessions: &Path, layout: SessionLayout) -> Option<Opened> {
-    Some(crate::session_recovery::open_native(sessions, layout))
+pub fn open(sessions: &Path, layout: SessionLayout) -> Pending<'_, Option<Opened>> {
+    Box::pin(std::future::ready(Some(crate::session_recovery::open_native(sessions, layout))))
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn open(_sessions: &Path, _layout: SessionLayout) -> Option<Opened> {
-    None
+pub fn open(_sessions: &Path, _layout: SessionLayout) -> Pending<'_, Option<Opened>> {
+    Box::pin(std::future::ready(None))
 }

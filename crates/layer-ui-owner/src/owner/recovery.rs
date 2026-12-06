@@ -36,7 +36,7 @@ enum Prompt { Drawing(String), SetAside(PathBuf) }
 
 pub(super) struct OwnerRecovery {
     lane: JobLane,
-    window: Arc<Mutex<Option<Box<dyn RecoverySession>>>>,
+    window: Session,
     owner: OwnerSender,
     stores: Option<SessionStores>,
     busy: bool,
@@ -51,7 +51,7 @@ pub(super) struct OwnerRecovery {
     last_error: Option<String>,
 }
 
-fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
+async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
     let send = |done| owner.send(OwnerMsg::Recovery(RecoveryReply(done)));
     let step = |window: &mut dyn RecoverySession, live: &[String], error: Option<String>| {
         let step = window.next(&live.iter().map(String::as_str).collect::<Vec<_>>());
@@ -59,9 +59,9 @@ fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
     };
     match job {
         Job::Next(live) => send(step(window, &live, None)),
-        Job::Attempt(key, live) => match window.begin(&key) {
+        Job::Attempt(key, live) => match window.begin(&key).await {
             Ok(ticket) => {
-                let restored = window.restore(&ticket).map(|restored| {
+                let restored = window.restore(&ticket).await.map(|restored| {
                     let observed = restored.restore.state.location.as_ref()
                         .and_then(|location| DestinationFingerprint::observe_path(&super::requests::location_path(location), restored.restore.state.destination.as_ref()));
                     (Box::new(restored), observed)
@@ -71,35 +71,41 @@ fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
             Err(error) => send(step(window, &live, Some(error))),
         },
         Job::End(ticket, result, live) => {
-            let ended = window.end(&ticket, result).err();
+            let ended = window.end(&ticket, result).await.err();
             send(step(window, &live, ended));
         }
         Job::Choose(key, choice, live) => {
-            let chosen = window.choose(&key, choice).err();
+            let chosen = window.choose(&key, choice).await.err();
             send(step(window, &live, chosen));
         }
-        Job::DiscardSetAside(path) => send(Done::Finished(window.discard_set_aside(&path))),
-        Job::Checkpoint { live, active, clean_exit, captures } => send(Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures) }),
-        Job::Close(key) => send(Done::Finished(window.close(&key))),
+        Job::DiscardSetAside(path) => send(Done::Finished(window.discard_set_aside(&path).await)),
+        Job::Checkpoint { live, active, clean_exit, captures } => send(Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures).await }),
+        Job::Close(key) => send(Done::Finished(window.close(&key).await)),
     }
 }
 
+type Session = Arc<Mutex<Option<Box<dyn RecoverySession>>>>;
+
+fn taken(session: &Session) -> Option<Box<dyn RecoverySession>> { session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() }
+
+fn returned(session: &Session, window: Box<dyn RecoverySession>) { *session.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window); }
+
 impl OwnerRecovery {
     pub(super) fn spawn(lane: JobLane, sessions: PathBuf, layout: SessionLayout, owner: OwnerSender) -> Result<Self, String> {
-        let window: Arc<Mutex<Option<Box<dyn RecoverySession>>>> = Arc::default();
+        let window: Session = Arc::default();
         let (opened, sender) = (window.clone(), owner.clone());
-        let started = lane.run(move || {
-            let Some(opening) = layer_host::recovery::open(&sessions, layout) else { return };
+        let started = lane.spawn(Box::new(move || Box::pin(async move {
+            let Some(opening) = layer_host::recovery::open(&sessions, layout).await else { return };
             let done = match opening {
                 Ok((window, opening)) => {
                     let stores = window.stores().clone();
-                    *opened.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(window);
+                    returned(&opened, window);
                     Done::Opened(Ok(stores), opening.set_aside, opening.unreadable)
                 }
                 Err(failure) => Done::Opened(Err(failure.error), failure.opening.set_aside, failure.opening.unreadable),
             };
             sender.send(OwnerMsg::Recovery(RecoveryReply(done)));
-        });
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>));
         if !started { return Err("Session recovery could not start".into()); }
         Ok(Self {
             lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
@@ -110,9 +116,11 @@ impl OwnerRecovery {
     fn send(&mut self, job: Job) {
         self.busy = true;
         let (window, owner) = (self.window.clone(), self.owner.clone());
-        let queued = self.lane.run(move || {
-            if let Some(window) = window.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() { work(window.as_mut(), &owner, job); }
-        });
+        let queued = self.lane.spawn(Box::new(move || Box::pin(async move {
+            let Some(mut session) = taken(&window) else { return };
+            work(session.as_mut(), &owner, job).await;
+            returned(&window, session);
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>));
         if !queued { self.busy = false; self.stores = None; }
     }
 

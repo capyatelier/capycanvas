@@ -1,4 +1,4 @@
-use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, RecoverySession, Restored, SessionLayout};
+use crate::recovery::{Capture, Notice, OpenFailure, Opened, Opening, Pending, RecoverySession, Restored, SessionLayout};
 use crate::session_stores::{SessionStores, StoreResult, WindowLease};
 use layer_core::{ProjectLimits, authored::PortableId};
 use layer_core::package::session_store::{AtomicReplaceError, OwnerLock, check_store_key, collect_unreferenced_stores, create_directory, holds_checkpoint,
@@ -667,17 +667,19 @@ impl<S: SessionStorage> RecoveryWindow<S> {
 impl<S: SessionStorage + Send> RecoverySession for RecoveryWindow<S> where S::Lease: Send {
     fn stores(&self) -> &SessionStores { RecoveryWindow::stores(self) }
     fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
-    fn begin(&mut self, key: &str) -> Result<RestoreTicket, String> { RecoveryWindow::begin(self, key) }
-    fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> { RecoveryWindow::restore(self, ticket) }
-    fn end(&mut self, ticket: &RestoreTicket, result: Result<u64, String>) -> Result<(), String> { RecoveryWindow::end(self, ticket, result) }
-    fn choose(&mut self, key: &str, choice: RestoreChoice) -> Result<(), String> { RecoveryWindow::choose(self, key, choice) }
-    fn checkpoint(&mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Result<(), String> {
-        RecoveryWindow::checkpoint(self, live, active, clean_exit, captures)
+    fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { ready(RecoveryWindow::begin(self, key)) }
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Restored, String>> { ready(RecoveryWindow::restore(self, ticket)) }
+    fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::end(self, ticket, result)) }
+    fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::choose(self, key, choice)) }
+    fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> {
+        ready(RecoveryWindow::checkpoint(self, live, active, clean_exit, captures))
     }
-    fn close(&mut self, key: &str) -> Result<(), String> { RecoveryWindow::close(self, key) }
-    fn discard_set_aside(&self, list: &Path) -> Result<(), String> { RecoveryWindow::discard_set_aside(self, list) }
+    fn close<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::close(self, key)) }
+    fn discard_set_aside<'a>(&'a self, list: &'a Path) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::discard_set_aside(self, list)) }
     fn take_warnings(&mut self) -> Vec<String> { RecoveryWindow::take_warnings(self) }
 }
+
+fn ready<'a, T: 'a>(value: T) -> Pending<'a, T> { Box::pin(std::future::ready(value)) }
 
 pub(crate) fn open_native(sessions: &Path, layout: SessionLayout) -> Opened {
     let storage = NativeSessionStorage::open(sessions, layout).map_err(|error| OpenFailure { error, opening: Opening::default() })?;

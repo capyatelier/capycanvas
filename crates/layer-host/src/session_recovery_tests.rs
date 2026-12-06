@@ -1287,3 +1287,19 @@ fn rec_2_a_window_without_drawings_is_reused_instead_of_creating_another() {
         std::fs::remove_dir_all(sessions).unwrap();
     }
 }
+
+#[test]
+fn rec_5_the_recovery_seam_restores_a_released_drawing_through_its_async_contract() {
+    let sessions = scratch("rec-5");
+    place(&sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
+    let (mut session, opening) = pollster::block_on(crate::recovery::open(&sessions, SessionLayout::WINDOWS)).unwrap().unwrap();
+    assert!(opening.set_aside.is_empty() && opening.unreadable.is_empty());
+    let RecoveryStep::Attempt(drawing) = session.next(&[]) else { panic!("the released drawing is attempted") };
+    let ticket = pollster::block_on(session.begin(&drawing.key)).unwrap();
+    let restored = pollster::block_on(session.restore(&ticket)).unwrap();
+    assert_eq!(restored.drawing.key, "drawing-a");
+    pollster::block_on(session.end(&ticket, Ok(1))).unwrap();
+    assert_eq!(session.next(&["drawing-a"]), RecoveryStep::Done);
+    drop(session);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
