@@ -19,7 +19,7 @@ use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_foundation::{
@@ -47,8 +47,12 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
+const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
+
 #[derive(Default)]
 pub(crate) struct ViewIvars {
+    keyboard: Cell<f64>,
     fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
     drops: RefCell<Option<Retained<DropTarget>>>,
@@ -68,6 +72,15 @@ define_class!(
         fn layout_subviews(&self) {
             let _: () = unsafe { msg_send![super(self), layoutSubviews] };
             shell::layout_changed();
+        }
+
+        #[unsafe(method(keyboardFrameChanged:))]
+        fn keyboard_frame_changed(&self, notification: &AnyObject) {
+            let name: Retained<NSString> = unsafe { msg_send![notification, name] };
+            let overlap = if name.to_string() == KEYBOARD_WILL_HIDE { 0. } else { self.keyboard_overlap(notification) };
+            if self.ivars().keyboard.replace(overlap) != overlap {
+                shell::layout_changed();
+            }
         }
 
         #[unsafe(method(safeAreaInsetsDidChange))]
@@ -517,7 +530,31 @@ impl CtkView {
         let interaction = UIDropInteraction::initWithDelegate(UIDropInteraction::alloc(mtm), ProtocolObject::from_ref(&*drops));
         view.addInteraction(ProtocolObject::from_ref(&*interaction));
         view.ivars().drops.replace(Some(drops));
+        view.observe_keyboard();
         view
+    }
+
+    fn observe_keyboard(&self) {
+        let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
+        for name in [KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE] {
+            let _: () = unsafe {
+                msg_send![&*center, addObserver: self, selector: sel!(keyboardFrameChanged:), name: &*NSString::from_str(name), object: Option::<&AnyObject>::None]
+            };
+        }
+    }
+
+    fn keyboard_overlap(&self, notification: &AnyObject) -> f64 {
+        let info: Option<Retained<NSDictionary<NSString, AnyObject>>> = unsafe { msg_send![notification, userInfo] };
+        let frame = info.and_then(|info| info.objectForKey(&NSString::from_str("UIKeyboardFrameEndUserInfoKey")));
+        let (Some(frame), Some(screen)) = (frame, self.window().and_then(|window| window.windowScene()).map(|scene| scene.screen())) else { return 0. };
+        let frame: CGRect = unsafe { msg_send![&*frame, CGRectValue] };
+        let frame = self.convertRect_fromCoordinateSpace(frame, &screen.coordinateSpace());
+        let bounds = self.bounds();
+        crate::insets::keyboard_overlap(
+            [bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height],
+            [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
+        )
     }
 
     fn tilt_frame(&self) -> Option<[[f32; 2]; 2]> {
@@ -781,20 +818,11 @@ impl UIKitWindow {
     fn cutout(&self, safe_area: EdgeInsets) -> EdgeInsets {
         let Some(scene) = self.window.windowScene() else { return safe_area };
         let bounds = scene.screen().bounds();
-        if FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) != FormFactor::Phone { return safe_area; }
+        let phone = FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) == FormFactor::Phone;
         let orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
-        match orientation {
-            PORTRAIT_UPSIDE_DOWN => EdgeInsets { bottom: safe_area.bottom, ..EdgeInsets::default() },
-            LANDSCAPE_RIGHT => EdgeInsets { left: safe_area.left, ..EdgeInsets::default() },
-            LANDSCAPE_LEFT => EdgeInsets { right: safe_area.right, ..EdgeInsets::default() },
-            _ => EdgeInsets { top: safe_area.top, ..EdgeInsets::default() },
-        }
+        crate::insets::cutout(phone, orientation, safe_area)
     }
 }
-
-const PORTRAIT_UPSIDE_DOWN: isize = 2;
-const LANDSCAPE_RIGHT: isize = 3;
-const LANDSCAPE_LEFT: isize = 4;
 
 impl NativeWindow for UIKitWindow {
     fn logical_size(&self) -> [f64; 2] {
@@ -810,8 +838,9 @@ impl NativeWindow for UIKitWindow {
         let safe = self.view.safeAreaInsets();
         let edges = |top: f64, right: f64, bottom: f64, left: f64| EdgeInsets { top: top as f32, right: right as f32, bottom: bottom as f32, left: left as f32 };
         let safe_area = edges(safe.top, safe.right, safe.bottom, safe.left);
+        let keyboard = EdgeInsets { bottom: self.view.ivars().keyboard.get() as f32, ..EdgeInsets::default() };
         WindowState {
-            insets: WindowInsets { safe_area, cutout: self.cutout(safe_area), ..WindowInsets::default() },
+            insets: WindowInsets { safe_area, cutout: self.cutout(safe_area), keyboard, ..WindowInsets::default() },
             maximized: false,
             fullscreen: true,
             tiled: NATIVE_FRAME,

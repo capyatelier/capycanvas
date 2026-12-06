@@ -135,3 +135,23 @@ mod host {
 
 #[cfg(target_vendor = "apple")]
 pub use host::{APP_ID, DEFAULT_INITIAL_SIZE, launch_app, run};
+
+#[cfg(test)]
+mod tests {
+    fn values(plist: &str, key: &str) -> String {
+        let after = plist.split_once(&format!("<key>{key}</key>")).map(|(_, rest)| rest).unwrap_or_default();
+        after.split("<key>").next().unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn i_22_the_ios_bundle_runs_on_iphone_and_ipad_and_opens_capy_documents() {
+        let ios = include_str!("../iOS/Info.plist");
+        let family = values(ios, "UIDeviceFamily");
+        assert!(family.contains("<integer>1</integer>") && family.contains("<integer>2</integer>"), "{family}");
+        assert!(values(ios, "UISupportedInterfaceOrientations").contains("UIInterfaceOrientationLandscapeLeft"));
+        for plist in [ios, include_str!("../macOS/Info.plist")] {
+            assert!(plist.contains("<string>art.capycanvas.project</string>") && plist.contains("<key>CFBundleDocumentTypes</key>"));
+            assert!(values(plist, "CFBundleLocalizations").contains("<string>ja</string>"));
+        }
+    }
+}

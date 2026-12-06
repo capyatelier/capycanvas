@@ -1,4 +1,4 @@
-use ctk_runtime::services::{DataKinds, FileChoice, FileFilter, FileHandle};
+use ctk_runtime::services::{DataKinds, FileChoice, FileFilter, FileHandle, SystemSettings};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -39,6 +39,11 @@ pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) ->
         other if Some(other) == app => DataKinds::APP,
         _ => DataKinds::empty(),
     })
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn with_languages(settings: &SystemSettings, languages: Vec<String>) -> SystemSettings {
+    SystemSettings { languages, ..settings.clone() }
 }
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
@@ -85,7 +90,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 }
 
 #[cfg(target_vendor = "apple")]
-pub(crate) use apple::{AppleServices, content_types, file_url};
+pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
 pub(crate) use apple::accessed_url;
 
@@ -95,11 +100,16 @@ mod apple {
         ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
         ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
     };
+    use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::msg_send;
-    use objc2_foundation::{NSArray, NSString, NSURL};
-    use std::sync::Mutex;
+    use objc2_foundation::{NSArray, NSLocale, NSString, NSURL};
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) fn preferred_languages() -> Vec<String> {
+        NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()).collect()
+    }
 
     pub(crate) struct AppleServices {
         app: Mutex<Option<&'static str>>,
@@ -112,6 +122,22 @@ mod apple {
         }
 
         fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
+
+        pub(crate) fn follow_languages(self: &Arc<Self>) {
+            let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
+            let services = Arc::downgrade(self);
+            let changed = RcBlock::new(move |_notification: *mut AnyObject| {
+                if let Some(services) = services.upgrade() {
+                    let settings = &services.settings;
+                    settings.publish(super::with_languages(&settings.current(), preferred_languages()));
+                }
+            });
+            let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
+            let _observer: Retained<AnyObject> = unsafe {
+                msg_send![&*center, addObserverForName: &*NSString::from_str("NSCurrentLocaleDidChangeNotification"),
+                    object: Option::<&AnyObject>::None, queue: Option::<&AnyObject>::None, usingBlock: &*changed]
+            };
+        }
     }
 
     impl PlatformServices for AppleServices {
@@ -203,6 +229,19 @@ mod tests {
         let placeholder = save_placeholder("Sketch.capy").unwrap();
         assert_eq!((placeholder.file_name().unwrap().to_str(), std::fs::metadata(&placeholder).unwrap().len()), (Some("Sketch.capy"), 0));
         std::fs::remove_dir_all(placeholder.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn i_20_a_locale_change_republishes_only_the_preferred_languages() {
+        let source = ctk_runtime::services::SystemSettingsSource::new(SystemSettings { dark: Some(true), languages: vec!["en-US".into()], ..SystemSettings::default() });
+        let published = Arc::new(Mutex::new(0));
+        let count = Arc::clone(&published);
+        source.subscribe(Arc::new(move || *count.lock().unwrap() += 1));
+        for languages in [vec!["ja-JP".to_owned(), "en-US".to_owned()], vec!["ja-JP".to_owned(), "en-US".to_owned()]] {
+            source.publish(with_languages(&source.current(), languages));
+        }
+        assert_eq!(*published.lock().unwrap(), 1, "an unchanged list notifies no one");
+        assert_eq!((source.current().dark, source.current().languages.clone()), (Some(true), vec!["ja-JP".to_owned(), "en-US".to_owned()]));
     }
 
     #[test]

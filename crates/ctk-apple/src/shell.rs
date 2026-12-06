@@ -111,6 +111,8 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
                 }
             })
             .map_err(|e| format!("spawn ctk-apple-bind failed: {e}"))?;
+        let services = Arc::new(crate::services::AppleServices::new(crate::services::preferred_languages()));
+        services.follow_languages();
         let ready = ShellReady {
             embedded: AppleEmbeddedSurface {
                 canvas_layer: opened.layers.canvas(),
@@ -122,8 +124,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             },
             compositor,
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
-            services: Arc::new(crate::services::AppleServices::new(
-                objc2_foundation::NSLocale::preferredLanguages().iter().map(|tag| tag.to_string()).collect())),
+            services,
             initial_scale: opened.scale,
             form_factor: opened.form_factor,
         };
