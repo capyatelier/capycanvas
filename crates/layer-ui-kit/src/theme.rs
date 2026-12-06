@@ -1308,6 +1308,7 @@ impl DialogCatalog for CapyTheme {
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
         s.surface_fill = self.palette.popup_surface;
         s.surface_border = self.std_border(self.palette.popover_border);
+        if class == CapyDialog::Search { s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32; }
         s
     }
 }

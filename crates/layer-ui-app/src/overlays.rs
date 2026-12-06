@@ -1,13 +1,13 @@
 use accesskit::NodeId;
 use ctk::{
-    Components, Interaction, KeyPress, LocalHit, MenuKeyOutcome, ModalKeyAction, MountId,
-    PointerEvent, PointerPhase, SearchKeyAction, Update, classify_modal_key,
-    button_pointer_update, close_menu_popup, hash_key, open_menu_popup,
+    Components, DialogKey, Interaction, KeyPress, LocalHit, MenuKeyOutcome, MountId,
+    PointerEvent, PointerPhase, SearchKeyAction, Update, button_pointer_update, close_menu_popup,
+    dialog_key, hash_key, open_menu_popup,
 };
 use ctk_scene::Rect;
-use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CloseDecision, CommandSearchAction,
-    NoticePlacement, UiAction, pending_close_confirm};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{CanvasOverlayView, DialogView, mount_canvas_overlay, mount_dialogs}};
+use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, DialogEscape,
+    DialogPresentation, DialogRole, NoticePlacement, UiAction, dialog_escape, pending_close_confirm};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
     a11y, hit::ComponentKey,
@@ -127,9 +127,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let search = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.command_search.clone()));
     let pending = inputs.read(|ctx| pending_close_confirm(&ctx.frame().snapshot?.host.requests).map(|(id, heading)| (id, heading.to_owned())));
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
+    let presentation = inputs.read(alert_presentation);
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .and_then(|search| inputs.current_frame().state().command_search.editor().map(|editor| (search, editor)));
-    let view = DialogView { area: wa, viewport, search: active_editor, pending, recovery };
+    let view = DialogView { area: wa, viewport, presentation, search: active_editor, alert: AlertPrompt::top(pending, recovery) };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     out.end_overlay(overlay);
@@ -155,36 +156,39 @@ pub(crate) fn handle_popups_pointer(
     update
 }
 
-enum ModalActivation<'a> { Part(&'a OverlayPart), Key(Option<ModalKeyAction>) }
+fn alert_presentation(ctx: &CapyCtx<'_>) -> DialogPresentation {
+    let frame = ctx.frame();
+    let [width, height] = frame.viewport;
+    let phone = frame.snapshot.map(|snap| &snap.layout.phone);
+    layer_ui::dialog_presentation_in(DialogRole::Alert, frame.viewport,
+        phone.map_or([0.; 4], |p| p.insets), phone.map_or([0.; 4], |p| p.safe_area),
+        frame.resolved.and_then(|r| r.phone.as_ref()).map(|p| p.work_area), Bounds { x: 0., y: 0., width, height })
+}
 
-fn close_prompt_update(state: &HostState, input: ModalActivation<'_>) -> Option<Update<AppIntent>> {
-    use ModalActivation::{Key, Part};
-    use OverlayPart as P;
-    let command = if state.workspace_close_recovery_open {
-        match input {
-            Part(P::WorkspaceCloseRecoveryBackdrop) | Key(Some(_)) => Some(SessionCommand::WorkspaceCloseRecovery(false)),
-            Part(P::WorkspaceCloseRecoveryAction { discard }) => Some(SessionCommand::WorkspaceCloseRecovery(*discard)),
-            _ => None,
-        }
-    } else {
-        let (id, _) = state.pending_close_confirm()?;
-        let decision = match input {
-            Part(P::CloseConfirmBackdrop) | Key(Some(ModalKeyAction::Cancel)) => Some(CloseDecision::Cancel),
-            Part(P::CloseConfirmAction { id: painted, decision }) if *painted == id => Some(*decision),
-            Key(Some(ModalKeyAction::Confirm)) => Some(CloseDecision::Save),
-            _ => None,
-        };
-        decision.map(|decision| SessionCommand::CloseConfirm(id, decision))
+fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
+    AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open)
+}
+
+fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppIntent> {
+    let command = match part {
+        Some(OverlayPart::CloseConfirmAction { id, decision }) if state.pending_close_confirm().is_some_and(|(pending, _)| pending == id) =>
+            SessionCommand::CloseConfirm(id, decision),
+        Some(OverlayPart::WorkspaceCloseRecoveryAction { discard }) if state.workspace_close_recovery_open =>
+            SessionCommand::WorkspaceCloseRecovery(discard),
+        _ => return Update::consumed(),
     };
-    Some(command.map_or_else(Update::consumed, |command| Update::intent(AppIntent::Session(command))))
+    Update::intent(AppIntent::Session(command))
 }
 
 fn popup_part_update(state: &HostState, part: &OverlayPart) -> Update<AppIntent> {
     use OverlayPart as P;
-    if let Some(update) = close_prompt_update(state, ModalActivation::Part(part)) { return update; }
+    if let Some(prompt) = alert_prompt(state) {
+        let part = if *part == P::DialogScrim { prompt.escape(DialogEscape::Cancel) } else { Some(part.clone()) };
+        return alert_update(state, part);
+    }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
-        P::CommandSearchBackdrop | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
+        P::DialogScrim | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
         P::CommandSearchInput => Update::consumed().with_focus(a11y::COMMAND_SEARCH_NODE_ID),
         P::CommandSearchResult(id) if search.results.iter().any(|r| &r.id == id && r.enabled) => {
             let value = search.parameter.as_ref().map(|_| state.command_search.committed_text());
@@ -224,10 +228,19 @@ fn menu_style(theme: &layer_ui_kit::CapyTheme, key: Option<&AppPopupKey>) -> ctk
 pub(crate) fn handle_popups_key(
     ctx: &mut CapyEventCtx<'_>, key: &KeyPress, now_ns: u64,
 ) -> Update<AppIntent> {
-    let search_focused = ctx.focused() == Some(a11y::COMMAND_SEARCH_NODE_ID);
+    let focused = ctx.focused();
+    let search_focused = focused == Some(a11y::COMMAND_SEARCH_NODE_ID);
     let layout = ctx.layout_arc();
     let s = ctx.state_mut();
-    if let Some(update) = close_prompt_update(s, ModalActivation::Key(classify_modal_key(key))) { return update; }
+    if let Some(prompt) = alert_prompt(s) {
+        let part = match dialog_key(key) {
+            DialogKey::Traverse => return Update::ignored(),
+            DialogKey::Swallow => None,
+            DialogKey::Escape => prompt.escape(dialog_escape(false, false, false)),
+            DialogKey::Activate => Some(prompt.activate(focused)),
+        };
+        return alert_update(s, part);
+    }
     if s.popups.top_menu().is_some() && !(search_focused && s.command_search.is_composing()) {
         let style = menu_style_for_state(s, s.popups.open_menu_key());
         let vp = s.popups.viewport();

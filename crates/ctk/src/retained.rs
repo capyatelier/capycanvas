@@ -7,7 +7,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
-use crate::focus::{FocusEntry, FocusManager};
+use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
@@ -125,6 +125,7 @@ pub struct RetainedSubtree<T, O> {
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
+    modal: Option<ModalFocus>,
     interactive_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
@@ -140,7 +141,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             commands: Vec::new(), clips: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), distinct_hit_owners: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
-            focus_entries: Vec::new(),
+            focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             declares_a11y: false, used_interaction: false,
             base_rect: Rect::ZERO, content_damage_base: Vec::new(), elevated: false,
@@ -178,6 +179,7 @@ pub struct SubtreeBuilder<T, O> {
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
+    modal: Option<ModalFocus>,
     interactive_targets: Vec<u64>,
     declares_a11y: bool,
     used_interaction: bool,
@@ -197,7 +199,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             clips: ClipTree::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), interaction, transforms: Vec::new(),
             still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
-            focus_entries: Vec::new(),
+            focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
             root_transform: None, base_rect: Rect::ZERO, elevated: false,
@@ -294,6 +296,10 @@ impl<T, O> SubtreeBuilder<T, O> {
         self.focus_entries.push((entry, Some(owner)));
     }
 
+    pub(crate) fn declare_modal(&mut self, modal: ModalFocus) {
+        self.modal = Some(modal);
+    }
+
     pub(crate) fn push_root_transform(&mut self, id: TransformId) {
         self.transforms.push(SubtreeTransform {
             id, parent: Some(TransformId::ROOT), translation: [0.0, 0.0], scale: [1.0, 1.0],
@@ -364,7 +370,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             hit_owners: self.hit_owners, overlays: self.overlays, distinct_hit_owners,
             still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
-            focus_entries: self.focus_entries,
+            focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
             declares_a11y: self.declares_a11y, used_interaction: self.used_interaction,
             base_rect, content_damage_base: self.content_damage_base, elevated,
@@ -455,6 +461,8 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         cache_key == owner && self.interactive_targets.contains(&crate::hash_key((0u8, target)))
     }
+
+    pub fn modal(&self) -> Option<ModalFocus> { self.modal }
 
     pub fn emit_focus_entries(&self, focus: &mut FocusManager) {
         for &(entry, _) in &self.focus_entries {

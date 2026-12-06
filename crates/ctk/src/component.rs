@@ -697,6 +697,7 @@ impl<C: Component> Components<C> {
         };
         self.surface_ranges.clear();
         let mut overlays = Vec::new();
+        let mut modal = None;
         for component in &mut self.entries {
             if !component.visible(ctx) { continue; }
             let key = component.key();
@@ -745,6 +746,7 @@ impl<C: Component> Components<C> {
                 }
             }
             let subtree = &cache.subtree;
+            modal = subtree.modal().or(modal);
             subtree.emit_focus_entries_with(|entry, hit_owner| {
                 focus.register(entry);
                 let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
@@ -756,6 +758,17 @@ impl<C: Component> Components<C> {
         }
         for (key, translation, offsets) in overlays {
             self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone(), &mut self.surface_ranges);
+        }
+        let before_modal = self.focus.focused();
+        if self.focus.sync_modal(modal, &self.mounts) {
+            if self.focus.focused().is_none() {
+                self.focus.set_focus(self.fallback_focus, FocusModality::Programmatic);
+            }
+            if let Some(prev) = before_modal && let Some(owner) = self.event_owner_of(prev) {
+                self.pruned_focus_owner = Some((owner, prev));
+            }
+            self.bump_focus_owners(before_modal);
+            self.bump_focus_owners(self.focus.focused());
         }
         if self.focus.reconcile_mounts(&self.mounts) {
             if let Some(ref r) = prev_render { self.interaction.bump(r); }

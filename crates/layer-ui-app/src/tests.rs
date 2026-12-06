@@ -4471,14 +4471,25 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
             command: CommandId::AddLayer,
         })
         .unwrap();
-    let _ = session.request_document_close().unwrap();
+    let viewport = [360.0, 480.0];
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let initial = snap_from(&mut session, None, 1);
+    host.update_snapshot(initial.clone(), 0);
+    host.build_scene(viewport, 1.0, Some(true), 0);
+    let tab = |host: &mut WorkspaceHost, shift, time| host.key_event(&KeyPress {
+        keysym: ctk::text_edit::KEYSYM_TAB,
+        utf8: String::new(),
+        modifiers: KeyModifiers { shift, ..Default::default() },
+    }, time);
+    assert!(tab(&mut host, false, 1).consumed);
+    let opener = host.focused_a11y_node().expect("mounted keyboard opener");
+
+    session.request_document_close().unwrap();
     let (req_id, _) =
         layer_ui::pending_close_confirm(&session.state().requests).expect("confirm close request");
-
-    let mut host = WorkspaceHost::new();
-    let snap = snap_from(&mut session, None, 1);
-    host.update_snapshot(snap, 1_000_000);
-    let viewport = [1280.0, 820.0];
+    let snap = snap_from(&mut session, Some(&initial), 2);
+    host.update_snapshot(snap.clone(), 1_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
 
     let cancel_rect = host
@@ -4527,16 +4538,15 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         },
         4_000_000,
     );
-    assert!(matches!(esc_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Cancel));
+    let [AppOutputOp::Action(SessionCommand::CloseConfirm(cancel_id, cancel))] = esc_out.ops.as_slice() else {
+        panic!("Escape should emit one close-confirmation response");
+    };
+    assert_eq!((*cancel_id, *cancel), (req_id, CloseDecision::Cancel));
 
-    let enter_out = host.key_event(
-        &KeyPress {
-            keysym: ctk::text_edit::KEYSYM_RETURN,
-            utf8: "\r".into(),
-            modifiers: KeyModifiers::default(),
-        },
-        4_500_000,
-    );
+    let enter = |host: &mut WorkspaceHost, time| host.key_event(&KeyPress {
+        keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: KeyModifiers::default(),
+    }, time);
+    let enter_out = enter(&mut host, 4_500_000);
     assert!(matches!(enter_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == layer_ui::CloseDecision::Save));
 
     let tree = host.build_accessibility_tree();
@@ -4569,6 +4579,23 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         let a11y_out = a11y_click(&mut host, node_id, 5_000_000);
         assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CloseConfirm(id, d))] if *id == req_id && *d == expected));
     }
+
+    for (time, backwards, expected) in [
+        (5_100_000, false, crate::a11y::CLOSE_CONFIRM_CANCEL_NODE_ID),
+        (5_150_000, true, crate::a11y::CLOSE_CONFIRM_SAVE_NODE_ID),
+        (5_200_000, true, crate::a11y::CLOSE_CONFIRM_DISCARD_NODE_ID),
+    ] {
+        let out = tab(&mut host, backwards, time);
+        assert!(out.consumed && out.ops.is_empty());
+        host.build_scene(viewport, 1.0, Some(true), time);
+        assert_eq!(host.build_accessibility_tree().focus, expected, "tab must stay inside the close prompt");
+    }
+    assert!(matches!(enter(&mut host, 5_300_000).ops.as_slice(),
+        [AppOutputOp::Action(SessionCommand::CloseConfirm(id, CloseDecision::Discard))] if *id == req_id));
+    session.respond_document_close(*cancel_id, *cancel).unwrap();
+    host.update_snapshot(snap_from(&mut session, Some(&snap), 3), 5_500_000);
+    host.build_scene(viewport, 1.0, Some(true), 5_500_000);
+    assert_eq!(host.focused_a11y_node(), Some(opener));
 
     assert!(host.set_workspace_close_recovery(true));
     let _ = host.build_scene(viewport, 1.0, Some(true), 6_000_000);
@@ -4614,6 +4641,20 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         let a11y_out = a11y_click(&mut host, node_id, 6_300_000);
         assert!(matches!(a11y_out.ops.as_slice(), [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(d))] if *d == expected));
     }
+    for (time, backwards, expected) in [
+        (6_400_000, true, crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
+        (6_420_000, false, crate::a11y::WORKSPACE_CLOSE_KEEP_OPEN_NODE_ID),
+        (6_440_000, false, crate::a11y::WORKSPACE_CLOSE_DISCARD_NODE_ID),
+    ] {
+        let out = tab(&mut host, backwards, time);
+        assert!(out.consumed && out.ops.is_empty());
+        assert_eq!(host.build_accessibility_tree().focus, expected);
+    }
+    assert!(matches!(enter(&mut host, 6_500_000).ops.as_slice(),
+        [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(true))]));
+    assert!(host.set_workspace_close_recovery(false));
+    host.build_scene(viewport, 1.0, Some(true), 6_600_000);
+    assert_eq!(host.focused_a11y_node(), Some(opener));
 }
 
 fn a11y_action(
@@ -5443,6 +5484,29 @@ fn modal_escape_preserves_capture_until_the_next_escape() {
     assert!(h.pointer(ContactPhase::Up, pos).ops.iter().all(|op| !matches!(op, AppOutputOp::WindowCommand(_))));
     let next = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
     assert!(next.ui_actions().eq([&UiAction::Invoke { command: CommandId::SearchCommands }]));
+}
+
+#[test]
+fn modal_surfaces_restore_the_keyboard_opener_and_keep_card_presses() {
+    let mut h = A11yHarness::windows();
+    assert!(h.key(ctk::text_edit::KEYSYM_TAB, "", KeyModifiers::default()).consumed);
+    let opener = h.host.focused_a11y_node().expect("keyboard opener");
+    let open = h.key(u32::from('k'), "", KeyModifiers { ctrl: true, ..Default::default() });
+    h.sync(open.into_ui_actions());
+    assert_eq!(h.host.focused_a11y_node(), Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    let close = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    h.sync(close.into_ui_actions());
+    assert!(h.snap.command_search.is_none());
+    assert_eq!(h.host.focused_a11y_node(), Some(opener));
+
+    h.host.set_workspace_close_recovery(true);
+    let t = h.tick();
+    h.host.build_scene(h.viewport, 1.0, Some(true), t);
+    let keep = h.host.target_rect(TargetQuery::WorkspaceClose { discard: false }).unwrap();
+    let card = h.pointer(ContactPhase::Down, [keep.x + 2.0, keep.y - 4.0]);
+    assert!(card.consumed && card.ops.is_empty(), "a press inside the card belongs to the card");
+    assert!(matches!(h.pointer(ContactPhase::Down, [2.0, h.viewport[1] - 2.0]).ops.as_slice(),
+        [AppOutputOp::Action(SessionCommand::WorkspaceCloseRecovery(false))]));
 }
 
 #[test]

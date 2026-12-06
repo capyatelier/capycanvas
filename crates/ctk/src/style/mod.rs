@@ -379,7 +379,7 @@ pub trait TooltipCatalog {
 pub struct DialogStyle {
     pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
     pub heading_color: Color, pub heading: TypeStyle, pub body_color: Color, pub body: TypeStyle,
-    pub button_text: TypeStyle, pub close_icon: &'static str, pub close_fill: Color,
+    pub gap: f32, pub response_height: f32, pub close_icon: &'static str, pub close_fill: Color,
     pub close_border: Border, pub close_icon_color: Color, pub row_selected_fill: Color,
     pub row_selected_border: Border, pub row_text: TypeStyle, pub row_text_color: Color,
     pub row_disabled_color: Color,

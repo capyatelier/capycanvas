@@ -363,13 +363,7 @@ pub(crate) fn update_snapshot(
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
     let init_q = search.and_then(|s| s.parameter.as_ref()).and_then(|p| p.parameter.as_ref())
         .map(|pm| pm.text.as_str()).or_else(|| search.map(|s| s.query.as_str())).unwrap_or("");
-    match state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size) {
-        Some(true) => { components.set_focus(Some(a11y::COMMAND_SEARCH_NODE_ID)); }
-        Some(false) if components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID) => {
-            components.set_focus(Some(a11y::DRAWING_CANVAS_NODE_ID));
-        }
-        _ => {}
-    }
+    state.command_search.sync(search.is_some(), param_key, init_q, CAPY_METRICS.typography.body.size);
 
     let stale = !is_active_menu_valid(state, components.mounts(), &next, false);
     if stale {

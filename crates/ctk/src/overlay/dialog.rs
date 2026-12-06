@@ -1,29 +1,230 @@
+use std::hash::Hash;
+
 use accesskit::{Action, NodeId, Role};
-use ctk_scene::{Color, Rect, TextAlign};
+use ctk_scene::{Color, Radii, Rect, TextAlign};
 
 use crate::a11y::{
-    FocusPriority, action_button, ak_rect, container_node, labeled_button, labeled_node,
-    set_click_enabled, text_run_node,
+    action_button, ak_rect, container_node, labeled_button, labeled_node, set_click_enabled,
+    text_run_node,
 };
+use crate::focus::{FocusScopeId, ModalFocus};
 use crate::interaction::Interaction;
-use crate::paint::PaintCtx;
-use crate::style::{DialogCatalog, TextInputCatalog, TypeStyle};
+use crate::mount::LocalHit;
+use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
+use crate::style::{ButtonCatalog, DialogCatalog, DialogStyle, TextInputCatalog, TypeStyle};
 use crate::text_edit::{
-    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_RETURN, KEYSYM_UP,
-    ImeEvent, InlineEditResult, InlineTextEditor, KeyPress,
+    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP,
+    ImeEvent, InlineEditResult, InlineTextEditor, KeyPress, activation_key,
 };
+use crate::widget::Button;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModalKeyAction {
-    Confirm,
-    Cancel,
+pub enum DialogKey {
+    Activate,
+    Escape,
+    Traverse,
+    Swallow,
 }
 
-pub fn classify_modal_key(key: &KeyPress) -> Option<ModalKeyAction> {
+pub fn dialog_key(key: &KeyPress) -> DialogKey {
+    let plain = !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo;
     match key.keysym {
-        KEYSYM_ESCAPE => Some(ModalKeyAction::Cancel),
-        KEYSYM_RETURN | KEYSYM_KP_ENTER => Some(ModalKeyAction::Confirm),
-        _ => None,
+        KEYSYM_ESCAPE => DialogKey::Escape,
+        KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB if plain => DialogKey::Traverse,
+        _ if activation_key(key) => DialogKey::Activate,
+        _ => DialogKey::Swallow,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogAlign {
+    Center,
+    Top,
+    Fill,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogFrame {
+    pub area: Rect,
+    pub width: f32,
+    pub align: DialogAlign,
+    pub inset: f32,
+    pub gap: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DialogLayout {
+    pub card: Rect,
+    pub header: Rect,
+    pub body: Rect,
+    pub footer: Rect,
+    pub body_overflow: f32,
+}
+
+impl DialogFrame {
+    pub fn content_width(&self) -> f32 {
+        (self.width.min(self.area.width) - self.inset * 2.0).max(0.0)
+    }
+
+    pub fn layout(&self, [header, body, footer]: [f32; 3]) -> DialogLayout {
+        let width = self.width.min(self.area.width).max(0.0);
+        let filled = [header, body, footer].iter().filter(|h| **h > 0.0).count();
+        let chrome = self.inset * 2.0 + header + footer + self.gap * filled.saturating_sub(1) as f32;
+        let room = (self.area.height - chrome).max(0.0);
+        let shown = if self.align == DialogAlign::Fill { room } else { body.min(room) };
+        let height = chrome + shown;
+        let x = (self.area.x + (self.area.width - width) * 0.5).round();
+        let y = match self.align {
+            DialogAlign::Center => self.area.y + ((self.area.height - height) * 0.5).max(0.0),
+            DialogAlign::Top | DialogAlign::Fill => self.area.y,
+        }
+        .round();
+        let mut top = y + self.inset;
+        let mut slot = |height: f32| {
+            let rect = Rect::new(x + self.inset, top, (width - self.inset * 2.0).max(0.0), height);
+            if height > 0.0 { top += height + self.gap; }
+            rect
+        };
+        DialogLayout {
+            card: Rect::new(x, y, width, height),
+            header: slot(header),
+            body: slot(shown),
+            footer: slot(footer),
+            body_overflow: (body - shown).max(0.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogSlot {
+    Header,
+    Body,
+    Footer,
+}
+
+pub struct DialogSurface<'a, C, T, O> {
+    pub class: C,
+    pub viewport: [f32; 2],
+    pub layout: DialogLayout,
+    pub role: Role,
+    pub author: &'a str,
+    pub label: &'a str,
+    pub description: &'a str,
+    pub parent: NodeId,
+    pub dialog: NodeId,
+    pub initial_focus: NodeId,
+    pub scrim: T,
+    pub card: T,
+    pub owner: O,
+}
+
+impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
+    pub fn paint<Th: DialogCatalog<Class = C>>(
+        self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        mut slot: impl FnMut(&mut PaintCtx<'_, T, O>, &DialogStyle, DialogSlot, Rect),
+    ) {
+        let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
+        let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
+        if style.scrim.0[3] > 0.0 {
+            ctx.declare(screen).fill(style.scrim).finish();
+        }
+        ctx.hit_unconditional(screen, self.scrim);
+        let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
+        ctx.declare(card)
+            .radius(style.radius).fill(style.surface_fill).border(style.surface_border)
+            .finish();
+        ctx.hit_unconditional(card, self.card);
+        let modal = ModalFocus { scope: FocusScopeId::modal(self.dialog), initial: self.initial_focus };
+        ctx.with_modal_focus(modal, |ctx| {
+            if header.height > 0.0 { slot(ctx, &style, DialogSlot::Header, header); }
+            if body.height > 0.0 {
+                let content = Rect::new(body.x, body.y, body.width, body.height + body_overflow);
+                ctx.with_clip(body, Radii::ZERO, |ctx| slot(ctx, &style, DialogSlot::Body, content));
+            }
+            if footer.height > 0.0 { slot(ctx, &style, DialogSlot::Footer, footer); }
+        });
+        ctx.a11y_owned(Some(self.parent), self.dialog, self.owner, || {
+            let mut node = container_node(self.role, self.author, self.label, ak_rect(card), Vec::new());
+            node.set_modal();
+            if !self.description.is_empty() { node.set_description(self.description); }
+            node
+        });
+    }
+}
+
+pub struct DialogResponse<'a, B> {
+    pub label: &'a str,
+    pub class: B,
+    pub hit: LocalHit,
+    pub node: NodeId,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AlertWidths {
+    pub heading: f32,
+    pub body: f32,
+    pub responses: Vec<f32>,
+}
+
+pub struct AlertContent<'a, B, O> {
+    pub heading: &'a str,
+    pub body: &'a str,
+    pub responses: &'a [DialogResponse<'a, B>],
+    pub gap: f32,
+    pub stacked: bool,
+    pub dialog: NodeId,
+    pub owner: O,
+}
+
+impl<B: Copy, O: Copy + Eq + Hash> AlertContent<'_, B, O> {
+    pub fn widths<T, Th: ButtonCatalog<Class = B>>(&self, ctx: &PaintCtx<'_, T, O>, theme: &Th, style: &DialogStyle) -> AlertWidths {
+        let natural = |text: &str, style: TypeStyle| ctx.measure_text(text, style, None).width;
+        AlertWidths {
+            heading: natural(self.heading, style.heading),
+            body: natural(self.body, style.body),
+            responses: self.responses.iter().map(|response| {
+                let button = theme.button_style(response.class, ctx.tone, Interaction::NONE);
+                natural(response.label, button.text) + button.pad_x * 2.0
+            }).collect(),
+        }
+    }
+
+    pub fn heights<T>(&self, ctx: &PaintCtx<'_, T, O>, style: &DialogStyle, width: f32) -> [f32; 3] {
+        let wrapped = |text: &str, style: TypeStyle| if text.is_empty() { 0.0 } else {
+            ctx.measure_text(text, style, Some(width)).height.max(style.line_height)
+        };
+        let rows = if self.stacked { self.responses.len() } else { self.responses.len().min(1) } as f32;
+        let footer = rows * style.response_height + (rows - 1.0).max(0.0) * self.gap;
+        [wrapped(self.heading, style.heading), wrapped(self.body, style.body), footer]
+    }
+
+    pub fn paint<Th: ButtonCatalog<Class = B>>(
+        &self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, slot: DialogSlot, rect: Rect,
+    ) {
+        let text = |ctx: &mut PaintCtx<'_, LocalHit, O>, text: &str, style: TypeStyle, color: Color| {
+            ctx.declare(rect).text(text, style, color, TextAlign::Center).max_lines(None).finish();
+        };
+        match slot {
+            DialogSlot::Header => text(ctx, self.heading, style.heading, style.heading_color),
+            DialogSlot::Body => text(ctx, self.body, style.body, style.body_color),
+            DialogSlot::Footer => {
+                let count = self.responses.len().max(1) as f32;
+                let width = (rect.width - self.gap * (count - 1.0)) / count;
+                for (index, response) in self.responses.iter().enumerate() {
+                    let step = index as f32;
+                    let button = if self.stacked {
+                        Rect::new(rect.x, rect.y + step * (style.response_height + self.gap), rect.width, style.response_height)
+                    } else {
+                        Rect::new(rect.x + step * (width + self.gap), rect.y, width, style.response_height)
+                    };
+                    let state = MountedButton { hit: response.hit, node: response.node, enabled: true }
+                        .bind(ctx, self.owner, button, ButtonParent::Node(self.dialog), || action_button(response.label, button));
+                    Button::new(response.class, button).label(response.label).state(state).paint(ctx, theme);
+                }
+            }
+        }
     }
 }
 
@@ -82,114 +283,6 @@ impl SearchDialogState {
     pub fn committed_text(&self) -> String { self.editor.as_ref().map_or_else(String::new, InlineTextEditor::committed_text) }
 }
 
-fn centered_line_rect(rect: Rect, pad_x: f32, min_w: Option<f32>, line_h: f32) -> Rect {
-    let width = rect.width - pad_x * 2.0;
-    Rect::new(
-        rect.x + pad_x,
-        rect.y + (rect.height - line_h) * 0.5,
-        min_w.map_or(width, |m| width.max(m)),
-        line_h,
-    )
-}
-
-fn paint_line<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, rect: Rect, text: &str,
-    style: TypeStyle, color: Color, align: TextAlign,
-) {
-    ctx.declare(rect).text(text, style, color, align).max_lines(Some(1)).finish();
-}
-
-fn union_rect(acc: Rect, rect: Rect) -> Rect {
-    if acc.is_empty() { rect } else { acc.union(rect) }
-}
-
-pub struct ModalDialogButton<'a, T> {
-    pub label: &'a str,
-    pub fill: Color,
-    pub text_color: Color,
-    pub target: T,
-    pub a11y_id: NodeId,
-}
-
-impl<'a, T> ModalDialogButton<'a, T> {
-    pub const fn new(
-        label: &'a str, fill: Color, text_color: Color, target: T, a11y_id: NodeId,
-    ) -> Self {
-        Self { label, fill, text_color, target, a11y_id }
-    }
-}
-
-pub struct ModalDialog<'a, C, T, O> {
-    pub class: C,
-    pub viewport: [f32; 2],
-    pub card_w: f32,
-    pub heading: &'a str,
-    pub description: &'a str,
-    pub backdrop: T,
-    pub buttons: &'a [ModalDialogButton<'a, T>],
-    pub btn_gap: f32,
-    pub root_id: NodeId,
-    pub dialog_id: NodeId,
-    pub focus_id: NodeId,
-    pub owner: O,
-}
-
-impl<C: Copy, T: Clone, O: Copy> ModalDialog<'_, C, T, O> {
-    pub fn paint<Th: DialogCatalog<Class = C>>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
-        let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
-        let vp_rect = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
-        ctx.declare(vp_rect).fill(style.scrim).finish();
-        ctx.hit_unconditional(vp_rect, self.backdrop);
-
-        let card_w = self.card_w.min((self.viewport[0] - 32.0).max(260.0));
-        let card = Rect::new(
-            ((self.viewport[0] - card_w) * 0.5).round(),
-            ((self.viewport[1] - 172.0) * 0.5).round(),
-            card_w,
-            172.0,
-        );
-        ctx.declare(card)
-            .radius(style.radius).fill(style.surface_fill).border(style.surface_border)
-            .finish();
-        let heading_rect =
-            Rect::new(card.x + 20.0, card.y + 20.0, card.width - 40.0, style.heading.line_height);
-        paint_line(ctx, heading_rect, self.heading, style.heading, style.heading_color, TextAlign::Start);
-        ctx.declare(Rect::new(card.x + 20.0, card.y + 52.0, card.width - 40.0, 48.0))
-            .text(self.description, style.body, style.body_color, TextAlign::Start)
-            .max_lines(Some(3))
-            .finish();
-
-        let count = self.buttons.len().max(1) as f32;
-        let btn_w = (card.width - 40.0 - self.btn_gap * (count - 1.0)) / count;
-        let btn_y = card.max_y() - 34.0 - 18.0;
-        let declare = ctx.declares_a11y();
-        let mut children =
-            if declare { Vec::with_capacity(self.buttons.len()) } else { Vec::new() };
-        for (idx, btn) in self.buttons.iter().enumerate() {
-            let r = Rect::new(
-                card.x + 20.0 + idx as f32 * (btn_w + self.btn_gap), btn_y, btn_w, 34.0,
-            );
-            ctx.declare(r).radius(10.0).fill(btn.fill).border(style.surface_border).finish();
-            let tr = centered_line_rect(r, 8.0, None, style.button_text.line_height);
-            paint_line(ctx, tr, btn.label, style.button_text, btn.text_color, TextAlign::Center);
-            ctx.hit_unconditional(r, btn.target.clone());
-            if declare {
-                ctx.a11y_owned(None, btn.a11y_id, self.owner, || action_button(btn.label, r));
-                children.push(btn.a11y_id);
-            }
-        }
-        if !children.is_empty() {
-            ctx.a11y_owned(Some(self.root_id), self.dialog_id, self.owner, || {
-                let mut d =
-                    container_node(Role::AlertDialog, "", self.heading, ak_rect(vp_rect), children);
-                d.set_description(self.description);
-                d
-            });
-            ctx.request_focus(FocusPriority::MODAL, self.focus_id);
-        }
-    }
-}
-
 pub struct SearchDialogIds<'a> {
     pub parent: NodeId,
     pub dialog: NodeId,
@@ -204,14 +297,10 @@ pub struct SearchDialogIds<'a> {
     pub result_prefix: &'a str,
 }
 
-pub struct SearchDialog<'a, C, T> {
+pub struct SearchDialog<'a, C, O> {
     pub class: C,
     pub viewport: [f32; 2],
-    pub card_w: f32,
-    pub card_y: f32,
-    pub radius: f32,
-    pub inset: f32,
-    pub gap: f32,
+    pub frame: DialogFrame,
     pub row_h: f32,
     pub editor: &'a InlineTextEditor,
     pub dialog_title: &'a str,
@@ -221,135 +310,100 @@ pub struct SearchDialog<'a, C, T> {
     pub selected: usize,
     pub show_results: bool,
     pub result_count: usize,
-    pub backdrop: T,
-    pub input_hit: T,
-    pub close_hit: T,
+    pub scrim: LocalHit,
+    pub card: LocalHit,
+    pub input_hit: LocalHit,
+    pub close_hit: LocalHit,
+    pub owner: O,
     pub ids: SearchDialogIds<'a>,
 }
 
-impl<C: Copy, T> SearchDialog<'_, C, T> {
-    pub fn paint<O, S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
-        self,
-        ctx: &mut PaintCtx<'_, T, O>,
-        theme: &Th,
-        mut result_item: impl FnMut(usize) -> (S, bool, T, NodeId),
-    ) {
-        let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
-        ctx.hit_unconditional(
-            Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]), self.backdrop,
-        );
-        let row_gap = 2.0;
-        let card_w = self.card_w.max(240.0).min((self.viewport[0] - 16.0).max(240.0));
-        let card_x = ((self.viewport[0] - card_w) * 0.5).max(8.0).round();
-        let card_y = self.card_y.max(16.0).round();
-        let max_rows =
-            (((self.viewport[1] - card_y - 104.0) / (self.row_h + row_gap)).floor() as usize)
-                .clamp(1, 10);
-        let visible_rows = if self.show_results { self.result_count.min(max_rows) } else { 0 };
-        let rows_h = if visible_rows > 0 {
-            self.gap
-                + visible_rows as f32 * self.row_h
-                + visible_rows.saturating_sub(1) as f32 * row_gap
-        } else {
-            0.0
-        };
-        let card_h = (self.inset * 2.0 + 32.0 + rows_h + 24.0)
-            .min((self.viewport[1] - card_y - 8.0).max(96.0));
-        let card = Rect::new(card_x, card_y, card_w, card_h);
-        ctx.declare(card)
-            .radius(self.radius).fill(style.surface_fill).border(style.surface_border)
-            .finish();
+const SEARCH_BAR_HEIGHT: f32 = 32.0;
+const SEARCH_ROW_GAP: f32 = 2.0;
 
-        let input_w = (card.width - self.inset * 2.0 - 32.0 - self.gap).max(80.0);
-        let input_rect = Rect::new(card.x + self.inset, card.y + self.inset, input_w, 32.0);
-        let close_rect = Rect::new(card.max_x() - self.inset - 32.0, card.y + self.inset, 32.0, 32.0);
+impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
+    pub fn paint<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        self,
+        ctx: &mut PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+        mut result_item: impl FnMut(usize) -> (S, bool, LocalHit, NodeId),
+    ) {
+        let rows = if self.show_results { self.result_count } else { 0 };
+        let rows_h = (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0);
+        let layout = self.frame.layout([SEARCH_BAR_HEIGHT, rows_h, 0.0]);
+        let ids = &self.ids;
+        let surface = DialogSurface {
+            class: self.class, viewport: self.viewport, layout, role: Role::Dialog,
+            author: ids.dialog_author, label: self.dialog_title, description: "",
+            parent: ids.parent, dialog: ids.dialog, initial_focus: ids.input,
+            scrim: self.scrim, card: self.card, owner: self.owner,
+        };
+        surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
+            DialogSlot::Header => self.paint_bar(ctx, theme, style, rect),
+            DialogSlot::Body => {
+                let declare = ctx.declares_a11y();
+                let mut result_ids = Vec::new();
+                let mut bounds = Rect::ZERO;
+                for idx in 0..rows {
+                    let (label, enabled, target, rid) = result_item(idx);
+                    let row = Rect::new(rect.x, rect.y + idx as f32 * (self.row_h + SEARCH_ROW_GAP), rect.width, self.row_h);
+                    if idx == self.selected {
+                        ctx.declare(row).radius(8.0).fill(style.row_selected_fill).border(style.row_selected_border).finish();
+                    }
+                    let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
+                    let line = style.row_text.line_height;
+                    let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (row.width - 24.0).max(8.0), line);
+                    ctx.declare(text).text(label.as_ref(), style.row_text, fg, TextAlign::Start).max_lines(Some(1)).finish();
+                    let visible = row.intersect(layout.body);
+                    if visible.is_empty() { continue; }
+                    ctx.hit_unconditional(visible, target);
+                    if declare {
+                        ctx.a11y(None, rid, || {
+                            let mut node = labeled_node(Role::Button, format!("{}{idx}", ids.result_prefix), label.as_ref(), Some(visible));
+                            set_click_enabled(&mut node, enabled);
+                            node
+                        });
+                        result_ids.push(rid);
+                        bounds = if bounds.is_empty() { visible } else { bounds.union(visible) };
+                    }
+                }
+                if !result_ids.is_empty() {
+                    ctx.a11y(Some(ids.dialog), ids.results, || {
+                        container_node(Role::Group, ids.results_author, self.results_label, ak_rect(bounds), result_ids)
+                    });
+                }
+            }
+            DialogSlot::Footer => {}
+        });
+    }
+
+    fn paint_bar<Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        &self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect,
+    ) {
+        let ids = &self.ids;
+        let close_rect = Rect::new(rect.max_x() - SEARCH_BAR_HEIGHT, rect.y, SEARCH_BAR_HEIGHT, SEARCH_BAR_HEIGHT);
+        let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - rect.x).max(80.0), SEARCH_BAR_HEIGHT);
         crate::TextInputView {
             class: <Th as TextInputCatalog>::Class::default(), rect: input_rect,
             geometry: &self.editor.paint_geometry_in(input_rect), state: Interaction::FOCUSED,
         }.paint(ctx, theme);
         ctx.hit_unconditional(input_rect, self.input_hit);
-
-        let (declare, ids) = (ctx.declares_a11y(), &self.ids);
-        if declare {
-            ctx.a11y(None, ids.run, || text_run_node(self.editor.raw_text().to_owned(), input_rect));
-            ctx.a11y(None, ids.input, || {
-                let mut n = container_node(
-                    Role::SearchInput, ids.input_author, self.input_label,
-                    ak_rect(input_rect), vec![ids.run],
-                );
-                n.set_value(self.editor.raw_text());
-                n.add_action(Action::SetValue);
-                n.add_action(Action::Focus);
-                n
-            });
-        }
+        MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
         ctx.declare(close_rect)
             .radius(8.0).fill(style.close_fill).border(style.close_border)
             .icon(style.close_icon, style.close_icon_color, Some(16.0))
             .finish();
         ctx.hit_unconditional(close_rect, self.close_hit);
-        if declare {
-            ctx.a11y(None, ids.close, || {
-                labeled_button(ids.close_author, self.close_label, close_rect)
-            });
-        }
-
-        let mut bar_children = if declare { vec![ids.input, ids.close] } else { Vec::new() };
-        let mut bar_bounds = input_rect.union(close_rect);
-        if visible_rows > 0 {
-            let mut ry = input_rect.max_y() + self.gap;
-            let mut result_ids =
-                if declare { Vec::with_capacity(visible_rows) } else { Vec::new() };
-            let mut results_bounds = Rect::ZERO;
-            for idx in 0..visible_rows {
-                let (label, enabled, target, rid) = result_item(idx);
-                let row_rect =
-                    Rect::new(card.x + self.inset, ry, card.width - self.inset * 2.0, self.row_h);
-                if idx == self.selected {
-                    ctx.declare(row_rect)
-                        .radius(8.0)
-                        .fill(style.row_selected_fill)
-                        .border(style.row_selected_border)
-                        .finish();
-                }
-                let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
-                let row_tr =
-                    centered_line_rect(row_rect, 12.0, Some(8.0), style.row_text.line_height);
-                paint_line(ctx, row_tr, label.as_ref(), style.row_text, fg, TextAlign::Start);
-                ctx.hit_unconditional(row_rect, target);
-                if declare {
-                    ctx.a11y(None, rid, || {
-                        let author = format!("{}{idx}", ids.result_prefix);
-                        let mut row =
-                            labeled_node(Role::Button, author, label.as_ref(), Some(row_rect));
-                        set_click_enabled(&mut row, enabled);
-                        row
-                    });
-                    result_ids.push(rid);
-                    results_bounds = union_rect(results_bounds, row_rect);
-                }
-                ry += self.row_h + row_gap;
-            }
-            if !result_ids.is_empty() {
-                ctx.a11y(None, ids.results, || {
-                    container_node(
-                        Role::Group, ids.results_author, self.results_label,
-                        ak_rect(results_bounds), result_ids,
-                    )
-                });
-                bar_children.push(ids.results);
-                bar_bounds = bar_bounds.union(results_bounds);
-            }
-        }
-        if declare {
-            ctx.a11y(Some(ids.parent), ids.dialog, || {
-                container_node(
-                    Role::Dialog, ids.dialog_author, self.dialog_title,
-                    ak_rect(bar_bounds), bar_children,
-                )
-            });
-            ctx.request_focus(FocusPriority::SEARCH, ids.input);
-        }
+        if !ctx.declares_a11y() { return; }
+        ctx.a11y(None, ids.run, || text_run_node(self.editor.raw_text().to_owned(), input_rect));
+        ctx.a11y(Some(ids.dialog), ids.input, || {
+            let mut node = container_node(Role::SearchInput, ids.input_author, self.input_label, ak_rect(input_rect), vec![ids.run]);
+            node.set_value(self.editor.raw_text());
+            node.add_action(Action::SetValue);
+            node.add_action(Action::Focus);
+            node
+        });
+        ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
     }
 }
 
@@ -357,42 +411,56 @@ impl<C: Copy, T> SearchDialog<'_, C, T> {
 mod tests {
     use super::*;
     use crate::interaction::InteractionSnapshot;
+    use crate::mount::MountRegistry;
     use crate::retained::SubtreeBuilder;
-    use crate::style::{DefaultDialogClass, DefaultTheme};
+    use crate::style::{DefaultButtonClass, DefaultDialogClass, DefaultTheme};
 
     #[test]
-    fn modal_and_search_dialogs_emit_hits_and_a11y() {
+    fn alert_and_search_surfaces_trap_focus_and_own_card_presses() {
         let theme = DefaultTheme::dark();
-        let mut out: SubtreeBuilder<u32, u8> =
-            SubtreeBuilder::new([800.0, 600.0], 1.0, true, InteractionSnapshot::empty());
-        let buttons = [
-            ModalDialogButton {
-                label: "Cancel", fill: theme.tokens.color.control_fill,
-                text_color: theme.tokens.color.text, target: 1, a11y_id: NodeId(11),
-            },
-            ModalDialogButton {
-                label: "Save", fill: theme.tokens.color.accent,
-                text_color: theme.tokens.color.accent_fg, target: 2, a11y_id: NodeId(12),
-            },
+        let mount = MountRegistry::new().mount(&"dialogs");
+        let hit = |key| LocalHit::probe(mount, key);
+        let viewport = [800.0, 600.0];
+        let responses = [
+            DialogResponse { label: "Cancel", class: DefaultButtonClass::Standard, hit: hit(3), node: NodeId(11) },
+            DialogResponse { label: "Save", class: DefaultButtonClass::Accent, hit: hit(4), node: NodeId(12) },
         ];
-        ModalDialog {
-            class: DefaultDialogClass::Modal, viewport: [800.0, 600.0], card_w: 400.0,
-            heading: "Save?", description: "Unsaved changes", backdrop: 0, buttons: &buttons,
-            btn_gap: 8.0, root_id: NodeId(1), dialog_id: NodeId(10), focus_id: NodeId(12), owner: 7,
-        }
-        .paint(&mut PaintCtx::from_builder(&mut out), &theme);
-        assert_eq!(out.hits.iter().count(), 3);
-        assert!(out.finish_owned(1, 7).has_declared_a11y());
+        let alert = AlertContent { heading: "Save?", body: "Unsaved changes", responses: &responses, gap: 12.0, stacked: true, dialog: NodeId(10), owner: 7 };
+        let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Center, inset: 24.0, gap: 12.0 };
+        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        let style = theme.dialog_style(DefaultDialogClass::Modal, ctx.tone, Interaction::NONE);
+        let layout = frame.layout(alert.heights(&ctx, &style, frame.content_width()));
+        assert_eq!(layout.footer.height, style.response_height * 2.0 + 12.0);
+        assert_eq!((layout.card.width, layout.body_overflow), (320.0, 0.0));
+        DialogSurface {
+            class: DefaultDialogClass::Modal, viewport, layout, role: Role::AlertDialog, author: "", label: "Save?",
+            description: "Unsaved changes", parent: NodeId(1), dialog: NodeId(10), initial_focus: NodeId(12),
+            scrim: hit(1), card: hit(2), owner: 7,
+        }.paint(&mut ctx, &theme, |ctx, style, slot, rect| alert.paint(ctx, &theme, style, slot, rect));
+        let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();
+        assert_eq!(keys, [1, 2, 3, 4]);
+        let subtree = out.finish_owned(1, 7);
+        let scope = FocusScopeId::modal(NodeId(10));
+        assert_eq!(subtree.modal(), Some(ModalFocus { scope, initial: NodeId(12) }));
+        let mut entries = Vec::new();
+        subtree.emit_focus_entries_with(|entry, _| entries.push((entry.node, entry.scope)));
+        assert_eq!(entries, [(NodeId(11), scope), (NodeId(12), scope)]);
+        assert!(subtree.has_declared_a11y());
 
-        let mut search_out: SubtreeBuilder<u32, u8> =
-            SubtreeBuilder::new([800.0, 600.0], 1.0, true, InteractionSnapshot::empty());
+        let mut short = frame;
+        short.area.height = 200.0;
+        let squeezed = short.layout([24.0, 400.0, 34.0]);
+        assert_eq!((squeezed.card.height, squeezed.body.height), (200.0, 70.0));
+        assert_eq!(squeezed.body_overflow, 400.0 - squeezed.body.height);
+
+        let mut search_out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
         SearchDialog {
-            class: DefaultDialogClass::Search, viewport: [800.0, 600.0],
-            card_w: 360.0, card_y: 48.0, radius: 12.0, inset: 12.0, gap: 8.0, row_h: 32.0,
-            editor: &InlineTextEditor::new("zoom", 13.0, 1.0), dialog_title: "Search", input_label: "Query",
-            close_label: "Close", results_label: "Results",
-            selected: 0, show_results: true, result_count: 1,
-            backdrop: 0, input_hit: 1, close_hit: 2,
+            class: DefaultDialogClass::Search, viewport,
+            frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
+            row_h: 32.0, editor: &InlineTextEditor::new("zoom", 13.0, 1.0), dialog_title: "Search", input_label: "Query",
+            close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
+            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7,
             ids: SearchDialogIds {
                 parent: NodeId(1), dialog: NodeId(30), input: NodeId(31), run: NodeId(32),
                 close: NodeId(33), results: NodeId(34),
@@ -400,20 +468,24 @@ mod tests {
                 results_author: "res", result_prefix: "row-",
             },
         }
-        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, 3, NodeId(300)));
-        assert_eq!(search_out.hits.iter().count(), 4);
-        assert!(search_out.finish_owned(1, 7).has_declared_a11y());
+        .paint(&mut PaintCtx::from_builder(&mut search_out), &theme, |_| ("Zoom In", true, hit(9), NodeId(300)));
+        let keys: Vec<u64> = search_out.hits.iter().map(|(_, h)| h.part_key).collect();
+        assert_eq!(keys, [1, 2, 5, 6, 9]);
+        let search = search_out.finish_owned(1, 7);
+        assert_eq!(search.modal(), Some(ModalFocus { scope: FocusScopeId::modal(NodeId(30)), initial: NodeId(31) }));
     }
 
     #[test]
-    fn modal_and_search_key_helpers_route_standard_keys() {
-        use crate::text_edit::KeyModifiers;
+    fn dialog_and_search_key_helpers_route_standard_keys() {
+        use crate::text_edit::{KEYSYM_RETURN, KEYSYM_SPACE, KeyModifiers};
         let press = |keysym: u32, utf8: &str| KeyPress {
             keysym, utf8: utf8.to_owned(), modifiers: KeyModifiers::default(),
         };
-        assert_eq!(classify_modal_key(&press(KEYSYM_ESCAPE, "")), Some(ModalKeyAction::Cancel));
-        assert_eq!(classify_modal_key(&press(KEYSYM_RETURN, "")), Some(ModalKeyAction::Confirm));
-        assert_eq!(classify_modal_key(&press(0x61, "a")), None);
+        assert_eq!(dialog_key(&press(KEYSYM_ESCAPE, "")), DialogKey::Escape);
+        assert_eq!(dialog_key(&press(KEYSYM_RETURN, "")), DialogKey::Activate);
+        assert_eq!(dialog_key(&press(KEYSYM_SPACE, " ")), DialogKey::Activate);
+        assert_eq!(dialog_key(&KeyPress { modifiers: KeyModifiers { shift: true, ..Default::default() }, ..press(KEYSYM_TAB, "") }), DialogKey::Traverse);
+        assert_eq!(dialog_key(&press(0x61, "a")), DialogKey::Swallow);
 
         let mut search = SearchDialogState::default();
         assert_eq!(search.sync(true, None, "zoom", 13.0), Some(true));
@@ -436,5 +508,4 @@ mod tests {
         assert!(search.editor().is_none());
         assert_eq!(search.sync(false, None, "", 13.0), None);
     }
-
 }

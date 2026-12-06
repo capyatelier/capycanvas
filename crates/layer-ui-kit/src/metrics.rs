@@ -32,13 +32,6 @@ pub mod color {
     pub const READOUT_MAX_WIDTH: f32 = 140.0;
 }
 
-pub mod dialog {
-    pub const CLOSE_CONFIRM_CARD_WIDTH: f32 = 420.0;
-    pub const CLOSE_CONFIRM_BTN_GAP: f32 = 8.0;
-    pub const RECOVERY_CARD_WIDTH: f32 = 400.0;
-    pub const RECOVERY_BTN_GAP: f32 = 10.0;
-}
-
 pub mod filter_types {
     pub const ROW_HEIGHT: f32 = 44.0;
     pub const MIN_BODY_WIDTH: f32 = 32.0;

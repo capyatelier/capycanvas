@@ -89,6 +89,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     transitions: Option<&'a (dyn TransitionResolver + 'a)>,
     now_ns: u64,
     last_control_key: Option<(u64, u8)>,
+    focus_scope: crate::FocusScopeId,
 }
 
 #[derive(Clone, Copy)]
@@ -121,7 +122,7 @@ impl MountedControl {
 impl MountedFocus {
     pub fn control(self, node: NodeId, cursor: CursorIcon) -> MountedControlSpec { MountedControlSpec { node, cursor, focus: self } }
     pub fn register<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId) {
-        ctx.register_focus_owned(FocusEntry { node, mount: hit.mount, part_key: hit.part_key, scope: crate::FocusScopeId::ROOT,
+        ctx.register_focus_owned(FocusEntry { node, mount: hit.mount, part_key: hit.part_key, scope: ctx.focus_scope,
             takes_text: matches!(self, Self::Text | Self::NumericText), takes_space: matches!(self, Self::Text | Self::Button) }, owner);
     }
 }
@@ -170,7 +171,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true,
             scroll: None, measurer: None, mounts: None,
-            transitions: None, now_ns: 0, last_control_key: None,
+            transitions: None, now_ns: 0, last_control_key: None, focus_scope: crate::FocusScopeId::ROOT,
         }
     }
 
@@ -205,6 +206,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             tone: self.tone, interactive: self.interactive,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
+            focus_scope: self.focus_scope,
         }
     }
 
@@ -391,6 +393,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let prev = self.out.set_declares_a11y(enabled && self.out.declares_a11y());
         let res = f(self);
         self.out.set_declares_a11y(prev);
+        res
+    }
+
+    pub(crate) fn with_modal_focus<R>(&mut self, modal: crate::ModalFocus, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.focus_scope, modal.scope);
+        let res = f(self);
+        self.focus_scope = prev;
+        self.out.declare_modal(modal);
         res
     }
 

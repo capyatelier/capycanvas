@@ -46,7 +46,7 @@ pub use epoch::{
     Tracked,
 };
 pub use focus::{
-    EscapeAction, FocusEntry, FocusManager, FocusModality, FocusScopeId, FocusScopeKind,
+    EscapeAction, FocusEntry, FocusManager, FocusModality, FocusScopeId, FocusScopeKind, ModalFocus,
 };
 pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
@@ -70,11 +70,11 @@ pub use motion::{
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
-    MenuKeyOutcome, MenuPopup, ModalDialog, ModalDialogButton,
-    ModalKeyAction, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,
-    PopoverSurface, PopupStack, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
-    TOOLTIP_DELAY_NS, ToastBanner, TooltipPhase, TooltipPopup,
-    classify_modal_key, toast_banner_rect,
+    AlertContent, AlertWidths, ChoiceIndicator, DialogAlign, DialogFrame, DialogKey, DialogLayout,
+    DialogResponse, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
+    PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopoverSurface, PopupStack,
+    SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, TOOLTIP_DELAY_NS,
+    ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
 };
 pub use paint::{
     ActiveScroll, Element, GlassArcSpec, PaintCtx, RingArcSpec, ScrollGuard, ScrollScope,

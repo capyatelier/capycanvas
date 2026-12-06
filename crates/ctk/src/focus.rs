@@ -16,6 +16,13 @@ pub struct FocusScopeId(pub u64);
 
 impl FocusScopeId {
     pub const ROOT: Self = Self(0);
+    pub fn modal(dialog: NodeId) -> Self { Self(crate::hash_key(("modal-dialog", dialog.0))) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModalFocus {
+    pub scope: FocusScopeId,
+    pub initial: NodeId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +184,9 @@ impl FocusManager {
     }
 
     pub fn set_focus(&mut self, node: Option<NodeId>, modality: FocusModality) -> bool {
+        if node.is_some_and(|node| !self.admits(node)) {
+            return false;
+        }
         let next_modality = if node.is_some() { modality } else { FocusModality::Programmatic };
         if self.focused == node && self.modality == next_modality {
             return false;
@@ -198,6 +208,47 @@ impl FocusManager {
         self.next_scope_id += 1;
         self.scopes.push(FocusScope { id, kind, opener });
         id
+    }
+
+    fn modal_scope(&self) -> Option<usize> {
+        self.scopes.iter().rposition(|scope| scope.kind == FocusScopeKind::ModalDialog)
+    }
+
+    fn in_scope(&self, node: NodeId, scope: FocusScopeId) -> bool {
+        self.entries.iter().any(|entry| entry.node == node && entry.scope == scope)
+    }
+
+    fn admits(&self, node: NodeId) -> bool {
+        self.modal_scope().is_none_or(|index| self.in_scope(node, self.scopes[index].id))
+    }
+
+    pub fn sync_modal<K: Eq + Hash + Clone>(
+        &mut self,
+        modal: Option<ModalFocus>,
+        mounts: &MountRegistry<K>,
+    ) -> bool {
+        let prev = self.focused;
+        let current = self.modal_scope();
+        let Some(modal) = modal else {
+            let Some(index) = current else { return false };
+            let opener = self.scopes.remove(index).opener;
+            let restore = opener
+                .filter(|&(mount, node)| mounts.is_live(mount) && self.contains_entry(node))
+                .map(|(_, node)| node);
+            self.set_focus(restore, self.modality);
+            return self.focused != prev;
+        };
+        if current.is_none_or(|index| self.scopes[index].id != modal.scope) {
+            let opener = match current {
+                Some(index) => self.scopes.remove(index).opener,
+                None => self.focused.zip(self.focused_mount).map(|(node, mount)| (mount, node)),
+            };
+            self.scopes.push(FocusScope { id: modal.scope, kind: FocusScopeKind::ModalDialog, opener });
+        }
+        if self.focused.is_none_or(|node| !self.in_scope(node, modal.scope)) {
+            self.set_focus(Some(modal.initial), self.modality);
+        }
+        self.focused != prev
     }
 
     pub fn replace_scope_opener(&mut self, kind: FocusScopeKind, opener: Option<(MountId, NodeId)>) {

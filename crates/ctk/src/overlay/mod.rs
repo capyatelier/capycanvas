@@ -11,8 +11,9 @@ use crate::paint::PaintCtx;
 use crate::retained::SubtreeBuilder;
 
 pub use dialog::{
-    ModalDialog, ModalDialogButton, ModalKeyAction, SearchDialog,
-    SearchDialogIds, SearchDialogState, SearchKeyAction, classify_modal_key,
+    AlertContent, AlertWidths, DialogAlign, DialogFrame, DialogKey, DialogLayout, DialogResponse,
+    DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction,
+    dialog_key,
 };
 pub use menu::MenuPopup;
 pub use stack::{

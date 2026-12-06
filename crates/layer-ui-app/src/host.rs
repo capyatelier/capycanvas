@@ -919,8 +919,7 @@ impl WorkspaceHost {
             if node.is_none() { return UiEventOutcome::default(); }
             lost
         } else {
-            let (_, lost) = self.components.transition_focus(&mut ctx, Some(a11y::COMMAND_SEARCH_NODE_ID), ctk::FocusModality::Keyboard);
-            lost.with_intent(AppIntent::from(UiAction::Invoke { command: CommandId::SearchCommands }))
+            ctk::Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::SearchCommands }))
         };
         let mut win = WindowOutcome { consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default() };
         self.state.apply_update(&mut self.components, update, &mut win);

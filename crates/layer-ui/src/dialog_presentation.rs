@@ -145,16 +145,18 @@ pub struct AlertMetrics {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct AlertLayout { pub width: f32, pub short: bool, pub stacked: bool }
 pub fn alert_dialog_short(height: f32) -> bool { height <= 360. }
+pub const ALERT_RESPONSE_GAP: f32 = 12.;
+pub fn alert_dialog_padding(height: f32) -> f32 { if alert_dialog_short(height) { 36. } else { 48. } }
 
 pub fn alert_dialog_layout(viewport: [f32; 2], metrics: &AlertMetrics, text_scale: f32, prefer_wide: bool) -> AlertLayout {
     let short = alert_dialog_short(viewport[1]);
-    let padding = if short { 36. } else { 48. };
+    let padding = alert_dialog_padding(viewport[1]);
     let minimum = metrics.minimum.max(300.);
     let preferred = (300. * text_scale).floor();
     let regular_maximum = (372. * text_scale).floor();
     let wide_maximum = (600. * text_scale).floor();
     let button = metrics.responses.iter().copied().fold(0., f32::max);
-    let wide = button * metrics.responses.len() as f32 + 12. * metrics.responses.len().saturating_sub(1) as f32 + padding;
+    let wide = button * metrics.responses.len() as f32 + ALERT_RESPONSE_GAP * metrics.responses.len().saturating_sub(1) as f32 + padding;
     let maximum = if metrics.responses.len() > 1 && wide > minimum {
         if prefer_wide || short {
             if wide > wide_maximum { if short { wide } else { regular_maximum } } else { wide }
@@ -166,7 +168,7 @@ pub fn alert_dialog_layout(viewport: [f32; 2], metrics: &AlertMetrics, text_scal
     } else { regular_maximum }.max(minimum);
     let natural = metrics.natural.clamp(minimum, maximum);
     let width = floating_dialog_width(viewport[0], natural).max(minimum).min(viewport[0].max(0.));
-    AlertLayout { width, short, stacked: alert_responses_stacked(&metrics.responses, 12., width - padding) }
+    AlertLayout { width, short, stacked: alert_responses_stacked(&metrics.responses, ALERT_RESPONSE_GAP, width - padding) }
 }
 
 pub fn dialog_panes_fit(width: f32, minimum: [f32; 2], gap: f32) -> bool {
@@ -216,7 +218,7 @@ impl UiState {
     }
 }
 
-fn dialog_presentation_in(role: DialogRole, viewport: [f32; 2], insets: [f32; 4], safe_area: [f32; 4], work_area: Option<Bounds>, visible: Bounds) -> DialogPresentation {
+pub fn dialog_presentation_in(role: DialogRole, viewport: [f32; 2], insets: [f32; 4], safe_area: [f32; 4], work_area: Option<Bounds>, visible: Bounds) -> DialogPresentation {
     let Some(work_area) = work_area else { return DialogPresentation::Floating; };
     match role {
         DialogRole::Alert => DialogPresentation::Floating,

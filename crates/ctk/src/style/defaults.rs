@@ -409,7 +409,7 @@ impl TooltipCatalog for DefaultTheme {
 impl DialogCatalog for DefaultTheme {
     type Class = DefaultDialogClass;
 
-    fn dialog_style(&self, _: Self::Class, _: SurfaceTone, state: Interaction) -> DialogStyle {
+    fn dialog_style(&self, class: Self::Class, _: SurfaceTone, state: Interaction) -> DialogStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         let b_std = self.std_border(c.border);
         let close_fill = if state.is_disabled() {
@@ -422,10 +422,11 @@ impl DialogCatalog for DefaultTheme {
             c.control_fill
         };
         DialogStyle {
-            scrim: c.scrim, surface_fill: c.surface, surface_border: b_std, radius: 16.0,
+            scrim: if class == DefaultDialogClass::Search { Color::TRANSPARENT } else { c.scrim },
+            surface_fill: c.surface, surface_border: b_std, radius: 16.0,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },
             body_color: c.secondary_text, body: Self::regular_sized(12.5, 16.0),
-            button_text: TypeStyle { size: 13.0, line_height: 16.0, weight: 500.0 },
+            gap: 12.0, response_height: 34.0,
             close_icon: t.icons.name(IconRole::WindowClose),
             close_fill, close_border: b_std, close_icon_color: self.fg(state.is_disabled()),
             row_selected_fill: c.selection, row_selected_border: self.std_border(c.accent),
