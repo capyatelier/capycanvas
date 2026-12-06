@@ -38,6 +38,7 @@ pub enum FormControl<'a, I> {
     Value(&'a str),
     Grid { columns: usize, options: Vec<FormOption<'a>> },
     Slider { numeric: &'a NumericControl, value: f32 },
+    Color(FormSwatch),
 }
 
 pub struct FormSetting<'a, I> {
@@ -205,6 +206,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) => text(value),
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } => f32::MAX,
+            FormControl::Color(_) => m.control * 2.0,
         };
         span.min(width * share)
     }
@@ -551,6 +553,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         None => button.paint(ctx, theme),
                     };
                 }
+            }
+            FormControl::Color(swatch) => {
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button,
+                    |r| labeled_node(Role::Button, "", row.label, Some(r)));
+                let border = if state.is_focused() { Border::new(theme.palette.accent, theme.metrics.border.selected) }
+                    else { Border::new(theme.palette.border, theme.metrics.border.thin) };
+                ctx.declare(control).radii(Radii::uniform(theme.metrics.radius.control)).fill(swatch.color).border(border).finish();
             }
             FormControl::Slider { numeric, value } => {
                 let (fill, readout) = resolve_slider_fill_and_text(numeric, *value);

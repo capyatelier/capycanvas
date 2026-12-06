@@ -8,6 +8,7 @@ pub enum ColorEditTarget {
     Slot(ColorSlot),
     Property(PropertyColorTarget),
     Gradient(GradientColorTarget),
+    Brush(String),
 }
 
 impl ColorEditTarget {
@@ -19,6 +20,7 @@ impl ColorEditTarget {
             } },
             Self::Property(target) => UiAction::PropertyColorValue { target: target.clone(), color },
             Self::Gradient(target) => UiAction::GradientColorValue { target: target.clone(), color },
+            Self::Brush(id) => UiAction::BrushSettings { action: crate::BrushSettingsAction::SetColor { id: id.clone(), color } },
         }
     }
 
@@ -36,6 +38,7 @@ impl ColorEditTarget {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ColorEditorDialogAction {
     Open { request: u32 },
+    OpenBrush { id: String },
     Edit { action: ColorEditorAction },
     Apply,
     Cancel,
@@ -97,6 +100,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.retire_host_request(request)?;
                 let editor = editor.map_err(|error| error.message(self.localization()))?;
                 self.color_editor = Some(ColorEditorDialog { target, editor, epoch: self.state.document_file.epoch, error: None });
+                Ok(Vec::new())
+            }
+            ColorEditorDialogAction::OpenBrush { id } => {
+                let color = self.state.brush_settings.as_ref().and_then(|view| view.sections.iter().flat_map(|group| &group.colors)
+                    .find(|color| color.id == id)).map(|color| color.color).ok_or("Choose a brush color to edit")?;
+                let editor = ColorEditor::for_color(self.state.display_colors(), color, false).map_err(|error| error.message(self.localization()))?;
+                self.color_editor = Some(ColorEditorDialog { target: ColorEditTarget::Brush(id), editor, epoch: self.state.document_file.epoch, error: None });
                 Ok(Vec::new())
             }
             ColorEditorDialogAction::Edit { action } => {

@@ -11401,3 +11401,33 @@ fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_ar
     let closed = tap(&mut host, node(B::Close, T::Activate), 7_000_000_000);
     assert!(closed.contains(&UiAction::BrushSettings { action: BrushSettingsAction::Close }), "{closed:?}");
 }
+
+#[test]
+fn brush_settings_colour_row_edits_the_brush_colour_in_the_colour_editor() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, ColorEditorAction, ColorEditorDialogAction, DialogHeaderAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Color } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    for action in built.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+
+    click_dialog(&mut host, &mut session, dialog_node(DialogItem::Brush(B::Color("secondary_color")), T::Activate), &mut snap, 2_000_000);
+    assert!(snap.color_editor.is_some(), "the colour swatch opens the shared colour editor");
+    let teal = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.1, 0.7, 0.65, 1.0]).unwrap();
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::Color { color: teal } } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(DialogItem::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 4_000_000);
+    assert!(snap.color_editor.is_none());
+    let color = session.state().brush_settings.as_ref().unwrap().sections.iter().flat_map(|group| &group.colors)
+        .find(|color| color.id == "secondary_color").unwrap().clone();
+    assert!(color.changed, "applying writes the brush colour");
+}

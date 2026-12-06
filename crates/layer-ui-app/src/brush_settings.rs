@@ -6,7 +6,7 @@ use layer_ui::{
     ContextMenu, ContextMenuItem, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormTarget, FormToggle, FormValue,
+    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, FormPart, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
     TileSize,
 };
 use layer_ui_kit::components::header::overlays::{FloatingPad, FloatingPanel, PageButton, mount_floating_panel};
@@ -26,7 +26,7 @@ const SCROLL: ScrollAreaKey = ScrollAreaKey(901);
 pub enum BrushItem {
     Grip, Name, Undo, Redo, Menu, Close, Type, Search, Sections, More,
     Setting(&'static str), Choice(&'static str), TipShape, TipImages, TipImport, Textures, TextureImport,
-    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str),
+    PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str),
 }
 
 #[derive(Default)]
@@ -188,6 +188,12 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
                 blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::TextureImport), label: "", description: "", control: FormControl::Action(&import.label), enabled: true }));
             }
         }
+        blocks.extend(group.colors.iter().map(|color| FormBlock::Setting(FormSetting {
+            row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: "", enabled: true,
+                control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
+            reset: color.changed.then_some(&*color.default_tooltip),
+            toggles: Vec::new(),
+        })));
         let (toggles, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| matches!(choice.option, ToolOption::Checklist { .. }));
         blocks.extend(choices.into_iter().filter_map(choice_row));
         blocks.extend(tail.iter().flat_map(|row| setting_rows(host, row)));
@@ -317,6 +323,8 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
                     UiAction::ToolbarEdit { context: context(snap), action: Box::new(item.action.clone()) })))),
             }
         }
+        (B::Color(id), T::Reset) => action(BrushSettingsAction::ResetSetting { id: id.into() }),
+        (B::Color(id), _) => ui(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::OpenBrush { id: id.into() } }),
         (B::TipShape, T::Reset) => action(BrushSettingsAction::ResetSetting { id: "tip".into() }),
         (B::TipShape, T::Option(index)) => ui(view.tip_well.as_ref()?.shape_options.get(index)?.action.clone()),
         (B::TipImages, T::Option(index)) => ui(view.tip_well.as_ref()?.tiles.get(index)?.action.clone()),
@@ -352,6 +360,8 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Setting(id), T::Toggle(_)) => &view.row(id)?.panel_tooltip,
         (B::Setting(id), _) => &view.row(id)?.setting.details.description,
         (B::Choice(id), T::Reset) => &view.choice(id)?.default_tooltip,
+        (B::Color(id), T::Reset) => &view.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)?.default_tooltip,
+        (B::Color(id), _) => &view.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)?.description,
         (B::Choice(id), _) => &view.choice(id)?.description,
         (B::TipShape, T::Option(index)) => &view.tip_well.as_ref()?.shape_options.get(index)?.tooltip,
         (B::TipShape, _) => &view.tip_well.as_ref()?.shape_description,
