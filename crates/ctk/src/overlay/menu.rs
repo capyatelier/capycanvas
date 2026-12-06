@@ -128,7 +128,8 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
     if item.indicator_gutter {
         match item.selected {
             Some(crate::ChoiceIndicator::Check(true)) => { ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish(); }
-            Some(crate::ChoiceIndicator::Radio(active)) => {
+            Some(crate::ChoiceIndicator::Radio(true)) if style.radio_as_check => { ctx.declare(first_r).icon(style.check_icon, check_tint, None).finish(); }
+            Some(crate::ChoiceIndicator::Radio(active)) if !style.radio_as_check => {
                 let ring = style.radio_ring_diameter;
                 let center = [first_r.max_x() - ring * 0.5, first_r.y + first_r.height * 0.5];
                 let centered = |d: f32| Rect::new(center[0] - d * 0.5, center[1] - d * 0.5, d, d);

@@ -425,7 +425,7 @@ pub struct MenuStyle {
     pub label_list: bool, pub item_pad_x: f32, pub shortcut_gap: f32,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
-    pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32, pub radio_diameter: f32, pub radio_ring_diameter: f32, pub radio_ring: Border,
+    pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32, pub radio_diameter: f32, pub radio_ring_diameter: f32, pub radio_ring: Border, pub radio_as_check: bool,
     pub check_icon: &'static str, pub back_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
     pub motion: PopupMotion,
 }

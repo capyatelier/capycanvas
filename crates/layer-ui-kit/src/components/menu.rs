@@ -65,3 +65,24 @@ impl<A> ZoomPopover<A> {
         self.menu.paint(ctx, theme, CapyMenu::Context, &self.style, row_state);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk::{MenuCatalog, MenuPopup, PopupModel, SurfaceTone};
+    use ctk_scene::DrawCmd;
+
+    #[test]
+    fn menu_choices_show_the_gtk_check_mark_and_choice_lists_keep_their_radio_ring() {
+        let theme = CapyTheme::default();
+        let mut choice = PopupItemSpec::command("Normal", Some(()));
+        choice.selected = Some(ChoiceIndicator::Radio(true));
+        for (class, checked) in [(CapyMenu::Context, true), (CapyMenu::Button, true), (CapyMenu::ChoiceList, false)] {
+            let style = theme.menu_style(class, SurfaceTone::Opaque, Interaction::default());
+            let model = PopupModel::from_sections(1, (), "Blend Mode".into(), vec![vec![choice.clone()]], Rect::new(0., 0., 40., 24.), &style, 0);
+            let scene = MenuPopup { class, popup: &model, hovered_item: None, scale: 1. }.scene(&theme);
+            let check = scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == style.check_icon));
+            assert_eq!(check, checked, "{class:?}");
+        }
+    }
+}
