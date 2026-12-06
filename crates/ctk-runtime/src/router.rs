@@ -2266,6 +2266,22 @@ mod tests {
     }
 
     #[test]
+    fn a_closing_popup_without_input_regions_lets_the_next_press_through() {
+        let mut f = RouterFixture::new();
+        let closing = crate::state::PopupOpenSpec {
+            slot: PopupSlot::Menu, generation: 9, grab: true, input_region: Some(Default::default()),
+            placed_origin: Some([10., 10.]), logical_size: [50, 50], opened_input_ns: 0, anchor_rect: Rect::ZERO,
+        };
+        f.router.set_popup_generation(closing.slot, closing.input_generation());
+        f.send(RouterInput::PointerEnter { surface: None, position_logical: [100.0, 200.0] });
+        assert!(f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: KeyModifiers::default(),
+            press_grant: None, time: InputTimestamp::same(5),
+        }).is_empty());
+        assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Down, .. }));
+    }
+
+    #[test]
     fn popup_routes_pen_and_mouse_with_generation_and_outside_press_owns_sequence() {
         let mut f = RouterFixture::new();
         let mods = KeyModifiers::default();

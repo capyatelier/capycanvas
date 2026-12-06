@@ -168,12 +168,18 @@ impl MotionTokens {
     };
 
     pub const fn popup(self) -> PopupMotion {
-        PopupMotion { open: self.standard, close: self.fast, switch: self.fast, curve: self.ease_out, scale: self.enter_scale }
+        PopupMotion {
+            open: self.standard, close: self.fast, switch: self.fast, hint: self.fast,
+            curve: self.ease_out, scale: self.enter_scale, offset: self.enter_offset,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PopupMotion { pub open: Duration, pub close: Duration, pub switch: Duration, pub curve: Curve, pub scale: f32 }
+pub struct PopupMotion {
+    pub open: Duration, pub close: Duration, pub switch: Duration, pub hint: Duration,
+    pub curve: Curve, pub scale: f32, pub offset: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
@@ -389,6 +395,7 @@ pub trait MenuCatalog {
 pub struct TooltipStyle {
     pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
     pub text_color: Color, pub text: TypeStyle, pub pad_x: f32, pub pad_y: f32, pub max_width: f32,
+    pub motion: PopupMotion,
 }
 
 pub trait TooltipCatalog {

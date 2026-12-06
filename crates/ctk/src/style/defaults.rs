@@ -405,6 +405,7 @@ impl TooltipCatalog for DefaultTheme {
             pad_x: 10.0,
             pad_y: 6.0,
             max_width: 280.0,
+            motion: t.motion.popup(),
         }
     }
 }

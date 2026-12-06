@@ -7681,6 +7681,9 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert!(h.host.key_event(&escape, 11).popup_changed);
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.host.key_event(&escape, 12).popup_changed);
+    assert!(h.host.active_menu_popup().is_none());
+    assert!(h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap().hit_regions.0.is_empty());
+    for now_ns in [1_000_000_000, 2_000_000_000] { let _ = h.host.build_scene(h.viewport, 1.0, Some(false), now_ns); }
     assert!(h.host.menu_placement().is_none());
 }
 

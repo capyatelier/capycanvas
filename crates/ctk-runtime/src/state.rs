@@ -50,8 +50,7 @@ pub struct PopupOpenSpec {
 
 impl PopupOpenSpec {
     pub fn input_generation(&self) -> Option<u64> {
-        (self.grab || self.input_region.as_ref().is_none_or(|region| !region.0.is_empty()))
-            .then_some(self.generation)
+        self.input_region.as_ref().is_none_or(|region| !region.0.is_empty()).then_some(self.generation)
     }
 }
 

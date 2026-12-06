@@ -1231,6 +1231,9 @@ impl WorkspaceHost {
         built
     }
     pub fn dismiss_native_menu(&mut self, surface_id: u64) -> UiEventOutcome {
+        if self.state.popups.surface_dismissed(surface_id) {
+            return UiEventOutcome { popup_changed: true, ..Default::default() };
+        }
         if self.state.popups.menu_surface_id() != surface_id { return UiEventOutcome::default(); }
         if let Some(generation) = self.state.popups.mounted_surface_generation() {
             return self.dismiss_transient(Some(generation));
