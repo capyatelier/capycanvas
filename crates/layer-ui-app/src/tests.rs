@@ -12808,3 +12808,38 @@ fn a_toolbar_tile_that_tears_without_hold_pulls_its_bubble_once_the_contact_leav
     }
     panic!("no preset shows a toolbar tile that tears without a hold");
 }
+
+#[test]
+fn a_tile_drawer_leaves_with_no_exit_motion_when_its_toolbar_starts_a_drag() {
+    let vp = [1440., 900.];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let mut snap = apply_host_measurements(&mut session, vp, 1., 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene(vp, 1., Some(true), 0);
+    let mut now = 0;
+    let mut contact = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, snap: &mut Arc<UiSnapshot>, phase, at: [f32; 2], settle: u64| {
+        now += 20_000_000;
+        for action in host.pointer_event(phase, PointerButton::Primary, at, vp, now).into_ui_actions() { session.dispatch(action).unwrap(); }
+        *snap = Arc::new(snap.publish_session(session, UiChange { regions: !0, ..Default::default() }, now));
+        host.update_snapshot(snap.clone(), now);
+        now += settle;
+        host.build_scene(vp, 1., Some(true), now);
+    };
+    let tiles: Vec<_> = host.latest_layout().hits.iter().filter_map(|(r, h)| match host.latest_layout().parts.panel(*h)? {
+        (Panel::Toolbar, PanelPart::ToolbarTile { control, .. }) if control.slider().is_none() => Some([r.x + r.width * 0.5, r.y + r.height * 0.5]), _ => None }).collect();
+    for tile in tiles {
+        contact(&mut host, &mut session, &mut snap, ContactPhase::Down, tile, 0);
+        contact(&mut host, &mut session, &mut snap, ContactPhase::Up, tile, 600_000_000);
+        if session.state().customization.drawer.is_some() { break; }
+    }
+    assert!(session.state().customization.drawer.as_ref().is_some_and(|d| matches!(d.anchor, layer_ui::DrawerAnchor::Tile { panel: Panel::Toolbar, .. })));
+    assert!(host.target_rect(TargetQuery::Drawer).is_some() && !host.has_animating_drawers());
+    let grip = host.target_arr(TargetQuery::GroupGrip(Panel::Toolbar)).expect("toolbar grip");
+    let start = [grip[0] + grip[2] * 0.5, grip[1] + grip[3] * 0.5];
+    contact(&mut host, &mut session, &mut snap, ContactPhase::Down, start, 0);
+    contact(&mut host, &mut session, &mut snap, ContactPhase::Move, [start[0] + 30., start[1] + 20.], 0);
+    assert!(snap.workspace_update.drag.is_some(), "the toolbar drag has started");
+    assert!(host.latest_layout().drawers.is_empty() && !host.has_animating_drawers(), "the drawer leaves on the first drag frame without exit motion");
+    assert!(host.target_rect(TargetQuery::Drawer).is_none(), "no drawer surface or bridge is left behind");
+}

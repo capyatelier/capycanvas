@@ -55,6 +55,7 @@ impl DrawerTransition {
 pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, now_ns: u64) {
     let previous = state.snapshot.clone().filter(|s| s.layout.workspace_id == next.layout.workspace_id);
     let reduced = state.motion.reduced_motion();
+    let torn_away = next.workspace_update.drag.is_some();
     let viewport = state.last_viewport;
     let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
         resolve_drawer_placement(drawer, &snap.layout_input, viewport, &CAPY_METRICS);
@@ -62,7 +63,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
         for drawer in all_drawers(snap) {
             let id = DrawerId::from_anchor(drawer.anchor);
             if find_drawer(next, id).is_some() { continue; }
-            if !reduced && let Some(target) = place(snap, drawer) {
+            if !reduced && !torn_away && let Some(target) = place(snap, drawer) {
                 let from = state.drawer_transitions.get(&id).map_or(target.bounds, |t| t.sample(&target, now_ns, reduced));
                 state.drawer_transitions.insert(id, DrawerTransition { from, start_ns: now_ns, retiring: Some(snap.clone()) });
                 state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));

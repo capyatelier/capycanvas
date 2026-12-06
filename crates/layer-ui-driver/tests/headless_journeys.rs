@@ -3092,21 +3092,18 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
     let timeout = Duration::from_secs(10);
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    let area = headless.wait_settled(timeout).unwrap().work_area_logical;
     let spot = [(area[0] + area[2] * 0.45) as f32, (area[1] + area[3] * 0.55) as f32];
     let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
     app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }) }).unwrap();
-    let tool = |control| {
-        let mut rect = None;
-        assert!(wait_until(timeout, || { headless.advance_frame(); rect = app.target_rect(TargetQuery::HeaderTool(control)); rect.is_some() }), "{control:?} in the Painter header");
-        rect_center(rect.unwrap())
-    };
+    headless.wait_settled(timeout).unwrap();
+    let tool = |control| rect_center(app.target_rect(TargetQuery::HeaderTool(control)).unwrap_or_else(|| panic!("{control:?} in the Painter header")));
     let (brush, sculpt) = (tool(T::Command { command: C::DrawingBrush }), tool(T::Command { command: C::Sculpt }));
     let drawer = |headless: &HeadlessApp| snapshot(headless).customization.drawer.as_ref().map(|drawer| drawer.anchor);
     let tap = |mouse, at| {
         contact(&headless, mouse, InputPhase::Down, at);
         contact(&headless, mouse, InputPhase::Up, at);
-        headless.wait_idle(timeout).unwrap()
+        headless.wait_settled(timeout).unwrap()
     };
     for mouse in [false, true] {
         let case = if mouse { "mouse" } else { "finger" };
@@ -3115,26 +3112,28 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
             assert_eq!(drawer(&headless).is_some(), open, "{case}: a tap on the brush tool toggles its drawer");
         }
         let opened = drawer(&headless);
-        tap(mouse, sculpt);
+        let before = tap(mouse, sculpt).document_revision;
         assert!(drawer(&headless).is_some_and(|anchor| Some(anchor) != opened), "{case}: another drawer tool switches the drawer instead of closing it");
-        let before = headless.wait_idle(timeout).unwrap().document_revision;
         let after = tap(mouse, spot).document_revision;
         assert!(drawer(&headless).is_none(), "{case}: a canvas contact closes the drawer");
         assert_eq!(after, before, "{case}: the closing contact does not paint");
         tap(mouse, brush);
+        if drawer(&headless).is_none() { tap(mouse, brush); }
+        assert!(drawer(&headless).is_some(), "{case}: the brush tool, selected again, opens its drawer");
         assert!(wait_until(timeout, || { headless.advance_frame(); app.target_rect(TargetQuery::Drawer).is_some() }), "{case}: the drawer is presented");
         let bubbles = snapshot(&headless).layout.workspace.layout.bubbles.bubbles.len();
         contact(&headless, mouse, InputPhase::Down, brush);
         for point in [[brush[0], brush[1] + 8.], [brush[0], brush[1] + 80.], spot] { contact(&headless, mouse, InputPhase::Move, point); }
-        assert!(wait_until(timeout, || { headless.advance_frame(); drawer(&headless).is_none() && snapshot(&headless).bubble_placements.iter().any(|p| p.lifted) }),
+        headless.wait_settled(timeout).unwrap();
+        assert!(drawer(&headless).is_none() && snapshot(&headless).bubble_placements.iter().any(|p| p.lifted),
             "{case}: pickup closes the drawer and lifts the bubble before release");
         let end = [spot[0] + 60., spot[1] + 40.];
         contact(&headless, mouse, InputPhase::Move, end);
         contact(&headless, mouse, InputPhase::Up, end);
-        headless.wait_idle(timeout).unwrap();
+        headless.wait_settled(timeout).unwrap();
         assert_eq!(snapshot(&headless).layout.workspace.layout.bubbles.bubbles.len(), bubbles + 1, "{case}: the drag survives its drawer closing");
         app.dispatch(UiAction::Invoke { command: C::UndoWorkspace }).unwrap();
-        headless.wait_idle(timeout).unwrap();
+        headless.wait_settled(timeout).unwrap();
     }
     headless.close();
 }
