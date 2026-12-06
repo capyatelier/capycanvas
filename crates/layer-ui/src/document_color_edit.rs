@@ -8,6 +8,13 @@ use layer_core::{ColorTransition, PreparedColorTransition, Document, Edit, Recor
 #[serde(rename_all = "snake_case")]
 pub enum ProofMode { #[default] Off, Sdr, Print }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrView {
+    pub rendition: Option<layer_core::color::hdr::SdrRendition>,
+    pub preview_sdr: bool,
+    pub availability_changed: bool,
+}
+
 impl ProofMode {
     pub const fn available(hdr: bool) -> &'static [Self] {
         if hdr { &[Self::Off, Self::Sdr, Self::Print] } else { &[Self::Off, Self::Print] }
@@ -123,6 +130,11 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn effective_sdr_rendition(&self) -> layer_core::color::hdr::SdrRendition {
         self.engine.document().output().sdr
+    }
+    pub fn sync_hdr_view(&mut self, display_headroom: f32) -> HdrView {
+        let availability_changed = self.set_hdr_display_available(display_headroom > 1.);
+        let rendition = self.engine.document().composition().color.depth.is_float().then(|| self.effective_sdr_rendition());
+        HdrView { rendition, preview_sdr: self.state.preview_sdr, availability_changed }
     }
     pub fn set_hdr_display_available(&mut self, available: bool) -> bool {
         if self.state.hdr_display_available == available { return false; }

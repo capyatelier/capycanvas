@@ -214,7 +214,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 embedded: WebEmbedded,
                 compositor: Box::new(WebCompositor { frame_gate }),
                 shell: Arc::new(WebShellHandle),
-                services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+                services: Arc::<ctk_runtime::services::UnsupportedServices>::default(),
                 initial_scale: scale,
                 form_factor: FormFactor::Desktop,
             },

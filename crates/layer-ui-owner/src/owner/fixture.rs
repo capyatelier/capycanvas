@@ -1,4 +1,5 @@
 use super::*;
+use ctk_runtime::services::{PlatformServices, SystemSettings};
 use layer_ui::UiLanguage;
 use ctk_headless::SyntheticClock;
 use layer_canvas_host::platform::CanvasPlatform;
@@ -82,6 +83,7 @@ pub(super) struct OwnerFixture {
     owner: OwnerSender,
     dispatched: u64,
     storage: Arc<StorageGate>,
+    platform: Arc<dyn PlatformServices>,
     pub(super) worker: DetachedWorker,
     pub(super) clock: Arc<SyntheticClock>,
     pub(super) ui: mpsc::Receiver<UiMsg>,
@@ -94,22 +96,24 @@ impl OwnerFixture {
     }
 
     pub(super) fn with_storage(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>) -> Self {
-        Self::launch(initial_logical, storage, Vec::new())
+        Self::launch(initial_logical, storage, SystemSettings::default())
     }
 
-    pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, languages: Vec<String>) -> Self {
-        Self::start(initial_logical, storage, Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages)), None)
-    }
-
-    pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
-        Self::start([1200, 800], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(Vec::new())), Some(platform))
-    }
-
-    pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn ctk_runtime::services::PlatformServices>) -> Self {
+    pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, system: SystemSettings) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(system);
         Self::start(initial_logical, storage, platform, None)
     }
 
-    fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn ctk_runtime::services::PlatformServices>,
+    pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
+        Self::start([1200, 800], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform))
+    }
+
+    pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
+        Self::start(initial_logical, storage, platform, None)
+    }
+
+    fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn PlatformServices>,
         platform: Option<layer_ui::Platform>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
@@ -139,7 +143,7 @@ impl OwnerFixture {
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
             services: Arc::new(services),
-            platform,
+            platform: platform.clone(),
             shell: Arc::new(DetachedShell),
             initial_logical,
             initial_scale: 1.0,
@@ -159,7 +163,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, ui, _comp: comp }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, worker, clock, ui, _comp: comp }
     }
 
     pub(super) fn deliver(&mut self) {
@@ -225,6 +229,14 @@ impl OwnerFixture {
 
     pub(super) fn closing(&self) -> bool {
         self.body.app().rt.close_state != WindowCloseState::Open
+    }
+
+    pub(super) fn publish_system_settings(&self, settings: SystemSettings) {
+        self.platform.system_settings().publish(settings);
+    }
+
+    pub(super) fn state(&self) -> &layer_ui::UiState {
+        self.body.app().rt.session.state()
     }
 
     pub(super) fn language(&self) -> UiLanguage {

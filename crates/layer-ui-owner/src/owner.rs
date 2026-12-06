@@ -449,6 +449,24 @@ struct OwnerExit {
     gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
 
+fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> [UiAction; 3] {
+    [
+        UiAction::SystemThemeChanged {
+            theme: if settings.dark == Some(true) { layer_ui::Theme::Dark } else { layer_ui::Theme::Light },
+            accent: settings.accent.map(layer_ui::HexColor),
+        },
+        UiAction::SystemContrastChanged { high_contrast: settings.high_contrast },
+        UiAction::SystemMotionChanged { reduced: settings.reduced_motion },
+    ]
+}
+
+fn follow_system_settings(platform: &Arc<dyn ctk_runtime::services::PlatformServices>, owner: OwnerSender) {
+    let source = Arc::downgrade(platform);
+    platform.system_settings().subscribe(Arc::new(move || {
+        if let Some(platform) = source.upgrade() { owner.send(OwnerMsg::SystemSettings(platform.system_settings().current())); }
+    }));
+}
+
 fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime::services::PlatformServices) -> (Option<String>, Arc<Localizer>) {
     let saved = services.settings_store().ok().flatten().and_then(|store| store.read());
     let languages = platform.system_settings().current().languages.clone();
@@ -1472,6 +1490,9 @@ impl OwnerRuntime {
             return;
         }
         let headroom = self.session.renderer_mut().display_headroom;
+        let view = self.session.sync_hdr_view(headroom);
+        if view.availability_changed { change.regions |= layer_ui::regions::COMMANDS | layer_ui::regions::BRUSH; }
+        if let Err(error) = self.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {error}"); }
         let headroom_changed = (self.snapshot.display_headroom - headroom).abs() > 1e-4;
         if change.regions == 0 && !force_notify_ui && !headroom_changed {
             return;
@@ -2878,6 +2899,10 @@ impl OwnerRuntime {
                 settings: Box::new(restored),
             });
         }
+        follow_system_settings(&init.platform, owner_tx.clone());
+        for action in system_settings_actions(&init.platform.system_settings().current()) {
+            let _ = session.dispatch(action);
+        }
         session.renderer_mut().finish_startup_catalog()?;
         let workspaces = init
             .services
@@ -3332,6 +3357,10 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::WindowControlOrder(order) => self.rt.pending_window_control_order = Some(order),
+            OwnerMsg::SystemSettings(settings) => {
+                let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
+                for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
+            }
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::LayerThumbnailReady { request, pixels } => self.rt.thumbnails.finish(
                 &self.rt.comp_tx, request, pixels, self.rt.session.engine().has_active_stroke(),
@@ -3747,6 +3776,10 @@ impl ModelApp for OwnerLoopState {
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         let _ = self.rt.session.renderer_mut().ready();
+        if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4 {
+            let change = UiChange { revision: self.rt.session.state().revision, ..Default::default() };
+            self.rt.publish_snapshot(change, SnapshotSource::Action);
+        }
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.sync_chrome_status();
@@ -5393,10 +5426,55 @@ mod tests {
                 std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
                 std::fs::write(roots.settings(), saved).unwrap();
             }
-            let owner = super::fixture::OwnerFixture::launch([1200, 800], Some(roots), languages.iter().map(|tag| (*tag).to_owned()).collect());
+            let system = ctk_runtime::services::SystemSettings { languages: languages.iter().map(|tag| (*tag).to_owned()).collect(), ..Default::default() };
+            let owner = super::fixture::OwnerFixture::launch([1200, 800], Some(roots), system);
             assert_eq!(owner.language(), expected, "{languages:?}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    type OsAppearance = (layer_ui::Theme, layer_ui::HexColor, bool, bool);
+
+    fn os_settings_at_launch_and_on_change(launch: ctk_runtime::services::SystemSettings, change: ctk_runtime::services::SystemSettings) -> [OsAppearance; 2] {
+        let observe = |state: &layer_ui::UiState| (state.theme, state.palette.accent, state.high_contrast, state.reduced_motion);
+        let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, launch);
+        let launched = observe(owner.state());
+        owner.publish_system_settings(change);
+        owner.deliver();
+        [launched, observe(owner.state())]
+    }
+
+    #[test]
+    fn d8_os_dark_preference_reaches_the_session_at_launch_and_on_change() {
+        use layer_ui::{DEFAULT_ACCENT, HexColor, Theme};
+        let red = [224, 27, 36];
+        let dark = ctk_runtime::services::SystemSettings { dark: Some(true), accent: Some(red), ..Default::default() };
+        assert_eq!(os_settings_at_launch_and_on_change(dark, Default::default()),
+            [(Theme::Dark, HexColor(red), false, false), (Theme::Light, DEFAULT_ACCENT, false, false)]);
+    }
+
+    #[test]
+    fn d5_os_high_contrast_reaches_the_session_at_launch_and_on_change() {
+        let high = ctk_runtime::services::SystemSettings { high_contrast: true, ..Default::default() };
+        assert_eq!(os_settings_at_launch_and_on_change(high, Default::default()).map(|appearance| appearance.2), [true, false]);
+    }
+
+    #[test]
+    fn d3_display_headroom_enables_hdr_commands_and_reaches_the_canvas_view() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        assert!(!owner.state().hdr_display_available);
+        owner.worker.report_display_headroom(4.);
+        owner.turn();
+        owner.turn();
+        assert!(owner.state().hdr_display_available, "an HDR display enables the HDR viewing commands");
+        assert_eq!(owner.worker.take_hdr_views().last(), Some(&(None, false)), "the canvas view follows the shared SDR rendition and preview");
+    }
+
+    #[test]
+    fn d7_os_reduced_motion_reaches_the_session_at_launch_and_on_change() {
+        let reduced = ctk_runtime::services::SystemSettings { reduced_motion: true, ..Default::default() };
+        assert_eq!(os_settings_at_launch_and_on_change(reduced, Default::default()).map(|appearance| appearance.3), [true, false]);
     }
 
     #[test]

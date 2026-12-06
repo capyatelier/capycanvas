@@ -2489,13 +2489,11 @@ impl Workspace {
                 if change.presentation_wake { self.surface.queue_draw(); }
                 if change.regions & regions::SETTINGS != 0 { self.request_language(); }
                 if let Some(g) = self.gpu.borrow_mut().as_mut() {
-                    let hdr = g.session.engine().document().composition().color.depth.is_float();
-                    let rendition = hdr.then(|| g.session.effective_sdr_rendition());
-                    let preview = g.session.state().preview_sdr;
                     let headroom = g.session.renderer_mut().display_headroom;
-                    if g.session.set_hdr_display_available(headroom > 1.) { change.regions |= regions::COMMANDS | regions::BRUSH; }
+                    let view = g.session.sync_hdr_view(headroom);
+                    if view.availability_changed { change.regions |= regions::COMMANDS | regions::BRUSH; }
                     self.screen.sync(self, g);
-                    if let Err(e) = g.session.renderer_mut().set_hdr_view(rendition, preview) { eprintln!("HDR viewing: {e}"); }
+                    if let Err(e) = g.session.renderer_mut().set_hdr_view(view.rendition, view.preview_sdr) { eprintln!("HDR viewing: {e}"); }
 
                 }
                 if self.color_panel.headroom() != self.picker_headroom() { change.regions |= regions::BRUSH; }

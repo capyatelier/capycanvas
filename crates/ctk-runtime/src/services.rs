@@ -308,7 +308,10 @@ impl Default for SystemSettings {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type SettingsSubscriber = Arc<dyn Fn() + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type SettingsSubscriber = Arc<dyn Fn()>;
 
 pub struct SystemSettingsSource {
     current: ArcSwap<SystemSettings>,

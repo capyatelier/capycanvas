@@ -80,6 +80,7 @@ pub enum OwnerMsg {
     SystemStatusVisible(bool),
     SystemStatusSampled(crate::system_status::StatusSample),
     WindowControlOrder(ctk::WindowControlOrder),
+    SystemSettings(Arc<ctk_runtime::services::SystemSettings>),
     Contact {
         batch: content_input::ContentBatch,
         info: Arc<PenDeviceInfo>,

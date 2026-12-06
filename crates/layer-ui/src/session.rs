@@ -67,7 +67,7 @@ pub(super) mod layer_gestures;
 pub(crate) mod source_edit;
 #[path = "document_color_edit.rs"]
 mod document_color_edit;
-pub use document_color_edit::ProofMode;
+pub use document_color_edit::{HdrView, ProofMode};
 #[path = "screen_status.rs"]
 mod screen_status;
 pub use screen_status::{ScreenDetails, ScreenState};

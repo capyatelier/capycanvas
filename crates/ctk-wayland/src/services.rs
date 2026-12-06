@@ -1,4 +1,4 @@
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, DropInput, FileChoice, FileChooserRequest, Pending,
@@ -28,13 +28,14 @@ pub(crate) struct WaylandServices {
     data: calloop::channel::Sender<DataRequest>,
     selection: Mutex<DataKinds>,
     primary: Mutex<DataKinds>,
-    settings: SystemSettingsSource,
+    settings: Arc<SystemSettingsSource>,
 }
 
 impl WaylandServices {
     pub(crate) fn new(data: calloop::channel::Sender<DataRequest>) -> Self {
         let languages = posix_languages(|name| std::env::var(name).ok());
-        let settings = SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() });
+        let settings = Arc::new(SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() }));
+        crate::portal_settings::follow(Arc::downgrade(&settings));
         Self { portal_parent: OnceLock::new(), data, selection: Mutex::default(), primary: Mutex::default(), settings }
     }
 
