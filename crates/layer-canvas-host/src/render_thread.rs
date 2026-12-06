@@ -3415,6 +3415,7 @@ impl Worker {
             return Err(failure);
         }
         let mut draw_start = web_time::Instant::now();
+        let requested_present = self.pending_present;
         if frame.present {
             self.set_chrome(&frame.chrome)?;
             self.apply_pending_chrome()?;
@@ -3451,7 +3452,7 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))]
         timing.mark(0);
         if !frame.present {return Ok(true);}
-        self.pending_present = presentation_needed(self.last_view, self.chrome.changed() || self.geometry_changed,
+        self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
             self.present(

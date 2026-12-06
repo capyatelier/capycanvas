@@ -2088,6 +2088,21 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
 }
 
 #[test]
+fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    harness.present_ms.store(300, Ordering::Release);
+    harness.worker.send(Command::Present(None)).unwrap();
+    let owner = harness.document.scene().owner();
+    harness.worker.request_launch_frame(Some(7), owner).unwrap();
+    harness.submit_doc(&[], false);
+    let held = harness.presented_rx.recv_timeout(Duration::from_secs(5));
+    harness.present_ms.store(0, Ordering::Release);
+    let launch = harness.presented_rx.recv_timeout(Duration::from_secs(3));
+    harness.stop();
+    assert!(held.is_ok() && launch.is_ok(), "a still frame queued behind the launch request must not drop the launch frame's present");
+}
+
+#[test]
 fn diagnostics_publish_timings_while_a_held_present_keeps_the_next_frame_queued() {
     let mut harness = QuietWorker::start([256, 256], false);
     harness.worker.set_telemetry_enabled(true);
