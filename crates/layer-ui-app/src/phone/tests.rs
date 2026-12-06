@@ -227,3 +227,36 @@ fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_st
     let actions = phone.tap(center(layout.settings));
     assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
 }
+
+#[test]
+fn crossing_the_phone_line_closes_menus_whose_openers_move() {
+    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let layout = phone.layout();
+    touch(&mut phone, ContactPhase::Down, center(layout.tools[1]), 1_000_000);
+    let due = phone.host.next_timer_ns().unwrap();
+    phone.now = due;
+    phone.host.tick_timers(due);
+    touch(&mut phone, ContactPhase::Up, center(layout.tools[1]), 1_000_000);
+    assert!(phone.host.active_menu_popup().is_some(), "the held tile's menu is open");
+    let desktop = [1200., 900.];
+    phone.session.set_viewport(desktop, desktop.map(|v| v as u32)).unwrap();
+    phone.viewport = desktop;
+    phone.publish();
+    phone.settle();
+    assert!(phone.host.active_menu_popup().is_none(), "leaving the phone frame closes the phone tile's menu");
+
+    let edit = phone.host.target_rect(crate::TargetQuery::MainMenu).expect("the title bar is back");
+    let point = [edit.x + edit.width * 0.5, edit.y + edit.height * 0.5];
+    phone.now += 1_000_000;
+    phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, point, desktop, phone.now);
+    phone.now += 1_000_000;
+    phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, point, desktop, phone.now);
+    assert!(phone.host.active_menu_popup().is_some(), "the main menu is open");
+    let short = [1200., 300.];
+    phone.session.set_viewport(short, short.map(|v| v as u32)).unwrap();
+    phone.viewport = short;
+    phone.publish();
+    phone.settle();
+    assert!(phone.session.phone_layout().is_some());
+    assert!(phone.host.active_menu_popup().is_none(), "entering the phone frame closes the title bar's menu");
+}

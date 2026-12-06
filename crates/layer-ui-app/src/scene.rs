@@ -474,6 +474,7 @@ pub(crate) fn build_scene_inner(
     let edge_move = snapshot.as_deref().and_then(|s| state.workspace.advance_edge(now_ns, viewport, &s.layout_input, &state.layout.tabs));
     let opt_layout = state.workspace.optimistic_layout().cloned();
     let (mut header_geom, mut resolved_owned, mut optimistic_sdr) = (None, None, None);
+    let was_phone = state.layout.resolved.as_ref().map(|r| r.phone.is_some());
 
     let mut bridges = Default::default();
     let scene_keys = if let (Some(_), Some(snap)) = (repaint, snapshot.as_ref()) {
@@ -647,8 +648,9 @@ pub(crate) fn build_scene_inner(
         state, &[], components.focused_node(), now_ns,
     ));
     state.apply_update(components, pruned_upd, &mut unmount_out);
+    let crossed_phone_line = was_phone.zip(state.layout.resolved.as_ref().map(|r| r.phone.is_some())).is_some_and(|(was, is)| was != is);
     if let Some(snap) = snapshot.as_deref()
-        && !is_active_menu_valid(state, components.mounts(), snap, true)
+        && (crossed_phone_line || !is_active_menu_valid(state, components.mounts(), snap, true))
     {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
