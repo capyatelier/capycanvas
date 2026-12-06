@@ -88,6 +88,11 @@ async fn write(payload: DataPayload) -> Result<(), ServiceError> {
     promised(&clipboard()?, "write", &[&js_sys::Array::of1(&item).into()]).await.map(drop).map_err(failed)
 }
 
+fn open_link(uri: &str) -> Result<(), ServiceError> {
+    let window = web_sys::window().ok_or(ServiceError::Unsupported)?;
+    window.open_with_url_and_target_and_features(uri, "_blank", "noopener,noreferrer").map(drop).map_err(failed)
+}
+
 impl PlatformServices for WebServices {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
         crate::files::choose(request, done);
@@ -124,6 +129,8 @@ impl PlatformServices for WebServices {
             });
         });
     }
+
+    fn open_uri(&self, uri: &str, done: Completion<()>) { done(open_link(uri)); }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
 }
