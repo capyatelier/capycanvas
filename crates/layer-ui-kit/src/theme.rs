@@ -185,6 +185,8 @@ pub struct CapyPalette {
     pub default_swatch_fallback: Color,
 }
 
+const SWIPE_DESTRUCTIVE_FILL: Color = Color::rgba(192.0 / 255.0, 28.0 / 255.0, 40.0 / 255.0, 1.0);
+
 impl CapyPalette {
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {
         let accent = color_from_hex(palette.accent, 1.0);
@@ -252,7 +254,7 @@ impl CapyPalette {
             layer_mask_backdrop: view,
             paper_tile_fill: card,
             proof_secondary_arc: relationship,
-            swipe_destructive_fill: error,
+            swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
             marker_inner_ring: Color::WHITE,
             default_swatch_fallback: secondary_text,
@@ -313,7 +315,7 @@ impl CapyPalette {
             layer_mask_backdrop: c.surface_strip,
             paper_tile_fill: c.surface,
             proof_secondary_arc: c.destructive,
-            swipe_destructive_fill: c.error,
+            swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
             marker_outer_ring: c.shadow.with_alpha(0.5),
             marker_inner_ring: c.accent_fg,
             default_swatch_fallback: c.secondary_text,
@@ -537,8 +539,6 @@ pub enum CapyButton {
     ToggleChip,
     AccentToggle,
     ListRow,
-    SwipeAction,
-    SwipeDestructive,
     CompactAction,
     PanelAction,
 }
@@ -896,17 +896,6 @@ impl ButtonCatalog for CapyTheme {
                 s.text = t.header;
                 s.icon_size = m.icon.lg;
             }
-            CapyButton::SwipeAction | CapyButton::SwipeDestructive => {
-                if class == CapyButton::SwipeDestructive {
-                    s.fill = c.swipe_destructive_fill;
-                    set_fg(&mut s, c.accent_fg);
-                } else {
-                    s.fill = c.control_fill;
-                }
-                s.text = t.caption;
-                s.icon_size = m.icon.sm;
-                s.pad_x = m.spacing.xs;
-            }
             CapyButton::PanelAction => {
                 s.fill = if sel { c.selection } else { c.control_fill };
             }
@@ -923,7 +912,7 @@ impl ButtonCatalog for CapyTheme {
             s.text_color = c.secondary_text.with_alpha(0.4);
             s.icon_color = c.secondary_text.with_alpha(0.4);
             s.fill = s.fill.with_alpha(s.fill.0[3] * 0.5);
-        } else if matches!(class, CapyButton::Accent | CapyButton::SwipeDestructive) {
+        } else if class == CapyButton::Accent {
             if pre {
                 s.fill = alpha_over(s.fill, c.accent_fg, 0.16);
             } else if hov {

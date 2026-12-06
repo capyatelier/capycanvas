@@ -5,8 +5,8 @@ use ctk::a11y::{labeled_node};
 use ctk::{
     DoubleClickTracker, GestureAxis,
     ImeCursorState, ImeEvent, TextField, TextFieldEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
-    ScrollView, SliderGroup, Update, VirtualList, allows_drag_scroll,
-    hash_key, in_scroll_hit_range,
+    ScrollView, SliderGroup, SwipeReveal, Update, VirtualList, allows_drag_scroll,
+    hash_key, in_scroll_hit_range, swipe_progress,
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
@@ -17,10 +17,10 @@ use layer_ui::{
 use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_panel_menu};
 use layer_ui_kit::components::layer_row::{
     LayerFooterSlots, LayerHeaderSlots, LayerRowSemantics, LayerRowControl, LayerRowInteraction, LayerRowView,
-    layer_swipe_action_rect, layer_swipe_tray_rect, layer_swipe_visual,
-    paint_add_paper_row, paint_layer_connections_mode, paint_layer_drag_ghost, paint_layer_drop_hint,
-    paint_layer_footer_button, paint_layer_swipe_action,
+    layer_swipe_tone, paint_add_paper_row, paint_layer_connections_mode, paint_layer_drag_ghost, paint_layer_drop_hint,
+    paint_layer_footer_button,
 };
+use layer_ui_kit::components::swipe::{SWIPE_SETTLE, SwipeTray};
 use layer_ui_kit::metrics::layers::*;
 use layer_ui_kit::components::panel_layout::LayerPanelLayout;
 
@@ -42,8 +42,6 @@ use crate::{
 
 pub const LAYER_THUMB_TEXTURE_BASE: u64 = 30_000;
 pub const LAYER_THUMB_POOL_CAPACITY: usize = 96;
-
-const POLICY_SWIPE_OFFSET_EPSILON: f32 = 0.1;
 
 pub(crate) fn footer_more_key() -> u64 { hash_key((9u8, 0u64)) }
 fn drop_target_at(ctx: &PanelEventCtx<'_>, source: u64, pos: [f32; 2]) -> Option<(u64, f32, LayerDropSurface)> {
@@ -91,9 +89,6 @@ pub(crate) fn row_control_is_live(part: &PanelPart, snapshot: &UiSnapshot) -> bo
 }
 
 fn swipe_action_key(document: u64, id: u64, action: &str) -> u64 { hash_key((1u8, document, id, action)) }
-fn row_swipe_offset(swipe: Option<(u64, u64, f32)>, document: u64, id: u64) -> f32 {
-    swipe.filter(|(doc, row, _)| *doc == document && *row == id).map_or(0., |(_, _, offset)| offset)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowMotion { Tap, Swipe, Reorder }
@@ -107,6 +102,7 @@ struct LayerRowDrag {
     origin: [f32; 2],
     swipe: LayerSwipePolicy,
     swipe_origin: f32,
+    swipe_rest: f32,
     can_reorder: bool,
     prefer_drag: bool,
     right_swipe: Option<LayerAction>,
@@ -130,7 +126,7 @@ pub struct LayersPanel {
     pub(crate) scroll: ScrollView,
     pub(super) numbers: NumericPanelControls,
     row_drag: Option<LayerRowDrag>,
-    swipe: Option<(u64, u64, f32)>,
+    swipe: SwipeReveal<(u64, u64)>,
     rename_node: NodeId,
     inline_rename: Option<u64>,
     rename: TextField,
@@ -146,7 +142,7 @@ impl LayersPanel {
         Self {
             sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::LayerOpacity(_))),
             scroll: ScrollView::new(scroll_key),
-            row_drag: None, swipe: None,
+            row_drag: None, swipe: SwipeReveal::default(),
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename_node: crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID), inline_rename: None, rename: TextField::default(),
             optimistic_rename_layer: None, last_layer_click: DoubleClickTracker::new(),
@@ -205,10 +201,6 @@ impl LayersPanel {
     pub(crate) fn sync_rename_box(&mut self) {
         self.rename.sync();
     }
-    fn set_swipe(&mut self, document: u64, id: u64, offset: f32) {
-        self.swipe = (offset.abs() > POLICY_SWIPE_OFFSET_EPSILON).then_some((document, id, offset));
-    }
-
     fn start_rename(&mut self, id: u64, snapshot: Option<&UiSnapshot>, scale: f32) {
         let init = snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id)).map_or("", |l| l.label.as_str());
         self.inline_rename = Some(id);
@@ -286,9 +278,11 @@ impl LayersPanel {
                         return Update::intent(layer_msg(LayerAction::BeginRename { id }))
                             .with_focus(self.rename_node).with_ime_changed();
                     }
-                    let cleared = self.swipe.is_some_and(|(doc, row, _)| doc != document || row != id);
-                    if cleared { self.swipe = None; self.bump(); }
-                    let swipe_origin = swipe.offset(0., -row_swipe_offset(self.swipe, document, id)).max(0.);
+                    let (cleared, swipe_rest) = (self.swipe.open_key().is_some_and(|open| *open != (document, id)), self.swipe.offset(&(document, id)));
+                    let grabbed = self.swipe.grab((document, id));
+                    let held = cleared || grabbed != swipe_rest;
+                    if held { self.bump(); }
+                    let swipe_origin = swipe.offset(0., -grabbed).max(0.);
                     let skey = self.scroll.key();
                     let source = match event.source {
                         ctk::PointerSource::Mouse { .. } => PointerKind::Mouse,
@@ -300,14 +294,14 @@ impl LayersPanel {
                     let can_reorder = geometry.is_some() && layer.is_some_and(|l| l.can_drag(source, handle, at_rest));
                     self.row_drag = Some(LayerRowDrag {
                         document, id, contact: ctx.alloc_action_seq(), workspace: ctx.snapshot.and_then(|s| s.layout.workspace_id.clone()), thumbnail_rect: geometry.as_ref().map_or(Rect::ZERO, |g| g.thumb), origin: event.pos,
-                        swipe, swipe_origin, can_reorder, prefer_drag: handle && can_reorder, right_swipe, tap_action,
+                        swipe, swipe_origin, swipe_rest, can_reorder, prefer_drag: handle && can_reorder, right_swipe, tap_action,
                         motion: RowMotion::Tap, preview: None, hint: None,
                     });
                     let mut upd = Update::consumed().with_scroll_capture(skey);
                     if self.inline_rename.is_none() && geometry.is_some() {
                         upd = upd.with_long_press();
                     }
-                    upd.rebuild = cleared;
+                    upd.rebuild = held;
                     upd
                 }
                 _ => handle_scroll_view_pointer(&mut self.scroll, event, part, ctx),
@@ -328,8 +322,7 @@ impl LayersPanel {
                 match drag.motion {
                     RowMotion::Tap => {}
                     RowMotion::Swipe => {
-                        let (document, id, offset) = (drag.document, drag.id, drag.swipe.offset(drag.swipe_origin, dx));
-                        self.set_swipe(document, id, offset);
+                        self.swipe.track((drag.document, drag.id), drag.swipe.offset(drag.swipe_origin, dx));
                         self.bump();
                         resp.rebuild = true;
                     }
@@ -365,14 +358,20 @@ impl LayersPanel {
             PointerPhase::Up => {
                 let Some(drag) = self.row_drag.take() else { return handle_scroll_view_pointer(&mut self.scroll, event, part, ctx); };
                 let mut resp = Update::consumed().with_release();
+                let key = (drag.document, drag.id);
+                if drag.motion != RowMotion::Swipe && self.swipe.open_key() == Some(&key) {
+                    resp.rebuild = self.swipe.offset(&key) != drag.swipe_rest;
+                    self.swipe.settle(key, drag.swipe_rest);
+                    if resp.rebuild { self.bump(); }
+                }
                 match drag.motion {
                     RowMotion::Tap => {
                         if let Some((key, action)) = drag.tap_action {
-                            if row_swipe_offset(self.swipe, drag.document, drag.id) > 0.
+                            if self.swipe.is_open(&(drag.document, drag.id))
                                 && part.is_some_and(|p| matches!(p, PanelPart::LayerSwipeAction { key: current, action: a, .. } if *current == key && *a == action)
                                 && ctx.snapshot.is_some_and(|s| row_control_is_live(p, s)))
                             {
-                                self.swipe = None;
+                                self.swipe.close();
                                 self.bump();
                                 return Update::intent(AppIntent::from(action)).with_release().with_rebuild();
                             }
@@ -390,9 +389,8 @@ impl LayersPanel {
                         }
                     }
                     RowMotion::Swipe => {
-                        let offset = row_swipe_offset(self.swipe, drag.document, drag.id);
-                        let (target, toggle) = drag.swipe.release(drag.swipe_origin, offset, true);
-                        self.set_swipe(drag.document, drag.id, target);
+                        let (target, toggle) = drag.swipe.release(drag.swipe_origin, self.swipe.offset(&key), true);
+                        self.swipe.settle(key, target);
                         if toggle && let Some(action) = drag.right_swipe
                             && ctx.snapshot.is_some_and(|s| s.document.layers.iter().find(|l| l.id == drag.id)
                                 .and_then(|l| l.right_swipe.as_ref()) == Some(&action))
@@ -425,7 +423,7 @@ impl LayersPanel {
         let mut resp = cancel_slider_group(&mut self.sliders);
         resp.merge(self.scroll.cancel_drag());
         if let Some(drag) = self.row_drag.take() {
-            if self.swipe.is_some_and(|(doc, id, _)| doc == drag.document && id == drag.id) { self.swipe = None; }
+            if self.swipe.open_key() == Some(&(drag.document, drag.id)) { self.swipe.close(); }
             self.bump();
             resp.merge(Update::consumed().with_release().with_rebuild());
         }
@@ -450,11 +448,10 @@ impl LayersPanel {
                 changed = true;
             }
         }
-        if self.swipe.is_some_and(|(document, id, offset)| document != snapshot.document.document_file.epoch
-            || snapshot.document.layers.iter().find(|l| l.id == id).is_none_or(|layer|
-                (offset > 0. && !layer.swipe_actions.iter().any(|a| a.enabled)) || (offset < 0. && layer.right_swipe.is_none())))
+        if self.swipe.close_unless(|&(document, id), offset| document == snapshot.document.document_file.epoch
+            && snapshot.document.layers.iter().find(|l| l.id == id).is_some_and(|layer|
+                !(offset > 0. && !layer.swipe_actions.iter().any(|a| a.enabled)) && !(offset < 0. && layer.right_swipe.is_none())))
         {
-            self.swipe = None;
             self.bump();
             changed = true;
         }
@@ -491,7 +488,7 @@ impl PanelModule for LayersPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let state = LayersPaintState {
-            thumbnails: &ctx.shared.layer_thumbnails, swipe: self.swipe,
+            thumbnails: &ctx.shared.layer_thumbnails, swipe: &self.swipe,
             dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot),
             numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
         };
@@ -514,10 +511,10 @@ impl PanelModule for LayersPanel {
             | PanelEvent::LongPress { event: ctk::LongPressEvent { pos, .. }, part, ctx, .. } => self.open_row_context(part, ctk::overlay::pointer_anchor(pos), None, ctx),
             PanelEvent::ContextMenu { part, anchor, opener, ctx } => self.open_row_context(Some(part), anchor, Some(opener), ctx),
             PanelEvent::Activate { part: part @ PanelPart::LayerSwipeAction { document, id, action, .. }, ctx, .. } => {
-                if row_swipe_offset(self.swipe, *document, *id) > 0.
+                if self.swipe.is_open(&(*document, *id))
                     && ctx.snapshot.is_some_and(|s| row_control_is_live(part, s))
                 {
-                    self.swipe = None;
+                    self.swipe.close();
                     self.bump();
                     Update::intent(AppIntent::from(action.clone())).with_rebuild()
                 } else { Update::ignored() }
@@ -536,7 +533,7 @@ impl PanelModule for LayersPanel {
 
 struct LayersPaintState<'a> {
     thumbnails: &'a HashMap<(u64, bool), (u64, u64)>,
-    swipe: Option<(u64, u64, f32)>,
+    swipe: &'a SwipeReveal<(u64, u64)>,
     dragging_id: Option<u64>,
     drop_hint: Option<LayerDropHint>,
     inline_rename: Option<(u64, &'a TextField)>,
@@ -595,17 +592,14 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             let layer = &layers[idx];
             let document = snapshot.document.document_file.epoch;
             let swipe = LayerSwipePolicy::for_layer(layer, row_r.width);
-            let offset = swipe.offset(0., -row_swipe_offset(state.swipe, document, layer.id));
-            if offset > 0. && !layer.swipe_actions.is_empty() {
-                let count = layer.swipe_actions.len();
-                let clip = layer_swipe_tray_rect(row_r, offset);
+            let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), SWIPE_SETTLE));
+            let tray = SwipeTray::new(row_r, swipe.reveal_width(), offset, layer.swipe_actions.len());
+            if tray.is_shown() {
                 for (ai, sa) in layer.swipe_actions.iter().enumerate() {
-                    let (ar, key) = (layer_swipe_action_rect(row_r, count, ai), swipe_action_key(document, layer.id, sa.id));
-                    let visible = ar.intersect(clip);
+                    let (visible, key) = (tray.visible_slot(ai), swipe_action_key(document, layer.id, sa.id));
                     if visible.is_empty() { continue; }
-                    let ((tone, icon), st) = (layer_swipe_visual(sa.id), ctx.action_state(key, sa.enabled));
-                    ctx.paint.with_clip(clip, ctk_scene::Radii::ZERO, |paint|
-                        paint_layer_swipe_action(paint, ctx.theme, ar, icon, sa.label.as_ref(), tone, st));
+                    let st = ctx.action_state(key, sa.enabled);
+                    tray.paint(&mut ctx.paint, ctx.theme, ai, sa.label.as_ref(), layer_swipe_tone(sa.id), st);
                     let part = PanelPart::LayerSwipeAction { document, id: layer.id, key, swipe, action: UiAction::Layer { action: sa.action.clone() } };
                     let node = ctx.button_node(&part.key()).unwrap();
                     super::bind_button_target(ctx, visible, part, node, sa.label.as_ref(), PanelButtonOptions { enabled: sa.enabled, ..Default::default() });
@@ -616,7 +610,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                 let anchor = row_r.translate(0., -scope.offset_y).intersect(list_vp);
                 if !anchor.is_empty() { opacity_anchor = Some((anchor, layer)); }
             }
-            let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe };
+            let layout = LayerRowLayout { idx, row_r, list_node, compact, swipe, progress: swipe_progress(offset, swipe.reveal_width(), SWIPE_ACTION_WIDTH) };
             let (row_rename, thumb_r) = paint_layer_row(ctx, state, layer, layout);
             if row_rename.is_some() { rename_box = row_rename; }
             if state.dragging_id == Some(layer.id) { paint_layer_drag_ghost(&mut ctx.paint, ctx.theme, row_r, &layer.label); }
@@ -688,7 +682,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     }
 }
 
-struct LayerRowLayout { idx: usize, row_r: Rect, list_node: NodeId, compact: bool, swipe: LayerSwipePolicy }
+struct LayerRowLayout { idx: usize, row_r: Rect, list_node: NodeId, compact: bool, swipe: LayerSwipePolicy, progress: f32 }
 
 fn row_control_key(document: u64, id: u64, control: LayerRowControl) -> u64 {
     match control {
@@ -699,7 +693,7 @@ fn row_control_key(document: u64, id: u64, control: LayerRowControl) -> u64 {
 }
 
 fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'_>, layer: &LayerState, layout: LayerRowLayout) -> (Option<Rect>, Rect) {
-    let LayerRowLayout { idx, row_r, list_node, compact, swipe } = layout;
+    let LayerRowLayout { idx, row_r, list_node, compact, swipe, progress } = layout;
     let active_rename = state.inline_rename.and_then(|(id, g)| (id == layer.id).then_some(g));
     let view = LayerRowView::with_mode(row_r, layer, &ctx.theme.metrics, active_rename, ctx.slider_override(&SliderId::LayerOpacity(layer.id)), compact);
     let document = ctx.snapshot.document.document_file.epoch;
@@ -709,6 +703,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         swipe, right_swipe: layer.right_swipe.clone(),
     };
     let mut interaction = LayerRowInteraction::default();
+    interaction.swipe_progress = progress;
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
     let focus = crate::panel_ctx::MountedFocus::Button;
     let owner = ctx.component_key();

@@ -10412,7 +10412,7 @@ fn mounted_color_swatches_keep_native_default_cursor() {
 
 
 #[test]
-fn mounted_layer_swipe_reveals_every_action_and_closes_from_the_actual_tray() {
+fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_actual_tray() {
     let viewport = [1600., 1000.];
     let mut session = test_session();
     session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
@@ -10422,12 +10422,13 @@ fn mounted_layer_swipe_reveals_every_action_and_closes_from_the_actual_tray() {
     host.update_snapshot(snapshot.clone(), 0);
     let mut seq = 0;
     let mut present = |host: &mut WorkspaceHost, t| {
-        host.build_scene(viewport, 1., Some(true), t);
+        let built = host.build_scene(viewport, 1., Some(true), t);
         seq += 1;
         host.record_submitted_scene(seq);
         host.ack_scene_presented(seq);
+        built
     };
-    present(&mut host, 0);
+    let rest = present(&mut host, 0);
     let row = |host: &WorkspaceHost, id| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((_, PanelPart::LayerRow { id: current, geometry, swipe, .. })) if current == id =>
             Some((*rect, geometry.at_body(*rect).row, swipe)),
@@ -10450,8 +10451,29 @@ fn mounted_layer_swipe_reveals_every_action_and_closes_from_the_actual_tray() {
         assert!(host.touch_event(contact, ContactPhase::Move, end, viewport, t + 1).needs_rebuild);
         host.touch_event(contact, ContactPhase::Up, end, viewport, t + 2);
     };
+    let grip_alpha = |host: &WorkspaceHost, built: &crate::host::BuiltScene| {
+        let row = row(host, id).unwrap().1;
+        built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { icon, rect, transform, tint, .. } if icon.as_str() == "layer-grip-symbolic" => {
+                let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+                row.contains([r.x + r.width * 0.5, r.y + r.height * 0.5]).then_some(tint[3])
+            }
+            _ => None,
+        }).unwrap_or(0.)
+    };
+    let resting_grip = grip_alpha(&host, &rest);
+    assert!(resting_grip > 0.3, "the grip shows at rest");
+    assert!(host.touch_event(9, ContactPhase::Down, start, viewport, 500_000).consumed);
+    host.touch_event(9, ContactPhase::Move, [start[0] - 36., start[1]], viewport, 500_001);
+    let tracking = present(&mut host, 500_002);
+    let faded = 1. - 36. / policy.reveal_width();
+    assert!((grip_alpha(&host, &tracking) - resting_grip * faded).abs() < 0.01, "the grip fades with the reveal");
+    host.touch_event(9, ContactPhase::Cancel, start, viewport, 500_003);
+    present(&mut host, 900_000);
     open(&mut host, 1, 1_000_000);
     present(&mut host, 2_000_000);
+    let opened = present(&mut host, 202_000_000);
+    assert_eq!(grip_alpha(&host, &opened), 0., "an open row hides its grip");
     let actions = tray(&host);
     assert_eq!(actions.len(), 3, "all three real enabled actions must own mounted hits");
     let width: f32 = actions.iter().map(|(r, _)| r.width).sum();
@@ -10460,25 +10482,81 @@ fn mounted_layer_swipe_reveals_every_action_and_closes_from_the_actual_tray() {
     assert!((actions[2].0.max_x() - original.max_x()).abs() < 0.01);
     let a = actions[0].0;
     let point = [a.x + a.width * 0.5, a.y + a.height * 0.5];
-    host.touch_event(2, ContactPhase::Down, point, viewport, 3_000_000);
+    host.touch_event(2, ContactPhase::Down, point, viewport, 300_000_000);
     let close = [point[0] + 48., point[1]];
-    assert!(host.touch_event(2, ContactPhase::Move, close, viewport, 3_000_001).needs_rebuild);
-    let up = host.touch_event(2, ContactPhase::Up, close, viewport, 3_000_002);
+    assert!(host.touch_event(2, ContactPhase::Move, close, viewport, 300_000_001).needs_rebuild);
+    present(&mut host, 300_000_001);
+    let up = host.touch_event(2, ContactPhase::Up, close, viewport, 300_000_002);
     assert!(up.ui_actions().next().is_none(), "closing the tray does not invoke its pressed action");
-    present(&mut host, 4_000_000);
+    present(&mut host, 300_000_003);
+    let released = original.x - row(&host, id).unwrap().1.x;
+    assert!((released - (width - 48.)).abs() < 0.5, "the settle starts from the released offset");
+    present(&mut host, 375_000_000);
+    let settling = original.x - row(&host, id).unwrap().1.x;
+    assert!(settling > 0. && settling < released * 0.5, "the row settles with fast-out-slow-in motion: {settling}");
+    assert!(host.has_active_transitions());
+    let grab = [start[0] - settling, start[1]];
+    assert!(host.touch_event(5, ContactPhase::Down, grab, viewport, 375_000_001).consumed);
+    host.touch_event(5, ContactPhase::Move, [grab[0] - 20., grab[1]], viewport, 375_000_002);
+    present(&mut host, 375_000_003);
+    let dragged = original.x - row(&host, id).unwrap().1.x;
+    assert!((dragged - (settling + 20.)).abs() < 0.01, "grabbing a settling row continues from its painted offset: {dragged} after {settling}");
+    host.touch_event(5, ContactPhase::Move, [grab[0] + 200., grab[1]], viewport, 375_000_004);
+    present(&mut host, 375_000_005);
+    host.touch_event(5, ContactPhase::Up, [grab[0] + 200., grab[1]], viewport, 375_000_006);
+    present(&mut host, 500_000_000);
     assert!(tray(&host).is_empty());
     assert_eq!(row(&host, id).unwrap().1, original);
 
-    open(&mut host, 3, 10_000_000);
-    present(&mut host, 11_000_000);
+    open(&mut host, 3, 600_000_000);
+    present(&mut host, 601_000_000);
+    present(&mut host, 801_000_000);
     let (action_rect, action) = tray(&host).into_iter().find(|(_, a)| matches!(a,
         UiAction::Layer { action: LayerAction::Duplicate { .. } })).unwrap();
     let p = [action_rect.x + action_rect.width * 0.5, action_rect.y + action_rect.height * 0.5];
-    host.touch_event(4, ContactPhase::Down, p, viewport, 12_000_000);
-    let up = host.touch_event(4, ContactPhase::Up, p, viewport, 12_000_001);
+    host.touch_event(4, ContactPhase::Down, p, viewport, 900_000_000);
+    let up = host.touch_event(4, ContactPhase::Up, p, viewport, 900_000_001);
     assert!(up.ui_actions().any(|a| a == &action));
-    present(&mut host, 13_000_000);
+    present(&mut host, 900_000_002);
+    present(&mut host, 1_100_000_000);
     assert!(tray(&host).is_empty(), "invoking an actual tray action closes its reveal");
+}
+
+#[test]
+fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_squircle() {
+    let viewport = [1600., 1000.];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    host.build_scene(viewport, 1., Some(true), 0);
+    let thumbs: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect).thumb)),
+        _ => None,
+    }).collect();
+    let editing = |s: &UiSession<DummyRenderer>| s.state().layers.iter().find(|l| l.content_selected).map(|l| l.id).unwrap();
+    let before = editing(&session);
+    let (after, _) = *thumbs.iter().find(|(id, _)| *id != before).expect("a second layer thumbnail");
+    let thumb = |id| thumbs.iter().find(|(t, _)| *t == id).unwrap().1;
+    let ring = |built: &crate::host::BuiltScene, id| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::StrokeQuad { rect, width, offset, align: ctk_scene::StrokeAlign::Outside, shape, color, transform, .. }
+            if world_rect_of_cmd(&built.scene, *rect, *transform) == thumb(id) => Some((*width, *offset, color[3], *shape)),
+        _ => None,
+    });
+    let first = host.build_scene(viewport, 1., Some(true), 1_000_000);
+    assert_eq!(ring(&first, before).map(|r| (r.0, r.1, r.3)), Some((3., -2., ctk_scene::ShapeKind::Squircle)), "a settled ring is the libadwaita outline");
+    session.dispatch(UiAction::Layer { action: LayerAction::Select { id: after, mask: false } }).unwrap();
+    assert_eq!(editing(&session), after);
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), 2_000_000);
+    let start = host.build_scene(viewport, 1., Some(true), 2_000_000);
+    assert!(ring(&start, after).is_none() && ring(&start, before).is_some_and(|r| r.0 == 3.));
+    let mid = host.build_scene(viewport, 1., Some(true), 102_000_000);
+    let (growing, shrinking) = (ring(&mid, after).unwrap(), ring(&mid, before).unwrap());
+    assert!(growing.0 > 1.5 && growing.0 < 3. && growing.1 > -2. && growing.1 < 1. && growing.2 < 1., "{growing:?}");
+    assert!((growing.0 + shrinking.0 - 3.).abs() < 0.01 && (growing.1 + shrinking.1 - 2.).abs() < 0.01, "deselect reverses the same transition");
+    let end = host.build_scene(viewport, 1., Some(true), 260_000_000);
+    assert_eq!((ring(&end, after).map(|r| (r.0, r.1)), ring(&end, before)), (Some((3., -2.)), None));
+    assert!(!end.animating);
 }
 
 #[test]

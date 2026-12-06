@@ -11,6 +11,7 @@ pub mod number_row;
 pub mod panel_layout;
 pub mod progress;
 pub mod surface;
+pub mod swipe;
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,

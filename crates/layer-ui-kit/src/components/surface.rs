@@ -177,7 +177,7 @@ pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, 
     Rect::new(area.max_x() - inset - width, area.max_y() - height, width, height)
 }
 
-const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * 0.54;
+const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * crate::metrics::CORNER_FIT;
 const STATUS_PILL_PAD_X: f32 = 10.0;
 const STATUS_PILL_PAD_Y: f32 = 3.0;
 

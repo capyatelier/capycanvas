@@ -1,7 +1,10 @@
+use std::hash::Hash;
+use std::time::Duration;
+
 use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_node};
-use ctk::{Border, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, place};
-use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, ShapeKind, StrokeAlign, TextAlign, TextTruncate};
+use ctk::{AnimProp, Border, Curve, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, Transition, place};
+use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, StrokeAlign, TextAlign, TextTruncate};
 pub use layer_ui::LayerRowControl;
 use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
 
@@ -9,7 +12,6 @@ use crate::CapyMetrics;
 use crate::metrics::layers as lm;
 use crate::theme::{CapyClass, CapyTheme};
 
-pub const LAYER_THUMB_RADIUS: f32 = 15.0 * 0.54;
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
 pub const LAYER_ROW_COL_GAP: f32 = 4.0;
@@ -21,12 +23,8 @@ pub const LAYER_TRAIL_COL_WIDTH: f32 = 20.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerIconTone { Panel, Row, Blocked }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayerSwipeTone {
-    Lock,
-    Duplicate,
-    Delete,
-}
+pub const SELECTION_RING: Transition = Transition::new(AnimProp::Opacity, Curve::EASE_OUT_QUAD, Duration::from_millis(200));
+const GRIP_DIM: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerConnectionKind {
@@ -40,6 +38,7 @@ pub struct LayerThumbSpec<'a> {
     pub fill_color: Option<[f32; 4]>,
     pub fallback_icon: Option<&'a str>,
     pub editing: bool,
+    pub ring: (u64, LayerRowControl),
     pub type_badge_icon: Option<&'a str>,
     pub pass_through_icon: Option<&'a str>,
     pub state: Interaction,
@@ -49,23 +48,12 @@ pub fn layer_depth_indent(depth: u32) -> f32 {
     (depth as f32 * lm::DEPTH_STEP).min(lm::DEPTH_MAX)
 }
 
-pub fn layer_swipe_visual(id: &str) -> (LayerSwipeTone, &'static str) {
+pub fn layer_swipe_tone(id: &str) -> super::swipe::SwipeTone {
     match id {
-        "delete" => (LayerSwipeTone::Delete, "layer-delete-symbolic"),
-        "duplicate" => (LayerSwipeTone::Duplicate, "layer-duplicate-symbolic"),
-        _ => (LayerSwipeTone::Lock, "layer-lock-symbolic"),
+        "delete" => super::swipe::SwipeTone::Destructive,
+        "duplicate" => super::swipe::SwipeTone::Strong,
+        _ => super::swipe::SwipeTone::Neutral,
     }
-}
-
-pub fn layer_swipe_tray_rect(row: Rect, offset: f32) -> Rect {
-    let width = offset.clamp(0., row.width.max(0.));
-    Rect::new(row.max_x() - width, row.y, width, row.height)
-}
-
-pub fn layer_swipe_action_rect(row_r: Rect, count: usize, idx: usize) -> Rect {
-    let reveal = layer_ui::LayerSwipePolicy::new(count, true, false, row_r.width).reveal_width();
-    let width = reveal / count.max(1) as f32;
-    Rect::new(row_r.max_x() - reveal + idx as f32 * width, row_r.y, width, row_r.height)
 }
 
 pub fn layer_rename_box_rect(row_r: Rect, label_r: Rect, m: &CapyMetrics) -> Rect {
@@ -222,6 +210,7 @@ impl LayerRowHitGeometry {
 pub struct LayerRowInteraction {
     pub row: Interaction,
     pub rename: Interaction,
+    pub swipe_progress: f32,
     controls: [Interaction; 7],
 }
 
@@ -392,6 +381,7 @@ impl<'a> LayerRowView<'a> {
             fill_color: layer.fill_color.as_ref().map(|fc| crate::theme::srgb_from_rgb_color(fc.color)),
             fallback_icon: (!wants_thumb).then(|| folder_icon.or(layer.content_icon.as_deref())).flatten(),
             editing: layer.content_selected,
+            ring: (layer.id, C::Content),
             type_badge_icon: wants_thumb.then(|| folder_icon.or_else(|| (!layer.selection_layer).then_some(layer.content_icon.as_deref()).flatten())).flatten(),
             pass_through_icon: layer.pass_through.then_some("layer-group-pass-through-symbolic"),
             state: interaction.get(C::Content),
@@ -404,13 +394,15 @@ impl<'a> LayerRowView<'a> {
             let icon = if layer.mask_linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
             paint_layer_icon(ctx, theme, link, icon, ic.xs, Tone::Row, interaction.get(C::Link));
             element(E::CustomDrawing, mask, None);
-            paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
+            paint_layer_mask_thumbnail(ctx, theme, mask, mask_thumbnail, (layer.id, C::Mask), layer.mask_selected, !layer.mask_enabled, interaction.get(C::Mask));
         }
         if let Some(r) = slots.paper {
-            paint_paper_tile(ctx, theme, r, None, layer.content_selected && !wants_thumb, interaction.get(C::Paper));
+            paint_paper_tile(ctx, theme, r, None, (layer.id, C::Paper), layer.content_selected && !wants_thumb, interaction.get(C::Paper));
         }
-        if let Some(r) = slots.grip {
-            ctx.declare(r).icon("layer-grip-symbolic", theme.palette.secondary_text.with_alpha(0.45), Some(ic.md)).finish();
+        let grip_alpha = GRIP_DIM * (1.0 - interaction.swipe_progress.clamp(0.0, 1.0));
+        if let Some(r) = slots.grip.filter(|_| grip_alpha > 0.0) {
+            let ink = theme.palette.view_foreground;
+            ctx.declare(r).icon("layer-grip-symbolic", ink.with_alpha(ink.0[3] * grip_alpha), Some(ic.md)).finish();
         }
         if layer.locked || layer.alpha_locked {
             ctx.declare(slots.lock).icon(if layer.locked { "layer-lock-symbolic" } else { "layer-alpha-lock-symbolic" },
@@ -458,7 +450,7 @@ pub fn paint_layer_connections_mode<T, O>(
     }
 }
 
-fn mix_opaque(base: Color, tint: Color, t: f32) -> Color {
+pub(super) fn mix_opaque(base: Color, tint: Color, t: f32) -> Color {
     let mut out = base;
     let inv = 1.0 - t;
     out.0[0] = base.0[0] * inv + tint.0[0] * t;
@@ -507,7 +499,7 @@ pub fn paint_layer_row_frame<T, O>(
 
 fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, solid: Option<Color>) {
     let c = &theme.palette;
-    let element = ctx.declare(rect).radii(Radii::uniform(LAYER_THUMB_RADIUS)).shape(ShapeKind::Squircle)
+    let element = ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
         .border(Border::new(c.text.with_alpha(0.10), 1.0));
     match solid {
         Some(color) => element.fill(color),
@@ -515,27 +507,36 @@ fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: 
     }.finish();
 }
 
-fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, rect: Rect, texture_id: Option<u64>, tint: Color, fill: Option<Color>) {
+fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>, tint: Color, fill: Option<Color>) {
     let inset = rect.inset(Edges::all(1.0));
     if inset.is_empty() { return; }
-    let radii = Radii::uniform((LAYER_THUMB_RADIUS - 1.0).max(0.0));
+    let picture = ctx.declare(inset).radii(Radii::uniform(lm::THUMB_PICTURE_RADIUS)).shape(theme.metrics.radius.corner_shape);
     if let Some(tex) = texture_id {
-        ctx.with_clip(inset, radii, |ctx| {
-            ctx.declare(inset).image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
-        });
+        picture.image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
     } else if let Some(color) = fill {
-        ctx.declare(inset).fill(color).radii(radii).shape(ShapeKind::Squircle).finish();
+        picture.fill(color).finish();
     }
 }
 
-fn tile_outline<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, editing: bool, state: Interaction, content: bool) {
-    let c = &theme.palette;
-    let (ink, width, offset, align) = if editing || state.is_focus_visible() { (c.accent, 3.0, -2.0, StrokeAlign::Outside) }
-        else if state.is_pressed() { (c.text.with_alpha(if content { 0.35 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
-        else if state.is_hovered() { (c.text.with_alpha(if content { 0.22 } else { 0.28 }), 1.5, 0.0, StrokeAlign::Inside) }
-        else { return; };
-    ctx.declare(rect).radii(Radii::uniform(LAYER_THUMB_RADIUS)).shape(ShapeKind::Squircle)
-        .stroke(ink, width, offset, align).finish();
+pub fn paint_selection_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radius: f32, key: impl Hash, selected: bool) {
+    let progress = ctx.transition_value(("selection-ring", key), if selected { 1.0 } else { 0.0 }, Some(SELECTION_RING));
+    if progress <= 0.0 { return; }
+    let accent = theme.palette.accent;
+    ctx.declare(rect).radii(Radii::uniform(radius)).shape(theme.metrics.radius.corner_shape)
+        .stroke(accent.with_alpha(accent.0[3] * progress), 3.0 * progress, 4.0 - 6.0 * progress, StrokeAlign::Outside).finish();
+}
+
+fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, state: Interaction) {
+    let alpha = if state.contains(Interaction::DISABLED) { return }
+        else if state.is_pressed() { 0.16 }
+        else if state.is_hovered() { 0.08 }
+        else { return };
+    ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
+        .fill(theme.palette.text.with_alpha(alpha)).finish();
+}
+
+fn tile_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, ring: impl Hash, editing: bool, state: Interaction) {
+    paint_selection_ring(ctx, theme, rect, lm::THUMB_RADIUS, ring, editing || state.is_focus_visible());
 }
 
 pub fn paint_layer_thumbnail<T, O>(
@@ -543,12 +544,14 @@ pub fn paint_layer_thumbnail<T, O>(
 ) {
     let c = &theme.palette;
     if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
+        tile_state(ctx, theme, spec.rect, spec.state);
         ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
     } else {
         tile_background(ctx, theme, spec.rect, None);
-        tile_content(ctx, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
+        tile_state(ctx, theme, spec.rect, spec.state);
+        tile_content(ctx, theme, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
     }
-    tile_outline(ctx, theme, spec.rect, spec.editing, spec.state, true);
+    tile_ring(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
     for (icon, x, ink) in [
         (spec.type_badge_icon, spec.rect.max_x() - LAYER_TYPE_BADGE_SIZE, c.text),
         (spec.pass_through_icon, spec.rect.x, c.accent),
@@ -560,33 +563,36 @@ pub fn paint_layer_thumbnail<T, O>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_layer_mask_thumbnail<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
-    editing: bool, disabled: bool, state: Interaction,
+    ring: impl Hash, editing: bool, disabled: bool, state: Interaction,
 ) {
     let c = &theme.palette;
     tile_background(ctx, theme, rect, None);
+    tile_state(ctx, theme, rect, state);
     let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
     let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
-    tile_content(ctx, rect, texture_id, tint, Some(fill));
+    tile_content(ctx, theme, rect, texture_id, tint, Some(fill));
     if disabled {
         ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(LAYER_TYPE_BADGE_ICON)).finish();
     }
-    tile_outline(ctx, theme, rect, editing, state, false);
+    tile_ring(ctx, theme, rect, ring, editing, state);
 }
 
 pub fn paint_paper_tile<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
-    editing: bool, state: Interaction,
+    ring: impl Hash, editing: bool, state: Interaction,
 ) {
     let c = &theme.palette;
     tile_background(ctx, theme, rect, Some(mix_opaque(c.panel_opaque, c.text, 0.14)));
+    tile_state(ctx, theme, rect, state);
     if texture_id.is_some() {
-        tile_content(ctx, rect, texture_id, Color::WHITE, None);
+        tile_content(ctx, theme, rect, texture_id, Color::WHITE, None);
     } else {
         ctx.declare(rect).icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm)).finish();
     }
-    tile_outline(ctx, theme, rect, editing, state, false);
+    tile_ring(ctx, theme, rect, ring, editing, state);
 }
 
 pub fn paint_add_paper_row<T, O>(
@@ -680,7 +686,7 @@ pub fn paint_layer_icon<T, O>(
             ctx.declare(rect)
                 .fill(bg)
                 .radii(Radii::uniform(theme.metrics.radius.sm))
-                .shape(ShapeKind::Squircle)
+                .shape(theme.metrics.radius.corner_shape)
                 .finish();
         }
     }
@@ -833,15 +839,15 @@ pub fn paint_layer_drop_hint<T, O>(
                 .finish();
         }
         LayerDropPosition::Attach => {
-            let radii = Radii::uniform(LAYER_THUMB_RADIUS);
+            let radii = Radii::uniform(lm::THUMB_RADIUS);
             ctx.declare(thumb_rect)
                 .fill(accent.with_alpha(0.12))
                 .radii(radii)
-                .shape(ShapeKind::Squircle)
+                .shape(theme.metrics.radius.corner_shape)
                 .finish();
             ctx.declare(thumb_rect)
                 .radii(radii)
-                .shape(ShapeKind::Squircle)
+                .shape(theme.metrics.radius.corner_shape)
                 .stroke(accent, 2.0, 0.0, StrokeAlign::Inside)
                 .finish();
         }
@@ -859,65 +865,13 @@ pub fn paint_layer_drag_ghost<T, O>(
     ctx.declare(rect)
         .fill(c.surface.with_alpha(0.7))
         .radii(radii)
-        .shape(ShapeKind::Squircle)
+        .shape(theme.metrics.radius.corner_shape)
         .border(Border::new(c.accent.with_alpha(0.7), 1.5))
         .finish();
     ctx.declare(rect.inset(Edges::all(6.0)))
         .text(label, theme.metrics.typography.label, c.text.with_alpha(0.7), TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
-}
-
-pub fn paint_layer_swipe_action<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &str,
-    label: &str,
-    tone: LayerSwipeTone,
-    state: Interaction,
-) {
-    let c = &theme.palette;
-    let disabled = state.contains(Interaction::DISABLED);
-    let base_fill = match tone {
-        LayerSwipeTone::Lock => mix_opaque(c.panel_opaque, c.text, 0.16),
-        LayerSwipeTone::Duplicate => mix_opaque(c.panel_opaque, c.text, 0.24),
-        LayerSwipeTone::Delete => c.swipe_destructive_fill,
-    };
-    let fill = if disabled {
-        base_fill.with_alpha(0.45)
-    } else if state.contains(Interaction::PRESSED) {
-        mix_opaque(base_fill, c.text, 0.14)
-    } else if state.contains(Interaction::HOVER) {
-        mix_opaque(base_fill, c.text, 0.08)
-    } else {
-        base_fill
-    };
-    let ink = match tone {
-        LayerSwipeTone::Delete => c.accent_fg,
-        LayerSwipeTone::Lock | LayerSwipeTone::Duplicate => c.text,
-    };
-    let ink = if disabled { ink.with_alpha(0.45) } else { ink };
-    ctx.declare(rect).fill(fill).radii(Radii::ZERO).finish();
-    let icon_sz = theme.metrics.icon.sm;
-    if rect.width >= 36.0 {
-        let ir = Rect::new(rect.x + (rect.width - icon_sz) * 0.5, rect.y + 4.0, icon_sz, icon_sz);
-        ctx.declare(ir).icon_id(IconId::intern(icon), ink, Some(icon_sz)).finish();
-        let lr = Rect::new(
-            rect.x + 2.0,
-            ir.max_y() + 1.0,
-            (rect.width - 4.0).max(0.0),
-            (rect.max_y() - ir.max_y() - 2.0).max(0.0),
-        );
-        if !lr.is_empty() {
-            ctx.declare(lr)
-                .text(label, theme.metrics.typography.caption, ink, TextAlign::Center)
-                .text_truncate(TextTruncate::Ellipsis)
-                .finish();
-        }
-    } else {
-        ctx.declare(rect).icon_id(IconId::intern(icon), ink, Some(icon_sz)).finish();
-    }
 }
 
 #[cfg(test)]
@@ -1025,10 +979,11 @@ mod tests {
         let cmds = paint_with(|ctx, t| {
             paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
                 rect: Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE),
-                texture_id: None,
+                texture_id: Some(7),
                 fill_color: None,
                 fallback_icon: None,
                 editing: true,
+                ring: (1, LayerRowControl::Content),
                 type_badge_icon: Some("layer-folder-symbolic"),
                 pass_through_icon: None,
                 state: Interaction::default(),
@@ -1042,7 +997,20 @@ mod tests {
         assert_eq!(stroke.1, -2.0);
         assert_eq!(stroke.2, StrokeAlign::Outside);
         assert_eq!(stroke.3, CapyTheme::dark_default().palette.accent.0);
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 7, radii, rect, .. }
+            if *radii == Radii::uniform(lm::THUMB_PICTURE_RADIUS) && rect.width == lm::THUMB_SIZE - 2.0)), "the picture is cut to GTK's 14 px squircle");
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-folder-symbolic")));
+    }
+
+    #[test]
+    fn thumbnail_hover_and_press_tint_the_squircle_background_without_a_stroke() {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+        for (state, alpha) in [(Interaction::HOVER, 0.08), (Interaction::HOVER | Interaction::PRESSED, 0.16)] {
+            let cmds = paint_with(|ctx, t| paint_layer_mask_thumbnail(ctx, t, rect, Some(3), 1u8, false, false, state));
+            assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, fill, .. } if *r == rect && *fill == theme.palette.text.with_alpha(alpha).0)));
+            assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
+        }
     }
 
     #[test]
@@ -1070,16 +1038,13 @@ mod tests {
     }
 
     #[test]
-    fn swipe_delete_uses_destructive_fill_and_white_ink() {
-        let theme = CapyTheme::dark_default();
-        let cmds = paint_with(|ctx, t| {
-            paint_layer_swipe_action(
-                ctx, t, Rect::new(0.0, 0.0, 72.0, 36.0),
-                "layer-delete-symbolic", "Delete", LayerSwipeTone::Delete, Interaction::default(),
-            );
-        });
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == theme.palette.swipe_destructive_fill.0)));
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { tint, .. } if *tint == theme.palette.accent_fg.0)));
+    fn swipe_actions_are_text_only_on_gtk_fills_and_clip_to_the_revealed_width() {
+        let tray = crate::components::swipe::SwipeTray::new(Rect::new(0.0, 0.0, 300.0, 36.0), 216.0, 100.0, 3);
+        assert_eq!((tray.slot(2), tray.visible_slot(1)), (Rect::new(228.0, 0.0, 72.0, 36.0), Rect::new(200.0, 0.0, 28.0, 36.0)));
+        let cmds = paint_with(|ctx, t| tray.paint(ctx, t, 2, "Delete", layer_swipe_tone("delete"), Interaction::default()));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == Color::rgba(192.0 / 255.0, 28.0 / 255.0, 40.0 / 255.0, 1.0).0)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Delete")));
+        assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::Icon { .. })));
     }
 
     #[test]
