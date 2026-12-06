@@ -8,6 +8,8 @@ mod gpu;
 #[cfg(target_arch = "wasm32")]
 mod host;
 mod ime;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod languages;
 #[cfg(target_arch = "wasm32")]
 mod launch;
 #[cfg(target_arch = "wasm32")]

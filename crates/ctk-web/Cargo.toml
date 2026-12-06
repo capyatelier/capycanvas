@@ -41,6 +41,7 @@ web-sys = { version = "0.3", features = [
     "MessageEvent",
     "MessagePort",
     "MouseEvent",
+    "Navigator",
     "Performance",
     "PointerEvent",
     "ResizeObserver",

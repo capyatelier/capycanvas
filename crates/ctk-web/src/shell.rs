@@ -209,12 +209,14 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 }
             }),
         );
+        #[expect(clippy::arc_with_non_send_sync, reason = "The browser runs the app, its loops and its GPU on one thread")]
+        let services = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(crate::languages::browser_languages()));
         Ok((
             ShellReady {
                 embedded: WebEmbedded,
                 compositor: Box::new(WebCompositor { frame_gate }),
                 shell: Arc::new(WebShellHandle),
-                services: Arc::<ctk_runtime::services::UnsupportedServices>::default(),
+                services,
                 initial_scale: scale,
                 form_factor: FormFactor::Desktop,
             },
