@@ -1224,13 +1224,14 @@ impl CtkApp for CapyCtkApp {
         let built = self
             .host
             .build_native_scene(vp, scale, self.env_dark_override, now_ns);
-        let mut actions: Vec<CapyAction> = built
+        let chrome = built.chrome.map(|(event, facts, viewport)| CapyAction(OwnerMsg::Chrome { event, facts, viewport }));
+        let mut actions: Vec<CapyAction> = chrome.into_iter().chain(built
             .actions
             .into_iter()
             .map(|action| {
                 let seq = self.host.next_action_seq();
                 CapyAction(OwnerMsg::DispatchAsync { action, seq, accepted_ns: now_ns })
-            })
+            }))
             .collect();
         if !built.panels.requested_thumbnails.is_empty() {
             actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));

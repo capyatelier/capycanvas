@@ -711,7 +711,7 @@ pub(crate) fn build_scene_inner(
         need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: state.is_animating(components), actions, effects,
+        animating: state.is_animating(components), actions, effects, chrome: None,
     }
 }
 

@@ -71,7 +71,6 @@ const CHROME_IGNORED_REGIONS: u32 = layer_ui::regions::COLOR_PREVIEW
     | layer_ui::regions::TILT_CALIBRATION
     | layer_ui::regions::CANVAS_BAR_GEOMETRY;
 
-const COLOR_ADOPTION_POLL_NS: u64 = 4_000_000;
 
 const STROKE_DEFERRED_REGIONS: u32 = CHROME_IGNORED_REGIONS
     | layer_ui::regions::CAMERA
@@ -3893,8 +3892,7 @@ impl ModelApp for OwnerLoopState {
         let view_color = self.rt.session.engine().backend().view_color;
         self.rt.filter_previews.observe_view_color(&mut self.rt.session, view_color, now_wait);
         self.rt.filter_previews.poll(&mut self.rt.session, &self.rt.ui_tx, now_wait, period_ns);
-        let adopting_color = self.rt.requests.adopting_color();
-        if adopting_color { self.rt.poll_color_adoption(); }
+        if self.rt.requests.adopting_color() { self.rt.poll_color_adoption(); }
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
@@ -3937,7 +3935,6 @@ impl ModelApp for OwnerLoopState {
             let remaining = due.saturating_duration_since(web_time::Instant::now());
             if remaining.is_zero() { self.rt.checkpoint_recovery(); } else { next.at(now_wait.saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64)); }
         }
-        if adopting_color { next.at(now_wait + COLOR_ADOPTION_POLL_NS); }
         if let Some(deadline) = self.rt.status.poll(now_wait) { next.at(deadline); }
         next
     }

@@ -159,6 +159,7 @@ impl Worker {
         if request.reply.send(result).is_err() {
             self.prepared_color = None;
         }
+        self.wake.wake_canvas();
     }
 
     async fn color_candidate(&self, request: &Request, wait: &WorkerWait) -> Result<Prepared, String> {

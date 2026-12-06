@@ -8101,6 +8101,7 @@ fn tab_switch_within_group_unmounts_hidden_panel_and_retires_focus_popup_and_a11
     host.record_submitted_scene(2);
     host.ack_scene_presented_retaining(2, 1);
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, blend, 21_000_000));
+    assert!(host.build_scene(viewport, 1.0, Some(true), 21_500_000).chrome.is_some_and(|(_, facts, _)| facts.popup_open));
     let menu = host.active_menu_popup().unwrap().id;
     let stale = host.secondary_click_for_scene(ctk::SecondaryClickEvent {
         source: ctk::PointerSource::Pen { tool_id: 4 }, pos: bc,
@@ -13366,4 +13367,20 @@ fn shortcuts_search_escape_clears_its_own_query_before_closing() {
     dialog.publish(out);
     assert!(dialog.session.state().settings_open, "Escape first clears the shortcut search, like GTK");
     assert_eq!(dialog.view().shortcut_query, "");
+}
+
+#[test]
+fn p3_9_the_session_learns_a_menu_closed_on_the_next_frame_however_it_closed() {
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 1);
+    host.build_scene(viewport, 1.0, Some(true), 2);
+    let popup_open = |built: &crate::BuiltScene| built.chrome.map(|(_, facts, _)| facts.popup_open);
+    assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 3));
+    assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 4)), Some(true), "an opened menu is reported with the frame");
+    assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 5)), None, "an unchanged fact is not reported again");
+    host.dismiss_all_popups(&mut crate::UiEventOutcome::default());
+    assert_eq!(popup_open(&host.build_scene(viewport, 1.0, Some(true), 6)), Some(false), "a dismissed menu is reported closed with the next frame");
 }

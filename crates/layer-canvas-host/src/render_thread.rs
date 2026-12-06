@@ -2859,6 +2859,7 @@ impl Worker {
                 Command::DiscardColor(id, reply) => {
                     self.discard_color(id);
                     let _ = reply.send(());
+                    self.wake.wake_canvas();
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 Command::FailNextFrame => fail_next_frame = true,

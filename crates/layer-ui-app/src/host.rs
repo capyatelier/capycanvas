@@ -69,7 +69,10 @@ pub struct BuiltScene {
     pub a11y_changed: bool,
     pub animating: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
+    pub chrome: Option<ChromeChange>,
 }
+
+pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar }
@@ -1333,6 +1336,10 @@ impl WorkspaceHost {
     }
 
     fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<SessionCommand> {
+        self.chrome_change(layout, event, contact_tab, viewport).map(|(event, facts, viewport)| SessionCommand::Chrome { event, facts, viewport })
+    }
+
+    fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<ChromeChange> {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
         let drawer = snapshot.customization.drawer.as_ref()
@@ -1343,7 +1350,13 @@ impl WorkspaceHost {
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
             contact_tab, ..Default::default()
         };
-        Some(SessionCommand::Chrome { event, facts, viewport })
+        Some((event, facts, viewport))
+    }
+
+    fn changed_session_facts(&mut self) -> Option<ChromeChange> {
+        let popup_open = self.popup_open();
+        (std::mem::replace(&mut self.reported_popup_open, popup_open) != popup_open)
+            .then(|| self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport)).flatten()
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
@@ -1352,10 +1365,8 @@ impl WorkspaceHost {
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();
         self.merge_outcome(win, now_ns, &mut out);
-        let popup_open = self.popup_open();
-        if std::mem::replace(&mut self.reported_popup_open, popup_open) != popup_open
-            && let Some(refresh) = self.chrome_event(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport) {
-            out.ops.push(AppOutputOp::Action(refresh));
+        if let Some((event, facts, viewport)) = self.changed_session_facts() {
+            out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
         }
         if out.ime_changed {
             let text_active = self.text_input_active();
@@ -1440,8 +1451,9 @@ impl WorkspaceHost {
 
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
         if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
-        let built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
+        let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
         self.capture_layout_semantics();
+        built.chrome = self.changed_session_facts();
         built
     }
 
