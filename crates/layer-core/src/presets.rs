@@ -1006,7 +1006,8 @@ mod tests {
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
         assert_eq!(unique.len(), 75);
 
-        let expected: [(DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32); 12] = [
+        type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+        let expected: [Row; 12] = [
             (DefaultBrushPreset::WatercolorWash, 20, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.8, 0.5, 1.8, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::Mop, 71, WatercolorTip::Mop, 160.0, 1.0, 1.5, 0.55, 0.45, 3.0, 0.8, 0.5, 0.3, 0.5),
             (DefaultBrushPreset::WatercolorDetail, 67, WatercolorTip::Round, 20.0, 1.0, 4.0, 0.7, 0.85, 1.5, 1.0, 0.5, 0.5, 0.5),
