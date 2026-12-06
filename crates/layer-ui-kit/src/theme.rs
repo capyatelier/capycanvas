@@ -472,10 +472,7 @@ impl CapyMetrics {
                 expanded_blur: m.expanded_shadow_blur,
                 expanded_opacity: m.expanded_shadow_opacity,
             },
-            motion: MotionTokens {
-                transition: Duration::from_millis(PANEL_EXPANSION_MS as u64),
-                ease_out: Curve::EASE_OUT_CUBIC,
-            },
+            motion: MotionTokens { emphasized: Duration::from_millis(PANEL_EXPANSION_MS as u64), ..MotionTokens::DEFAULT },
             tab_bar_height: TAB_BAR_HEIGHT,
             tile_size: TILE_SIZE,
             tile_gap: TILE_GAP,

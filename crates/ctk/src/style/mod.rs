@@ -153,7 +153,26 @@ impl IconNames {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MotionTokens { pub transition: Duration, pub ease_out: Curve }
+pub struct MotionTokens {
+    pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
+    pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve,
+    pub enter_scale: f32, pub enter_offset: f32,
+}
+
+impl MotionTokens {
+    pub const DEFAULT: Self = Self {
+        fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
+        ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
+        enter_scale: 0.96, enter_offset: 4.0,
+    };
+
+    pub const fn popup(self) -> PopupMotion {
+        PopupMotion { open: self.standard, close: self.fast, switch: self.fast, curve: self.ease_out, scale: self.enter_scale }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PopupMotion { pub open: Duration, pub close: Duration, pub switch: Duration, pub curve: Curve, pub scale: f32 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
@@ -178,7 +197,7 @@ impl Tokens {
             icon: IconTokens { xs: 10.0, chevron: 12.0, sm: 14.0, md: 16.0, lg: 18.0, xl: 20.0 },
             icons: IconNames::GENERIC,
             elevation: ElevationTokens { panel_offset: 2.0, panel_blur: 6.0, panel_opacity: 0.24, expanded_offset: 6.0, expanded_blur: 14.0, expanded_opacity: 0.34 },
-            motion: MotionTokens { transition: Duration::from_millis(200), ease_out: Curve::EASE_OUT_CUBIC },
+            motion: MotionTokens::DEFAULT,
         }
     }
 
@@ -351,6 +370,7 @@ pub struct MenuStyle {
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32, pub radio_diameter: f32, pub radio_ring_diameter: f32, pub radio_ring: Border,
     pub check_icon: &'static str, pub back_icon: &'static str, pub submenu_icon: &'static str, pub transition: Option<Transition>,
+    pub motion: PopupMotion,
 }
 
 impl MenuStyle {
