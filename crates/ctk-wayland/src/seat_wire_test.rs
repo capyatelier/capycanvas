@@ -348,6 +348,23 @@ fn a_tooltip_closed_by_an_opening_menu_takes_its_role_again_only_after_the_compo
 }
 
 #[test]
+fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
+    let mut shell = PopupShell::new();
+    let mut error = vec![shell.server.globals[1], 4];
+    error.extend(SeatServer::string("wl_surface already has a buffer committed"));
+    shell.server.event(1, wl_display::EVT_ERROR_OPCODE, &error);
+    shell.server.socket.shutdown(std::net::Shutdown::Both).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !shell.shell.shell.is_finished() {
+        assert!(std::time::Instant::now() < deadline, "the shell kept dispatching a dead connection");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(shell.shell.shared.telemetry.closed.load(Ordering::Acquire), "the app sees its window closed");
+    let ended = shell.shell.shell.join().unwrap();
+    assert!(ended.as_ref().is_err_and(|error| error.contains("Protocol error 4")), "{ended:?}");
+}
+
+#[test]
 fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_owns_input() {
     use wayland_client::protocol::{wl_region, wl_surface};
     let (client, socket) = UnixStream::pair().unwrap();

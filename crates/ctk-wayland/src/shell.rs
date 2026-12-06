@@ -32,7 +32,7 @@ use std::os::fd::{AsFd, FromRawFd};
 use std::ptr::NonNull;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
@@ -2651,12 +2651,18 @@ fn run_shell(
         Err(_) => state.running = false,
     }
 
-    while state.running {
-        if let Err(err) = event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state) {
-            eprintln!("ctk-shell dispatch error: {err}");
-            break;
-        }
-        let _ = conn.flush();
+    let mut failure = None;
+    while state.running && failure.is_none() {
+        failure = match event_loop.dispatch(Some(std::time::Duration::from_millis(50)), &mut state) {
+            Err(err) => Some(format!("dispatch: {err}")),
+            Ok(()) => match conn.flush() {
+                Err(WaylandError::Io(err)) if err.kind() == std::io::ErrorKind::WouldBlock => None,
+                result => result.err().map(|err| err.to_string()),
+            },
+        };
+    }
+    if failure.is_some() {
+        state.shared.telemetry.closed.store(true, Ordering::Release);
     }
 
     state.close_all_popups(&conn, false);
@@ -2698,7 +2704,7 @@ fn run_shell(
     state.tooltip_surface.destroy();
     state.surface.destroy();
     let _ = conn.flush();
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 delegate_noop!(ShellState: ignore WlCompositor);
