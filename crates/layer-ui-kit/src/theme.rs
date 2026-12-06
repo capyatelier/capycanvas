@@ -26,7 +26,7 @@ pub struct ProgressStyle {
 use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     Bounds, PANEL_CONTENT_INSET, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
-    SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, Theme, ThemePalette,
+    SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, TOOLBAR_SLIDER_PAINT, Theme, ThemePalette,
     UI_TEXT_PT,
 };
 
@@ -419,6 +419,10 @@ pub struct CapyMetrics {
     pub bubble_ring_hit_expand: f32,
     pub bubble_readout_width: f32,
     pub bubble_readout_height: f32,
+    pub bubble_layers_radius: f32,
+    pub bubble_tag_radius: f32,
+    pub status_radius: f32,
+    pub brush_thumb_radius: f32,
 }
 
 impl CapyMetrics {
@@ -515,6 +519,10 @@ impl CapyMetrics {
             bubble_ring_hit_expand: 8.0,
             bubble_readout_width: 84.0,
             bubble_readout_height: 24.0,
+            bubble_layers_radius: 20.0,
+            bubble_tag_radius: 9.0,
+            status_radius: 12.0,
+            brush_thumb_radius: TOOLBAR_SLIDER_PAINT.radius / crate::metrics::CORNER_FIT,
         }
     };
 

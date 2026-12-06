@@ -998,7 +998,10 @@ mod tests {
         assert_eq!(stroke.2, StrokeAlign::Outside);
         assert_eq!(stroke.3, CapyTheme::dark_default().palette.accent.0);
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 7, radii, rect, .. }
-            if *radii == Radii::uniform(lm::THUMB_PICTURE_RADIUS) && rect.width == lm::THUMB_SIZE - 2.0)), "the picture is cut to GTK's 14 px squircle");
+            if *radii == Radii::uniform(14.0) && rect.width == lm::THUMB_SIZE - 2.0)), "the picture is cut to GTK's 14 px squircle");
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::FillQuad(quad)
+            if quad.radii == Radii::uniform(15.0) && quad.shape == ctk_scene::ShapeKind::Squircle && quad.rect.width == lm::THUMB_SIZE)),
+            "the frame is GTK's 15 px squircle");
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-folder-symbolic")));
     }
 

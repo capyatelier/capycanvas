@@ -70,8 +70,8 @@ pub mod layers {
     pub const HEADER_HEIGHT: f32 = 2. * PANEL_CONTROL_METRICS.control_height + PANEL_CONTROL_METRICS.compound_spacing;
     pub const FOOTER_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
     pub const THUMB_SIZE: f32 = 30.0;
-    pub const THUMB_RADIUS: f32 = 15.0 * super::CORNER_FIT;
-    pub const THUMB_PICTURE_RADIUS: f32 = 14.0 * super::CORNER_FIT;
+    pub const THUMB_RADIUS: f32 = 15.0;
+    pub const THUMB_PICTURE_RADIUS: f32 = 14.0;
     pub const MASK_WIDTH: f32 = 26.0;
     pub const PAPER_SIZE: f32 = 28.0;
     pub const ACTION_BTN_SIZE: f32 = PANEL_CONTROL_METRICS.control_height;

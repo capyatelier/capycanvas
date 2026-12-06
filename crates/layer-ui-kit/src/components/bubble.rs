@@ -35,6 +35,8 @@ const RING_TRACK_ALPHA: f32 = 0.18;
 const RING_FILL_ALPHA: f32 = 0.50;
 const RING_FILL_EPSILON: f32 = 0.004;
 const RING_THUMB_RADIUS: f32 = 7.0;
+const BRUSH_NAME_ALPHA: f32 = 0.8;
+const BRUSH_NAME_BOTTOM: f32 = 5.0;
 const RING_THUMB_ACTIVE_RADIUS: f32 = 7.5;
 const RING_THUMB_BORDER_ALPHA: f32 = 0.60;
 const VARIANT_DOT_RADIUS: f32 = 1.75;
@@ -146,7 +148,7 @@ fn mul_alpha(color: Color, factor: f32) -> Color {
 pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Radii, ShapeKind) {
     let [fw, fh] = bubble.view.face;
     let (radius, shape) = match bubble.view.kind {
-        BubbleKind::Layers => (theme.metrics.radius.surface, theme.metrics.radius.corner_shape),
+        BubbleKind::Layers => (theme.metrics.bubble_layers_radius, theme.metrics.radius.corner_shape),
         _ => (fw.min(fh) * 0.5, ShapeKind::Circle),
     };
     (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius), shape)
@@ -490,15 +492,16 @@ fn paint_bubble_parts<T, O>(
             } else if item.preview.is_none() {
                 ctx.declare(square_at([x, r.y + 13. * scale], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
             }
-            ctx.declare(Rect::new(r.x + 8. * scale, r.max_y() - 20. * scale, r.width - 16. * scale, 15. * scale))
-                .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
+            let name = m.typography.body;
+            ctx.declare(Rect::new(r.x + 8. * scale, r.max_y() - (BRUSH_NAME_BOTTOM + name.line_height) * scale, r.width - 16. * scale, name.line_height * scale))
+                .text(item.label.as_str(), name, c.text.with_alpha(BRUSH_NAME_ALPHA * item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
         } else {
             ctx.declare(square_at([x, y], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
             if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
-                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(tag.height * 0.5)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
-                    .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
+                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(m.bubble_tag_radius * scale)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
+                    .text(item.label.as_str(), m.typography.body, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
                 bounds = bounds.union(tag);
             }
         }
@@ -731,14 +734,30 @@ mod tests {
     }
 
     #[test]
-    fn bubble_faces_stay_round_except_the_layers_face_on_the_theme_corner() {
+    fn bubble_faces_tags_and_brush_names_follow_the_gtk_stylesheet() {
         let theme = CapyTheme::dark_default();
         let mut bubble = sample_bubble();
-        for (kind, shape) in [(BubbleKind::Brush, ShapeKind::Circle), (BubbleKind::History, ShapeKind::Circle),
-            (BubbleKind::Layers, theme.metrics.radius.corner_shape)] {
+        for (kind, radius, shape) in [(BubbleKind::Brush, 28., ShapeKind::Circle), (BubbleKind::History, 28., ShapeKind::Circle),
+            (BubbleKind::Layers, 20., ShapeKind::Squircle)] {
             bubble.view.kind = kind;
-            assert_eq!(bubble_face(&bubble, &theme).2, shape, "{kind:?}");
+            let (_, radii, face_shape) = bubble_face(&bubble, &theme);
+            assert_eq!((radii, face_shape), (Radii::uniform(radius), shape), "{kind:?}");
         }
+        bubble.view.chooser = vec![layer_ui::ChooserItem { kind: ChooserKind::Tool, center: [0., -60.], label: "Pen".into(), icon: "brush-symbolic",
+            preview: None, selected: false, shown: true, enabled: true, tag: layer_ui::Bounds { x: -30., y: -100., width: 60., height: 26. } },
+            layer_ui::ChooserItem { kind: ChooserKind::Brush, center: [0., 60.], label: "Ink".into(), icon: "brush-symbolic",
+            preview: None, selected: false, shown: false, enabled: true, tag: layer_ui::Bounds::default() }];
+        let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
+            homing: false, lift_scale: 1.0, opacity: 1.0, targetable: true };
+        let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, None, |_| None, (0., SdrRendition::default()),
+            state, &BubbleMotionFrame::still(&bubble), GlassState::new(GlassMode::StillContentBlur, true), None, test_hit));
+        let tag = Rect::new(-30., -100., 60., 26.);
+        assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
+            if rect == tag && radii == Radii::uniform(9.))));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Pen"
+            && run.font_size == theme.metrics.typography.body.size)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Ink"
+            && run.font_size == theme.metrics.typography.body.size && run.color[3] == 0.8)), "brush names use GTK's UI size at 0.8 opacity");
     }
 
     #[test]

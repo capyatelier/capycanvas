@@ -177,7 +177,6 @@ pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, 
     Rect::new(area.max_x() - inset - width, area.max_y() - height, width, height)
 }
 
-const STATUS_PILL_CORNER_RADIUS: f32 = 12.0 * crate::metrics::CORNER_FIT;
 const STATUS_PILL_PAD_X: f32 = 10.0;
 const STATUS_PILL_PAD_Y: f32 = 3.0;
 
@@ -632,7 +631,7 @@ pub fn status_bubble_pill<T, O>(
         return;
     }
     let (m, c) = (&theme.metrics, &theme.palette);
-    let radii = Radii::uniform(STATUS_PILL_CORNER_RADIUS);
+    let radii = Radii::uniform(m.status_radius);
     let fill = theme.state_tint(c.surface_subtle, state, 0.10, 0.16);
     ctx.record_damage(rect);
     if glass.include_in_backdrops {
@@ -787,7 +786,8 @@ mod tests {
         let (_, pill_cmds) = capture([200.0, 60.0], |ctx| {
             status_bubble_pill(ctx, &theme, Rect::new(10.0, 10.0, 110.0, 26.0), "100% · 0°", Interaction::HOVER, glass);
         });
-        assert!(pill_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { .. })));
+        assert!(pill_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { radii, shape: ShapeKind::Squircle, .. }
+            if radii == Radii::uniform(12.0))));
         assert!(pill_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.as_ref() == "100% · 0°")));
     }
 }

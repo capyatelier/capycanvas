@@ -325,7 +325,7 @@ impl BrushWedgeSlider<'_> {
         });
         ctx.with_transform(self.thumb_transform, |ctx| {
             ctx.declare(base_thumb)
-                .radii(Radii::uniform(paint.radius * scale))
+                .radii(Radii::uniform(m.brush_thumb_radius * scale))
                 .fill(thumb_fill)
                 .border(thumb_border)
                 .focus_ring(focus_ring)
@@ -741,6 +741,8 @@ mod tests {
         assert!(size_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { .. })));
         let [tw, th] = geom.thumb_size();
         assert_eq!([tw, th], [TOOLBAR_SLIDER_PAINT.thumb[1], TOOLBAR_SLIDER_PAINT.thumb[0]]);
+        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Squircle, .. }
+            if [rect.width, rect.height] == [tw, th] && radii.clamped(tw, th) == Radii::uniform(th * 0.5))));
 
         let (_, op_cmds) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
