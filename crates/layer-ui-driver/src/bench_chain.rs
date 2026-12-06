@@ -1279,11 +1279,16 @@ impl Bench {
                     .iter()
                     .map(|row| (row[0] as u64, row[4] as u64))
                     .collect();
+                let views: HashMap<u64, [f32; 6]> = stats
+                    .camera_views
+                    .iter()
+                    .map(|view| (view.0, view.1))
+                    .collect();
                 stats
                     .presented
                     .iter()
                     .filter(|p| p[3] == 1 && p[1] > 0)
-                    .map(|p| json!([p[1], queued.get(&p[0]).copied()]))
+                    .map(|p| json!([p[1], queued.get(&p[0]).copied(), views.get(&p[0])]))
                     .collect::<Vec<_>>()
             })
             .collect();

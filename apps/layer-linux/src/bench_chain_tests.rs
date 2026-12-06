@@ -1173,8 +1173,9 @@ impl Bench {
         let mut frames: Vec<Value> = self.renderers.iter().flat_map(|stats| {
             let stats = stats.lock().unwrap();
             let queued: HashMap<u64, u64> = stats.cpu.iter().map(|row| (row[0] as u64, row[4] as u64)).collect();
+            let views: HashMap<u64, [f32; 6]> = stats.camera_views.iter().map(|view| (view.0, view.1)).collect();
             stats.presented.iter().filter(|p| p[3] == 1 && p[1] > 0)
-                .map(|p| json!([p[1], queued.get(&p[0]).copied()])).collect::<Vec<_>>()
+                .map(|p| json!([p[1], queued.get(&p[0]).copied(), views.get(&p[0])])).collect::<Vec<_>>()
         }).collect();
         frames.sort_by_key(|row| row[0].as_u64());
         frames

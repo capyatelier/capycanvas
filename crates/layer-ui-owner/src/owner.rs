@@ -664,6 +664,8 @@ struct OwnerRuntime {
     waiting_for_worker: bool,
     canvas_stopped: bool,
     navigation_input_ns: u64,
+    view_ui_ns: u64,
+    view_ui_deferred: bool,
     touch_points: HashMap<u64, [f32; 2]>,
     chrome_facts: layer_ui::ChromeFacts,
     dismissing_contacts: Vec<(ToolKind, u64)>,
@@ -1161,6 +1163,7 @@ fn parse_tab_id(id: &str) -> Option<u64> {
 }
 
 const NAVIGATOR_RESIZE_INTERVAL_NS: u64 = 150_000_000;
+const NAVIGATION_VIEW_UI_INTERVAL_NS: u64 = 50_000_000;
 
 #[derive(Default)]
 struct NavigatorRequest {
@@ -1270,6 +1273,16 @@ impl OwnerRuntime {
             && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2
     }
 
+    fn navigating_now(&self, now_ns: u64) -> bool {
+        self.navigating(now_ns, self.session.engine().backend().clock.period().max(1_000_000))
+    }
+
+    fn view_ui_due_ns(&self, delivered_ns: u64) -> u64 {
+        let period = self.session.engine().backend().clock.period().max(1_000_000);
+        delivered_ns.saturating_add(NAVIGATION_VIEW_UI_INTERVAL_NS)
+            .min(self.navigation_input_ns.saturating_add(period * 2))
+    }
+
     fn loop_demand(&self, navigating: bool, now_ns: u64) -> Demand {
         let has_fresh_input = self.needs_present
             || self.session.engine().has_pending_input()
@@ -1296,6 +1309,12 @@ impl OwnerRuntime {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
+        let view_ui_due = self.view_ui_due_ns(self.view_ui_ns);
+        let demand = if self.view_ui_deferred && view_ui_due > now_ns && !self.session.engine().has_active_stroke() {
+            demand.sooner(Demand::WaitUntil(view_ui_due))
+        } else {
+            demand
+        };
         if self.needs_present
             || self.launch_request_due()
             || self.session.holding_input()
@@ -1529,13 +1548,15 @@ impl OwnerRuntime {
             && self.last_ui_notify_slot != 0
             && self.session.engine().backend().clock.presentation(now_ns)
                 == self.last_ui_notify_slot;
-        match classify_snapshot_delivery(
-            change.regions,
-            source,
-            headroom_changed,
-            active_stroke,
-            same_slot_continuous,
-        ) {
+        let view_only = change.regions & layer_ui::regions::CAMERA != 0
+            && change.regions & !(layer_ui::regions::CAMERA | CHROME_IGNORED_REGIONS) == 0;
+        let delivery = if view_only && !headroom_changed && self.navigating_now(now_ns) {
+            self.view_ui_deferred = true;
+            SnapshotDelivery::Defer
+        } else {
+            classify_snapshot_delivery(change.regions, source, headroom_changed, active_stroke, same_slot_continuous)
+        };
+        match delivery {
             SnapshotDelivery::SendNow => {
                 self.deferred_ui_snapshot = false;
                 self.last_ui_notify_slot =
@@ -1579,8 +1600,8 @@ impl OwnerRuntime {
         }
     }
 
-    fn flush_deferred_ui_snapshot(&mut self) {
-        if !self.deferred_ui_snapshot || self.session.engine().has_active_stroke() {
+    fn flush_deferred_ui_snapshot(&mut self, view_due: bool) {
+        if !self.deferred_ui_snapshot || self.session.engine().has_active_stroke() || self.view_ui_deferred && !view_due {
             return;
         }
         let now_ns = self.now_ns();
@@ -2357,7 +2378,10 @@ impl OwnerRuntime {
             return Ok(());
         }
         renderer.present_frames = true;
-        self.sync_navigator(now_ns)?;
+        let view_due = !self.navigating_now(now_ns) || now_ns >= self.view_ui_due_ns(self.view_ui_ns);
+        if view_due {
+            self.sync_navigator(now_ns)?;
+        }
         let renderer = self.session.renderer_mut();
         if renderer.geometry != Some(geom) {
             renderer.geometry = Some(geom);
@@ -2414,7 +2438,11 @@ impl OwnerRuntime {
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
         self.publish_snapshot(changed, SnapshotSource::CanvasFrame { external_regions });
-        self.flush_deferred_ui_snapshot();
+        self.flush_deferred_ui_snapshot(view_due);
+        if view_due && self.navigating_now(now_ns) {
+            self.view_ui_ns = now_ns;
+        }
+        self.view_ui_deferred = !view_due;
         Ok(())
     }
 
@@ -3019,6 +3047,8 @@ impl OwnerRuntime {
             waiting_for_worker: false,
             canvas_stopped: false,
             navigation_input_ns: 0,
+            view_ui_ns: 0,
+            view_ui_deferred: false,
             touch_points: HashMap::new(),
             chrome_facts: layer_ui::ChromeFacts::default(),
             dismissing_contacts: Default::default(),
@@ -3845,7 +3875,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.poll_layer_thumbnails();
         let pump_now = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(pump_now);
-        self.rt.flush_deferred_ui_snapshot();
+        self.rt.flush_deferred_ui_snapshot(false);
         if !self.rt.session.state().workspace.layout.bubbles.bubbles.is_empty() {
             let bubble_now = self.rt.now_ns();
             if self.rt.session.step_bubbles(bubble_now) {
@@ -3907,7 +3937,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.poll_layer_thumbnails();
         let now_wait = self.rt.now_ns();
         self.rt.pump_deferred_thumbnails(now_wait);
-        self.rt.flush_deferred_ui_snapshot();
+        self.rt.flush_deferred_ui_snapshot(false);
         self.rt.sync_status_activity();
         let view_color = self.rt.session.engine().backend().view_color;
         self.rt.filter_previews.observe_view_color(&mut self.rt.session, view_color, now_wait);

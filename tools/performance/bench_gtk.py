@@ -31,6 +31,7 @@ from bench import PASS_MINUTES, pass_order, step_closure
 from bench_analyze import analyze_run, format_table
 from bench_android import CANVAS, documents
 from bench_builds import resolve, sha256
+import nav_metrics
 import pen_metrics
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -378,6 +379,7 @@ def run(args):
     print(f"Done in {(time.monotonic() - started) / 60:.1f} min: {run_dir}")
     print(format_table(analyze_run(run_dir)))
     pen_metrics.run(run_dir)
+    nav_metrics.run(run_dir)
     return int(any(p["exit_code"] or p["error"] for p in record["devices"][DEVICE]["passes"]))
 
 

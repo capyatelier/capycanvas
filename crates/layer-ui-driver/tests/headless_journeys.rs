@@ -2911,7 +2911,7 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     headless.close();
     assert!(rendered[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {rendered:?}");
     assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]), "canvas chrome went back: {chromes:?}");
-    assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 10, "the view readout did not change the chrome: {chromes:?}");
+    assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 5, "the view readout did not change the chrome: {chromes:?}");
     assert!(resting && chromes.last() == Some(&requested), "the canvas rests unpaired with the window chrome");
     let mut shown: Vec<f32> = views.iter().map(|[a, b, ..]| a.hypot(*b)).collect();
     shown.dedup();
@@ -2921,6 +2921,58 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     assert!(shown.iter().zip(gesture).all(|(shown, posed)| (shown / posed - 1.).abs() < 1e-4), "shown poses {shown:?} skipped or reordered {gesture:?}");
     let steps: Vec<f32> = shown.windows(2).map(|pair| pair[1] / pair[0]).collect();
     assert!(steps.iter().all(|step| (step - 1.03_f32.powi(2)).abs() < 1e-3), "zoom steps per refresh: {steps:?}");
+}
+
+fn two_finger_ui_presents(spread_step: f32, shift: f32, refreshes: usize, navigator: bool) -> u64 {
+    use ctk_headless::InputPhase;
+    let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(120.0)
+        .with_presentation_mode(PresentationMode::Manual).with_stepped_loops();
+    let headless = HeadlessApp::launch(config).expect("launch");
+    let ready = headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    headless.app().dispatch(UiAction::Customize {
+        action: layer_ui::CustomizationAction::SetPanelVisible { panel: Panel::Navigator, visible: navigator },
+    }).expect("Navigator visibility");
+    let area = ready.work_area_logical;
+    let mut center = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let fingers = |phase, center: [f32; 2], spread: f32| {
+        for (slot, side) in [(0, -1.0), (1, 1.0)] {
+            headless.inject(HeadlessEvent::Touch { slot, phase, position_logical: [center[0] + side * spread, center[1]] });
+        }
+    };
+    let mut spread = 60.0_f32;
+    let mut vblank = headless.tick_vblank();
+    fingers(InputPhase::Down, center, spread);
+    let mut presents = 0;
+    let mut camera = 0;
+    for refresh_index in 0..refreshes + 12 {
+        if refresh_index == 12 {
+            let query = quiesce(&headless);
+            (presents, camera) = (headless.app().ui_presents(), query.camera_revision);
+        }
+        for _ in 0..2 {
+            spread *= spread_step;
+            center[0] += shift;
+            fingers(InputPhase::Move, center, spread);
+        }
+        vblank = refresh(&headless, vblank).0;
+    }
+    assert!(quiesce(&headless).camera_revision > camera, "the gesture did not move the view");
+    let presents = headless.app().ui_presents() - presents;
+    fingers(InputPhase::Up, center, spread);
+    headless.close();
+    presents
+}
+
+#[test]
+fn two_finger_navigation_presents_the_window_only_for_view_changes_at_most_every_50_ms() {
+    let refreshes = 60;
+    let cadence = (refreshes as u64 * 1000).div_ceil(120 * 50) + 1;
+    let still = two_finger_ui_presents(1.0, 3.0, refreshes, false);
+    let boxed = two_finger_ui_presents(1.0, 3.0, refreshes, true);
+    let pinch = two_finger_ui_presents(1.02, 0.0, refreshes, false);
+    assert_eq!(still, 0, "a pan with an unchanged window presented the window");
+    assert!((1..=cadence).contains(&boxed), "a pan presented the Navigator box {boxed} times in {refreshes} refreshes");
+    assert!((1..=cadence).contains(&pinch), "a pinch presented the view readout {pinch} times in {refreshes} refreshes");
 }
 
 #[test]
