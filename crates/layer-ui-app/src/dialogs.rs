@@ -37,7 +37,7 @@ pub enum DialogItem {
     ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
-    PromptName, PromptDescription, PromptChoice,
+    PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
     ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Triggers(u16), PenSame, PenActions, ResetPen,
@@ -338,8 +338,8 @@ impl<'a> OpenDialog<'a> {
         use FormTarget as T;
         let action = |action| Some(Activation::Action(new_drawing(action)));
         match (self, part.item, part.target) {
-            (Self::Workspace(view), D::Header(header), _) => workspace::header(view, header, fields).map(Activation::Action),
-            (Self::Workspace(view), _, _) => workspace::activate(view, part, single_pane),
+            (Self::Workspace(view), D::Header(header), _) => workspace::header(view, header).map(Activation::Action),
+            (Self::Workspace(view), _, _) => workspace::activate(view, part, single_pane, fields),
             (_, D::Header(header), _) => self.header(header, single_pane).map(Activation::Action),
             (Self::NewDrawing(view), item, target) => {
                 let setup = &view.setup;
@@ -530,8 +530,8 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    pub(crate) fn reorderable(&self, item: DialogItem) -> bool {
-        matches!(self, Self::Workspace(view) if workspace::reorderable(view, item))
+    pub(crate) fn reorderable(&self, item: DialogItem) -> Option<usize> {
+        match self { Self::Workspace(view) => workspace::reorderable(view, item).then_some(view.rows.len()), _ => None }
     }
 
     pub(crate) fn reorder(&self, from: usize, to: usize) -> Option<UiAction> {
@@ -563,7 +563,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn page(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
-    ) -> PageDialog<'a, DialogItem, PropertyTarget> {
+    ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
             Self::NewDrawing(view) => {
@@ -605,7 +605,7 @@ impl<'a> OpenDialog<'a> {
             }
             Self::Properties(properties) =>
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
-            Self::Workspace(view) => workspace::page(view, fields, single_pane),
+            Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
                 let (side, form) = color_editor_form(view, display, fields, single_pane);
                 let side = side.map(|form| PageSidebar { kind: PaneKind::Aside, title: "", start: None, form });
@@ -637,7 +637,7 @@ impl<'a> OpenDialog<'a> {
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = match self {
-                Self::Workspace(view) => workspace::header_label(view, action, labels.0, fields),
+                Self::Workspace(view) => workspace::header_label(view, action, labels.0),
                 _ => self.header_label(action, labels),
             };
             let kind = match action {
@@ -659,12 +659,20 @@ impl<'a> OpenDialog<'a> {
             })),
             _ => (header.start.map(button), header.end.map(button)),
         };
-        PageDialog {
+        Some(PageDialog {
             title, intent, natural, presentation, start, end, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
-        }
+        })
+    }
+
+    pub(crate) fn pages(
+        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
+        pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+    ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
+        let prompt = match self { Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar), _ => None };
+        self.page(fields, labels, presentation, pool, shows_scrollbar).into_iter().chain(prompt).collect()
     }
 
     pub(crate) fn slider(&self, item: DialogItem) -> Option<(&'a NumericControl, f32)> {
@@ -814,6 +822,7 @@ fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<D
         entry: FormEntry { detail: &row.description, enabled: !view.busy, ..entry(&row.name) },
         toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: row.visible, enabled: !view.busy }),
         grip: false,
+        editor: None,
     }).collect(), drag: None });
     Form { blocks: [Some(FormBlock::Note(&view.help)), search, rows, view.empty.as_deref().map(FormBlock::Note),
         Some(FormBlock::Row(FormRow { id: DialogItem::ProfileAdd, label: "", description: "", control: FormControl::Action(&view.add), enabled: !view.busy })),

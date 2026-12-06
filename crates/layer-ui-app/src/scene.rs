@@ -421,7 +421,12 @@ pub(crate) fn update_snapshot(
     let dialog = crate::dialogs::OpenDialog::of(&next);
     let single_pane = crate::overlays::presentation(Some(&next), state.layout.resolved.as_deref(), state.last_viewport, layer_ui::DialogRole::Editor).single_pane();
     let values = dialog.as_ref().map(|dialog| dialog.field_values()).unwrap_or_default();
-    state.dialogs.sync(dialog.map_or((0, 0), |dialog| (dialog.page_key(single_pane), dialog.depth(single_pane))), values, components.focused_node(), CAPY_METRICS.typography.body.size);
+    let drafted = state.dialogs.sync(dialog.map_or((0, 0), |dialog| (dialog.page_key(single_pane), dialog.depth(single_pane))), values, components.focused_node(), CAPY_METRICS.typography.body.size);
+    if let Some(node) = drafted.and_then(|item| crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+        item, target: layer_ui_kit::components::form::FormTarget::Field }).node()) {
+        components.set_focus(Some(node));
+        components.focus_mut().set_focused_takes_text(true);
+    }
     state.dialogs.acknowledge(next.acked_action_seq);
     crate::brush_settings::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
     reconcile_rename_focus(components, crate::brush_settings::naming_node(state.snapshot.as_deref()), crate::brush_settings::naming_node(Some(&next)));

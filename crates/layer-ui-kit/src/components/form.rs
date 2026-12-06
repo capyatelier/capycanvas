@@ -94,6 +94,7 @@ pub struct ColorStage<'a> {
     pub label: &'a str,
 }
 
+#[derive(Clone, Copy)]
 pub struct FormEntry<'a> {
     pub label: &'a str,
     pub detail: &'a str,
@@ -107,7 +108,9 @@ pub struct FormEntry<'a> {
 
 pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: bool, pub enabled: bool }
 
-pub struct FormOrdered<'a> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: bool }
+pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
+
+pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub toggle: Option<FormToggle<'a>>, pub grip: bool, pub editor: Option<FormEditor<'a, I>> }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
@@ -128,7 +131,7 @@ pub enum FormBlock<'a, I> {
     Setting(FormSetting<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
-    Ordered { id: I, rows: Vec<FormOrdered<'a>>, drag: Option<OrderedDrag> },
+    Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
@@ -492,7 +495,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
                         let slots = usize::from(row.toggle.is_some()) + usize::from(row.grip);
-                        paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve((m.control + m.gap) * slots as f32));
+                        let reserve = (m.control + m.gap) * slots as f32;
+                        match &row.editor {
+                            Some(editor) => {
+                                paint_entry(ctx, theme, &m, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve));
+                                let input = Rect::new(cell.x + m.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - m.pad * 2.0 - reserve).max(m.control), m.control);
+                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid }, "", input, true);
+                            }
+                            None => paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve(reserve)),
+                        }
                         states.push(state);
                         let mut right = cell.max_x() - m.pad;
                         let mut slot = || {
@@ -1102,10 +1113,14 @@ struct FieldPress<I> { item: I, start: [f32; 2], scrubbing: bool }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
-struct FormDrag<I> { item: I, reorder: ReorderDrag<usize>, rows: Vec<Rect>, to: usize }
+struct FormDrag<I> { item: I, reorder: ReorderDrag<usize>, rows: Vec<(usize, Rect)>, count: usize, to: usize }
 
 impl<I> FormDrag<I> {
-    fn slot(&self, point: [f32; 2]) -> usize { self.rows.iter().filter(|row| row.y + row.height * 0.5 < point[1]).count() }
+    fn slot(&self, point: [f32; 2]) -> usize {
+        let (Some(&(first, top)), Some(&(last, bottom))) = (self.rows.first(), self.rows.last()) else { return 0 };
+        let pitch = ((bottom.max_y() - top.y) / (last + 1 - first) as f32).max(1.0);
+        (((point[1] - top.y) / pitch - 0.5).ceil() + first as f32).clamp(0.0, self.count as f32) as usize
+    }
 }
 
 pub struct FormHost<I: Eq + Hash> {
@@ -1113,6 +1128,7 @@ pub struct FormHost<I: Eq + Hash> {
     numbers: Numbers<I>,
     sliders: SliderGroup<I, NumericControl>,
     scroll: DialogScroll,
+    layer_scroll: DialogScroll,
     drag: Option<FormDrag<I>>,
     contact: Option<(I, Rect, [f32; 2])>,
     page: (u64, u8),
@@ -1127,7 +1143,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
+            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -1146,13 +1162,14 @@ fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<Tex
 }
 
 impl<I: Copy + Eq + Hash> FormHost<I> {
-    pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) {
+    pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) -> Option<I> {
         if self.page.0 != page { self.direction = depth.cmp(&self.page.1); }
         self.page = (page, depth);
         self.scroll.show(page);
         self.numbers.clear();
         self.scrubs.clear();
         let mut live = Vec::new();
+        let mut drafted = None;
         for (id, value) in values {
             live.push(id);
             let draft = matches!(value, FormValue::Draft(_));
@@ -1169,9 +1186,11 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 }
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
+            if draft && !field.is_open() { drafted.get_or_insert(id); }
             if !field.is_open() || (!draft && !field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
         }
         self.fields.retain(|id, _| live.contains(id));
+        drafted
     }
 
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
@@ -1197,6 +1216,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
+    pub fn layer_scroll(&self) -> &DialogScroll { &self.layer_scroll }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 
@@ -1295,9 +1315,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         focused_in(&mut self.fields, Some(node)).map(|(item, field)| events(&self.numbers, item, field.set_text(text)))
     }
 
-    pub fn lift(&mut self, item: I, from: usize, rows: Vec<Rect>, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
-        let grab = *rows.get(from)?;
-        self.drag = Some(FormDrag { item, reorder: ReorderDrag::pickup(from, event, grab), rows, to: from });
+    pub fn lift(&mut self, item: I, from: usize, rows: Vec<(usize, Rect)>, count: usize, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
+        let grab = rows.iter().find(|(index, _)| *index == from)?.1;
+        self.drag = Some(FormDrag { item, reorder: ReorderDrag::pickup(from, event, grab), rows, count, to: from });
         Some(Update::consumed().with_capture().with_rebuild())
     }
 
@@ -1306,10 +1326,15 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let tracked = drag.reorder.track(event, || 0);
         let step = tracked.intents_iter().next().copied();
         let mut update = tracked.flat_map(|_| Update::consumed());
+        let content = |point: [f32; 2], offset: f32| [point[0], point[1] + offset];
         match step {
-            Some(ReorderStep::Moved(point)) => drag.to = drag.slot(point),
+            Some(ReorderStep::Moved(point)) => {
+                let edge = drag.reorder.edge_scroll(self.scroll.viewport(), event.now_ns);
+                if self.scroll.scroll_by(edge) { update = update.with_rebuild(); }
+                drag.to = drag.slot(content(point, self.scroll.offset()));
+            }
             Some(ReorderStep::Dropped(point)) => {
-                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(point));
+                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(content(point, self.scroll.offset())));
                 self.drag = None;
                 if to != from && to != from + 1 { update.push_intent(FormEvent::Reorder { item, from, to }); }
             }

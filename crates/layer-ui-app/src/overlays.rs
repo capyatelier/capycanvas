@@ -153,11 +153,11 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY));
     let dialog = frame.snapshot.and_then(OpenDialog::of);
-    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar));
+    let pages = dialog.as_ref().map_or_else(Vec::new, |dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar));
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
-    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, page, progress, transforms: &transforms };
+    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     out.end_overlay(overlay);
@@ -199,14 +199,14 @@ fn lift_row(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &Pointer
         FormTarget::Option(row) if ctk::Pickup::Hold.lifts(ev) => row,
         _ => return None,
     };
-    if !ctx.state().snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| dialog.reorderable(part.item)) { return None; }
+    let count = ctx.state().snapshot.as_deref().and_then(OpenDialog::of)?.reorderable(part.item)?;
     let mut rows: Vec<_> = ctx.hits().iter().filter_map(|(rect, hit)| ctx.parts().with_overlay(*hit, |p| match p {
         OverlayPart::Form(FormPart { item, target: FormTarget::Option(row) }) if *item == part.item => Some((*row, *rect)),
         _ => None,
     }).flatten()).collect();
     rows.sort_by_key(|(row, _)| *row);
     rows.dedup_by_key(|(row, _)| *row);
-    ctx.state_mut().dialogs.lift(part.item, from, rows.into_iter().map(|(_, rect)| rect).collect(), ev)
+    ctx.state_mut().dialogs.lift(part.item, from, rows, count, ev)
 }
 
 pub(crate) fn form_update(ctx: &CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>) -> Update<AppIntent> {

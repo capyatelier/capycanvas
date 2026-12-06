@@ -344,9 +344,9 @@ struct PaneForms<'p, 'a, I, K> {
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
-    fn of_page(page: &'p PageDialog<'a, I, K>) -> Self {
+    fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false, style: page.style, page: Some(page.page), rows: None }
+            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None }
     }
 }
 
@@ -368,7 +368,7 @@ pub struct DialogView<'a, I = (), K = ()> {
     pub presentation: DialogPresentation,
     pub search: Option<(&'a CommandSearchView, &'a ctk::TextField)>,
     pub alert: Option<AlertPrompt>,
-    pub page: Option<PageDialog<'a, I, K>>,
+    pub pages: Vec<PageDialog<'a, I, K>>,
     pub progress: Option<ProgressDialog<'a>>,
     pub transforms: &'a dyn Fn(NodeId) -> TransformId,
 }
@@ -383,11 +383,11 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, view: DialogView<'_, I, K>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
-    if let Some(page) = &view.page { paint_page(out, &mut controls, page, &view, theme); }
+    for (layer, page) in view.pages.iter().enumerate() { paint_page(out, &mut controls, page, a11y::page_dialog_node(layer), &view, theme); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
     if let Some(progress) = &view.progress { paint_progress(out, &mut controls, progress, &view, theme); }
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
-    if view.search.is_some() || view.alert.is_some() || view.page.is_some() || view.progress.is_some() {
+    if view.search.is_some() || view.alert.is_some() || !view.pages.is_empty() || view.progress.is_some() {
         out.set_base_rect(Rect::new(0.0, 0.0, view.viewport[0], view.viewport[1]), false);
     }
     controls.parts
@@ -426,25 +426,25 @@ fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f3
 
 fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, view: &DialogView<'_, I, K>, theme: &CapyTheme,
+    page: &PageDialog<'p, I, K>, dialog: NodeId, view: &DialogView<'_, I, K>, theme: &CapyTheme,
 ) {
-    let motion = view.motion(a11y::PAGE_DIALOG_NODE_ID, page.presentation);
+    let motion = view.motion(dialog, page.presentation);
     let (viewport, motion) = (view.viewport, DialogMotion { sheet: motion.sheet || page.intent.role == layer_ui::DialogRole::CanvasPanel, ..motion });
     if page.intent.role == layer_ui::DialogRole::CanvasPanel {
-        return paint_alert_page(out, controls, page, viewport, theme, false, motion);
+        return paint_alert_page(out, controls, page, dialog, viewport, theme, false, motion);
     }
     if let (layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) = (page.intent.frame, page.presentation) {
-        return paint_alert_page(out, controls, page, viewport, theme, prefer_wide, motion);
+        return paint_alert_page(out, controls, page, dialog, viewport, theme, prefer_wide, motion);
     }
     let frame = page_frame(page.presentation, viewport, page.natural, 0.0, 0.0);
     let layout = frame.layout([0.0, frame.area.height, 0.0]);
-    let initial = page.end.as_ref().or(page.start.as_ref()).map_or(a11y::PAGE_DIALOG_NODE_ID, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
+    let initial = page.end.as_ref().or(page.start.as_ref()).map_or(dialog, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
     let owner = controls.owner;
     DialogSurface {
         class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.title, description: "",
-        parent: a11y::ROOT_NODE_ID, dialog: a11y::PAGE_DIALOG_NODE_ID, initial_focus: initial, modal: true,
+        parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
-    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, rect, style, theme) });
+    }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, theme) });
 }
 
 fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
@@ -465,13 +465,13 @@ fn header_button<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
 }
 
 fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
-    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect, title: &'p str,
+    ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, rect: Rect, title: &'p str, dialog: NodeId,
     [start, end]: [Option<&PageButton<'p, I>>; 2], style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
     let [pad_x, pad_y] = theme.metrics.form.header_pad;
     let bar = Rect::new(rect.x + pad_x, rect.y + pad_y, rect.width - pad_x * 2.0, rect.height - pad_y * 2.0);
     let (start, end) = (start.map(|b| header_button(controls, b, theme)), end.map(|b| header_button(controls, b, theme)));
-    DialogHeaderBar { title, start, end, dialog: a11y::PAGE_DIALOG_NODE_ID, owner: controls.owner }.paint(ctx, theme, style, bar);
+    DialogHeaderBar { title, start, end, dialog, owner: controls.owner }.paint(ctx, theme, style, bar);
 }
 
 fn alert_response(class: CapyButton) -> CapyButton {
@@ -484,7 +484,7 @@ fn alert_response(class: CapyButton) -> CapyButton {
 
 fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'p, I, K>, viewport: [f32; 2], theme: &CapyTheme, prefer_wide: bool, motion: DialogMotion,
+    page: &PageDialog<'p, I, K>, dialog: NodeId, viewport: [f32; 2], theme: &CapyTheme, prefer_wide: bool, motion: DialogMotion,
 ) {
     let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
     let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Alert };
@@ -494,7 +494,7 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         DialogResponse { label: button.label, class: alert_response(button.class), node: part.node().expect("form parts have nodes"), hit: controls.hit(part), enabled: button.enabled }
     }).collect();
     let owner = controls.owner;
-    let mut content = AlertContent { heading: page.title, body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog: a11y::PAGE_DIALOG_NODE_ID, owner };
+    let mut content = AlertContent { heading: page.title, body: "", responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, dialog, owner };
     let widths = content.widths(out, theme, &style);
     let padding = layer_ui::alert_dialog_padding(viewport[1]);
     let metrics = AlertMetrics {
@@ -513,13 +513,13 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     let mut frame = presented_frame(presentation, viewport, alert.width, padding * 0.5, style.gap, heights);
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
-    let initial = responses.last().map_or(a11y::PAGE_DIALOG_NODE_ID, |response| response.node);
+    let initial = responses.last().map_or(dialog, |response| response.node);
     DialogSurface {
         class, viewport, layout, role: Role::AlertDialog, author: "page-dialog", label: page.title, description: "",
-        parent: a11y::ROOT_NODE_ID, dialog: a11y::PAGE_DIALOG_NODE_ID, initial_focus: initial, modal: true,
+        parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
-        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page), layout.body, theme, style),
+        DialogSlot::Body => paint_page_body(ctx, controls, &PaneForms::of_page(page, dialog), layout.body, theme, style),
         _ => content.paint(ctx, theme, style, slot, rect),
     });
 }
@@ -566,7 +566,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
 
 fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    page: &PageDialog<'_, I, K>, card: Rect, style: &ctk::DialogStyle, theme: &CapyTheme,
+    page: &PageDialog<'_, I, K>, dialog: NodeId, card: Rect, style: &ctk::DialogStyle, theme: &CapyTheme,
 ) {
     let owner = controls.owner;
     let (f, c) = (&theme.metrics.form, &theme.palette);
@@ -588,18 +588,18 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(c.sidebar).finish();
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
-        paint_page_header(ctx, controls, bar, side.title, [side.start.as_ref(), None], style, theme);
+        paint_page_header(ctx, controls, bar, side.title, dialog, [side.start.as_ref(), None], style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, bar.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }
-    paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header), page.title, [page.start.as_ref(), page.end.as_ref()], style, theme);
+    paint_page_header(ctx, controls, Rect::new(pane.x, pane.y, pane.width, header), page.title, dialog, [page.start.as_ref(), page.end.as_ref()], style, theme);
     let mut body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header).max(0.0));
     if let Some(side) = page.side.as_ref().filter(|side| side.kind == PaneKind::Aside) {
         let margin = f.sheet_margin;
         let aside = Rect::new(body.x + margin, body.y + margin, (body.width * ASIDE_SHARE).clamp(ASIDE_WIDTH[0], ASIDE_WIDTH[1]), (body.height - margin * 2.0).max(0.0));
         side.form.paint(ctx, theme, aside, page.style,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: aside, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
         body = Rect::new(aside.max_x(), body.y, (body.max_x() - aside.max_x()).max(0.0), body.height);
     }
     let (margin, width) = match page.style {
@@ -612,7 +612,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         shows_scrollbar: page.shows_scrollbar };
     page.page.paint(ctx, style, body, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
         page.form.paint(ctx, theme, column, page.style,
-            &mut FormBinding { owner, parent: a11y::PAGE_DIALOG_NODE_ID, clip: body, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part| bind(controls, part), thumb: &mut thumb, rows: None });
     }));
 }
 
