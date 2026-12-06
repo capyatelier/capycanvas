@@ -206,6 +206,8 @@ pub struct UiSnapshot {
     pub document_properties: Option<Arc<crate::DocumentPropertiesPublished>>,
     pub color_editor: Option<Arc<crate::ColorEditorDialogView>>,
     pub import_prompt: Option<Arc<crate::ImportPromptView>>,
+    pub saved_profiles: Arc<[crate::saved_profiles::SavedProfile]>,
+    pub profile_manager: Option<Arc<crate::saved_profiles::ProfileManagerView>>,
     pub source_dialog: Option<Arc<crate::SourceDialogView>>,
     pub color_change_dialog: Option<Arc<crate::ColorChangeDialogView>>,
     pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
@@ -477,7 +479,7 @@ impl UiSnapshot {
             workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
-            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None,
+            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -691,6 +693,7 @@ impl UiSnapshot {
             export_dialog: self.export_dialog.clone(), document_properties: self.document_properties.clone(),
             brush_settings: self.brush_settings.clone(),
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
+            saved_profiles: self.saved_profiles.clone(), profile_manager: self.profile_manager.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
@@ -820,6 +823,8 @@ impl UiSnapshot {
             next.export_dialog = session.export_dialog().map(Arc::new);
             next.document_properties = session.document_properties().map(Arc::new);
             next.import_prompt = session.import_prompt().map(Arc::new);
+            next.saved_profiles = session.saved_profiles().clone();
+            next.profile_manager = session.profile_manager().map(Arc::new);
             next.source_dialog = session.source_dialog().map(Arc::new);
             next.color_change_dialog = session.color_change_dialog().map(Arc::new);
         }

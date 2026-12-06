@@ -31,6 +31,8 @@ pub mod photo_reader;
 #[cfg(not(target_arch="wasm32"))]
 pub mod preparation;
 #[cfg(not(target_arch="wasm32"))]
+pub mod profiles;
+#[cfg(not(target_arch="wasm32"))]
 pub use preparation::PreparationWake;
 #[cfg(not(target_arch="wasm32"))]
 pub mod scene;

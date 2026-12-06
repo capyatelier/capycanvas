@@ -1,10 +1,10 @@
 use crate::{ExportProfile, Localizer, PackageAction, PackageView, PackageViewSummary, profile_library::ProfilePickerPurpose};
-use layer_core::color::{ColorProfile, ProfileChannels, source::{SourceChannels, SourceImage}};
+use layer_core::color::{ColorProfile, ProfileChannels, source::{SourceChannels, SourceImage, SourceInterpretation}};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub(crate) enum ImportPrompt {
-    Interpret { request: u32, choices: Vec<ExportProfile>, selected: usize, decision: Option<ImportDecision> },
+    Interpret { request: u32, source: SourceInterpretation, choices: Vec<ExportProfile>, selected: usize, decision: Option<ImportDecision> },
     Package { request: u32, view: PackageView, decision: Option<ImportDecision> },
 }
 
@@ -34,6 +34,7 @@ pub enum ImportPromptView {
         label: Arc<str>,
         choices: Vec<String>,
         selected: usize,
+        purpose: ProfilePickerPurpose,
         confirm: Arc<str>,
         cancel: Arc<str>,
     },
@@ -66,11 +67,24 @@ impl ImportPrompt {
         for profile in ProfilePickerPurpose::Source(source.interpretation.channels).standard() {
             if !choices.contains(&profile) { choices.push(profile); }
         }
-        Self::Interpret { request, choices, selected: 0, decision: None }
+        Self::Interpret { request, source: source.interpretation.clone(), choices, selected: 0, decision: None }
     }
 
     pub(crate) fn request(&self) -> u32 {
         match self { Self::Interpret { request, .. } | Self::Package { request, .. } => *request }
+    }
+
+    pub(crate) fn source(&self) -> Option<&SourceInterpretation> {
+        match self { Self::Interpret { source, decision: None, .. } => Some(source), _ => None }
+    }
+
+    pub(crate) fn choose(&mut self, profile: ExportProfile) -> Result<(), String> {
+        let Self::Interpret { choices, selected, decision: None, .. } = self else { return Err("No import choice is open".into()) };
+        *selected = choices.iter().position(|choice| *choice == profile).unwrap_or_else(|| {
+            choices.push(profile);
+            choices.len() - 1
+        });
+        Ok(())
     }
 
     pub(crate) fn decided(&self) -> bool {
@@ -99,11 +113,12 @@ impl ImportPrompt {
 
     pub(crate) fn view(&self, localizer: &Localizer) -> ImportPromptView {
         match self {
-            Self::Interpret { request, choices, selected, .. } => {
+            Self::Interpret { request, source, choices, selected, .. } => {
                 let copy = crate::color_feature_copy::ProfileCopy::new(localizer);
                 ImportPromptView::Interpret {
                     id: *request, dialog: copy.dialog, title: copy.interpret_title, help: copy.interpret_help, label: copy.interpret_as,
                     choices: choices.iter().map(|profile| profile.display_name(localizer)).collect(), selected: *selected,
+                    purpose: ProfilePickerPurpose::Source(source.channels),
                     confirm: copy.use_profile, cancel: copy.common.cancel,
                 }
             }

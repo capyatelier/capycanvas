@@ -205,10 +205,11 @@ impl ProofSimulation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrintProofEdit {
     Profile { space: layer_core::color::RgbSpace },
+    Saved { profile: ExportProfile },
     Intent { value: RenderingIntent },
     Simulation { value: ProofSimulation },
     BlackPointCompensation { enabled: bool },
@@ -271,6 +272,7 @@ impl PrintProofSettings {
     pub fn edit(&mut self, edit: PrintProofEdit) {
         match edit {
             PrintProofEdit::Profile { space } => self.profile = Some(ExportProfile::builtin(space)),
+            PrintProofEdit::Saved { profile } => self.profile = Some(profile),
             PrintProofEdit::Intent { value } => self.intent = value,
             PrintProofEdit::Simulation { value } => self.simulation = value,
             PrintProofEdit::BlackPointCompensation { enabled } if self.bpc_available() => self.bpc = enabled,

@@ -40,7 +40,7 @@ pub struct PreparedProof {
     pub owner: u64,
     pub edit: bool,
     pub preparation: layer_ui::proof_workflow::ProofPreparation,
-    pub result: Result<Arc<layer_color::ProofLut>, layer_ui::ColorFeatureError>,
+    pub result: Result<(Arc<layer_color::ProofLut>, bool), layer_ui::ColorFeatureError>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -771,6 +771,7 @@ pub struct PreferencesView {
     pub capture_icon: Option<crate::ShortcutCaptureIcon>,
     pub error: Option<String>,
     pub empty: bool,
+    pub profile_library: Option<[String; 3]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1908,6 +1909,10 @@ impl PreferencesState {
             capture_icon: capture.as_ref().map(ShortcutCapture::icon),
             capture,
             error: self.error.clone(),
+            profile_library: (self.page == SettingsPage::Color).then(|| {
+                let copy = crate::color_feature_copy::ProfileCopy::new(localizer);
+                [copy.library_title.to_string(), copy.menu_help.to_string(), copy.manage.to_string()]
+            }),
         }
     }
     pub(crate) fn edit(

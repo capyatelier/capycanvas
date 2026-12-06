@@ -1870,6 +1870,70 @@ fn repairing_and_rasterizing_a_photo_source_compare_before_they_apply() {
 }
 
 #[test]
+fn a_profile_added_from_the_photo_prompt_is_saved_for_export_and_managed() {
+    use ctk_runtime::services::FileChoice;
+    use layer_core::color::{ColorProfile, RgbSpace};
+    use layer_ui::{ImportPromptAction, ImportPromptView, saved_profiles::{ProfileTarget, SavedProfileAction as P}};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("saved-profiles");
+    let photo = directory.join("Untagged.jpg");
+    untagged_jpeg(&photo);
+    let icc = directory.join("Printer.icc");
+    std::fs::write(&icc, layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::AdobeRgb)).unwrap()).unwrap();
+    let storage = directory.join("storage");
+    let headless = HeadlessApp::launch(HeadlessAppConfig { storage_roots: Some(layer_ui_owner::StorageRoots::within(&storage)), ..Default::default() }).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    let saved = |action| app.dispatch(UiAction::SavedProfile { action }).unwrap();
+    let mut settings = snapshot().settings.settings.clone();
+    settings.photo_open.missing_profile = layer_ui::MissingProfilePolicy::Ask;
+    app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&photo)]));
+    app.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    assert!(settled(&|s| matches!(s.import_prompt.as_deref(), Some(ImportPromptView::Interpret { .. }))), "the untagged photo asks for its profile");
+    let id = snapshot().import_prompt.as_ref().unwrap().id();
+
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&icc)]));
+    saved(P::Add { target: Some(ProfileTarget::Interpret { id }) });
+    let chosen = |s: &layer_ui::UiSnapshot| matches!(s.import_prompt.as_deref(),
+        Some(ImportPromptView::Interpret { choices, selected, .. }) if *selected + 1 == choices.len() && choices.len() > RgbSpace::ALL.len());
+    assert!(settled(&|s| s.saved_profiles.len() == 1 && chosen(s)), "the added profile is saved and chosen for the photo");
+    app.dispatch(UiAction::ImportPrompt { id, action: ImportPromptAction::Use }).unwrap();
+    assert!(settled(&|s| s.import_prompt.is_none() && s.host.requests.is_empty() && s.host.host_error.is_none()), "the photo opens");
+
+    app.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    assert!(settled(&|s| s.export_dialog.is_some()), "Export opens");
+    let export = snapshot().export_dialog.as_ref().unwrap().id;
+    let profile = snapshot().saved_profiles[0].clone();
+    let name = profile.display_name(&snapshot().settings.localization);
+    saved(P::Use { target: ProfileTarget::Export { id: export }, id: profile.id.clone() });
+    assert!(settled(&|s| s.export_dialog.as_ref().is_some_and(|published| {
+        let view = &published.view;
+        view.profiles.iter().find(|choice| choice.value == view.fields.profile).is_some_and(|choice| &*choice.label == name.as_str())
+    })), "Export uses the saved profile");
+    app.dispatch(UiAction::RespondExportDialog { id: export, export: false }).unwrap();
+    assert!(settled(&|s| s.export_dialog.is_none() && s.host.requests.is_empty()));
+
+    saved(P::Manage);
+    assert!(settled(&|s| s.profile_manager.as_ref().is_some_and(|view| !view.busy && view.rows.len() == 1 && view.rows[0].visible)), "the manager lists it");
+    saved(P::Show { id: profile.id.clone(), visible: false });
+    assert!(settled(&|s| s.profile_manager.as_ref().is_some_and(|view| !view.busy && !view.rows[0].visible)), "it can be hidden from menus");
+    saved(P::Remove { id: profile.id.clone() });
+    assert!(settled(&|s| s.profile_manager.as_ref().is_some_and(|view| !view.busy && view.rows.is_empty()) && s.saved_profiles.is_empty()), "and removed");
+    saved(P::Close);
+    assert!(settled(&|s| s.profile_manager.is_none()));
+    assert!(icc.exists(), "removing a saved profile keeps the original file");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn opening_an_untagged_photo_asks_for_its_profile_when_settings_ask() {
     use ctk_runtime::services::FileChoice;
     use layer_ui::{ImportPromptAction, ImportPromptView};

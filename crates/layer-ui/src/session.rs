@@ -322,6 +322,7 @@ pub struct UiSession<R: CanvasRenderer> {
     preview_target: u64,
     paper_preview: effects::PaperPreview,
     papers: crate::paper_library::PaperLibrary,
+    pub(crate) profiles: crate::saved_profiles::SavedProfiles,
     object_motion: Option<object_motion::ObjectMotion>,
     property_editor:effects::PropertyEditorState,
     pub(crate) layer_drop_receipt: Option<std::sync::Arc<crate::LayerDropReceipt>>,
@@ -619,6 +620,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             preview_target: 0,
             paper_preview: Default::default(),
             papers: Default::default(),
+            profiles: Default::default(),
             object_motion: None,
             property_editor:Default::default(),
             layer_drop_receipt: None,
@@ -4696,6 +4698,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::RespondExportDialog { id, export } => (self.respond_export_dialog(id, export)?, false),
             UiAction::ImportPrompt { id, action } => (self.import_prompt_action(id, action)?, false),
+            UiAction::SavedProfile { action } => (self.saved_profile_action(action)?, false),
             UiAction::SourceDialog { id, action } => (self.source_dialog_action(id, action)?, false),
             UiAction::ColorChangeDialog { id, action } => (self.color_change_dialog_action(id, action)?, false),
             UiAction::RespondDocumentProperties { id, appearance } => {

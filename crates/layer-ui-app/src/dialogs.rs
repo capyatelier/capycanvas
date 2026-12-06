@@ -9,9 +9,10 @@ use layer_ui::{
     Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot, WorkspaceView,
 };
+use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    ColorStage, Form, FormBlock, FormChip, FormControl, FormEntry, FormField, FormHost, FormOption, FormPart, FormRow, FormSwatch, FormTarget, FormValue, TileSize,
+    ColorStage, Form, FormBlock, FormChip, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormSwatch, FormTarget, FormToggle, FormValue, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::overlays::{PageButton, PageDialog};
@@ -33,7 +34,7 @@ pub enum DialogItem {
     ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
     ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
     ExportProfile, ExportPrintProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
-    PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither,
+    PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
@@ -75,6 +76,7 @@ pub(crate) enum OpenDialog<'a> {
     ImportPrompt(&'a ImportPromptView),
     Source(&'a SourceDialogView),
     ColorChange(&'a ColorChangeDialogView),
+    ProfileManager(&'a ProfileManagerView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -109,7 +111,8 @@ pub(super) fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, D
 
 impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
-        snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None)))
+        snap.profile_manager.as_deref().map(Self::ProfileManager)
+            .or_else(|| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))))
             .or_else(|| snap.document.new_drawing.as_ref().map(Self::NewDrawing)).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
@@ -131,7 +134,7 @@ impl<'a> OpenDialog<'a> {
                 view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => false,
             Self::Export(export) => export.view.page != ExportDialogPage::Root,
-            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => false,
+            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) => false,
             Self::Workspace(view) => workspace::subpage(view, single_pane),
             Self::ColorEditor(view, _) => view.editor.route == ColorEditorRoute::Swatches,
         }
@@ -156,6 +159,7 @@ impl<'a> OpenDialog<'a> {
             Self::ImportPrompt(prompt) => ctk::hash_key(("import-prompt", prompt.id(), matches!(prompt, ImportPromptView::Package { .. }))),
             Self::Source(view) => ctk::hash_key(("source-edit", view.id)),
             Self::ColorChange(view) => ctk::hash_key(("color-change", view.id)),
+            Self::ProfileManager(view) => ctk::hash_key(("profile-manager", view.search.is_some())),
         }
     }
 
@@ -205,6 +209,7 @@ impl<'a> OpenDialog<'a> {
                 }
             }
             Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => Vec::new(),
+            Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
@@ -222,6 +227,7 @@ impl<'a> OpenDialog<'a> {
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) => None,
             Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => None,
+            Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
         };
@@ -243,6 +249,8 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
             (Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
+            (Self::ProfileManager(_), DialogEscape::ClearSearch) => Some(saved_profile(SavedProfileAction::Search { query: String::new() })),
+            (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
         }
     }
 
@@ -293,10 +301,11 @@ impl<'a> OpenDialog<'a> {
             (Self::Source(view), _) => Some(UiAction::SourceDialog { id: view.id, action: SourceDialogAction::Cancel }),
             (Self::ColorChange(view), DialogHeaderAction::Primary) => view.ready.then(|| color_change(view, ColorChangeDialogAction::Apply)),
             (Self::ColorChange(view), _) => Some(color_change(view, ColorChangeDialogAction::Cancel)),
+            (Self::ProfileManager(_), _) => Some(saved_profile(SavedProfileAction::Close)),
         }
     }
 
-    pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>) -> Option<Activation> {
+    pub(crate) fn activate(&self, part: FormPart<DialogItem>, single_pane: bool, fields: &FormHost<DialogItem>, library: Library<'_>) -> Option<Activation> {
         use DialogItem as D;
         use FormTarget as T;
         let action = |action| Some(Activation::Action(new_drawing(action)));
@@ -384,7 +393,7 @@ impl<'a> OpenDialog<'a> {
             (Self::ImageSize(view), D::Resample, _) => Some(menu(&view.resample_label,
                 view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
                 |resample| image_size(ImageSizeAction::Resample { resample }))),
-            (Self::Export(export), item, target) => export_activation(export, item, target),
+            (Self::Export(export), item, target) => export_activation(export, item, target, library),
             (Self::Properties(properties), D::PropertiesAppearance, _) =>
                 Some(Activation::Action(UiAction::RespondDocumentProperties { id: properties.id, appearance: true })),
             (Self::ColorEditor(view, _), item, target) => {
@@ -410,13 +419,15 @@ impl<'a> OpenDialog<'a> {
                     _ => None,
                 }
             }
-            (Self::ImportPrompt(ImportPromptView::Interpret { id, label, choices, selected, .. }), D::InterpretProfile, _) =>
-                Some(menu(label, choices.iter().enumerate().map(|(index, name)| (index, name.clone(), true)), *selected,
-                    |index| UiAction::ImportPrompt { id: *id, action: ImportPromptAction::Pick { index } })),
+            (Self::ImportPrompt(ImportPromptView::Interpret { id, label, choices, selected, purpose, .. }), D::InterpretProfile, _) =>
+                Some(with_library(menu(label, choices.iter().enumerate().map(|(index, name)| (index, name.clone(), true)), *selected,
+                    |index| UiAction::ImportPrompt { id: *id, action: ImportPromptAction::Pick { index } }), purpose, library, ProfileTarget::Interpret { id: *id })),
             (Self::Source(SourceDialogView { id, profile: Some((label, choices, selected)), .. }), D::SourceProfile, _) =>
                 Some(menu(label, choices.iter().enumerate().map(|(index, name)| (index, name.clone(), true)), *selected,
                     |index| UiAction::SourceDialog { id: *id, action: SourceDialogAction::Pick { index } })),
             (Self::ColorChange(view), item, _) => color_change_activation(view, item),
+            (Self::ProfileManager(view), item, target) => profile_manager_activation(view, item, target),
+            (Self::Preferences(_), D::ProfileLibrary, _) => Some(Activation::Action(saved_profile(SavedProfileAction::Manage))),
             (Self::ImportPrompt(prompt @ ImportPromptView::Package { .. }), D::PackageCopy | D::PackageExport, _) => Some(Activation::Action(UiAction::ImportPrompt {
                 id: prompt.id(), action: ImportPromptAction::Package { action: if part.item == D::PackageCopy { PackageAction::CopyOriginal } else { PackageAction::ExportPreview } },
             })),
@@ -433,6 +444,9 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent, fields: &FormHost<DialogItem>) -> Option<UiAction> {
         if let Self::Workspace(view) = self { return workspace::commit(view, item, event, fields); }
+        if let (Self::ProfileManager(_), DialogItem::ProfileSearch, TextFieldEvent::Edited(query)) = (self, item, event) {
+            return Some(saved_profile(SavedProfileAction::Search { query: query.clone() }));
+        }
         match (self, event) {
             (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
@@ -533,6 +547,7 @@ impl<'a> OpenDialog<'a> {
             Self::ImportPrompt(prompt) => import_prompt_form(prompt),
             Self::Source(view) => (view.dialog, &*view.title, [0.0; 2], None, source_form(view)),
             Self::ColorChange(view) => (view.dialog, &*view.title, [0.0; 2], None, color_change_form(view)),
+            Self::ProfileManager(view) => (view.dialog, &*view.title, view.size, None, profile_manager_form(view, fields)),
         };
         let mut header = intent.header(self.subpage(single_pane));
         if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
@@ -600,13 +615,14 @@ impl<'a> OpenDialog<'a> {
             (Self::Source(view), _) => (&view.cancel, true, CapyButton::Standard),
             (Self::ColorChange(view), DialogHeaderAction::Primary) => (&view.apply, view.ready, CapyButton::Accent),
             (Self::ColorChange(view), _) => (&view.cancel, true, CapyButton::Standard),
+            (Self::ProfileManager(view), _) => (&view.close, !view.busy, CapyButton::Standard),
         }
     }
 }
 
 fn export_action(export: &ExportDialogPublished, action: ExportDialogAction) -> UiAction { UiAction::ExportDialog { id: export.id, action } }
 
-fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: FormTarget) -> Option<Activation> {
+fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: FormTarget, library: Library<'_>) -> Option<Activation> {
     use DialogItem as D;
     use ExportDialogAction as A;
     let (view, copy) = (&export.view, &export.view.copy);
@@ -626,7 +642,8 @@ fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: F
         (D::ExportEnlarge, _) => act(A::Enlarge { enabled: !view.enlarge }),
         (D::ExportResolution, _) => Some(choices(&copy.resolution, &view.resolutions, &view.fields.resolution,
             |value| edit(ExportDraftAction::Resolution(value.clone())))),
-        (D::ExportProfile, _) => Some(choices(&copy.profile, &view.profiles, &view.fields.profile, |index| export_action(export, A::PickProfile { index: *index }))),
+        (D::ExportProfile, _) => Some(choices(&copy.profile, &view.profiles, &view.fields.profile, |index| export_action(export, A::PickProfile { index: *index })))
+            .map(|menu| if view.profile_import { with_library(menu, &layer_ui::profile_library::ProfilePickerPurpose::Output, library, ProfileTarget::Export { id: export.id }) } else { menu }),
         (D::ExportDepth, _) => Some(choices(&copy.depth, &view.depths, &view.fields.depth, |value| edit(ExportDraftAction::Depth(*value)))),
         (D::ExportBackground, _) => Some(choices(&copy.background, &view.backgrounds, &view.fields.background, |value| edit(ExportDraftAction::Background(*value)))),
         (D::ExportDither, _) => act(A::Dither { enabled: !view.dither }),
@@ -652,6 +669,46 @@ fn source_form(view: &SourceDialogView) -> Form<'_, DialogItem> {
     Form { blocks: [Some(FormBlock::Note(&view.body)), current, profile, view.explanation.as_deref().map(FormBlock::Note),
         Some(FormBlock::Comparison { labels: [&view.labels[0], &view.labels[1]], textures: view.ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))),
             aspect: width as f32 / height.max(1) as f32 }),
+        view.error.as_deref().map(FormBlock::Note)].into_iter().flatten().collect() }
+}
+
+fn saved_profile(action: SavedProfileAction) -> UiAction { UiAction::SavedProfile { action } }
+
+pub(crate) type Library<'a> = (&'a [SavedProfile], &'a layer_ui::Localizer);
+
+fn with_library(activation: Activation, purpose: &layer_ui::profile_library::ProfilePickerPurpose, (saved, localizer): Library<'_>, target: ProfileTarget) -> Activation {
+    let Activation::Menu(mut menu) = activation else { return activation };
+    menu.sections.extend(layer_ui::saved_profiles::library_sections(purpose, None, saved, target, localizer));
+    Activation::Menu(menu)
+}
+
+fn profile_manager_activation(view: &ProfileManagerView, item: DialogItem, target: FormTarget) -> Option<Activation> {
+    match (item, target) {
+        (DialogItem::ProfileAdd, _) => Some(Activation::Action(saved_profile(SavedProfileAction::Add { target: None }))),
+        (DialogItem::ProfileRows, FormTarget::Toggle(index)) => view.rows.get(index)
+            .map(|row| Activation::Action(saved_profile(SavedProfileAction::Show { id: row.id.clone(), visible: !row.visible }))),
+        (DialogItem::ProfileRows, FormTarget::Option(index)) => view.rows.get(index).map(|row| {
+            let item = |label: &str, selected, action| ContextMenuItem { page: None, icon: None, label: label.to_owned(), selected, exclusive: false,
+                action: Some(saved_profile(action)), enabled: !view.busy, hint: String::new(), bindings: Vec::new(), sections: Vec::new() };
+            Activation::Menu(ContextMenu { title: row.name.clone(), sections: vec![
+                vec![item(&view.show, Some(row.visible), SavedProfileAction::Show { id: row.id.clone(), visible: !row.visible })],
+                vec![item(&view.remove, None, SavedProfileAction::Remove { id: row.id.clone() })],
+            ] })
+        }),
+        _ => None,
+    }
+}
+
+fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    let search = view.search.as_ref().map(|(_, placeholder)| row(DialogItem::ProfileSearch, "",
+        FormControl::Field { field: fields.field(DialogItem::ProfileSearch), placeholder, unit: "", steps: false }));
+    let rows = (!view.rows.is_empty()).then(|| FormBlock::Ordered { id: DialogItem::ProfileRows, rows: view.rows.iter().map(|row| FormOrdered {
+        entry: FormEntry { detail: &row.description, enabled: !view.busy, ..entry(&row.name) },
+        toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: row.visible, enabled: !view.busy }),
+        grip: false,
+    }).collect(), drag: None });
+    Form { blocks: [Some(FormBlock::Note(&view.help)), search, rows, view.empty.as_deref().map(FormBlock::Note),
+        Some(FormBlock::Row(FormRow { id: DialogItem::ProfileAdd, label: "", description: "", control: FormControl::Action(&view.add), enabled: !view.busy })),
         view.error.as_deref().map(FormBlock::Note)].into_iter().flatten().collect() }
 }
 
@@ -1041,6 +1098,9 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             blocks.push(FormBlock::Row(FormRow { id, label: &pref.title, description: &pref.description, control, enabled: pref.enabled }));
             if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Medium }); }
         }
+    }
+    if let Some([title, help, manage]) = &view.profile_library {
+        blocks.push(FormBlock::Row(FormRow { id: DialogItem::ProfileLibrary, label: title, description: help, control: FormControl::Action(manage), enabled: true }));
     }
     shortcuts::trigger_blocks(view, &mut blocks);
     Form { blocks }

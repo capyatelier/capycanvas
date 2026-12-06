@@ -148,6 +148,9 @@ impl ProofPreparation {
             _ => None,
         }
     }
+    pub fn replaced(&self) -> Option<&ProofRecipe> {
+        self.preservation().and(self.original.recipe.as_ref())
+    }
     pub fn apply<R: CanvasRenderer>(
         &self,
         s: &mut UiSession<R>,

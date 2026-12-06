@@ -14,6 +14,7 @@ use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, at
 
 mod clipboard;
 mod color;
+mod profiles;
 
 type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
 type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
@@ -38,6 +39,7 @@ enum ResultKind {
     SourcePrepared(Result<SourcePrepared, String>),
     SourceCompared(Result<(Pixels, Pixels), String>, u64),
     Color(color::ColorResult),
+    Profiles(profiles::ProfileResult),
     Exported(Result<(), String>, Result<(), ColorFeatureError>),
     Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
     Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
@@ -321,6 +323,8 @@ pub(super) struct HostRequests {
     parked: HashMap<RequestId, Parked>,
     sources: HashMap<RequestId, SourceEdit>,
     colors: HashMap<RequestId, color::ColorEdit>,
+    library: Arc<[layer_ui::saved_profiles::SavedProfile]>,
+    profiles_listed: bool,
     preview: Option<PreviewJob>,
     before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
@@ -331,7 +335,7 @@ pub(super) struct HostRequests {
 impl HostRequests {
     pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
-            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), preview: None, before: None,
+            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
@@ -577,6 +581,10 @@ impl HostRequests {
     }
 
     fn choose(&self, id: RequestId, chooser: Chooser) {
+        self.choose_into(id, chooser, ResultKind::Picked);
+    }
+
+    fn choose_into(&self, id: RequestId, chooser: Chooser, picked: impl FnOnce(Result<FileChoice, ServiceError>) -> ResultKind + Send + 'static) {
         let (owner, services, platform) = (self.owner.clone(), self.services.clone(), self.platform.clone());
         let Chooser { mut request, folder } = chooser;
         let spawned = std::thread::Builder::new().name("capy-file-chooser".into()).spawn(move || {
@@ -589,7 +597,7 @@ impl HostRequests {
                     && let Some(path) = files.first().and_then(|file| file.local_path()) {
                     let _ = roots.remember_folder(*folder, path);
                 }
-                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Picked(result) }));
+                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: picked(result) }));
             }));
         });
         if spawned.is_err() {
@@ -650,7 +658,7 @@ impl HostRequests {
     }
 
     fn begin_dialog(&mut self, id: RequestId, session: &mut Session, source: DocumentExport, presets: ExportPresets) -> Result<UiChange, String> {
-        let capabilities = ExportDialogCapabilities { profile_import: false, formats: vec![ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg,
+        let capabilities = ExportDialogCapabilities { profile_import: true, formats: vec![ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg,
             ExportFormat::Webp, ExportFormat::PngHdr, ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::Exr] };
         let profiles = layer_ui::ExportForm::new_localized(session.engine().document(), session.localization()).profiles;
         session.begin_export_dialog(id.request, ExportDialogContext::new(source, capabilities, profiles), presets)?;
@@ -731,6 +739,7 @@ impl HostRequests {
         let drawing = session.engine().document().owner;
         let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut changes = Vec::new();
+        regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
@@ -883,6 +892,7 @@ impl HostRequests {
                 return Ok(selected.then_some(change));
             }
             ResultKind::Color(color::ColorResult::Compared(revision, result)) => return self.color_compared(tabs, active, id, revision, result),
+            ResultKind::Profiles(result) => return self.profile_result(active, id, result),
             ResultKind::Preset(result) => {
                 let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
                 let action = ExportDialogAction::PresetResult { result: Box::new(result) };
@@ -1038,7 +1048,7 @@ impl HostRequests {
             ResultKind::Dropped(..) | ResultKind::Keymap(_) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
-            ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) => unreachable!("handled before retiring the job"),
+            ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) | ResultKind::Profiles(_) => unreachable!("handled before retiring the job"),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))

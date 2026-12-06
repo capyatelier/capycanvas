@@ -197,11 +197,13 @@ fn paint_print_controls(ctx: &mut PanelContentContext<'_>, content: Rect) {
                 C::Profile => {
                     let selected = print.profile_name.as_ref().map(|name| layer_ui::ExportProfileCaption::for_name(name.clone()).message(loc));
                     let chosen = selected.unwrap_or_else(|| loc.text(layer_ui::MessageId::COLOR_FEATURES_PROOF_PROFILE_CHOICE).to_string());
-                    let model = (enabled && (print.profile_name.is_none() || print.builtin_profile.is_some())).then(|| ContextMenu {
-                        title: label.to_string(), sections: vec![layer_ui::profile_library::ProfilePickerPurpose::Proof.standard().into_iter().filter_map(|profile| {
+                    let purpose = layer_ui::profile_library::ProfilePickerPurpose::Proof;
+                    let model = enabled.then(|| ContextMenu {
+                        title: label.to_string(), sections: std::iter::once(purpose.standard().into_iter().filter_map(|profile| {
                             let layer_core::color::ColorProfile::Builtin(space) = profile.profile else { return None };
                             Some(menu_choice(profile.display_name(loc), edit(PrintProofEdit::Profile { space }), print.builtin_profile == Some(space)))
-                        }).collect()],
+                        }).collect()).chain(layer_ui::saved_profiles::library_sections(&purpose, None, &snapshot.saved_profiles,
+                            layer_ui::saved_profiles::ProfileTarget::Proof, loc)).collect(),
                     });
                     paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceMenu, None, &chosen, key, model);
                 }

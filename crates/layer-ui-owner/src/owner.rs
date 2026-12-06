@@ -2858,7 +2858,8 @@ impl OwnerRuntime {
             brush_pad: BrushPreviewUpload::new(PreviewSource::Pad),
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
-            proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
+            proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone(),
+                init.services.storage_roots().ok().flatten().map(|roots| roots.color_profiles())),
             requests,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
@@ -4147,7 +4148,7 @@ mod tests {
         struct NoopWaker;
         impl LoopWaker for NoopWaker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
         let (sender, rx) = owner_channel(Arc::new(NoopWaker));
-        let mut work = crate::proof_work::ProofWork::new(SerialWorker::new("capy-pixels").unwrap(), sender);
+        let mut work = crate::proof_work::ProofWork::new(SerialWorker::new("capy-pixels").unwrap(), sender, None);
         let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk,
             Localizer::shared(UiLanguage::English)).unwrap();
         session.select_proof_mode(layer_ui::ProofMode::Print).unwrap();

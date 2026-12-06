@@ -28,11 +28,12 @@ pub(crate) struct ProofWork {
     upload_serial: u64,
     revision: u64,
     error: Option<ColorFeatureError>,
+    library: Option<std::path::PathBuf>,
 }
 
 impl ProofWork {
-    pub(crate) fn new(worker: SerialWorker, sender: OwnerSender) -> Self {
-        Self { worker, sender, owner: None, epoch: 0, saved: None, draft: Default::default(), view: Default::default(),
+    pub(crate) fn new(worker: SerialWorker, sender: OwnerSender, library: Option<std::path::PathBuf>) -> Self {
+        Self { worker, sender, library, owner: None, epoch: 0, saved: None, draft: Default::default(), view: Default::default(),
             active: None, queued: None, serial: 0, uploaded: None, upload_serial: 0, revision: 0, error: None }
     }
 
@@ -82,7 +83,7 @@ impl ProofWork {
             return;
         }
         match ProofPreparation::panel(session, recipe) {
-            Ok(preparation) if preparation.preservation().is_some() => self.error = Some(ColorFeatureError::ProofPreserveOriginal),
+            Ok(preparation) if preparation.preservation().is_some() && self.library.is_none() => self.error = Some(ColorFeatureError::ProofPreserveOriginal),
             Ok(preparation) => {
                 self.draft = draft;
                 self.queue(Job { owner, edit: true, preparation });
@@ -105,8 +106,13 @@ impl ProofWork {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let sender = self.sender.clone();
+        let library = self.library.clone();
         if self.worker.submit(move || {
-            let result = job.preparation.build(|| worker_cancelled.load(Ordering::Acquire));
+            let result = job.preparation.build(|| worker_cancelled.load(Ordering::Acquire)).and_then(|lut| {
+                let preserved = job.preparation.replaced().is_some();
+                layer_host::profiles::preserve_replaced_proof(library.as_deref(), job.preparation.replaced(), &job.preparation.recipe)?;
+                Ok((lut, preserved && library.is_some()))
+            });
             sender.send(OwnerMsg::ProofPrepared(Box::new(crate::owner_state::PreparedProof { ticket, owner: job.owner, edit: job.edit, preparation: job.preparation, result })));
         }) {
             self.active = Some((ticket, cancelled));
@@ -132,8 +138,8 @@ impl ProofWork {
         if live && !cancelled.load(Ordering::Acquire) && owner == current_owner {
             let result = preparation.validate(session).and(result);
             match result {
-                Ok(lut) => {
-                    change = preparation.apply(session, false)?;
+                Ok((lut, preserved)) => {
+                    change = preparation.apply(session, preserved)?;
                     self.saved = session.engine().document().output().proof.clone();
                     self.view.retain(&preparation, lut)?;
                     self.error = None;

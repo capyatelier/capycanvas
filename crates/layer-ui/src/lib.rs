@@ -53,6 +53,7 @@ pub use document_workflow::{CandidateIdentity, ColorWorkflow, ColorPreparation, 
 
 pub mod paper_library;
 pub mod profile_library;
+pub mod saved_profiles;
 mod import_prompt;
 mod source_dialog;
 mod color_change_dialog;
@@ -2077,6 +2078,7 @@ pub enum UiAction {
     ImportPrompt { id: u32, action: ImportPromptAction },
     SourceDialog { id: u32, action: SourceDialogAction },
     ColorChangeDialog { id: u32, action: ColorChangeDialogAction },
+    SavedProfile { action: saved_profiles::SavedProfileAction },
     CompleteRequest {
         id: u32,
         error: Option<String>,

@@ -1,36 +1,23 @@
-//! Application-owned ICC files. Imported bytes are exact and content-addressed;
-//! removing a library entry cannot remove source files or embedded project data.
 use super::*;
-use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
+use layer_core::color::ProfileChannels;
+use std::path::PathBuf;
 
 use layer_ui::profile_library as policy;
-use layer_ui::ColorFeatureError;
+use layer_ui::saved_profiles::SavedProfile;
 static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
-    pub name: String,
-    pub channels: Option<ProfileChannels>,
-    pub issue: Option<ColorFeatureError>,
-    pub visible: bool,
+    pub saved: SavedProfile,
 }
-impl Entry {
-    fn metadata(&self) -> policy::ProfileEntry {
-        policy::ProfileEntry { id: self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
-            bytes: 0, name: self.name.clone(), channels: self.channels, profile: None, issue: self.issue.clone() }
-    }
-    pub fn display_name(&self, localizer: &layer_ui::Localizer) -> String { self.metadata().display_name(localizer) }
-    pub fn matches(&self, query: &str, localizer: &layer_ui::Localizer) -> bool { self.metadata().matches(query, localizer) }
-    pub fn description(&self, localizer: &layer_ui::Localizer) -> String {
-        self.issue.as_ref().map(|reason|reason.profile_message(localizer)).unwrap_or_else(|| layer_ui::color_feature_copy::profile_visibility(localizer, self.channels, self.visible))
-    }
+impl std::ops::Deref for Entry {
+    type Target = SavedProfile;
+    fn deref(&self) -> &SavedProfile { &self.saved }
 }
-pub fn directory() -> Option<PathBuf> {
-    crate::storage::roots().map(layer_host::StorageRoots::color_profiles)
+pub fn path(directory: &Path, id: &str) -> Result<PathBuf, ColorFeatureError> {
+    if !policy::valid_profile_id(id) { return Err(ColorFeatureError::SelectImportedProfile); }
+    Ok(directory.join(format!("{id}.icc")))
 }
 // Display metadata only: the ICC bytes and digest remain authoritative.
 fn saved_name(path: &Path, description: Option<String>) -> String {
@@ -88,9 +75,11 @@ pub fn list(directory: &Path) -> Result<Vec<Entry>, ColorFeatureError> {
         let path = directory.join(format!("{}.icc", record.id));
         let bytes = if record.issue.is_some() { Ok(vec![]) } else { read_profile(&path).map(|(bytes, _, _)| bytes) };
         let entry = policy::inspect_library_entry(&record, bytes.as_deref().map_err(Clone::clone));
-        result.push(Entry { visible: !path.with_extension("hidden").exists(), name: saved_name(&path, (!entry.name.is_empty()).then_some(entry.name)), path, channels: entry.channels, issue: entry.issue });
+        let saved = SavedProfile { id: record.id.clone(), visible: !path.with_extension("hidden").exists(),
+            name: saved_name(&path, (!entry.name.is_empty()).then_some(entry.name)), channels: entry.channels, issue: entry.issue };
+        result.push(Entry { path, saved });
     }
-    result.sort_by(|a, b| a.name.cmp(&b.name).then(a.path.cmp(&b.path)));
+    result.sort_by(|a, b| a.saved.name.cmp(&b.saved.name).then(a.path.cmp(&b.path)));
     Ok(result)
 }
 pub fn import(directory: &Path, source: &Path) -> Result<Vec<Entry>, ColorFeatureError> {
@@ -109,13 +98,11 @@ pub fn store(directory: &Path, bytes: &[u8], name: &str) -> Result<Vec<Entry>, C
     let entry = policy::prepare_profile_import(inventory(directory)?, bytes)?;
     let target = directory.join(format!("{}.icc", entry.id));
     let entries = list(directory)?;
-    if entries.iter().any(|e| e.path == target && e.issue.is_none()) { return Ok(entries); }
+    if entries.iter().any(|e| e.path == target && e.saved.issue.is_none()) { return Ok(entries); }
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
     let name: String = name.chars().filter(|c| !c.is_control()).take(128).collect();
-    layer_core::atomic_write(&target.with_extension("name"), |file| {
-        file.write_all(name.as_bytes()).map_err(|e| e.to_string())
-    })?;
-    layer_core::atomic_write(&target, |file| file.write_all(bytes).map_err(|e| e.to_string()))?;
+    layer_core::package::session_store::atomic_replace(&target.with_extension("name"), name.as_bytes())?;
+    layer_core::package::session_store::atomic_replace(&target, bytes)?;
     list(directory)
 }
 pub fn remove(directory: &Path, path: &Path) -> Result<Vec<Entry>, ColorFeatureError> {
@@ -147,7 +134,7 @@ pub fn set_visible(directory: &Path, path: &Path, visible: bool) -> Result<Vec<E
             Err(e) => return Err(e.to_string().into()),
         }
     } else {
-        layer_core::atomic_write(&marker, |_| Ok(()))?;
+        layer_core::package::session_store::atomic_replace(&marker, &[])?;
     }
     list(directory)
 }

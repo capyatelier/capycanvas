@@ -923,6 +923,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.import_prompt = None;
         Some(decision)
     }
+    pub(crate) fn interpreted_source(&self, id: u32) -> Option<layer_core::color::source::SourceInterpretation> {
+        self.files.import_prompt.as_ref().filter(|prompt| prompt.request() == id)?.source().cloned()
+    }
+    pub(crate) fn interpret_with(&mut self, id: u32, profile: crate::ExportProfile) -> Result<u32, String> {
+        self.files.import_prompt.as_mut().filter(|prompt| prompt.request() == id).ok_or("No import choice is open")?.choose(profile)?;
+        Ok(regions::HOST)
+    }
     pub(super) fn import_prompt_action(&mut self, id: u32, action: crate::ImportPromptAction) -> Result<u32, String> {
         self.files.import_prompt.as_mut().filter(|prompt| prompt.request() == id).ok_or("No import choice is open")?.act(action)?;
         Ok(regions::HOST)

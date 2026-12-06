@@ -1,26 +1,23 @@
-//! Native profile selection; parsing and CMM validation stay on a file worker.
-use layer_core::color::{ColorProfile, ProfileChannels};
-use layer_core::color::RgbSpace;
-use layer_ui::ExportProfile;
-use std::io::Read;
+use layer_core::color::{ColorProfile, RgbSpace};
+use layer_ui::{ColorFeatureError, ExportProfile, profile_library::ProfilePurpose};
+use std::{io::Read, path::Path};
 pub mod library;
 
-pub use layer_ui::profile_library::ProfilePurpose;
-
-pub fn preserve_replaced_proof_blocking(
+pub fn preserve_replaced_proof(
+    directory: Option<&Path>,
     previous: Option<&layer_core::color::ProofRecipe>,
     next: &layer_core::color::ProofRecipe,
-) -> Result<(), layer_ui::ColorFeatureError> {
+) -> Result<(), ColorFeatureError> {
     let Some(previous) = previous.filter(|p| p.profile != next.profile) else {
         return Ok(());
     };
     let ColorProfile::Icc(bytes) = &previous.profile else {
         return Ok(());
     };
-    library::directory().map_or(Ok(()), |directory| library::store(&directory, bytes, &previous.name).map(|_| ()))
+    directory.map_or(Ok(()), |directory| library::store(directory, bytes, &previous.name).map(|_| ()))
 }
 
-pub fn describe(profile: ColorProfile) -> Result<ExportProfile, layer_ui::ColorFeatureError> {
+pub fn describe(profile: ColorProfile) -> Result<ExportProfile, ColorFeatureError> {
     let channels = layer_color::profile_channels(&profile)?;
     let name = layer_color::profile_description_optional(&profile)?.unwrap_or_default();
     Ok(ExportProfile {
@@ -30,35 +27,33 @@ pub fn describe(profile: ColorProfile) -> Result<ExportProfile, layer_ui::ColorF
     })
 }
 
-pub fn read(
-    path: &std::path::Path,
-    working: RgbSpace,
-    purpose: &ProfilePurpose,
-) -> Result<ExportProfile, layer_ui::ColorFeatureError> {
+pub fn read_from(reader: impl Read, file_name: &str) -> Result<ExportProfile, ColorFeatureError> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
+    reader
         .take(layer_color::MAX_ICC_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > layer_color::MAX_ICC_BYTES {
-        return Err(layer_ui::ColorFeatureError::ProfileReadLimit);
+        return Err(ColorFeatureError::ProfileReadLimit);
     }
     let profile = ColorProfile::Icc(bytes.into());
     let channels = layer_color::profile_channels(&profile)?;
-    let fallback: String = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .take(128)
-        .collect();
+    let fallback: String = file_name.chars().take(128).collect();
     let name = layer_color::profile_description_optional(&profile)?.unwrap_or(fallback);
-    let result = ExportProfile {
+    Ok(ExportProfile {
         profile,
         channels,
         name,
-    };
+    })
+}
+
+pub fn read(
+    path: &Path,
+    working: RgbSpace,
+    purpose: &ProfilePurpose,
+) -> Result<ExportProfile, ColorFeatureError> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let result = read_from(file, &path.file_name().unwrap_or_default().to_string_lossy())?;
     purpose.validate(&result, working)?;
     Ok(result)
 }
@@ -66,6 +61,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_core::color::ProfileChannels;
     #[test]
     fn profile_loading_keeps_bytes_and_rejects_corrupt_or_oversized_files() {
         let dir = std::env::temp_dir().join(format!("capy-output-profile-{}", std::process::id()));
@@ -100,7 +96,7 @@ mod tests {
             .unwrap()
             .set_len(layer_color::MAX_ICC_BYTES as u64 + 1)
             .unwrap();
-        assert_eq!(read(&path, RgbSpace::Srgb, &ProfilePurpose::Output).unwrap_err(), layer_ui::ColorFeatureError::ProfileReadLimit);
+        assert_eq!(read(&path, RgbSpace::Srgb, &ProfilePurpose::Output).unwrap_err(), ColorFeatureError::ProfileReadLimit);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

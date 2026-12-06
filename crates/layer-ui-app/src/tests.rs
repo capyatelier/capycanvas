@@ -11738,3 +11738,66 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     assert!(snap.color_change_dialog.is_none());
     assert_eq!(session.take_color_change_decision(id), Some(ColorChangeDecision::Apply));
 }
+
+#[test]
+fn saved_profiles_extend_the_photo_profile_menu_and_the_manager_shows_hides_removes_and_adds() {
+    use crate::dialogs::DialogItem as D;
+    use accesskit::{Action, ActionRequest, Role, TreeId};
+    use layer_core::color::{ColorProfile, ProfileChannels, SampleDepth, source::{SourceBuilder, SourceChannels, SourceInterpretation}};
+    use layer_ui::saved_profiles::{ProfileTarget, SavedProfile, SavedProfileAction as P};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let click = |host: &mut WorkspaceHost, label: &str, t: u64| {
+        let node = host.build_accessibility_tree().nodes.iter().find_map(|(id, node)|
+            (matches!(node.role(), Role::MenuItem | Role::MenuItemRadio | Role::MenuItemCheckBox) && node.label().is_some_and(|text| text == label)).then_some(*id))
+            .unwrap_or_else(|| panic!("menu item {label}"));
+        host.apply_accessibility_action(ActionRequest { action: Action::Click, target_tree: TreeId::ROOT, target_node: node, data: None }, t)
+    };
+    let tap = |host: &mut WorkspaceHost, item, target, t| host.pointer_event(ContactPhase::Down, PointerButton::Primary, node_center(host, dialog_node(item, target)), [1200.0, 900.0], t);
+    let mut session = test_session();
+    let profile = SavedProfile { id: "a".repeat(64), name: "Studio printer".into(), channels: Some(ProfileChannels::Rgb), visible: true, issue: None };
+    session.set_saved_profiles(Arc::from([profile.clone()]), None);
+    session.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let interpretation = SourceInterpretation { channels: SourceChannels::Rgb, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: true };
+    let mut source = SourceBuilder::new([1, 1], interpretation, 1024).unwrap();
+    source.push_row(&[10, 20, 30]).unwrap();
+    session.prompt_interpretation(id, &source.finish().unwrap()).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    assert!(tap(&mut host, D::InterpretProfile, T::Activate, 1_000_000).popup_changed);
+    let used = click(&mut host, "Studio printer", 2_000_000);
+    assert!(used.ui_actions().any(|a| *a == UiAction::SavedProfile { action: P::Use { target: ProfileTarget::Interpret { id }, id: profile.id.clone() } }));
+
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
+    assert!(tap(&mut host, D::InterpretProfile, T::Activate, 4_000_000).popup_changed);
+    let managed = click(&mut host, &layer_ui::color_feature_copy::ProfileCopy::new(session.localization()).manage, 5_000_000);
+    publish_dialog(&mut host, &mut session, managed, &mut snap, 6_000_000);
+    session.take_saved_profile_requests();
+    session.set_saved_profiles(Arc::from([profile.clone()]), None);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 7_000_000);
+    assert!(snap.profile_manager.is_some());
+    let hidden = tap(&mut host, D::ProfileRows, T::Toggle(0), 8_000_000);
+    assert!(hidden.ui_actions().any(|a| *a == UiAction::SavedProfile { action: P::Show { id: profile.id.clone(), visible: false } }));
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 9_000_000);
+    assert!(tap(&mut host, D::ProfileRows, T::Option(0), 10_000_000).popup_changed);
+    let removed = click(&mut host, &layer_ui::color_feature_copy::ProfileCopy::new(session.localization()).remove, 11_000_000);
+    assert!(removed.ui_actions().any(|a| *a == UiAction::SavedProfile { action: P::Remove { id: profile.id.clone() } }));
+    let added = tap(&mut host, D::ProfileAdd, T::Activate, 12_000_000);
+    assert!(added.ui_actions().any(|a| *a == UiAction::SavedProfile { action: P::Add { target: None } }));
+    let closed = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 13_000_000);
+    publish_dialog(&mut host, &mut session, closed, &mut snap, 14_000_000);
+    assert!(snap.profile_manager.is_none() && snap.import_prompt.is_some(), "closing the manager returns to the photo prompt");
+
+    let mut session = test_session();
+    session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Color }).unwrap();
+    let mut snap = snap_from(&mut session, None, 15_000_000);
+    host.update_snapshot(snap.clone(), 15_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 15_000_000);
+    let managed = tap(&mut host, D::ProfileLibrary, T::Activate, 16_000_000);
+    assert!(managed.ui_actions().any(|a| *a == UiAction::SavedProfile { action: P::Manage }), "Color preferences open the saved profiles");
+    publish_dialog(&mut host, &mut session, managed, &mut snap, 17_000_000);
+    assert!(snap.profile_manager.is_some());
+}
