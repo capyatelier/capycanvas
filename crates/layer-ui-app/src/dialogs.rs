@@ -246,8 +246,8 @@ impl<'a> OpenDialog<'a> {
             Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) => Vec::new(),
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
-            Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Text(name))).into_iter().collect(),
-            Self::ToolbarPrompt(view) => view.name.as_deref().map(|name| (DialogItem::PromptName, FormValue::Text(name))).into_iter().collect(),
+            Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Draft(name))).into_iter().collect(),
+            Self::ToolbarPrompt(view) => view.name.as_deref().map(|name| (DialogItem::PromptName, FormValue::Draft(name))).into_iter().collect(),
             Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
             Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
             Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Text(&view.editor.hex)))
@@ -932,7 +932,10 @@ fn color_change_activation(view: &ColorChangeDialogView, item: DialogItem) -> Op
 }
 
 fn color_change_choice(id: DialogItem, choices: &Option<ColorChangeChoices>) -> Option<FormBlock<'_, DialogItem>> {
-    choices.as_ref().map(|ColorChangeChoices { label, choices, selected }| row(id, label, FormControl::Menu(choices.get(*selected).map_or("", String::as_str))))
+    choices.as_ref().map(|ColorChangeChoices { label, choices, selected }| {
+        let value = choices.get(*selected).map_or("", String::as_str);
+        row(id, label, if matches!(id, DialogItem::ChangeResult | DialogItem::ChangeIntent) { FormControl::MenuBelow(value) } else { FormControl::Menu(value) })
+    })
 }
 
 fn color_change_form(view: &ColorChangeDialogView) -> Form<'_, DialogItem> {

@@ -3109,6 +3109,9 @@ fn tn_1_toolbar_rename_prompt_takes_a_typed_name_and_enter_confirms() {
     };
     run(&mut session, &mut host, &mut snap, vec![UiAction::Customize { action: CustomizationAction::RenameToolbar { panel: Panel::Toolbar } }]);
     assert!(snap.toolbar_prompt.as_ref().is_some_and(|prompt| prompt.name.is_some()));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 9_000_000);
+    assert_eq!(host.focused_a11y_node(), OverlayPart::Form(FormPart { item: DialogItem::PromptName, target: FormTarget::Field }).node(),
+        "PP-2: like GTK's alert entry, the name field takes focus");
     let field = OverlayPart::Form(FormPart { item: DialogItem::PromptName, target: FormTarget::Field });
     let rect = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_overlay(*h, |p| (*p == field).then_some(*r)).flatten())
         .expect("the prompt shows its name field");
@@ -12608,6 +12611,8 @@ fn color_change_dialog_picks_a_space_from_its_menu_and_applies_only_a_compared_r
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
     assert!(host.build_accessibility_tree().nodes.iter().any(|(node, _)| *node == dialog_node(D::ChangeIntent, T::Activate)));
+    let (space_row, intent_row) = (node_bounds(&host, dialog_node(D::Space, T::Activate)), node_bounds(&host, dialog_node(D::ChangeIntent, T::Activate)));
+    assert!(intent_row.height > space_row.height, "CC-1: like GTK's subtitle rows, the intent shows its value under the title");
     let body = snap.color_change_dialog.as_ref().map(|view| view.body.clone()).expect("colour change view");
     let tree = host.build_accessibility_tree();
     let alert = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("page-dialog")).map(|(_, node)| node).expect("alert page");
