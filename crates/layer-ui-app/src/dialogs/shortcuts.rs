@@ -1,11 +1,16 @@
-use ctk::TextFieldEvent;
+use ctk::{StableTransformPool, TextFieldEvent};
 use layer_ui::{
-    ActionPickerView, ContextMenu, ContextMenuItem, GESTURE_TRIGGERS, KeyChord, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
+    ActionPickerView, ContextMenu, ContextMenuItem, DialogHeaderAction, DialogPresentation, GESTURE_TRIGGERS, KeyChord, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
     Platform, PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutKeyInput, ShortcutRow, TriggerRow, UiAction,
 };
-use layer_ui_kit::components::form::{Form, FormBlock, FormControl, FormEntry, FormHost, FormRow, FormSetting, FormTarget, FormValue};
+use layer_ui_kit::CapyButton;
+use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue};
+use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
 
-use super::{Activation, DialogItem as D, entry, row};
+use crate::panel_ctx::scroll_keys::OverlayScroll;
+use crate::property_nodes::PropertyTarget;
+
+use super::{Activation, DialogItem as D, cell, cells, entry, row};
 
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
 
@@ -103,6 +108,10 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
     let copy = &view.shortcut_copy;
     let action = |action| Some(Activation::Action(preference(action)));
     match (item, target) {
+        (D::ShortcutKeymap, FormTarget::Toggle(_)) => Some(Activation::Menu(ContextMenu { title: copy.keymap_options.to_string(), sections: vec![
+            [(&copy.import_menu, PreferenceAction::ChooseKeymapFile), (&copy.export_menu, PreferenceAction::ExportKeymap),
+                (&copy.differences, PreferenceAction::KeymapDetails { open: true }), (&copy.reset_all, PreferenceAction::ResetAllShortcuts)]
+                .into_iter().map(|(label, action)| ContextMenuItem::command(label.to_string(), preference(action))).collect()] })),
         (D::ShortcutKeymap, _) => Some(menu(&copy.keymap, view.keymap.presets.iter().map(|p| (p.id.clone(), p.title.clone())), &view.keymap.selected,
             |id| PreferenceAction::SelectKeymap { id })),
         (D::ShortcutContext, _) => Some(menu(&copy.tool_shortcuts, page.contexts.iter().map(|c| (c.category, c.label.clone())), &page.context,
@@ -114,12 +123,8 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
             let id = groups(view).get(usize::from(group))?.1.get(usize::from(index))?.id.clone();
             action(if target == FormTarget::Reset { PreferenceAction::ResetShortcut { id } } else { PreferenceAction::EditShortcut { id } })
         }
-        (D::ResetAllShortcuts, _) => action(PreferenceAction::ResetAllShortcuts),
-        (D::ImportKeymap, _) => action(PreferenceAction::ChooseKeymapFile),
-        (D::ExportKeymap, _) => action(PreferenceAction::ExportKeymap),
-        (D::CancelKeymapImport, _) => action(PreferenceAction::CancelKeymapImport),
-        (D::ConfirmKeymapImport, _) => action(PreferenceAction::ConfirmKeymapImport),
-        (D::KeymapDetails, _) => action(PreferenceAction::KeymapDetails { open: true }),
+        (D::PromptHeader(DialogHeaderAction::Primary), _) if view.keymap.import.is_some() => action(PreferenceAction::ConfirmKeymapImport),
+        (D::PromptHeader(_), _) if view.keymap.import.is_some() => action(PreferenceAction::CancelKeymapImport),
         (D::ShortcutModifiers, FormTarget::Option(index)) => action(PreferenceAction::EditModifierKey { key: visible_modifiers(view).nth(index)?.key.clone() }),
         (D::AddModifier, _) => action(PreferenceAction::AddModifierKey),
         (D::ModifierSame, _) => {
@@ -201,27 +206,21 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
     if page.category.is_none() {
         let preset = view.keymap.presets.iter().find(|p| p.id == view.keymap.selected).map_or("", |p| p.title.as_str());
         blocks.push(FormBlock::Heading(&copy.keymap));
-        blocks.push(row(D::ShortcutKeymap, &copy.preset, FormControl::Menu(preset)));
-        match &view.keymap.import {
-            Some(preview) => {
-                blocks.push(FormBlock::Heading(&preview.heading));
-                blocks.push(FormBlock::Note(&preview.body));
-                blocks.push(row(D::CancelKeymapImport, "", FormControl::Action(&preview.cancel_label)));
-                blocks.push(row(D::ConfirmKeymapImport, "", FormControl::Action(&preview.import_label)));
-            }
-            None => {
-                blocks.push(row(D::KeymapDetails, "", FormControl::Action(&copy.differences)));
-                blocks.push(row(D::ImportKeymap, "", FormControl::Action(&copy.import_menu)));
-                blocks.push(row(D::ExportKeymap, "", FormControl::Action(&copy.export_menu)));
-            }
-        }
-        blocks.push(row(D::ResetAllShortcuts, "", FormControl::Action(&copy.reset_all)));
+        blocks.push(FormBlock::Setting(FormSetting {
+            row: FormRow { id: D::ShortcutKeymap, label: &copy.preset, description: if view.keymap.outdated { &copy.updated } else { "" },
+                control: FormControl::Menu(preset), enabled: true },
+            reset: None,
+            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: false, enabled: true }],
+        }));
         blocks.push(FormBlock::Heading(&copy.title));
-        blocks.push(row(D::ShortcutSearch, "", FormControl::Field { field: fields.field(D::ShortcutSearch), placeholder: &copy.search_or_press, unit: "", steps: false }));
         let context = page.contexts.iter().find(|c| c.category == page.context).map_or("", |c| c.label.as_str());
         let show = page.shows.iter().find(|c| c.show == page.show).map_or("", |c| c.label.as_str());
-        blocks.push(row(D::ShortcutContext, &copy.tool_shortcuts, FormControl::Menu(context)));
-        blocks.push(row(D::ShortcutShow, &copy.choose_actions, FormControl::Menu(show)));
+        blocks.push(cells(vec![
+            cell(D::ShortcutSearch, "", FormControl::Field { field: fields.field(D::ShortcutSearch), placeholder: &copy.search_or_press, unit: "", steps: false },
+                Caption::Hidden, 1.0),
+            cell(D::ShortcutContext, &copy.tool_shortcuts, FormControl::Menu(context), Caption::Hidden, 0.0),
+            cell(D::ShortcutShow, &copy.choose_actions, FormControl::Menu(show), Caption::Hidden, 0.0),
+        ]));
     }
     if let Some(empty) = &page.empty {
         blocks.push(FormBlock::Heading(&empty.title));
@@ -254,6 +253,30 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         }).collect() });
     }
     Form { blocks }
+}
+
+pub(super) fn import_prompt<'a>(
+    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+) -> Option<PageDialog<'a, D, PropertyTarget>> {
+    let preview = view.keymap.import.as_ref().filter(|_| shown(view))?;
+    let intent = view.keymap.import_dialog;
+    let header = intent.header(false);
+    let button = |action: DialogHeaderAction| {
+        let (label, class) = match action {
+            DialogHeaderAction::Primary => (&*preview.import_label, CapyButton::Accent),
+            _ => (&*preview.cancel_label, CapyButton::Standard),
+        };
+        PageButton { item: FormPart { item: D::PromptHeader(action), target: FormTarget::Activate }, label, icon: None, kind: PageButtonKind::Text, class, enabled: true }
+    };
+    let layer = page_dialog_node(1);
+    Some(PageDialog {
+        name: &preview.heading, title: &preview.heading, intent, natural: [0.0; 2], presentation,
+        start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None,
+        form: Form { blocks: vec![FormBlock::Note(&preview.body)] }, style: FormStyle::Compact,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        page: ctk::DialogPage { key: ctk::hash_key(("keymap-import", &preview.title)), direction: std::cmp::Ordering::Equal,
+            transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
+    })
 }
 
 fn modifier_list(view: &PreferencesView) -> FormBlock<'_, D> {
@@ -404,11 +427,13 @@ mod tests {
     #[test]
     fn shortcut_editor_records_a_key_through_the_session_and_saves_it() {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
-        assert_eq!(m.click(D::ImportKeymap, FormTarget::Activate), [preference(PreferenceAction::ChooseKeymapFile)]);
-        assert_eq!(m.click(D::ExportKeymap, FormTarget::Activate), [preference(PreferenceAction::ExportKeymap)]);
-        let details = m.click(D::KeymapDetails, FormTarget::Activate);
-        assert_eq!(details, [preference(PreferenceAction::KeymapDetails { open: true })]);
-        m.sync(details);
+        assert!(m.click(D::ShortcutKeymap, FormTarget::Toggle(0)).is_empty());
+        let menu: Vec<_> = m.host.active_menu_popup().expect("the keymap options menu").items.iter().filter_map(|item| item.action.clone()).collect();
+        assert_eq!(menu, [PreferenceAction::ChooseKeymapFile, PreferenceAction::ExportKeymap, PreferenceAction::KeymapDetails { open: true },
+            PreferenceAction::ResetAllShortcuts].map(preference), "S-9: keymap actions sit in the preset row's options menu");
+        let _ = m.host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, m.t + 5);
+        assert!(m.host.active_menu_popup().is_none());
+        m.sync([preference(PreferenceAction::KeymapDetails { open: true })]);
         assert!(m.hit(D::KeymapDifferences, FormTarget::Option(0)).is_some(), "the keymap differences sheet lists its rows");
         let back = m.click(D::Header(layer_ui::DialogHeaderAction::Back), FormTarget::Activate);
         assert_eq!(back, [preference(PreferenceAction::KeymapDetails { open: false })]);
@@ -569,6 +594,54 @@ mod tests {
         assert_eq!(actions, [preference(PreferenceAction::SearchShortcutKey { chord: ShortcutKeyInput { chord, latin: None } })]);
         let select_all = KeyPress { keysym: 'a' as u32, utf8: "a".into(), modifiers: KeyModifiers { ctrl: true, ..Default::default() } };
         assert!(m.host.key_event(&select_all, m.t + 20).ui_actions().next().is_none(), "text editing keys stay in the field");
+    }
+
+    #[test]
+    fn s4_a_pressed_shortcut_shows_its_chord_selected_in_the_search_field() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let focus = m.click(D::ShortcutSearch, FormTarget::Field);
+        m.sync(focus);
+        let typed = |m: &mut Mounted, utf8: &str, ctrl: bool| {
+            let press = KeyPress { keysym: utf8.chars().next().unwrap() as u32, utf8: utf8.into(), modifiers: KeyModifiers { ctrl, ..Default::default() } };
+            m.t += 1_000;
+            let actions: Vec<_> = m.host.key_event(&press, m.t).into_ui_actions().collect();
+            m.sync(actions.clone());
+            actions
+        };
+        typed(&mut m, "a", false);
+        typed(&mut m, "b", false);
+        typed(&mut m, "s", true);
+        assert_ne!(m.view().shortcut_query, "ab");
+        assert_eq!(typed(&mut m, "x", false), [preference(PreferenceAction::SearchShortcuts { query: "x".into() })],
+            "the chord label is selected, so typing replaces it");
+    }
+
+    #[test]
+    fn s10_s17_the_keymap_row_says_updated_and_search_shares_a_line_with_its_filters() {
+        let m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let mut view = snapshot_of(&mut { m }.session).preferences.as_ref().clone().unwrap();
+        view.keymap.outdated = true;
+        let fields = FormHost::default();
+        let form = page_form(&view, &fields);
+        assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Setting(FormSetting { row: FormRow { id: D::ShortcutKeymap, description, .. }, toggles, .. })
+            if *description == &*view.shortcut_copy.updated && toggles.len() == 1)), "S-10: an outdated preset says Updated beside its options button");
+        assert!(form.blocks.iter().any(|block| matches!(block, FormBlock::Inline { cells, .. }
+            if cells.iter().map(|cell| (cell.row.id, cell.caption)).eq([(D::ShortcutSearch, Caption::Hidden), (D::ShortcutContext, Caption::Hidden), (D::ShortcutShow, Caption::Hidden)]))),
+            "S-17: search, context and show sit on one wrapping line without labels");
+    }
+
+    #[test]
+    fn s11_a_keymap_import_asks_in_an_alert_over_the_page() {
+        let m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let mut view = snapshot_of(&mut { m }.session).preferences.as_ref().clone().unwrap();
+        view.keymap.import = Some(layer_ui::keymaps::KeymapImportPreview { title: "Import".into(), heading: "Import keymap?".into(), body: "Adds 2 shortcuts".into(),
+            cancel_label: "Cancel".into(), import_label: "Import".into(), added: Vec::new(), changed: Vec::new(), removed: Vec::new(), unavailable: Vec::new() });
+        let (fields, pool) = (FormHost::default(), ctk::StableTransformPool::default());
+        assert!(!page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == "Adds 2 shortcuts")));
+        let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating, &pool, false).expect("an alert layer");
+        assert_eq!((prompt.title, prompt.end.map(|end| end.label)), ("Import keymap?", Some("Import")));
+        assert_eq!(activate(&view, D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).map(|a| matches!(a,
+            Activation::Action(UiAction::Preferences { action: PreferenceAction::ConfirmKeymapImport }))), Some(true));
     }
 
     #[test]

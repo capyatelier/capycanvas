@@ -1625,6 +1625,7 @@ pub struct FormHost<I: Eq + Hash> {
     images: HashMap<u64, u64>,
     scrubs: HashSet<I>,
     key_searches: HashSet<I>,
+    key_searched: Option<I>,
     committed: HashMap<I, String>,
     press: Option<FieldPress<I>>,
     clicks: DoubleClickTracker<I>,
@@ -1634,7 +1635,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: DialogScroll::default(), drag: None, contact: None,
-            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
+            layer_scroll: DialogScroll::default(), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -1689,7 +1690,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
             if draft && !field.is_open() { drafted.get_or_insert(id); }
-            if !field.is_open() || (!draft && !field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
+            let searched = self.key_searched == Some(id) && field.value() != text;
+            if searched { self.key_searched = None; }
+            if !field.is_open() || searched || (!draft && !field.focused_by(focused) && field.value() != text) { field.open(&text, font_size, 1.0); }
         }
         self.fields.retain(|id, _| live.contains(id));
         drafted
@@ -1786,6 +1789,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn key(&mut self, focused: Option<NodeId>, surface: Option<I>, key: &KeyPress) -> Update<FormEvent<I>> {
         let escape = dialog_key(key) == DialogKey::Escape;
+        self.key_searched = None;
         if let Some(command) = ctk::text_edit::clipboard_command(key).filter(|_| focused_in(&mut self.fields, focused).is_none()) {
             return Update::intent(FormEvent::Clipboard(command));
         }
@@ -1801,6 +1805,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 return Update::intent(FormEvent::Escape(Some((item, field.value()))));
             }
             if self.key_searches.contains(&item) && !field.is_composing() && ctk::text_edit::shortcut_search_key(key) {
+                self.key_searched = Some(item);
                 return Update::intent(FormEvent::Key { item, key: key.clone() });
             }
             let steps = match key.keysym { KEYSYM_UP => 1.0, KEYSYM_DOWN => -1.0, _ => 0.0 };

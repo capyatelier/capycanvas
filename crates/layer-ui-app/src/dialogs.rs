@@ -40,8 +40,8 @@ pub enum DialogItem {
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
     ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16), PickerReset,
-    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
-    ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
+    KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
+    ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
@@ -768,6 +768,7 @@ impl<'a> OpenDialog<'a> {
         let prompt = match self {
             Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar),
             Self::Export(export) => export_preset_prompt(export, fields, presentation, pool, shows_scrollbar),
+            Self::Preferences(view) => shortcuts::import_prompt(view, fields, presentation, pool, shows_scrollbar),
             _ => None,
         };
         self.page(fields, labels, presentation, pool, shows_scrollbar).into_iter().chain(prompt).collect()
