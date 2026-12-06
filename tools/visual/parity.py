@@ -346,6 +346,7 @@ for spec in (
     journey_state("phone", "phone-menu-page", "menuitem:File", "click", setup="click:button:Main Menu", cleanup="click:button:Main Menu"),
     journey_state("phone", "phone-layer-properties", "button:Layer properties", "click", setup="click:button:Layers panel", cleanup="click:button:Layers panel"),
     journey_state("phone", "phone-press-tool", "button:Eraser", "press"),
+    journey_state("phone", "phone-capy-drawer", "menuitem:Layers", "click", setup="click:button:Main Menu|click:menuitem:Window", cleanup="escape"),
 ):
     STATE_SPECS[spec.name] = spec
 
