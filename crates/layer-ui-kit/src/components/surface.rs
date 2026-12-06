@@ -429,7 +429,8 @@ pub fn drawer_surface_clipped<T, O>(
 }
 
 fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> f32 {
-    let measured = layout.measurements.iter().find(|m| m.panel == panel)
+    let page = drawer.page_panel(panel);
+    let measured = layout.measurements.iter().find(|m| m.panel == page)
         .map_or(metrics.drawer_min_body_height, |m| m.content_height);
     measured.max(drawer.body_minimum_height(panel))
 }
@@ -441,7 +442,7 @@ pub fn resolve_drawer_placement(
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let heights: Vec<_> = drawer.columns.iter().map(|col| {
         col.iter().map(|p| drawer_body_height(drawer, layout, *p, metrics)).sum::<f32>()
-            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h
+            + metrics.spacing.sm * col.len().saturating_sub(1) as f32 + tab_h + drawer.footer_height()
     }).collect();
     drawer.placement_in(input, viewport, &heights)
 }
@@ -470,7 +471,7 @@ pub fn paint_drawer_columns<T, O>(
         let mut y = col.y;
         for &panel in panels {
             let height = available * drawer_body_height(drawer, layout, panel, m) / total;
-            if height >= 1.0 { paint(ctx, panel, Rect::new(col.x, y, col.width, height)); }
+            if height >= 1.0 { paint(ctx, drawer.page_panel(panel), Rect::new(col.x, y, col.width, height)); }
             y += height + m.spacing.sm;
         }
     }

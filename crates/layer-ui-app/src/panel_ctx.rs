@@ -109,9 +109,12 @@ pub(crate) fn paint_mounted_panel<'a>(
             output, panel_clip: body, viewport: f.viewport, scrollbar: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(),
         };
-        let card = pctx.bubble_card().map(|(id, card)| (id, card, BubbleCardLayout::compute(body, card.full, card.properties,
-            card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty(), &f.theme.metrics)));
-        let content = card.as_ref().map_or(body, |(_, _, layout)| layout.content);
+        let card = pctx.layer_card().map(|card| {
+            let summary = card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty();
+            let layout = BubbleCardLayout::compute(body, card.full, card.properties, summary, &f.theme.metrics);
+            (card, layout)
+        });
+        let content = card.as_ref().map_or(body, |(_, layout)| layout.content);
         if group.is_none() || (content.width >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT
             && content.height >= layer_ui_kit::metrics::panel::MIN_BODY_EXTENT)
         {
@@ -119,9 +122,9 @@ pub(crate) fn paint_mounted_panel<'a>(
             let layer = pctx.paint.begin_retained_layer();
             s.panels.paint_panel(panel_mount, &mut pctx, content);
             pctx.paint.end_retained_layer(layer);
-            if let Some((id, card, layout)) = card {
+            if let Some((card, layout)) = card {
                 pctx.panel_clip = body;
-                paint_bubble_card_footer(&mut pctx, id, card, &layout);
+                paint_layer_card_footer(&mut pctx, &card, &layout);
             }
         }
     }
@@ -136,16 +139,20 @@ pub(crate) fn paint_mounted_panel<'a>(
     s.parts_builder.publish(panel_mount, crate::targets::MountedParts::Panel(panel, mounted));
 }
 
-fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &layer_ui::BubbleCard, layout: &BubbleCardLayout) {
+pub(crate) struct LayerCard<'a> {
+    pub full: bool, pub properties: bool, compact_label: &'a str, toggle: UiAction,
+    key: u64, author: &'static str, add: Option<u64>,
+}
+
+fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'_>, layout: &BubbleCardLayout) {
     use crate::panels::{bind_panel_button, PanelButtonOptions};
-    use layer_ui::{BubbleAction, LayerFooterButton};
+    use layer_ui::LayerFooterButton;
     use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, LayerIconTone};
     let (snapshot, theme) = (ctx.snapshot, ctx.theme);
     let m = &theme.metrics;
     ctx.separator(layout.divider, CapySeparator::Divider);
-    if let Some((add, icon)) = layout.add {
+    if let (Some((add, icon)), Some(key)) = (layout.add, card.add) {
         let action = snapshot.document.layer_tools.footer.iter().find(|slot| slot.button == LayerFooterButton::NewLayer && slot.item.enabled).and_then(|slot| slot.item.action.clone());
-        let key = ctk::hash_key(("bubble-new-layer", id));
         let state = ctx.action_state(key, action.is_some());
         paint_layer_footer_button(&mut ctx.paint, ctx.theme, add, icon, "layer-add-layer-symbolic", state);
         let label = snapshot.settings.localization.text(MessageId::COMMAND_ADD_LAYER);
@@ -153,8 +160,8 @@ fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &l
     }
     let props = &snapshot.document.layer_properties;
     let enabled = props.drawer_toggle_enabled(card.properties);
-    let label = if card.full { if card.properties { &props.disclosure.return_label } else { &props.disclosure.label } } else { &card.disclosure };
-    let key = ctk::hash_key(("bubble-layer-properties", id));
+    let label = if card.full { if card.properties { props.disclosure.return_label.as_str() } else { props.disclosure.label.as_str() } } else { card.compact_label };
+    let key = card.key;
     let state = ctx.action_state(key, enabled);
     paint_layer_footer_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, "layer-chevron-down-symbolic", state);
     if let Some(icon) = layout.icon {
@@ -162,8 +169,8 @@ fn paint_bubble_card_footer(ctx: &mut PanelContentContext<'_>, id: u32, card: &l
     }
     ctx.text(layout.label, label, TextRole::Body, layout.align);
     if let Some(summary) = layout.summary { ctx.text(summary, &props.disclosure.summary, TextRole::CaptionSecondary, layout.align); }
-    bind_panel_button(ctx, layout.disclosure, key, UiAction::Bubble { action: BubbleAction::Properties { id } }, label,
-        PanelButtonOptions { author_id: Some("bubble-layer-properties"), enabled, ..Default::default() });
+    bind_panel_button(ctx, layout.disclosure, key, card.toggle.clone(), label,
+        PanelButtonOptions { author_id: Some(card.author), enabled, ..Default::default() });
 }
 
 pub struct PanelContentContext<'a> {
@@ -203,6 +210,18 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn bubble_card(&self) -> Option<(u32, &'a layer_ui::BubbleCard)> {
         let PanelSlot::Bubble(id) = self.slot else { return None; };
         self.snapshot.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| (id, card))
+    }
+    pub(crate) fn layer_card(&self) -> Option<LayerCard<'a>> {
+        if let Some((id, card)) = self.bubble_card() {
+            return Some(LayerCard { full: card.full, properties: card.properties, compact_label: &card.disclosure,
+                toggle: UiAction::Bubble { action: layer_ui::BubbleAction::Properties { id } },
+                key: ctk::hash_key(("bubble-layer-properties", id)), author: "bubble-layer-properties", add: Some(ctk::hash_key(("bubble-new-layer", id))) });
+        }
+        let PanelSlot::Drawer(id) = self.slot else { return None };
+        let properties = crate::drawers::find_drawer(self.snapshot, id)?.layer_properties?;
+        Some(LayerCard { full: true, properties, compact_label: "",
+            toggle: UiAction::Customize { action: layer_ui::CustomizationAction::ToggleLayerDrawerProperties },
+            key: ctk::hash_key(("drawer-layer-properties", id)), author: "layer-properties-disclosure", add: None })
     }
     pub fn interactive(&self) -> bool { self.paint.interactive }
     pub fn declares_a11y(&self) -> bool { self.paint.declares_a11y() }

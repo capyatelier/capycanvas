@@ -540,6 +540,12 @@ impl ContentDrawer {
     pub fn panels(&self) -> impl Iterator<Item = Panel> + '_ {
         self.columns.iter().flatten().copied().chain(self.layer_properties.map(|_| Panel::Properties))
     }
+    pub fn page_panel(&self, panel: Panel) -> Panel {
+        if panel == Panel::Layers && self.layer_properties == Some(true) { Panel::Properties } else { panel }
+    }
+    pub fn footer_height(&self) -> f32 {
+        if self.layer_properties.is_some() { crate::LayerDrawerSizing::FOOTER_HEIGHT } else { 0. }
+    }
     pub(crate) fn presented_columns(anchor: DrawerAnchor, mut columns: Vec<Vec<Panel>>) -> Vec<Vec<Panel>> {
         if matches!(anchor, DrawerAnchor::Phone { .. }) && columns.iter().flatten().any(|panel| *panel != Panel::ToolSettings) {
             for column in &mut columns { column.retain(|panel| *panel != Panel::ToolSettings); }

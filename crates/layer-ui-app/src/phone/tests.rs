@@ -571,3 +571,34 @@ fn presses_inside_open_phone_transients_keep_them_open() {
         assert!(still_open(&phone), "{name} stays open after the press");
     }
 }
+
+#[test]
+fn a_tile_opened_layers_drawer_switches_to_layer_properties_through_its_footer() {
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    phone.host.set_accessibility_active(true);
+    let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
+    let layers = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
+    let actions = phone.tap(center(phone.layout().tools[layers]));
+    phone.apply(actions);
+    let footer = |phone: &mut Phone| {
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
+        let tree = phone.host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("layer-properties-disclosure")).expect("the drawer shows the layer properties footer");
+        let b = node.bounds().unwrap();
+        (node.label().unwrap_or_default().to_owned(), [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5], tree)
+    };
+    let disclosure = phone.snap.document.layer_properties.disclosure.clone();
+    let (label, at, _) = footer(&mut phone);
+    assert_eq!(label, disclosure.label);
+    let actions = phone.tap(at);
+    assert_eq!(actions, [UiAction::Customize { action: layer_ui::CustomizationAction::ToggleLayerDrawerProperties }]);
+    phone.apply(actions);
+    assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true));
+    let (label, at, tree) = footer(&mut phone);
+    assert_eq!(label, disclosure.return_label, "the open page offers the way back to all layers");
+    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Opacity")), "the drawer shows the shared Properties panel");
+    let actions = phone.tap(at);
+    phone.apply(actions);
+    assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(false));
+}

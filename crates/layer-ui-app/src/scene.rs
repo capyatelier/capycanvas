@@ -735,7 +735,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
         let did = DrawerId::from_anchor(drawer.anchor);
-        keys.extend(drawer.columns.iter().flatten().copied().map(move |p| ComponentKey::Panel(PanelSlot::Drawer(did), p)));
+        keys.extend(drawer.columns.iter().flatten().map(move |&p| ComponentKey::Panel(PanelSlot::Drawer(did), drawer.page_panel(p))));
     }
     keys.extend(snap.bubbles.iter().filter_map(|b| b.view.card.as_ref().map(|card| ComponentKey::Panel(PanelSlot::Bubble(b.view.id), bubbles::card_panel(card)))));
     for key in state.panels.tearing_choice_mounts() {
