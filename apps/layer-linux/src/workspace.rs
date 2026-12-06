@@ -2699,7 +2699,6 @@ impl Workspace {
                 clock,
                 now,
                 navigation,
-                self.navigation_input.get(),
                 g.stroke_pacing(),
                 self.frame_deadline.get(),
                 not_before,

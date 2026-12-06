@@ -1118,7 +1118,6 @@ impl OwnerRuntime {
             now_ns,
             period_ns,
             navigating,
-            navigation_input_ns: self.navigation_input_ns,
             stroke_pacing: self.stroke_pacing(),
             fresh_input: self.session.engine().has_pending_input(),
         }
@@ -3753,7 +3752,6 @@ struct PaceContext {
     now_ns: u64,
     period_ns: u64,
     navigating: bool,
-    navigation_input_ns: u64,
     stroke_pacing: bool,
     fresh_input: bool,
 }
@@ -3798,7 +3796,7 @@ impl FramePaceState {
                 }
                 if self.next_deadline_ns == 0 {
                     let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        clock, ctx.now_ns, ctx.navigating,
                         ctx.stroke_pacing, ctx.now_ns, 0,
                     );
                     if should_expedite_pen_down(idle_pen_down, false, plan.deadline, ctx.now_ns, ctx.period_ns) {
@@ -3859,7 +3857,7 @@ impl FramePaceState {
                         stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, ctx.now_ns)
                     };
                     let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        clock, ctx.now_ns, ctx.navigating,
                         stroke, ctx.now_ns + ctx.period_ns, not_before,
                     );
                     (plan.deadline, plan.stroke_lead)
@@ -3887,7 +3885,7 @@ impl FramePaceState {
                 if !self.timer_armed || !self.timer_is_frame_pace || self.next_deadline_ns <= ctx.now_ns {
                     let not_before = if clock.immediate() { ctx.now_ns.saturating_add(ctx.period_ns) } else { 0 };
                     let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating, ctx.navigation_input_ns,
+                        clock, ctx.now_ns, ctx.navigating,
                         ctx.stroke_pacing, ctx.now_ns + FRAME_NS, not_before,
                     );
                     self.last_stroke_lead = plan.stroke_lead;
@@ -4924,7 +4922,7 @@ mod tests {
 
         let (period, phase) = (8_000_000, 10_000_000_000);
         let ctx = |now_ns, stroke_pacing| PaceContext {
-            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing, fresh_input: false,
+            now_ns, period_ns: period, navigating: false, stroke_pacing, fresh_input: false,
         };
         let clock = FrameClock::default();
         clock.observe(phase, period);
@@ -4956,7 +4954,7 @@ mod tests {
     fn fresh_input_renders_on_arrival_without_waiting_for_the_next_deadline() {
         let (period, phase) = (11_111_111, 10_000_000_000);
         let ctx = |now_ns, fresh_input| PaceContext {
-            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true, fresh_input,
+            now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input,
         };
         let clock = FrameClock::default();
         clock.observe(phase, period);
@@ -4982,10 +4980,43 @@ mod tests {
     }
 
     #[test]
+    fn navigation_renders_hold_the_frame_target_phase_whatever_the_touch_phase() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        let grid = clock.deadline(phase).unwrap() % period;
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        for touch_offset in [300_000, 2_100_000, 5_700_000] {
+            let mut pace = FramePaceState::default();
+            let mut expedite = false;
+            let mut renders = Vec::new();
+            let mut touches = (0..96).map(|n| phase + touch_offset + n * period / 2).peekable();
+            let mut now = phase + touch_offset;
+            let mut fresh = false;
+            while let Some(&touch) = touches.peek() {
+                if touch <= now {
+                    touches.next();
+                    fresh = true;
+                }
+                let demand = if fresh { Demand::Work } else { Demand::Animate };
+                if pace.should_render(&clock, demand, ctx(now), false, &mut expedite) {
+                    renders.push(now);
+                    fresh = false;
+                    pace.arm_after_render(&clock, Demand::Animate, ctx(now + 1_000_000), now, false);
+                }
+                now = touches.peek().copied().unwrap_or(u64::MAX).min(pace.next_deadline_ns.max(now + 1));
+            }
+            assert!(renders.len() > 40, "{touch_offset}: {} renders", renders.len());
+            assert!(renders.iter().all(|render| render % period == grid), "{touch_offset}: renders off the frame target phase");
+            assert!(renders.windows(2).all(|pair| pair[1] - pair[0] == period), "{touch_offset}: one render per refresh");
+        }
+    }
+
+    #[test]
     fn vsync_pacing_arms_aligned_deadlines_on_the_same_path() {
         let (period, phase) = (8_000_000, 10_000_000_000);
         let ctx = |now_ns| PaceContext {
-            now_ns, period_ns: period, navigating: false, navigation_input_ns: 0, stroke_pacing: true, fresh_input: true,
+            now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: true,
         };
         let clock = FrameClock::default();
         clock.observe(phase, period);
@@ -5309,7 +5340,6 @@ mod tests {
             now_ns: now + 500_000,
             period_ns: period,
             navigating: false,
-            navigation_input_ns: 0,
             stroke_pacing: false,
             fresh_input: false,
         };

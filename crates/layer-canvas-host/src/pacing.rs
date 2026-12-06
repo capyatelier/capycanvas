@@ -39,7 +39,6 @@ pub fn plan_canvas_deadline(
     clock: &FrameClock,
     now: u64,
     navigation: bool,
-    navigation_input: u64,
     stroke_pacing: bool,
     fallback_deadline: u64,
     not_before: u64,
@@ -52,14 +51,9 @@ pub fn plan_canvas_deadline(
             stroke_lead: None,
         };
     }
-    let stroke_lead = (!navigation && stroke_pacing).then(|| clock.stroke_lead(period));
-    let deadline = if navigation {
-        clock.navigation_start(navigation_input, now)
-    } else if stroke_pacing {
-        clock.deadline_for(now, true).unwrap_or(fallback_deadline)
-    } else {
-        clock.deadline(now).unwrap_or(fallback_deadline)
-    };
+    let stroke = !navigation && stroke_pacing;
+    let stroke_lead = stroke.then(|| clock.stroke_lead(period));
+    let deadline = clock.deadline_for(now, stroke).unwrap_or(fallback_deadline);
     CanvasDeadlinePlan {
         period,
         deadline: clamp_deadline_not_before(deadline, not_before, period),
@@ -78,9 +72,7 @@ pub fn canvas_deadline_aligned(
     if clock.immediate() {
         return false;
     }
-    if navigating {
-        clock.navigation_aligned(next_deadline, period)
-    } else if stroke_pacing {
+    if stroke_pacing && !navigating {
         last_stroke_lead == Some(clock.stroke_lead(period))
             && clock.aligned_for(next_deadline, period, true)
     } else {
@@ -404,7 +396,7 @@ mod tests {
         let phase = 10_000_000_000;
         clock.observe(phase, period);
 
-        let stroke = plan_canvas_deadline(&clock, phase, false, 0, true, 0, 0);
+        let stroke = plan_canvas_deadline(&clock, phase, false, true, 0, 0);
         assert_eq!(stroke.period, period);
         assert_eq!(stroke.stroke_lead, Some(period * 3 / 4));
         assert!(canvas_deadline_aligned(
@@ -424,9 +416,10 @@ mod tests {
             stroke.stroke_lead,
         ));
 
-        let nav = plan_canvas_deadline(&clock, phase, true, phase, false, 0, 0);
-        assert_eq!(nav.stroke_lead, None);
-        assert!(canvas_deadline_aligned(&clock, nav.deadline, period, true, false, None));
+        let nav = plan_canvas_deadline(&clock, phase, true, true, 0, 0);
+        assert_eq!(nav, CanvasDeadlinePlan { period, deadline: clock.deadline(phase).unwrap(), stroke_lead: None });
+        assert!(canvas_deadline_aligned(&clock, nav.deadline, period, true, true, None));
+        assert!(!canvas_deadline_aligned(&clock, nav.deadline + period / 4, period, true, false, None));
     }
 
     #[test]
@@ -454,7 +447,7 @@ mod tests {
 
         let now = phase + 1_000_000;
         assert_eq!(
-            plan_canvas_deadline(&clock, now, false, 0, true, now + period, 0),
+            plan_canvas_deadline(&clock, now, false, true, now + period, 0),
             CanvasDeadlinePlan {
                 period,
                 deadline: now,
@@ -462,7 +455,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_canvas_deadline(&clock, now, true, phase, false, now + period, 0),
+            plan_canvas_deadline(&clock, now, true, false, now + period, 0),
             CanvasDeadlinePlan {
                 period,
                 deadline: now,
@@ -470,7 +463,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_canvas_deadline(&clock, now, false, 0, true, now + period, now + period),
+            plan_canvas_deadline(&clock, now, false, true, now + period, now + period),
             CanvasDeadlinePlan {
                 period,
                 deadline: now + period,

@@ -166,23 +166,6 @@ impl FrameClock {
             base + ((now - base) / period + 1) * period
         })
     }
-    pub fn navigation_start(&self, input: u64, now: u64) -> u64 {
-        let period = self.period();
-        let earliest = input + period / 4;
-        let earliest = if earliest <= now {
-            earliest + ((now - earliest) / period + 1) * period
-        } else { earliest };
-        let present = self.presentation(earliest);
-        if present - earliest < period * 3 / 8 {
-            present + period / 8
-        } else {
-            earliest
-        }
-    }
-    pub fn navigation_aligned(&self, deadline: u64, interval: u64) -> bool {
-        interval == self.period()
-            && self.presentation(deadline) - deadline >= interval * 3 / 8
-    }
     pub fn aligned(&self, deadline: u64, interval: u64) -> bool {
         self.aligned_for(deadline, interval, false)
     }
@@ -271,44 +254,6 @@ mod clock_tests {
         assert_eq!((clock.refresh(), clock.period()), (Some(11_111_111), 11_111_111));
         clock.observe(200_000_000, 0);
         assert_eq!(clock.refresh(), None, "an output with no fixed refresh reports none");
-    }
-    #[test]
-    fn presentation_phase_shift_realigns_navigation_but_small_jitter_does_not() {
-        let clock = FrameClock::default();
-        let period = 8_000_000;
-        let present = 100_000_000;
-        clock.observe(present, period);
-        let deadline = present - 4_000_000;
-        assert!(clock.navigation_aligned(deadline, period));
-        clock.observe(present + period + 100_000, period);
-        assert_eq!(clock.phase_ns.load(Ordering::Relaxed), present);
-        clock.observe(present + 2 * period - 2_000_000, period);
-        assert!(!clock.navigation_aligned(deadline + 2 * period, period));
-        let corrected = clock.navigation_start(present + 2 * period, present + 2 * period);
-        assert!(clock.navigation_aligned(corrected, period));
-        clock.observe(present + 3 * period, period * 2);
-        assert!(!clock.navigation_aligned(corrected, period));
-    }
-    #[test]
-    fn navigation_burst_coalesces_input_and_avoids_the_compositor_cutoff() {
-        let clock = FrameClock::default();
-        let period = 8_000_000;
-        clock.period_ns.store(period, Ordering::Relaxed);
-        clock.phase_ns.store(100_000_000, Ordering::Release);
-        for now in (100_000_000..108_000_000).step_by(10_000) {
-            let start = clock.navigation_start(now, now);
-            assert!(start >= now + period / 4);
-            assert!(start < now + period);
-            assert!(clock.presentation(start) - start >= period * 3 / 8);
-            let resumed = clock.navigation_start(now, now + period * 5);
-            assert_eq!(resumed, start + period * 5);
-            assert!(resumed > now + period * 5);
-            clock.phase_ns.store(100_000_000 + period * 5, Ordering::Release);
-            let resumed = clock.navigation_start(now, now + period * 5);
-            assert_eq!(resumed, start + period * 5);
-            assert!(clock.navigation_aligned(resumed, period));
-            clock.phase_ns.store(100_000_000, Ordering::Release);
-        }
     }
     #[test]
     fn display_phase_survives_idle_and_period_changes() {
