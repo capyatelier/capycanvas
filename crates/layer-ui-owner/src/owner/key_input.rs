@@ -1,0 +1,18 @@
+use super::fixture::OwnerFixture;
+
+fn held(keysym: u32, utf8: &str) -> OwnerFixture {
+    let mut owner = OwnerFixture::new([1200, 800]);
+    owner.turn();
+    owner.key(keysym, utf8, true);
+    owner.turn();
+    owner
+}
+
+#[test]
+fn k2_a_held_space_pans_until_its_real_release() {
+    let mut owner = held(0x20, " ");
+    assert_eq!(owner.session().navigation_mode(), Some(layer_ui::NavigationMode::Pan), "Space keeps panning while held");
+    owner.key(0x20, " ", false);
+    owner.turn();
+    assert_eq!(owner.session().navigation_mode(), None);
+}

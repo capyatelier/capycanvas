@@ -160,8 +160,10 @@ pub enum OwnerMsg {
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
     Key {
         key: ctk::KeyPress,
+        pressed: bool,
         input_ns: u64,
     },
+    ReleaseKeys,
     SelectDrawingTab(String),
     CloseDrawingTab(String),
     ReorderDrawingTab { id: String, before_id: Option<String> },

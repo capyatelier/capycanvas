@@ -744,6 +744,8 @@ pub struct CapyCtkApp {
     filter_preview_dirty: bool,
     chrome: ChromePublisher,
     env_dark_override: Option<bool>,
+    owner_keys: Vec<KeyPress>,
+    key_modifiers: ctk::KeyModifiers,
 }
 
 impl CapyCtkApp {
@@ -768,6 +770,24 @@ impl CapyCtkApp {
                 owner,
             },
             env_dark_override: dark_theme_override_from_env(),
+            owner_keys: Vec::new(),
+            key_modifiers: ctk::KeyModifiers::default(),
+        }
+    }
+
+    fn release_owner_key(&mut self, end: ctk::KeyEnd, input_ns: u64, outcome: &mut InputOutcome<CapyAction>) {
+        match end {
+            ctk::KeyEnd::Released(keysym) => {
+                if let Some(index) = self.owner_keys.iter().position(|key| key.keysym == keysym) {
+                    let key = KeyPress { modifiers: self.key_modifiers, ..self.owner_keys.swap_remove(index) };
+                    outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: false, input_ns }));
+                }
+            }
+            ctk::KeyEnd::Cancel => {
+                if !std::mem::take(&mut self.owner_keys).is_empty() {
+                    outcome.push_action(CapyAction(OwnerMsg::ReleaseKeys));
+                }
+            }
         }
     }
 
@@ -920,12 +940,15 @@ impl CtkApp for CapyCtkApp {
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key: ctk::KeyEvent::Modifiers(modifiers), .. } => {
+                self.key_modifiers = modifiers;
                 self.host.update_key_modifiers(modifiers);
                 InputOutcome::default()
             }
-            AppInput::Key { key: ctk::KeyEvent::End(end), now_ns, .. } => {
+            AppInput::Key { key: ctk::KeyEvent::End(end), input_ns, now_ns } => {
                 let out = self.host.end_key(end, now_ns);
-                self.convert_outcome(out, now_ns)
+                let mut outcome = self.convert_outcome(out, now_ns);
+                self.release_owner_key(end, input_ns, &mut outcome);
+                outcome
             }
             AppInput::Key { key: ctk::KeyEvent::Press { key, phase }, input_ns, now_ns } => {
                 let taken = self.host.control_takes_key(&key);
@@ -946,7 +969,8 @@ impl CtkApp for CapyCtkApp {
                         outcome.push_action(CapyAction(OwnerMsg::DrawingTabOrderHistory { redo }));
                         outcome.consumed = true;
                     } else {
-                        outcome.push_action(CapyAction(OwnerMsg::Key { key, input_ns }));
+                        if !self.owner_keys.iter().any(|held| held.keysym == key.keysym) { self.owner_keys.push(key.clone()); }
+                        outcome.push_action(CapyAction(OwnerMsg::Key { key, pressed: true, input_ns }));
                     }
                 }
                 outcome
@@ -1019,7 +1043,9 @@ impl CtkApp for CapyCtkApp {
             AppInput::WindowFocus { focused: false, now_ns } => {
                 let mut out = self.host.end_key(ctk::KeyEnd::Cancel, now_ns);
                 self.host.dismiss_all_popups(&mut out);
-                self.convert_outcome(out, now_ns)
+                let mut outcome = self.convert_outcome(out, now_ns);
+                self.release_owner_key(ctk::KeyEnd::Cancel, now_ns, &mut outcome);
+                outcome
             }
             AppInput::WindowFocus { focused: true, .. } => InputOutcome::default(),
             AppInput::AccessibilityAction { request, now_ns } => {

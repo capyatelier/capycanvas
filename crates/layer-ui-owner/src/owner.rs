@@ -2,6 +2,8 @@ mod recovery;
 mod requests;
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+mod key_input;
 pub use recovery::RecoveryReply;
 pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
@@ -1006,24 +1008,11 @@ fn sync_shell_fullscreen<R: CanvasRenderer>(session: &mut UiSession<R>, layout: 
 }
 
 fn dispatch_session_key<R: CanvasRenderer>(
-    session: &mut UiSession<R>, key: &ctk::KeyPress, platform: layer_ui::Platform,
+    session: &mut UiSession<R>, key: &ctk::KeyPress, pressed: bool, platform: layer_ui::Platform,
 ) -> Option<(UiChange, bool)> {
-    let modifiers = key_modifiers_for_platform(key.modifiers, platform);
-    let press = key_press_to_ui_input(key, true, modifiers)?;
-    let release = key_press_to_ui_input(key, false, layer_ui::Modifiers::default());
-    let press_reply = session.input(press).ok()?;
-    let mut change = press_reply.change;
-    let mut handled = press_reply.handled;
-    if let Some(release_input) = release
-        && let Ok(release_reply) = session.input(release_input)
-    {
-        change.regions |= release_reply.change.regions;
-        change.canvas_wake |= release_reply.change.canvas_wake;
-        change.presentation_wake |= release_reply.change.presentation_wake;
-        change.revision = change.revision.max(release_reply.change.revision);
-        handled |= release_reply.handled;
-    }
-    Some((change, handled))
+    let input = key_press_to_ui_input(key, pressed, key_modifiers_for_platform(key.modifiers, platform))?;
+    let reply = session.input(input).ok()?;
+    Some((reply.change, reply.handled))
 }
 
 fn has_pending_document_request_in<R: CanvasRenderer>(session: &UiSession<R>) -> bool {
@@ -2383,12 +2372,19 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn handle_key(&mut self, key: &ctk::KeyPress) -> bool {
-        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, self.services.platform()) else {
+    fn unfocused_input(&mut self, input: layer_ui::UiInput) {
+        if let Ok(reply) = self.session.input(input) && (reply.change.regions != 0 || reply.change.needs_present()) {
+            self.action_seq += 1;
+            self.publish_snapshot(reply.change, SnapshotSource::Action);
+        }
+    }
+
+    fn handle_key(&mut self, key: &ctk::KeyPress, pressed: bool) -> bool {
+        let Some((mut change, handled)) = dispatch_session_key(&mut self.session, key, pressed, self.services.platform()) else {
             return false;
         };
         if change.regions == 0 && !change.needs_present() {
-            if let Some(redo) =
+            if pressed && let Some(redo) =
                 undo_redo_shortcut(key, &self.session.state().settings, self.services.platform())
                 && self.drawing_tab_order_history(redo)
             {
@@ -3520,11 +3516,12 @@ impl OwnerLoopState {
             OwnerMsg::CancelRequest(job) => {
                 self.rt.requests.cancel(job);
             }
-            OwnerMsg::Key { key, input_ns: _ } => {
-                if self.rt.handle_key(&key) {
+            OwnerMsg::Key { key, pressed, input_ns: _ } => {
+                if self.rt.handle_key(&key, pressed) {
                     *immediate_expedite = true;
                 }
             }
+            OwnerMsg::ReleaseKeys => self.rt.unfocused_input(layer_ui::UiInput::ReleaseKeys),
             OwnerMsg::SelectDrawingTab(tab_id) => {
                 if let Err(err) = self.rt.select_drawing_tab(&tab_id) {
                     self.rt.report_tab_switch_failure(err);
@@ -5005,19 +5002,23 @@ mod tests {
             let _ = app.build_scene([1200., 800.], 1., 0);
             while inbox.try_recv().is_ok() {}
             let mut press = |session: &mut UiSession<DummyRenderer>| {
-                let outcome = app.handle_input(AppInput::Key { key: key.clone().into(), input_ns: 1, now_ns: 1 });
-                for op in outcome.ops {
-                    if let OutcomeOp::Action(action) = op {
-                        ctk_runtime::state::ActionSink::send_action(&sink, action);
+                for event in [key.clone().into(), ctk::KeyEvent::End(ctk::KeyEnd::Released(key.keysym))] {
+                    for op in app.handle_input(AppInput::Key { key: event, input_ns: 1, now_ns: 1 }).ops {
+                        if let OutcomeOp::Action(action) = op {
+                            ctk_runtime::state::ActionSink::send_action(&sink, action);
+                        }
                     }
                 }
-                let forwarded = inbox.try_iter().find_map(|msg| match msg {
-                    OwnerMsg::Key { key, .. } => Some(key),
+                let forwarded: Vec<_> = inbox.try_iter().filter_map(|msg| match msg {
+                    OwnerMsg::Key { key, pressed, .. } => Some((key, pressed)),
                     _ => None,
-                }).expect("F11 is forwarded through the real app action sink");
-                let (change, handled) = dispatch_session_key(session, &forwarded, platform).unwrap();
+                }).collect();
+                assert_eq!(forwarded.iter().map(|(_, pressed)| *pressed).collect::<Vec<_>>(), [true, false],
+                    "F11 and its release are forwarded through the real app action sink");
+                let (change, handled) = dispatch_session_key(session, &forwarded[0].0, true, platform).unwrap();
                 assert!(handled);
                 assert_ne!(change.regions & layer_ui::regions::HOST, 0);
+                dispatch_session_key(session, &forwarded[1].0, false, platform).unwrap();
             };
             assert!(!selected(&session));
             press(&mut session);
@@ -5125,7 +5126,8 @@ mod tests {
                     OwnerMsg::Key { key, .. } => Some(key),
                     _ => None,
                 }).expect("Tab with canvas focus is forwarded to the shared shortcut map");
-                assert!(dispatch_session_key(&mut session, &forwarded, platform).unwrap().1);
+                assert!(dispatch_session_key(&mut session, &forwarded, true, platform).unwrap().1);
+                dispatch_session_key(&mut session, &forwarded, false, platform).unwrap();
                 assert_eq!(zen(&session), expected, "{platform:?}");
             }
         }
@@ -5255,14 +5257,16 @@ mod tests {
         let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
         session.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
         session.dispatch(UiAction::Preferences { action: PreferenceAction::BeginShortcut { id: CommandId::Undo.shortcut_id() } }).unwrap();
-        dispatch_session_key(&mut session, &key(0x1008ff14), Platform::Gtk).expect("the play key reaches the session");
+        dispatch_session_key(&mut session, &key(0x1008ff14), true, Platform::Gtk).expect("the play key reaches the session");
         session.dispatch(UiAction::Preferences { action: PreferenceAction::ConfirmShortcut { replace: true } }).unwrap();
         session.dispatch(UiAction::CloseSettings).unwrap();
         assert!(session.state().settings.shortcuts[&CommandId::Undo.shortcut_id()].iter().any(|chord| chord.key == "mediaplaypause"));
         session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
         assert!(session.command(CommandId::Undo).enabled && !session.command(CommandId::Redo).enabled);
         for keysym in [0x1008ff14, 0x1008ff31] {
-            dispatch_session_key(&mut session, &key(keysym), Platform::Gtk).expect("play and pause reach the session");
+            for pressed in [true, false] {
+                dispatch_session_key(&mut session, &key(keysym), pressed, Platform::Gtk).expect("play and pause reach the session");
+            }
         }
         assert!(session.command(CommandId::Redo).enabled, "a remote's play key undoes");
         for keysym in [0x1008ff11, 0x1008ff12, 0x1008ff13, 0x1008ff16, 0x1008ff17] {

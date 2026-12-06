@@ -205,6 +205,11 @@ impl OwnerFixture {
         &self.body.app().rt
     }
 
+    pub(super) fn key(&mut self, keysym: u32, utf8: &str, pressed: bool) {
+        let key = ctk::KeyPress { keysym, utf8: utf8.into(), modifiers: Default::default() };
+        self.owner.send(OwnerMsg::Key { key, pressed, input_ns: self.clock.now_ns() });
+    }
+
     pub(super) fn host_error(&self) -> Option<String> {
         self.body.app().rt.session.state().host_error.clone()
     }
