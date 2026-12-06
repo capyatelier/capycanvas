@@ -51,6 +51,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use web_time::{SystemTime, UNIX_EPOCH};
 
+const WORKSPACE_TICK_SPACING: Duration = Duration::from_millis(250);
+
 fn wall_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3032,6 +3034,13 @@ struct OwnerLoopState {
 }
 
 impl OwnerLoopState {
+    fn workspace_due_ns(&self, now_ns: u64) -> Option<u64> {
+        let due_ms = self.rt.workspaces.as_ref()?.next_tick_ms()?;
+        let spacing = WORKSPACE_TICK_SPACING.saturating_sub(self.last_workspace_tick.elapsed());
+        let wait = Duration::from_millis(due_ms.saturating_sub(wall_now_ms())).max(spacing);
+        Some(now_ns.saturating_add(wait.as_nanos() as u64))
+    }
+
     fn handle_contact(
         &mut self,
         batch: content_input::ContentBatch,
@@ -3771,8 +3780,8 @@ impl ModelApp for OwnerLoopState {
     }
 
     fn next_wake(&mut self, period_ns: u64) -> NextWake {
-        if self.rt.workspaces.is_some()
-            && self.last_workspace_tick.elapsed() >= Duration::from_millis(250)
+        if self.rt.workspaces.as_ref().and_then(WorkspaceController::next_tick_ms).is_some_and(|due| due <= wall_now_ms())
+            && self.last_workspace_tick.elapsed() >= WORKSPACE_TICK_SPACING
         {
             let _ = self.rt.tick_workspaces();
             self.last_workspace_tick = web_time::Instant::now();
@@ -3798,7 +3807,7 @@ impl ModelApp for OwnerLoopState {
             period_ns,
             timer_armed: self.pace.timer_armed,
             next_deadline_ns: self.pace.next_deadline_ns,
-            has_workspaces: self.rt.workspaces.is_some(),
+            workspace_due_ns: self.workspace_due_ns(now_wait),
             deferred_ui_snapshot: self.rt.deferred_ui_snapshot,
             active_stroke: self.rt.session.engine().has_active_stroke(),
             active_effect_gesture: self.rt.active_effect_gesture,
@@ -3918,7 +3927,7 @@ struct OwnerWaitInput {
     period_ns: u64,
     timer_armed: bool,
     next_deadline_ns: u64,
-    has_workspaces: bool,
+    workspace_due_ns: Option<u64>,
     deferred_ui_snapshot: bool,
     active_stroke: bool,
     active_effect_gesture: bool,
@@ -3937,8 +3946,8 @@ fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> NextWake {
     let mut next = NextWake::after(input.now_ns);
     if input.timer_armed && input.next_deadline_ns > input.now_ns {
         next.at(input.next_deadline_ns);
-    } else if input.has_workspaces {
-        next.at(input.now_ns.saturating_add(250_000_000));
+    } else if let Some(due) = input.workspace_due_ns {
+        next.at(due);
     }
     if input.awaiting_launch_probe {
         next.at(input.now_ns.saturating_add(period));
@@ -4665,7 +4674,7 @@ mod tests {
             period_ns: period,
             timer_armed: false,
             next_deadline_ns: 0,
-            has_workspaces: false,
+            workspace_due_ns: None,
             deferred_ui_snapshot: false,
             active_stroke: false,
             active_effect_gesture: true,
@@ -4685,7 +4694,7 @@ mod tests {
             period_ns: period,
             timer_armed: true,
             next_deadline_ns: t0,
-            has_workspaces: false,
+            workspace_due_ns: None,
             deferred_ui_snapshot: false,
             active_stroke: false,
             active_effect_gesture: false,
@@ -4726,7 +4735,7 @@ mod tests {
                 period_ns: period,
                 timer_armed: false,
                 next_deadline_ns: 0,
-                has_workspaces: false,
+                workspace_due_ns: None,
                 deferred_ui_snapshot: false,
                 active_stroke: false,
                 active_effect_gesture: false,
@@ -4752,12 +4761,19 @@ mod tests {
         assert_eq!(submitted, 3);
         assert_eq!(deferred, 0);
         assert!(!pending);
-        let idle = compute_owner_wait_deadline(&OwnerWaitInput {
+        let idle = compute_owner_wait_deadline(&idle_input(now, period, last_submit));
+        assert_eq!(idle.deadline_ns(), None);
+        let workspace_rest = compute_owner_wait_deadline(&OwnerWaitInput { workspace_due_ns: Some(now + 10_000_000_000), ..idle_input(now, period, last_submit) });
+        assert_eq!(workspace_rest.deadline_ns(), Some(now + 10_000_000_000), "an idle owner sleeps until its workspaces next need a tick");
+    }
+
+    fn idle_input(now: u64, period: u64, last_submit: u64) -> OwnerWaitInput {
+        OwnerWaitInput {
             now_ns: now,
             period_ns: period,
             timer_armed: false,
             next_deadline_ns: 0,
-            has_workspaces: false,
+            workspace_due_ns: None,
             deferred_ui_snapshot: false,
             active_stroke: false,
             active_effect_gesture: false,
@@ -4769,8 +4785,7 @@ mod tests {
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: last_submit,
             awaiting_launch_probe: false,
-        });
-        assert_eq!(idle.deadline_ns(), None);
+        }
     }
 
     #[test]
@@ -4878,7 +4893,7 @@ mod tests {
             period_ns: period,
             timer_armed: false,
             next_deadline_ns: 0,
-            has_workspaces: false,
+            workspace_due_ns: None,
             deferred_ui_snapshot: false,
             active_stroke: false,
             active_effect_gesture: false,

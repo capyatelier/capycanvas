@@ -1552,6 +1552,17 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     pub fn save_pending(&self) -> bool {
         self.view.ready && !self.suspended && (self.manager.dirty() || self.manager.saving())
     }
+
+    pub fn next_tick_ms(&self) -> Option<u64> {
+        let active = self.view.ready && !self.suspended;
+        let save = (active && self.manager.dirty()).then(|| self.last_edit.saturating_add(250).min(self.last_observed.saturating_add(2000)));
+        let renew = active.then(|| self.last_renew.saturating_add(OWNER_RENEW_MS));
+        let incoming = self.incoming.as_ref().map(|incoming| {
+            incoming.claim.as_ref().map_or(0, |claim| claim.expires_at_ms.saturating_sub(OWNER_RENEW_MS))
+        });
+        [save, renew, incoming].into_iter().flatten().min()
+    }
+
     pub fn tick<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) -> UiChange {
         self.manager.clock.set(now);
         self.refresh_notice(session);
