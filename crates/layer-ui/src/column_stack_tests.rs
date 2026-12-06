@@ -2289,3 +2289,26 @@ fn a_workspace_drag_refused_during_a_transition_ends_without_error_like_divider_
     assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
     s.require_workspace_idle().unwrap();
 }
+
+#[test]
+fn workspace_gestures_aimed_at_a_replaced_layout_end_silently() {
+    let mut s = session(Platform::Gtk);
+    let before = crate::durable_layout(&s.state.workspace.layout);
+    let at = [400., 300.];
+    let drag = |item, phase| UiAction::DragWorkspace { item, phase, position: at, viewport: STACK_VIEW, tabs: Default::default() };
+    let stale = 9_999;
+    for item in [DockItem::Group { group: stale }, DockItem::Column { column: stale }, DockItem::Panel { panel: Panel::CustomToolbar(stale) },
+        DockItem::Tile { panel: Panel::Layers, tile: stale }] {
+        for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+            s.dispatch_user_action(drag(item, phase)).unwrap();
+        }
+    }
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        s.dispatch_user_action(UiAction::DragDivider { id: stale, phase, position: at, viewport: STACK_VIEW }).unwrap();
+        s.dispatch_user_action(UiAction::ResizeFloating { group: stale, edge: ResizeEdge::Right, phase, position: at, viewport: STACK_VIEW }).unwrap();
+    }
+    s.dispatch_user_action(UiAction::SelectPanelTab { group: stale, panel: Panel::Layers }).unwrap();
+    assert!(s.state.notice.is_none(), "{:?}", s.state.notice);
+    assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
+    s.require_workspace_idle().unwrap();
+}

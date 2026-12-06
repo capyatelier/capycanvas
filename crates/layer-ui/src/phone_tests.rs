@@ -1623,11 +1623,11 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
     let start = [bounds.x + 20., bounds.y + 10.];
     let pull = [narrow[0] * 0.5, narrow[1] * 0.5];
 
-    let down = drag(&mut s, item, ContactPhase::Down, start, narrow);
-    if down.is_ok() {
-        drag(&mut s, item, ContactPhase::Move, pull, narrow).unwrap();
-    }
-    assert!(down.is_err());
+    let before = s.state.workspace.clone();
+    drag(&mut s, item, ContactPhase::Down, start, narrow).unwrap();
+    drag(&mut s, item, ContactPhase::Move, pull, narrow).unwrap();
+    assert!(s.workspace_drag.is_none());
+    assert_eq!(s.state.workspace, before);
     assert!(s.state.customization.drawer_placement(
         &s.state.customization.column_drawers[0],
         &s.layout_resolve_input(),
@@ -1661,7 +1661,8 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
     assert!(s.layout(narrow).phone.is_some());
     assert!(s.state.customization.column_drawers.is_empty());
     assert!(s.state.customization.drawer.is_none());
-    assert!(drag(&mut s, item, ContactPhase::Down, start, narrow).is_err());
+    drag(&mut s, item, ContactPhase::Down, start, narrow).unwrap();
+    assert!(s.workspace_drag.is_none());
     assert!(
         s.dispatch(UiAction::Customize {
             action: CustomizationAction::ToggleColumnDrawer { group, panel: Panel::Layers },

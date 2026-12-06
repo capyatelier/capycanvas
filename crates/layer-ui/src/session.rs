@@ -2094,11 +2094,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .column_drawer_groups(&self.state.workspace.layout, &self.state.phone, viewport),
             );
             if let DockItem::Column { column } = item {
-                let source = layout
-                    .collapsed
-                    .iter()
-                    .find(|c| c.id == column)
-                    .ok_or("Unknown collapsed column")?;
+                let Some(source) = layout.collapsed.iter().find(|c| c.id == column) else { return Ok(()) };
                 self.workspace_history.begin_named(
                     &self.state.workspace,
                     LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
@@ -2125,11 +2121,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(());
             }
             if let DockItem::Tile { panel, tile } = item {
-                let index = self.state.workspace.layout.panel(panel)?.tiles().iter().position(|t| t.id == tile);
-                let source = layout.groups.iter().filter(|g| g.active == panel).find_map(|g| {
+                let index = self.state.workspace.layout.panel(panel).ok().and_then(|p| p.tiles().iter().position(|t| t.id == tile));
+                let Some(source) = layout.groups.iter().filter(|g| g.active == panel).find_map(|g| {
                     let b = *g.tiles.as_ref()?.tiles.get(index?)?;
                     Some(Bounds { x: g.body().x + b.x, y: g.body().y + b.y, ..b })
-                }).ok_or("Unknown drag source")?;
+                }) else { return Ok(()) };
                 self.workspace_history.begin_named(
                     &self.state.workspace,
                     LayoutChange::panels(LayoutPanelAction::Moved, workspace::description::item_name(&self.state.workspace.layout, item)),
@@ -2160,7 +2156,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 None
             };
-            let (source_id, source_count, source_active, source_bounds, source_floating, detach_bounds) =
+            let Some((source_id, source_count, source_active, source_bounds, source_floating, detach_bounds)) =
                 icon_source
                     .or_else(|| {
                         let source = match item {
@@ -2184,7 +2180,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             },
                         ))
                     })
-                    .ok_or("Unknown drag source")?;
+            else {
+                return Ok(());
+            };
             let normalized = if source_count == 1 {
                 DockItem::Group { group: source_id }
             } else {
@@ -3953,13 +3951,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err("Invalid resize position".into());
                 }
                 if phase == ContactPhase::Down {
-                    let b = self
-                        .layout(viewport)
-                        .groups
-                        .into_iter()
-                        .find(|g| g.id == group && g.floating)
-                        .ok_or("Unknown floating group")?
-                        .bounds;
+                    let Some(b) = self.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).map(|g| g.bounds) else {
+                        return Ok(UiChange::default());
+                    };
                     self.workspace_history.begin_named(
                         &self.state.workspace,
                         LayoutChange::panels(LayoutPanelAction::Resized, workspace::description::item_name(&self.state.workspace.layout, DockItem::Group { group })),
@@ -4483,8 +4477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (LAYOUT, false)
             }
             UiAction::SelectPanelTab { group, panel } => {
-                let changed = self.state.workspace.layout.select_tab(group, panel)?;
-                if !changed {
+                if !self.state.workspace.layout.select_tab(group, panel).unwrap_or(false) {
                     return Ok(UiChange::default());
                 }
                 if let Some(previous) = self.state.customization.expanded {
@@ -4525,7 +4518,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         return Err("Invalid divider position".into());
                     }
                     if phase == ContactPhase::Down {
-                        let drag = self.layout_resolve_input().begin_divider_drag(id, position, viewport)?;
+                        let Ok(drag) = self.layout_resolve_input().begin_divider_drag(id, position, viewport) else {
+                            return Ok(UiChange::default());
+                        };
                         self.workspace_history.begin(&self.state.workspace);
                         self.divider_drag = Some((id, drag));
                         (0, false)
@@ -16369,16 +16364,15 @@ mod tests {
             invoke(&mut s, CommandId::UndoWorkspace);
             assert_eq!(s.state.workspace, before);
             s.state.customization.column_drawers.clear();
-            assert!(
-                s.dispatch(UiAction::DragWorkspace {
-                    item,
-                    phase: ContactPhase::Down,
-                    position: [bounds.x + 10., bounds.y + 18.],
-                    viewport,
-                    tabs: tabs.into(),
-                })
-                .is_err()
-            );
+            s.dispatch(UiAction::DragWorkspace {
+                item,
+                phase: ContactPhase::Down,
+                position: [bounds.x + 10., bounds.y + 18.],
+                viewport,
+                tabs: tabs.into(),
+            })
+            .unwrap();
+            assert!(s.workspace_drag.is_none());
             assert!(
                 serde_json::to_value(&s.state.customization)
                     .unwrap()
@@ -18230,13 +18224,11 @@ mod tests {
             );
             assert!(app.state.customization.expanded.is_none());
             let saved = app.state.workspace.clone();
-            assert!(
-                app.dispatch(UiAction::SelectPanelTab {
-                    group,
-                    panel: Panel::Brushes,
-                })
-                .is_err()
-            );
+            app.dispatch(UiAction::SelectPanelTab {
+                group,
+                panel: Panel::Brushes,
+            })
+            .unwrap();
             assert_eq!(app.state.workspace, saved);
             assert!(app.state.customization.expanded.is_none());
         }
