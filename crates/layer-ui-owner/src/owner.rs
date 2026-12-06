@@ -7509,4 +7509,62 @@ mod tests {
             if entry.file_type().unwrap().is_dir() { walkdir(&entry.path()) } else { vec![entry.path()] }
         }).collect()
     }
+
+    fn settle_until(owner: &mut super::fixture::OwnerFixture, done: impl Fn(&super::fixture::OwnerFixture) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done(owner) && std::time::Instant::now() < deadline {
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        done(owner)
+    }
+
+    #[test]
+    fn rec_6_quitting_waits_for_a_save_in_flight_and_asks_nothing() {
+        let directory = std::env::temp_dir().join(format!("capy-rec-6-quit-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _ = layer_core::temp_files::set_directory(directory.clone());
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(directory.join("drawing.capy"))]));
+        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, Arc::new(chooser));
+        owner.hold_lane("capy-file-requests", true);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().session.state().document_file.busy), "the save is in flight");
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { owner.turn(); }
+        assert!(!owner.closing(), "quitting waits for the save");
+        owner.hold_lane("capy-file-requests", false);
+        assert!(settle_until(&mut owner, |owner| owner.closing()), "the window closes once the save settles");
+        let state = owner.runtime().session.state();
+        assert!(state.document_file.modified, "the edit made during the save is not marked saved");
+        assert!(layer_ui::pending_close_confirm(&state.requests).is_none(), "quitting keeps the drawing without asking");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn rec_6_edits_go_on_while_recovery_is_held_and_closing_waits_only_for_the_held_job() {
+        use layer_ui::RestoreChoice;
+        let directory = std::env::temp_dir().join(format!("capy-rec-6-held-{}", layer_core::PortableId::random()));
+        crash_leftovers(&directory);
+        let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(layer_host::StorageRoots::within(&directory)));
+        let mut prompts = Vec::new();
+        assert!(pump_for(&mut owner, &mut prompts, Duration::from_secs(20), |prompts| prompts.len() == 1 && prompts[0].is_some()), "a drawing is offered");
+        owner.hold_lane("capy-recovery", true);
+        let serial = prompts[0].as_ref().unwrap().serial;
+        owner.send(OwnerMsg::RespondSessionRecovery { serial, choice: RestoreChoice::Discard });
+        let layers = |owner: &super::fixture::OwnerFixture| owner.runtime().session.engine().document().artwork.paint.iter().count();
+        let before = layers(&owner);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == before + 1), "an edit applies while recovery is held");
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..20 { owner.turn(); }
+        assert!(owner.runtime().close_state != WindowCloseState::Closed, "the clean-exit checkpoint waits for the held recovery job");
+        owner.hold_lane("capy-recovery", false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed), "closing finishes once the held recovery job ends");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 }

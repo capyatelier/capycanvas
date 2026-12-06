@@ -452,6 +452,7 @@ pub(super) struct DocumentFiles {
     replace_after: Option<bool>,
     pub(super) pending: Option<(u32, Option<(CaptureCheckpoint, DocumentLocation)>)>,
     close_after: bool,
+    close_revision: Option<u64>,
     pending_copy: Option<DocumentRequestCopy>,
     pub(super) cut: Option<clipboard::PendingCut>,
     pub(super) paste_center: Option<[f64; 2]>,
@@ -466,7 +467,7 @@ pub(super) struct DocumentFiles {
 }
 impl DocumentFiles {
     pub(super) fn session_state(&self,file:&DocumentFileState,camera:super::session_recovery::SessionCamera)->super::session_recovery::SessionDocumentState {
-        let Self {startup:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
+        let Self {startup:_,close_revision:_,saved_checkpoint,saved_rasters,captured_rasters:_,boundary:_,pinned:_,closing_save:_,unpublished,destination,last_export,pending_export:_,export_dialog:_,properties:_,import_prompt:_,source_dialog:_,color_dialog:_,check_destination:_,pending_modified_change:_,replace_in_place:_,replace_after:_,pending:_,close_after:_,pending_copy:_,cut:_,paste_center:_,host_error_copy:_}=self;
         let DocumentFileState {epoch:_,revision:_,location,export_uri:_,unsaved_name,modified:_,recovered,busy:_,close_ready:_,untitled:_}=file;
         super::session_recovery::SessionDocumentState {camera,location:location.clone(),unsaved_name:unsaved_name.clone(),saved_checkpoint:*saved_checkpoint,
             unpublished:*unpublished,recovered:*recovered,destination:destination.clone(),last_export:last_export.as_ref().map(super::session_recovery::detach_export),
@@ -1142,6 +1143,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (self.state.document_file.location.is_some() || self.state.document_file.unsaved_name.is_some())
                     .then(|| self.state.document_file.title().to_owned()),
             ));
+            self.files.close_revision = Some(self.engine.document().revision);
         } else {
             self.finish_close_or_replace()?;
         }
@@ -1163,9 +1165,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.pending = None;
         self.files.pending_copy = None;
         self.files.close_after = false;
+        let prompted = self.files.close_revision.take();
         self.state.requests.retain(|r| r.id != id);
         match decision {
             CloseDecision::Cancel => self.files.replace_after = None,
+            CloseDecision::Discard if prompted.is_some_and(|revision| revision != self.engine.document().revision) => {
+                self.files.replace_after = None;
+                self.set_host_error(Some(crate::DocumentTransportRefusal::SnapshotChanged.message(self.localization()).to_string()));
+            }
             CloseDecision::Discard => self.finish_close_or_replace()?,
             CloseDecision::Save => {
                 self.request_save(false)?;
@@ -1829,5 +1836,50 @@ mod export_again_tests {
         assert!(app.prepare_export(id,owner,ExportRecipe::web_share(),master).is_err());
         assert!(app.files.pending_export.is_none());assert!(app.files.last_export.is_none());
         app.complete_document_request(id,Ok(false)).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::session::test_support::{Recorder, layer};
+
+    fn session() -> UiSession<Recorder> {
+        let mut session = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        layer(&mut session, LayerAction::New { group: false, clipped: false });
+        session
+    }
+
+    fn prompt(session: &UiSession<Recorder>) -> Option<u32> { pending_close_confirm(&session.state.requests).map(|(id, _)| id) }
+
+    #[test]
+    fn rec_6_a_discard_answered_after_a_later_edit_keeps_the_drawing() {
+        let mut session = session();
+        session.request_document_close().unwrap();
+        let asked = prompt(&session).unwrap();
+        layer(&mut session, LayerAction::New { group: false, clipped: false });
+        session.respond_document_close(asked, CloseDecision::Discard).unwrap();
+        let file = &session.state.document_file;
+        assert!(!file.close_ready && file.modified, "the later edit is kept");
+        assert_eq!(session.state.host_error.as_deref(), Some(DocumentTransportRefusal::SnapshotChanged.message(session.localization()).as_ref()));
+        session.request_document_close().unwrap();
+        session.respond_document_close(prompt(&session).unwrap(), CloseDecision::Discard).unwrap();
+        assert!(session.state.document_file.close_ready, "a Discard answered for the current drawing closes it");
+    }
+
+    #[test]
+    fn rec_6_closing_while_an_older_checkpoint_saves_asks_again_about_later_edits() {
+        let mut session = session();
+        session.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        let saving = session.state.requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Save { .. } })).unwrap().id;
+        session.capture_project_save(saving, DocumentLocation { uri: "file:///older.capy".into(), name: "older.capy".into() }).unwrap();
+        layer(&mut session, LayerAction::New { group: false, clipped: false });
+        session.request_document_close().unwrap();
+        assert!(!session.state.document_file.close_ready && prompt(&session).is_none(), "the close waits for the save");
+        session.complete_document_request(saving, Ok(true)).unwrap();
+        let file = &session.state.document_file;
+        assert!(file.modified && !file.close_ready, "the save covers only its own checkpoint");
+        assert_eq!(file.location.as_ref().map(|location| location.name.as_str()), Some("older.capy"));
+        assert!(prompt(&session).is_some(), "the close asks about the later edit");
     }
 }

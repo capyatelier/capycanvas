@@ -51,6 +51,32 @@ impl StorageGate {
     }
 }
 
+struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>> }
+
+impl HeldLanes {
+    fn gate(&self, name: &str) -> Arc<StorageGate> {
+        self.gates.lock().unwrap().entry(name.to_owned()).or_insert_with(|| Arc::new(StorageGate::new())).clone()
+    }
+}
+
+impl ctk_runtime::platform::LoopHost for HeldLanes {
+    fn clock(&self) -> Arc<dyn ctk_runtime::platform::RuntimeClock> { self.inner.clock() }
+    fn register(&self, stage: ctk_runtime::platform::LoopStage, name: &'static str) -> Result<ctk_runtime::platform::LoopSlot, String> { self.inner.register(stage, name) }
+    fn job_lane(&self, name: &str) -> Result<ctk_runtime::platform::JobLane, String> {
+        Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
+    }
+    fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
+}
+
+struct HeldLane(ctk_runtime::platform::JobLane, Arc<StorageGate>);
+
+impl ctk_runtime::platform::JobRunner for HeldLane {
+    fn submit(&self, job: ctk_runtime::platform::Job) -> bool {
+        let gate = self.1.clone();
+        self.0.submit(Box::new(move || { gate.pass(); job() }))
+    }
+}
+
 struct FixtureServices(Option<layer_host::StorageRoots>, Arc<StorageGate>, Option<layer_ui::Platform>);
 
 impl HostServices for FixtureServices {
@@ -84,6 +110,7 @@ pub(super) struct OwnerFixture {
     dispatched: u64,
     storage: Arc<StorageGate>,
     platform: Arc<dyn PlatformServices>,
+    lanes: Arc<HeldLanes>,
     pub(super) worker: DetachedWorker,
     pub(super) clock: Arc<SyntheticClock>,
     pub(super) ui: mpsc::Receiver<UiMsg>,
@@ -136,10 +163,11 @@ impl OwnerFixture {
         let services = FixtureServices(storage, Arc::clone(&gate), platform);
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default() });
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let init = OwnerInit {
-            loop_host: Arc::new(ctk_runtime::platform::ThreadLoopHost::default()),
+            loop_host: lanes.clone(),
             parent: Arc::new(DetachedParent),
             surface_lease: Arc::new(()),
             services: Arc::new(services),
@@ -163,7 +191,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, worker, clock, ui, _comp: comp }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, _comp: comp }
     }
 
     pub(super) fn deliver(&mut self) {
@@ -184,6 +212,10 @@ impl OwnerFixture {
 
     pub(super) fn workspace_due(&self) {
         self.body.app().rt.signals.workspace_due();
+    }
+
+    pub(super) fn hold_lane(&self, name: &str, held: bool) {
+        self.lanes.gate(name).set(held);
     }
 
     pub(super) fn hold_storage(&self, held: bool) {
