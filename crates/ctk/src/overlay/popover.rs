@@ -110,3 +110,54 @@ impl<A> PopoverMenu<A> {
         });
     }
 }
+
+pub struct InlineMenu<A> {
+    pub rows: Vec<PopupItemLayout<A>>,
+    pub separators: Vec<Rect>,
+    pub size: Size,
+}
+
+impl<A> InlineMenu<A> {
+    pub fn place(sections: Vec<Vec<PopupItemSpec<A>>>, origin: [f32; 2], width: Option<f32>, style: &MenuStyle) -> Self {
+        let model = PopupModel::<(), A>::from_sections(0, (), String::new(), sections, Rect::ZERO, style, 0);
+        let natural = model.logical_size[0] as f32;
+        let width = width.unwrap_or(natural);
+        let row_width = (width - style.pad_x * 2.).max(0.);
+        let height = model.items.last().map_or(0., |last| last.rect.max_y() - style.pad_y);
+        let rows = model.items.into_iter().map(|mut row| {
+            row.rect = Rect::new(origin[0] + style.pad_x, origin[1] + row.rect.y - style.pad_y, row_width, row.rect.height);
+            row
+        }).collect();
+        let separators = model.separator_ys.into_iter().map(|y| Rect::new(origin[0] + style.pad_x, origin[1] + y - style.pad_y - 0.5, row_width, 1.)).collect();
+        Self { rows, separators, size: Size::new(natural.max(width), height) }
+    }
+
+    pub fn paint<C: Copy, T, O, Th: MenuCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, class: C, style: &MenuStyle, offset: [f32; 2], row_state: impl Fn(usize) -> Interaction,
+    ) {
+        for line in &self.separators {
+            ctx.declare(line.translate(offset[0], offset[1])).radii(Radii::uniform(0.5)).fill(style.separator_color).finish();
+        }
+        for row in &self.rows {
+            let state = row_state(row.index)
+                .with(Interaction::SELECTED, row.selected.is_some_and(ChoiceIndicator::active))
+                .with(Interaction::DISABLED, !row.enabled && !row.heading);
+            super::menu::paint_menu_item(ctx, class, row, offset, state, theme);
+        }
+    }
+}
+
+pub struct PageReveal { pub progress: f32, pub rtl: bool }
+
+impl PageReveal {
+    pub fn paint<T, O>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, clip: Rect,
+        parent: impl FnOnce(&mut PaintCtx<'_, T, O>), current: impl FnOnce(&mut PaintCtx<'_, T, O>, [f32; 2]),
+    ) {
+        let distance = clip.width * self.progress.clamp(0., 1.);
+        if distance <= 0. { return current(ctx, [0., 0.]); }
+        let exposed = if self.rtl { Rect::new(clip.max_x() - distance, clip.y, distance, clip.height) } else { Rect::new(clip.x, clip.y, distance, clip.height) };
+        ctx.with_clip(exposed, Radii::ZERO, parent);
+        ctx.with_clip(clip, Radii::ZERO, |ctx| current(ctx, [if self.rtl { -distance } else { distance }, 0.]));
+    }
+}

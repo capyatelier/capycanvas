@@ -2,6 +2,7 @@ use ctk::{GestureOffers, Interaction, LocalHit, Pickup, PointerEvent, PointerPha
 use ctk_scene::Rect;
 use layer_ui::{
     ContactPhase, DrawerAnchor, MessageId, PhoneAction, PhoneBarContact, PhoneBarOutcome, PhoneDrawerAnchor, PhoneLayout,
+    PhoneMenuContact, PhoneMenuSwipe,
     ToolbarContext, ToolbarNumericBinding, UiAction, UiSnapshot,
 };
 use layer_ui_kit::bounds_to_rect;
@@ -11,6 +12,7 @@ use layer_ui_kit::components::brush_slider::{
 use layer_ui_kit::components::header::phone::{
     PhoneBarContent, PhonePart, PhoneSlider, mount_phone_bar, phone_slider_geometry,
 };
+use layer_ui_kit::components::header::phone_menu::{PhoneMenuContent, PhoneMenuFrame, PhoneMenuPart, mount_phone_menu, place_phone_menu};
 use layer_ui_kit::components::surface::GlassState;
 
 use crate::glass::GlassSurfaceId;
@@ -253,6 +255,106 @@ fn activate(ctx: &mut CapyEventCtx<'_>, part: PhonePart, hit: LocalHit, rect: Re
         _ => return Update::consumed(),
     };
     Update::intent(AppIntent::from(UiAction::Phone { action }))
+}
+
+#[derive(Default)]
+pub(crate) struct PhoneMenuComponent {
+    contact: PhoneMenuContact,
+    press: Option<(PhoneMenuPart, [f32; 2])>,
+    reveal: f32,
+}
+
+pub(crate) fn menu_visible(ctx: &CapyCtx<'_>) -> bool {
+    visible(ctx) && ctx.frame().snapshot.is_some_and(|snap| snap.layout.phone.menu && snap.phone_menu.is_some())
+}
+
+fn menu_frame(snap: &UiSnapshot, layout: &PhoneLayout, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<PhoneMenuFrame> {
+    place_phone_menu(snap.phone_menu.as_deref()?, layout, viewport, theme)
+}
+
+fn time_ms(now_ns: u64) -> u32 { (now_ns / 1_000_000) as u32 }
+
+impl PhoneMenuComponent {
+    pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        let ctx = inputs.current_frame();
+        let f = ctx.frame();
+        let (Some(snap), Some(layout)) = (f.snapshot, phone_layout(ctx)) else { return };
+        let (Some(view), Some(mount)) = (snap.phone_menu.as_deref(), out.mount_id(&ComponentKey::PhoneMenu)) else { return };
+        let Some(frame) = menu_frame(snap, layout, f.viewport, &f.theme) else { return };
+        let navigation = &snap.layout.phone.menu_navigation;
+        let (route, parent) = (navigation.current(), navigation.parent());
+        let content = PhoneMenuContent { view, frame: &frame, route: &route, parent: parent.as_ref(), reveal: self.reveal, close_width: view.close_width };
+        let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
+        let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);
+        let parts = mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &f.theme, &content, GlassState::new(mode, backdrop), ctk_scene::TransformId::ROOT, &label);
+        inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::PhoneMenu(parts)));
+    }
+
+    pub(crate) fn handle_pointer(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, event: &PointerEvent, interaction: Interaction) -> Update<AppIntent> {
+        let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
+        let navigation = &snap.layout.phone.menu_navigation;
+        let route = navigation.current();
+        let width = ctx.layout().resolved.as_ref().and_then(|r| r.phone.as_ref())
+            .and_then(|layout| menu_frame(&snap, layout, ctx.layout().viewport, &ctx.state().frame_theme(None)))
+            .map_or(1., |frame| frame.geometry.list.width);
+        let time = time_ms(event.now_ns);
+        match event.phase {
+            PointerPhase::Down => {
+                let Some(part) = hit.and_then(|hit| ctx.parts().phone_menu(hit)) else { return Update::ignored() };
+                if let Some(hit) = part.hit() { self.contact.press(&route, hit); } else { self.contact.cancel_press(); }
+                self.contact.begin_swipe_at(&route, time, navigation.parent().is_some());
+                self.press = Some((part, event.pos));
+                Update::consumed().with_capture()
+            }
+            PointerPhase::Move => {
+                let Some((_, origin)) = self.press else { return Update::ignored() };
+                let delta = [event.pos[0] - origin[0], event.pos[1] - origin[1]];
+                let past_slop = delta[0].hypot(delta[1]) >= ctk::DEFAULT_DRAG_SLOP;
+                if let PhoneMenuSwipe::Back(progress) = self.contact.sample_swipe(delta, width, past_slop, false, time) {
+                    self.reveal = progress;
+                    return Update::consumed().with_rebuild();
+                }
+                Update::consumed()
+            }
+            PointerPhase::Up => {
+                let Some((part, _)) = self.press.take() else { return Update::ignored() };
+                let swiping = std::mem::take(&mut self.reveal) > 0.;
+                let settle = self.contact.release_swipe(&route, time, width, false);
+                let update = Update::consumed().with_release().with_rebuild();
+                if swiping {
+                    return settle.action.map_or(update, |action| Update::intent(AppIntent::from(UiAction::Phone { action })).with_release().with_rebuild());
+                }
+                let accepted = part.hit().is_some_and(|hit| self.contact.release(&route, &hit, interaction.is_hovered()));
+                match accepted.then(|| menu_action(&snap, &route, part)).flatten() {
+                    Some(action) => Update::intent(AppIntent::from(action)).with_release().with_rebuild(),
+                    None => update,
+                }
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.press = None;
+                self.reveal = 0.;
+                self.contact.cancel_press();
+                self.contact.begin_swipe();
+                Update::consumed().with_release().with_rebuild()
+            }
+        }
+    }
+}
+
+fn menu_action(snap: &UiSnapshot, route: &layer_ui::PhoneMenuRoute, part: PhoneMenuPart) -> Option<UiAction> {
+    let view = snap.phone_menu.as_deref()?;
+    let row = |position: [usize; 2]| view.pages.iter().find(|page| page.id == *route)?.sections.get(position[0])?.get(position[1]);
+    match part {
+        PhoneMenuPart::Strip(index) => view.strip.get(index)?.action.clone(),
+        PhoneMenuPart::Back => Some(UiAction::Phone { action: PhoneAction::MenuBack { route: route.clone() } }),
+        PhoneMenuPart::Row(position) => {
+            let row = row(position)?;
+            row.target.clone().map(|route| UiAction::Phone { action: PhoneAction::MenuSelect { route } }).or_else(|| row.action.clone())
+        }
+        PhoneMenuPart::Close(position) => Some(row(position)?.close.as_ref()?.action.clone()),
+        PhoneMenuPart::Switcher => Some(view.switcher.as_ref()?.action.clone()),
+        PhoneMenuPart::Page => None,
+    }
 }
 
 #[cfg(test)]

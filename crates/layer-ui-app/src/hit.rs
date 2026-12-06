@@ -71,6 +71,7 @@ pub(crate) enum PanelSlot {
 pub(crate) enum ComponentKey {
     Header,
     Phone,
+    PhoneMenu,
     Bridges,
     CollapsedColumn(u32),
     Group(u32),

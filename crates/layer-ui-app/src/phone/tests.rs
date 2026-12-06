@@ -43,7 +43,13 @@ impl Phone {
 
     pub fn publish(&mut self) {
         self.seq += 1;
-        self.snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
+        let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
+        let loc = self.session.localization().clone();
+        let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
+        let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(layer_ui::CommandId::NewDocument), &loc);
+        Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu().filter(|_| self.session.state().phone.menu)
+            .map(|menu| Arc::new(menu.view(&selector, Platform::Gtk, &loc)));
+        self.snap = snap;
         self.host.update_snapshot(self.snap.clone(), self.now);
     }
 
@@ -259,4 +265,68 @@ fn crossing_the_phone_line_closes_menus_whose_openers_move() {
     phone.settle();
     assert!(phone.session.phone_layout().is_some());
     assert!(phone.host.active_menu_popup().is_none(), "entering the phone frame closes the title bar's menu");
+}
+
+fn menu_rect(phone: &Phone, part: layer_ui_kit::components::header::phone_menu::PhoneMenuPart) -> Option<ctk_scene::Rect> {
+    let layout = phone.host.latest_layout();
+    layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone_menu(*hit) == Some(part)).then_some(*rect))
+}
+
+#[test]
+fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    for viewport in PHONES {
+        let mut phone = Phone::new(viewport, ctk::EdgeInsets::default());
+        let layout = phone.layout();
+        let actions = phone.tap(center(layout.capy));
+        phone.apply(actions);
+        let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
+        let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
+        let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+            .find_map(|(position, row)| row.target.clone().filter(|route| route.page == Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File))).map(|route| (position, route)))
+            .expect("the main page lists File");
+        let menu = menu_rect(&phone, M::Page).expect("the menu is presented");
+        let strip = menu_rect(&phone, M::Strip(0)).unwrap();
+        assert!(menu.max_y() <= layout.capy.y && (strip.y - menu.y) > menu.height * 0.5, "{viewport:?}: the strip sits beside the Capy bar: {strip:?} in {menu:?}");
+        let row = menu_rect(&phone, M::Row(position)).expect("File is a row");
+        let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuSelect { route: target.clone() } }]);
+        phone.apply(actions);
+        assert_eq!(phone.session.state().phone.menu_navigation.current(), target);
+        let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
+        let start = [back.x + 8., back.y + back.height * 2.5];
+        let width = menu.width;
+        let mut actions: Vec<UiAction> = Vec::new();
+        phone.now += 1_000_000;
+        actions.extend(phone.host.touch_event(2, ContactPhase::Down, start, viewport, phone.now).into_ui_actions());
+        for step in 1..=6 {
+            phone.now += 16_000_000;
+            actions.extend(phone.host.touch_event(2, ContactPhase::Move, [start[0] + width * 0.08 * step as f32, start[1]], viewport, phone.now).into_ui_actions());
+        }
+        phone.host.build_scene(viewport, 1., Some(false), phone.now);
+        phone.now += 16_000_000;
+        actions.extend(phone.host.touch_event(2, ContactPhase::Up, [start[0] + width * 0.48, start[1]], viewport, phone.now).into_ui_actions());
+        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "{viewport:?}");
+        phone.apply(actions);
+        assert!(phone.session.state().phone.menu_navigation.is_root() && phone.session.state().phone.menu);
+        let swap = menu_rect(&phone, M::Strip(4)).unwrap();
+        let actions = phone.tap([swap.x + swap.width * 0.5, swap.y + swap.height * 0.5]);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        phone.apply(actions);
+        assert!(phone.session.state().phone.swapped && phone.session.state().phone.menu, "Swap Sides keeps the menu open");
+    }
+}
+
+#[test]
+fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
+    for viewport in PHONES {
+        let mut phone = Phone::new(viewport, ctk::EdgeInsets { top: 47., right: 0., bottom: 34., left: 0. });
+        phone.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+        assert!(phone.snap.tool_picker.is_some());
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(viewport, 1., Some(false), phone.now);
+        let probe = |y: f32| crate::targets::hit_probe(phone.host.latest_layout(), &[[viewport[0] * 0.5, y]], &[]).remove(0).unwrap_or_default();
+        assert!(probe(viewport[1] * 0.5).contains("Form("), "{viewport:?}: the tool picker page mounts: {}", probe(viewport[1] * 0.5));
+        assert!(!probe(20.).contains("Form("), "{viewport:?}: the page keeps out of the status bar: {}", probe(20.));
+    }
 }

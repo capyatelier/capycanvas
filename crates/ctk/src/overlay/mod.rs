@@ -20,7 +20,7 @@ pub use dialog::{
 };
 pub use group::{PopupGroup, PopupTrigger};
 pub use menu::MenuPopup;
-pub use popover::{Popover, PopoverBlock, PopoverMenu};
+pub use popover::{InlineMenu, PageReveal, Popover, PopoverBlock, PopoverMenu};
 pub use stack::{
     MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,
     PopoverSurface, PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,

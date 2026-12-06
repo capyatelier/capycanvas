@@ -7,6 +7,7 @@ use ctk_scene::Rect;
 use layer_ui_kit::components::form::{FormPart, FormTarget};
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::components::header::phone::PhonePart;
+use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
 use layer_ui::{
     ApplicationMenu, Axis, ColorAction, ContextTarget, DrawerAnchor, HeaderItem, Localizer, MessageId,
     Panel, UiAction,
@@ -21,7 +22,7 @@ use crate::{
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum MountedParts {
-    Header(PartTable<HeaderPart>), Phone(PartTable<PhonePart>), Workspace(PartTable<WorkspacePart>),
+    Header(PartTable<HeaderPart>), Phone(PartTable<PhonePart>), PhoneMenu(PartTable<PhoneMenuPart>), Workspace(PartTable<WorkspacePart>),
     Bubble(PartTable<BubblePart>),
     Overlay(PartTable<OverlayPart>),
     Panel(Panel, MountedPanelParts),
@@ -52,7 +53,7 @@ impl MountedParts {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Header(&'a HeaderPart), Phone(PhonePart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Panel(Panel, &'a PanelPart),
+    Header(&'a HeaderPart), Phone(PhonePart), PhoneMenu(PhoneMenuPart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Panel(Panel, &'a PanelPart),
 }
 
 #[derive(Clone, Default)]
@@ -92,6 +93,7 @@ impl ScenePartTables {
         match self.0.get(&hit.mount)?.as_ref() {
             MountedParts::Header(slot) => slot.resolve_hit(hit).map(Part::Header),
             MountedParts::Phone(slot) => slot.resolve_hit(hit).copied().map(Part::Phone),
+            MountedParts::PhoneMenu(slot) => slot.resolve_hit(hit).copied().map(Part::PhoneMenu),
             MountedParts::Workspace(slot) => slot.resolve_hit(hit).copied().map(Part::Workspace),
             MountedParts::Bubble(slot) => slot.resolve_hit(hit).copied().map(Part::Bubble),
             MountedParts::Overlay(slot) => slot.resolve_hit(hit).map(Part::Overlay),
@@ -103,6 +105,9 @@ impl ScenePartTables {
     }
     pub(crate) fn phone(&self, hit: LocalHit) -> Option<PhonePart> {
         if let Part::Phone(part) = self.resolve(hit)? { Some(part) } else { None }
+    }
+    pub(crate) fn phone_menu(&self, hit: LocalHit) -> Option<PhoneMenuPart> {
+        if let Part::PhoneMenu(part) = self.resolve(hit)? { Some(part) } else { None }
     }
     pub(crate) fn bubble(&self, hit: LocalHit) -> Option<BubblePart> {
         if let Part::Bubble(part) = self.resolve(hit)? { Some(part) } else { None }
@@ -208,6 +213,7 @@ impl ScenePartTables {
             Some(Part::Panel(panel, p)) => format!("{panel:?}::{p:?}"),
             Some(Part::Header(p)) => format!("{p:?}"),
             Some(Part::Phone(p)) => format!("Phone{p:?}"),
+            Some(Part::PhoneMenu(p)) => format!("PhoneMenu{p:?}"),
             Some(Part::Workspace(p)) => format!("{p:?}"),
             Some(Part::Bubble(p)) => format!("{p:?}"),
             Some(Part::Overlay(p)) => format!("{p:?}"),

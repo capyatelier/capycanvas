@@ -702,28 +702,39 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             }
             return;
         }
-        let mut tabs = Vec::with_capacity(self.order().len());
-        let labels: Vec<_> = self.order().iter().filter_map(|&id| {
+        let (tabs, labels): (Vec<_>, Vec<_>) = self.drawings(session).into_iter().unzip();
+        if snap.document.tabs != tabs {
+            Arc::make_mut(&mut snap.document).tabs = tabs;
+        }
+        let menu = self.selector(session, &labels).context_menu();
+        if snap.drawing_selector_menu.as_deref() != Some(&menu) {
+            snap.drawing_selector_menu = Some(Arc::new(menu));
+        }
+    }
+
+    fn drawings(&self, session: &UiSession<R>) -> Vec<(layer_ui::DocumentTab, layer_ui::DocumentTabLabel)> {
+        let selected = self.selected();
+        self.order().iter().filter_map(|&id| {
             let drawing = self.session_for(session, id)?.state();
             let tab = drawing.tabs.first()?;
             let label = layer_ui::DocumentTabLabel::new(id, &drawing.document_file, session.localization());
-            tabs.push(layer_ui::DocumentTab {
+            Some((layer_ui::DocumentTab {
                 id: id.to_string(), active: id == selected,
                 title: if self.order().len() == 1 { tab.title.clone() } else { label.title.clone() },
                 location: label.location.clone(),
                 modified: label.modified, width: tab.width, height: tab.height,
-            });
-            Some(label)
-        }).collect();
-        if snap.document.tabs != tabs {
-            Arc::make_mut(&mut snap.document).tabs = tabs;
-        }
-        let menu = layer_ui::DrawingSelector::new(
-            &labels, selected, &session.command(layer_ui::CommandId::NewDocument), session.localization(),
-        ).context_menu();
-        if snap.drawing_selector_menu.as_deref() != Some(&menu) {
-            snap.drawing_selector_menu = Some(Arc::new(menu));
-        }
+            }, label))
+        }).collect()
+    }
+
+    fn selector(&self, session: &UiSession<R>, labels: &[layer_ui::DocumentTabLabel]) -> layer_ui::DrawingSelector {
+        layer_ui::DrawingSelector::new(labels, self.selected(), &session.command(layer_ui::CommandId::NewDocument), session.localization())
+    }
+
+    fn phone_menu(&self, session: &UiSession<R>) -> Option<layer_ui::PhoneMenuView> {
+        let menu = session.phone_menu().filter(|_| session.state().phone.menu)?;
+        let labels: Vec<_> = self.drawings(session).into_iter().map(|(_, label)| label).collect();
+        Some(menu.view(&self.selector(session, &labels), session.state().platform, session.localization()))
     }
 
     fn adopt_session(
@@ -1289,6 +1300,7 @@ impl OwnerRuntime {
     fn sync_tabs_snapshot(&mut self, snap: &mut UiSnapshot) {
         snap.progress = self.requests.progress(self.drawing_tabs.selected());
         self.drawing_tabs.sync_snapshot(&self.session, snap, Some(&self.snapshot));
+        snap.phone_menu = self.drawing_tabs.phone_menu(&self.session).map(Arc::new);
         let menu = self.workspaces.as_ref().map(|workspace| &workspace.view.switcher_menu);
         if snap.workspace_switcher_menu.as_deref() != menu {
             snap.workspace_switcher_menu = menu.cloned().map(Arc::new);
