@@ -35,6 +35,9 @@ const ID_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/layer-ui-kit/src/components/header/phone.rs", 1, "P8-6: phone bar node outside ids.rs"),
     ("crates/layer-ui-kit/src/components/header/phone_menu.rs", 1, "P8-6: phone menu node outside ids.rs"),
 ];
+const REPORT_ALLOWANCES: &[(&str, usize, &str)] = &[
+    ("crates/layer-ui-app/src/host.rs", 1, "SessionReports, the single resolver of facts sent to the session"),
+];
 const TIMER_SCOPE: &[&str] = &["ctk", "ctk-scene", "ctk-render", "ctk-runtime", "ctk-loop", "ctk-wayland", "ctk-win32", "ctk-android",
     "ctk-apple", "ctk-web", "layer-ui-kit", "layer-ui-app", "layer-ui-owner"];
 const OPEN_AUDIT_FINDINGS: &[(&str, &str)] = &[];
@@ -144,6 +147,15 @@ fn literal_ids(tokens: &[(Kind, String)]) -> usize {
             || tokens.get(index + 3).is_some_and(|(_, text)| text == "+"))).count()
 }
 
+fn reported_fields(tokens: &[(Kind, String)]) -> usize {
+    (1..tokens.len().saturating_sub(1)).filter(|&index| {
+        let (kind, name) = &tokens[index];
+        let reported = name.starts_with("reported") || name.starts_with("last_sent_") || (name.starts_with("last_") && name.ends_with("_measure"));
+        *kind == Kind::Word && reported && tokens[index + 1].1 == ":"
+            && (matches!(tokens[index - 1].0, Kind::Open | Kind::Close) || matches!(tokens[index - 1].1.as_str(), "," | "pub"))
+    }).count()
+}
+
 fn timer_waits(tokens: &[(Kind, String)]) -> usize {
     let word = |index: usize| tokens.get(index).filter(|(kind, _)| *kind == Kind::Word).map(|(_, text)| text.as_str());
     let path_after = |index: usize, owner: &str| index >= 3 && word(index - 3) == Some(owner)
@@ -190,6 +202,10 @@ fn guard_violations(workspace: &Path, packages: &[Package]) -> Vec<String> {
             let waits = timer_waits(&tokens);
             if waits > allowed(TIMER_ALLOWANCES) {
                 errors.push(format!("{name}: {waits} sleeps, timeouts or Duration literals; wake on the event that already exists"));
+            }
+            let reported = reported_fields(&tokens);
+            if reported > allowed(REPORT_ALLOWANCES) {
+                errors.push(format!("{name}: {reported} reported_*, last_sent_* or last_*_measure fields; report facts through the host's SessionReports"));
             }
             let ids = literal_ids(&tokens);
             if ids > allowed(ID_ALLOWANCES) {
@@ -246,5 +262,11 @@ fn g5_scans_find_sleeps_timeouts_duration_literals_and_hand_numbered_ids_only_in
     };
     assert_eq!(scan("fn f(rx: R) { std::thread::sleep(Duration::from_millis(2)); rx.recv_timeout(d); cv.wait_timeout(g, d); }"), (4, 0));
     assert_eq!(scan("fn f() { let a = NodeId(7); let b = ScrollAreaKey(BASE + id); let c = NodeId(hash_key(k)); }"), (0, 2));
+    let fields = |source: &str| {
+        let mut tokens = Vec::new();
+        production_tokens(TokenStream::from_str(source).unwrap(), &mut tokens);
+        reported_fields(&tokens)
+    };
+    assert_eq!(fields("struct S { reported_open: bool, pub last_sent_size: u32, last_bar_measure: f32, last: u8 } fn f(reported: u8) { let reported_x: u8 = 1; }"), 4);
     assert_eq!(scan("fn sleep() {} fn f() { sleep(); later(Duration::ZERO); } #[cfg(test)] mod tests { fn t() { std::thread::sleep(Duration::from_secs(1)); NodeId(3); } }"), (0, 0));
 }

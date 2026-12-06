@@ -79,18 +79,12 @@ impl BubbleBinding for AppIntent {
 pub struct BubblesController {
     stamp_textures: HashMap<u32, (u64, f32)>,
     pub(crate) interaction: BubbleInteraction,
-    last_card_measure: Option<(u32, bool, layer_ui::PanelScrollMeasurement, f32)>,
 }
 impl BubblesController {
     pub fn new() -> Self { Self::default() }
-    pub(crate) fn measure_card(&mut self, snapshot: Option<&UiSnapshot>, metrics: &layer_ui_kit::CapyMetrics) -> Option<UiAction> {
-        let Some((snap, id, card)) = snapshot.and_then(|snap| snap.bubbles.iter().find_map(|b| b.view.card.as_ref().map(|card| (snap, b.view.id, card)))) else {
-            self.last_card_measure = None;
-            return None;
-        };
+    pub(crate) fn measure_card(snapshot: Option<&UiSnapshot>, metrics: &layer_ui_kit::CapyMetrics) -> Option<UiAction> {
+        let (snap, id, card) = snapshot.and_then(|snap| snap.bubbles.iter().find_map(|b| b.view.card.as_ref().map(|card| (snap, b.view.id, card))))?;
         let (measurement, properties_height) = crate::panels::measure_bubble_card(snap, card, metrics);
-        let result = (id, card.full, measurement, properties_height);
-        if self.last_card_measure.replace(result) == Some(result) { return None; }
         (card.metrics != Some((measurement, properties_height))).then_some(UiAction::Bubble { action: BubbleAction::MeasureCard { id, measurement, properties_height } })
     }
     pub fn set_stamp_preview(&mut self, bubble_id: u32, preview: Option<(u64, f32)>) -> bool {

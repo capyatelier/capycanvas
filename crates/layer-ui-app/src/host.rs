@@ -75,15 +75,20 @@ pub struct BuiltScene {
 pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar }
+pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar, BubbleCard }
 
 #[derive(Default)]
-pub(crate) struct MeasuredSurfaces {
+pub(crate) struct SessionReports {
     natural: RefCell<HashMap<FloatingPanelId, f32>>,
     reported: HashMap<MeasuredSurface, UiAction>,
+    popup_open: bool,
 }
 
-impl MeasuredSurfaces {
+impl SessionReports {
+    pub(crate) fn popup_open_changed(&mut self, popup_open: bool) -> bool {
+        std::mem::replace(&mut self.popup_open, popup_open) != popup_open
+    }
+
     pub(crate) fn publish_natural(&self, panel: FloatingPanelId, height: f32) {
         self.natural.borrow_mut().insert(panel, height);
     }
@@ -167,7 +172,7 @@ pub(crate) struct HostState {
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
-    pub(crate) measured: MeasuredSurfaces,
+    pub(crate) reports: SessionReports,
     canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
     notice_deadline: Option<(u64, u64)>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
@@ -215,7 +220,7 @@ impl HostState {
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
-            measured: MeasuredSurfaces::default(), canvas_bar_reveal: None, notice_deadline: None,
+            reports: SessionReports::default(), canvas_bar_reveal: None, notice_deadline: None,
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
         }
@@ -451,7 +456,6 @@ pub struct WorkspaceHost {
     text_edit_target: Option<NodeId>,
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
-    reported_popup_open: bool,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -467,7 +471,7 @@ impl WorkspaceHost {
         Self {
             state, components, damage: PodDamageTracker::new(),
             inputs: Default::default(), scroll_offsets: Vec::new(),
-            pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None, reported_popup_open: false,
+            pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
         }
     }
 
@@ -1319,7 +1323,7 @@ impl WorkspaceHost {
         out
     }
 
-    fn popup_open(&self) -> bool {
+    pub(crate) fn popup_open(&self) -> bool {
         self.state.popups.top_menu().is_some() || self.state.workspace.zoom.is_open()
             || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
     }
@@ -1352,7 +1356,7 @@ impl WorkspaceHost {
 
     fn changed_session_facts(&mut self) -> Option<ChromeChange> {
         let popup_open = self.popup_open();
-        (std::mem::replace(&mut self.reported_popup_open, popup_open) != popup_open)
+        self.state.reports.popup_open_changed(popup_open)
             .then(|| self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport)).flatten()
     }
 

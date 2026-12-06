@@ -687,9 +687,9 @@ pub(crate) fn build_scene_inner(
     {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
-    if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
     let snap = snapshot.as_deref();
     let measured = [
+        (MeasuredSurface::BubbleCard, crate::bubbles::BubblesController::measure_card(snap, &theme.metrics)),
         (MeasuredSurface::Phone, snap.and_then(|snap| crate::phone::metrics(state, snap))),
         (MeasuredSurface::Floating(FloatingPanelId::BrushSettings), crate::brush_settings::measure(snap, viewport, &theme)),
         (MeasuredSurface::BrushPad, crate::brush_settings::pad_size(snap, scale, &theme)),
@@ -697,7 +697,7 @@ pub(crate) fn build_scene_inner(
         (MeasuredSurface::CanvasBar, snap.and_then(|snap| snap.canvas_bar.as_ref().as_ref()).map(|bar|
             layer_ui::UiAction::MeasureCanvasBar { measure: layer_ui_kit::components::header::canvas_bar_measure(bar, &theme) })),
     ];
-    actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.measured.report(surface, measure)));
+    actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.reports.report(surface, measure)));
     for op in unmount_out.ops {
         match op {
             ctk::UpdateOp::Intent(AppIntent::Session(crate::SessionCommand::Ui(a))) => actions.push(a),

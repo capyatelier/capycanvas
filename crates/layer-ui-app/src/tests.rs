@@ -13402,3 +13402,39 @@ fn p3_10_a_file_drag_over_a_layer_row_still_redraws_chrome_a_new_snapshot_change
         "the full rebuild requested with the drag draws chrome the new snapshot changed");
 }
 
+
+#[test]
+fn g3_the_popup_fact_the_session_saw_equals_host_state_after_every_way_a_menu_closes() {
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap_from(&mut session, None, 1), 1);
+    let mut seen = false;
+    let mut t = 2;
+    let settle = |host: &mut WorkspaceHost, out: crate::UiEventOutcome, seen: &mut bool, t: &mut u64, step: &str| {
+        for op in &out.ops {
+            if let AppOutputOp::Action(SessionCommand::Chrome { facts, .. }) = op { *seen = facts.popup_open; }
+        }
+        *t += 1;
+        if let Some((_, facts, _)) = host.build_scene(viewport, 1.0, Some(true), *t).chrome { *seen = facts.popup_open; }
+        assert_eq!(*seen, host.popup_open(), "after {step} the session's popup fact matches host state");
+    };
+    let open = |host: &mut WorkspaceHost, t: u64| assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), t));
+    type Close = fn(&mut WorkspaceHost, u64) -> crate::UiEventOutcome;
+    let closes: [(&str, Close); 6] = [
+        ("dismiss all", |host, _| { let mut out = crate::UiEventOutcome::default(); host.dismiss_all_popups(&mut out); out }),
+        ("Escape", |host, t| key(host, ctk::text_edit::KEYSYM_ESCAPE, "", t)),
+        ("transient dismiss", |host, _| host.dismiss_transient(None)),
+        ("close menu", |host, _| { host.close_menu_popup(); crate::UiEventOutcome::default() }),
+        ("pointer leave", |host, t| host.pointer_leave([1200.0, 900.0], t)),
+        ("canvas focus", |host, t| host.focus_canvas(t)),
+    ];
+    for (step, close) in closes {
+        t += 1;
+        open(&mut host, t);
+        settle(&mut host, crate::UiEventOutcome::default(), &mut seen, &mut t, "opening a menu");
+        t += 1;
+        let out = close(&mut host, t);
+        settle(&mut host, out, &mut seen, &mut t, step);
+    }
+}
