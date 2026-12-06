@@ -364,3 +364,28 @@ fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pag
     let escape: Vec<_> = phone.host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), phone.now).into_ui_actions().collect();
     assert_eq!(escape, [UiAction::Phone { action: PhoneAction::MenuBack { route: longest } }]);
 }
+
+#[test]
+fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_hits() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let layout = phone.layout();
+    let actions = phone.tap(center(layout.capy));
+    phone.apply(actions);
+    let opened = phone.now;
+    let first = phone.host.build_scene(phone.viewport, 1., Some(false), opened);
+    assert!(first.animating, "the menu is still fading in on its first frames");
+    assert!(menu_rect(&phone, M::Page).is_some() && menu_rect(&phone, M::Strip(0)).is_some(), "input never waits on the open motion");
+    let motion = layer_ui_kit::CAPY_METRICS.motion;
+    let settled = opened + motion.standard.as_nanos() as u64 + 1;
+    assert!(!phone.host.build_scene(phone.viewport, 1., Some(false), settled).animating, "the open motion settles within the standard token");
+    phone.now = settled;
+    let actions = phone.tap(center(layout.capy));
+    phone.apply(actions);
+    let closing = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
+    assert!(menu_rect(&phone, M::Page).is_none() && menu_rect(&phone, M::Outside).is_none(), "a closing menu takes no input");
+    assert!(closing.animating, "the closed menu fades out");
+    let gone = phone.now + motion.fast.as_nanos() as u64 + 1;
+    assert!(!phone.host.build_scene(phone.viewport, 1., Some(false), gone).animating, "the close settles within the fast token");
+    assert!(!phone.host.latest_layout().hits.iter().any(|(_, hit)| phone.host.latest_layout().parts.phone_menu(*hit).is_some()));
+}

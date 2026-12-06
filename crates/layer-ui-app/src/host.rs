@@ -125,6 +125,7 @@ pub(crate) struct HostState {
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
+    pub(crate) phone_menu_fade: ctk::StyleTweens<(), f32>, pub(crate) phone_menu_closing: Option<Arc<UiSnapshot>>,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
     pub(crate) command_search: SearchDialogState,
     pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
@@ -156,7 +157,8 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || !self.phone_menu_fade.is_empty()
+            || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
@@ -176,6 +178,7 @@ impl HostState {
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
+            phone_menu_fade: ctk::StyleTweens::new(), phone_menu_closing: None,
             canvas_camera_moving: false, workspace_close_recovery_open: false,
             command_search: SearchDialogState::default(),
             tool_clicks: Default::default(),
@@ -269,7 +272,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
     pub(crate) chrome: WindowChromeState,
-    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool,
+    pub(crate) zen_effect: EffectId, pub(crate) phone_menu_effect: (EffectId, f32), pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool,
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
     pub(crate) want_inventory: bool, pub(crate) scrollbars: Option<ctk::widget::ScrollbarPresentation>,

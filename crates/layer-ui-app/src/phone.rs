@@ -267,8 +267,27 @@ pub(crate) struct PhoneMenuComponent {
 
 pub(crate) const MENU_SCROLL: ctk::ScrollAreaKey = ctk::ScrollAreaKey(902);
 
+fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
+
 pub(crate) fn menu_visible(ctx: &CapyCtx<'_>) -> bool {
-    visible(ctx) && ctx.frame().snapshot.is_some_and(|snap| snap.layout.phone.menu && snap.phone_menu.is_some())
+    visible(ctx) && (ctx.frame().snapshot.is_some_and(menu_open) || ctx.state().phone_menu_closing.is_some())
+}
+
+pub(crate) fn sync_menu_motion(state: &mut HostState, next: &std::sync::Arc<UiSnapshot>, now_ns: u64, had_snapshot: bool, reduced: bool) {
+    let (was, is) = (state.snapshot.as_deref().is_some_and(menu_open), menu_open(next));
+    if !had_snapshot || was == is { return; }
+    let motion = layer_ui_kit::CAPY_METRICS.motion;
+    let (from, to, duration) = if is { (0., 1., motion.standard) } else { (1., 0., motion.fast) };
+    let current = state.phone_menu_fade.sample(&(), from, now_ns);
+    state.phone_menu_fade.start((), current, to, ctk::Transition::new(ctk::AnimProp::Opacity, motion.ease_out, duration), now_ns, reduced);
+    state.phone_menu_closing = if is || state.phone_menu_fade.is_empty() { None } else { state.snapshot.clone() };
+}
+
+pub(crate) fn step_menu_motion(state: &mut HostState, now_ns: u64) -> f32 {
+    state.phone_menu_fade.step(now_ns);
+    if state.phone_menu_fade.is_empty() { state.phone_menu_closing = None; }
+    let open = state.snapshot.as_deref().is_some_and(menu_open);
+    state.phone_menu_fade.sample(&(), if open { 1. } else { 0. }, now_ns)
 }
 
 fn menu_frame(snap: &UiSnapshot, layout: &PhoneLayout, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<PhoneMenuFrame> {
@@ -281,9 +300,15 @@ impl PhoneMenuComponent {
     pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
         let ctx = inputs.current_frame();
         let f = ctx.frame();
-        let (Some(snap), Some(layout)) = (f.snapshot, phone_layout(ctx)) else { return };
+        let open = f.snapshot.is_some_and(menu_open);
+        let (Some(snap), Some(layout)) = (if open { f.snapshot } else { ctx.state().phone_menu_closing.as_deref() }, phone_layout(ctx)) else { return };
         let (Some(view), Some(mount)) = (snap.phone_menu.as_deref(), out.mount_id(&ComponentKey::PhoneMenu)) else { return };
         let Some(frame) = menu_frame(snap, layout, f.viewport, &f.theme) else { return };
+        let (effect, progress) = f.phone_menu_effect;
+        let scale = f.theme.metrics.motion.enter_scale + (1. - f.theme.metrics.motion.enter_scale) * progress;
+        let anchor = frame.placement.anchor;
+        let pivot = [anchor.x + anchor.width * 0.5, anchor.y + anchor.height * 0.5];
+        let enter = out.alloc_transform(&ctx.state().allocator, PropertyTarget::PhoneMenuEnter, pivot.map(|v| v * (1. - scale)), [scale; 2]);
         let navigation = &snap.layout.phone.menu_navigation;
         let (route, parent) = (navigation.current(), navigation.parent());
         self.scroll.show(ctk::hash_key(route.name()));
@@ -293,7 +318,8 @@ impl PhoneMenuComponent {
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
         let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);
-        let parts = mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &f.theme, &content, GlassState::new(mode, backdrop), ctk_scene::TransformId::ROOT, &label);
+        let parts = out.with_effect(effect, |out| out.with_interactive(open, |out| out.with_transform(enter, |out|
+            mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &f.theme, &content, GlassState::new(mode, backdrop), enter, &label))));
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::PhoneMenu(parts)));
     }
 

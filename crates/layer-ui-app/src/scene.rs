@@ -428,6 +428,7 @@ pub(crate) fn update_snapshot(
     state.last_zen_mode = zen_now;
 
     sync_drawer_transitions(state, &next, now_ns);
+    crate::phone::sync_menu_motion(state, &next, now_ns, had_snapshot, reduced_motion);
 
     let search = next.command_search.as_ref().as_ref();
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
@@ -495,6 +496,8 @@ pub(crate) fn build_scene_inner(
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
     let launch = launch.map(|frame| (launch_effect, frame));
+    let menu_opacity = crate::phone::step_menu_motion(state, now_ns);
+    let phone_menu_effect = (assembly.effects.push(Some(EffectId::ROOT), menu_opacity), menu_opacity);
     damage.begin_frame();
 
     if state.popups.open_menu_key().is_some() && state.layout.theme.as_ref() != Some(&theme) {
@@ -573,7 +576,7 @@ pub(crate) fn build_scene_inner(
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
+        zen_effect, phone_menu_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();

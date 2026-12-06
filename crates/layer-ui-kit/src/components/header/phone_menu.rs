@@ -114,8 +114,10 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
     let PhoneMenuFrame { placement, geometry } = content.frame;
     let bounds = bounds_to_rect(placement.bounds);
     let origin = |b: layer_ui::Bounds| bounds_to_rect(b).translate(bounds.x, bounds.y);
-    let outside = controls.hit(PhoneMenuPart::Outside);
-    out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
+    if out.interactive {
+        let outside = controls.hit(PhoneMenuPart::Outside);
+        out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
+    }
     let Some(surface) = DrawerSurfaceGeometry::resolve(placement, placement.bounds, &theme.metrics) else { return controls.parts };
     let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, transform);
     let initial = page(content.view, content.route).and_then(|current| {
@@ -126,7 +128,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
     let style = phone_menu_style(theme);
     let list = origin(geometry.list);
     let page_hit = controls.hit(PhoneMenuPart::Page);
-    out.hit_unconditional(bounds, page_hit);
+    if out.interactive { out.hit_unconditional(bounds, page_hit); }
     out.with_clip_id(Some(clip), |out| {
         for (index, (item, button)) in content.view.strip.iter().zip(geometry.buttons).enumerate() {
             let rect = origin(button);

@@ -155,6 +155,7 @@ impl MountedButton {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect,
         parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
     {
+        if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
         if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
         if self.enabled {
             MountedFocus::Button.register(ctx, owner, self.hit, self.node);
