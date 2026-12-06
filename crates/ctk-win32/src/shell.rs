@@ -60,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
+    PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
     SM_CXSIZEFRAME, SM_CYDOUBLECLK, SM_CYSIZEFRAME, SMTO_ABORTIFHUNG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SET_WINDOW_POS_FLAGS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
     SendMessageW,
@@ -84,7 +84,7 @@ use crate::clock::{
 use crate::dcomp::{DCompTree, VisualRole};
 use crate::keys::make_key_press;
 use crate::protocol::{
-    ContactMove, FramelessInsets, SingleInstance, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
+    ContactMove, FramelessInsets, SingleInstance, fit_to_work_area, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
     encode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
     rotation_deg_to_rad, tilt_deg_to_rad, workspace_work_area,
 };
@@ -252,8 +252,17 @@ fn place_client_in_work_area(hwnd: HWND, client_px: [i32; 2], flags: SET_WINDOW_
     let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
     let left = window.left + insets.side;
     let outer = insets.outer_for_client([left, window.top, left + client_px[0], window.top + client_px[1]]);
-    let [l, t, r, b] = monitor_areas(hwnd).map_or(outer, |(work, _)| insets.fit_to_work_area(outer, work));
+    let [l, t, r, b] = monitor_areas(hwnd).map_or(outer, |(work, _)| fit_to_work_area(outer, work));
     let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, flags | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+fn place_default_window(hwnd: HWND, client_px: [i32; 2]) {
+    let Some((work, _)) = monitor_areas(hwnd) else {
+        return place_client_in_work_area(hwnd, client_px, SWP_FRAMECHANGED);
+    };
+    let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
+    let [l, t, r, b] = insets.default_outer(client_px, work);
+    let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 fn restore_within_work_area(hwnd: HWND) {
@@ -262,9 +271,8 @@ fn restore_within_work_area(hwnd: HWND) {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
         return;
     };
-    let insets = resize_frame_insets(unsafe { GetDpiForWindow(hwnd) }.max(96));
     let [left, top, right, bottom] =
-        insets.fit_to_work_area(rect_edges(placement.rcNormalPosition), workspace_work_area(work, monitor));
+        fit_to_work_area(rect_edges(placement.rcNormalPosition), workspace_work_area(work, monitor));
     placement.rcNormalPosition = RECT { left, top, right, bottom };
     placement.showCmd = SW_RESTORE.0 as u32;
     if unsafe { SetWindowPlacement(hwnd, &placement) }.is_err() {
@@ -1943,6 +1951,10 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize && lparam.0 == 0 {
                 return LRESULT(0);
             }
+            if (wparam.0 & 0xFFF0) == SC_RESTORE as usize && unsafe { IsZoomed(hwnd) }.as_bool() {
+                restore_within_work_area(hwnd);
+                return LRESULT(0);
+            }
         }
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) != 0;
@@ -2158,7 +2170,7 @@ fn spawn_win32_shell_thread(
                     cyBottomHeight: 0,
                 };
                 let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
-                place_client_in_work_area(hwnd, client_px, SWP_FRAMECHANGED);
+                place_default_window(hwnd, client_px);
 
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
                 let content_visual = dcomp.lock().unwrap().visual_raw(VisualRole::Content);

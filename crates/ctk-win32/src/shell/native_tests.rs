@@ -222,6 +222,7 @@ fn recorded_surface_pro_button_tab_and_rail_use_the_hwnd_origin_and_monitor_dpi(
     use windows::Win32::UI::HiDpi::{AreDpiAwarenessContextsEqual, GetWindowDpiAwarenessContext};
 
     let window = NativeWindow::with_size("ctk.test.surface-pro-contacts", [1440, 912]);
+    window.command(ShellCmd::SetLogicalSize([1440, 912]));
     let hwnd = window.hwnd();
     unsafe { SetWindowPos(hwnd, None, 73, 91, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE) }.unwrap();
     let client = window.client_rect();
@@ -361,4 +362,25 @@ fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor()
     assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the mouse shows its own decision");
     window.on_shell(move |cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE, pen));
     assert!(window.cursor().is_invalid(), "the pen shows its own decision");
+}
+
+#[test]
+fn the_default_window_fits_and_restore_moves_a_stale_normal_rect_onto_the_work_area() {
+    let window = NativeWindow::with_size("ctk.test.restore-stale-normal", [4000, 3000]);
+    let hwnd = window.hwnd();
+    let (work, _) = monitor_areas(hwnd).unwrap();
+    let mut outer = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
+    assert_eq!(fit_to_work_area(rect_edges(outer), work), rect_edges(outer), "the default frame starts inside the work area");
+    assert!(outer.right - outer.left < work[2] - work[0] && outer.bottom - outer.top < work[3] - work[1]);
+    let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.unwrap();
+    placement.rcNormalPosition = RECT { left: work[0] - 300, top: work[1] + 200, right: work[2] + 900, bottom: work[3] + 600 };
+    placement.showCmd = SW_MAXIMIZE.0 as u32;
+    unsafe { SetWindowPlacement(hwnd, &placement) }.unwrap();
+    assert!(unsafe { IsZoomed(hwnd) }.as_bool());
+    window.message(WM_SYSCOMMAND, SC_RESTORE as usize, 0);
+    unsafe { GetWindowRect(hwnd, &mut outer) }.unwrap();
+    assert!(!unsafe { IsZoomed(hwnd) }.as_bool());
+    assert_eq!(rect_edges(outer), work);
 }

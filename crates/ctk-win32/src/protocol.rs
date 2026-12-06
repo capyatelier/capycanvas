@@ -87,13 +87,15 @@ impl FramelessInsets {
         [left - self.side, top, right + self.side, bottom + self.bottom]
     }
 
-    pub(crate) fn fit_to_work_area(self, outer: [i32; 4], work: [i32; 4]) -> [i32; 4] {
-        let client = [outer[0] + self.side, outer[1], outer[2] - self.side, outer[3] - self.bottom];
-        let width = (client[2] - client[0]).clamp(0, work[2] - work[0]);
-        let height = (client[3] - client[1]).clamp(0, work[3] - work[1]);
-        let left = client[0].clamp(work[0], work[2] - width);
-        let top = client[1].clamp(work[1], work[3] - height);
-        self.outer_for_client([left, top, left + width, top + height])
+    pub(crate) fn default_outer(self, requested_client: [i32; 2], work: [i32; 4]) -> [i32; 4] {
+        let frame = [2 * self.side, self.bottom];
+        let [width, height] = [0, 1].map(|axis| {
+            let extent = work[axis + 2] - work[axis];
+            (requested_client[axis].min(extent * DEFAULT_WORK_AREA_PERCENT / 100) + frame[axis]).min(extent)
+        });
+        let left = work[0] + (work[2] - work[0] - width) / 2;
+        let top = work[1] + (work[3] - work[1] - height) / 2;
+        [left, top, left + width, top + height]
     }
 
     pub(crate) fn restored_origin_under_pointer(self, pointer: [i32; 2], maximized_local: [i32; 2], maximized_width: i32, restored_outer_width: i32) -> [i32; 2] {
@@ -121,6 +123,16 @@ impl ContactMove {
     pub(crate) fn window_origin(self, pointer: [i32; 2]) -> Option<[i32; 2]> {
         self.grab.map(|grab| [pointer[0] - grab[0], pointer[1] - grab[1]])
     }
+}
+
+const DEFAULT_WORK_AREA_PERCENT: i32 = 80;
+
+pub(crate) fn fit_to_work_area(outer: [i32; 4], work: [i32; 4]) -> [i32; 4] {
+    let width = (outer[2] - outer[0]).clamp(0, work[2] - work[0]);
+    let height = (outer[3] - outer[1]).clamp(0, work[3] - work[1]);
+    let left = outer[0].clamp(work[0], work[2] - width);
+    let top = outer[1].clamp(work[1], work[3] - height);
+    [left, top, left + width, top + height]
 }
 
 pub(crate) fn workspace_work_area(work: [i32; 4], monitor: [i32; 4]) -> [i32; 4] {
@@ -216,19 +228,31 @@ mod tests {
     use accesskit::{Node, Role, TreeId, TreeInfo};
 
     #[test]
-    fn restored_and_initial_frameless_windows_keep_their_client_inside_the_work_area() {
-        let insets = FramelessInsets { side: 16, bottom: 16 };
-        let surface_pro = [0, 0, 2880, 1824];
-        let oversized = insets.outer_for_client([258, 245, 258 + 2880, 245 + 1920]);
-        assert_eq!(insets.fit_to_work_area(oversized, surface_pro), [-16, 0, 2896, 1840]);
-        let offscreen = insets.outer_for_client([2000, 1500, 3200, 2300]);
-        assert_eq!(insets.fit_to_work_area(offscreen, surface_pro), insets.outer_for_client([1680, 1024, 2880, 1824]));
-        let inside = insets.outer_for_client([100, 80, 1300, 880]);
-        assert_eq!(insets.fit_to_work_area(inside, surface_pro), inside);
+    fn default_windows_take_a_centred_share_of_the_work_area_with_the_whole_frame_inside() {
+        let (surface, small) = ([0, 0, 2880, 1824], [0, 0, 1366, 728]);
+        for (work, half_scale, expected) in [
+            (surface, 2, [712, 428, 2168, 1396]), (surface, 3, [348, 186, 2532, 1638]), (surface, 4, [272, 174, 2608, 1649]),
+            (small, 2, [129, 69, 1237, 659]), (small, 3, [125, 67, 1241, 661]), (small, 4, [121, 65, 1245, 663]),
+        ] {
+            let insets = FramelessInsets { side: 4 * half_scale, bottom: 4 * half_scale };
+            let client = [1440, 960].map(|logical| logical * half_scale / 2);
+            let outer = insets.default_outer(client, work);
+            assert_eq!(outer, expected, "{work:?} at {}x", f64::from(half_scale) / 2.);
+            assert_eq!(fit_to_work_area(outer, work), outer);
+        }
+    }
+
+    #[test]
+    fn stale_normal_rects_shrink_and_move_onto_the_current_work_area() {
+        let (surface, small) = ([0, 0, 2880, 1824], [0, 0, 1366, 728]);
+        let from_larger_monitor = [3200, 300, 6200, 2200];
+        assert_eq!(fit_to_work_area(from_larger_monitor, small), small);
+        assert_eq!(fit_to_work_area([-16, 0, 2896, 1936], surface), surface);
+        assert_eq!(fit_to_work_area([-500, 600, 700, 1300], surface), [0, 600, 1200, 1300]);
+        assert_eq!(fit_to_work_area([2000, 1500, 3200, 2300], surface), [1680, 1024, 2880, 1824]);
         let top_taskbar = workspace_work_area([1920, 48, 3840, 1080], [1920, 0, 3840, 1080]);
         assert_eq!(top_taskbar, [1920, 0, 3840, 1032]);
-        assert_eq!(insets.fit_to_work_area(insets.outer_for_client([1900, -10, 4000, 1200]), top_taskbar),
-            insets.outer_for_client([1920, 0, 3840, 1032]));
+        assert_eq!(fit_to_work_area([1900, -10, 4000, 1200], top_taskbar), top_taskbar);
     }
 
     #[test]
