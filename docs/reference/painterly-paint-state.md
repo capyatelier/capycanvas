@@ -110,7 +110,8 @@ renderer opens a brush record with water and pigment in its belly and tip.
 Position, pressure, tilt and the time between samples determine where the tip
 touches the paper. The brush lays water and pigment along that path, picks up
 paint from wet paper and catches on the grain of dry paper. A moving tip pushes water
-and its colour sideways. Its bristles also drag pigment along the stroke. The
+and its colour sideways. Its bristles drag colour through the surface water
+along the stroke. A thirsty brush can also lift dye held in damp paper. The
 record tracks clean paint and picked-up pigment separately in each colour
 channel. Each dab mixes the colour on the tip with the wet paint it touches.
 The next dab uses the remaining paint and the colour just picked up, even in

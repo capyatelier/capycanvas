@@ -5500,6 +5500,43 @@ fn dry_brush_holes_follow_the_height_of_the_paper_shoulder() {
 }
 
 #[test]
+fn bristles_leave_fibre_held_pigment_until_the_brush_is_thirsty() {
+    let h = Harness::new(true);
+    let tile = [0, 0];
+    let donor = 32 * 64 + 30;
+    let puddle = donor + 4;
+    for brush_saturation in [4.0_f32, 0.] {
+        let mut layer = h.layer_in(&[tile], [256; 2]);
+        let slot = layer.slot(tile).unwrap();
+        h.set_tile(&layer, tile, |[x, y]| {
+            let water = if (30..=31).contains(&x) { 0.75 } else { 2. };
+            Cell { state: [water, u8::from(x == 30 && y == 32) as f32, u8::from(x == 34 && y == 32) as f32, 0.2 * water],
+                ..prewet(water, 0.) }
+        });
+        h.run_with_uploads(|enc, uploads| {
+            layer.prepare(enc, uploads).unwrap();
+            layer.write_inject_list(enc, uploads, &[slot]).unwrap();
+        });
+        let drive = [brush_saturation, 0., 1., 0.].map(f32::to_le_bytes).concat().repeat(64 * 64);
+        h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot), &drive,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
+        h.run(|enc| layer.displace_hair(enc, 1).unwrap());
+        let paper = h.tile_rgba(&layer, 0, tile);
+        let cap = 0.7 + 0.6 * (h.link_codes(&layer, tile)[puddle] & 255) as f32 / 255.;
+        if brush_saturation > 0. {
+            assert_eq!(paper[donor][1], 1.);
+            assert_eq!(paper[donor + 1][1], 0.);
+            assert!((paper[puddle][2] - cap / 2.).abs() < 0.001, "puddle retained {:?}", paper[puddle]);
+        } else {
+            assert!(paper[donor + 1][1] > 0.99, "thirsty bristles must lift dye from damp paper");
+        }
+        assert!(paper[puddle + 1][2] > 0.1, "free dye must move");
+        assert!(paper.iter().all(|cell| (cell[3] - 0.2 * cell[0]).abs() < 1e-5), "uniform dye concentration changed across the depth step");
+        for c in [1, 2] { assert!((paper.iter().map(|p| p[c]).sum::<f32>() - 1.).abs() < 1e-5); }
+    }
+}
+
+#[test]
 fn a_lifting_brush_spreads_hair_drag_across_the_wet_contact() {
     use layer_core::{DefaultBrushPreset, StrokeTool};
     use layer_render::DabStyle;

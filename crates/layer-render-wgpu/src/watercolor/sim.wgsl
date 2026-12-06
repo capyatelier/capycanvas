@@ -1243,7 +1243,7 @@ fn eval_sel_mask(global: vec2<i32>) -> u32 {
     return mask;
 }
 
-fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32) -> vec2<f32> {
+fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32, brush_sat: f32) -> vec2<f32> {
     let speed = dab_at(dab_idx).motion.x;
     if speed <= 1e-3 { return vec2<f32>(0.0); }
     let rxc = cell_pos - dab_at(dab_idx).pos.xy;
@@ -1259,7 +1259,6 @@ fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32
         let tc = brush_records[bslot].tr_c03;
         let tg = brush_records[bslot].tr_g03;
         let tp = brush_records[bslot].tr_p03;
-        let brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * dab_at(dab_idx).geom.w);
         let pickup = smoothstep(0.0, 0.5, w_h / c_h - brush_sat);
         let width = mix(0.6, max(0.6, 0.55 * rb_s), pickup);
         var hair = 0.0;
@@ -1322,14 +1321,15 @@ fn dab_shear_field(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgr
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     let edges = rim(local);
+    let bslot = dab_meta.x;
+    let brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * dab_at(dab_meta.w).geom.w);
     let bin = current_dab_bin(index, group.xy, false);
     if bin.x >= bin.y {
         for (var copy = 0; copy < 4; copy += 1) {
-            if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), vec4<u32>(0u)); }
+            if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), vec4<u32>(bitcast<u32>(brush_sat), 0u, 0u, 0u)); }
         }
         return;
     }
-    let bslot = dab_meta.x;
     let global = global_cell(index, local);
     let lword = textureLoad(link, at, 0).x;
     var d_shear = vec2<f32>(0.0);
@@ -1346,11 +1346,11 @@ fn dab_shear_field(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgr
             if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
                 let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
                 let a = eval_dab_shape(bslot, i, cell_pos, bump).x;
-                d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h);
+                d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h, brush_sat);
             }
         }
     }
-    let fa = bitcast<vec4<u32>>(vec4<f32>(0.0, 0.0, d_shear));
+    let fa = bitcast<vec4<u32>>(vec4<f32>(brush_sat, 0.0, d_shear));
     for (var copy = 0; copy < 4; copy += 1) {
         if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), fa); }
     }
@@ -2233,84 +2233,51 @@ fn shear_quad_mask(index: u32, i0: vec2<i32>, i1: vec2<i32>, anchor: vec2<i32>) 
     return mask;
 }
 
-fn shear_sample_state(index: u32, hit: ShearHit, anchor_s: vec3<f32>) -> vec3<f32> {
-    let tile_g = slots[index].tile * SLOT;
-    let hi_l = max(doc_cells() - vec2<i32>(1), vec2<i32>(0)) - tile_g;
-    let i0 = min(vec2<i32>(floor(hit.pos)), hi_l);
-    let i1 = min(i0 + vec2<i32>(1), hi_l);
-    let f = clamp(hit.pos - vec2<f32>(i0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let mask = shear_quad_mask(index, i0, i1, hit.anchor);
-    let w00 = (1.0 - f.x) * (1.0 - f.y);
-    let w10 = f.x * (1.0 - f.y);
-    let w01 = (1.0 - f.x) * f.y;
-    let w11 = f.x * f.y;
-    var sum = vec3<f32>(0.0);
-    var wt = 0.0;
-    if (mask & 1u) != 0u {
-        let c = source(index, i0);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(state_in, padded(c.slot) + c.local, 0).yzw * w00; wt += w00;
-        }
-    }
-    if (mask & 2u) != 0u {
-        let c = source(index, vec2<i32>(i1.x, i0.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(state_in, padded(c.slot) + c.local, 0).yzw * w10; wt += w10;
-        }
-    }
-    if (mask & 4u) != 0u {
-        let c = source(index, vec2<i32>(i0.x, i1.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(state_in, padded(c.slot) + c.local, 0).yzw * w01; wt += w01;
-        }
-    }
-    if (mask & 8u) != 0u {
-        let c = source(index, i1);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(state_in, padded(c.slot) + c.local, 0).yzw * w11; wt += w11;
-        }
-    }
-    return select(anchor_s, sum / wt, wt > 1e-6);
+fn shear_mobile_fraction(water: f32, word: u32, brush_sat: f32) -> f32 {
+    let cap = capacity(height_of(word));
+    let free = max(water - cap, 0.0) / max(water, 1e-6);
+    let pickup = smoothstep(0.0, 0.5, water / cap - brush_sat);
+    return mix(free, 1.0, pickup);
 }
 
-fn shear_sample_f1(index: u32, hit: ShearHit, anchor_s: vec3<f32>) -> vec3<f32> {
+struct ShearSample { colour: vec3<f32>, lo: vec3<f32>, hi: vec3<f32> }
+
+fn shear_sample(index: u32, hit: ShearHit, anchor: vec3<f32>, field: texture_2d<f32>, original: bool, brush_sat: f32) -> ShearSample {
     let tile_g = slots[index].tile * SLOT;
-    let hi_l = max(doc_cells() - vec2<i32>(1), vec2<i32>(0)) - tile_g;
-    let i0 = min(vec2<i32>(floor(hit.pos)), hi_l);
-    let i1 = min(i0 + vec2<i32>(1), hi_l);
+    let last = max(doc_cells() - vec2<i32>(1), vec2<i32>(0)) - tile_g;
+    let i0 = min(vec2<i32>(floor(hit.pos)), last);
+    let i1 = min(i0 + vec2<i32>(1), last);
     let f = clamp(hit.pos - vec2<f32>(i0), vec2<f32>(0.0), vec2<f32>(1.0));
     let mask = shear_quad_mask(index, i0, i1, hit.anchor);
-    let w00 = (1.0 - f.x) * (1.0 - f.y);
-    let w10 = f.x * (1.0 - f.y);
-    let w01 = (1.0 - f.x) * f.y;
-    let w11 = f.x * f.y;
-    var sum = vec3<f32>(0.0);
-    var wt = 0.0;
-    if (mask & 1u) != 0u {
-        let c = source(index, i0);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(pops_in, padded(c.slot) + c.local, 0).yzw * w00; wt += w00;
+    var mass = vec3<f32>(0.0);
+    var volume = 0.0;
+    var lo = vec3<f32>(1e30);
+    var hi = vec3<f32>(-1e30);
+    for (var corner = 0u; corner < 4u; corner++) {
+        if (mask & (1u << corner)) == 0u { continue; }
+        let upper = vec2<bool>((corner & 1u) != 0u, (corner & 2u) != 0u);
+        let cell = source(index, select(i0, i1, upper));
+        if !cell.inside { continue; }
+        let at = padded(cell.slot) + cell.local;
+        let word = textureLoad(link, at, 0).x;
+        if (word & LINK_ADMITTED) == 0u { continue; }
+        let sample = textureLoad(field, at, 0);
+        var water = sample.x;
+        var colour = sample.yzw;
+        if original {
+            water *= shear_mobile_fraction(sample.x, word, brush_sat);
+            colour /= max(sample.x, 1e-6);
         }
+        if water <= 0.0 { continue; }
+        let weights = select(vec2<f32>(1.0) - f, f, upper);
+        let wet_weight = weights.x * weights.y * water;
+        mass += wet_weight * colour;
+        volume += wet_weight;
+        lo = min(lo, colour);
+        hi = max(hi, colour);
     }
-    if (mask & 2u) != 0u {
-        let c = source(index, vec2<i32>(i1.x, i0.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(pops_in, padded(c.slot) + c.local, 0).yzw * w10; wt += w10;
-        }
-    }
-    if (mask & 4u) != 0u {
-        let c = source(index, vec2<i32>(i0.x, i1.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(pops_in, padded(c.slot) + c.local, 0).yzw * w01; wt += w01;
-        }
-    }
-    if (mask & 8u) != 0u {
-        let c = source(index, i1);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            sum += textureLoad(pops_in, padded(c.slot) + c.local, 0).yzw * w11; wt += w11;
-        }
-    }
-    return select(anchor_s, sum / wt, wt > 1e-6);
+    if volume <= 1e-9 { return ShearSample(anchor, anchor, anchor); }
+    return ShearSample(mass / volume, lo, hi);
 }
 
 @compute @workgroup_size(8, 8)
@@ -2319,13 +2286,16 @@ fn shear_fwd(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     let orig = textureLoad(state_in, at, 0);
-    let d = shear_clamp_d(bitcast<vec2<f32>>(textureLoad(flux_a_in, at, 0).zw));
-    var s_fwd = orig.yzw;
-    if length(d) > 0.02 && (textureLoad(link, at, 0).x & LINK_ADMITTED) != 0u {
+    let drag = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
+    let d = shear_clamp_d(drag.zw);
+    let word = textureLoad(link, at, 0).x;
+    let fraction = shear_mobile_fraction(orig.x, word, drag.x);
+    var s_fwd = orig.yzw / max(orig.x, 1e-6);
+    if length(d) > 0.02 && (word & LINK_ADMITTED) != 0u {
         let hit = shear_ray_trace(index, local, vec2<f32>(local) - d);
-        s_fwd = shear_sample_state(index, hit, orig.yzw);
+        s_fwd = shear_sample(index, hit, s_fwd, state_in, true, drag.x).colour;
     }
-    let out_v = vec4<f32>(orig.x, s_fwd);
+    let out_v = vec4<f32>(orig.x * fraction, s_fwd);
     let edges = rim(local);
     for (var copy = 0; copy < 4; copy += 1) {
         if reaches(edges, copy) { textureStore(state_out, copy_at(index, local, edges, copy), out_v); }
@@ -2337,50 +2307,22 @@ fn shear_mc(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
-    let d = shear_clamp_d(bitcast<vec2<f32>>(textureLoad(flux_a_in, at, 0).zw));
+    let drag = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
+    let d = shear_clamp_d(drag.zw);
     if length(d) <= 0.02 || (textureLoad(link, at, 0).x & LINK_ADMITTED) == 0u {
         textureStore(flux_b_out, at, bitcast<vec4<u32>>(vec4<f32>(-1.0, 0.0, 0.0, 0.0)));
         return;
     }
-    let orig = textureLoad(state_in, at, 0).yzw;
-    let f1 = textureLoad(pops_in, at, 0).yzw;
+    let forward = textureLoad(pops_in, at, 0);
+    let st = textureLoad(state_in, at, 0);
+    let orig = st.yzw / max(st.x, 1e-6);
     let rev_hit = shear_ray_trace(index, local, vec2<f32>(local) + d);
-    let rev = shear_sample_f1(index, rev_hit, f1);
+    let rev = shear_sample(index, rev_hit, forward.yzw, pops_in, false, drag.x).colour;
     let fwd_hit = shear_ray_trace(index, local, vec2<f32>(local) - d);
-    let tile_g = slots[index].tile * SLOT;
-    let hi_l = max(doc_cells() - vec2<i32>(1), vec2<i32>(0)) - tile_g;
-    let i0 = min(vec2<i32>(floor(fwd_hit.pos)), hi_l);
-    let i1 = min(i0 + vec2<i32>(1), hi_l);
-    let mask = shear_quad_mask(index, i0, i1, fwd_hit.anchor);
-    var lo = vec3<f32>(1e30);
-    var hi = vec3<f32>(-1e30);
-    if (mask & 1u) != 0u {
-        let c = source(index, i0);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            let v = textureLoad(state_in, padded(c.slot) + c.local, 0).yzw; lo = min(lo, v); hi = max(hi, v);
-        }
-    }
-    if (mask & 2u) != 0u {
-        let c = source(index, vec2<i32>(i1.x, i0.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            let v = textureLoad(state_in, padded(c.slot) + c.local, 0).yzw; lo = min(lo, v); hi = max(hi, v);
-        }
-    }
-    if (mask & 4u) != 0u {
-        let c = source(index, vec2<i32>(i0.x, i1.y));
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            let v = textureLoad(state_in, padded(c.slot) + c.local, 0).yzw; lo = min(lo, v); hi = max(hi, v);
-        }
-    }
-    if (mask & 8u) != 0u {
-        let c = source(index, i1);
-        if c.inside && (textureLoad(link, padded(c.slot) + c.local, 0).x & LINK_ADMITTED) != 0u {
-            let v = textureLoad(state_in, padded(c.slot) + c.local, 0).yzw; lo = min(lo, v); hi = max(hi, v);
-        }
-    }
-    if lo.x > hi.x { lo = orig; hi = orig; }
-    let s_mc = max(clamp(f1 + 0.5 * (orig - rev), lo, hi), vec3<f32>(0.0));
-    textureStore(flux_b_out, at, bitcast<vec4<u32>>(vec4<f32>(1.0, s_mc)));
+    let bounds = shear_sample(index, fwd_hit, orig, state_in, true, drag.x);
+    let concentration = clamp(forward.yzw + 0.5 * (orig - rev), bounds.lo, bounds.hi);
+    let fraction = forward.x / max(st.x, 1e-6);
+    textureStore(flux_b_out, at, bitcast<vec4<u32>>(vec4<f32>(fraction, forward.x * concentration)));
 }
 
 @compute @workgroup_size(64)
@@ -2396,7 +2338,7 @@ fn shear_sum_tiles(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
             let at = base + vec2<i32>(bx + dx, by + dy);
             let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
             if mc.x >= 0.0 {
-                sb += textureLoad(state_in, at, 0).yzw;
+                sb += textureLoad(state_in, at, 0).yzw * mc.x;
                 sa += max(mc.yzw, vec3<f32>(0.0));
             }
         }
@@ -2457,9 +2399,10 @@ fn shear_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     let orig = textureLoad(state_in, at, 0);
     let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
     let sc = shear_sums_ro[0].yzw;
-    let moved = mix(orig.yzw, mc.yzw, shear_sums_ro[1].yzw);
-    let s_scaled = select(max(moved * sc, vec3<f32>(0.0)), orig.yzw, sc < vec3<f32>(0.0));
-    let s_out = select(orig.yzw, s_scaled, mc.x >= 0.0);
+    let mobile = orig.yzw * max(mc.x, 0.0);
+    let moved = mix(mobile, mc.yzw, shear_sums_ro[1].yzw);
+    let scaled = select(max(moved * sc, vec3<f32>(0.0)), mobile, sc < vec3<f32>(0.0));
+    let s_out = select(orig.yzw, (orig.yzw - mobile) + scaled, mc.x >= 0.0);
     let out_v = vec4<f32>(orig.x, s_out);
     let edges = rim(local);
     for (var copy = 0; copy < 4; copy += 1) {
