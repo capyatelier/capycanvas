@@ -3,8 +3,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending,
-    PlatformServices, ServiceError, SystemSettingsSource, complete_on_worker,
+    PlatformServices, ServiceError, SystemSettings, SystemSettingsSource, complete_on_worker,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+use windows::core::{BOOL, PCWSTR, w};
 
 fn preferred_ui_languages() -> Vec<String> {
     const MUI_LANGUAGE_NAME: u32 = 8;
@@ -17,17 +23,47 @@ fn preferred_ui_languages() -> Vec<String> {
     crate::transfer::language_list(&buffer)
 }
 
+fn user_dword(key: PCWSTR, value: PCWSTR) -> Option<u32> {
+    let (mut data, mut size) = (0u32, size_of::<u32>() as u32);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_DWORD, None, Some((&raw mut data).cast()), Some(&mut size)) }
+        .is_ok().then_some(data)
+}
+
+fn read_system_appearance(settings: &mut SystemSettings) {
+    let unchanged = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    let mut contrast = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let mut animations = BOOL(1);
+    settings.high_contrast = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&raw mut contrast).cast()), unchanged) }
+        .is_ok_and(|()| contrast.dwFlags.contains(HCF_HIGHCONTRASTON));
+    settings.reduced_motion = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut animations).cast()), unchanged) }
+        .is_ok_and(|()| !animations.as_bool());
+    settings.dark = user_dword(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme")).map(|light| light == 0);
+    settings.accent = user_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor")).map(|abgr| [abgr as u8, (abgr >> 8) as u8, (abgr >> 16) as u8]);
+}
+
 pub(crate) struct Win32Services {
     hwnd: Arc<AtomicUsize>,
     app: Mutex<Option<&'static str>>,
-    settings: SystemSettingsSource,
+    settings: Arc<SystemSettingsSource>,
 }
 
 impl Win32Services {
     pub(crate) fn new(hwnd: Arc<AtomicUsize>) -> Self {
         let languages = preferred_ui_languages();
-        let settings = SystemSettingsSource::new(ctk_runtime::services::SystemSettings { languages, ..Default::default() });
-        Self { hwnd, app: Mutex::default(), settings }
+        let settings = Arc::new(SystemSettingsSource::new(SystemSettings { languages, ..Default::default() }));
+        let services = Self { hwnd, app: Mutex::default(), settings };
+        services.system_settings_changed();
+        services
+    }
+
+    pub(crate) fn system_settings_changed(&self) {
+        let source = Arc::downgrade(&self.settings);
+        let _ = std::thread::Builder::new().name("ctk-system-settings".into()).spawn(move || {
+            let Some(source) = source.upgrade() else { return };
+            let mut next = SystemSettings::clone(&source.current());
+            read_system_appearance(&mut next);
+            source.publish(next);
+        });
     }
 
     pub(crate) fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }

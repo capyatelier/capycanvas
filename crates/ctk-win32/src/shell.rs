@@ -72,7 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
     WM_SYSKEYUP, WNDCLASSEXW, WINDOWPLACEMENT, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZE, WS_MINIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
@@ -924,6 +924,7 @@ struct ShellState {
     pointer_grant_gens: HashMap<u32, u64>,
     contact_move: Option<ContactMove>,
     routed_touch_frame: Option<u32>,
+    services: Arc<crate::services::Win32Services>,
 }
 
 enum MoveHandoff {
@@ -2013,6 +2014,9 @@ unsafe extern "system" fn wnd_proc(
         WM_ERASEBKGND => {
             return LRESULT(1);
         }
+        WM_SETTINGCHANGE => {
+            if let Ok(state) = cell.try_borrow() { state.services.system_settings_changed(); }
+        }
         WM_SYSCOMMAND => {
             if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize && lparam.0 == 0 {
                 return LRESULT(0);
@@ -2360,6 +2364,7 @@ fn spawn_win32_shell_thread(
                     pointer_grant_gens: HashMap::new(),
                     contact_move: None,
                     routed_touch_frame: None,
+                    services: Arc::new(crate::services::Win32Services::new(Arc::clone(&hwnd_for_shell))),
                 }));
 
                 unsafe {
@@ -2375,7 +2380,7 @@ fn spawn_win32_shell_thread(
                     embedded,
                     compositor,
                     shell: shell_handle,
-                    services: Arc::new(crate::services::Win32Services::new(Arc::clone(&hwnd_for_shell))),
+                    services: state.borrow().services.clone(),
                     initial_scale: scale,
                     form_factor: ctk_runtime::platform::FormFactor::Desktop,
                 };
