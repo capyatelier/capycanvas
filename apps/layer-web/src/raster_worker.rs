@@ -3,7 +3,7 @@
 use super::*;
 use layer_core::{
     color::PixelDescriptor,
-    raster::{TILE_SIZE, TileBlob},
+    raster::{TILE_SIZE, TileBlob, chunk},
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 use wasm_bindgen_futures::JsFuture;
@@ -220,30 +220,7 @@ pub(super) fn install(renderer: &mut WgpuRasterizer) {
             let result = JsFuture::from(promise)
                 .await
                 .map_err(|e| format!("{e:?}"))?;
-            let bytes = js_sys::Uint8Array::new(&result).to_vec();
-            let mut offset = 0;
-            let mut blobs = Vec::with_capacity(descriptors.len());
-            for descriptor in descriptors {
-                let header = bytes
-                    .get(offset..offset + 4)
-                    .ok_or("Incomplete raster worker result")?;
-                let size = u32::from_le_bytes(header.try_into().unwrap()) as usize;
-                offset += 4;
-                let fingerprint=bytes.get(offset..offset+32).ok_or("Incomplete raster worker fingerprint")?.try_into().unwrap();
-                offset+=32;
-                let end = offset.checked_add(size).ok_or("Raster worker size overflow")?;
-                let encoded = bytes
-                    .get(offset..end)
-                    .ok_or("Incomplete raster worker tile")?;
-                blobs.push(TileBlob::from_verified_resource_with_encoded_fingerprint(
-                    layer_core::PortableId::random(), descriptor, encoded.into(),Some(fingerprint),
-                )?);
-                offset = end;
-            }
-            if offset != bytes.len() {
-                return Err("Trailing raster worker data".into());
-            }
-            Ok(blobs)
+            chunk::unpack_tiles(&js_sys::Uint8Array::new(&result).to_vec(), descriptors)
         })
     }));
 }
@@ -322,29 +299,7 @@ pub fn raster_worker_image_decode(metadata:&str,buffers:js_sys::Array)->Result<V
 #[wasm_bindgen]
 pub fn raster_worker_encode(metadata: &str, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
     let descriptors: Vec<PixelDescriptor> = serde_json::from_str(metadata).map_err(js)?;
-    let mut result = Vec::new();
-    for tile in encode_tiles(bytes, descriptors).map_err(js)? {
-        result.extend_from_slice(&(tile.compressed_len() as u32).to_le_bytes());
-        result.extend_from_slice(&tile.encoded_fingerprint().ok_or_else(||js("Missing encoded raster fingerprint"))?);
-        result.extend_from_slice(&tile.memory_compressed().map_err(js)?.ok_or_else(||js("Encoded raster bytes are unavailable"))?);
-    }
-    Ok(result)
-}
-
-fn encode_tiles(bytes: &[u8], descriptors: Vec<PixelDescriptor>) -> Result<Vec<TileBlob>, String> {
-    if bytes.len() > 16 * 1024 * 1024 || descriptors.len() > 256 {
-        return Err("Raster worker chunk exceeds its budget".into());
-    }
-    let mut result = Vec::with_capacity(descriptors.len());
-    let mut offset = 0;
-    for descriptor in descriptors {
-        let size = descriptor.byte_len([TILE_SIZE; 2]).ok_or("Unsupported raster pixels")?;
-        let raw = bytes.get(offset..offset + size).ok_or("Incomplete raster worker chunk")?;
-        result.push(TileBlob::encode(descriptor, raw)?);
-        offset += size;
-    }
-    if offset != bytes.len() { return Err("Trailing raster worker input".into()); }
-    Ok(result)
+    chunk::pack_tiles(&chunk::encode_tiles(bytes, descriptors).map_err(js)?).map_err(js)
 }
 
 use layer_core::SnapshotSource;
@@ -462,7 +417,7 @@ pub(super) async fn snapshot_gpu(color:layer_core::color::DocumentColor) -> Resu
     };
     let mut renderer = factory.rasterizer(color).map_err(js)?;
     renderer.set_preparation_wake(Arc::new(store_transport::wake));
-    renderer.set_browser_raster_encoder(Rc::new(|bytes, descriptors| Box::pin(async move { encode_tiles(&bytes, descriptors) })));
+    renderer.set_browser_raster_encoder(Rc::new(|bytes, descriptors| Box::pin(async move { chunk::encode_tiles(&bytes, descriptors) })));
     let samples=renderer.source_sample_cache();
     let image_samples=samples.clone();
     renderer.set_browser_image_decoder(Rc::new(move |source,coordinate,destination| {

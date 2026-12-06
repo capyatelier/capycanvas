@@ -4,8 +4,8 @@ use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::render_thread::{RenderWorker, WakeHost};
 use layer_canvas_host::surface::{Geometry, OutputScale};
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
-use layer_web_gpu::canvas::{WebCanvasParent, platform};
-use std::rc::Rc;
+use ctk_loop::LoopHost;
+use layer_web_gpu::canvas::{WebCanvasParent, install_raster_workers, platform};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 
@@ -28,16 +28,6 @@ async fn sleep(milliseconds: f64) {
         web_sys::window().unwrap().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, milliseconds as i32).unwrap();
     });
     let _ = wasm_bindgen_futures::JsFuture::from(delay).await;
-}
-
-fn encode_tiles(bytes: &[u8], descriptors: Vec<layer_core::color::PixelDescriptor>) -> Result<Vec<layer_core::raster::TileBlob>, String> {
-    let mut offset = 0;
-    descriptors.into_iter().map(|descriptor| {
-        let size = descriptor.byte_len([layer_core::raster::TILE_SIZE; 2]).ok_or("Unsupported raster pixels")?;
-        let raw = bytes.get(offset..offset + size).ok_or("Incomplete raster chunk")?;
-        offset += size;
-        layer_core::raster::TileBlob::encode(descriptor, raw)
-    }).collect()
 }
 
 fn js(error: impl std::fmt::Display) -> JsValue {
@@ -66,6 +56,17 @@ async fn capture(session: &Session) -> Result<Vec<u8>, JsValue> {
     Ok(readback.received().await.map_err(js)?.bytes)
 }
 
+async fn backed_tiles(session: &Session) -> Result<usize, JsValue> {
+    let document = session.engine().document();
+    let Some(layer_core::SourceTarget::Paint(handle)) = document.working.target else { return Err(js("The drawing has no paint target")) };
+    let raster = document.artwork.paint.get(handle).ok_or_else(|| js("The paint target has no layer"))?.raster.clone();
+    let data = raster.await_data().await.map_err(js)?;
+    for tile in data.tiles.values() {
+        tile.await_backing().await.map_err(js)?;
+    }
+    Ok(data.tiles.len())
+}
+
 fn pen(session: &mut Session, sequence: u64, phase: PenPhase, x: f32) {
     let [a, b, c, d, x0, y0] = session.camera().document_to_surface();
     let y = EXTENT as f32 / 2.;
@@ -86,14 +87,14 @@ fn pen(session: &mut Session, sequence: u64, phase: PenPhase, x: f32) {
 }
 
 #[wasm_bindgen]
-pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement) -> Result<u32, JsValue> {
+pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Result<u32, JsValue> {
     console_error_panic_hook::set_once();
+    ctk_web::set_glue_url(&glue);
     let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let platform = platform();
     let instance = layer_host::gpu::process_instance((platform.instance_descriptor)());
     let gpu = layer_host::gpu::process_gpu_headless(&instance, &localizer, wgpu::PowerPreference::HighPerformance).await.map_err(js)?;
-    gpu.factory.set_renderer_setup(Rc::new(|renderer| renderer.set_browser_raster_encoder(
-        Rc::new(|bytes, descriptors| Box::pin(async move { encode_tiles(&bytes, descriptors) })))));
+    install_raster_workers(&gpu.factory, FrameLoopHost.worker_lane("capy-raster-encode").map_err(js)?);
     let document = layer_ui::new_drawing(EXTENT, EXTENT, &localizer).map_err(js)?;
     let mut worker = RenderWorker::new_with_host(&FrameLoopHost, ctk_runtime::platform::CONTENT_STAGE, platform, WebCanvasParent::new(canvas), None, Arc::new(Wake),
         document.composition().color, localizer, None).map_err(js)?;
@@ -116,6 +117,9 @@ pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement) -> Result<u32, JsVa
     pen(&mut session, 100, PenPhase::Up, 216.);
     settle(&mut session, |session| !session.engine().has_active_stroke() && session.engine().backend().frames_idle()).await?;
     let after = capture(&session).await?;
+    if backed_tiles(&session).await? == 0 {
+        return Err(js("The stroke captured no tiles"));
+    }
     Ok(before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0)
         .filter(|(old, new)| old.iter().zip(new.iter()).any(|(a, b)| a.abs_diff(*b) > 32)).count() as u32)
 }

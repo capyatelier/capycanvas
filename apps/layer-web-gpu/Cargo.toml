@@ -6,9 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+ctk-loop = { path = "../../crates/ctk-loop" }
 ctk-web = { path = "../../crates/ctk-web" }
 layer-canvas-host = { path = "../../crates/layer-canvas-host" }
 layer-color = { path = "../../crates/layer-color" }
+layer-core = { path = "../../crates/layer-core" }
 layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
 wgpu.workspace = true
 web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement"] }
@@ -17,7 +19,6 @@ web-sys = { version = "0.3", features = ["Element", "HtmlCanvasElement"] }
 console_error_panic_hook = "0.1"
 ctk-runtime = { path = "../../crates/ctk-runtime" }
 js-sys = "0.3"
-layer-core = { path = "../../crates/layer-core" }
 layer-engine = { path = "../../crates/layer-engine" }
 layer-host = { path = "../../crates/layer-host" }
 layer-ui = { path = "../../crates/layer-ui" }

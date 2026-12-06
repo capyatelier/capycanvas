@@ -16,7 +16,7 @@ execFileSync(process.env.LAYER_WASM_BINDGEN || 'wasm-bindgen', ['--target', 'web
   join(target, 'wasm32-unknown-unknown/dev-perf/examples/canvas_smoke.wasm')], {stdio: 'inherit'});
 await writeFile(join(out, 'index.html'), `<!doctype html><canvas id="canvas" width="256" height="256"></canvas>
 <script type="module">import init, {draw_stroke} from './canvas_smoke.js';
-window.smoke = init().then(() => draw_stroke(document.getElementById('canvas')));</script>`);
+window.smoke = init().then(() => draw_stroke(document.getElementById('canvas'), new URL('./canvas_smoke.js', import.meta.url).href));</script>`);
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
 const server = createServer(async (request, response) => {
@@ -28,6 +28,7 @@ const server = createServer(async (request, response) => {
 }).listen(0, '127.0.0.1');
 await once(server, 'listening');
 
+const workers = [];
 const cdp = await launchChrome([
   ...(process.argv.includes('--headless') ? ['--headless=new', '--ozone-platform=headless'] : ['--ozone-platform=wayland']),
   '--enable-gpu', '--enable-unsafe-webgpu',
@@ -35,18 +36,21 @@ const cdp = await launchChrome([
 ], {timeout: 120000, onEvent: event => {
   if (event.method === 'Runtime.consoleAPICalled' && event.params.type === 'error')
     cdp.report(event.params.args.map(arg => arg.value || arg.description).join(' '));
+  if (event.method === 'Target.attachedToTarget' && event.params.targetInfo.type === 'worker') workers.push(event.params.targetInfo.title);
 }});
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
+  await cdp.call('Target.setAutoAttach', {autoAttach: true, waitForDebuggerOnStart: false, flatten: true});
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
   const changed = await cdp.evaluate('window.smoke');
   assert.deepEqual(cdp.errors, []);
   assert.ok(changed > 100, `the stroke changed ${changed} canvas pixels`);
-  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels`);
+  assert.ok(workers.includes('capy-raster-encode'), `raster tiles were encoded in a worker (workers: ${workers.join(', ') || 'none'})`);
+  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles`);
 } finally {
   await cdp.close();
   server.close();

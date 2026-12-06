@@ -1,6 +1,8 @@
 mod frame;
+mod worker;
 
 pub use frame::{FrameKind, FrameRequests, FrameScheduler, TurnRequest};
+pub use worker::{WorkerCall, WorkerDone, WorkerJob, WorkerLane, WorkerRunner, lane_workers};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
@@ -297,6 +299,10 @@ pub trait LoopHost: Send + Sync + 'static {
     fn register(&self, stage: LoopStage, name: &'static str) -> Result<LoopSlot, String>;
     fn job_lane(&self, name: &str) -> Result<JobLane, String>;
     fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>);
+
+    fn worker_lane(&self, name: &str) -> Result<WorkerLane, String> {
+        self.job_lane(name).map(lane_workers)
+    }
 }
 
 enum TeardownStep {
@@ -400,6 +406,10 @@ impl LoopHost for GatedHost {
 
     fn job_lane(&self, name: &str) -> Result<JobLane, String> {
         self.host.job_lane(name)
+    }
+
+    fn worker_lane(&self, name: &str) -> Result<WorkerLane, String> {
+        self.host.worker_lane(name)
     }
 
     fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {
@@ -584,6 +594,40 @@ mod tests {
         }
         (&Closed as &dyn JobRunner).request(|| false, || 1, report(&tx));
         assert!(matches!(rx.try_recv(), Ok(Outcome::Failed(_))));
+    }
+
+    #[test]
+    fn a_worker_lane_reports_a_cancelled_request_at_once_then_outputs_and_failures_in_order_and_its_calls_resolve() {
+        fn reverse(mut input: Vec<u8>) -> Result<Vec<u8>, String> {
+            input.reverse();
+            Ok(input)
+        }
+        fn refuse(_input: Vec<u8>) -> Result<Vec<u8>, String> {
+            Err("broken codec".into())
+        }
+        let lane = ThreadLoopHost::default().worker_lane("worker-test").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let report = |tx: &mpsc::Sender<Outcome<Vec<u8>>>| {
+            let tx = tx.clone();
+            move |outcome| tx.send(outcome).unwrap()
+        };
+        lane.request(|| true, reverse, vec![4], report(&tx));
+        assert_eq!(rx.try_recv().unwrap(), Outcome::Cancelled);
+        lane.request(|| false, reverse, vec![1, 2, 3], report(&tx));
+        lane.request(|| false, refuse, Vec::new(), report(&tx));
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Done(vec![3, 2, 1]));
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Outcome::Failed("broken codec".into()));
+        let waker = Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock)));
+        let mut call = std::pin::pin!(lane.call(reverse, vec![5, 6]));
+        let task = task_waker(waker.clone());
+        loop {
+            if let std::task::Poll::Ready(outcome) = call.as_mut().poll(&mut std::task::Context::from_waker(&task)) {
+                assert_eq!(outcome, Outcome::Done(vec![6, 5]));
+                break;
+            }
+            waker.wait_until(None);
+        }
     }
 
     #[test]

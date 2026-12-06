@@ -3,8 +3,12 @@ use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use ctk_loop::{Outcome, WorkerLane};
 use layer_color::screen::ScreenColor;
+use layer_core::raster::chunk;
+use layer_render_wgpu::RendererFactory;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -32,6 +36,22 @@ pub fn platform() -> CanvasPlatform {
         release_after_gpu: false,
         ink: InkPresentation::Retained,
     }
+}
+
+pub fn install_raster_workers(factory: &RendererFactory, lane: WorkerLane) {
+    factory.set_renderer_setup(Rc::new(move |renderer| {
+        let lane = lane.clone();
+        renderer.set_browser_raster_encoder(Rc::new(move |bytes, descriptors| {
+            let reply = chunk::encode_request(bytes, &descriptors).map(|request| lane.call(chunk::encode_job, request));
+            Box::pin(async move {
+                match reply?.await {
+                    Outcome::Done(reply) => chunk::unpack_tiles(&reply, descriptors),
+                    Outcome::Cancelled => Err("Raster encoding was cancelled".into()),
+                    Outcome::Failed(error) => Err(error),
+                }
+            })
+        }));
+    }));
 }
 
 pub struct WebCanvasParent {

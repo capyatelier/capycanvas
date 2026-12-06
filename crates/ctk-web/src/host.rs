@@ -1,6 +1,7 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
     ExitNotice, FrameKind, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock, ShellJoin,
+    WorkerLane,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -86,6 +87,10 @@ impl LoopHost for FrameLoopHost {
 
     fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {
         (Box::new(|| {}), Box::new(Detached))
+    }
+
+    fn worker_lane(&self, name: &str) -> Result<WorkerLane, String> {
+        crate::workers::worker_lane(name)
     }
 }
 

@@ -2520,6 +2520,7 @@ name = "layer-web-gpu"
 version = "1.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "ctk-loop",
  "ctk-runtime",
  "ctk-web",
  "js-sys",

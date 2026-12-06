@@ -18,6 +18,8 @@ wasm-bindgen-futures = "0.4.78"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "AddEventListenerOptions",
+    "Blob",
+    "BlobPropertyBag",
     "console",
     "CssStyleDeclaration",
     "Document",
@@ -26,6 +28,7 @@ web-sys = { version = "0.3", features = [
     "DomRectReadOnly",
     "Element",
     "Event",
+    "ErrorEvent",
     "EventTarget",
     "HtmlCanvasElement",
     "HtmlElement",
@@ -40,9 +43,13 @@ web-sys = { version = "0.3", features = [
     "ResizeObserverEntry",
     "ResizeObserverOptions",
     "ResizeObserverSize",
+    "Url",
     "VisibilityState",
     "WheelEvent",
     "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
 ] }
 
 [[example]]
