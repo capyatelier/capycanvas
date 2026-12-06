@@ -27,10 +27,34 @@ impl CanvasParent for DetachedParent {
     }
 }
 
-struct FixtureServices(Option<layer_host::StorageRoots>);
+pub(super) struct StorageGate {
+    owner_thread: std::thread::ThreadId,
+    held: std::sync::Mutex<bool>,
+    released: std::sync::Condvar,
+}
+
+impl StorageGate {
+    fn new() -> Self {
+        Self { owner_thread: std::thread::current().id(), held: Default::default(), released: Default::default() }
+    }
+
+    fn pass(&self) {
+        if std::thread::current().id() == self.owner_thread { return; }
+        let mut held = self.held.lock().unwrap();
+        while *held { held = self.released.wait(held).unwrap(); }
+    }
+
+    fn set(&self, held: bool) {
+        *self.held.lock().unwrap() = held;
+        self.released.notify_all();
+    }
+}
+
+struct FixtureServices(Option<layer_host::StorageRoots>, Arc<StorageGate>);
 
 impl HostServices for FixtureServices {
     fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
+        self.1.pass();
         Ok(self.0.clone())
     }
 
@@ -45,6 +69,9 @@ impl HostServices for FixtureServices {
 
 pub(super) struct OwnerFixture {
     body: Box<ModelLoop<OwnerLoopState>>,
+    owner: OwnerSender,
+    dispatched: u64,
+    storage: Arc<StorageGate>,
     pub(super) worker: DetachedWorker,
     pub(super) clock: Arc<SyntheticClock>,
     _ui: mpsc::Receiver<UiMsg>,
@@ -84,7 +111,8 @@ impl OwnerFixture {
             geometry_gate: Arc::clone(&shared.canvas_geometry),
         });
         let (status_activity, status) = mpsc::channel();
-        let services = FixtureServices(storage);
+        let gate = Arc::new(StorageGate::new());
+        let services = FixtureServices(storage, Arc::clone(&gate));
         let platform = Arc::new(ctk_runtime::services::UnsupportedServices::with_languages(languages));
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
@@ -115,7 +143,7 @@ impl OwnerFixture {
             tick: TickFlags::default(),
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry), comp_tx },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), worker, clock, _ui: ui, _comp: comp, _status: status }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, worker, clock, _ui: ui, _comp: comp, _status: status }
     }
 
     pub(super) fn deliver(&mut self) {
@@ -128,6 +156,38 @@ impl OwnerFixture {
         self.deliver();
         let _ = self.body.render();
         self.worker.handle_commands();
+    }
+
+    pub(super) fn hold_storage(&self, held: bool) {
+        self.storage.set(held);
+    }
+
+    pub(super) fn send(&mut self, message: OwnerMsg) {
+        self.owner.send(message);
+    }
+
+    pub(super) fn dispatch(&mut self, action: UiAction) {
+        self.dispatched += 1;
+        self.owner.send(OwnerMsg::DispatchAsync { action, seq: self.dispatched, accepted_ns: self.clock.now_ns() });
+    }
+
+    pub(super) fn finish_host_requests(&mut self, check: impl Fn(&Self)) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            self.turn();
+            check(self);
+            if !self.host_requests_busy() { return; }
+            assert!(std::time::Instant::now() < deadline, "host requests never finished");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub(super) fn host_error(&self) -> Option<String> {
+        self.body.app().rt.session.state().host_error.clone()
+    }
+
+    pub(super) fn closing(&self) -> bool {
+        self.body.app().rt.close_state != WindowCloseState::Open
     }
 
     pub(super) fn language(&self) -> UiLanguage {

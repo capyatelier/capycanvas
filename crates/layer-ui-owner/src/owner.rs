@@ -5031,6 +5031,71 @@ mod tests {
         }
     }
 
+    fn settings_fixture() -> (std::path::PathBuf, layer_host::StorageRoots, super::fixture::OwnerFixture) {
+        let dir = std::env::temp_dir().join(format!("capy-owner-settings-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut owner = super::fixture::OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        owner.turn();
+        (dir, roots, owner)
+    }
+
+    fn saved_theme(roots: &layer_host::StorageRoots) -> Option<layer_ui::Theme> {
+        layer_ui::Settings::restore(&layer_host::storage::read_saved_settings(&roots.settings()).unwrap()).theme
+    }
+
+    #[test]
+    fn a_failed_settings_save_is_reported_and_the_next_successful_save_clears_it() {
+        use layer_ui::Theme;
+        let (dir, roots, mut owner) = settings_fixture();
+        std::fs::write(&roots.config, b"a file where the settings folder belongs").unwrap();
+        owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
+        owner.finish_host_requests(|_| {});
+        assert!(owner.host_error().is_some(), "a settings save that cannot write is reported");
+        std::fs::remove_file(&roots.config).unwrap();
+        owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) });
+        owner.finish_host_requests(|_| {});
+        assert_eq!(owner.host_error(), None, "the next successful save clears the report");
+        assert_eq!(saved_theme(&roots), Some(Theme::Light));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_latest_of_several_pending_settings_saves_is_the_one_kept() {
+        use layer_ui::Theme;
+        let (dir, roots, mut owner) = settings_fixture();
+        owner.hold_storage(true);
+        for theme in [Theme::Dark, Theme::Light, Theme::Dark, Theme::Light, Theme::Dark] {
+            owner.dispatch(UiAction::SetTheme { theme: Some(theme) });
+            owner.turn();
+        }
+        owner.hold_storage(false);
+        owner.finish_host_requests(|_| {});
+        assert_eq!(saved_theme(&roots), Some(Theme::Dark));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_the_window_waits_for_the_last_settings_write() {
+        use layer_ui::Theme;
+        let (dir, roots, mut owner) = settings_fixture();
+        owner.hold_storage(true);
+        owner.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) });
+        owner.turn();
+        owner.send(OwnerMsg::RequestClose);
+        for _ in 0..8 {
+            owner.turn();
+            assert!(!owner.closing(), "the window does not start closing while a settings write is held");
+        }
+        owner.hold_storage(false);
+        owner.finish_host_requests(|owner| if owner.closing() {
+            assert_eq!(saved_theme(&roots), Some(Theme::Dark), "the window starts closing only after the settings are written");
+        });
+        owner.turn();
+        assert!(owner.closing(), "the queued close goes ahead once the write is done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn launch_follows_the_system_languages_unless_the_saved_settings_choose_one() {
         let explicit = br#"{"language":{"Explicit":"en"}}"#.to_vec();
