@@ -241,6 +241,16 @@ def select_node(nodes, query_kind):
         titles = tuple(query_kind.split(":", 1)[1].casefold().split("|"))
         node = next((n for n in visible if normalize_role(n.get("role")) in ("dialog", "alert") and (n.get("name") or "").casefold().startswith(titles)), None)
         return _node_result(node) if node else {"found": False}
+    if query_kind.startswith("row:"):
+        name = query_kind.split(":", 1)[1]
+        dialogs = [n for n in visible if normalize_role(n.get("role")) in ("dialog", "alert")]
+        inside = [n for n in visible if any(_is_ancestor_path(d["path"], n.get("path") or []) for d in dialogs)]
+        node = next((n for n in inside if normalize_role(n.get("role")) in ("tab", "row", "button") and _named(n, name)), None)
+        for label in (n for n in inside if node is None and normalize_role(n.get("role")) == "label" and _named(n, name)):
+            node = next((p for p in _ancestors(label, inside) if normalize_role(p.get("role")) == "row"), None)
+            if node is not None:
+                break
+        return _node_result(node) if node else {"found": False}
     if query_kind.startswith("author-id:"):
         author_id = query_kind.split(":", 1)[1]
         matches = [node for node in visible if node.get("id") == author_id]

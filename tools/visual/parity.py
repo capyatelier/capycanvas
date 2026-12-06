@@ -280,10 +280,22 @@ for spec in (
     journey_state("dialogs", "new-drawing-dialog", "dialog:New", "view", setup="key:new-document", cleanup="escape", cursor="default"),
     journey_state("dialogs", "export-dialog", "dialog:Export", "view", setup="key:export", cleanup="escape", cursor="default"),
     journey_state("dialogs", "color-editor-dialog", "dialog:Edit Color", "view", setup="click:tab:Color|click:button:Edit Color", cleanup="escape", cursor="default"),
-    journey_state("dialogs", "color-editor-swatches", "dialog:Edit Color|All recent colors and palettes", "view", setup="click:tab:Color|click:button:Edit Color|activate:button:All recent colors and palettes", cleanup="escape", cursor="default"),
+    journey_state("dialogs", "color-editor-swatches", "dialog:Edit Color|All recent colors and palettes", "view", setup="click:tab:Color|click:button:Edit Color|activate:button:All recent colors and palettes", cleanup="escape|escape", cursor="default"),
     journey_state("dialogs", "properties-dialog", "dialog:Document Properties", "view", setup="command:Document Properties…", cleanup="escape", cursor="default"),
     journey_state("dialogs", "canvas-size-dialog", "dialog:Canvas Size", "view", setup="command:Canvas Size…", cleanup="click:button:Cancel", cursor="default"),
     journey_state("dialogs", "image-size-dialog", "dialog:Image Size", "view", setup="command:Image Size…", cleanup="click:button:Cancel", cursor="default"),
+    journey_state("dialogs", "new-drawing-presets", "dialog:New", "view", setup="key:new-document|click:button:Presets", cleanup="escape|escape", cursor="default"),
+    *(journey_state("dialogs", f"preferences-{slug}", "dialog:Preferences", "view", setup=f"key:preferences|click:row:{page}", cleanup="escape", cursor="default")
+      for slug, page in (("color", "Color"), ("touch", "Touch"), ("input", "Pen & Mouse"), ("shortcuts", "Keyboard Shortcuts"), ("about", "About"))),
+    *(journey_state("dialogs", f"export-{slug}", "dialog:Export", "view", setup=f"key:export|click:row:{page}", cleanup="escape|escape", cursor="default")
+      for slug, page in (("size", "Size"), ("color", "Color & transparency"), ("presets", "Preset"))),
+    *(journey_state("forms", slug, "dialog:", "view", setup=setup, cleanup="escape", cursor="default") for slug, setup in (
+        ("command-search", "key:command-search"),
+        ("color-assign", "command:Assign Profile…"), ("color-convert", "command:Convert Color Space…"), ("color-depth", "command:Change Bit Depth…"),
+        ("workspace-manager", "command:Manage Workspaces…"), ("toolbar-manager", "command:Manage Toolbars…"), ("tool-picker", "command:New Toolbar…"),
+        ("brush-settings", "command:Edit Brush…"), ("pressure-calibration", "command:Pen pressure…"),
+        ("frequency-separation", "command:Frequency Separation…"), ("feather-selection", "key:select-all|command:Feather Selection…"),
+    )),
     journey_state("p4", "hover-tab", "tab:Layers", "hover", cursor="default"),
     journey_state("p4", "press-tab", "tab:Layers", "press", cursor="default"),
     journey_state("p4", "cursor-panel-edge", "dock-right-edge", "hover", cursor="col-resize"),
@@ -322,7 +334,7 @@ for slug, tab, marker in (
     STATE_SPECS[spec.name] = spec
 
 STATE_GROUPS = {"layers": tuple(DEFAULT_STATES) + ("hovered-layer-row", "pressed-layer-row")}
-for group in ("p3", "p4", "p5", "p6", "dialogs"):
+for group in ("p3", "p4", "p5", "p6", "dialogs", "forms"):
     STATE_GROUPS[group] = tuple(spec.name for spec in STATE_SPECS.values() if spec.group == group)
 
 

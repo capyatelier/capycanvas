@@ -182,8 +182,10 @@ fn run_recipe(
     let fields: Vec<_> = row.split('\t').collect();
     let [_, setup, query, action, verify, cleanup, numeric] = fields.as_slice() else { panic!("invalid parity journey {state}") };
     let mut outcome = Journey { target: None, opener: None, popup: None, point: None, observed: false, before_value: None, after_value: None, bubble_before: None, bubble_drag_from: None, bubble_drag_to: None, bubble_after: None, captured_unix_ms: 0, cleanup: vec![Event::Point(neutral), Event::Wait(180)] };
-    if *cleanup == "escape" { outcome.cleanup.splice(..0, escape()); }
-    if *cleanup == "fullscreen" { outcome.cleanup.splice(..0, fullscreen()); }
+    for step in cleanup.split('|').rev() {
+        if step == "escape" { outcome.cleanup.splice(..0, escape()); }
+        if step == "fullscreen" { outcome.cleanup.splice(..0, fullscreen()); }
+    }
     for setup in setup.split('|').filter(|s| !s.is_empty()) {
         let Some((kind, target)) = setup.split_once(':') else { panic!("invalid parity setup {setup}") };
         if kind == "open-second" {
@@ -227,7 +229,7 @@ fn run_recipe(
         if kind == "key" {
             if target == "fullscreen" { perform(&fullscreen()); continue; }
             let (key, shift) = match target { "select-all" => (0x61, false), "close-document" => (0x77, false), "preferences" => (0x2c, false),
-                "new-document" => (0x6e, false), "export" => (0x65, true), _ => panic!("invalid parity shortcut {target}") };
+                "new-document" => (0x6e, false), "export" => (0x65, true), "command-search" => (0x70, true), _ => panic!("invalid parity shortcut {target}") };
             let modifiers: &[u32] = if shift { &[0xffe3, 0xffe1] } else { &[0xffe3] };
             let mut keys: Vec<Event> = modifiers.iter().map(|&m| Event::Key(m, true)).collect();
             keys.extend([Event::Key(key, true), Event::Key(key, false)]);
@@ -298,7 +300,7 @@ fn run_recipe(
         "press" | "drag-size" | "scrub-size" => {
             perform(&[Event::Point(point), Event::Wait(140), Event::Button(true), Event::Wait(100)]);
             outcome.cleanup.insert(0, Event::Button(false));
-            if *numeric == "1" && *cleanup != "escape" { outcome.cleanup.splice(..0, escape()); }
+            if *numeric == "1" && !cleanup.split('|').any(|step| step == "escape") { outcome.cleanup.splice(..0, escape()); }
             if *action != "press" {
                 let to = if *action == "drag-size" { [point[0] + rect[2] * 0.2, point[1]] } else { [point[0], point[1] - 16.0] };
                 perform(&[Event::Point(to), Event::Wait(180)]);
@@ -320,7 +322,7 @@ fn run_recipe(
         } else { outcome.target = verified; }
         outcome.observed = verified.is_some();
     } else { outcome.observed = locate(query).is_some(); }
-    if let Some(target) = cleanup.strip_prefix("click:") && let Some(rect) = locate(target) {
+    for rect in cleanup.split('|').rev().filter_map(|step| step.strip_prefix("click:")).filter_map(&mut locate).collect::<Vec<_>>() {
         outcome.cleanup.splice(..0, [Event::Point(center(rect)), Event::Wait(100), Event::Button(true), Event::Wait(50), Event::Button(false), Event::Wait(300)]);
     }
     outcome.captured_unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |v| v.as_millis());
@@ -359,6 +361,16 @@ mod tests {
                 _ => assert!(matches!(events, [Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_), Event::Button(false), ..])),
             });
         }
+    }
+
+    #[test]
+    fn chained_cleanup_escapes_every_open_layer_before_returning_to_neutral() {
+        let row = "nested\t\tdialog:Edit Color\tview\t\tescape|escape\t0";
+        let outcome = run_recipe("nested", row, [720.0, 450.0], |_| Some([360.0, 150.0, 720.0, 600.0]), || None, |_| false, |_| {}).unwrap();
+        outcome.finish(|events| assert!(matches!(events, [
+            Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_),
+            Event::Key(0xff1b, true), Event::Key(0xff1b, false), Event::Wait(_), Event::Point(_), Event::Wait(_),
+        ])));
     }
 
     #[test]

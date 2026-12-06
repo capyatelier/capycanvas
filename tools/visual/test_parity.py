@@ -456,6 +456,19 @@ class A11yAndMetricTests(unittest.TestCase):
         self.assertTrue(parity_a11y.select_node(nodes, "drawer-setting-on@1323.5,681")["found"])
         self.assertFalse(parity_a11y.select_node(nodes, "drawer-setting-off@nan,636")["found"])
 
+    def test_row_query_finds_page_rows_inside_the_dialog_only(self):
+        visible = ["showing", "visible"]
+        nodes = [
+            dict(role="page tab", name="Color", path=[0, 1, 4], window_bounds=[86, 616, 78, 36], states=visible),
+            dict(role="dialog", name="Preferences", path=[0, 2], window_bounds=[0, 0, 1440, 900], states=visible),
+            dict(role="list item", name="", path=[0, 2, 5], window_bounds=[226, 168, 198, 42], states=visible),
+            dict(role="label", name="Color", path=[0, 2, 5, 0], window_bounds=[254, 177, 142, 18], states=visible),
+            dict(role="button", name="Size", path=[0, 2, 6], window_bounds=[498, 395, 444, 55], states=visible),
+        ]
+        self.assertEqual(parity_a11y.select_node(nodes, "row:Color")["bounds"], [226, 168, 198, 42])
+        self.assertEqual(parity_a11y.select_node(nodes, "row:Size")["bounds"], [498, 395, 444, 55])
+        self.assertFalse(parity_a11y.select_node(nodes[:1], "row:Color")["found"])
+
     def test_dialog_query_accepts_any_listed_title_and_returns_the_node_path(self):
         nodes = [dict(role="dialog", name="All recent colors and palettes", path=[0, 3], window_bounds=[360, 150, 720, 600], states=["showing", "visible"])]
         found = parity_a11y.select_node(nodes, "dialog:Edit Color|All recent colors")
