@@ -2724,3 +2724,71 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
     touch(&headless, 0, ctk_headless::InputPhase::Up, [from[0] + toward * 144.0, from[1]]);
     headless.close();
 }
+
+fn snapshot(headless: &HeadlessApp) -> std::sync::Arc<layer_ui::UiSnapshot> {
+    headless.app().shared.model.snapshot.load_full().as_ref().clone().expect("workspace snapshot")
+}
+
+fn contact(headless: &HeadlessApp, mouse: bool, phase: ctk_headless::InputPhase, at: [f32; 2]) {
+    use ctk_headless::InputPhase;
+    if !mouse { return touch(headless, 0, phase, at); }
+    match phase {
+        InputPhase::Down => headless.pointer_press(ctk_headless::MouseButton::Primary, at),
+        InputPhase::Move => headless.pointer_move(at),
+        _ => {
+            headless.pointer_move(at);
+            headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
+        }
+    }
+    headless.sync_shell();
+    headless.advance_frame();
+}
+
+#[test]
+fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_undo_returns_it() {
+    use ctk_headless::InputPhase;
+    use layer_ui::{BubbleAction, BubbleGrab, ToolVariant};
+    let size = [1200., 900.];
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(timeout).unwrap().work_area_logical;
+    let spot = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
+    for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size } }).unwrap();
+    }
+    let bubble = |headless: &HeadlessApp| snapshot(headless).layout.workspace.layout.bubbles.bubbles.first().map(|b| b.id);
+    assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_some() }), "the bubble reaches the canvas");
+    let id = bubble(&headless).unwrap();
+    let presented = |headless: &HeadlessApp| { headless.advance_frame(); app.target_rect(TargetQuery::Bubble(id)) };
+    for mouse in [false, true] {
+        for edge in 0..4 {
+            let case = format!("{} toward edge {edge}", if mouse { "mouse" } else { "finger" });
+            let mut face = None;
+            assert!(wait_until(timeout, || { face = presented(&headless); face.is_some() }), "{case}: the bubble is presented");
+            let from = rect_center(face.unwrap());
+            let at = |distance: f32| match edge {
+                0 => [distance, from[1]], 1 => [size[0] - distance, from[1]],
+                2 => [from[0], distance], _ => [from[0], size[1] - distance],
+            };
+            contact(&headless, mouse, InputPhase::Down, from);
+            contact(&headless, mouse, InputPhase::Move, [(from[0] + at(30.)[0]) * 0.5, (from[1] + at(30.)[1]) * 0.5]);
+            contact(&headless, mouse, InputPhase::Move, at(30.));
+            contact(&headless, mouse, InputPhase::Move, at(12.));
+            headless.wait_idle(timeout).unwrap();
+            assert_eq!(bubble(&headless), Some(id), "{case}: outside the edge tolerance keeps the bubble");
+            contact(&headless, mouse, InputPhase::Move, at(4.));
+            assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_none() && presented(&headless).is_none() }),
+                "{case}: the outward move puts the bubble back before release");
+            contact(&headless, mouse, InputPhase::Move, spot);
+            contact(&headless, mouse, InputPhase::Up, spot);
+            headless.wait_idle(timeout).unwrap();
+            assert!(bubble(&headless).is_none() && presented(&headless).is_none(), "{case}: a late release cannot bring it back");
+            app.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
+            assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless) == Some(id) }), "{case}: one workspace undo returns it");
+        }
+    }
+    headless.close();
+}
