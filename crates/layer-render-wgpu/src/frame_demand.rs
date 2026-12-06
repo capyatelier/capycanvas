@@ -156,6 +156,11 @@ impl WgpuRasterizer {
     fn visit_outstanding(&self, mut visit: impl FnMut(&'static str, Outstanding) -> std::ops::ControlFlow<()>) -> bool {
         use std::ops::ControlFlow;
         use Outstanding::{Blocked, Runnable};
+        if self.wash_work.is_some() {
+            if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+            let ready = self.wash_drain_ready();
+            return visit("settling", if ready { Runnable } else { Blocked(Input::Gpu) }).is_break();
+        }
         let held = self.held_frame.is_some();
         let restore = self.restore_preparation();
         let display_selection = || self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self));

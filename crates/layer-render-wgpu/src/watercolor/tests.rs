@@ -1703,7 +1703,7 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
     let mut layer = h.layer(&tiles);
     h.run_with_uploads(|encoder, uploads| layer.prepare(encoder, uploads).unwrap());
     let [slot_a, slot_b] = tiles.map(|t| layer.slot(t).unwrap());
-    let mut list = DispatchList::new(&h.r.device, "Watercolor sentinel test", DISPATCH_SLOTS + 1);
+    let mut list = DispatchList::new(&h.r.device, "Watercolor sentinel test", DISPATCH_SLOTS + 1, DISPATCH_SLOTS);
     assert_eq!(list.buffers.len(), 2);
     assert_eq!(list.bytes(), 2 * DISPATCH_BYTES as u64);
 
@@ -4851,6 +4851,72 @@ fn trace_pickup_preserves_each_clean_colour_across_injects_before_a_tick() {
             let total = paper[c] + f64::from(stock[1+c] + stock[4+c])
                 + f64::from((stock[44+c] + stock[48+c]) * dab.absorbance[c]);
             assert!((total - f64::from(dab.absorbance[c] + init.tip_cap[c])).abs() < 2e-6, "{c}: {total}");
+        }
+    }
+}
+
+#[test]
+fn blue_crossing_wet_red_in_short_brush_intervals_keeps_its_colour_and_load() {
+    let h = Harness::new(false);
+    let tiles: Vec<_> = (0..3).flat_map(|y| (0..7).map(move |x| [x, y])).collect();
+    let mut layer = h.layer_in(&tiles, [1792, 768]);
+    for &tile in &tiles {
+        h.set_tile(&layer, tile, |[x, _]| if (90..113).contains(&x) {
+            Cell { state: [2., 0., 4., 4.], ..prewet(2., 0.) }
+        } else { prewet(0., 0.) });
+    }
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 512.;
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let contact = |i: usize| {
+        let mut d = crate::tests::test_dab([128. + 22. * i as f32, 384.], [0., 0., 1., 1.], brush.flow);
+        d.radii = [256.; 2];
+        d.motion = [if i == 0 { 0. } else { 22. }, 0.];
+        d.contact[0] = 0.6;
+        d.previous_contact = [1. / 240., 0.6, std::f32::consts::PI * 1.5, 0.34];
+        d
+    };
+    let (mut record, init, tip) = wet::StrokeRecord::open(0, &contact(0), &style);
+    let dabs: Vec<_> = (0..64).map(|i| record.advance(&contact(i), &style).unwrap().0).collect();
+    let inventory = |layer: &WetLayer| {
+        let brush = read_brush_record(&h, layer, 0);
+        let (water, pigment) = sum_paper_water_and_pigment(&h, layer, &tiles);
+        std::array::from_fn::<_, 4, _>(|channel| if channel == 3 { water + f64::from(brush[0]) } else {
+            pigment[channel] + f64::from(brush[1 + channel]) + f64::from(brush[4 + channel])
+                + (f64::from(brush[44 + channel]) + f64::from(brush[48 + channel])) * f64::from(dabs[0].absorbance[channel])
+        })
+    };
+    h.run_with_uploads(|e, u| layer.open_brush(e, u, 0, &init, tip).unwrap());
+    let opening = inventory(&layer);
+    for interval in dabs.chunks(4) {
+        h.run_with_uploads(|e, u| {
+            layer.refresh_brush_opening(e, 1).unwrap();
+            layer.inject_stroke(e, u, 0, interval, true, true).unwrap();
+        });
+    }
+    for (before, after) in opening.into_iter().zip(inventory(&layer)) {
+        assert!((after - before).abs() < 2e-6 * before.max(1.), "{before} → {after}");
+    }
+    let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    let view = out.create_view(&Default::default());
+    let mut tail = Vec::new();
+    for x in 3..6 {
+        h.run_with_uploads(|e, u| layer.bake(e, u, [x, 1], None, &view, Finish::default()).unwrap());
+        let pixels = float_pixels(&h.r, &out);
+        for col in (32..224).step_by(32) {
+            let code = |c: usize| {
+                let mut values: Vec<_> = (124..133).flat_map(|row| (col-4..=col+4).map(move |col| row*256+col))
+                    .map(|i| layer_core::color::srgb_encode(pixels[i][c] + 1. - pixels[i][3])).collect();
+                values.sort_unstable_by(f32::total_cmp);
+                (255. * values[values.len()/2]).round() as i32
+            };
+            tail.push([code(0), code(1), code(2)]);
+        }
+    }
+    assert!(tail.iter().all(|&[r, g, b]| b > g + 10 && g - r < 20), "{tail:?}");
+    for (i, &[r, g, _]) in tail.iter().enumerate() {
+        for &[next_r, next_g, _] in tail.iter().skip(i + 1).take(6) {
+            assert!((next_g - next_r) - (g - r) < 20, "{tail:?}");
         }
     }
 }

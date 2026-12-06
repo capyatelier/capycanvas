@@ -99,9 +99,15 @@ pub(crate) struct CommandEncoder {
     prologue: Option<wgpu::CommandEncoder>,
     label: Option<String>,
     current: std::cell::OnceCell<wgpu::CommandEncoder>,
-    earlier: Vec<wgpu::CommandEncoder>,
+    earlier: std::collections::VecDeque<wgpu::CommandEncoder>,
     passes: usize,
     total_passes: u64,
+    wash_groups: u32,
+    wash_pages: u32,
+    wash_visits: u32,
+    pub(crate) wash_dabs: u32,
+    wash_chunks: usize,
+    previous_wash: [u32; 3],
     resource_work: bool,
     completions: std::cell::RefCell<Vec<Box<dyn FnOnce()+Send>>>,
     latest: std::sync::Arc<std::sync::Mutex<LatestSubmission>>,
@@ -128,9 +134,15 @@ impl CommandEncoder {
             prologue: None,
             label: descriptor.label.map(str::to_owned),
             current: Default::default(),
-            earlier: Vec::new(),
+            earlier: Default::default(),
             passes: 0,
             total_passes: 0,
+            wash_groups: 0,
+            wash_pages: 0,
+            wash_visits: 0,
+            wash_dabs: 0,
+            wash_chunks: 0,
+            previous_wash: [0; 3],
             resource_work: false,
             completions: Default::default(),
             latest: device.latest_submission.clone(),
@@ -161,18 +173,61 @@ impl CommandEncoder {
         self.resource_work |= count != 0;
         self.compute = None;
         if self.passes + count > Self::PASSES_PER_SUBMISSION {
-            let next = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("continued document submission"),
-                });
-            let full = std::mem::replace(self.current_mut(), next);
-            self.earlier.push(full);
-            self.passes = 0;
+            self.rotate();
         }
         self.passes += count;
         self.total_passes += count as u64;
     }
+    pub(crate) const WASH_GROUPS: u32 = 512 * 1024;
+    pub(crate) const WASH_VISITS: u32 = 4 * 1024 * 1024;
+    pub(crate) const WASH_PAGES: u32 = 256;
+
+    fn rotate(&mut self) {
+        self.compute = None;
+        self.current();
+        self.earlier.push_back(self.current.take().unwrap());
+        self.passes = 0;
+        if self.wash_groups != 0 { self.previous_wash = [self.wash_groups, self.wash_visits, self.wash_pages]; }
+        self.wash_groups = 0;
+        self.wash_pages = 0;
+        self.wash_visits = 0;
+    }
+
+    pub(crate) fn watercolor_pass(&mut self, dimensions: [u32; 3], bake: bool, visits_per_group: u32) -> &mut wgpu::ComputePass<'static> {
+        let groups = dimensions.into_iter().product::<u32>();
+        let visits = groups * visits_per_group.max(1);
+        assert!(groups <= Self::WASH_GROUPS && visits <= Self::WASH_VISITS);
+        if self.wash_groups + groups > Self::WASH_GROUPS || self.wash_visits + visits > Self::WASH_VISITS
+            || bake && self.wash_pages == Self::WASH_PAGES {
+            self.rotate();
+        }
+        if self.compute.is_none() {
+            self.compute_pass();
+        }
+        self.wash_chunks += usize::from(self.wash_groups == 0 && groups != 0);
+        self.wash_groups += groups;
+        self.wash_visits += visits;
+        self.wash_pages += u32::from(bake);
+        #[cfg(test)]
+        wash_observer::dispatch(self.current(), groups, visits, bake);
+        self.compute.as_mut().unwrap()
+    }
+
+    pub(crate) fn ordinary_wash(&self) -> Option<[u32; 3]> {
+        (self.wash_chunks == 1).then_some(if self.wash_groups == 0 { self.previous_wash }
+            else { [self.wash_groups, self.wash_visits, self.wash_pages] })
+    }
+    pub fn needs_wash_drain(&self) -> bool { self.wash_chunks > 1 }
+
+    pub fn take_prefix(&mut self, device: &crate::PipelineDevice) -> Option<Self> {
+        let current = self.earlier.pop_front()?;
+        let mut prefix = Self::new(device, &wgpu::CommandEncoderDescriptor::default());
+        prefix.prologue = self.prologue.take();
+        prefix.current = current.into();
+        prefix.resource_work = true;
+        Some(prefix)
+    }
+
     pub fn pass_count(&self) -> u64 { self.total_passes }
     pub fn has_work(&self)->bool {self.resource_work || self.total_passes!=0}
     pub fn retain_resources(&mut self) { self.resource_work = true; }
@@ -298,7 +353,11 @@ impl DerefMut for CommandEncoder {
 
 fn submit_traced(queue: &wgpu::Queue, encoders: impl IntoIterator<Item = wgpu::CommandEncoder>, presentation: bool) -> wgpu::SubmissionIndex {
     let mut trace = crate::performance_trace::Span::new(c"capy.command_finish");
-    let commands = encoders.into_iter().map(wgpu::CommandEncoder::finish).collect::<Vec<_>>();
+    let commands = encoders.into_iter().map(|encoder| {
+        #[cfg(test)]
+        wash_observer::submit(&encoder);
+        encoder.finish()
+    }).collect::<Vec<_>>();
     trace.next(c"capy.queue_submit");
     if presentation { queue.submit_for_present(commands) } else { queue.submit(commands) }
 }
@@ -746,5 +805,43 @@ mod tests {
         let expected = crate::layer_tests::page_bytes(&r, &surface);
         assert_ne!(expected, before, "fixture must change visible glass strength");
         assert_eq!(recovered, expected, "discarded uniform upload poisoned the backdrop cache");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod wash_observer {
+    use std::{cell::RefCell, collections::HashMap, hash::{DefaultHasher, Hash, Hasher}};
+
+    #[derive(Default)]
+    struct Issued {
+        encoding: HashMap<u64, [u64; 3]>,
+        submitted: Vec<[u64; 3]>,
+    }
+
+    thread_local! { static ISSUED: RefCell<Option<Issued>> = const { RefCell::new(None) }; }
+    fn id(encoder: &wgpu::CommandEncoder) -> u64 {
+        let mut hash = DefaultHasher::new();
+        encoder.hash(&mut hash);
+        hash.finish()
+    }
+    pub fn start() { ISSUED.replace(Some(Issued::default())); }
+    pub fn finish() -> Vec<[u64; 3]> {
+        let issued = ISSUED.take().unwrap();
+        assert!(issued.encoding.is_empty());
+        issued.submitted
+    }
+    pub(super) fn dispatch(encoder: &wgpu::CommandEncoder, groups: u32, visits: u32, bake: bool) {
+        ISSUED.with_borrow_mut(|issued| if let Some(issued) = issued {
+            let work = issued.encoding.entry(id(encoder)).or_default();
+            work[0] += u64::from(groups);
+            work[1] += u64::from(visits);
+            work[2] += u64::from(bake);
+        });
+    }
+    pub(super) fn submit(encoder: &wgpu::CommandEncoder) {
+        ISSUED.with_borrow_mut(|issued| if let Some(issued) = issued
+            && let Some(work) = issued.encoding.remove(&id(encoder)) {
+            issued.submitted.push(work);
+        });
     }
 }

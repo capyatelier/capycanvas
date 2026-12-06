@@ -37,7 +37,96 @@ pub(crate) struct Legacy {
     coverage: Vec<([u32; 2], Option<StrokeId>, Option<crate::MaterialState>)>,
 }
 
+#[derive(Default)]
+pub(crate) struct WashFlights(Vec<(crate::submission::Submission, [u32; 3])>);
+
+impl WashFlights {
+    pub(crate) fn busy(&self) -> bool { self.0.iter().any(|(receipt, _)| receipt.pending()) }
+
+    pub(crate) fn full(&self) -> bool { self.0.iter().filter(|(receipt, _)| receipt.pending()).nth(1).is_some() }
+
+    pub(crate) fn admits(&self, load: [u32; 3]) -> bool {
+        let [groups, visits, pages] = self.0.iter().filter(|(receipt, _)| receipt.pending()).fold(load, |sum, (_, cost)| std::array::from_fn(|i| sum[i] + cost[i]));
+        groups <= CommandEncoder::WASH_GROUPS && visits <= CommandEncoder::WASH_VISITS
+            && pages <= CommandEncoder::WASH_PAGES
+    }
+
+    pub(crate) fn adopt(&mut self, previous: &mut Self) {
+        self.0.append(&mut previous.0);
+        self.0.retain(|(receipt, _)| receipt.pending());
+    }
+
+    pub(crate) fn issued(&mut self, receipt: crate::submission::Submission, load: [u32; 3]) {
+        self.0.retain(|(receipt, _)| receipt.pending());
+        self.0.push((receipt, load));
+    }
+}
+
+pub(crate) struct WashWork {
+    encoder: CommandEncoder,
+    begun: web_time::Instant,
+    timed: Option<u64>,
+    drawn: layer_render::DrawnInk,
+    endings: Vec<(SourceTarget, Option<layer_core::raster::RasterIdentity>)>,
+}
+
+impl WashWork {
+    pub(crate) fn new(encoder: CommandEncoder, begun: web_time::Instant, timed: Option<u64>, mut drawn: layer_render::DrawnInk, packet: FramePacket<'_>) -> Self {
+        drawn.record(packet);
+        Self { encoder, begun, timed, drawn, endings: Vec::new() }
+    }
+}
+
 impl WgpuRasterizer {
+    pub(crate) fn finish_wash_at(&mut self, target: SourceTarget, revision: Option<layer_core::raster::RasterIdentity>) {
+        if let Some(work) = &mut self.wash_work { work.endings.push((target, revision)); }
+        else if let Some(revision) = revision { self.wet.end_at(target, revision); }
+        else { self.wet.forget(target); }
+    }
+
+    fn retired_wash(&mut self) -> GpuRasterError {
+        self.device.loss().report("GPU device service retired".into());
+        self.abandon_wet();
+        self.settle_device_loss();
+        self.device.loss().error().unwrap().clone()
+    }
+
+    pub(crate) fn wash_slot_open(&self) -> bool {
+        if !self.wash_flights.full() { return true; }
+        if let Some(wake) = &self.preparation_wake { self.device.on_next_completion(wake); }
+        !self.wash_flights.full()
+    }
+
+    pub(crate) fn wash_drain_ready(&self) -> bool {
+        self.background_ready.load(std::sync::atomic::Ordering::Acquire) && self.wash_work.as_ref().is_some_and(|work|
+            work.encoder.ordinary_wash().map_or_else(|| !self.wash_flights.busy(), |load| self.wash_flights.admits(load)))
+    }
+
+    pub(crate) fn advance_wash_work(&mut self) -> Result<(), GpuRasterError> {
+        if !self.wash_drain_ready() { return Ok(()); }
+        let Some(mut work) = self.wash_work.take() else { return Ok(()) };
+        if work.encoder.needs_wash_drain() && let Some(prefix) = work.encoder.take_prefix(&self.device) {
+            self.hold_background(false, &prefix);
+            self.last_submission = Some(prefix.submit(&self.queue)
+                .ok_or_else(|| self.retired_wash())?);
+            self.wash_work = Some(work);
+        } else {
+            let load = if let Some(load) = work.encoder.ordinary_wash() { load } else {
+                self.hold_background(false, &work.encoder);
+                [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS, CommandEncoder::WASH_PAGES]
+            };
+            self.wash_flights.issued(work.encoder.submission(), load);
+            self.last_submission = Some(self.submit_observed(work.encoder, work.begun, work.timed).map_err(|_| self.retired_wash())?);
+            self.drawn = work.drawn;
+            self.accept_wet();
+            self.abandon_wet();
+            for (target, revision) in work.endings { self.finish_wash_at(target, revision); }
+            self.telemetry.submitted(&self.queue);
+            self.metrics.submissions = self.metrics.submissions.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn restart_at(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<Op> {
         if let Some((_, root)) = packet.restore_rasters.iter().find(|(restored, _)| *restored == target) {
             let revision = root.identity();

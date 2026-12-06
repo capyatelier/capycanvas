@@ -2117,6 +2117,23 @@ impl Wet {
         Ok(())
     }
 
+    pub(crate) fn pending_status(&self) -> WetStatus {
+        let staged = self.staged.as_ref().map(|s| &s.targets);
+        let committed = self.state.targets.iter().filter(|(target, _)| !staged.is_some_and(|s| s.contains_key(*target)))
+            .map(|(&target, wet)| (target, wet));
+        let prior = staged.into_iter().flatten().filter_map(|(&target, prior)| match prior {
+            Prior::Absent => None,
+            Prior::Whole(wet) => Some((target, wet.as_ref())),
+            Prior::Stepped(_) => self.state.targets.get(&target).map(|wet| (target, wet)),
+        });
+        WetStatus {
+            wet: committed.chain(prior).map(|(target, wet)| layer_render::WetLayerStatus {
+                target, stroke: wet.state.stroke, current_capture: None,
+            }).collect(),
+            restores: Some(Vec::new()), ..Default::default()
+        }
+    }
+
     pub(crate) fn status(&mut self) -> WetStatus {
         let now = web_time::Instant::now();
         let quiet: Vec<_> = self.still()

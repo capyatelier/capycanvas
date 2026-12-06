@@ -42,7 +42,7 @@ impl WgpuRasterizer {
         self.color_sampler.rx.is_some() || self.color_sampler.waiting.is_some()
     }
     pub(super) fn color_sample_ready(&self) -> bool {
-        self.color_sampler.waiting.is_some() || self.color_sampler.rx.as_ref().is_some_and(crate::frame_demand::Delivery::arrived)
+        self.wash_work.is_none() && self.color_sampler.waiting.is_some() || self.color_sampler.rx.as_ref().is_some_and(crate::frame_demand::Delivery::arrived)
     }
 
     pub(super) fn start_color_sample(
@@ -74,6 +74,10 @@ impl WgpuRasterizer {
 
     fn encode_color_sample(&mut self, request: ColorSampleRequest, frame: Option<Arc<artwork::Frame>>)
         -> Result<bool, GpuRasterError> {
+        if self.wash_work.is_some() {
+            self.color_sampler.waiting = Some((request, frame));
+            return Ok(true);
+        }
         let request_id = request.request_id;
         let [x, y] = request.position;
         let extent = frame.as_ref().map_or(self.document_extent, |frame| frame.scene.view().composition().size);

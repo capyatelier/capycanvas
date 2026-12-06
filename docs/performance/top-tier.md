@@ -2406,8 +2406,8 @@ are kept separate from the 10 s comparison table below.
 | Dual Texture (9) | Complex | 1024 px | 80.0 updates/s (79.5–80.6); gap p99 21.3 ms | **Not met** |
 | Spray (8) | Complex | 1024 px | 33.8 updates/s (32.7–34.3); gap p99 113.2 ms | **Not met** |
 | Opaque Gouache (19) | Very complex | 512 px | 10.4 updates/s (10.3–10.7); input 10.4/s; completion-gap p99 115.4 ms | **Not met** |
-| Watercolor Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 31.38 → 155.82 updates/s (152.49–159.57); input 31.38 → 153.72/s; completion-gap p99 45.0 → 13.0 ms; post-lift observed buffer cadence 32.0 → 107.0/s, p99 66.7 → 16.7 ms; 2026-11-29, `1e7bea479` → `a99f01d16`: post-lift observed buffer cadence 105.82 → 108.99/s; 2026-11-29, `0894ce10f` → `ca4f0b320`: 157.38 → 156.58 updates/s (156.98–159.89 → 155.76–157.94), input 153.19 → 152.75/s, completion-gap p99 12.98 → 13.11 ms; post-lift observed buffer cadence 108.21 → 111.17/s, p99 16.67 → 16.67 ms | Contact **met**; post-lift **not met** (114/s); shared miss with main; no regression in these measurements; [layer color modes](#layer-color-modes); `artifacts/watercolor-impl/tier-candidate-timing.part.md`; `artifacts/watercolor-impl/gpu-small-results.md`; `artifacts/watercolor-impl/shared-qual.md` |
-| Wet Watercolor (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 29.38 → 154.20 updates/s (148.36–157.46); input 29.38 → 148.81/s; completion-gap p99 51.0 → 14.8 ms; post-lift observed buffer cadence 32.0 → 104.9/s, p99 66.7 → 25.0 ms; 2026-11-29, `0894ce10f` → `ca4f0b320`: 155.23 → 153.77 updates/s (153.04–156.42 → 153.74–154.57), input 150.23 → 149.88/s, completion-gap p99 12.87 → 13.34 ms; post-lift observed buffer cadence 105.05 → 108.93/s, p99 25.00 → 25.00 ms | Contact **met**; post-lift **not met** (114/s); shared miss with main; no regression in these measurements; `artifacts/watercolor-impl/tier-candidate-timing.part.md`; `artifacts/watercolor-impl/shared-qual.md` |
+| Round Wash (20) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 31.38 → 155.82 updates/s (152.49–159.57); input 31.38 → 153.72/s; completion-gap p99 45.0 → 13.0 ms; post-lift observed buffer cadence 32.0 → 107.0/s, p99 66.7 → 16.7 ms; 2026-11-29, `1e7bea479` → `a99f01d16`: post-lift observed buffer cadence 105.82 → 108.99/s; 2026-11-29, `0894ce10f` → `ca4f0b320`: 157.38 → 156.58 updates/s (156.98–159.89 → 155.76–157.94), input 153.19 → 152.75/s, completion-gap p99 12.98 → 13.11 ms; post-lift observed buffer cadence 108.21 → 111.17/s, p99 16.67 → 16.67 ms; 2026-12-05, Watercolor replacement `2be118b13` → bounded submissions: 16.37 → 15.58 completed updates/s, worst contact gap p99 162.6 → 151.6 ms | Replacement: **not met**; the 2026-11-29 rows measured the previous Watercolor engine |
+| Wet-in-Wet Round (21) | Very complex | 512 px | 2026-11-29, `8d35eb815` → `7aab8c416`, 61 MP Fit: 29.38 → 154.20 updates/s (148.36–157.46); input 29.38 → 148.81/s; completion-gap p99 51.0 → 14.8 ms; post-lift observed buffer cadence 32.0 → 104.9/s, p99 66.7 → 25.0 ms; 2026-11-29, `0894ce10f` → `ca4f0b320`: 155.23 → 153.77 updates/s (153.04–156.42 → 153.74–154.57), input 150.23 → 149.88/s, completion-gap p99 12.87 → 13.34 ms; post-lift observed buffer cadence 105.05 → 108.93/s, p99 25.00 → 25.00 ms; 2026-12-05, Watercolor replacement `2be118b13` → bounded submissions: 22.99 → 21.98 completed updates/s, worst contact gap p99 77.0 → 114.3 ms | Replacement: **not met**; the 2026-11-29 rows measured the previous Watercolor engine |
 | Loaded Oil (22) | Very complex | 512 px | 7.7 updates/s (7.6–8.0); input 7.7/s; completion-gap p99 157.3 ms | **Not met** |
 | Palette Knife (23) | Very complex | 512 px | 11.1 updates/s (11.0–11.2); input 11.1/s; completion-gap p99 110.1 ms | **Not met** |
 | Wet Round (11) | Very complex | 512 px | 33.1 updates/s (32.8–33.6); input 33.1/s; completion-gap p99 54.1 ms | **Not met** |
@@ -2429,9 +2429,13 @@ are kept separate from the 10 s comparison table below.
 | Liquify Edge (63) | Very complex | 512 px | 155.55 fresh updates/s (146.84–159.02); fresh completion-gap p99 ≤28.42 ms | **Gap not met** |
 | Liquify Reconstruct (64) | Very complex | 512 px | 172.73 fresh updates/s (171.20–179.56); fresh completion-gap p99 ≤16.54 ms | **Completion limits met** |
 
-At 61 MP, both brushes met the contact target. After lift, Watercolor Wash
-presented 107 buffers/s and Wet Watercolor presented 105, below the 114/s
-target. The cause on the Pro 14 was not measured.
+At 61 MP the previous Watercolor engine met the contact target for both
+brushes. After lift it presented 107 and 105 buffers/s, below the 114/s target.
+The replacement in `2be118b13` misses the contact target. The 2026-12-05
+entries compare it with bounded GPU submissions on the 61 MP photo at Fit,
+each the median of three ten-second gestures. On `2be118b13` a longer 512 px
+Wash backlog and a backlogged 2,048 px Wash on 24 MP both lost the GPU; both
+drawings completed with bounded submissions.
 
 ### Blenders on populated photographic paint
 

@@ -4,6 +4,29 @@ use std::borrow::Cow;
 
 pub(super) const MATERIAL_PAGE_JOBS_PER_FRAME: u32 = 512;
 
+#[derive(Default)]
+pub(super) struct WashInterval {
+    visits: u64,
+    time: f32,
+    travel: f32,
+    count: usize,
+}
+
+impl WashInterval {
+    pub fn accept(&mut self, diameter: f32, dabs: &[Dab]) -> bool {
+        for dab in dabs {
+            let diameter = diameter.max(2. * dab.radii[0].max(dab.radii[1]));
+            let groups = |motion: f32| (((diameter + motion.abs()) / 32.).ceil() as u32).saturating_add(1);
+            self.visits = self.visits.saturating_add(u64::from(groups(dab.motion[0])) * u64::from(groups(dab.motion[1])));
+            self.time += dab.previous_contact[0].max(0.);
+            self.travel += dab.motion[0].hypot(dab.motion[1]);
+        }
+        self.count += dabs.len();
+        self.count >= layer_render::MAX_WATERCOLOR_INTERVAL_DABS
+            || self.visits >= 16_384 && (self.time >= 1. / 60. || self.travel >= 256.)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct FrameSteps {
     batch: usize,

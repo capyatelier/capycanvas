@@ -450,6 +450,7 @@ impl WetStatus {
     }
 }
 
+pub const MAX_WATERCOLOR_INTERVAL_DABS: usize = 1024;
 pub const WATERCOLOR_TRANSPORT_MARGIN: f32 = 32.;
 
 pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl Iterator<Item = [u32; 2]> + '_ {

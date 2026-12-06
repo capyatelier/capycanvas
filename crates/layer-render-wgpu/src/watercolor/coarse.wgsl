@@ -722,7 +722,7 @@ fn contact_drag(f: CoarseForce, at: vec2<f32>) -> f32 {
 
 @compute @workgroup_size(8, 8)
 fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cs = coarse_slots[id.z];
+    let cs = coarse_slots[cparams.chunk_base + id.z];
     let local = vec2<i32>(id.xy);
     let c = cs.tile * COARSE_TILE + local;
     let out_at = coarse_origin(cs.slot) + local;
@@ -760,7 +760,7 @@ fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
 
 @compute @workgroup_size(8, 8)
 fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
-    let cs = coarse_slots[id.z];
+    let cs = coarse_slots[cparams.chunk_base + id.z];
     let local = vec2<i32>(id.xy);
     let c = cs.tile * COARSE_TILE + local;
     let out_at = coarse_origin(cs.slot) + local;

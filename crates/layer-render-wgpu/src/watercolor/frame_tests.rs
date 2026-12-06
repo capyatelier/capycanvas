@@ -1644,7 +1644,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let many_lo = vec![[0, 0]; super::DISPATCH_SLOTS];
     let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
     let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi) - super::WetLayer::atlas_bytes(single, &many_lo);
-    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + (carry_bytes(256) - carry_bytes(128)) + dispatch_lists);
+    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + (carry_bytes(256) - carry_bytes(128))
+        + (2 + super::DISPATCH_SLOTS / super::MIN_INJECT_SLOTS) as u64 * super::DISPATCH_BYTES as u64);
 }
 
 #[test]
@@ -4238,4 +4239,91 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
             }
         }
     }
+}
+
+fn backlogged_512_pixel_wash() -> (WgpuRasterizer, Document, RasterRevision) {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [1792, 768];
+    let mut layer = paint_document(extent, "backlogged wash");
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 512.;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let contacts: Vec<_> = (0..900).map(|i| {
+        let mut dab = blue([48. + 1.85 * i as f32, 384.], 256.);
+        dab.motion = [if i == 0 { 0. } else { 1.85 }, 0.];
+        dab
+    }).collect();
+    let batch = DabBatch {
+        dab_count: contacts.len() as u32,
+        damage: contacts.iter().fold(layer_core::Rect::EMPTY, |rect, dab| rect.union(dab.bounds())),
+        stroke_end: true,
+        ..stroke_of(&layer, style, 1, &contacts[0])
+    };
+    let root = RasterRevision::pending();
+    paint_mut(&mut layer).raster = root.clone();
+    let frame = FramePacket { dabs: &contacts, dab_batches: &[batch], ..packet(layer.scene(), extent) };
+    submit_ready(&mut r, frame).unwrap();
+    assert!(r.wash_work.is_some() && !r.can_capture_raster() && root.try_data().is_none());
+    (r, layer, root)
+}
+
+#[test]
+fn a_backlogged_512_pixel_wash_paces_issued_work_and_publishes_its_last_page() {
+    use crate::submission::{wash_observer, CommandEncoder};
+    wash_observer::start();
+    let (mut r, layer, root) = backlogged_512_pixel_wash();
+    let target = target(&layer);
+    let view = packet(layer.scene(), layer.composition().size).view;
+    assert!(r.wet_status().wet.is_empty());
+    r.end_wash(target, root.identity());
+    assert_ne!(r.wet.target(target).unwrap().ending, Some(root.identity()));
+    let deadline = Instant::now() + DEADLINE;
+    while r.has_pending_submission() {
+        assert!(Instant::now() < deadline, "wash did not publish");
+        crate::test_support::complete(&r);
+        r.poll_pending(view).unwrap();
+    }
+    crate::test_support::complete(&r);
+    let work = wash_observer::finish();
+    assert!(work.len() > 1 && work.iter().map(|chunk| chunk[1]).sum::<u64>() > u64::from(CommandEncoder::WASH_VISITS), "{work:?}");
+    for [groups, visits, pages] in work {
+        assert!(groups <= u64::from(CommandEncoder::WASH_GROUPS) && visits <= u64::from(CommandEncoder::WASH_VISITS)
+            && pages <= u64::from(CommandEncoder::WASH_PAGES), "{groups} groups, {visits} visits, {pages} pages");
+    }
+    assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 900, closed: true }));
+    assert!(root.try_data().unwrap().unwrap().tiles.keys().any(|key| key.coordinate == [6, 1]));
+    assert!(live_pixels(&r, target, [6, 1]).iter().any(|pixel| pixel[3] > 0.02));
+}
+
+#[test]
+fn a_retired_queue_between_wash_submissions_stops_the_pending_capture() {
+    let (mut r, layer, root) = backlogged_512_pixel_wash();
+    crate::test_support::complete(&r);
+    r.device.poll_binding().retire_lost(|| {});
+    let view = packet(layer.scene(), layer.composition().size).view;
+    assert!(r.poll_pending(view).is_err());
+    assert!(r.wash_work.is_none() && r.settling.is_none() && r.device_lost);
+    assert!(matches!(root.failures().as_slice(), [layer_core::raster::RasterFailure::Stopped(_)]));
+    assert!(r.wet.watermark(target(&layer)).is_none());
+}
+
+#[test]
+fn ordinary_wash_frames_share_the_budget_until_their_queue_receipts_complete() {
+    use crate::submission::CommandEncoder;
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut flights = super::WashFlights::default();
+    let half = [CommandEncoder::WASH_GROUPS / 2, CommandEncoder::WASH_VISITS / 2, CommandEncoder::WASH_PAGES / 2];
+    let mut first = CommandEncoder::new(&r.device, &Default::default());
+    let mut second = CommandEncoder::new(&r.device, &Default::default());
+    assert!(flights.admits(half));
+    flights.issued(first.submission(), half);
+    assert!(!flights.full() && flights.admits(half));
+    flights.issued(second.submission(), half);
+    assert!(flights.full());
+    for extra in [[1, 0, 0], [0, 1, 0], [0, 0, 1]] { assert!(!flights.admits(extra)); }
+    let done = first.submit(&r.queue).unwrap();
+    r.device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: Some(DEADLINE) }).unwrap();
+    assert!(flights.busy() && !flights.full() && flights.admits(half));
+    drop(second);
+    assert!(!flights.busy() && flights.admits(half.map(|v| 2 * v)));
 }

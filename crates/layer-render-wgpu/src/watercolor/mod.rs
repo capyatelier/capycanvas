@@ -13,7 +13,7 @@ mod frame_tests;
 mod tests;
 
 pub(crate) use coarse::CoarseForce;
-pub(crate) use frame::Legacy;
+pub(crate) use frame::{Legacy, WashFlights, WashWork};
 pub(crate) use timeline::{Tick, Timeline};
 pub(crate) use wet::{simulated, simulates, Lease, Op, Plan, Timing, Wet};
 
@@ -23,6 +23,8 @@ pub(crate) const TILE_PIXELS: u32 = SLOT_CELLS * CELL_PIXELS;
 const ATLAS_SLOTS: u32 = 32;
 const PITCH: u32 = SLOT_CELLS + 2;
 const DISPATCH_SLOTS: usize = 4096;
+const INJECT_GROUPS_PER_TILE: usize = (SLOT_CELLS / 8 * (SLOT_CELLS / 8)) as usize;
+const MIN_INJECT_SLOTS: usize = CommandEncoder::WASH_VISITS as usize / (INJECT_GROUPS_PER_TILE * layer_render::MAX_WATERCOLOR_INTERVAL_DABS);
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
 const BRUSH_SLOTS: u32 = 8;
 pub(crate) const BRUSH_RECORD_STRIDE: u64 = 320;
@@ -542,15 +544,15 @@ impl Dryness {
 struct DispatchList { buffers: Vec<wgpu::Buffer>, counts: Vec<u32> }
 
 impl DispatchList {
-    fn chunks_for(capacity: usize) -> usize { capacity.div_ceil(DISPATCH_SLOTS).max(1) }
-    fn bytes_for(capacity: usize) -> u64 { Self::chunks_for(capacity) as u64 * DISPATCH_BYTES as u64 }
-    fn new(device: &PipelineDevice, label: &str, capacity: usize) -> Self {
+    fn chunks_for(capacity: usize, width: usize) -> usize { capacity.div_ceil(width).max(1) }
+    fn bytes_for(capacity: usize, width: usize) -> u64 { Self::chunks_for(capacity, width) as u64 * DISPATCH_BYTES as u64 }
+    fn new(device: &PipelineDevice, label: &str, capacity: usize, width: usize) -> Self {
         let mut list = Self { buffers: Vec::new(), counts: Vec::new() };
-        list.reserve(device, label, capacity);
+        list.reserve(device, label, capacity, width);
         list
     }
-    fn reserve(&mut self, device: &PipelineDevice, label: &str, capacity: usize) {
-        let need = Self::chunks_for(capacity);
+    fn reserve(&mut self, device: &PipelineDevice, label: &str, capacity: usize, width: usize) {
+        let need = Self::chunks_for(capacity, width);
         while self.buffers.len() < need {
             self.buffers.push(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label), size: DISPATCH_BYTES as u64,
@@ -560,9 +562,12 @@ impl DispatchList {
     }
     fn bytes(&self) -> u64 { self.buffers.iter().map(wgpu::Buffer::size).sum() }
     fn write(&mut self, commands: &mut wgpu::CommandEncoder, uploads: &mut Uploads, slots: &[u32]) -> Result<(), GpuRasterError> {
+        self.write_chunks(commands, uploads, slots, DISPATCH_SLOTS)
+    }
+    fn write_chunks(&mut self, commands: &mut wgpu::CommandEncoder, uploads: &mut Uploads, slots: &[u32], width: usize) -> Result<(), GpuRasterError> {
         self.counts.clear();
-        assert!(slots.len() <= self.buffers.len() * DISPATCH_SLOTS);
-        for (chunk, buffer) in slots.chunks(DISPATCH_SLOTS).zip(&self.buffers) {
+        assert!(slots.len() <= self.buffers.len() * width);
+        for (chunk, buffer) in slots.chunks(width).zip(&self.buffers) {
             uploads.write_mapped(commands, buffer, 0, 4 * chunk.len() as u64, |mapped| crate::vector::fill_words(mapped, 0, chunk.iter().copied()))?;
             self.counts.push(chunk.len() as u32);
         }
@@ -578,10 +583,10 @@ struct Growing { list: DispatchList, receipt: Option<Submission>, slots: Vec<u32
 
 impl Growing {
     fn new(device: &PipelineDevice, capacity: u32) -> Self {
-        Self { list: DispatchList::new(device, "Watercolor growth", capacity as usize), receipt: None, slots: vec![0; capacity as usize], count: 0 }
+        Self { list: DispatchList::new(device, "Watercolor growth", capacity as usize, DISPATCH_SLOTS), receipt: None, slots: vec![0; capacity as usize], count: 0 }
     }
     fn resize(&mut self, device: &PipelineDevice, capacity: u32) {
-        self.list.reserve(device, "Watercolor growth", capacity as usize);
+        self.list.reserve(device, "Watercolor growth", capacity as usize, DISPATCH_SLOTS);
         self.slots.resize(capacity as usize, 0);
     }
     #[cfg(test)]
@@ -713,10 +718,10 @@ impl WetLayer {
             fresh: Default::default(),
             hold_dirty: false,
             brush_dirty_mask: 0,
-            resident: DispatchList::new(device, "Watercolor resident", capacity as usize),
+            resident: DispatchList::new(device, "Watercolor resident", capacity as usize, DISPATCH_SLOTS),
             around: Vec::new(),
             growing: Growing::new(device, capacity),
-            inject_list: DispatchList::new(device, "Watercolor inject", capacity as usize),
+            inject_list: DispatchList::new(device, "Watercolor inject", capacity as usize, MIN_INJECT_SLOTS),
             inject_receipt: None,
             dryness,
             step_params: crate::initialized_buffer(device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
@@ -800,7 +805,10 @@ impl WetLayer {
         let (_, w, h) = carry_f16_layout(rows * ATLAS_SLOTS);
         u64::from(w) * u64::from(h) * 8 * 3
     }
-    fn dispatch_bytes(rows: u32) -> u64 { DispatchList::bytes_for((rows * ATLAS_SLOTS) as usize) * 3 }
+    fn dispatch_bytes(rows: u32) -> u64 {
+        let capacity = (rows * ATLAS_SLOTS) as usize;
+        DispatchList::bytes_for(capacity, DISPATCH_SLOTS) * 2 + DispatchList::bytes_for(capacity, MIN_INJECT_SLOTS)
+    }
     pub(crate) fn atlas_bytes(extent: [u32; 2], tiles: &[[u32; 2]]) -> u64 {
         let rows = tiles.len().div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32;
         u64::from(rows) * Self::ROW_BYTES + Self::carry_f16_bytes(rows) + Self::dispatch_bytes(rows) + FINE_FIXED_BYTES
@@ -978,9 +986,9 @@ impl WetLayer {
         self.slot_present.resize(capacity as usize, 0);
         self.prep_slots.fill(MISSING);
         self.dryness.resize(capacity as usize);
-        self.resident.reserve(&self.device, "Watercolor resident", capacity as usize);
+        self.resident.reserve(&self.device, "Watercolor resident", capacity as usize, DISPATCH_SLOTS);
         self.growing.resize(&self.device, capacity);
-        self.inject_list.reserve(&self.device, "Watercolor inject", capacity as usize);
+        self.inject_list.reserve(&self.device, "Watercolor inject", capacity as usize, MIN_INJECT_SLOTS);
         self.groups.clear();
         self.coarse.grow_fine_buffers(&self.device, encoder, capacity);
         self.coarse.mark_dirty();
@@ -1107,7 +1115,12 @@ impl WetLayer {
         self.bind(&self.pipelines.layouts[entry as usize], name, bindings, resources)
     }
     fn run_offset(&self, encoder: &mut CommandEncoder, entry: Entry, groups: &[&wgpu::BindGroup], offsets: &[u32], workgroups: [u32; 3]) {
-        let pass = encoder.compute_pass();
+        let contacts = matches!(entry, Entry::DabBins | Entry::DabFields | Entry::DabRelMax | Entry::DabBellyDemand
+            | Entry::MidpointBellyDemand | Entry::Inject | Entry::MidpointInject | Entry::DabTip);
+        let visits = if contacts { encoder.wash_dabs } else if entry == Entry::ShearScales {
+            self.tiles.len().div_ceil(64) as u32
+        } else { 1 };
+        let pass = encoder.watercolor_pass(workgroups, entry == Entry::BakeSample, visits);
         pass.set_pipeline(self.pipelines.pipelines[entry as usize].compile());
         for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, if index == 0 { offsets } else { &[] }); }
         pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
@@ -1172,8 +1185,9 @@ impl WetLayer {
         let receipt = encoder.submission();
         let first = !self.inject_receipt.as_ref().is_some_and(|held| held.same(&receipt));
         self.inject_receipt = Some(receipt);
+        let width = (CommandEncoder::WASH_VISITS as usize / (INJECT_GROUPS_PER_TILE * encoder.wash_dabs.max(1) as usize)).min(DISPATCH_SLOTS);
         let commands = if first { encoder.prologue() } else { &mut **encoder };
-        self.inject_list.write(commands, uploads, slots)
+        self.inject_list.write_chunks(commands, uploads, slots, width)
     }
 
     pub(crate) fn open_brush(
@@ -1211,6 +1225,14 @@ impl WetLayer {
         run_ridge: bool,
         run_shear: bool,
     ) -> Result<(), GpuRasterError> {
+        if dabs.len() > layer_render::MAX_WATERCOLOR_INTERVAL_DABS {
+            for (index, interval) in dabs.chunks(layer_render::MAX_WATERCOLOR_INTERVAL_DABS).enumerate() {
+                if index != 0 { self.refresh_brush_opening(encoder, 1 << slot)?; }
+                self.inject_stroke(encoder, uploads, slot, interval, run_ridge, run_shear)?;
+            }
+            return Ok(());
+        }
+        encoder.wash_dabs = dabs.len() as u32;
         self.prepare(encoder, uploads)?;
         let margin_cells = if run_shear { 18.0 } else if run_ridge { 2.0 } else { 0.0 };
         let touched = self.touched(dabs, margin_cells);

@@ -854,7 +854,7 @@ impl CoarseState {
         let spare = &fields[spare_p];
         let samp = wgpu::BindingResource::Sampler(linear_sampler);
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
-            let pass = encoder.compute_pass();
+            let pass = encoder.watercolor_pass(wg, false, 1);
             pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
@@ -998,7 +998,8 @@ impl CoarseState {
         let up_alt = 1 - up;
         let samp = wgpu::BindingResource::Sampler(linear_sampler);
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
-            let pass = encoder.compute_pass();
+            let visits = if entry == CoarseEntry::CarryScales { tile_count.div_ceil(64) } else { 1 };
+            let pass = encoder.watercolor_pass(wg, false, visits);
             pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
@@ -1329,10 +1330,26 @@ impl CoarseState {
         let samp = wgpu::BindingResource::Sampler(linear_sampler);
 
         let run = |encoder: &mut CommandEncoder, entry: CoarseEntry, group: &wgpu::BindGroup, wg: [u32; 3]| {
-            let pass = encoder.compute_pass();
+            let visits = if entry == CoarseEntry::CarryScales { tile_count.div_ceil(64) } else { 1 };
+            let pass = encoder.watercolor_pass(wg, false, visits);
             pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(wg[0], wg[1], wg[2]);
+        };
+
+        let run_forces = |encoder: &mut CommandEncoder, uploads: &mut Uploads, params: &wgpu::Buffer,
+                          entry: CoarseEntry, group: &wgpu::BindGroup, count: u32| -> Result<(), GpuRasterError> {
+            let width = (CommandEncoder::WASH_VISITS / count.max(1)).min(CommandEncoder::WASH_GROUPS) / 4;
+            for base in (0..coarse_count).step_by(width as usize) {
+                if base != 0 { uploads.write_at(encoder, params, 12 * 4, &base.to_le_bytes())?; }
+                let z = (coarse_count - base).min(width);
+                let pass = encoder.watercolor_pass([2, 2, z], false, count);
+                pass.set_pipeline(pipelines.pipelines[entry as usize].compile());
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(2, 2, z);
+            }
+            if coarse_count > width { uploads.write_at(encoder, params, 12 * 4, &0u32.to_le_bytes())?; }
+            Ok(())
         };
 
         let zero_g = self.cached(CoarseEntry::ZeroStats, 0, 0, 0, |s| {
@@ -1381,7 +1398,7 @@ impl CoarseState {
                 ],
             )
         });
-        run(encoder, CoarseEntry::BlurForce, &blur_g, [2, 2, coarse_count]);
+        run_forces(encoder, uploads, &self.cparams, CoarseEntry::BlurForce, &blur_g, first_count)?;
 
         let mut u_cur = start_alt;
         if forces.len() > MAX_FORCES {
@@ -1414,7 +1431,7 @@ impl CoarseState {
                         ],
                     )
                 });
-                run(encoder, CoarseEntry::ApplyForces, &apply_g, [2, 2, coarse_count]);
+                run_forces(encoder, uploads, &self.cparams, CoarseEntry::ApplyForces, &apply_g, count)?;
                 u_cur = u_next;
             }
         }

@@ -1115,6 +1115,8 @@ pub struct WgpuRasterizer {
     document_damage: Vec<PixelRect>,
     background_ready: Arc<std::sync::atomic::AtomicBool>,
     background_refinement: bool,
+    wash_work: Option<watercolor::WashWork>,
+    wash_flights: watercolor::WashFlights,
     moving_pixels: Option<(SourceTarget, layer_core::Selection)>,
     moving_layer: Option<OccurrenceHandle>,
     #[cfg(test)]
@@ -1561,6 +1563,8 @@ impl WgpuRasterizer {
             document_damage: Vec::new(),
             background_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             background_refinement: false,
+            wash_work: None,
+            wash_flights: Default::default(),
             moving_pixels: None,
             moving_layer: None,
             #[cfg(test)]
@@ -3552,6 +3556,7 @@ impl WgpuRasterizer {
     fn settle_device_loss(&mut self) {
         let Some(loss) = self.device.loss().error().filter(|_| !self.device_lost).cloned() else { return; };
         self.device_lost = true;
+        if self.wash_work.take().is_some() { self.abandon_wet(); }
         if let Some(sources) = &mut self.liquify_sources { sources.release(); }
         self.end_lane_with(loss.clone());
         if let Some(regions) = &mut self.regions { regions.end_waiting_with(&loss); }
@@ -3567,7 +3572,7 @@ impl WgpuRasterizer {
             && self.settling.as_ref().and_then(|pending| pending.capture.as_ref()).is_none_or(|job| self.native_window_ready(job))
     }
     fn frame_results_pending(&self) -> bool {
-        self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
+        self.wash_work.is_some() || self.settling.is_some() || !self.background_ready.load(std::sync::atomic::Ordering::Acquire)
             || self.color_sample_pending() || self.selection_paint_pending() || self.region_pending()
             || self.filter_previews_pending() || self.effect_validation_pending() || self.brush_stamp_pending() || self.fill_preview_in_flight()
             || self.scene.as_deref().is_some_and(scene::Scene::objects_in_flight)
@@ -3827,9 +3832,12 @@ impl WgpuRasterizer {
     }
 }
 impl CanvasRenderer for WgpuRasterizer {
-    fn discard_wash(&mut self, target: SourceTarget) { self.wet.forget(target); }
-    fn wet_status(&mut self) -> layer_render::WetStatus { self.wet.status() }
-    fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.wet.end_at(target, pending); }
+    fn discard_wash(&mut self, target: SourceTarget) { self.finish_wash_at(target, None); }
+    fn wet_status(&mut self) -> layer_render::WetStatus {
+        if self.wash_work.is_some() { self.wet.pending_status() }
+        else { self.wet.status() }
+    }
+    fn end_wash(&mut self, target: SourceTarget, pending: layer_core::raster::RasterIdentity) { self.finish_wash_at(target, Some(pending)); }
     fn set_display_rate(&mut self, hertz: u32) { self.wet.set_display_rate(hertz); }
     fn is_preparation_pending(error: &Self::Error) -> bool { error.is_preparation_pending() }
     fn is_memory_refusal(error: &Self::Error) -> bool { matches!(error, GpuRasterError::StrokeMemory | GpuRasterError::WholeDrawingFilter { .. }) }
@@ -3838,7 +3846,13 @@ impl CanvasRenderer for WgpuRasterizer {
         self.adopt_raster_preparation_wake(previous);
         let current_device:&wgpu::Device=&self.device;
         let previous_device:&wgpu::Device=&previous.device;
-        if current_device!=previous_device {return;}
+        if current_device!=previous_device || previous.device_lost {return;}
+        self.wash_flights.adopt(&mut previous.wash_flights);
+        if !previous.background_refinement && !previous.background_ready.load(std::sync::atomic::Ordering::Acquire) {
+            self.background_ready = previous.background_ready.clone();
+            self.background_refinement = false;
+        }
+        if previous.wash_work.is_some() {return;}
         self.scale_display=previous.scale_display.take();
         self.artwork_frame=previous.artwork_frame.clone();
         self.document_extent=previous.document_extent;
@@ -3908,6 +3922,7 @@ impl CanvasRenderer for WgpuRasterizer {
         self.startup.as_ref().is_none_or(|startup| startup.brush_ready) && !self.startup_needs_update(document, brush, transform)
     }
     fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<GpuRasterError> {
+        if self.wash_work.is_some() { return layer_render::SubmissionTurn::Held; }
         let turn = web_time::Instant::now();
         self.ready_since = None;
         self.receive_wet();
@@ -3942,7 +3957,7 @@ impl CanvasRenderer for WgpuRasterizer {
         result
     }
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> { self.refusals.pop_front() }
-    fn has_pending_submission(&self) -> bool { self.settling.is_some() }
+    fn has_pending_submission(&self) -> bool { self.settling.is_some() || self.wash_work.is_some() }
     fn set_stamp_display(&mut self, display: layer_render::StampDisplay) {
         let damaged = self.stamp.set_display(display);
         if damaged.is_empty() {
@@ -3974,6 +3989,9 @@ impl CanvasRenderer for WgpuRasterizer {
     fn refused_filter_bakes(&self) -> u64 { self.filter_refusals }
     fn poll_pending(&mut self, view: layer_render::ViewState) -> Result<(), Self::Error> {
         self.settle_device_loss();
+        if self.wash_work.is_some() {
+            return self.advance_wash_work();
+        }
         self.reconcile_stamp_frame();
         self.observed_completions.store(self.device.completions(), std::sync::atomic::Ordering::Release);
         self.refresh_memory_limits();
@@ -3991,11 +4009,11 @@ impl CanvasRenderer for WgpuRasterizer {
         result.and_then(|()| if self.refusals.is_empty() { Ok(()) } else { Err(GpuRasterError::StrokeMemory) })
     }
     fn can_submit(&self) -> bool {
-        self.settling.is_none() && self.raster_ready()
+        self.wash_work.is_none() && self.settling.is_none() && self.raster_ready() && self.wash_slot_open()
             && (self.background_ready.load(std::sync::atomic::Ordering::Acquire) || self.background_refinement)
     }
     fn can_capture_raster(&self) -> bool {
-        self.settling.is_none() && self.raster_ready()
+        self.wash_work.is_none() && self.settling.is_none() && self.raster_ready()
     }
     fn prepare_moving_layer(&mut self, layer: Option<OccurrenceHandle>) {
         if self.moving_layer != layer {
@@ -4299,6 +4317,7 @@ impl CanvasRenderer for WgpuRasterizer {
     fn evaluation_context(&self) -> EvaluationContext { self.submitted_context.clone().unwrap_or_default() }
     fn seed_evaluation_context(&mut self, context: EvaluationContext) { self.submitted_context = Some(context); self.effect_clocks.clear(); }
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
+        if self.wash_work.is_some() { return Err(GpuRasterError::NotReady); }
         let begun = self.ready_since.take().unwrap_or_else(web_time::Instant::now);
         self.submit_frame(packet, None, false, begun)
     }
@@ -4564,10 +4583,10 @@ impl WgpuRasterizer {
         let navigator_revision = self.navigator.revision;
         let had_settling = self.settling.is_some();
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun);
-        self.abandon_wet();
+        if self.wash_work.is_none() { self.abandon_wet(); }
         self.wet_plan = Default::default();
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
-        if (result.is_err() || self.metrics.submissions == submitted) && !had_settling
+        if (result.is_err() || self.metrics.submissions == submitted) && !had_settling && self.wash_work.is_none()
             && let Some(pending) = self.settling.take() {
                 pending.disarm();
             }
@@ -5284,6 +5303,37 @@ impl WgpuRasterizer {
         self.finish_wet(painting, frame_start, &mut encoder)?;
         artwork_damage |= self.wet.writes() != washes;
 
+        let drain_wash = encoder.needs_wash_drain() || encoder.ordinary_wash().is_some_and(|work| !self.wash_flights.admits(work));
+        if !packet.commit_rasters || drain_wash {
+            for (batch,tiles) in original_batches.iter().zip(&batch_tiles).filter(|(b,_)|b.kind!=DabBatchKind::Preview) {
+                self.transform_damage.extend(tiles.iter().map(|tile|(batch.target,page_rect(tile.coordinate))));
+                let finished:Vec<_>=self.stroke_finish_pages(batch).collect();
+                self.transform_damage.extend(finished.into_iter().map(|c|(batch.target,page_rect(c))));
+            }
+        }
+        if drain_wash {
+            let publication = encoder.submission();
+            if let Some(liquify) = &mut self.liquify { liquify.publish(packet.scene, packet.dab_batches, &publication); }
+            if !dirty.is_empty() { self.document_damage.push(dirty); }
+            if packet.commit_rasters {
+                self.preview_footprint = old_preview_footprint;
+                if self.settling.is_none() {
+                    self.settling = Some(artwork::PendingFrame::new(
+                        Arc::new(artwork::Frame::new(painting, context.clone())), requested_view, painting.operation(),
+                        self.restore_preflight.as_mut().and_then(|restore| restore.native.take()),
+                    ));
+                }
+            }
+            self.uploads.finish(&encoder);
+            self.telemetry.phase_end(0, encoder.diagnostics());
+            self.telemetry.end(encoder.diagnostics());
+            self.metrics.command_passes += encoder.pass_count();
+            self.wash_work = Some(watercolor::WashWork::new(encoder, begun, timed, self.drawn, painting));
+            self.submitted_context = Some(context);
+            return self.advance_wash_work();
+        }
+
+        if let Some(load) = encoder.ordinary_wash() { self.wash_flights.issued(encoder.submission(), load); }
         let stamp_merging = self.stamp.merge_pending();
         if self.settling.is_some()
             && !stamp_merging
@@ -5327,11 +5377,6 @@ impl WgpuRasterizer {
         };
         if let Some(started) = started { cpu_phases[2] = started.elapsed().as_secs_f64() * 1000.; }
         if !packet.commit_rasters {
-            for (batch,tiles) in original_batches.iter().zip(&batch_tiles).filter(|(b,_)|b.kind!=DabBatchKind::Preview) {
-                self.transform_damage.extend(tiles.iter().map(|tile|(batch.target,page_rect(tile.coordinate))));
-                let finished:Vec<_>=self.stroke_finish_pages(batch).collect();
-                self.transform_damage.extend(finished.into_iter().map(|c|(batch.target,page_rect(c))));
-            }
             if let Some(frame)=&native_commit {self.transform_damage.extend(frame.canonical_pages.iter().map(|&(id,c)|(id,page_rect(c))));}
             self.transform_damage.sort_unstable_by_key(|&(id,rect)|(id,rect.min_x(),rect.min_y(),rect.max_x(),rect.max_y()));
             self.transform_damage.dedup();
@@ -5671,7 +5716,7 @@ impl WgpuRasterizer {
         #[cfg(test)]
         if std::mem::take(&mut self.test.discard_frame) {drop(encoder);return Ok(());}
         self.background_frame = settled;
-        if refined { self.hold_background(true,&encoder); }
+        if refined { self.hold_background(true, &encoder); }
         let publication=encoder.submission();
         let submitting = web_time::Instant::now();
         self.frame_pace.submitted(&encoder, submitting);

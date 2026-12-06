@@ -2343,6 +2343,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn process_input(&mut self) -> Result<(), EngineError<B::Error>> {
         self.reach_wet_boundaries();
+        let mut wash = frame_steps::WashInterval::default();
         if self.pending_up.is_none() {
             for _ in 0..INPUT_BATCH {
                 if self.finish_over_budget_contact()? {break;}
@@ -2366,6 +2367,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let Some(event) = self.input.pop() else {
                     break;
                 };
+                let first = self.dabs.len();
                 self.process_captured_event(event)?;
                 self.wet_input_consumed();
                 // Publish one contact boundary before consuming the next contact.
@@ -2375,6 +2377,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
                     self.advance_finalized_prefix(0);
+                    if let Some(active) = &self.active_stroke
+                        && active.style.execution == BrushExecution::Watercolor
+                        && wash.accept(active.style.diameter, self.dabs.get(first..).unwrap_or_default()) {
+                        break;
+                    }
                     if frame_steps::material_page_jobs(&self.batches) >= frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME {
                         break;
                     }
@@ -9931,6 +9938,27 @@ mod tests {
             }
         }
         assert!(waiting > 0);
+    }
+
+    #[test]
+    fn a_backlogged_wash_keeps_every_dab_in_stroke_order() {
+        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::WatercolorWash);
+        queue_material_samples(&mut producer, 0..MATERIAL_STROKE_SAMPLES);
+        let mut largest = 0;
+        let mut intervals = 0;
+        for frame in 0..MATERIAL_STROKE_SAMPLES {
+            let before = engine.backend().persistent.len();
+            engine.render_frame_at((MATERIAL_STROKE_SAMPLES + frame) as u64 * 1_000_000).unwrap();
+            let emitted = engine.backend().persistent.len() - before;
+            if emitted > 0 {
+                assert!(engine.pending_frame.is_none(), "live ink must be eligible for display at every accepted prefix");
+                largest = largest.max(emitted);
+                intervals += 1;
+            }
+            if engine.completed_stroke.is_some() && engine.pending_frame.is_none() { break; }
+        }
+        assert!(intervals > 1 && largest <= layer_render::MAX_WATERCOLOR_INTERVAL_DABS, "{intervals} intervals, largest {largest}");
+        assert_replays_completed_stroke(&engine, DefaultBrushPreset::WatercolorWash);
     }
 
     #[test]
