@@ -205,8 +205,7 @@ impl Metrics {
         let compact = matches!(style, FormStyle::Compact | FormStyle::Panel);
         let (fg, dim) = match style {
             FormStyle::Panel => (c.text, c.secondary_text),
-            FormStyle::Compact => (c.text, c.text.with_alpha(m.form.dim_opacity)),
-            FormStyle::Preferences | FormStyle::Sheet => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
+            FormStyle::Preferences | FormStyle::Sheet | FormStyle::Compact => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
         };
         Self { control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,

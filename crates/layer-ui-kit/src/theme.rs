@@ -1542,7 +1542,8 @@ impl DialogCatalog for CapyTheme {
             let t = &self.metrics.typography;
             s.heading = t.header;
             s.body = TypeStyle { line_height: t.body.size * BODY_LINE_SCALE, ..t.body };
-            s.body_color = s.heading_color;
+            s.heading_color = self.palette.view_foreground;
+            s.body_color = self.palette.view_foreground;
         }
         s.shape = ShapeKind::Circle;
         s.shadows = [

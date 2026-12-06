@@ -324,7 +324,7 @@ impl Settings {
             settings,
             sidebar,
             sidebar_backdrop: surface([40, 40, 44], [242, 242, 244]),
-            card: surface([65; 3], [255; 3]),
+            card: surface([61; 3], [255; 3]),
             thumb: surface([211; 3], [250; 3]),
             text,
             settings_secondary: HexColor(if dark { [188; 3] } else { [102; 3] }),
@@ -390,6 +390,8 @@ mod tests {
                 HexColor([if theme == Theme::Dark { 65 } else { 237 }; 3])
             );
             assert!(p.tabbar.0[0] < p.panel.0[0]);
+            let over_dialog = |share: f64| (f64::from(p.settings.0[0]) + (255. - f64::from(p.settings.0[0])) * share).round() as u8;
+            assert_eq!(p.card.0[0], over_dialog(if theme == Theme::Dark { 0.05 } else { 1. }), "dialog cards are Adwaita's card over the dialog");
         }
     }
 
