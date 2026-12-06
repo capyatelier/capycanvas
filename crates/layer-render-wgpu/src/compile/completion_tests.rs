@@ -185,3 +185,22 @@ fn compilation_turning_idle_wakes_owners_whose_work_waits_for_it() {
         assert!(woken.try_recv().is_err(),"only the turn to idle wakes owners");
     }
 }
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn an_owner_compiles_while_a_recipe_it_awaits_is_queued_or_running() {
+    let scope=super::tests::scope(1);
+    let (notify,completed)=std::sync::mpsc::channel();
+    scope.set_wake(Arc::new(move||{let _=notify.send(());}));
+    while completed.try_recv().is_ok() {}
+    let batch=scope.batch();
+    scope.warm(&Deferred::new(||1u32),Class::Visible,scope.generation());
+    assert!(!scope.outstanding(),"speculative warming is not awaited");
+    let recipe=Deferred::new(||2u32);
+    assert!(!scope.require([&recipe],Class::Required));
+    assert!(scope.outstanding());
+    drop(batch);
+    completed.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(recipe.ready());
+    assert!(!scope.outstanding());
+}

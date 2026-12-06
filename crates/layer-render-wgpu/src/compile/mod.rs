@@ -198,6 +198,9 @@ impl Scope {
     pub fn pending(&self) -> usize {
         self.with_queue(|q| q.pending(self.0.id))
     }
+    pub fn outstanding(&self) -> bool {
+        self.with_queue(|q| q.outstanding(self.0.id))
+    }
     pub fn job_ready(&self, id: u64) -> bool {
         self.with_queue(|q| !q.entries.contains_key(&Key::Job(id)))
     }
@@ -599,6 +602,12 @@ impl<W> Queue<W> {
                         })
             })
             .count()
+    }
+    fn outstanding(&self, owner: u64) -> bool {
+        self.entries.values().any(|e| {
+            (e.work.is_some() || e.running)
+                && e.demands.iter().any(|d| d.owner == owner && d.generation.is_none() && self.live(d))
+        })
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn drained(&self) -> bool {

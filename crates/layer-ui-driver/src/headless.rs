@@ -861,14 +861,19 @@ impl HeadlessApp {
     }
 
     pub fn wait_idle(&self, timeout: Duration) -> Result<OwnerQuery, String> {
-        self.wait_owner_idle(timeout, || true, "Timed out waiting for headless app idle")
+        self.wait_owner_idle(timeout, |_| true, "Timed out waiting for headless app idle")
     }
 
     pub fn wait_settled(&self, timeout: Duration) -> Result<OwnerQuery, String> {
-        self.wait_owner_idle(timeout, || self.app.ui_settled(), "Timed out waiting for the headless app to present its settled scene")
+        self.wait_owner_idle(timeout, |_| self.app.ui_settled(), "Timed out waiting for the headless app to present its settled scene")
     }
 
-    fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn() -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
+    pub fn wait_compiled(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        self.wait_owner_idle(timeout, |query| !query.compiling_shaders && self.app.ui_settled(),
+            "Timed out waiting for the headless app to finish compiling shaders and settle")
+    }
+
+    fn wait_owner_idle(&self, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
         self.app.sync_ui();
         loop {
@@ -876,7 +881,7 @@ impl HeadlessApp {
             if let Some(error) = &query.host_error {
                 return Err(error.clone());
             }
-            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled() {
+            if query.frames_idle && !query.pending_document_edits && !query.workspace_busy && settled(&query) {
                 return Ok(query);
             }
             if Instant::now() >= deadline {

@@ -883,6 +883,7 @@ struct FrameReport {
     showing_drawing: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
+    compiling_shaders: AtomicBool,
     sent: AtomicU64,
     handled: AtomicU64,
     wet: std::sync::Mutex<layer_render::WetStatus>,
@@ -1561,6 +1562,9 @@ impl RenderWorker {
     }
     pub fn region_cache_prepared(&self) -> bool {
         self.report.region_cache_prepared.load(Ordering::Acquire)
+    }
+    pub fn compiling_shaders(&self) -> bool {
+        self.report.compiling_shaders.load(Ordering::Acquire)
     }
     pub fn frames_drawn(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
@@ -3198,6 +3202,7 @@ impl Worker {
             && (self.hidden || !self.pending_present && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
         report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
+        report.compiling_shaders.store(self.renderer.compiling_shaders(), Ordering::Release);
         update_pending_work(report, pending, &self.wake, &self.presented_chrome);
         demand
     }

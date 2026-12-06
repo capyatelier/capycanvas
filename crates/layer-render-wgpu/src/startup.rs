@@ -488,6 +488,9 @@ impl WgpuRasterizer {
         self.memory.idle.store(idle, std::sync::atomic::Ordering::Release);
         self.compilation.idle(idle, speculative_idle);
     }
+    pub fn compiling_shaders(&self) -> bool {
+        self.compilation.outstanding()
+    }
     pub fn shader_wait_ms(&self) -> f64 {
         self.compilation.delay().as_secs_f64() * 1000.
     }

@@ -653,6 +653,7 @@ fn a_dragged_navigator_carries_its_overview_without_canvas_frames() {
         let [x, y] = rect_center(rect).map(|v| v as usize);
         bgra[(y * extent[0] as usize + x) * 4 + 3]
     };
+    headless.wait_compiled(Duration::from_secs(120)).expect("compiled and idle");
     assert!(wait_until(Duration::from_secs(10), || overview_alpha() == 255), "the Navigator composites its overview texture");
     let grip = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Navigator)).expect("Navigator grip"));
     let at = |step: f32| [grip[0] + 20.0 * step, grip[1] + 6.0 * step];
@@ -2442,13 +2443,10 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
         })
         .expect("dispatch AutoSelect");
 
-    let prepared = wait_until(Duration::from_secs(10), || {
-        headless.app().query_owner().is_ok_and(|q| q.region_cache_prepared)
-    });
-    let after = headless.wait_idle(Duration::from_secs(10)).expect("idle after AutoSelect");
+    let after = headless.wait_compiled(Duration::from_secs(120)).expect("compiled and idle after AutoSelect");
     headless.close();
     assert!(
-        prepared,
+        after.region_cache_prepared,
         "owner did not drive the idle background region-cache prewarm to completion: frames {} -> {}",
         before.frames_rendered, after.frames_rendered
     );
