@@ -11679,6 +11679,9 @@ fn canvas_size_alert_anchors_and_applies_the_pending_width_and_image_size_cancel
     let tree = host.build_accessibility_tree();
     let dialog = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).unwrap();
     assert_eq!(dialog.1.role(), accesskit::Role::AlertDialog, "a floating alert editor keeps its responses in the footer");
+    let bounds = |id| tree.nodes.iter().find(|(node, _)| *node == id).and_then(|(_, node)| node.bounds()).unwrap();
+    assert_eq!(dialog.1.bounds().unwrap().width(), 300.0, "stepped fields are spin pills, so the alert keeps Adwaita's narrow width");
+    assert_eq!(bounds(dialog_node(D::Width, T::Field)).x1, bounds(dialog_node(D::Width, T::Step(-1))).x0, "the step buttons sit inside the field's pill");
 
     click_dialog(&mut host, &mut session, dialog_node(D::Anchor, T::Option(8)), &mut snap, 1_000_000);
     assert_eq!(session.canvas_size_view().unwrap().anchor, CanvasAnchor::BottomRight);

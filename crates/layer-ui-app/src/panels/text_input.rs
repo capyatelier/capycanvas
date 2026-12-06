@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 use ctk::{ImeCursorState, TextField, TextFieldEvent, TextFieldKind, TextFieldView, Update};
 use ctk_scene::{CursorIcon, Rect};
-use layer_ui_kit::CapyClass;
+use layer_ui_kit::CapyTextInput;
 
 use crate::panel_ctx::PanelContentContext;
 use super::{PanelEvent, PanelPart, PanelPartKey};
@@ -44,7 +44,7 @@ impl PanelTextInput {
         self.field.set_node(node);
         if !self.field.is_open() { return false; }
         let state = ctx.interaction_for_part(&PanelPartKey::Local(self.key), Some(node));
-        TextFieldView { class: CapyClass, field: &self.field, rect, state, placeholder, invalid: false }
+        TextFieldView { class: CapyTextInput::Field, field: &self.field, rect, state, placeholder, invalid: false }
             .paint(&mut ctx.paint, ctx.theme);
         let part = PanelPart::Local { key: self.key };
         if let Some(world) = ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Text.control(node, CursorIcon::Text), None, |_, world| {

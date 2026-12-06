@@ -430,6 +430,8 @@ pub struct FormMetrics {
     pub response_height: f32,
     pub response_radius_pad: [f32; 2],
     pub alert_spacing: [ctk::AlertSpacing; 2],
+    pub spin_pad: f32,
+    pub spin_button: f32,
     pub swatch_size: [f32; 2],
     pub swatch_gap: f32,
     pub swatch_ring_opacity: f32,
@@ -477,6 +479,8 @@ impl FormMetrics {
             ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },
             ctk::AlertSpacing { inset: 18.0, top: 24.0, heading_body: 6.0, before_child: [18.0, 14.0], before_responses: 18.0 },
         ],
+        spin_pad: 7.0,
+        spin_button: 32.0,
         swatch_size: [28.0, 32.0],
         swatch_gap: 10.0,
         swatch_ring_opacity: 0.15,
@@ -663,6 +667,9 @@ pub const CAPY_METRICS: CapyMetrics = CapyMetrics::DEFAULT;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CapyClass;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CapyTextInput { #[default] Field, Spin }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CapyButton {
@@ -1074,7 +1081,7 @@ impl ButtonCatalog for CapyTheme {
                 }
             }
             CapyButton::Raised | CapyButton::WindowClose | CapyButton::Response => {
-                s.fill = if sel { c.selection } else { c.native_control_fill };
+                s.fill = if sel || pre { c.control_active } else if hov { c.control_hover } else { c.native_control_fill };
                 s.shape = ShapeKind::Circle;
                 s.radius = m.form.field_radius;
                 s.text = t.header;
@@ -1096,10 +1103,12 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, 0.08);
             }
-        } else if pre {
-            s.fill = alpha_over(s.fill, c.text, press_a);
-        } else if hov && !(class == CapyButton::Pill && sel) {
-            s.fill = alpha_over(s.fill, c.text, hover_a);
+        } else if sel || !matches!(class, CapyButton::Raised | CapyButton::WindowClose | CapyButton::Response) {
+            if pre {
+                s.fill = alpha_over(s.fill, c.text, press_a);
+            } else if hov && !(class == CapyButton::Pill && sel) {
+                s.fill = alpha_over(s.fill, c.text, hover_a);
+            }
         }
         s
     }
@@ -1320,10 +1329,18 @@ impl MenuButtonCatalog for CapyTheme {
 }
 
 impl TextInputCatalog for CapyTheme {
-    type Class = CapyClass;
+    type Class = CapyTextInput;
 
-    fn text_input_style(&self, _: Self::Class, kind: TextFieldKind, tone: SurfaceTone, state: Interaction) -> TextInputStyle {
+    fn text_input_style(&self, class: Self::Class, kind: TextFieldKind, tone: SurfaceTone, state: Interaction) -> TextInputStyle {
         let mut s = self.ctk_base().text_input_style(DefaultClass, kind, tone, state);
+        if class == CapyTextInput::Spin {
+            s.fill = Color::TRANSPARENT;
+            s.border = Border::NONE;
+            s.focus_ring = None;
+            s.text = self.metrics.typography.body;
+            s.pad_x = self.metrics.form.spin_pad;
+            return s;
+        }
         let focused = state.intersects(Interaction::FOCUSED | Interaction::SELECTED);
         let bg = self.palette.text_input_fill;
         s.fill = if state.contains(Interaction::DISABLED) {

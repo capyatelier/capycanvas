@@ -9,7 +9,7 @@ use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
-use crate::theme::{CapyClass, CapyTheme};
+use crate::theme::{CapyTextInput, CapyTheme};
 
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
@@ -407,7 +407,7 @@ impl<'a> LayerRowView<'a> {
                 theme.palette.secondary_text, Some(ic.chevron)).finish();
         }
         if let (Some(field), Some(r)) = (self.rename, self.rename_box) {
-            TextFieldView { class: CapyClass, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
+            TextFieldView { class: CapyTextInput::Field, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
                 .paint(ctx, theme);
             element(E::TextRun, r, Some(field.text()));
         } else {

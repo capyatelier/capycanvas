@@ -10,7 +10,7 @@ use ctk_scene::{Color, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, Te
 use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS};
 use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled, toolbar_number_label_width, TOOLBAR_SLIDER_WIDTH};
 
-use crate::theme::{CapyClass, CapySlider, CapyTheme};
+use crate::theme::{CapySlider, CapyTextInput, CapyTheme};
 
 pub const NUMBER_ROW_HEIGHT: f32 = PANEL_CONTROL_METRICS.slider_height;
 pub const NUMBER_HEADER_HEIGHT: f32 = PANEL_CONTROL_METRICS.control_height;
@@ -190,7 +190,7 @@ pub fn paint_numeric_readout<T, O>(
         width: m.border.thumb, offset: 2.0,
     });
     NumberReadout {
-        input_class: CapyClass,
+        input_class: CapyTextInput::Field,
         rect, text,
         style: NumberReadoutStyle {
             fill, border: Border::NONE,

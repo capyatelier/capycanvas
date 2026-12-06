@@ -18,7 +18,7 @@ use super::number_row::{NumberRow, NumberRowLayout, NumberRowMode, resolve_slide
 use crate::theme::CapyCheckbox;
 use crate::components::curve::CurveEditor;
 use crate::components::panel_layout::ColorPanelStage;
-use crate::{CapyButton, CapyClass, CapyMenuButton, CapySegmented, CapyTheme, CapyToggle, FormMetrics};
+use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), Grip(usize), Surface, Slider, Reset }
@@ -214,7 +214,7 @@ impl Metrics {
     }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
         let columns = columns.max(1);
-        let span = |cells: usize| cells as f32 * self.control + cells.saturating_sub(1) as f32 * self.cell_gap;
+        let span = |cells: usize| cells as f32 * self.cell() + cells.saturating_sub(1) as f32 * self.cell_gap;
         [span(columns.min(count)), span(count.div_ceil(columns))]
     }
     fn control_height<I>(&self, control: &FormControl<'_, I>) -> f32 {
@@ -237,6 +237,9 @@ impl Metrics {
             (cell, entry)
         }).collect()
     }
+    fn spin(&self) -> bool { !self.boxed && !self.panel }
+    fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
+    fn spin_width(&self, text: f32) -> f32 { text + self.f.spin_pad * 2.0 + self.f.spin_button * 2.0 }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
     fn tile_width(&self, width: f32, columns: usize) -> f32 { (width - self.gap * (columns as f32 - 1.0)) / columns as f32 }
@@ -278,6 +281,7 @@ impl Metrics {
 }
 
 const SUBTITLE_SCALE: f32 = 1.2;
+const SPIN_MIN_TEXT: &str = "000";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormSlot { pub area: Rect, pub card: Option<usize>, pub separator: bool, pub edges: [bool; 2], pub suffix: bool }
@@ -294,12 +298,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Switch(_) => m.f.switch_size[0],
             FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
                 .max(m.control * options.len() as f32),
-            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::ChoiceField, ctx.tone, false,
+            FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(CapyMenuButton::Standard, ctx.tone, false,
                 |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Menu(label) => text(label) + m.f.suffix_gap + theme.metrics.icon.md,
             FormControl::Action(label) => theme.button_natural_width(CapyButton::Raised, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
             FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.control } + m.gap).sum::<f32>() - m.gap,
+            FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
             FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
@@ -515,7 +520,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             Some(editor) => {
                                 paint_entry(ctx, theme, &m, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve));
                                 let input = Rect::new(cell.x + m.pad, cell.y + (cell.height - m.control) * 0.5, (cell.width - m.pad * 2.0 - reserve).max(m.control), m.control);
-                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid }, "", input, true);
+                                paint_field(ctx, theme, binding, FormField { item: editor.id, field: editor.field, name: row.entry.label, invalid: editor.invalid }, FieldSlot { placeholder: "", rect: input, enabled: true, class: CapyTextInput::Field });
                             }
                             None => paint_entry(ctx, theme, &m, &row.entry, cell, state, Trailing::Reserve(reserve)),
                         }
@@ -643,7 +648,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let width = (row.width - m.gap) * 0.5;
                         for (index, field) in fields.iter().enumerate() {
                             let input = Rect::new(row.x + index as f32 * (width + m.gap), row.max_y() + m.gap, width, m.control);
-                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name, invalid: field.invalid }, field.name, input, !curve.disabled);
+                            paint_field(ctx, theme, binding, FormField { item: field.item, field: field.field, name: field.name, invalid: field.invalid }, FieldSlot { placeholder: field.name, rect: input, enabled: !curve.disabled, class: CapyTextInput::Field });
                         }
                     }
                 }
@@ -755,7 +760,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node
                 });
                 let button = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
-                MenuButton { class: CapyMenuButton::ChoiceField, rect: button, icon: None, label: value, state }.paint(ctx, theme);
+                MenuButton { class: CapyMenuButton::Standard, rect: button, icon: None, label: value, state }.paint(ctx, theme);
             }
             FormControl::Check(on) => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), control, row.enabled, MountedFocus::Button, |r| {
@@ -807,11 +812,26 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     if action.text { button.label(action.label) } else { button }.paint(ctx, theme);
                 }
             }
+            FormControl::Field { field, placeholder, steps: true, .. } if m.spin() => {
+                let pill = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
+                let entry = Rect::new(pill.x, pill.y, (pill.width - m.f.spin_button * 2.0).max(0.0), pill.height);
+                let fill = if row.enabled { theme.palette.native_control_fill } else { theme.palette.native_control_fill.with_alpha(theme.palette.native_control_fill.0[3] * 0.5) };
+                ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(fill).finish();
+                let state = paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, FieldSlot { placeholder, rect: entry, enabled: row.enabled, class: CapyTextInput::Spin });
+                let ring = ctk::TextInputCatalog::text_input_style(theme, CapyTextInput::Field, ctk::TextFieldKind::Text, ctx.tone, state).focus_ring;
+                if ring.is_some() { ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(Color::TRANSPARENT).focus_ring(ring).finish(); }
+                for (index, (delta, icon)) in [(-1i8, "layer-minus-symbolic"), (1, "layer-plus-symbolic")].into_iter().enumerate() {
+                    let r = Rect::new(entry.max_x() + index as f32 * m.f.spin_button, pill.y, m.f.spin_button, pill.height);
+                    let state = bind_control(ctx, binding, part(FormTarget::Step(delta)), r, row.enabled, MountedFocus::Button,
+                        |r| labeled_node(Role::Button, "", row.label, Some(r)));
+                    Button::new(CapyButton::Ghost, r).icon(icon).state(state).paint(ctx, theme);
+                }
+            }
             FormControl::Field { field, placeholder, unit, steps } => {
                 let step = if *steps { m.f.field_height + m.gap } else { 0.0 };
                 let unit_width = if unit.is_empty() { 0.0 } else { ctx.measure_text(unit, m.label, None).width.ceil() + m.gap };
                 let input = Rect::new(control.x, control.y, (control.width - step * 2.0 - unit_width).max(m.control), control.height);
-                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, placeholder, input, row.enabled);
+                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false }, FieldSlot { placeholder, rect: input, enabled: row.enabled, class: CapyTextInput::Field });
                 if !unit.is_empty() {
                     let r = Rect::new(input.max_x() + m.gap, control.y + (control.height - m.label.line_height) * 0.5, unit_width - m.gap, m.label.line_height);
                     ctx.declare(r).text(*unit, m.label, m.dim, TextAlign::Start).max_lines(Some(1)).finish();
@@ -832,7 +852,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let input = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
                     let entry = FormField { item: entry.item, field: entry.field, name: entry.name, invalid: entry.invalid };
                     let name = entry.name;
-                    paint_field(ctx, theme, binding, entry, name, input, row.enabled);
+                    paint_field(ctx, theme, binding, entry, FieldSlot { placeholder: name, rect: input, enabled: row.enabled, class: CapyTextInput::Field });
                 }
                 if let Some(icon) = icon {
                     let button = Rect::new(control.max_x() - m.control, control.y, m.control, m.control);
@@ -847,15 +867,16 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             FormControl::Grid { columns, options } => {
                 let columns = (*columns).max(1);
-                let pitch = m.control + m.cell_gap;
+                let pitch = m.cell() + m.cell_gap;
                 for (index, option) in options.iter().enumerate() {
-                    let cell = Rect::new(control.x + (index % columns) as f32 * pitch, control.y + (index / columns) as f32 * pitch, m.control, m.control);
+                    let cell = Rect::new(control.x + (index % columns) as f32 * pitch, control.y + (index / columns) as f32 * pitch, m.cell(), m.cell());
                     let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled, MountedFocus::Button, |r| {
                         let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                         node.set_toggled(toggled(option.selected));
                         node
                     });
-                    let button = Button::new(CapyButton::PanelAction, cell).state(state.with(Interaction::SELECTED, option.selected));
+                    let class = if m.panel { CapyButton::PanelAction } else { CapyButton::Raised };
+                    let button = Button::new(class, cell).state(state.with(Interaction::SELECTED, option.selected));
                     match option.icon {
                         Some(icon) => button.icon(icon).paint(ctx, theme),
                         None => button.paint(ctx, theme),
@@ -897,20 +918,24 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     }
 }
 
+struct FieldSlot<'s> { placeholder: &'s str, rect: Rect, enabled: bool, class: CapyTextInput }
+
 fn paint_field<O: Copy + Eq + Hash, I>(
-    ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, binding: &mut FormBinding<'_, O, I>, entry: FormField<'_, I>, placeholder: &str, input: Rect, enabled: bool,
-) {
+    ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, binding: &mut FormBinding<'_, O, I>, entry: FormField<'_, I>,
+    FieldSlot { placeholder, rect: input, enabled, class }: FieldSlot<'_>,
+) -> Interaction {
     let (hit, node) = (binding.bind)(FormPart { item: entry.item, target: FormTarget::Field });
     let world = enabled.then(|| MountedControl { hit, spec: MountedFocus::Text.control(node, CursorIcon::Text), shape: MountedHitShape::Rect }
         .bind(ctx, binding.owner, input, binding.clip)).flatten();
     let state = ctx.interaction_for_owned(&binding.owner, &hit, Some(node)).with(Interaction::DISABLED, !enabled);
-    let Some(field) = entry.field else { return };
+    let Some(field) = entry.field else { return state };
     field.set_node(node);
     field.place(world);
-    TextFieldView { class: CapyClass, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme);
+    TextFieldView { class, field, rect: input, state, placeholder: Some(placeholder), invalid: entry.invalid }.paint(ctx, theme);
     if ctx.declares_a11y() {
         ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, input, binding.clip, || field.accessibility("", entry.name, input, entry.invalid));
     }
+    state
 }
 
 fn paint_stage<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, stage: Rect, texture: Option<u64>, aspect: f32) {
