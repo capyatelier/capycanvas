@@ -84,8 +84,8 @@ mod host {
             storage::roots().ok().map(|roots| roots.workspaces())
         }
 
-        fn settings_path(&self) -> Result<Option<PathBuf>, String> {
-            storage::roots().map(|roots| Some(roots.settings()))
+        fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
+            storage::roots().map(|roots| Some(roots.clone()))
         }
 
         fn wants_launch_probe(&self) -> bool {

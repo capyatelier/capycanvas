@@ -29,7 +29,7 @@ pub use host::{AppOutputOp, BuiltScene, UiEventOutcome, WorkspaceHost};
 pub use inventory::{ElementKind, WorkspaceInventory};
 pub use panels::layers::{LAYER_THUMB_POOL_CAPACITY, LAYER_THUMB_TEXTURE_BASE};
 pub use panels::proof::{PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID};
-pub use panels::{BRUSH_SWATCH_TEXTURE_BASE, SessionCommand, WAVEFORM_TEXTURE_ID, measure_header_action, measure_panel_batch};
+pub use panels::{BRUSH_SWATCH_TEXTURE_BASE, COMPARISON_TEXTURE_IDS, SessionCommand, WAVEFORM_TEXTURE_ID, measure_header_action, measure_panel_batch};
 pub use property_nodes::SliderId;
 
 #[cfg(test)]

@@ -47,15 +47,19 @@ impl ExportFormat {
         Self::JpegHdr | Self::JpegHdrMapped => Some(layer_color::photo::GainMapFormat::Jpeg),
         Self::AvifHdr | Self::AvifHdrMapped => Some(layer_color::photo::GainMapFormat::Avif), _ => None,
     }}
-    pub fn extension(self) -> &'static str {
+    pub fn extension(self) -> &'static str { self.extensions()[0] }
+    pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Exr => "exr",
-            Self::Png | Self::PngHdr | Self::PngHdrMapped => "png",
-            Self::Tiff => "tif",
-            Self::Jpeg | Self::JpegHdr | Self::JpegHdrMapped => "jpg",
-            Self::AvifHdr | Self::AvifHdrMapped => "avif",
-            Self::Webp => "webp",
+            Self::Exr => &["exr"],
+            Self::Png | Self::PngHdr | Self::PngHdrMapped => &["png"],
+            Self::Tiff => &["tif", "tiff"],
+            Self::Jpeg | Self::JpegHdr | Self::JpegHdrMapped => &["jpg", "jpeg"],
+            Self::AvifHdr | Self::AvifHdrMapped => &["avif"],
+            Self::Webp => &["webp"],
         }
+    }
+    pub fn accepts_extension(self, extension: &str) -> bool {
+        self.extensions().iter().any(|accepted| accepted.eq_ignore_ascii_case(extension))
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -387,7 +391,7 @@ impl ExportRecipe {
 }
 
 /// Product-dependent draft transitions, shared by all native/browser forms.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ExportDraftAction {
     Refresh,
@@ -402,13 +406,13 @@ pub enum ExportDraftAction {
     Encoding(OutputEncoding),
     Metadata(ExportMetadata),
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct MetadataChoice {
     pub value: MetadataKeep,
     pub label: std::sync::Arc<str>,
 }
 /// The export dialog's Metadata row.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct ExportMetadataView {
     pub label: std::sync::Arc<str>,
     pub choices: Vec<MetadataChoice>,
@@ -438,7 +442,7 @@ impl ExportMetadataView {
         }
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ExportChoice<T> { pub value: T, pub label: std::sync::Arc<str> }
 #[derive(Serialize, Deserialize)]
 pub struct ExportChoices {
@@ -577,7 +581,7 @@ impl ExportRecipe {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ExportNumericControls {
     pub dimension: crate::NumericControl,
     pub ppi: crate::NumericControl,

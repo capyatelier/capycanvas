@@ -58,8 +58,8 @@ mod host {
             storage().ok().map(StorageRoots::workspaces)
         }
 
-        fn settings_path(&self) -> Result<Option<PathBuf>, String> {
-            storage().map(|roots| Some(roots.settings()))
+        fn storage_roots(&self) -> Result<Option<StorageRoots>, String> {
+            storage().map(|roots| Some(roots.clone()))
         }
 
         fn import_photo(

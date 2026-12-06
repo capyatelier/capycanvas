@@ -41,8 +41,8 @@ impl HostServices for AndroidHostServices {
         Some(self.roots.workspaces())
     }
 
-    fn settings_path(&self) -> Result<Option<PathBuf>, String> {
-        Ok(Some(self.roots.settings()))
+    fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
+        Ok(Some(self.roots.clone()))
     }
 
     fn import_photo(

@@ -2655,7 +2655,7 @@ impl OwnerRuntime {
         comp_tx: CompSender,
     ) -> Result<Self, String> {
         let platform = init.services.platform();
-        let saved_settings = init.services.settings_path().ok().flatten().and_then(|path| layer_host::storage::read_saved_settings(&path));
+        let saved_settings = init.services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
         let localization = match saved_settings.as_deref() {
             Some(saved) => layer_ui::launch_localization(saved, &[]),
             None => Localizer::shared(UiLanguage::English),
@@ -2737,6 +2737,7 @@ impl OwnerRuntime {
             .publish_session(&mut session, initial_change, 0);
         let drawing_tabs = DrawingTabStore::new(&session);
         let pixel_work = SerialWorker::new("capy-pixels")?;
+        let requests = HostRequests::new(owner_tx.clone(), comp_tx.clone(), init.services.clone(), init.platform.clone())?;
         let mut rt = Self {
             loop_host: init.loop_host.clone(),
             parent: init.parent,
@@ -2787,7 +2788,7 @@ impl OwnerRuntime {
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
-            requests: HostRequests::new(owner_tx.clone(), init.services, init.platform.clone())?,
+            requests,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone(), init.platform),

@@ -457,6 +457,7 @@ pub fn handle_scrollbar_pointer(
 
 pub const BRUSH_SWATCH_TEXTURE_BASE: u64 = 0x5100_0000;
 pub const WAVEFORM_TEXTURE_ID: u64 = 20_001;
+pub const COMPARISON_TEXTURE_IDS: [u64; 2] = [20_002, 20_003];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BrushSwatchImage { revision: u64, texture: u64, width: u32, height: u32 }

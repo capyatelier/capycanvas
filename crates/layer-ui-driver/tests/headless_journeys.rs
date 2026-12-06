@@ -1356,6 +1356,36 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
 }
 
 #[test]
+fn export_request_previews_in_the_shared_dialog_then_writes_the_chosen_file() {
+    use ctk_runtime::services::{FileChoice, FileChooserMode};
+    use layer_ui_owner::FileHandle;
+    let directory = unique_workspaces_dir("export");
+    let target = directory.join("Delivery.png");
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()).unwrap();
+    let chooser = headless.services();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    app.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    assert!(settled(&|s| s.export_dialog.as_ref().is_some_and(|dialog| dialog.view.preview_ready)), "Export opens the dialog and renders its comparison");
+    let id = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().export_dialog.as_ref().unwrap().id;
+    chooser.answer(FileChoice::Selected(vec![FileHandle::local(&target)]));
+    app.dispatch(UiAction::RespondExportDialog { id, export: true }).unwrap();
+    assert!(settled(&|s| s.export_dialog.is_none() && s.host.requests.is_empty() && s.progress.is_none()), "the export completes");
+    let snapshot = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+    assert_eq!(snapshot.host.host_error, None);
+    assert_eq!(chooser.chooser_requests()[0].mode, FileChooserMode::Save { name: "Untitled.png".into() });
+    assert_eq!(chooser.chooser_requests()[0].filters[0].extensions, ["png"]);
+    assert!(std::fs::read(&target).unwrap().starts_with(b"\x89PNG"), "the chosen file holds the PNG delivery");
+    assert!(snapshot.document.document_file.export_uri.as_deref().is_some_and(|uri| uri.ends_with("Delivery.png")));
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() {
     use layer_ui::{LengthUnit, NewDrawingAction};
     let headless = HeadlessApp::launch_default().unwrap();

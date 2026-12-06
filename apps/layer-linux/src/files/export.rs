@@ -73,32 +73,7 @@ pub(crate) fn write_snapshot(
 ) -> Result<u64, layer_ui::ColorFeatureError> {
     #[cfg(test)]
     crate::workspace::tests::providers::enter(crate::workspace::tests::providers::Provider::Export);
-    let result = (|| {
-        recipe.validate_for_composition(snapshot.composition())?;
-        let extent = recipe.output_extent([
-            snapshot.composition().size[0],
-            snapshot.composition().size[1],
-        ])?;
-        let metadata = recipe.delivery_metadata_for_artwork(&snapshot.capture.artwork)?;
-        let mut renderer = gpu.capture(
-            snapshot.capture,
-            job.control.clone(),
-        )
-        .map_err(|e| e.to_string())?;
-        renderer.set_output_extent(extent)?;
-        renderer.set_output_metadata(metadata)?;
-        let mut clipped = 0;
-        layer_core::atomic_write_checked(
-            path,
-            |file| {
-                clipped = layer_host::export::write_recipe(&mut renderer, file, &recipe).map_err(|reason| reason.diagnostic())?
-                    .clipped_channels;
-                Ok(())
-            },
-            || job.publish(),
-        )?;
-        Ok(clipped)
-    })();
+    let result = layer_host::export::write_capture(&gpu, snapshot.capture, &recipe, path, job.control.clone(), || job.publish());
     job.finish();
     result
 }
@@ -164,12 +139,8 @@ pub(super) async fn run(w: &Rc<Workspace>, id: u32, name: &str, owner: u64, repe
     }
     let filter = gtk::FileFilter::new();
     filter.set_name(Some(&recipe.format.localized_name(&w.localization())));
-    filter.add_suffix(recipe.format.extension());
-    if recipe.format == ExportFormat::Tiff {
-        filter.add_suffix("tiff");
-    }
-    if recipe.format == ExportFormat::Jpeg {
-        filter.add_suffix("jpeg");
+    for extension in recipe.format.extensions() {
+        filter.add_suffix(extension);
     }
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
@@ -197,10 +168,7 @@ pub(super) async fn run(w: &Rc<Workspace>, id: u32, name: &str, owner: u64, repe
     let location = DocumentLocation { uri: file.uri().into(), name: path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
     w.gpu.borrow_mut().as_mut().ok_or("Canvas unavailable")?.session.prepare_export(id, owner, recipe.clone(), location)?;
     let extension = path.extension().and_then(|v| v.to_str()).unwrap_or("");
-    if !extension.eq_ignore_ascii_case(recipe.format.extension())
-        && !(recipe.format == ExportFormat::Tiff && extension.eq_ignore_ascii_case("tiff"))
-        && !(recipe.format == ExportFormat::Jpeg && extension.eq_ignore_ascii_case("jpeg"))
-    {
+    if !recipe.format.accepts_extension(extension) {
         return Err(layer_ui::DocumentDeliveryMessage::ExportExtension {extension: recipe.format.extension().into()}.message(&w.localization()));
     }
     let height = recipe.output_extent([

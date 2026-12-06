@@ -10898,3 +10898,50 @@ fn canvas_size_alert_anchors_and_applies_the_pending_width_and_image_size_cancel
     assert!(session.image_size_view().is_none());
     assert_eq!(session.engine().document().composition().size, [width + 40, height]);
 }
+
+#[test]
+fn export_dialog_pages_edit_the_shared_recipe_then_export_hands_the_owner_a_confirmed_request() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportFormat, ExportPresets, ExportSize};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+    let id = session.state().requests.last().unwrap().id;
+    let source = session.capture_project_export(id).unwrap();
+    let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
+    session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+
+    let at = node_center(&host, dialog_node(D::ExportPage(0), T::Activate));
+    let opened = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 1_000_000);
+    publish_dialog(&mut host, &mut session, opened, &mut snap, 2_000_000);
+    assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Size);
+
+    let at = node_center(&host, dialog_node(D::ExportFit, T::Option(1)));
+    let fit = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 3_000_000);
+    publish_dialog(&mut host, &mut session, fit, &mut snap, 4_000_000);
+    let width = dialog_node(D::ExportWidth, T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, width, Some(accesskit::ActionData::Value("300".into())), 5_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 6_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 7_000_000);
+    assert!(matches!(session.export_dialog_recipe(id).unwrap().size, ExportSize::Fit { bounds: [300, _], .. }));
+
+    let back = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 8_000_000);
+    publish_dialog(&mut host, &mut session, back, &mut snap, 9_000_000);
+    assert_eq!(session.export_dialog().unwrap().view.page, ExportDialogPage::Root);
+    let cancel = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 10_000_000);
+    assert!(cancel.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: false }));
+
+    let export = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
+    let at = node_center(&host, export);
+    let confirmed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], 11_000_000);
+    assert!(confirmed.ui_actions().any(|a| *a == UiAction::RespondExportDialog { id, export: true }));
+    publish_dialog(&mut host, &mut session, confirmed, &mut snap, 12_000_000);
+    assert!(session.export_dialog_confirmed(id), "the owner picks up the confirmed recipe for its chooser");
+    assert!(snap.export_dialog.is_none());
+    assert!(host.build_accessibility_tree().nodes.iter().all(|(node, _)| *node != export));
+}

@@ -1,7 +1,9 @@
 use ctk::{ScrollAreaKey, StableTransformPool, TextFieldEvent};
 use layer_ui::{
     CanvasSizeAction, CanvasSizeView, ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
-    DialogHeaderAction, DialogPresentation, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView, Orientation, PreferenceAction,
+    DialogHeaderAction, DialogPresentation, ExportChoice, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
+    ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
+    Orientation, PreferenceAction,
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot,
 };
 use layer_ui_kit::CapyButton;
@@ -24,7 +26,14 @@ pub enum DialogItem {
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
     ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
     Relative, Anchor, Constrain, Resample,
+    ExportOutput, ExportFormat, ExportFlatten, ExportQuality, ExportMetadata, ExportRemoveLocation, ExportRendition, ExportClip,
+    ExportPage(u8), ExportFit, ExportWidth, ExportHeight, ExportEnlarge, ExportResolution, ExportPpi,
+    ExportProfile, ExportDepth, ExportBackground, ExportDither, ExportIntent, ExportPreset, ExportPresetOperation(u8), ExportPresetName,
 }
+
+const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
+const PRESET_OPERATIONS: [ExportDialogPresetOperation; 4] = [ExportDialogPresetOperation::Save, ExportDialogPresetOperation::Update,
+    ExportDialogPresetOperation::Remove, ExportDialogPresetOperation::Reset];
 
 pub(crate) enum Activation {
     Action(UiAction),
@@ -39,6 +48,7 @@ pub(crate) enum OpenDialog<'a> {
     ToolbarManager(&'a ToolbarManagerView),
     CanvasSize(&'a CanvasSizeView),
     ImageSize(&'a ImageSizeView),
+    Export(&'a ExportDialogPublished),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -47,6 +57,12 @@ fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, 
         enabled, hint: String::new(), bindings: Vec::new(), sections: Vec::new(),
     }).collect();
     Activation::Menu(ContextMenu { title: title.to_owned(), sections: vec![items] })
+}
+
+fn choices<T: PartialEq>(title: &str, choices: &[ExportChoice<T>], current: &T, action: impl Fn(&T) -> UiAction) -> Activation {
+    let selected = choices.iter().position(|choice| &choice.value == current).unwrap_or(usize::MAX);
+    menu(title, choices.iter().enumerate().map(|(index, choice)| (index, choice.label.to_string(), true)), selected,
+        |index| action(&choices[index].value))
 }
 
 fn new_drawing(action: NewDrawingAction) -> UiAction { UiAction::NewDrawing { action } }
@@ -67,6 +83,7 @@ impl<'a> OpenDialog<'a> {
             .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
             .or_else(|| snap.document.layer_tools.canvas_size.as_ref().map(Self::CanvasSize))
             .or_else(|| snap.document.layer_tools.image_size.as_ref().map(Self::ImageSize))
+            .or_else(|| snap.export_dialog.as_deref().map(Self::Export))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
@@ -74,6 +91,7 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view) => view.drawer.is_some(),
             Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage,
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) => false,
+            Self::Export(export) => export.view.page != ExportDialogPage::Root,
         }
     }
 
@@ -86,6 +104,7 @@ impl<'a> OpenDialog<'a> {
             Self::ToolbarManager(_) => ctk::hash_key(4u8),
             Self::CanvasSize(_) => ctk::hash_key(5u8),
             Self::ImageSize(_) => ctk::hash_key(6u8),
+            Self::Export(export) => ctk::hash_key(("export", export.id, export.view.page.tag(), export.view.page == ExportDialogPage::SavePreset)),
         }
     }
 
@@ -121,6 +140,18 @@ impl<'a> OpenDialog<'a> {
                 (DialogItem::Height, FormValue::Number(&view.numeric[1], view.values[1])),
                 (DialogItem::Resolution, FormValue::Number(&view.resolution_numeric, view.resolution)),
             ],
+            Self::Export(export) => {
+                let view = &export.view;
+                match view.page {
+                    ExportDialogPage::Root => view.show_quality.then(|| (DialogItem::ExportQuality, FormValue::Number(&view.numeric.quality, f64::from(view.fields.jpeg_quality))))
+                        .into_iter().collect(),
+                    ExportDialogPage::Size => [(DialogItem::ExportWidth, view.show_size, view.bounds[0]), (DialogItem::ExportHeight, view.show_size, view.bounds[1])]
+                        .into_iter().filter(|(_, shown, _)| *shown).map(|(item, _, value)| (item, FormValue::Number(&view.numeric.dimension, f64::from(value))))
+                        .chain(view.show_ppi.then(|| (DialogItem::ExportPpi, FormValue::Number(&view.numeric.ppi, f64::from(view.ppi))))).collect(),
+                    ExportDialogPage::SavePreset => vec![(DialogItem::ExportPresetName, FormValue::Text(&view.name))],
+                    ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
+                }
+            }
         }
     }
 
@@ -130,6 +161,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => Some(DialogItem::Search),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) => None,
+            Self::Export(_) => None,
         };
         let search = focused.filter(|(item, _)| Some(*item) == search_item).map(|(_, text)| text);
         let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
@@ -141,6 +173,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
             (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
             (Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
+            (Self::Export(export), _) => self.header(if export.view.page == ExportDialogPage::Root { DialogHeaderAction::Cancel } else { DialogHeaderAction::Back },
+                single_pane),
         }
     }
 
@@ -165,6 +199,16 @@ impl<'a> OpenDialog<'a> {
             (Self::CanvasSize(_), _) => Some(canvas_size(CanvasSizeAction::Cancel)),
             (Self::ImageSize(view), DialogHeaderAction::Primary) => view.can_apply.then(|| image_size(ImageSizeAction::Apply)),
             (Self::ImageSize(_), _) => Some(image_size(ImageSizeAction::Cancel)),
+            (Self::Export(export), action) => {
+                let save_preset = export.view.page == ExportDialogPage::SavePreset;
+                Some(match action {
+                    DialogHeaderAction::Back if save_preset => export_action(export, ExportDialogAction::PresetCancel),
+                    DialogHeaderAction::Back => export_action(export, ExportDialogAction::Back),
+                    DialogHeaderAction::Primary if save_preset => export_action(export, ExportDialogAction::SavePreset),
+                    DialogHeaderAction::Primary => UiAction::RespondExportDialog { id: export.id, export: true },
+                    DialogHeaderAction::Cancel | DialogHeaderAction::Close => UiAction::RespondExportDialog { id: export.id, export: false },
+                })
+            }
         }
     }
 
@@ -253,13 +297,16 @@ impl<'a> OpenDialog<'a> {
             (Self::ImageSize(view), D::Resample, _) => Some(menu(&view.resample_label,
                 view.resamples.iter().map(|c| (c.resample, c.label.to_string(), true)), view.resample,
                 |resample| image_size(ImageSizeAction::Resample { resample }))),
+            (Self::Export(export), item, target) => export_activation(export, item, target),
             _ => None,
         }
     }
 
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent) -> Option<UiAction> {
-        if let (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) = (self, event) {
-            return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools));
+        match (self, event) {
+            (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
+            (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
+            _ => {}
         }
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
@@ -270,6 +317,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogItem::Search) => Some(preference(PreferenceAction::Search { query: text })),
             (Self::ToolPicker(_), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { query: text })),
             (Self::ToolPicker(_), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { name: text })),
+            (Self::Export(export), DialogItem::ExportPresetName) => Some(export_action(export, ExportDialogAction::Name { value: text })),
             _ => None,
         }
     }
@@ -286,6 +334,10 @@ impl<'a> OpenDialog<'a> {
             (Self::ImageSize(_), DialogItem::Width) => Some(image_size(ImageSizeAction::Width { value })),
             (Self::ImageSize(_), DialogItem::Height) => Some(image_size(ImageSizeAction::Height { value })),
             (Self::ImageSize(_), DialogItem::Resolution) => Some(image_size(ImageSizeAction::Resolution { value })),
+            (Self::Export(export), DialogItem::ExportQuality) => Some(export_action(export, ExportDialogAction::Edit { action: ExportDraftAction::Quality(value as u8) })),
+            (Self::Export(export), DialogItem::ExportWidth) => Some(export_action(export, ExportDialogAction::Bound { axis: 0, value: value as u32 })),
+            (Self::Export(export), DialogItem::ExportHeight) => Some(export_action(export, ExportDialogAction::Bound { axis: 1, value: value as u32 })),
+            (Self::Export(export), DialogItem::ExportPpi) => Some(export_action(export, ExportDialogAction::Ppi { value: value as u32 })),
             _ => None,
         }
     }
@@ -318,8 +370,13 @@ impl<'a> OpenDialog<'a> {
             Self::ToolbarManager(view) => (view.dialog, &*view.title, layer_ui::TOOLBAR_MANAGER_DIALOG_SIZE, None, toolbar_manager_form(view)),
             Self::CanvasSize(view) => (view.dialog, &*view.title, [0.0; 2], None, canvas_size_form(view, fields)),
             Self::ImageSize(view) => (view.dialog, &*view.title, [0.0; 2], None, image_size_form(view, fields)),
+            Self::Export(export) => {
+                let (title, form) = export_form(&export.view, fields);
+                (export.view.dialog, title, layer_ui::EXPORT_DIALOG_SIZE, None, form)
+            }
         };
-        let header = intent.header(self.subpage(single_pane));
+        let mut header = intent.header(self.subpage(single_pane));
+        if let Self::Export(export) = self && !matches!(export.view.page, ExportDialogPage::Root | ExportDialogPage::SavePreset) { header.end = None; }
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
             let (label, enabled, class) = self.header_label(action, labels);
@@ -355,8 +412,123 @@ impl<'a> OpenDialog<'a> {
             (Self::CanvasSize(view), _) => (&view.cancel_label, true, CapyButton::Standard),
             (Self::ImageSize(view), DialogHeaderAction::Primary) => (&view.apply_label, view.can_apply, CapyButton::Accent),
             (Self::ImageSize(view), _) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::Export(export), DialogHeaderAction::Primary) if export.view.page == ExportDialogPage::SavePreset =>
+                (&export.view.copy.common.save, export.view.name_valid, CapyButton::Accent),
+            (Self::Export(export), DialogHeaderAction::Primary) => (&export.view.copy.choose_file, export.view.can_export, CapyButton::Accent),
+            (Self::Export(export), _) => (&export.view.copy.common.cancel, true, CapyButton::Standard),
         }
     }
+}
+
+fn export_action(export: &ExportDialogPublished, action: ExportDialogAction) -> UiAction { UiAction::ExportDialog { id: export.id, action } }
+
+fn export_activation(export: &ExportDialogPublished, item: DialogItem, target: FormTarget) -> Option<Activation> {
+    use DialogItem as D;
+    use ExportDialogAction as A;
+    let (view, copy) = (&export.view, &export.view.copy);
+    let act = |action| Some(Activation::Action(export_action(export, action)));
+    let edit = |action| export_action(export, A::Edit { action });
+    match (item, target) {
+        (D::ExportOutput, _) => Some(choices(&copy.output, &view.outputs, &view.output, |value| export_action(export, A::Output { value: *value }))),
+        (D::ExportFormat, _) => Some(choices(&copy.format, &view.formats, &view.fields.format, |value| edit(ExportDraftAction::Format(*value)))),
+        (D::ExportFlatten, _) => act(A::Flatten { enabled: !view.flatten }),
+        (D::ExportMetadata, _) => Some(menu(&view.metadata.label, view.metadata.choices.iter().map(|choice| (choice.value, choice.label.to_string(), true)),
+            view.fields.metadata.keep, |value| export_action(export, A::MetadataKeep { value }))),
+        (D::ExportRemoveLocation, _) => act(A::RemoveLocation { enabled: !view.fields.metadata.remove_location }),
+        (D::ExportRendition, FormTarget::Option(index)) => act(A::Rendition { sdr: view.renditions.get(index)?.value }),
+        (D::ExportClip, _) => act(A::Edit { action: ExportDraftAction::ClipHdrRange(!view.clip) }),
+        (D::ExportPage(index), _) => act(A::Navigate { page: *EXPORT_PAGES.get(usize::from(index))? }),
+        (D::ExportFit, FormTarget::Option(index)) => act(A::Fit { enabled: index == 1 }),
+        (D::ExportEnlarge, _) => act(A::Enlarge { enabled: !view.enlarge }),
+        (D::ExportResolution, _) => Some(choices(&copy.resolution, &view.resolutions, &view.fields.resolution,
+            |value| edit(ExportDraftAction::Resolution(value.clone())))),
+        (D::ExportProfile, _) => Some(choices(&copy.profile, &view.profiles, &view.fields.profile, |index| export_action(export, A::PickProfile { index: *index }))),
+        (D::ExportDepth, _) => Some(choices(&copy.depth, &view.depths, &view.fields.depth, |value| edit(ExportDraftAction::Depth(*value)))),
+        (D::ExportBackground, _) => Some(choices(&copy.background, &view.backgrounds, &view.fields.background, |value| edit(ExportDraftAction::Background(*value)))),
+        (D::ExportDither, _) => act(A::Dither { enabled: !view.dither }),
+        (D::ExportIntent, _) => Some(choices(&copy.intent, &view.intents, &view.fields.encoding.conversion.intent, |value| export_action(export, A::Intent { value: *value }))),
+        (D::ExportPreset, _) => Some(menu(&copy.preset, view.preset_names.iter().zip(&view.preset_enabled).enumerate()
+            .map(|(index, (name, enabled))| (index, name.clone(), *enabled)), view.preset, |index| export_action(export, A::Preset { index }))),
+        (D::ExportPresetOperation(index), _) => act(A::BeginPreset { operation: *PRESET_OPERATIONS.get(usize::from(index))? }),
+        _ => None,
+    }
+}
+
+fn chosen<'a, T: PartialEq>(choices: &'a [ExportChoice<T>], current: &T) -> &'a str {
+    choices.iter().find(|choice| &choice.value == current).map_or("", |choice| &choice.label)
+}
+
+fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
+    use DialogItem as D;
+    let copy = &view.copy;
+    let number = |item| FormControl::Field { field: fields.field(item), placeholder: "", unit: "", steps: true };
+    let shown = |shown: bool, block: FormBlock<'a, DialogItem>| shown.then_some(block);
+    let note = |text: Option<&'a str>| text.filter(|text| !text.is_empty()).map(FormBlock::Note);
+    let described = |id, label: &'a str, description: &'a str, control| FormBlock::Row(FormRow { id, label, description, control, enabled: true });
+    let (title, blocks): (&str, Vec<Option<FormBlock<'a, DialogItem>>>) = match view.page {
+        ExportDialogPage::Root => {
+            let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
+            let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, icon: None, selected: choice.value == view.preview_sdr }).collect();
+            let [width, height] = view.source_extent;
+            (&copy.title, vec![
+                shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::Menu(chosen(&view.outputs, &view.output)))),
+                shown(view.show_conversion, row(D::ExportFormat, &copy.format, FormControl::Menu(chosen(&view.formats, &view.fields.format)))),
+                shown(view.show_flatten, row(D::ExportFlatten, &copy.flatten, FormControl::Switch(view.flatten))),
+                shown(view.show_quality, row(D::ExportQuality, &copy.quality, number(D::ExportQuality))),
+                shown(view.show_metadata, row(D::ExportMetadata, &view.metadata.label,
+                    FormControl::Menu(view.metadata.choices.iter().find(|choice| choice.value == view.fields.metadata.keep).map_or("", |choice| &choice.label)))),
+                shown(view.show_location, row(D::ExportRemoveLocation, &view.metadata.remove_location, FormControl::Switch(view.fields.metadata.remove_location))),
+                note(view.metadata.note.as_deref().filter(|_| view.show_metadata_note)),
+                Some(FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
+                    textures: view.preview_ready.then_some(crate::COMPARISON_TEXTURE_IDS), aspect: width as f32 / height.max(1) as f32 }),
+                shown(view.show_rendition, row(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition))),
+                note(view.compression_note.then_some(&*copy.compression_note)),
+                Some(row(D::ExportPage(0), &copy.size, FormControl::Action(&view.size_subtitle))),
+                shown(view.show_color, row(D::ExportPage(1), &view.color_title, FormControl::Action(&view.color_subtitle))),
+                Some(row(D::ExportPage(2), &copy.preset, FormControl::Action(preset))),
+                shown(view.show_clip, described(D::ExportClip, &copy.clip_hdr, &copy.clip_help, FormControl::Switch(view.clip))),
+                note(view.error.as_deref()),
+            ])
+        }
+        ExportDialogPage::Size => {
+            let fit = [&copy.original_size, &copy.fit_bounds].into_iter().enumerate()
+                .map(|(index, label)| FormOption { label, icon: None, selected: view.show_size == (index == 1) }).collect();
+            (&copy.image_size, vec![
+                Some(row(D::ExportFit, &copy.size, FormControl::Options(fit))),
+                shown(view.show_size, row(D::ExportWidth, &copy.maximum_width, number(D::ExportWidth))),
+                shown(view.show_size, row(D::ExportHeight, &copy.maximum_height, number(D::ExportHeight))),
+                shown(view.show_size, row(D::ExportEnlarge, &copy.enlarge, FormControl::Switch(view.enlarge))),
+                Some(row(D::ExportResolution, &copy.resolution, FormControl::Menu(chosen(&view.resolutions, &view.fields.resolution)))),
+                shown(view.show_ppi, row(D::ExportPpi, &copy.ppi, number(D::ExportPpi))),
+                note(Some(&view.size_summary)),
+            ])
+        }
+        ExportDialogPage::Color => (&copy.color_transparency, vec![
+            shown(view.show_conversion, row(D::ExportProfile, &copy.profile, FormControl::Menu(chosen(&view.profiles, &view.fields.profile)))),
+            shown(view.show_depth, FormBlock::Row(FormRow { id: D::ExportDepth, label: &copy.depth, description: "",
+                control: FormControl::Menu(chosen(&view.depths, &view.fields.depth)), enabled: view.depth_enabled })),
+            shown(view.show_background, row(D::ExportBackground, &copy.background, FormControl::Menu(chosen(&view.backgrounds, &view.fields.background)))),
+            shown(view.show_dither, described(D::ExportDither, &copy.reduce_banding, &copy.dither_gradients, FormControl::Switch(view.dither))),
+            note(view.jpeg_note.then_some(&*copy.jpeg_note)),
+            note(view.precision_note.as_deref()),
+            shown(view.show_conversion, FormBlock::Heading(&copy.conversion)),
+            shown(view.show_conversion, row(D::ExportIntent, &copy.intent, FormControl::Menu(chosen(&view.intents, &view.fields.encoding.conversion.intent)))),
+        ]),
+        ExportDialogPage::Presets => {
+            let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
+            let shown_operations = [view.preset_save, view.preset_update, view.preset_remove, view.preset_reset];
+            let operations = view.preset_labels.iter().zip(shown_operations).enumerate().filter(|(_, (_, shown))| *shown)
+                .map(|(index, (label, _))| Some(FormBlock::Row(FormRow { id: D::ExportPresetOperation(index as u8), label: "", description: "",
+                    control: FormControl::Action(label), enabled: !view.preset_busy })));
+            (&copy.presets, [Some(row(D::ExportPreset, &copy.preset, FormControl::Menu(preset))), note(view.preset_status.as_deref())]
+                .into_iter().chain(operations).collect())
+        }
+        ExportDialogPage::SavePreset => (&copy.save_preset_title, vec![
+            Some(row(D::ExportPresetName, &copy.preset_name, FormControl::Field { field: fields.field(D::ExportPresetName), placeholder: "", unit: "", steps: false })),
+            note(view.preset_status.as_deref()),
+        ]),
+    };
+    (title, Form { blocks: blocks.into_iter().flatten().collect() })
 }
 
 fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {

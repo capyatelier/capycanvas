@@ -1,56 +1,22 @@
 //! Native transport for portable delivery preferences. Disk/CMM work is off-thread.
 use super::*;
-use std::{
-    io::{Read, Write},
-    path::PathBuf,
-};
-static LOCK: Mutex<()> = Mutex::new(());
-
+use std::path::PathBuf;
 fn path() -> Option<PathBuf> {
     crate::storage::roots().map(layer_host::StorageRoots::export_presets)
-}
-fn read(path: &std::path::Path) -> Result<ExportPresets, String> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ExportPresets::default()),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut bytes = Vec::new();
-    file.take(ExportPresets::MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(ExportPresets::restore(&bytes))
 }
 pub(super) async fn load(
     document: layer_core::color::DocumentColor,
 ) -> Result<ExportPresets, layer_ui::ColorFeatureError> {
     gio::spawn_blocking(move || {
-        let library = path().map_or(Ok(ExportPresets::default()), |path| read(&path))?;
+        let library = path().map_or(Ok(ExportPresets::default()), |path| layer_host::export::read_presets(&path))?;
         library.validate_profiles(document)?;
         Ok::<_,layer_ui::ColorFeatureError>(library)
     })
     .await
     .map_err(|_| layer_ui::ColorFeatureError::Diagnostic("Export preset reader failed".into()))?
 }
-fn write(
-    path: &std::path::Path,
-    expected: &ExportPresets,
-    next: &ExportPresets,
-) -> Result<(), layer_ui::ColorFeatureError> {
-    let _lock = LOCK.lock().map_err(|e| e.to_string())?;
-    if read(path)? != *expected {
-        return Err(layer_ui::ColorFeatureError::PresetChanged);
-    }
-    let bytes = next.encode()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    layer_core::atomic_write(path, |file| {
-        file.write_all(&bytes).map_err(|e| e.to_string())
-    }).map_err(layer_ui::ColorFeatureError::from)
-}
 pub(super) async fn save(expected: ExportPresets, next: ExportPresets) -> Result<(), layer_ui::ColorFeatureError> {
-    gio::spawn_blocking(move || path().map_or(Ok(()), |path| write(&path, &expected, &next)))
+    gio::spawn_blocking(move || path().map_or(Ok(()), |path| layer_host::export::write_presets(&path, &expected, &next)))
         .await
         .map_err(|_| layer_ui::ColorFeatureError::Diagnostic("Export preset writer failed".into()))?
 }
@@ -122,36 +88,5 @@ impl super::dialog::Projection {
             let result=match write {Ok(write)=>save(write.expected.clone(),write.next.clone()).await.map(|_|write),Err(error)=>Err(error)};
             p.send(ExportDialogAction::PresetResult {result:Box::new(result)});
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn atomic_presets_detect_stale_windows_and_keep_embedded_profile_bytes() {
-        let path =
-            std::env::temp_dir().join(format!("capy-export-store-{}.json", std::process::id()));
-        let empty = ExportPresets::default();
-        let mut next = empty.clone();
-        let mut recipe = ExportRecipe::web_share();
-        recipe.profile.profile = layer_core::color::ColorProfile::Icc(
-            layer_color::profile_bytes(&recipe.profile.profile)
-                .unwrap()
-                .into(),
-        );
-        next.save("My delivery", recipe.clone()).unwrap();
-        write(&path, &empty, &next).unwrap();
-        let readback = read(&path).unwrap();
-        assert_eq!(readback.recipe(4, Default::default()).unwrap(), recipe);
-        assert_eq!(write(&path, &empty, &empty).unwrap_err(), layer_ui::ColorFeatureError::PresetChanged);
-        assert_eq!(read(&path).unwrap(), next);
-        std::fs::write(&path, b"broken").unwrap();
-        assert_eq!(read(&path).unwrap(), empty);
-        assert!(write(&path, &next, &empty).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
-        write(&path, &empty, &next).unwrap();
-        assert_eq!(read(&path).unwrap(), next);
-        std::fs::remove_file(path).unwrap();
     }
 }

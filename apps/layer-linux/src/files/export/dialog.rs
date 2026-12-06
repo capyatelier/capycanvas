@@ -188,7 +188,7 @@ pub(super) async fn choose(w:&Rc<Workspace>,id:u32,snapshot:&DocumentExport)->Re
     let capabilities=ExportDialogCapabilities {formats:vec![ExportFormat::Png,ExportFormat::Tiff,ExportFormat::Jpeg,ExportFormat::Webp,ExportFormat::PngHdr,ExportFormat::JpegHdr,ExportFormat::AvifHdr,ExportFormat::Exr],profile_import:true};
     let view={let mut gpu=w.gpu.borrow_mut();gpu.as_mut().ok_or("Canvas unavailable")?.session.begin_export_dialog(id,ExportDialogContext::new(snapshot.clone(),capabilities,Vec::new()),library)?};
     let presentation=view.dialog;let copy=&view.copy;let localization=w.localization();let numeric=&view.numeric;
-    let dialog=adw::Dialog::builder().title(copy.title.as_ref()).content_width(480).content_height(680).build();dialog.set_widget_name("export-options");
+    let [width,height]=layer_ui::EXPORT_DIALOG_SIZE;let dialog=adw::Dialog::builder().title(copy.title.as_ref()).content_width(width as i32).content_height(height as i32).build();dialog.set_widget_name("export-options");
     let nav=adw::NavigationView::new();nav.set_widget_name("export-navigation");
     let export=gtk::Button::with_label(&copy.choose_file);export.set_widget_name("export-confirm");export.add_css_class("suggested-action");
     let links=adw::PreferencesGroup::new();

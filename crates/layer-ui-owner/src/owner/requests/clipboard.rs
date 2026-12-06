@@ -3,6 +3,7 @@ use crate::OwnerMsg;
 use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, FileHandle, ServiceError};
 use layer_ui::{DocumentDeliveryMessage, DocumentRequest, ImagePlacementContext, PasteMode, PixelClip, PreparedImages, RetainedClipboard};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use layer_render_wgpu::snapshot::CaptureControl;
 
 pub(super) const CLIP_MEDIA_TYPE: &str = "application/x-capycanvas-clip";
 
@@ -67,11 +68,11 @@ impl HostRequests {
         self.track(id, session);
         let working = session.engine().document().composition().color.space;
         let cancelled = self.running.get(&id).cloned().unwrap_or_default();
-        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(sources, working, &cancelled), context)));
+        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(sources, working, cancelled.cancellation_flag()), context)));
     }
 
-    pub(super) fn finish_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult, job: Arc<AtomicBool>) -> Option<Result<bool, String>> {
-        if job.load(Ordering::Relaxed) && !matches!(result, ClipResult::Published(_)) { return Some(Ok(false)); }
+    pub(super) fn finish_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult, job: CaptureControl) -> Option<Result<bool, String>> {
+        if job.is_cancelled() && !matches!(result, ClipResult::Published(_)) { return Some(Ok(false)); }
         self.running.insert(id, job);
         match self.advance_clip(session, id, result) {
             Ok(None) => None,

@@ -78,6 +78,7 @@ pub enum FormBlock<'a, I> {
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
+    Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
 }
 
 pub struct Form<'a, I> { pub blocks: Vec<FormBlock<'a, I>> }
@@ -112,6 +113,16 @@ impl Metrics {
         text.max(self.control) + self.gap
     }
     fn stage_height(&self, tile: f32) -> f32 { (tile * 0.62).min(self.control * 4.0) }
+    fn comparison_cells(&self, width: f32) -> [Rect; 2] {
+        let layout = layer_ui::comparison_layout(width);
+        let height = self.label.line_height + layout.height;
+        if layout.split {
+            let cell = (width - layout.gap) * 0.5;
+            [Rect::new(0.0, 0.0, cell, height), Rect::new(cell + layout.gap, 0.0, cell, height)]
+        } else {
+            [Rect::new(0.0, 0.0, width, height), Rect::new(0.0, height + self.gap, width, height)]
+        }
+    }
     fn tile_height(&self, tile: f32) -> f32 { self.stage_height(tile) + self.label.line_height + self.detail.line_height + self.gap * 2.0 }
 }
 
@@ -160,6 +171,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let rows = entries.len().div_ceil(columns) as f32;
                 rows * (m.tile_height(m.tile_width(width, columns)) + m.gap)
             }
+            FormBlock::Comparison { .. } => m.comparison_cells(width)[1].max_y() + m.gap,
         }
     }
 
@@ -204,6 +216,20 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
                         paint_tile(ctx, theme, &m, entry, cell, state);
+                    }
+                }
+                FormBlock::Comparison { labels, textures, aspect } => {
+                    for (index, cell) in m.comparison_cells(area.width).into_iter().enumerate() {
+                        let cell = cell.translate(area.x, area.y);
+                        let label = Rect::new(cell.x, cell.y, cell.width, m.label.line_height);
+                        ctx.declare(label).text(labels[index], m.detail, m.muted, TextAlign::Center).max_lines(Some(1)).finish();
+                        let stage = Rect::new(cell.x, label.max_y(), cell.width, cell.height - label.height);
+                        ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.palette.paper_tile_fill).finish();
+                        let fit = (stage.width / aspect.max(0.01)).min(stage.height);
+                        let image = Rect::new(stage.x + (stage.width - fit * aspect) * 0.5, stage.y + (stage.height - fit) * 0.5, fit * aspect, fit);
+                        if let Some(textures) = textures {
+                            ctx.declare(image).image(textures[index], [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+                        }
                     }
                 }
             }

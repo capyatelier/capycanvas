@@ -47,20 +47,20 @@ impl ExportDialogOutput {
 #[serde(rename_all = "snake_case")]
 pub enum ExportDialogPresetOperation { Save, Update, Remove, Reset }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExportDialogPresetWrite {
     pub expected: ExportPresets,
     pub next: ExportPresets,
     pub selected: usize,
     pub operation: ExportDialogPresetOperation,
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ExportDialogPreview {
     pub ready: bool,
     pub transparent: Option<bool>,
     pub range_exceeded: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ExportDialogAction {
     Edit { action: ExportDraftAction },
@@ -77,12 +77,14 @@ pub enum ExportDialogAction {
     RemoveLocation { enabled: bool },
     Rendition { sdr: bool },
     Profile { result: Result<ExportProfile, ColorFeatureError> },
+    PickProfile { index: usize },
     Preview { value: ExportDialogPreview },
     Navigate { page: ExportDialogPage },
     Back,
     Preset { index: usize },
     Name { value: String },
     BeginPreset { operation: ExportDialogPresetOperation },
+    SavePreset,
     PresetCancel,
     PresetResult { result: Box<Result<ExportDialogPresetWrite, ColorFeatureError>> },
 }
@@ -111,9 +113,17 @@ pub struct ExportDialogState {
     preview: ExportDialogPreview,
     recommend: bool,
     preview_sdr: bool,
+    preset_request: Option<ExportDialogPresetOperation>,
+    confirmed: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Debug)]
+pub struct ExportDialogPublished {
+    pub id: u32,
+    pub view: ExportDialogView,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ExportDialogView {
     pub dialog: DialogIntent,
     pub copy: ExportCopy,
@@ -122,7 +132,10 @@ pub struct ExportDialogView {
     pub fields: ExportRecipe<usize>,
     pub profile_revision: u64,
     pub original_profiles: Vec<ExportChoice<usize>>,
+    pub profiles: Vec<ExportChoice<usize>>,
     pub preview_revision: u64,
+    pub preview_ready: bool,
+    pub source_extent: [u32; 2],
     pub output: ExportDialogOutput,
     pub preview_sdr: bool,
     pub renditions: [ExportChoice<bool>; 2],
@@ -200,6 +213,7 @@ impl ExportDialogState {
             flatten: false, dither: false, clip: false, preset: 0, destination: 0, name: String::new(),
             preset_busy: false, preset_outcome: None, profile_error: None,
             profile_revision: 0, preview_revision: 1, preview: Default::default(), recommend: false, preview_sdr: false,
+            preset_request: None, confirmed: false,
         };
         state.load(recipe);
         if state.context.source.composition().color.depth.is_float() && state.supports_output(ExportDialogOutput::Native) {
@@ -294,6 +308,10 @@ impl ExportDialogState {
             A::MetadataKeep { value }=>{self.fields.metadata.keep=value;preview=false;}
             A::RemoveLocation { enabled }=>{self.fields.metadata.remove_location=enabled;preview=false;}
             A::Rendition { sdr }=>{self.preview_sdr=sdr&&matches!(self.output,ExportDialogOutput::Jpeg|ExportDialogOutput::Avif);edited=false;preview=false;}
+            A::PickProfile { index }=>{
+                let profile=self.profile(index).cloned().ok_or(ColorFeatureError::ProfileMissing)?;
+                return self.apply(A::Profile {result:Ok(profile)});
+            }
             A::Profile { result }=>match result {
                 Ok(profile)=>{self.edit(ExportDraftAction::Profile(profile));self.profile_error=None;self.profile_revision=self.profile_revision.wrapping_add(1);}
                 Err(error)=>self.profile_error=Some(error),
@@ -318,9 +336,16 @@ impl ExportDialogState {
                 } else {
                     self.preset_busy=true;
                     if operation==ExportDialogPresetOperation::Save {self.page=ExportDialogPage::SavePreset;self.name.clear();}
+                    else {self.preset_request=Some(operation);}
                 }
             }
-            A::PresetCancel=>{self.preset_busy=false;self.page=ExportDialogPage::Presets;edited=false;preview=false;}
+            A::SavePreset=>{
+                edited=false;preview=false;
+                if self.page!=ExportDialogPage::SavePreset {return Ok(());}
+                ExportPresets::validate_name(&self.name)?;
+                self.page=ExportDialogPage::Presets;self.preset_request=Some(ExportDialogPresetOperation::Save);
+            }
+            A::PresetCancel=>{self.preset_busy=false;self.preset_request=None;self.page=ExportDialogPage::Presets;edited=false;preview=false;}
             A::PresetResult { result }=>{
                 self.preset_busy=false;edited=false;preview=false;
                 if self.page==ExportDialogPage::SavePreset {self.page=ExportDialogPage::Presets;}
@@ -347,6 +372,16 @@ impl ExportDialogState {
         let selected=if operation==ExportDialogPresetOperation::Remove {3}else{view.index.unwrap_or(self.destination)};
         Ok(ExportDialogPresetWrite {expected:self.library.clone(),next,selected,operation})
     }
+    pub(crate) fn confirm(&mut self) -> Result<(), ColorFeatureError> {
+        self.recipe()?;
+        self.confirmed=true;
+        Ok(())
+    }
+    pub(crate) fn confirmed(&self) -> bool { self.confirmed }
+    pub(crate) fn take_preset_request(&mut self) -> Option<Result<ExportDialogPresetWrite, ColorFeatureError>> {
+        let operation=self.preset_request.take()?;
+        Some(self.preset_write(operation))
+    }
     pub fn print_profile(&self) -> Option<(ColorProfile, String, RenderingIntent)> {
         self.context.source.output().proof.as_ref().map(|proof|(proof.profile.clone(),proof.name.clone(),proof.conversion.intent))
     }
@@ -356,6 +391,8 @@ impl ExportDialogState {
         let color=self.context.source.composition().color;
         let hdr=self.output!=ExportDialogOutput::Sdr;
         let profile=&self.profiles[self.fields.profile];
+        let profiles=self.profiles.iter().enumerate().map(|(value,profile)|ExportChoice {value,label:if self.context.profiles.contains(profile)&&!matches!(profile.profile,ColorProfile::Builtin(_))
+            {ExportProfileCaption::Original {name:profile.name.clone()}.message(localizer).into()}else{profile.display_name(localizer).into()}}).collect();
         let original_profiles=self.context.profiles.iter().filter(|profile|!matches!(profile.profile,ColorProfile::Builtin(_)))
             .filter_map(|profile|self.profiles.iter().position(|value|value==profile).map(|value|ExportChoice {
                 value,label:ExportProfileCaption::Original {name:profile.name.clone()}.message(localizer).into(),
@@ -416,7 +453,8 @@ impl ExportDialogState {
         let transparent=self.preview.transparent.unwrap_or(true);
         ExportDialogView {
             dialog:copy.dialog,numeric:ExportNumericControls::default(),page:self.page,fields:self.fields.clone(),
-            profile_revision:self.profile_revision,original_profiles,preview_revision:self.preview_revision,output:self.output,preview_sdr:self.preview_sdr,
+            profile_revision:self.profile_revision,original_profiles,profiles,preview_revision:self.preview_revision,preview_ready:self.preview.ready,
+            source_extent:self.context.source.composition().size,output:self.output,preview_sdr:self.preview_sdr,
             comparison_labels:color_feature_copy::ComparisonCopy::new(localizer).output_labels(color.depth.is_float(),hdr,false,self.preview_sdr).map(Clone::clone),
             renditions:[ExportChoice {value:false,label:"HDR".into()},ExportChoice {value:true,label:"SDR".into()}],outputs,formats,backgrounds,
             depths:draft.choices.depths,intents:draft.choices.intents,
@@ -456,6 +494,23 @@ mod tests {
         },Vec::new()),ExportPresets::default()).unwrap()
     }
     fn view(state:&ExportDialogState)->ExportDialogView {state.view(&Localizer::shared(UiLanguage::English))}
+    #[test]
+    fn picked_profiles_and_named_preset_saves_reach_the_host_once() {
+        let mut state=state(Default::default());
+        let index=view(&state).profiles.iter().find(|choice|choice.label.contains("Display P3")).unwrap().value;
+        state.apply(ExportDialogAction::PickProfile {index}).unwrap();
+        assert_eq!(state.recipe().unwrap().profile,ExportProfile::builtin(RgbSpace::DisplayP3));
+        state.apply(ExportDialogAction::BeginPreset {operation:ExportDialogPresetOperation::Save}).unwrap();
+        assert_eq!((view(&state).page,state.take_preset_request().is_none()),(ExportDialogPage::SavePreset,true));
+        assert!(state.apply(ExportDialogAction::SavePreset).is_err(),"an empty name keeps the name page open");
+        state.apply(ExportDialogAction::Name {value:"Prints".into()}).unwrap();
+        state.apply(ExportDialogAction::SavePreset).unwrap();
+        let write=state.take_preset_request().unwrap().unwrap();
+        assert_eq!((write.operation,view(&state).page,view(&state).preset_busy),(ExportDialogPresetOperation::Save,ExportDialogPage::Presets,true));
+        assert!(state.take_preset_request().is_none());
+        state.confirm().unwrap();
+        assert!(state.confirmed());
+    }
     #[test]
     fn export_dialog_original_profiles_keep_localized_captions_and_catalog_indices() {
         let seed=state(Default::default());

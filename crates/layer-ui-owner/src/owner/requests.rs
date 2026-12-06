@@ -2,9 +2,14 @@ use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg, worker::SerialWorker};
 use ctk_runtime::platform::ShellHandle;
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
+use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
+use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
-use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, NewDrawingAction,
-    PhotoOpenPolicy, ScreenInfo, UiAction, UiChange, UiSession, snapshot::RequestProgress};
+use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview};
+use layer_ui::{ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
+    DocumentRequest, ExportDialogAction, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
+    ExportFormat, ExportPresets, ExportRecipe, ExportRepeat, HostRequestKind, Localizer, NewDrawingAction, PhotoOpenPolicy, ScreenInfo,
+    UiAction, UiChange, UiSession, snapshot::RequestProgress};
 use std::{collections::{HashMap, HashSet}, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 mod clipboard;
@@ -27,6 +32,25 @@ enum ResultKind {
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
     Clip(clipboard::ClipResult),
     Dropped(Vec<FileHandle>, Option<layer_core::Point>),
+    ExportSource(Result<(DocumentExport, ExportPresets), String>),
+    Exported(Result<(), String>, Result<(), ColorFeatureError>),
+    Preset(Result<ExportDialogPresetWrite, ColorFeatureError>),
+    Preview(u64, Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>),
+}
+
+type Pixels = ([u32; 2], Vec<u8>);
+
+struct ExportOrder {
+    source: DocumentExport,
+    context: Option<ContextCapture>,
+    recipe: ExportRecipe,
+    remember: Option<(ExportPresets, ExportPresets)>,
+}
+
+struct PreviewJob {
+    id: RequestId,
+    revision: u64,
+    control: CaptureControl,
 }
 
 pub(super) struct SaveDestination {
@@ -48,6 +72,11 @@ impl SaveDestination {
             .then_some(existing)
     }
 
+    fn writable(location: DocumentLocation) -> Option<Self> {
+        let path = location_path(&location);
+        (path.is_absolute() && std::fs::OpenOptions::new().write(true).open(&path).is_ok()).then_some(Self { location, path, expectation: None })
+    }
+
     fn chosen(file: &FileHandle, localization: &Localizer) -> Result<Self, String> {
         let location = native_location(file, localization)?;
         Ok(Self { location, path: file.local_path().map(Path::to_path_buf).unwrap_or_default(), expectation: None })
@@ -56,6 +85,12 @@ impl SaveDestination {
 
 fn location_path(location: &DocumentLocation) -> PathBuf {
     PathBuf::from(location.uri.strip_prefix("file://").unwrap_or(&location.uri))
+}
+
+fn document_folder(session: &Session) -> Option<FileHandle> {
+    session.state().document_file.location.as_ref()
+        .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
+        .filter(|folder| folder.is_absolute()).map(FileHandle::local)
 }
 
 fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooserRequest {
@@ -69,10 +104,66 @@ fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooser
         title: request.title(localization),
         accept_label: request.accept_label(localization),
         filters: vec![FileFilter { name, extensions }],
-        folder: session.state().document_file.location.as_ref()
-            .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
-            .filter(|folder| folder.is_absolute()).map(FileHandle::local),
+        folder: document_folder(session),
     }
+}
+
+fn export_chooser(recipe: &ExportRecipe, name: &str, session: &Session) -> FileChooserRequest {
+    let localization = session.localization();
+    let copy = layer_ui::color_feature_copy::ExportCopy::new(localization);
+    FileChooserRequest {
+        mode: FileChooserMode::Save { name: recipe.filename(name) },
+        title: copy.title.clone(),
+        accept_label: copy.export.clone(),
+        filters: vec![FileFilter { name: recipe.format.localized_name(localization), extensions: recipe.format.extensions().to_vec() }],
+        folder: document_folder(session),
+    }
+}
+
+fn presets_path(services: &dyn HostServices) -> Result<Option<PathBuf>, String> {
+    services.storage_roots().map(|roots| roots.map(|roots| roots.export_presets()))
+}
+
+fn comparison_rgba(preview: &SnapshotPreview) -> Pixels {
+    let checker = layer_ui::TRANSPARENCY_CHECKER.map(|gray| gray.linear()[0]);
+    let width = preview.extent[0].max(1);
+    let rgba = preview.pixels.iter().enumerate().flat_map(|(i, pixel)| {
+        let rgb = layer_ui::color_comparison::over_checker(*pixel, [i as u32 % width, i as u32 / width], checker);
+        let [r, g, b] = rgb.map(|v| (preview.space.encode(v).clamp(0., 1.) * 255.).round() as u8);
+        [r, g, b, 255]
+    }).collect();
+    (preview.extent, rgba)
+}
+
+fn render_comparison(gpu: &SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: &ExportRecipe, control: &CaptureControl, before: bool,
+) -> Result<(Option<Pixels>, Option<bool>, layer_host::export::RecipePreview), ColorFeatureError> {
+    let space = layer_core::color::RgbSpace::Srgb;
+    let bounds = layer_ui::color_comparison::RASTER_BOUNDS;
+    let before = before.then(|| {
+        let mut renderer = gpu.capture(capture.clone(), control.clone()).map_err(|e| e.to_string())?;
+        let (preview, transparent) = renderer.preview_document_with_coverage(bounds, space, 1.)?;
+        Ok::<_, ColorFeatureError>((comparison_rgba(&preview), transparent))
+    }).transpose()?;
+    let mut renderer = gpu.capture(capture, control.clone()).map_err(|e| e.to_string())?;
+    let after = layer_host::export::preview_recipe(&mut renderer, bounds, space, 1., recipe)?;
+    let (pixels, transparent) = before.unzip();
+    Ok((pixels, transparent, after))
+}
+
+fn write_export(gpu: &SnapshotGpu, order: ExportOrder, path: &Path, control: CaptureControl, presets: Option<PathBuf>, localization: &Localizer,
+) -> ResultKind {
+    let ExportOrder { mut source, context, recipe, remember } = order;
+    let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
+    let result = context.map_or(Ok(()), |context| context.install(&mut source.capture)).and_then(|()| {
+        let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
+        layer_host::export::write_capture(gpu, source.capture, &recipe, path, control.clone(), publish)
+            .map(drop).map_err(|reason| reason.message(localization))
+    });
+    let remembered = match (&result, remember, presets) {
+        (Ok(()), Some((expected, next)), Some(path)) if expected != next => layer_host::export::write_presets(&path, &expected, &next),
+        _ => Ok(()),
+    };
+    ResultKind::Exported(result, remembered)
 }
 
 pub struct HostCompletion {
@@ -128,21 +219,27 @@ fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> 
 
 pub(super) struct HostRequests {
     worker: SerialWorker,
+    previews: SerialWorker,
     owner: OwnerSender,
+    comp: CompSender,
     services: Arc<dyn HostServices>,
     platform: Arc<dyn PlatformServices>,
-    running: HashMap<RequestId, Arc<AtomicBool>>,
+    running: HashMap<RequestId, CaptureControl>,
     progress: HashMap<RequestId, Arc<RequestProgress>>,
     dialogs: HashSet<RequestId>,
+    exports: HashMap<RequestId, ExportOrder>,
+    preview: Option<PreviewJob>,
+    before: Option<(RequestId, Option<bool>)>,
     next_job: u64,
     drops: HashMap<RequestId, (Vec<FileHandle>, Option<layer_core::Point>)>,
     opening: usize,
 }
 
 impl HostRequests {
-    pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, platform, running: HashMap::new(),
-            progress: HashMap::new(), dialogs: HashSet::new(), next_job: 0, drops: HashMap::new(), opening: 0 })
+    pub(super) fn new(owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>, platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
+        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, previews: SerialWorker::new("capy-export-previews")?, owner, comp, services, platform,
+            running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), preview: None, before: None,
+            next_job: 0, drops: HashMap::new(), opening: 0 })
     }
 
     pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, files: Vec<FileHandle>, center: Option<layer_core::Point>) {
@@ -159,7 +256,7 @@ impl HostRequests {
         self.progress.insert(id, Arc::new(RequestProgress { job: self.next_job, title: request.progress_title(session.localization()), cancellable: true }));
     }
 
-    fn retire(&mut self, id: &RequestId) -> Option<Arc<AtomicBool>> {
+    fn retire(&mut self, id: &RequestId) -> Option<CaptureControl> {
         self.progress.remove(id);
         self.running.remove(id)
     }
@@ -200,7 +297,7 @@ impl HostRequests {
             OpenOrigin::Request(batch) => batch,
         };
         if let Err(error) = result { batch.error.get_or_insert(error); }
-        let cancelled = self.running.get(&batch.id).is_some_and(|job| job.load(Ordering::Relaxed));
+        let cancelled = self.running.get(&batch.id).is_some_and(CaptureControl::is_cancelled);
         if !cancelled && let Some(file) = batch.rest.next() {
             self.open(file, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
             return Ok(None);
@@ -226,6 +323,122 @@ impl HostRequests {
         }));
     }
 
+    fn export_step(&mut self, id: RequestId, repeat: Option<ExportRepeat>, session: &mut Session) -> Result<u32, String> {
+        let request = id.request;
+        let services = self.services.clone();
+        if session.export_dialog_confirmed(request) {
+            let localization = session.localization().clone();
+            let order = ExportOrder {
+                source: session.export_dialog_source(request)?, context: None,
+                recipe: session.export_dialog_recipe(request).map_err(|error| error.message(&localization))?,
+                remember: session.export_dialog_remember_write(request).ok(),
+            };
+            self.choose_export(id, session, order, None)
+        } else if self.dialogs.contains(&id) {
+            if let Some(write) = session.take_export_preset_request(request) {
+                let path = presets_path(services.as_ref());
+                self.submit(id, move || ResultKind::Preset(write.and_then(|write| match path? {
+                    Some(path) => layer_host::export::write_presets(&path, &write.expected, &write.next).map(|()| write),
+                    None => Ok(write),
+                })));
+            }
+            self.request_preview(id, session);
+            Ok(0)
+        } else if let Some(last) = repeat {
+            let order = ExportOrder { source: session.capture_project_export(request)?, context: Some(session.engine().backend().capture_context()?),
+                recipe: last.recipe, remember: None };
+            self.choose_export(id, session, order, Some(last.location))
+        } else {
+            let mut source = session.capture_project_export(request)?;
+            let context = session.engine().backend().capture_context()?;
+            let color = source.composition().color;
+            let localization = session.localization().clone();
+            self.running.insert(id, CaptureControl::default());
+            self.submit(id, move || ResultKind::ExportSource(context.install(&mut source.capture).and_then(|()| {
+                let presets = presets_path(services.as_ref())?.map_or(Ok(ExportPresets::default()), |path| layer_host::export::read_presets(&path))?;
+                presets.validate_profiles(color).map_err(|error| error.preset_message(&localization))?;
+                Ok((source, presets))
+            })));
+            Ok(0)
+        }
+    }
+
+    fn choose_export(&mut self, id: RequestId, session: &Session, order: ExportOrder, repeat: Option<DocumentLocation>) -> Result<u32, String> {
+        let DocumentRequest::Export { name, .. } = session.document_request(id.request)? else { return Err("Not an export".into()) };
+        let chooser = export_chooser(&order.recipe, name, session);
+        self.exports.insert(id, order);
+        self.running.insert(id, CaptureControl::default());
+        match repeat {
+            Some(location) => self.submit(id, move || ResultKind::Reused(SaveDestination::writable(location), chooser)),
+            None => self.choose(id, chooser),
+        }
+        Ok(0)
+    }
+
+    fn begin_dialog(&mut self, id: RequestId, session: &mut Session, source: DocumentExport, presets: ExportPresets) -> Result<UiChange, String> {
+        let capabilities = ExportDialogCapabilities { profile_import: false, formats: vec![ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Jpeg,
+            ExportFormat::Webp, ExportFormat::PngHdr, ExportFormat::JpegHdr, ExportFormat::AvifHdr, ExportFormat::Exr] };
+        let profiles = layer_ui::ExportForm::new_localized(session.engine().document(), session.localization()).profiles;
+        session.begin_export_dialog(id.request, ExportDialogContext::new(source, capabilities, profiles), presets)?;
+        self.dialogs.insert(id);
+        self.request_preview(id, session);
+        Ok(UiChange { revision: session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() })
+    }
+
+    fn request_preview(&mut self, id: RequestId, session: &Session) {
+        let Some(published) = session.export_dialog().filter(|published| published.id == id.request) else { return };
+        let revision = published.view.preview_revision;
+        if self.preview.as_ref().is_some_and(|job| job.id == id && job.revision == revision) { return; }
+        if let Some(job) = self.preview.take() { job.control.cancel(); }
+        let (Ok(recipe), Ok(source), Ok(gpu)) = (session.export_dialog_recipe(id.request), session.export_dialog_source(id.request),
+            session.engine().backend().snapshot_gpu()) else { return };
+        let control = CaptureControl::default();
+        let before = self.before.filter(|(shown, _)| *shown == id).map(|(_, transparent)| transparent);
+        self.preview = Some(PreviewJob { id, revision, control: control.clone() });
+        let owner = self.owner.clone();
+        let _ = self.previews.submit(move || {
+            let images = render_comparison(&gpu, source.capture, &recipe, &control, before.is_none()).map(|(pixels, transparent, after)| {
+                let preview = ExportDialogPreview { ready: !after.range_blocked, transparent: transparent.or(before.flatten()), range_exceeded: after.range_blocked };
+                (pixels, comparison_rgba(after.sdr_base.as_ref().unwrap_or(&after.after)), preview)
+            });
+            owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Preview(revision, images) }));
+        });
+    }
+
+    fn show_preview(&mut self, id: RequestId, revision: u64, images: Result<(Option<Pixels>, Pixels, ExportDialogPreview), ColorFeatureError>,
+    ) -> Option<ExportDialogPreview> {
+        if self.preview.as_ref().is_none_or(|job| job.id != id || job.revision != revision || job.control.is_cancelled()) { return None; }
+        let (before, after, preview) = images.ok()?;
+        let upload = |texture_id: u64, ([width, height], rgba): Pixels| CompMsg::UploadTexture {
+            key: TextureKey { namespace: crate::capy_app::COMPARISON_NAMESPACE, id: texture_id, sub_id: u64::from(id.request), revision },
+            pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba,
+        };
+        if let Some(before) = before {
+            self.before = Some((id, preview.transparent));
+            let _ = self.comp.send(upload(layer_ui_app::COMPARISON_TEXTURE_IDS[0], before));
+        }
+        let _ = self.comp.send(upload(layer_ui_app::COMPARISON_TEXTURE_IDS[1], after));
+        Some(preview)
+    }
+
+    fn begin_export(&mut self, id: RequestId, session: &mut Session, destination: SaveDestination, job: CaptureControl) -> Result<(), String> {
+        let order = self.exports.remove(&id).ok_or("Export was not prepared")?;
+        let DocumentRequest::Export { owner, .. } = *session.document_request(id.request)? else { return Err("Not an export".into()) };
+        let extension = destination.path.extension().and_then(|v| v.to_str()).unwrap_or("");
+        if !order.recipe.format.accepts_extension(extension) {
+            return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: order.recipe.format.extension().into() }
+                .message(session.localization()));
+        }
+        session.prepare_export(id.request, owner, order.recipe.clone(), destination.location.clone())?;
+        let gpu = session.engine().backend().snapshot_gpu()?;
+        let presets = presets_path(self.services.as_ref())?;
+        let localization = session.localization().clone();
+        self.running.insert(id, job.clone());
+        self.track(id, session);
+        self.submit(id, move || write_export(&gpu, order, &destination.path, job, presets, &localization));
+        Ok(())
+    }
+
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
         let owner = self.owner.clone();
         if !self.worker.submit(move || owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: job() }))) {
@@ -239,7 +452,7 @@ impl HostRequests {
     ) -> Result<u32, String> {
         let mut regions = super::service_fullscreen_requests(session, shell)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies) = (Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports) = (Vec::new(), Vec::new(), Vec::new());
         for req in &session.state().requests {
             let id = RequestId { tab, drawing, request: req.id };
             if self.running.contains_key(&id) { continue; }
@@ -247,8 +460,8 @@ impl HostRequests {
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
                     let settings = settings.clone();
-                    self.submit(id, move || ResultKind::Action(services.settings_path()
-                        .and_then(|path| path.map_or(Ok(()), |path| write_settings(&path, &settings)))));
+                    self.submit(id, move || ResultKind::Action(services.storage_roots()
+                        .and_then(|roots| roots.map_or(Ok(()), |roots| write_settings(&roots.settings(), &settings)))));
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
@@ -266,13 +479,25 @@ impl HostRequests {
                     new.push(id);
                     continue;
                 }
+                HostRequestKind::Document { request: DocumentRequest::Export { repeat, .. } } => {
+                    exports.push((id, repeat.clone()));
+                    continue;
+                }
                 HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
                 HostRequestKind::Document { request: DocumentRequest::Paste { .. } } => self.read_clipboard(id),
                 _ => continue,
             }
-            self.running.insert(id, Arc::default());
+            self.running.insert(id, CaptureControl::default());
         }
-        self.dialogs.retain(|id| id.tab != tab || id.drawing != drawing || new.contains(id));
+        let open: Vec<_> = new.iter().chain(exports.iter().map(|(id, _)| id)).copied().collect();
+        self.dialogs.retain(|id| id.tab != tab || id.drawing != drawing || open.contains(id));
+        if let Some(job) = self.preview.take_if(|job| !self.dialogs.contains(&job.id)) { job.control.cancel(); }
+        for (id, repeat) in exports {
+            regions |= match self.export_step(id, repeat, session) {
+                Ok(regions) => regions,
+                Err(error) => session.complete_document_request(id.request, Err(error))?.regions,
+            };
+        }
         for id in new {
             if self.dialogs.insert(id) {
                 regions |= session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen, untitled } })?.regions;
@@ -288,7 +513,7 @@ impl HostRequests {
     fn create(&mut self, id: RequestId, session: &mut Session) -> Result<u32, String> {
         let Some(order) = session.new_drawing_order().cloned() else { return Ok(session.complete_document_request(id.request, Ok(false))?.regions) };
         let localization = session.localization().clone();
-        self.running.insert(id, Arc::default());
+        self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
         self.load(OpenOrigin::Request(batch), move |_| order.project(order.paper.fallback(), &localization).map(|drawing| (drawing, None, None)));
         Ok(0)
@@ -296,16 +521,16 @@ impl HostRequests {
 
     pub(super) fn cancel(&self, job: u64) -> bool {
         self.progress.iter().find(|(_, progress)| progress.job == job)
-            .and_then(|(id, _)| self.running.get(id)).inspect(|flag| flag.store(true, Ordering::Relaxed)).is_some()
+            .and_then(|(id, _)| self.running.get(id)).inspect(|job| job.cancel()).is_some()
     }
 
-    fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: Arc<AtomicBool>) {
+    fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: CaptureControl) {
         let capture = CapturedSave::new(session, id.request, destination).and_then(|save| {
             let renderer = session.engine().backend();
             Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
         });
         self.submit(id, move || ResultKind::Saved(capture.and_then(|(save, context, gpu)| {
-            save.write(&job, |capture, cancelled| {
+            save.write(job.cancellation_flag(), |capture, cancelled| {
                 context.install(capture)?;
                 Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
             })
@@ -315,12 +540,43 @@ impl HostRequests {
     pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
+        let completion = match completion.result {
+            ResultKind::Preview(revision, images) => {
+                let Some(preview) = self.show_preview(id, revision, images) else { return Ok(None) };
+                let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
+                let change = session.dispatch(UiAction::ExportDialog { id: id.request, action: ExportDialogAction::Preview { value: preview } })?;
+                return Ok(selected.then_some(change));
+            }
+            ResultKind::Preset(result) => {
+                let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
+                let action = ExportDialogAction::PresetResult { result: Box::new(result) };
+                let change = session.dispatch(UiAction::ExportDialog { id: id.request, action })?;
+                return Ok(selected.then_some(change));
+            }
+            result => result,
+        };
         let Some(job) = self.retire(&id) else { return Ok(None) };
-        let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
-        let cancelled = job.load(Ordering::Relaxed);
+        let Some((session, selected)) = requester(tabs, active, id) else {
+            self.exports.remove(&id);
+            return Ok(None);
+        };
+        let cancelled = job.is_cancelled();
+        let exporting = matches!(session.document_request(id.request), Ok(DocumentRequest::Export { .. }));
         let saving = matches!(session.document_request(id.request), Ok(DocumentRequest::Save { .. }));
         let placing = matches!(session.document_request(id.request), Ok(DocumentRequest::Place));
-        let result = match completion.result {
+        let result = match completion {
+            ResultKind::Reused(Some(destination), _) if exporting && !cancelled => match self.begin_export(id, session, destination, job) {
+                Ok(()) => return Ok(None),
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::Picked(Ok(choice)) if exporting && !cancelled => match choice.first().map(|file| SaveDestination::chosen(&file, session.localization())) {
+                Some(Ok(destination)) => match self.begin_export(id, session, destination, job) {
+                    Ok(()) => return Ok(None),
+                    Err(error) => session.complete_document_request(id.request, Err(error)),
+                },
+                Some(Err(error)) => session.complete_document_request(id.request, Err(error)),
+                None => session.complete_document_request(id.request, Ok(false)),
+            },
             ResultKind::Reused(Some(destination), _) if !cancelled => {
                 self.running.insert(id, job.clone());
                 self.track(id, session);
@@ -367,7 +623,17 @@ impl HostRequests {
                 }
             }
             ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false).map_err(String::from)),
-            ResultKind::Saved(result) => finish_save(session, id.request, result, &job),
+            ResultKind::Saved(result) => finish_save(session, id.request, result, job.cancellation_flag()),
+            ResultKind::ExportSource(Ok((source, presets))) => match self.begin_dialog(id, session, source, presets) {
+                Ok(change) => Ok(change),
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::ExportSource(Err(error)) => session.complete_document_request(id.request, Err(error)),
+            ResultKind::Exported(result, remembered) => {
+                let change = finish_export(session, id.request, result, &job);
+                if let Err(reason) = remembered { session.set_host_error_copy(Some(DocumentHostErrorCopy::ExportPreferences(reason))); }
+                change
+            }
             ResultKind::Clip(result) => match self.finish_clip(session, id, result, job) {
                 Some(outcome) => session.complete_document_request(id.request, outcome),
                 None => return Ok(None),
@@ -377,7 +643,9 @@ impl HostRequests {
             ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Stopped => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some("File worker stopped".into()) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
+            ResultKind::Preview(..) | ResultKind::Preset(_) => unreachable!("handled before retiring the job"),
         }?;
+        self.exports.remove(&id);
         Ok(selected.then_some(result))
     }
 }
@@ -445,6 +713,14 @@ pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32
             Ok(change)
         }
         Err(_) if cancelled.load(Ordering::Relaxed) => session.complete_document_request(id, Ok(false)),
+        Err(error) => session.complete_document_request(id, Err(error)),
+    }
+}
+
+fn finish_export(session: &mut Session, id: u32, result: Result<(), String>, job: &CaptureControl) -> Result<UiChange, String> {
+    match result {
+        Ok(()) => session.complete_document_request(id, Ok(true)),
+        Err(_) if job.is_cancelled() => session.complete_document_request(id, Ok(false)),
         Err(error) => session.complete_document_request(id, Err(error)),
     }
 }

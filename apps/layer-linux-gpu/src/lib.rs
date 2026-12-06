@@ -88,8 +88,8 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::canvas::platform()
     }
 
-    fn settings_path(&self) -> Result<Option<PathBuf>, String> {
-        layer_linux_common::storage::installation_roots().map(|roots| roots.map(|r| r.settings()))
+    fn storage_roots(&self) -> Result<Option<layer_ui_owner::StorageRoots>, String> {
+        layer_linux_common::storage::installation_roots().map(Option::<&_>::cloned)
     }
 
     fn workspaces_dir(&self) -> Option<PathBuf> {

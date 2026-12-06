@@ -39,6 +39,58 @@ pub fn write_recipe(
     }.map_err(ColorFeatureError::from)
 }
 
+static PRESETS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn read_presets(path: &std::path::Path) -> Result<layer_ui::ExportPresets, String> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(layer_ui::ExportPresets::default()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut bytes = Vec::new();
+    file.take(layer_ui::ExportPresets::MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(layer_ui::ExportPresets::restore(&bytes))
+}
+
+/// Replaces the stored presets only while they still equal `expected`.
+pub fn write_presets(path: &std::path::Path, expected: &layer_ui::ExportPresets, next: &layer_ui::ExportPresets) -> Result<(), ColorFeatureError> {
+    let _lock = PRESETS_LOCK.lock().map_err(|e| e.to_string())?;
+    if read_presets(path)? != *expected {
+        return Err(ColorFeatureError::PresetChanged);
+    }
+    let bytes = next.encode()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    layer_core::package::session_store::atomic_publish(path, |file| file.write_all(&bytes).map_err(|e| e.to_string()), || Ok(()))
+        .map_err(ColorFeatureError::from)
+}
+
+/// Renders one frozen delivery and publishes it only after `publish` agrees.
+pub fn write_capture(
+    gpu: &SnapshotGpu,
+    capture: layer_core::authored::ArtworkCapture,
+    recipe: &ExportRecipe,
+    path: &std::path::Path,
+    control: CaptureControl,
+    publish: impl FnOnce() -> Result<(), String>,
+) -> Result<u64, ColorFeatureError> {
+    let composition = capture.composition();
+    recipe.validate_for_composition(composition)?;
+    let extent = recipe.output_extent(composition.size)?;
+    let metadata = recipe.delivery_metadata_for_artwork(&capture.artwork)?;
+    let mut renderer = gpu.capture(capture, control).map_err(|e| e.to_string())?;
+    renderer.set_output_extent(extent)?;
+    renderer.set_output_metadata(metadata)?;
+    let mut clipped = 0;
+    layer_core::package::session_store::atomic_publish(path, |file| {
+        clipped = write_recipe(&mut renderer, file, recipe).map_err(|reason| reason.diagnostic())?.clipped_channels;
+        Ok(())
+    }, publish)?;
+    Ok(clipped)
+}
+
 pub struct RecipePreview {
     pub after: SnapshotPreview,
     /// The decoded SDR base of a gain-map delivery.
@@ -493,5 +545,36 @@ mod tests {
         assert!(photo.interpretation.depth.is_float());
         drop((task, host));
         layer_render_wgpu::finish_shader_compiler_shutdown();
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+    #[test]
+    fn atomic_presets_detect_stale_windows_and_keep_embedded_profile_bytes() {
+        let path =
+            std::env::temp_dir().join(format!("capy-export-store-{}.json", std::process::id()));
+        let empty = layer_ui::ExportPresets::default();
+        let mut next = empty.clone();
+        let mut recipe = ExportRecipe::web_share();
+        recipe.profile.profile = layer_core::color::ColorProfile::Icc(
+            layer_color::profile_bytes(&recipe.profile.profile)
+                .unwrap()
+                .into(),
+        );
+        next.save("My delivery", recipe.clone()).unwrap();
+        write_presets(&path, &empty, &next).unwrap();
+        let readback = read_presets(&path).unwrap();
+        assert_eq!(readback.recipe(4, Default::default()).unwrap(), recipe);
+        assert_eq!(write_presets(&path, &empty, &empty).unwrap_err(), layer_ui::ColorFeatureError::PresetChanged);
+        assert_eq!(read_presets(&path).unwrap(), next);
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(read_presets(&path).unwrap(), empty);
+        assert!(write_presets(&path, &next, &empty).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken");
+        write_presets(&path, &empty, &next).unwrap();
+        assert_eq!(read_presets(&path).unwrap(), next);
+        std::fs::remove_file(path).unwrap();
     }
 }

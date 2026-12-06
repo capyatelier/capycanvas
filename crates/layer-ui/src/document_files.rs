@@ -225,7 +225,11 @@ impl DocumentRequest {
         localization.text(id)
     }
     pub fn progress_title(&self, localization: &Localizer) -> std::sync::Arc<str> {
-        match self { Self::Open => localization.text(MessageId::COMMON_OPENING_FILES), _ => self.title(localization) }
+        match self {
+            Self::Open => localization.text(MessageId::COMMON_OPENING_FILES),
+            Self::Export { .. } => localization.text(MessageId::COLOR_FEATURES_EXPORT_EXPORTING),
+            _ => self.title(localization),
+        }
     }
     pub fn accept_label(&self, localization: &Localizer) -> std::sync::Arc<str> {
         localization.text(match self {
@@ -811,6 +815,25 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn export_dialog_print_profile(&self,id:u32)->Result<Option<(layer_core::color::ColorProfile,String,layer_core::color::RenderingIntent)>,String> {
         Ok(self.export_dialog_state(id)?.print_profile())
+    }
+    pub fn export_dialog(&self) -> Option<crate::ExportDialogPublished> {
+        let (id, state) = self.files.export_dialog.as_ref().filter(|(_, state)| !state.confirmed())?;
+        Some(crate::ExportDialogPublished { id: *id, view: state.view(self.localization()) })
+    }
+    pub fn export_dialog_confirmed(&self, id: u32) -> bool {
+        self.files.export_dialog.as_ref().is_some_and(|(request, state)| *request == id && state.confirmed())
+    }
+    pub fn take_export_preset_request(&mut self, id: u32) -> Option<Result<ExportDialogPresetWrite, ColorFeatureError>> {
+        self.files.export_dialog.as_mut().filter(|(request, _)| *request == id)?.1.take_preset_request()
+    }
+    pub(super) fn respond_export_dialog(&mut self, id: u32, export: bool) -> Result<u32, String> {
+        if !export { return Ok(self.complete_document_request(id, Ok(false))?.regions); }
+        self.document_request(id)?;
+        let localization = self.localization().clone();
+        let state = self.files.export_dialog.as_mut().filter(|(request, _)| *request == id).map(|(_, state)| state)
+            .ok_or_else(|| FileFailure::NotExportRequest.message(&localization))?;
+        state.confirm().map_err(|error| error.message(&localization))?;
+        Ok(regions::HOST)
     }
     pub fn export_dialog_source(&self,id:u32)->Result<DocumentExport,String> {Ok(self.export_dialog_state(id)?.context.source.clone())}
     pub fn export_dialog_library(&self,id:u32)->Result<ExportPresets,String> {Ok(self.export_dialog_state(id)?.library.clone())}

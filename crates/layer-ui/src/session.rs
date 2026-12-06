@@ -4679,6 +4679,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.prepare_export(id, owner, recipe, location)?;
                 (0, false)
             }
+            UiAction::ExportDialog { id, action } => {
+                self.export_dialog_action(id, action)?;
+                (HOST, false)
+            }
+            UiAction::RespondExportDialog { id, export } => (self.respond_export_dialog(id, export)?, false),
             UiAction::CompleteRequest { id, error } => {
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);

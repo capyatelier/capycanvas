@@ -41,6 +41,7 @@ pub const PROOF_DIAL_NAMESPACE: u32 = 3;
 pub const BRUSH_SWATCH_NAMESPACE: u32 = 4;
 pub const WAVEFORM_NAMESPACE: u32 = 5;
 pub const FILTER_PREVIEW_NAMESPACE: u32 = 6;
+pub const COMPARISON_NAMESPACE: u32 = 7;
 
 pub fn filter_preview_key(id: &str, revision: Option<u64>) -> TextureKey {
     TextureKey { namespace: FILTER_PREVIEW_NAMESPACE, id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
@@ -289,7 +290,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn workspaces_dir(&self) -> Option<PathBuf>;
     fn system_status(&self) -> Option<(SystemStatus, std::time::Duration)> { None }
     fn window_control_order(&self) -> Option<ctk::WindowControlOrder> { None }
-    fn settings_path(&self) -> Result<Option<PathBuf>, String> {
+    fn storage_roots(&self) -> Result<Option<layer_host::StorageRoots>, String> {
         Ok(None)
     }
     fn wants_launch_probe(&self) -> bool {
