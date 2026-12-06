@@ -47,6 +47,11 @@ pub enum FormControl<'a, I> {
     Detail { value: &'a str, next: bool },
     MenuBelow(&'a str),
     Check(bool),
+    Affixed { field: Option<&'a TextField>, prefix: &'a str, unit: &'a str, chars: usize, menu: bool },
+    Toggle { icon: &'static str, on: bool },
+    Status { text: &'a str, problem: bool },
+    Tile(FormEntry<'a>),
+    Summary(FormEntry<'a>),
 }
 
 pub struct FormSetting<'a, I> {
@@ -66,6 +71,24 @@ pub struct FormRow<'a, I> {
     pub control: FormControl<'a, I>,
     pub enabled: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Caption { #[default] Hidden, Before, Above }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellSpacing { #[default] Tight, Group }
+
+pub struct FormCell<'a, I> { pub row: FormRow<'a, I>, pub caption: Caption, pub grow: f32, pub attached: bool }
+
+impl<'a, I> From<FormRow<'a, I>> for FormCell<'a, I> {
+    fn from(row: FormRow<'a, I>) -> Self {
+        let grow = if matches!(row.control, FormControl::Menu(_)) { 1.0 } else { 0.0 };
+        Self { row, caption: Caption::Hidden, grow, attached: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewSize { pub bounds: [f32; 2], pub fit: [f32; 2] }
 
 impl<I> FormRow<'_, I> {
     fn subtitle(&self) -> &str {
@@ -149,7 +172,9 @@ pub enum FormBlock<'a, I> {
     Picker { id: I, stage: ColorStage<'a> },
     Curve { id: I, curve: CurveEditor<'a>, square: bool, readouts: Option<[FormField<'a, I>; 2]>, reset: &'a str },
     Image { texture: Option<u64>, aspect: f32 },
-    Inline(Vec<FormRow<'a, I>>),
+    Inline { cells: Vec<FormCell<'a, I>>, spacing: CellSpacing },
+    Panes { lead: Form<'a, I>, main: Form<'a, I>, minimum: [f32; 2] },
+    Preview { id: I, entry: FormEntry<'a>, note: &'a str, sizes: [PreviewSize; 2] },
 }
 
 impl<I: Hash> FormBlock<'_, I> {
@@ -159,9 +184,9 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::Heading(text) | Self::Note(text) => hash_key((kind, text)),
             Self::Row(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
-            | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } => hash_key((kind, id)),
-            Self::Inline(rows) => hash_key((kind, rows.first().map(|row| &row.id))),
-            Self::Comparison { .. } | Self::Image { .. } => hash_key((kind, index)),
+            | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
+            Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
+            Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } => hash_key((kind, index)),
         }
     }
 }
@@ -191,7 +216,8 @@ pub type SliderThumb<'b, O, I> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, FormP
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FormStyle { #[default] Preferences, Sheet, Compact, Panel }
 
-struct Metrics { control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
+#[derive(Clone, Copy)]
+struct Metrics { narrow: bool, control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
     ink: Color, muted: Color, fg: Color, dim: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, f: FormMetrics }
 
 impl Metrics {
@@ -213,7 +239,7 @@ impl Metrics {
             FormStyle::Panel => (c.text, c.secondary_text),
             FormStyle::Preferences | FormStyle::Sheet | FormStyle::Compact => (c.view_foreground, c.view_foreground.with_alpha(c.view_foreground.0[3] * m.form.dim_opacity)),
         };
-        Self { control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
+        Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
             ink: c.text, muted: c.secondary_text, fg, dim, off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, f: m.form }
     }
@@ -228,8 +254,25 @@ impl Metrics {
             FormControl::Switch(_) if self.panel => self.control,
             FormControl::Switch(_) => self.f.switch_size[1],
             FormControl::Check(_) => self.label.line_height.max(self.check().1),
+            FormControl::Tile(_) | FormControl::Summary(_) => self.f.tile_thumb + self.f.tile_pad[0] * 2.0,
+            FormControl::Status { .. } => self.detail.line_height,
             _ => self.f.field_height,
         }
+    }
+    fn affixed_width(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, prefix: &str, unit: &str, chars: usize, menu: bool) -> f32 {
+        let digits = ctx.measure_text("0", self.label, None).width * chars as f32;
+        self.f.affix_pad * 2.0 + self.f.spin_pad * 2.0 + self.affix(ctx, prefix) + digits.ceil() + self.affix(ctx, unit) + if menu { self.f.toggle_width } else { 0.0 }
+    }
+    fn affix(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, text: &str) -> f32 {
+        if text.is_empty() { 0.0 } else { ctx.measure_text(text, self.detail, None).width.ceil() + self.f.affix_pad * 0.5 }
+    }
+    fn field_fill(&self, enabled: bool) -> Color {
+        self.fg.with_alpha(self.fg.0[3] * self.f.field_fill * if enabled { 1.0 } else { 0.5 })
+    }
+    fn preview_size(&self, sizes: &[PreviewSize; 2]) -> PreviewSize { sizes[usize::from(self.narrow)] }
+    fn preview_height(&self, sizes: &[PreviewSize; 2], note: &str) -> f32 {
+        self.preview_size(sizes).bounds[1] + self.f.preview_gap + self.label.line_height
+            + if note.is_empty() { 0.0 } else { self.cell_gap + self.detail.line_height }
     }
     fn chips<'e>(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, entries: &'e [FormEntry<'_>], width: f32) -> Vec<(Rect, &'e FormEntry<'e>)> {
         let (mut x, mut y) = (0.0_f32, 0.0_f32);
@@ -302,6 +345,16 @@ impl Metrics {
     }
 }
 
+fn panes(m: &Metrics, minimum: [f32; 2], width: f32) -> (Metrics, [Rect; 2]) {
+    let gap = m.f.pane_gap;
+    if layer_ui::dialog_panes_fit(width, minimum, gap) {
+        let lead = minimum[0];
+        return (Metrics { narrow: false, ..*m }, [Rect::new(0.0, 0.0, lead, 0.0), Rect::new(lead + gap, 0.0, width - lead - gap, 0.0)]);
+    }
+    let lead = minimum[0].min(width);
+    (Metrics { narrow: true, ..*m }, [Rect::new(((width - lead) * 0.5).floor(), 0.0, lead, 0.0), Rect::new(0.0, 0.0, width, 0.0)])
+}
+
 const SUBTITLE_SCALE: f32 = 1.2;
 const SPIN_MIN_TEXT: &str = "000";
 
@@ -318,6 +371,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let span = match &row.control {
             FormControl::Switch(_) if m.panel => theme.metrics.prop_toggle_width,
             FormControl::Switch(_) => m.f.switch_size[0],
+            FormControl::Options(options) if !m.boxed && !m.panel => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.f.toggle_width + m.f.well_pad))
+                .sum::<f32>() + m.f.well_pad * 2.0,
             FormControl::Options(options) => options.iter().map(|o| o.icon.map_or(text(o.label) + m.pad * 2.0, |_| m.control)).sum::<f32>()
                 .max(m.control * options.len() as f32),
             FormControl::Menu(label) if !m.boxed => theme.menu_button_natural_width(m.menu(), ctx.tone, false,
@@ -337,6 +392,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Color(_) => m.control * 2.0,
             FormControl::Next | FormControl::MenuBelow(_) => theme.metrics.icon.md,
             FormControl::Check(_) => m.check().1,
+            FormControl::Affixed { prefix, unit, chars, menu, .. } => m.affixed_width(ctx, prefix, unit, *chars, *menu),
+            FormControl::Toggle { .. } => m.f.toggle_width,
+            FormControl::Status { text, .. } => ctx.measure_text(text, m.detail, None).width.ceil(),
+            FormControl::Tile(entry) | FormControl::Summary(entry) => m.f.tile_thumb + m.f.caption_gap + m.f.tile_pad[0] + m.f.tile_pad[1]
+                + ctx.measure_text(entry.label, m.heading, None).width.ceil().max(ctx.measure_text(entry.detail, m.detail, None).width.ceil()),
         };
         span.min(width * share)
     }
@@ -366,7 +426,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     }
 
     pub fn layout(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, width: f32, style: FormStyle) -> FormLayout {
-        let m = Metrics::new(theme, style);
+        self.layout_in(ctx, theme, width, &Metrics::new(theme, style))
+    }
+
+    fn layout_in(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, width: f32, m: &Metrics) -> FormLayout {
+        let m = *m;
         let mut out = FormLayout::default();
         let mut y = 0.0;
         let mut open: Option<usize> = None;
@@ -426,6 +490,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let height = match block {
                 FormBlock::Heading(_) if m.panel => m.heading.line_height + m.pad,
                 FormBlock::Heading("") => 0.0,
+                FormBlock::Heading(_) if !m.boxed => m.heading.line_height + m.f.group_header_gap,
                 FormBlock::Heading(_) => m.f.group_header + m.f.group_header_gap,
                 FormBlock::Note(text) if m.panel => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
                 FormBlock::Note(text) => ctx.measure_text(text, m.subtitle, Some(width)).height,
@@ -444,10 +509,13 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Swatches { chips, add, .. } => (chips.len() + usize::from(add.is_some())).div_ceil(m.chip_columns(width)) as f32 * (m.control + m.gap),
                 FormBlock::Picker { stage, .. } => ColorPanelStage::bare_height(width, stage.hdr_range.is_some()) + m.gap,
                 FormBlock::Image { .. } => layer_ui::comparison_layout(width).height * 2.0,
-                FormBlock::Inline(rows) => self.inline_widths(ctx, theme, &m, rows, width).into_iter().zip(rows).map(|(cell, row)| match row.control {
-                    FormControl::Check(_) => m.check_label_height(ctx, row.label, cell) + m.check_pad() * 2.0,
-                    _ => m.control_height(&row.control),
-                }).fold(m.label.line_height, f32::max),
+                FormBlock::Inline { cells, spacing } => self.inline_cells(ctx, theme, &m, cells, *spacing, width).1,
+                FormBlock::Panes { lead, main, minimum } => {
+                    let (narrow, [lead_area, main_area]) = panes(&m, *minimum, width);
+                    let heights = [lead.layout_in(ctx, theme, lead_area.width, &narrow).height, main.layout_in(ctx, theme, main_area.width, &narrow).height];
+                    if narrow.narrow { heights[0] + m.f.pane_gap + heights[1] } else { heights[0].max(heights[1]) }
+                }
+                FormBlock::Preview { sizes, note, .. } => m.preview_height(sizes, note),
             };
             out.slots.push(FormSlot { area: Rect::new(x, y, w, height), card: open, separator, edges: [first, false], suffix: false });
             y += height;
@@ -457,14 +525,86 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         out
     }
 
+    fn inline_cells(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], spacing: CellSpacing, width: f32) -> (Vec<Rect>, f32) {
+        let gap = match spacing { CellSpacing::Tight => m.f.cell_gap, CellSpacing::Group => m.group_gap };
+        let naturals: Vec<f32> = cells.iter().map(|cell| self.cell_natural(ctx, theme, m, cell).min(width)).collect();
+        let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+        for (index, cell) in cells.iter().enumerate() {
+            match runs.last_mut() {
+                Some(run) if cell.attached => run.end = index + 1,
+                _ => runs.push(index..index + 1),
+            }
+        }
+        let span = |run: &std::ops::Range<usize>| naturals[run.clone()].iter().sum::<f32>();
+        let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut used = 0.0;
+        for run in runs {
+            match lines.last_mut() {
+                Some(line) if used + gap + span(&run) <= width => { used += gap + span(&run); line.end = run.end; }
+                _ => { used = span(&run); lines.push(run); }
+            }
+        }
+        let mut rects = vec![Rect::new(0.0, 0.0, 0.0, 0.0); cells.len()];
+        let mut y = 0.0;
+        for line in &lines {
+            let gaps = cells[line.clone()].iter().skip(1).filter(|cell| !cell.attached).count() as f32 * gap;
+            let spare = (width - naturals[line.clone()].iter().sum::<f32>() - gaps).max(0.0);
+            let grow: f32 = cells[line.clone()].iter().map(|cell| cell.grow).sum();
+            let mut x = 0.0;
+            for index in line.clone() {
+                if index > line.start && !cells[index].attached { x += gap; }
+                let w = naturals[index] + if grow > 0.0 { spare * cells[index].grow / grow } else { 0.0 };
+                rects[index] = Rect::new(x, y, w, 0.0);
+                x += w;
+            }
+            let height = line.clone().map(|index| self.cell_height(ctx, m, &cells[index], rects[index].width)).fold(0.0, f32::max);
+            for index in line.clone() { rects[index].height = height; }
+            y += height + gap;
+        }
+        (rects, (y - gap).max(0.0))
+    }
+
+    fn cell_natural(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cell: &FormCell<'_, I>) -> f32 {
+        let row = &cell.row;
+        let control = match row.control {
+            FormControl::Check(_) => {
+                let word = if m.panel { ctx.measure_text(row.label, m.label, None).width.ceil() }
+                    else { row.label.split_whitespace().map(|word| ctx.measure_text(word, m.label, None).width.ceil()).fold(0.0, f32::max) };
+                m.check_pad() * 2.0 + m.check().1 + m.check_gap() + word
+            }
+            FormControl::Menu(_) if cell.grow > 0.0 && cell.caption == Caption::Hidden => 0.0,
+            _ => Some(self.control_width(ctx, theme, m, row, f32::MAX)).filter(|width| *width < f32::MAX).unwrap_or(0.0),
+        };
+        match cell.caption {
+            Caption::Hidden => control,
+            Caption::Before => ctx.measure_text(row.label, m.label, None).width.ceil() + m.f.caption_gap + control,
+            Caption::Above => ctx.measure_text(row.label, m.detail, None).width.ceil().max(control),
+        }
+    }
+
+    fn cell_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, m: &Metrics, cell: &FormCell<'_, I>, width: f32) -> f32 {
+        let control = match cell.row.control {
+            FormControl::Check(_) => m.check_label_height(ctx, cell.row.label, width) + m.check_pad() * 2.0,
+            _ => m.control_height(&cell.row.control),
+        };
+        match cell.caption {
+            Caption::Above => m.detail.line_height + m.f.subtitle_gap + control,
+            Caption::Hidden | Caption::Before => control.max(m.label.line_height),
+        }
+    }
+
     pub fn height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, width: f32, style: FormStyle) -> f32 {
         self.layout(ctx, theme, width, style).height
     }
 
     pub fn paint<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, style: FormStyle, binding: &mut FormBinding<'_, O, I>) {
-        let m = Metrics::new(theme, style);
+        self.paint_in(ctx, theme, rect, &Metrics::new(theme, style), binding);
+    }
+
+    fn paint_in<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, m: &Metrics, binding: &mut FormBinding<'_, O, I>) {
+        let m = *m;
         let c = &theme.palette;
-        let layout = self.layout(ctx, theme, rect.width, style);
+        let layout = self.layout_in(ctx, theme, rect.width, &m);
         let visible = binding.clip.translate(0.0, ctx.scroll_y());
         let radius = m.f.list_radius;
         for card in &layout.cards {
@@ -491,14 +631,25 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             match block {
                 FormBlock::Heading("") => {}
                 FormBlock::Heading(text) => {
-                    let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
+                    let top = if m.panel { area.max_y() - m.heading.line_height - m.gap } else if !m.boxed { area.y }
+                        else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
                     let line = Rect::new(area.x, top, area.width, m.heading.line_height);
                     ctx.declare(line).text(*text, m.heading, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
                 }
                 FormBlock::Note(text) => {
                     ctx.declare(area).text(*text, m.subtitle, m.muted, TextAlign::Start).max_lines(None).finish();
                 }
-                FormBlock::Inline(rows) => self.paint_inline(ctx, theme, &m, rows, area, binding),
+                FormBlock::Inline { cells, spacing } => self.paint_inline(ctx, theme, &m, cells, *spacing, area, binding),
+                FormBlock::Panes { lead, main, minimum } => {
+                    let (narrow, [lead_area, main_area]) = panes(&m, *minimum, area.width);
+                    let lead_height = lead.layout_in(ctx, theme, lead_area.width, &narrow).height;
+                    let main_top = if narrow.narrow { lead_height + m.f.pane_gap } else { 0.0 };
+                    let rows = binding.rows.take();
+                    lead.paint_in(ctx, theme, Rect::new(area.x + lead_area.x, area.y, lead_area.width, lead_height), &narrow, binding);
+                    main.paint_in(ctx, theme, Rect::new(area.x + main_area.x, area.y + main_top, main_area.width, (area.height - main_top).max(0.0)), &narrow, binding);
+                    binding.rows = rows;
+                }
+                FormBlock::Preview { id, entry, note, sizes } => paint_preview(ctx, theme, &m, binding, FormPart { item: *id, target: FormTarget::Activate }, entry, note, m.preview_size(sizes), area),
                 FormBlock::Row(row) => {
                     let radii = Radii::new(if slot.edges[0] { radius } else { 0.0 }, if slot.edges[0] { radius } else { 0.0 },
                         if slot.edges[1] { radius } else { 0.0 }, if slot.edges[1] { radius } else { 0.0 });
@@ -724,28 +875,31 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         }
     }
 
-    fn paint_inline<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, rows: &[FormRow<'_, I>], area: Rect, binding: &mut FormBinding<'_, O, I>) {
-        let mut x = area.x;
-        for (row, width) in rows.iter().zip(self.inline_widths(ctx, theme, m, rows, area.width)) {
-            let cell = Rect::new(x, area.y, width, area.height);
-            x += width + m.group_gap;
-            self.paint_control(ctx, theme, m, row, cell, cell, Radii::ZERO, binding);
+    #[allow(clippy::too_many_arguments)]
+    fn paint_inline<O: Copy + Eq + Hash>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, cells: &[FormCell<'_, I>], spacing: CellSpacing, area: Rect,
+        binding: &mut FormBinding<'_, O, I>) {
+        let (rects, _) = self.inline_cells(ctx, theme, m, cells, spacing, area.width);
+        for (cell, rect) in cells.iter().zip(rects) {
+            let rect = rect.translate(area.x, area.y);
+            let ink = if cell.row.enabled { m.fg } else { m.off };
+            let control = match cell.caption {
+                Caption::Hidden => rect,
+                Caption::Before => {
+                    let width = ctx.measure_text(cell.row.label, m.label, None).width.ceil();
+                    let label = Rect::new(rect.x, rect.y + ((rect.height - m.label.line_height) * 0.5).round(), width, m.label.line_height);
+                    ctx.declare(label).text(cell.row.label, m.label, ink, TextAlign::Start).max_lines(Some(1)).finish();
+                    Rect::new(label.max_x() + m.f.caption_gap, rect.y, (rect.max_x() - label.max_x() - m.f.caption_gap).max(0.0), rect.height)
+                }
+                Caption::Above => {
+                    let caption = Rect::new(rect.x, rect.y, rect.width, m.detail.line_height);
+                    ctx.declare(caption).text(cell.row.label, m.detail, if cell.row.enabled { m.dim } else { m.off }, TextAlign::Start)
+                        .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                    let top = caption.max_y() + m.f.subtitle_gap;
+                    Rect::new(rect.x, top, rect.width, (rect.max_y() - top).max(0.0))
+                }
+            };
+            self.paint_control(ctx, theme, m, &cell.row, control, control, Radii::ZERO, binding);
         }
-    }
-
-    fn inline_widths(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, rows: &[FormRow<'_, I>], width: f32) -> Vec<f32> {
-        let widths: Vec<Option<f32>> = rows.iter().map(|row| match row.control {
-            FormControl::Menu(_) => None,
-            FormControl::Check(_) => {
-                let word = if m.panel { ctx.measure_text(row.label, m.label, None).width.ceil() }
-                    else { row.label.split_whitespace().map(|word| ctx.measure_text(word, m.label, None).width.ceil()).fold(0.0, f32::max) };
-                Some(m.check_pad() * 2.0 + m.check().1 + m.check_gap() + word)
-            }
-            _ => Some(self.control_width(ctx, theme, m, row, width)),
-        }).collect();
-        let fixed: f32 = widths.iter().flatten().sum::<f32>() + m.group_gap * rows.len().saturating_sub(1) as f32;
-        let fills = widths.iter().filter(|w| w.is_none()).count().max(1) as f32;
-        widths.into_iter().map(|w| w.unwrap_or(((width - fixed) / fills).max(0.0))).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -810,6 +964,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 ToggleSwitch { class, rect: switch, on: *on, state }.paint(ctx, theme);
             }
             FormControl::Options(options) => {
+                let control = if m.boxed || m.panel { control } else {
+                    let well = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
+                    ctx.declare(well).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius + m.f.well_pad)).fill(m.field_fill(row.enabled)).finish();
+                    Rect::new(well.x + m.f.well_pad, well.y + m.f.well_pad, well.width - m.f.well_pad * 2.0, well.height - m.f.well_pad * 2.0)
+                };
                 let width = control.width / options.len().max(1) as f32;
                 let mut items = Vec::with_capacity(options.len());
                 for (index, option) in options.iter().enumerate() {
@@ -1007,7 +1166,121 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform },
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
+            FormControl::Affixed { field, prefix, unit, menu, .. } => {
+                let pill = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
+                ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(m.field_fill(row.enabled)).finish();
+                let (lead, trail, chevron) = (m.affix(ctx, prefix), m.affix(ctx, unit), if *menu { m.f.toggle_width } else { 0.0 });
+                let ink = if row.enabled { m.dim } else { m.off };
+                let text_top = pill.y + ((pill.height - m.detail.line_height) * 0.5).round();
+                if !prefix.is_empty() {
+                    ctx.declare(Rect::new(pill.x + m.f.affix_pad, text_top, lead, m.detail.line_height)).text(*prefix, m.detail, ink, TextAlign::Start).max_lines(Some(1)).finish();
+                }
+                let input = Rect::new(pill.x + m.f.affix_pad + lead, pill.y, (pill.width - m.f.affix_pad * 2.0 - lead - trail - chevron).max(0.0), pill.height);
+                paint_field(ctx, theme, binding, FormField { item: row.id, field: *field, name: row.label, invalid: false },
+                    FieldSlot { placeholder: "", rect: input, enabled: row.enabled, class: CapyTextInput::Spin });
+                if !unit.is_empty() {
+                    ctx.declare(Rect::new(input.max_x() + m.f.affix_pad * 0.5, text_top, trail, m.detail.line_height)).text(*unit, m.detail, ink, TextAlign::Start).max_lines(Some(1)).finish();
+                }
+                if *menu {
+                    let side = pill.height - m.f.tile_pad[0] * 2.0;
+                    let r = Rect::new(pill.max_x() - m.f.tile_pad[0] - side, pill.y + m.f.tile_pad[0], side, side);
+                    let state = bind_control(ctx, binding, part(FormTarget::Activate), r, row.enabled, MountedFocus::Button, |r| {
+                        let mut node = named(Role::Button, r);
+                        node.set_has_popup(accesskit::HasPopup::Menu);
+                        node
+                    });
+                    Button::new(CapyButton::Ghost, r).icon(theme.metrics.icons.dropdown_arrow).state(state).paint(ctx, theme);
+                }
+            }
+            FormControl::Toggle { icon, on } => {
+                let r = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
+                paint_toggle(ctx, theme, binding, part(FormTarget::Activate), &FormToggle { icon, label: row.label, on: *on, enabled: row.enabled }, r);
+            }
+            FormControl::Status { text, problem } => {
+                let ink = if *problem { theme.palette.error } else if row.enabled { m.dim } else { m.off };
+                let r = Rect::new(control.x, control.y + ((control.height - m.detail.line_height) * 0.5).round(), control.width, m.detail.line_height);
+                ctx.declare(r).text(*text, m.detail, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            }
+            FormControl::Tile(entry) => {
+                let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), tile, row.enabled, MountedFocus::Button, |r| choice_node(Role::Button, entry, r));
+                let (tint, border) = selection(theme, false, state);
+                ctx.declare(tile).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(m.field_fill(row.enabled)).finish();
+                ctx.declare(tile).shape(ShapeKind::Circle).radii(Radii::uniform(m.f.field_radius)).fill(tint).border(border).finish();
+                paint_tile_content(ctx, theme, m, entry, tile, text_ink);
+            }
+            FormControl::Summary(entry) => {
+                let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));
+                paint_tile_content(ctx, theme, m, entry, tile, text_ink);
+            }
         }
+    }
+}
+
+fn paint_tile_content<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, tile: Rect, ink: Color) {
+    let [pad, end] = m.f.tile_pad;
+    let thumb = Rect::new(tile.x + pad, tile.y + pad, m.f.tile_thumb, m.f.tile_thumb);
+    let radii = Radii::uniform(m.f.field_radius - 1.0);
+    match (entry.image, entry.swatch, entry.icon) {
+        (Some(texture), _, _) => { ctx.declare(thumb).radii(radii).image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish(); }
+        (None, Some(swatch), _) => { ctx.declare(thumb).radii(radii).fill(swatch.color).border(Border::new(theme.palette.border, theme.metrics.border.thin)).finish(); }
+        (None, None, Some(icon)) => {
+            let size = theme.metrics.icon.md;
+            ctx.declare(Rect::new(thumb.x + (thumb.width - size) * 0.5, thumb.y + (thumb.height - size) * 0.5, size, size)).icon_id(ctk_scene::IconId::intern(icon), m.dim, Some(size)).finish();
+        }
+        (None, None, None) => {}
+    }
+    let x = thumb.max_x() + m.f.caption_gap;
+    let width = (tile.max_x() - end - x).max(0.0);
+    let lines = m.heading.line_height + if entry.detail.is_empty() { 0.0 } else { m.detail.line_height };
+    let top = tile.y + ((tile.height - lines) * 0.5).round();
+    ctx.declare(Rect::new(x, top, width, m.heading.line_height)).text(entry.label, m.heading, ink, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    if !entry.detail.is_empty() {
+        ctx.declare(Rect::new(x, top + m.heading.line_height, width, m.detail.line_height)).text(entry.detail, m.detail, m.dim, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_preview<O: Copy + Eq + Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, part: FormPart<I>,
+    entry: &FormEntry<'_>, note: &str, size: PreviewSize, area: Rect,
+) {
+    let [width, height] = size.bounds;
+    let card = Rect::new(area.x + ((area.width - width) * 0.5).floor(), area.y, width, height);
+    let state = bind_control(ctx, binding, part, card, entry.enabled, MountedFocus::Button, |r| labeled_node(Role::Button, "", entry.label, Some(r)));
+    let (tint, border) = selection(theme, false, state);
+    let radii = Radii::uniform(m.f.preview_radius);
+    ctx.declare(card).shape(ShapeKind::Circle).radii(radii).fill(theme.palette.view).finish();
+    ctx.declare(card).shape(ShapeKind::Circle).radii(radii).fill(tint).border(border).finish();
+    if let Some(swatch) = entry.swatch {
+        let aspect = swatch.aspect.unwrap_or(1.0).max(0.01);
+        let [fit_w, fit_h] = size.fit;
+        let side = (fit_w / aspect).min(fit_h);
+        let sheet = Rect::new((card.x + (width - side * aspect) * 0.5).round(), (card.y + (height - side) * 0.5).round(), (side * aspect).round().max(4.0), side.round().max(4.0));
+        let c = &theme.palette;
+        ctx.box_shadows(sheet, Radii::ZERO, ShapeKind::Circle, &[
+            BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 2.0, spread: 0.0 },
+            BoxShadow { color: c.card_far_shadow, offset: [0.0, 4.0], blur: 14.0, spread: 0.0 },
+        ]);
+        ctx.declare(sheet).fill(swatch.color).finish();
+    }
+    let caption = Rect::new(area.x, card.max_y() + m.f.preview_gap, area.width, m.label.line_height);
+    let name = TypeStyle { weight: 600.0, ..m.label };
+    let separator = format!(" · {}", entry.detail);
+    let widths = [ctx.measure_text(entry.label, name, None).width.ceil(), if entry.detail.is_empty() { 0.0 } else { ctx.measure_text(&separator, m.label, None).width.ceil() }];
+    let left = caption.x + ((caption.width - widths[0] - widths[1]) * 0.5).max(0.0).floor();
+    ctx.declare(Rect::new(left, caption.y, widths[0].min(caption.width), caption.height)).text(entry.label, name, m.fg, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    if !entry.detail.is_empty() {
+        let x = left + widths[0];
+        ctx.declare(Rect::new(x, caption.y, (caption.max_x() - x).max(0.0), caption.height)).text(separator.as_str(), m.label, m.dim, TextAlign::Start)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+    }
+    if !note.is_empty() {
+        ctx.declare(Rect::new(area.x, caption.max_y() + m.cell_gap, area.width, m.detail.line_height)).text(note, m.detail, m.fg, TextAlign::Center)
+            .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     }
 }
 
@@ -1571,7 +1844,7 @@ mod tests {
         let inline = |id, label, control| FormRow { id, label, description: "", control, enabled: true };
         let compact = Form { blocks: vec![
             row(6, "Width", FormControl::Switch(false)),
-            FormBlock::Inline(vec![inline(7, "Pixels", FormControl::Menu("Pixels")), inline(8, "Relative", FormControl::Check(false))]),
+            FormBlock::Inline { cells: vec![inline(7, "Pixels", FormControl::Menu("Pixels")).into(), inline(8, "Relative", FormControl::Check(false)).into()], spacing: CellSpacing::Group },
             FormBlock::Note("Current size"),
         ] };
         let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None, glass: None }, label: "", selected, icon: None, ink: None };

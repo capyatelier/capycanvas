@@ -11370,6 +11370,50 @@ fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_t
 }
 
 #[test]
+fn dlg_1_new_drawing_floats_gtks_two_panes_inline_rows_and_footer_then_stacks_when_narrow() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{DialogHeaderAction, NewDrawingAction};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap, 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let at = |host: &WorkspaceHost, item, target| node_bounds(host, dialog_node(item, target));
+    let (preview, name) = (at(&host, D::Preview, T::Activate), at(&host, D::Name, T::Field));
+    assert!(preview.max_x() < name.x && (preview.y - name.y).abs() < 4.0, "preview pane {preview:?} sits left of the form pane {name:?}");
+    let row = |items: &[(D, T)]| items.iter().map(|(item, target)| { let r = at(&host, *item, *target); r.y + r.height * 0.5 }).collect::<Vec<_>>();
+    for line in [row(&[(D::Width, T::Field), (D::Link, T::Activate), (D::Height, T::Field), (D::Unit, T::Activate), (D::Orientation, T::Option(0))]),
+        row(&[(D::Space, T::Activate), (D::Depth, T::Activate), (D::Blending, T::Activate)]), row(&[(D::Paper, T::Activate), (D::PaperColor, T::Activate)]),
+        row(&[(D::Presets, T::Activate), (D::Header(DialogHeaderAction::Cancel), T::Activate), (D::Header(DialogHeaderAction::Primary), T::Activate)])] {
+        assert!(line.iter().all(|y| (y - line[0]).abs() < 1.0), "one GTK row: {line:?}");
+    }
+    let (presets, cancel, create) = (at(&host, D::Presets, T::Activate), at(&host, D::Header(DialogHeaderAction::Cancel), T::Activate),
+        at(&host, D::Header(DialogHeaderAction::Primary), T::Activate));
+    assert!(presets.x < preview.max_x() && presets.max_x() < cancel.x && cancel.max_x() < create.x && presets.y > at(&host, D::PaperColor, T::Activate).max_y(),
+        "footer holds Presets at the start and Cancel then Create at the end");
+    assert!(at(&host, D::Resolution, T::Activate).x > at(&host, D::Resolution, T::Field).x, "common resolutions open from the field's chevron");
+
+    let center = |r: ctk_scene::Rect| [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center(preview), [1200.0, 900.0], 1_000_000);
+    let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center(preview), [1200.0, 900.0], 1_100_000);
+    assert!(down.ui_actions().chain(up.ui_actions()).any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Presets }), "the preview opens Presets");
+    let link = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center(at(&host, D::Link, T::Activate)), [1200.0, 900.0], 1_200_000);
+    let linked = host.pointer_event(ContactPhase::Up, PointerButton::Primary, center(at(&host, D::Link, T::Activate)), [1200.0, 900.0], 1_300_000);
+    assert!(link.ui_actions().chain(linked.ui_actions()).any(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Linked { .. } })));
+    let _ = a11y_action(&mut host, accesskit::Action::Focus, dialog_node(D::Name, T::Field), None, 2_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 2_100_000);
+    assert!(entered.ui_actions().any(|a| *a == UiAction::NewDrawing { action: NewDrawingAction::Create }), "Enter in the name creates, as GTK's entry activate");
+
+    for t in 0..30 { host.build_scene([560.0, 900.0], 1.0, Some(true), 3_000_000 + t * 20_000_000); }
+    let (preview, name) = (at(&host, D::Preview, T::Activate), at(&host, D::Name, T::Field));
+    assert!(preview.max_y() < name.y && preview.height < 200.0, "below the shared fit width the preview {preview:?} stacks above the form {name:?} at its short size");
+}
+
+#[test]
 fn preferences_dialog_pages_and_switches_save_shared_settings_and_progress_cancels_its_job() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{HostRequestKind, PreferenceKind, SettingsPage};

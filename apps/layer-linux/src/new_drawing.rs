@@ -465,9 +465,10 @@ impl NewDrawing {
             colors.attach(&cell, column, 0, span, 1);
             (label, choice)
         };
-        let (space_label, space) = captioned(0, 4, "new-drawing-space");
-        let (depth_label, depth) = captioned(4, 5, "new-drawing-depth");
-        let (blending_label, blending) = captioned(9, 4, "new-drawing-blending");
+        let [space_span, depth_span, blending_span] = layer_ui::NEW_DRAWING_COLOR_SPANS.map(i32::from);
+        let (space_label, space) = captioned(0, space_span, "new-drawing-space");
+        let (depth_label, depth) = captioned(space_span, depth_span, "new-drawing-depth");
+        let (blending_label, blending) = captioned(space_span + depth_span, blending_span, "new-drawing-blending");
         let color_section = section(&color_heading, &colors);
 
         let paper_heading = heading();

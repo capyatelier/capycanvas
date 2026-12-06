@@ -79,7 +79,7 @@ pub struct DialogHeader {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DialogFrame { Editor, Alert { prefer_wide: bool } }
+pub enum DialogFrame { Editor, Plain, Alert { prefer_wide: bool } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DialogIntent {
@@ -91,6 +91,7 @@ pub struct DialogIntent {
 impl DialogIntent {
     pub const fn editor(primary: Option<DialogPrimary>) -> Self { Self { frame: DialogFrame::Editor, role: DialogRole::Editor, modal: true, primary } }
     pub const fn alert_editor(primary: Option<DialogPrimary>, prefer_wide: bool) -> Self { Self { frame: DialogFrame::Alert { prefer_wide }, ..Self::editor(primary) } }
+    pub const fn plain_editor(primary: Option<DialogPrimary>) -> Self { Self { frame: DialogFrame::Plain, ..Self::editor(primary) } }
     pub const fn canvas_panel(modal: bool) -> Self { Self { frame: DialogFrame::Editor, role: DialogRole::CanvasPanel, modal, primary: Some(DialogPrimary::Action) } }
     pub const fn progress() -> Self { Self { frame: DialogFrame::Alert { prefer_wide: false }, role: DialogRole::Alert, modal: true, primary: None } }
     pub const fn alert() -> Self { Self { frame: DialogFrame::Alert { prefer_wide: false }, role: DialogRole::Alert, modal: true, primary: Some(DialogPrimary::Action) } }
@@ -190,8 +191,10 @@ pub fn color_editor_layout(width: f32, minimum: [f32; 2]) -> ColorEditorLayout {
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct NewDrawingLayout { pub single_pane: bool, pub preview: [i32; 2], pub fit: [i32; 2] }
+pub const NEW_DRAWING_PANES: [f32; 2] = [232., 320.];
+pub const NEW_DRAWING_COLOR_SPANS: [u8; 3] = [4, 5, 4];
 pub fn new_drawing_layout(width: f32) -> NewDrawingLayout {
-    let single_pane = !dialog_panes_fit(width, [232., 320.], 24.);
+    let single_pane = !dialog_panes_fit(width, NEW_DRAWING_PANES, 24.);
     NewDrawingLayout { single_pane, preview: [232, if single_pane { 140 } else { 250 }],
         fit: [196, if single_pane { 104 } else { 214 }] }
 }

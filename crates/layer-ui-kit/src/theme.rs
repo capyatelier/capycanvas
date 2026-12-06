@@ -450,6 +450,20 @@ pub struct FormMetrics {
     pub swatch_ring_opacity: f32,
     pub swatch_empty_opacity: f32,
     pub swatch_outline: [f32; 2],
+    pub pane_gap: f32,
+    pub cell_gap: f32,
+    pub caption_gap: f32,
+    pub affix_pad: f32,
+    pub toggle_width: f32,
+    pub well_pad: f32,
+    pub field_fill: f32,
+    pub tile_thumb: f32,
+    pub tile_pad: [f32; 2],
+    pub preview_radius: f32,
+    pub preview_gap: f32,
+    pub page_pad: [f32; 3],
+    pub page_title_gap: f32,
+    pub footer_rule_pad: f32,
 }
 
 impl FormMetrics {
@@ -508,6 +522,20 @@ impl FormMetrics {
         swatch_ring_opacity: 0.15,
         swatch_empty_opacity: 0.1,
         swatch_outline: [2.0, 2.0],
+        pane_gap: 24.0,
+        cell_gap: 6.0,
+        caption_gap: 10.0,
+        affix_pad: 10.0,
+        toggle_width: 26.0,
+        well_pad: 3.0,
+        field_fill: 0.07,
+        tile_thumb: 36.0,
+        tile_pad: [4.0, 12.0],
+        preview_radius: 22.0,
+        preview_gap: 8.0,
+        page_pad: [18.0, 20.0, 16.0],
+        page_title_gap: 14.0,
+        footer_rule_pad: 16.0,
     };
 
     pub fn sidebar_width(&self, dialog_width: f32) -> f32 {

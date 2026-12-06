@@ -13,10 +13,11 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
-    ColorStage, Form, FormBlock, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle, FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, TileSize,
+    Caption, CellSpacing, ColorStage, Form, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
+    FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, PreviewSize, TileSize,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
-use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind}};
+use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
@@ -25,7 +26,7 @@ use crate::property_nodes::PropertyTarget;
 pub enum DialogItem {
     Header(DialogHeaderAction),
     Name, Width, Height, Link, Unit, Orientation, Resolution, Resolutions, Space, Depth, Blending,
-    Presets, Paper, PaperColor,
+    Presets, Preview, Paper, PaperColor,
     PresetSearch, PresetTabs, PresetTiles, SavePreset, DeletePreset, PresetName, PresetGroup,
     PaperTiles, Relief, Transparent, PaperColors, AddPaperColor,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
@@ -365,7 +366,7 @@ impl<'a> OpenDialog<'a> {
                         |unit| new_drawing(NewDrawingAction::Unit { unit }))),
                     (D::Orientation, T::Option(index), _) => action(NewDrawingAction::Orientation {
                         orientation: if index == 0 { Orientation::Portrait } else { Orientation::Landscape } }),
-                    (D::Resolutions, _, _) => Some(menu(&view.copy.common_resolutions,
+                    (D::Resolution, T::Activate, _) => Some(menu(&view.copy.common_resolutions,
                         view.resolutions.iter().map(|c| (c.value, format!("{} · {}", c.label, c.purpose), c.enabled)), setup.resolution,
                         |value| new_drawing(NewDrawingAction::Resolution { value: f64::from(value) }))),
                     (D::Space, _, _) => Some(menu(&view.copy.space, view.spaces.iter().map(|c| (c.value, c.label.to_string(), true)), setup.color.space,
@@ -374,7 +375,7 @@ impl<'a> OpenDialog<'a> {
                         |depth| new_drawing(NewDrawingAction::Depth { depth }))),
                     (D::Blending, _, _) => Some(menu(&view.copy.blending, view.blendings.iter().map(|c| (c.value, c.label.to_string(), true)), setup.blend_space,
                         |blending| new_drawing(NewDrawingAction::Blending { blending }))),
-                    (D::Presets, _, _) => action(NewDrawingAction::Presets),
+                    (D::Presets | D::Preview, _, _) => action(NewDrawingAction::Presets),
                     (D::Paper, _, _) => action(NewDrawingAction::Paper),
                     (D::PaperColor, _, _) => action(NewDrawingAction::PaperColor),
                     (D::PresetTabs, T::Option(index), _) => action(NewDrawingAction::Tab { index }),
@@ -395,7 +396,7 @@ impl<'a> OpenDialog<'a> {
                     }
                     (D::PaperTiles, T::Option(index), Some(NewDrawingDrawerView::Paper { tiles, .. })) =>
                         action(NewDrawingAction::PickPaper { id: tiles.get(index)?.id.as_deref().map(str::to_owned) }),
-                    (D::Transparent, _, Some(NewDrawingDrawerView::PaperColor(drawer))) => action(NewDrawingAction::Transparent { transparent: !drawer.transparent }),
+                    (D::Transparent, T::Option(index), Some(NewDrawingDrawerView::PaperColor(_))) => action(NewDrawingAction::Transparent { transparent: index == 1 }),
                     (D::PaperColors, T::Option(index), Some(NewDrawingDrawerView::PaperColor(drawer))) =>
                         action(NewDrawingAction::PaperColorValue { color: drawer.palette.get(index)?.color }),
                     (D::AddPaperColor, _, _) => action(NewDrawingAction::AddPaperColor),
@@ -520,6 +521,7 @@ impl<'a> OpenDialog<'a> {
         match (self, event) {
             (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
+            (Self::NewDrawing(_), TextFieldEvent::Submitted(_)) if matches!(item, DialogItem::Name | DialogItem::PresetName) => return self.header(DialogHeaderAction::Primary, false),
             _ => {}
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
@@ -671,7 +673,7 @@ impl<'a> OpenDialog<'a> {
         };
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
-            Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::NewDrawing(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let (start, end) = match self {
@@ -682,8 +684,10 @@ impl<'a> OpenDialog<'a> {
             _ => (header.start.map(button), header.end.map(button)),
         };
         let (start, end, footer) = match self {
-            Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)), [start, end].into_iter().flatten().collect()),
-            _ => (start, end, Vec::new()),
+            Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)),
+                PageFooter { lead: Form { blocks: Vec::new() }, buttons: [start, end].into_iter().flatten().collect() }),
+            Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
+            _ => (start, end, PageFooter::default()),
         };
         let name: &str = match self {
             Self::Preferences(view) => &view.title,
@@ -722,8 +726,8 @@ impl<'a> OpenDialog<'a> {
 
     fn header_label(&self, action: DialogHeaderAction, (back, cancel, apply): (&'a str, &'a str, &'a str)) -> (&'a str, bool, CapyButton) {
         match (*self, action) {
+            (Self::NewDrawing(view), DialogHeaderAction::Back | DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
             (_, DialogHeaderAction::Back) => (back, true, CapyButton::Standard),
-            (Self::NewDrawing(view), DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
             (Self::NewDrawing(view), _) => {
                 let (label, enabled): (&str, bool) = match &view.drawer {
                     None => (&view.copy.create, view.can_create),
@@ -1139,10 +1143,10 @@ fn canvas_size_form<'a>(view: &'a CanvasSizeView, fields: &'a FormHost<DialogIte
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
         number_row(fields, D::Height, &view.labels[1]),
-        FormBlock::Inline(vec![
-            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true },
-            FormRow { id: D::Relative, label: &view.relative_label, description: "", control: FormControl::Check(view.relative), enabled: true },
-        ]),
+        FormBlock::Inline { cells: vec![
+            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true }.into(),
+            FormRow { id: D::Relative, label: &view.relative_label, description: "", control: FormControl::Check(view.relative), enabled: true }.into(),
+        ], spacing: CellSpacing::Group },
         row(D::Anchor, &view.anchor_label, FormControl::Grid { columns: 3, options: anchors }),
         FormBlock::Note(&view.message),
     ] }
@@ -1155,10 +1159,10 @@ fn image_size_form<'a>(view: &'a ImageSizeView, fields: &'a FormHost<DialogItem>
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
         number_row(fields, D::Height, &view.labels[1]),
-        FormBlock::Inline(vec![
-            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true },
-            FormRow { id: D::Constrain, label: &view.constrain_label, description: "", control: FormControl::Check(view.constrain), enabled: true },
-        ]),
+        FormBlock::Inline { cells: vec![
+            FormRow { id: D::Unit, label: &view.unit_label, description: "", control: FormControl::Menu(unit), enabled: true }.into(),
+            FormRow { id: D::Constrain, label: &view.constrain_label, description: "", control: FormControl::Check(view.constrain), enabled: true }.into(),
+        ], spacing: CellSpacing::Group },
         number_row(fields, D::Resolution, &view.resolution_label),
         row(D::Resample, &view.resample_label, FormControl::Menu(resample)),
         FormBlock::Note(&view.message),
@@ -1169,82 +1173,130 @@ fn current<T: PartialEq>(choices: &[layer_ui::NewDrawingChoice<T>], value: T) ->
     choices.iter().find(|choice| choice.value == value).map_or("", |choice| choice.label.as_ref())
 }
 
+fn cell<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, DialogItem>, caption: Caption, grow: f32) -> FormCell<'a, DialogItem> {
+    FormCell { row: FormRow { id, label, description: "", control, enabled: true }, caption, grow, attached: false }
+}
+
+fn cells(cells: Vec<FormCell<'_, DialogItem>>) -> FormBlock<'_, DialogItem> { FormBlock::Inline { cells, spacing: CellSpacing::Tight } }
+
 fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
     use DialogItem as D;
     let copy = &view.copy;
-    let field = |item, placeholder: &'a str, unit: &'a str, steps| FormControl::Field { field: fields.field(item), placeholder, unit, steps };
     let sheet = |extent: [u32; 2]| Some(extent[0] as f32 / extent[1].max(1) as f32);
+    let affixed = |item, prefix: &'a str, unit: &'a str, chars, menu| FormControl::Affixed { field: fields.field(item), prefix, unit, chars, menu };
     match &view.drawer {
         None => {
             let setup = &view.setup;
-            let resolution = view.resolutions.iter().find(|c| c.selected).map_or(copy.common_resolutions.as_ref(), |c| c.label.as_str());
-            let blending = FormRow { id: D::Blending, label: &copy.blending, description: view.blending_note.as_deref().unwrap_or(""),
-                control: FormControl::Menu(current(&view.blendings, setup.blend_space)), enabled: view.blendings.len() > 1 };
+            let sizes = [f32::MAX, 0.0].map(|width| {
+                let layout = layer_ui::new_drawing_layout(width);
+                PreviewSize { bounds: layout.preview.map(|v| v as f32), fit: layout.fit.map(|v| v as f32) }
+            });
+            let lead = Form { blocks: vec![FormBlock::Preview { id: D::Preview, note: &view.page.capacity, sizes, entry: FormEntry {
+                detail: &view.page.orientation_label, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), ..entry(&view.page.preset) } }] };
             let orientation = [(copy.portrait.as_ref(), "layer-portrait-symbolic", Orientation::Portrait), (copy.landscape.as_ref(), "layer-landscape-symbolic", Orientation::Landscape)]
                 .map(|(label, icon, value)| FormOption { label, icon: Some(icon), selected: view.page.orientation == value }).into();
-            (&copy.title, Form { blocks: vec![
-                FormBlock::Tiles { id: D::Presets, entries: vec![FormEntry { detail: &view.page.size,
-                    swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), ..entry(&view.page.preset) }], size: TileSize::Preview },
-                row(D::Name, &copy.name, field(D::Name, &view.untitled, "", false)),
+            let link = if view.linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
+            let attached = |cell: FormCell<'a, DialogItem>| FormCell { attached: true, ..cell };
+            let spans = layer_ui::NEW_DRAWING_COLOR_SPANS.map(f32::from);
+            let mut blending = cell(D::Blending, &copy.blending, FormControl::Menu(current(&view.blendings, setup.blend_space)), Caption::Above, spans[2]);
+            blending.row.enabled = view.blending_note.is_none() && view.blendings.len() > 1;
+            let mut paper_color = cell(D::PaperColor, &copy.paper_color, FormControl::Tile(FormEntry { swatch: Some(FormSwatch::rgb(view.sheet.color, None)),
+                ..entry(&view.page.paper_color) }), Caption::Hidden, 1.0);
+            paper_color.row.enabled = view.paper_color_enabled;
+            let texture = view.sheet.texture.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id)));
+            let main = Form { blocks: vec![
+                cells(vec![cell(D::Name, &copy.name, FormControl::Field { field: fields.field(D::Name), placeholder: &view.untitled, unit: "", steps: false }, Caption::Before, 1.0)]),
                 FormBlock::Heading(&copy.size),
-                row(D::Width, &copy.width_name, field(D::Width, "", "", true)),
-                row(D::Height, &copy.height_name, field(D::Height, "", "", true)),
-                row(D::Link, &copy.link, FormControl::Switch(view.linked)),
-                row(D::Unit, &copy.unit, FormControl::Menu(current(&view.units, setup.unit))),
-                row(D::Orientation, &view.page.orientation_label, FormControl::Options(orientation)),
-                row(D::Resolution, &copy.resolution, field(D::Resolution, "", &copy.resolution_unit, true)),
-                row(D::Resolutions, &copy.common_resolutions, FormControl::Menu(resolution)),
-                FormBlock::Note(&view.page.capacity),
+                cells(vec![
+                    cell(D::Width, &copy.width_name, affixed(D::Width, &copy.width, "", 6, false), Caption::Hidden, 0.0),
+                    attached(cell(D::Link, &copy.link, FormControl::Toggle { icon: link, on: view.linked }, Caption::Hidden, 0.0)),
+                    attached(cell(D::Height, &copy.height_name, affixed(D::Height, &copy.height, "", 6, false), Caption::Hidden, 0.0)),
+                    cell(D::Unit, &copy.unit, FormControl::Menu(current(&view.units, setup.unit)), Caption::Hidden, 0.0),
+                    cell(D::Unit, "", FormControl::Value(""), Caption::Hidden, 1.0),
+                    cell(D::Orientation, &view.page.orientation_label, FormControl::Options(orientation), Caption::Hidden, 0.0),
+                ]),
+                FormBlock::Inline { spacing: CellSpacing::Group, cells: vec![
+                    cell(D::Resolution, &copy.resolution, affixed(D::Resolution, "", &copy.resolution_unit, 4, true), Caption::Before, 0.0),
+                    cell(D::Resolutions, &copy.common_resolutions, FormControl::Status { text: &view.page.size, problem: view.page.problem }, Caption::Hidden, 1.0),
+                ] },
                 FormBlock::Heading(&copy.color),
-                row(D::Space, &copy.space, FormControl::Menu(current(&view.spaces, setup.color.space))),
-                row(D::Depth, &copy.depth, FormControl::Menu(current(&view.depths, setup.color.depth))),
-                FormBlock::Row(blending),
+                cells(vec![
+                    cell(D::Space, &copy.space, FormControl::Menu(current(&view.spaces, setup.color.space)), Caption::Above, spans[0]),
+                    cell(D::Depth, &copy.depth, FormControl::Menu(current(&view.depths, setup.color.depth)), Caption::Above, spans[1]),
+                    blending,
+                ]),
                 FormBlock::Heading(&copy.paper),
-                row(D::Paper, &copy.paper, FormControl::Action(&view.page.texture)),
-                FormBlock::Row(FormRow { id: D::PaperColor, label: &copy.paper_color, description: "", control: FormControl::Action(&view.page.paper_color),
-                    enabled: view.paper_color_enabled }),
-            ] })
+                cells(vec![
+                    cell(D::Paper, &copy.paper, FormControl::Tile(FormEntry { detail: view.page.relief.as_deref().unwrap_or(""), image: texture,
+                        icon: texture.is_none().then_some("layer-none-symbolic"), ..entry(&view.page.texture) }), Caption::Hidden, 1.0),
+                    paper_color,
+                ]),
+            ] };
+            (&copy.title, Form { blocks: vec![FormBlock::Panes { lead, main, minimum: layer_ui::NEW_DRAWING_PANES }] })
         }
         Some(NewDrawingDrawerView::Presets(browser)) => {
-            let blocks = match &browser.save {
-                Some(save) => vec![
-                    row(D::PresetName, &copy.preset_name, field(D::PresetName, "", "", false)),
-                    row(D::PresetGroup, &copy.preset_category, FormControl::Menu(current(&save.groups, save.group))),
-                ],
-                None => {
-                    let own = browser.tiles.iter().any(|tile| tile.selected && tile.own);
-                    let tabs = browser.tabs.iter().map(|tab| FormOption { label: &tab.label, icon: None, selected: tab.selected }).collect();
-                    let mut blocks = vec![
-                        row(D::PresetSearch, "", field(D::PresetSearch, &copy.search, "", false)),
-                        FormBlock::Row(FormRow { id: D::PresetTabs, label: "", description: "", control: FormControl::Options(tabs), enabled: browser.tabs_enabled }),
-                    ];
-                    blocks.extend(browser.empty.as_deref().map(FormBlock::Note));
-                    blocks.push(FormBlock::Tiles { id: D::PresetTiles, size: TileSize::Large, entries: browser.tiles.iter().map(|tile| FormEntry {
-                        detail: &tile.dimensions, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
-                        selected: tile.selected, enabled: tile.enabled, ..entry(&tile.name)
-                    }).collect() });
-                    blocks.push(FormBlock::Note(&browser.summary.details));
-                    blocks.push(row(D::SavePreset, &browser.summary.name, FormControl::Action(&browser.save_label)));
-                    blocks.push(FormBlock::Row(FormRow { id: D::DeletePreset, label: "", description: "", control: FormControl::Action(&copy.delete), enabled: own }));
-                    blocks
-                }
-            };
-            (&copy.presets, Form { blocks })
+            let tabs = browser.tabs.iter().map(|tab| FormEntry { selected: tab.selected, enabled: browser.tabs_enabled, ..entry(&tab.label) }).collect();
+            let own = browser.tiles.iter().any(|tile| tile.selected && tile.own);
+            let mut blocks = vec![
+                cells(vec![cell(D::PresetSearch, &copy.search, FormControl::Field { field: fields.field(D::PresetSearch), placeholder: &copy.search, unit: "", steps: false }, Caption::Hidden, 1.0)]),
+                FormBlock::Chips { id: D::PresetTabs, entries: tabs },
+            ];
+            blocks.extend(browser.empty.as_deref().map(FormBlock::Note));
+            blocks.push(FormBlock::Tiles { id: D::PresetTiles, size: TileSize::Large, entries: browser.tiles.iter().map(|tile| FormEntry {
+                detail: &tile.dimensions, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
+                selected: tile.selected, enabled: tile.enabled, ..entry(&tile.name)
+            }).collect() });
+            blocks.push(FormBlock::Row(FormRow { id: D::DeletePreset, label: "", description: "", control: FormControl::Action(&copy.delete), enabled: own }));
+            ("", Form { blocks })
         }
-        Some(NewDrawingDrawerView::Paper { tiles, relief }) => (&copy.paper, Form { blocks: vec![
+        Some(NewDrawingDrawerView::Paper { tiles, .. }) => (&copy.paper, Form { blocks: vec![
             FormBlock::Tiles { id: D::PaperTiles, size: TileSize::Medium, entries: tiles.iter().map(|tile| FormEntry {
                 selected: tile.selected, image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), ..entry(&tile.label)
             }).collect() },
-            FormBlock::Row(FormRow { id: D::Relief, label: &copy.relief, description: "", control: field(D::Relief, "", &copy.relief_unit, true), enabled: relief.enabled }),
         ] }),
-        Some(NewDrawingDrawerView::PaperColor(drawer)) => (&copy.paper_color, Form { blocks: vec![
-            row(D::Transparent, &copy.transparent, FormControl::Switch(drawer.transparent)),
-            FormBlock::Heading(&copy.paper_colors),
-            FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
-                swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, ..entry(&choice.name)
-            }).collect() },
-            FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
-        ] }),
+        Some(NewDrawingDrawerView::PaperColor(drawer)) => {
+            let modes = [(copy.color.as_ref(), "layer-solid-symbolic", false), (copy.transparent.as_ref(), "layer-transparent-symbolic", true)]
+                .map(|(label, icon, transparent)| FormOption { label, icon: Some(icon), selected: drawer.transparent == transparent }).into();
+            (&copy.paper_color, Form { blocks: vec![
+                cells(vec![cell(D::Transparent, &copy.sheet_mode, FormControl::Options(modes), Caption::Hidden, 0.0)]),
+                FormBlock::Heading(&copy.paper_colors),
+                FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
+                    swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, ..entry(&choice.name)
+                }).collect() },
+                FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
+            ] })
+        }
+    }
+}
+
+fn new_drawing_footer<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<DialogItem>) -> PageFooter<'a, DialogItem> {
+    use DialogItem as D;
+    let lead = |cells: Vec<FormCell<'a, DialogItem>>| Form { blocks: vec![FormBlock::Inline { cells, spacing: CellSpacing::Tight }] };
+    let copy = &view.copy;
+    match &view.drawer {
+        None => PageFooter { lead: lead(vec![cell(D::Presets, &copy.presets, FormControl::Action(&copy.presets), Caption::Hidden, 0.0)]), buttons: Vec::new() },
+        Some(NewDrawingDrawerView::Presets(browser)) => match &browser.save {
+            Some(save) => PageFooter { buttons: Vec::new(), lead: lead(vec![
+                cell(D::PresetName, &copy.preset_name, FormControl::Field { field: fields.field(D::PresetName), placeholder: &copy.preset_name, unit: "", steps: false }, Caption::Hidden, 1.0),
+                cell(D::PresetGroup, &copy.preset_category, FormControl::Menu(current(&save.groups, save.group)), Caption::Hidden, 0.0),
+            ]) },
+            None => {
+                let aspect = browser.summary_sheet.extent[0] as f32 / browser.summary_sheet.extent[1].max(1) as f32;
+                let summary = FormEntry { detail: &browser.summary.details, swatch: Some(FormSwatch::rgb(browser.summary_sheet.color, Some(aspect))),
+                    ..entry(&browser.summary.name) };
+                PageFooter { lead: lead(vec![cell(D::PresetTiles, &browser.summary.name, FormControl::Summary(summary), Caption::Hidden, 1.0)]), buttons: vec![PageButton {
+                    item: FormPart { item: D::SavePreset, target: FormTarget::Activate }, label: &browser.save_label, icon: None, kind: PageButtonKind::Text,
+                    class: CapyButton::Standard, enabled: true,
+                }] }
+            }
+        },
+        Some(NewDrawingDrawerView::Paper { relief, .. }) => {
+            let mut relief_cell = cell(D::Relief, &copy.relief, FormControl::Affixed { field: fields.field(D::Relief), prefix: "", unit: &copy.relief_unit, chars: 4, menu: false },
+                Caption::Before, 0.0);
+            relief_cell.row.enabled = relief.enabled;
+            PageFooter { lead: lead(vec![relief_cell]), buttons: Vec::new() }
+        }
+        Some(NewDrawingDrawerView::PaperColor(_)) => PageFooter::default(),
     }
 }
 

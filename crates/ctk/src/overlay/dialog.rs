@@ -305,12 +305,20 @@ pub struct DialogFooter<'a, B, O> {
 }
 
 impl<B: Copy, O: Copy + Eq + Hash> DialogFooter<'_, B, O> {
+    fn response_width<Th: ButtonCatalog<Class = B>>(ctx: &PaintCtx<'_, LocalHit, O>, theme: &Th, response: &DialogResponse<'_, B>) -> f32 {
+        let text = theme.button_style(response.class, ctx.tone, Interaction::NONE);
+        ctx.measure_text(response.label, text.text, None).width.ceil() + text.pad_x * 2.0
+    }
+
+    pub fn width<Th: ButtonCatalog<Class = B>>(&self, ctx: &PaintCtx<'_, LocalHit, O>, theme: &Th) -> f32 {
+        self.responses.iter().map(|response| Self::response_width(ctx, theme, response) + self.gap).sum::<f32>() - if self.responses.is_empty() { 0.0 } else { self.gap }
+    }
+
     pub fn paint<Th: ButtonCatalog<Class = B>>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &Th, style: &DialogStyle, rect: Rect) {
         let height = style.response_height.min(rect.height);
         let mut right = rect.max_x();
         for response in self.responses.iter().rev() {
-            let text = theme.button_style(response.class, ctx.tone, Interaction::NONE);
-            let width = ctx.measure_text(response.label, text.text, None).width.ceil() + text.pad_x * 2.0;
+            let width = Self::response_width(ctx, theme, response);
             let button = Rect::new(right - width, rect.y + (rect.height - height) * 0.5, width, height);
             right = button.x - self.gap;
             let state = MountedButton { hit: response.hit, node: response.node, enabled: response.enabled }

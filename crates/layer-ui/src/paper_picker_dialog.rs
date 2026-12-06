@@ -51,8 +51,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn shown_paper_ids(&self) -> Vec<Arc<str>> {
         let picker = self.paper_picker.as_ref().and_then(|dialog| layer_picker(&self.state, dialog.layer))
             .into_iter().flat_map(|(picker, _)| picker.tiles.iter().filter_map(|tile| tile.id.clone()));
-        let drawer = match self.state.new_drawing.as_ref().and_then(|view| view.drawer.as_ref()) {
-            Some(NewDrawingDrawerView::Paper { tiles, .. }) => tiles.iter().filter_map(|tile| tile.id.as_deref().map(Arc::from)).collect(),
+        let drawer = match self.state.new_drawing.as_ref().map(|view| (view, view.drawer.as_ref())) {
+            Some((_, Some(NewDrawingDrawerView::Paper { tiles, .. }))) => tiles.iter().filter_map(|tile| tile.id.as_deref().map(Arc::from)).collect(),
+            Some((view, None)) => view.sheet.texture.iter().cloned().collect(),
             _ => Vec::new(),
         };
         picker.chain(drawer).collect()

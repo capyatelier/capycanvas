@@ -51,7 +51,7 @@ pub(super) fn prompt<'a>(
     let layer = page_dialog_node(1);
     Some(PageDialog {
         name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
-        start: header.start.map(button), end: header.end.map(button), footer: Vec::new(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
+        start: header.start.map(button), end: header.end.map(button), footer: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },

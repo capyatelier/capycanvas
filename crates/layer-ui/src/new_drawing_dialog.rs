@@ -376,7 +376,7 @@ impl NewDrawingDialog {
         let blending = NewDocumentBlending::new(l);
         let float = setup.color.depth.is_float();
         NewDrawingDialogView {
-            dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Action)),
+            dialog: crate::DialogIntent::plain_editor(Some(crate::DialogPrimary::Action)),
             copy: NewDrawingCopy::new(l),
             name: self.name.clone(),
             untitled: crate::DocumentTabLabel::untitled(self.untitled, l),
