@@ -2615,6 +2615,13 @@ mod tests {
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Pen { tool_id: 5 }, .. }));
         let _ = f.pen(5, PenPhase::Up, [30.0, 20.0], 13);
         while f.ui_rx.try_recv().is_ok() {}
+        let finger = |phase, ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput {
+            slot: 2, phase, surface: None, position_logical: Some([25.0, 15.0]), press_grant: None, time: InputTimestamp::same(ns) }] };
+        assert!(f.send(finger(PointerPhase::Down, 13)).is_empty(), "a finger on a declared trigger does not dismiss the menu");
+        assert!(std::iter::from_fn(|| f.ui_rx.try_recv().ok()).any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { .. }, .. })),
+            "the finger's press reaches the UI, which switches to its menu");
+        let _ = f.send(finger(PointerPhase::Up, 13));
+        while f.ui_rx.try_recv().is_ok() {}
         f.send(RouterInput::PointerEnter { surface: None, position_logical: [100.0, 200.0] });
         assert_eq!(f.send(button(true, 14)), vec![RouterAction::DismissPopup { slot: PopupSlot::Menu, generation: 7 }]);
     }

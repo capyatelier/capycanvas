@@ -155,17 +155,22 @@ impl Smoke {
             self.press(mouse, at);
             self.lands(&format!("the next {device} press on workspace choice {id} switches to it"), |app| app.query_owner().is_ok_and(|q| q.workspace_id.as_deref() == Some(id.as_str())));
             self.settle();
-            if mouse {
-                self.press(mouse, file);
-                self.lands("a mouse press on File opens it", GpuApp::menu_popup_mapped);
-                self.settle();
-                self.press(mouse, view);
-                self.lands("a mouse press on View after hovering it from the open File menu closes the menu", |app| !app.menu_popup_mapped());
-                self.settle();
-            }
             let at = self.choice(row, &home);
             self.press(mouse, at);
             self.lands(&format!("a {device} press switches back to workspace {home}"), |app| app.query_owner().is_ok_and(|q| q.workspace_id.as_deref() == Some(home.as_str())));
+            self.settle();
+            self.press(mouse, file);
+            self.lands(&format!("a {device} press on File opens it"), GpuApp::menu_popup_mapped);
+            self.settle();
+            self.press(mouse, view);
+            if mouse {
+                self.lands("a mouse press on View after hovering it from the open File menu closes the menu", |app| !app.menu_popup_mapped());
+            } else {
+                self.lands("a finger press on View beside the open File menu switches to it", GpuApp::menu_popup_mapped);
+                self.settle();
+                self.press(mouse, outside);
+                self.lands("a finger press outside closes the switched menu", |app| !app.menu_popup_mapped());
+            }
             self.settle();
         }
     }
