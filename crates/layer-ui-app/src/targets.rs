@@ -163,6 +163,9 @@ impl ScenePartTables {
         }
     }
     pub(crate) fn contains(&self, hit: LocalHit) -> bool { self.resolve(hit).is_some() }
+    fn panel_tip(&self, hit: LocalHit) -> Option<&ctk::TooltipContent> {
+        match self.0.get(&hit.mount)?.as_ref() { MountedParts::Panel(_, parts) => parts.hits.tip(hit), _ => None }
+    }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? { Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key), _ => None }
     }
@@ -244,8 +247,22 @@ pub fn hit_test_layer_row_scrolled(
 pub(crate) fn tooltip_for(
     parts: &ScenePartTables, snap: Option<&layer_ui::UiSnapshot>, hit: LocalHit,
     loc: &Localizer, max: bool,
-) -> Option<String> {
-    match parts.resolve(hit)? {
+) -> Option<ctk::TooltipContent> {
+    let part = parts.resolve(hit)?;
+    if let (Part::Panel(_, panel_part), Some(tip)) = (part, parts.panel_tip(hit))
+        && !matches!(panel_part, PanelPart::ToolbarTile { .. })
+    {
+        return Some(match (panel_part.button_action(), snap) {
+            (Some(action), Some(snap)) if tip.rows.is_empty() =>
+                snap.settings.settings.action_tooltip_localized(&tip.text, action, snap.settings.platform, loc).into(),
+            _ => tip.clone(),
+        });
+    }
+    text_tooltip_for(part, snap, loc, max).map(Into::into)
+}
+
+fn text_tooltip_for(part: Part<'_>, snap: Option<&layer_ui::UiSnapshot>, loc: &Localizer, max: bool) -> Option<String> {
+    match part {
         Part::Header(hp) => match hp {
             HeaderPart::WindowControl(b) => Some(window_control_labels(loc).label_for(*b, max).to_owned()),
             HeaderPart::WorkspaceOptions => Some(loc.text(MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string()),

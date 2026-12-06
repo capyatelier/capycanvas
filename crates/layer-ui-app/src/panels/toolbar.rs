@@ -290,7 +290,8 @@ fn paint_brush_wedge_tile(
     }
     .paint(&mut ctx.paint, ctx.theme);
     ctx.record(ElementKind::Slider, rect, Some(compact.as_str()));
-    ctx.bind_slider(slider_id, thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, &numeric, value);
+    ctx.bind_slider(slider_id.clone(), thumb_tx, geom.travel_rect, geom.vertical, super::SliderSurface::Scrub, Some(geom.track_rect), geom.track_rect, &numeric, value);
+    ctx.parts.declare_tip(&PanelPartKey::Slider(slider_id), title);
     if !geom.cap_rect.is_empty() && let Some(view) = view {
         bind_toolbar_tile(ctx, ctx.panel, geom.cap_rect, tile_id, view);
     }
@@ -394,7 +395,7 @@ mod tests {
                     host.pointer_hover(Some([bounds.x + bounds.width * 0.5, bounds.y + bounds.height * 0.5]), 100);
                     host.tick_timers(host.next_timer_ns().expect("toolbar tooltip timer"));
                     assert!(matches!(&host.active_tooltip_popup().expect("mounted tooltip").kind,
-                        ctk::PopupKind::Tooltip { text } if *text == tile.tooltip));
+                        ctk::PopupKind::Tooltip(tip) if *tip.text == *tile.tooltip));
                 }
                 selected += usize::from(tile.choice.selected);
                 if icon != Some(tile.choice.icon) || highlighted != tile.choice.selected {
@@ -477,7 +478,7 @@ mod tests {
             assert_eq!((node.role(), node.label()), (accesskit::Role::Button, Some(label)));
             host.pointer_hover(Some(pos), 100);
             host.tick_timers(host.next_timer_ns().expect("cap tooltip timer"));
-            assert!(matches!(&host.active_tooltip_popup().unwrap().kind, ctk::PopupKind::Tooltip { text } if text == label));
+            assert!(matches!(&host.active_tooltip_popup().unwrap().kind, ctk::PopupKind::Tooltip(tip) if *tip.text == *label));
             for (phase, time) in [(PointerPhase::Down, 2_000_000_000), (PointerPhase::Up, 2_000_000_001)] {
                 let update = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, time));
                 assert!(update.ui_actions().next().is_none(), "cap sent a brush edit or tile command");

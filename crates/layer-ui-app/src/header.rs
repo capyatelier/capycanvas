@@ -911,8 +911,8 @@ mod tests {
         assert!(!host.tick_timers(due - 1).popup_changed);
         assert!(host.tick_timers(due).popup_changed);
         let tip = host.active_tooltip_popup().unwrap();
-        assert!(matches!(&tip.kind, ctk::PopupKind::Tooltip { text }
-            if text == &layer_ui::DocumentTabLabel::tooltip_text(&tab.title, &tab.location)));
+        assert!(matches!(&tip.kind, ctk::PopupKind::Tooltip(tip)
+            if *tip.text == *layer_ui::DocumentTabLabel::tooltip_text(&tab.title, &tab.location)));
     }
 
     #[test]

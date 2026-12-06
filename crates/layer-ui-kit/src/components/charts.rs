@@ -576,11 +576,18 @@ impl<'a> PalettePanelPaint<'a> {
 
 use super::ElementKind;
 
-pub fn paint_stats_panel<T, O>(
+pub struct StatsPanelLayout<'a> {
+    pub recording: Rect,
+    pub tips: Vec<(Rect, &'a layer_ui::Tip)>,
+}
+
+pub fn paint_stats_panel<'a, T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    stats: Option<&StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
-) -> Rect {
+    stats: Option<&'a StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
+) -> StatsPanelLayout<'a> {
     let mut recording = Rect::default();
+    let mut tips = Vec::new();
+    let mut tip = |r: Rect, tip: Option<&'a layer_ui::Tip>| if let Some(tip) = tip.filter(|tip| !tip.is_empty()) { tips.push((r, tip)); };
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
     let budget = stats.map_or(StatsView::FRAME_BUDGET_MS, |s| if s.budget_ms > 0.0 { s.budget_ms } else { StatsView::FRAME_BUDGET_MS });
     let fallback = [("CPU · ms", "—"), ("GPU · ms", "—"), ("FPS", "—")];
@@ -589,8 +596,10 @@ pub fn paint_stats_panel<T, O>(
         StatsSlot::Metric(idx) | StatsSlot::MemoryMetric(idx) => {
             let (group, label, value, chip, warning) = if let StatsSlot::MemoryMetric(_) = slot {
                 let row = &stats.unwrap().memory.rows[idx];
+                tip(r, Some(&row.tip));
                 ("memory", row.label.as_str(), row.value.as_str(), row.chip.as_ref().map(|ch| (ch.label.as_ref(), ch.warning)), row.warning)
             } else {
+                tip(r, stats.map(|s| &s.rows[idx].tip));
                 let (label, value) = stats.map_or_else(|| fallback[idx], |s| (s.rows[idx].label.as_str(), s.rows[idx].value.as_str()));
                 ("metric", label, value, None, false)
             };
@@ -616,9 +625,11 @@ pub fn paint_stats_panel<T, O>(
             let title = stats.map(|s| s.memory.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(memory_title.as_ref());
             let chip = stats.and_then(|s| s.memory.chip.as_ref()).map(|ch| (ch.label.as_ref(), ch.warning));
             let note = stats.map_or("", |s| s.memory.note.as_str());
+            tip(r, stats.map(|s| &s.memory.tip));
             paint_stats_section_header(ctx, theme, r, title, note, chip, &mut record);
         }
         StatsSlot::MemoryMeter(idx) => {
+            tip(r, stats.map(|s| &s.memory.rows[idx].tip));
             if let Some(meter) = &stats.unwrap().memory.rows[idx].meter {
                 paint_stats_memory_bar(ctx, theme, r, meter);
                 record(ElementKind::CustomDrawing, r, None);
@@ -626,7 +637,7 @@ pub fn paint_stats_panel<T, O>(
         }
         StatsSlot::Recording => recording = r,
     });
-    recording
+    StatsPanelLayout { recording, tips }
 }
 
 pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
@@ -2477,7 +2488,7 @@ mod tests {
                     if let (ElementKind::TextRun, Some(value)) = (kind, label) {
                         text_bounds.push((bounds, value.to_owned()));
                     }
-                });
+                }).recording;
             });
             assert_eq!(last_button.max_y(),
                 rect.y + stats_content_height(stats, m));

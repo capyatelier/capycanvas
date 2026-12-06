@@ -26,7 +26,7 @@ pub use stack::{
     PopoverSurface, PopupStack, TOOLTIP_DELAY_NS, TooltipPhase,
 };
 pub use toast::{ToastBanner, toast_banner_rect};
-pub use tooltip::TooltipPopup;
+pub use tooltip::{TooltipContent, TooltipPopup, TooltipRow};
 
 pub fn pointer_anchor([x, y]: [f32; 2]) -> Rect { Rect::new(x, y, 1.0, 1.0) }
 

@@ -78,7 +78,7 @@ pub use overlay::{
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
     PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
-    ToastBanner, TooltipPhase, TooltipPopup, dialog_key, toast_banner_rect,
+    ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };
 pub use paint::{
     ActiveScroll, Element, GlassArcSpec, PaintCtx, RetainedLayerScope, RingArcSpec, ScrollGuard, ScrollScope,

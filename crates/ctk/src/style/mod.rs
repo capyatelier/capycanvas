@@ -444,6 +444,7 @@ pub trait MenuCatalog {
 pub struct TooltipStyle {
     pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
     pub text_color: Color, pub text: TypeStyle, pub pad_x: f32, pub pad_y: f32, pub max_width: f32,
+    pub key_color: Color, pub figure: TypeStyle, pub row_gap: f32, pub column_gap: f32, pub section_gap: f32,
     pub motion: PopupMotion,
 }
 

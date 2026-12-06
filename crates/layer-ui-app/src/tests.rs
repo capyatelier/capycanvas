@@ -5378,6 +5378,43 @@ fn mounted_stats_stroke_recording_uses_one_accessible_button_for_pointer_and_key
 }
 
 #[test]
+fn mounted_layer_controls_sliders_and_stats_rows_show_their_declared_tooltips() {
+    use layer_ui::MessageId;
+    let mut h = A11yHarness::windows();
+    p6_show_panel(&mut h.session, Panel::Stats);
+    h.sync(vec![]);
+    let mut stats = h.session.renderer_stats();
+    let rich = layer_ui::Tip::figures("Frame time").line("Typical", "8.33 ms").line("Slowest 1%", "12.50 ms");
+    stats.rows[0].tip = rich.clone();
+    let label = stats.rows[0].label.clone();
+    let mut next = (*h.snap).clone();
+    next.stats = Arc::new(Some(stats));
+    h.with_snapshot(Arc::new(next));
+    let loc = h.snap.settings.localization.clone();
+    let center = |rect: ctk_scene::Rect| [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+    let layout = h.host.latest_layout();
+    let (eye, hide) = layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
+        Some((Panel::Layers, PanelPart::Action { action: action @ UiAction::Layer { action: LayerAction::Visibility { value: false, .. } }, .. })) => Some((*rect, action)),
+        _ => None,
+    }).expect("a visible layer's eye button");
+    let opacity = h.host.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider");
+    let stats_row = rect_center(non_empty_bounds(h.tree().assert_text("stats-metric-0-name", &label).1));
+    let hover = |h: &mut A11yHarness, at: [f32; 2]| {
+        let t = h.tick();
+        h.host.pointer_hover(Some(at), t);
+        if let Some(due) = h.host.next_timer_ns() { h.host.tick_timers(due); }
+        match h.host.active_tooltip_popup().map(|popup| popup.kind.clone()) {
+            Some(ctk::PopupKind::Tooltip(tip)) => tip,
+            other => panic!("no tooltip at {at:?}: {other:?}"),
+        }
+    };
+    let expected = h.snap.settings.settings.action_tooltip_localized(&loc.text(MessageId::NATIVE_LAYERS_HIDE), &hide, Platform::Windows, &loc);
+    assert_eq!(*hover(&mut h, center(eye)).text, *expected);
+    assert_eq!(*hover(&mut h, center(opacity)).text, *loc.text(MessageId::RESOURCES_OPACITY));
+    assert_eq!(hover(&mut h, stats_row), layer_ui_kit::components::tooltip::content(&rich));
+}
+
+#[test]
 fn mounted_stats_recording_label_follows_workspace_language_in_ink_and_accessibility() {
     use layer_ui::snapshot::RecordingPhase;
     let mut h = A11yHarness::windows();
@@ -6561,7 +6598,7 @@ fn presented_panel_grip_shows_its_localized_drag_tooltip_at_the_grip() {
     host.tick_timers(1 + ctk::TOOLTIP_DELAY_NS);
     let popup = host.active_tooltip_popup().expect("tooltip on the presented grip");
     assert_eq!(popup.anchor_rect, grip);
-    assert!(matches!(&popup.kind, ctk::PopupKind::Tooltip { text } if text.as_str() == caption.as_str()));
+    assert!(matches!(&popup.kind, ctk::PopupKind::Tooltip(tip) if *tip.text == *caption));
 
     let empty_strip = [grip.x - 1.0, point[1]];
     let now = ctk::TOOLTIP_DELAY_NS + 2;
@@ -6604,7 +6641,7 @@ fn tooltip_waits_500ms_and_toolbar_tile_shows_localized_title_not_debug_format()
     let ready = host.tick_timers(due);
     assert!(ready.popup_changed);
     let tip = host.active_tooltip_popup().expect("tooltip visible at 500ms");
-    let ctk::PopupKind::Tooltip { text } = &tip.kind else { panic!("expected tooltip kind") };
+    let ctk::PopupKind::Tooltip(ctk::TooltipContent { text, .. }) = &tip.kind else { panic!("expected tooltip kind") };
     assert!(!text.is_empty());
     assert!(!text.contains("Command {"), "tooltip leaked debug format: {text}");
     assert!(!text.contains("ToolSlot {"), "tooltip leaked debug format: {text}");
@@ -11804,7 +11841,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let due = host.next_timer_ns().expect("tooltip timer armed");
     let _ = host.tick_timers(due);
     let tip = host.active_tooltip_popup().map(|popup| popup.kind.clone());
-    assert!(matches!(&tip, Some(ctk::PopupKind::Tooltip { text }) if *text == *row.setting.details.description), "{tip:?}");
+    assert!(matches!(&tip, Some(ctk::PopupKind::Tooltip(tip)) if *tip.text == *row.setting.details.description), "{tip:?}");
     let _ = host.pointer_hover(None, due + 1_000_000);
     let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
     let (left, right) = (bounds.x0 as f32 + 2.0, bounds.x1 as f32 - 2.0);

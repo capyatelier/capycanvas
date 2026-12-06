@@ -1477,7 +1477,9 @@ impl TooltipCatalog for CapyTheme {
         s.surface_fill = c.tooltip_bg;
         s.surface_border = Border::new(c.tooltip_fg.with_alpha(0.10), m.border.standard);
         s.text_color = c.tooltip_fg;
+        s.key_color = c.tooltip_fg.with_alpha(c.tooltip_fg.0[3] * 0.75);
         s.text = m.typography.body;
+        s.figure = TypeStyle { weight: 500.0, ..m.typography.body };
         s.radius = 9.0;
         s.pad_x = 10.0;
         s.pad_y = 6.0;

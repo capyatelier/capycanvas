@@ -634,7 +634,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             ctx.bind_popover(popup.outline, anchor, generation, generation);
             let label = snapshot.settings.localization.text(MessageId::RESOURCES_OPACITY);
             state.numbers.paint_number(ctx, popup.content, super::tool_settings::BoundNumber {
-                id: SliderId::LayerOpacity(layer.id), label: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,
+                id: SliderId::LayerOpacity(layer.id), label: &label, tooltip: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,
                 style: layer_ui_kit::components::controls::ToolNumberStyle::Panel, dynamics: None, enabled: tools.controls.opacity,
             });
         });
@@ -662,8 +662,9 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     super::bind_button_target(ctx, hs.blend, blend_part, blend_node, blend_label, PanelButtonOptions {
         enabled: blend_enabled, has_popup: true, author_id: Some("layer-blend"), ..Default::default()
     });
+    let opacity_label = loc.text(MessageId::RESOURCES_OPACITY);
     numbers.paint_number_bound(ctx, hs.slider, super::tool_settings::BoundNumber {
-        id: SliderId::LayerOpacity(layer_id), label: "", numeric: &NumericControl::layer_opacity(), value: opacity,
+        id: SliderId::LayerOpacity(layer_id), label: "", tooltip: &opacity_label, numeric: &NumericControl::layer_opacity(), value: opacity,
         style: layer_ui_kit::components::controls::ToolNumberStyle::Inline, dynamics: None, enabled: controls.opacity && ed.is_some(),
     }, bind_opacity);
 
@@ -735,6 +736,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
         interaction.set(control, ctx.interaction_for_part(&part_key, Some(node)).with(Interaction::DISABLED, action.is_none()));
         if let Some(action) = action {
             ctx.mount_control(rect, PanelPart::Action { key, action }, focus.control(node, CursorIcon::Default), None);
+            ctx.parts.declare_tip(&part_key, ctx.snapshot.settings.localization.text(control.label(layer)));
         }
     }
     let rn = ctx.scoped_node(LAYER_RENAME_NODE_ID);

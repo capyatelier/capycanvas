@@ -1,10 +1,10 @@
 use ctk::{Span, place};
-use ctk_scene::Rect;
+use ctk_scene::{CursorIcon, Rect};
 use layer_ui_kit::components::charts::{paint_stats_panel, stats_content_height};
 use layer_ui_kit::metrics::stats::*;
 
 use crate::panel_ctx::PanelContentContext;
-use super::{PanelButtonOptions, PanelPartKey, bind_panel_button};
+use super::{PanelButtonOptions, PanelPart, PanelPartKey, bind_panel_button};
 
 pub(super) fn recording_key() -> u64 { ctk::hash_key("stroke-recording") }
 
@@ -19,7 +19,13 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
 
     ctx.with_scroll(viewport, content_h, |ctx, _| {
         let parent = ctx.a11y_parent;
-        let rect = ctx.with_inventory(|paint, theme, record| paint_stats_panel(paint, theme, viewport, stats_opt, loc, parent, record));
+        let painted = ctx.with_inventory(|paint, theme, record| paint_stats_panel(paint, theme, viewport, stats_opt, loc, parent, record));
+        for (index, (rect, tip)) in painted.tips.into_iter().enumerate() {
+            let key = ctk::hash_key(("stats-tip", index));
+            ctx.push_part_cursor(rect, CursorIcon::Default, PanelPart::Local { key });
+            ctx.parts.declare_tip(&PanelPartKey::Local(key), layer_ui_kit::components::tooltip::content(tip));
+        }
+        let rect = painted.recording;
         let button = ctx.snapshot.recording_button;
         let label = layer_ui::stroke_recording_label(button.phase, loc);
         let key = recording_key();

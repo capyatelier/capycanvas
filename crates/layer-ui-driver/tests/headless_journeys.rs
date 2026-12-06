@@ -440,6 +440,37 @@ fn scripted_popup_open_present_and_dismiss_journey() {
 }
 
 #[test]
+fn pen_hover_shows_a_slider_tooltip_and_retires_it_off_the_control() {
+    use ctk_headless::{PenPhase, PenTool};
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    let canvas = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let slider = rect_center(app.target_rect(TargetQuery::LayerOpacitySlider).expect("layer opacity slider"));
+    let hover = |point| {
+        headless.inject(HeadlessEvent::Pen { phase: PenPhase::Hover, position_logical: point,
+            pressure: 0., tilt_radians: [0.; 2], twist_radians: 0., distance: 0., tool: PenTool::Pen });
+        headless.sync_shell();
+    };
+    let caption = layer_ui::Localizer::shared(layer_ui::UiLanguage::English).text(layer_ui::MessageId::RESOURCES_OPACITY);
+    let tooltip = || headless.accessibility().latest_tree()
+        .and_then(|tree| tree.nodes.into_iter().find(|(_, node)| node.role() == Role::Tooltip))
+        .and_then(|(_, node)| node.label().map(str::to_owned));
+    hover(slider);
+    assert!(wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped() && tooltip().as_deref() == Some(&*caption)),
+        "pen hover did not show the slider tooltip: {:?}", tooltip());
+    hover(canvas);
+    assert!(wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen hover onto the canvas kept the tooltip");
+    hover(slider);
+    assert!(wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped()), "pen hover did not show the tooltip again");
+    headless.inject(HeadlessEvent::PenLeave);
+    headless.sync_shell();
+    assert!(wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen proximity loss kept the tooltip");
+    headless.close();
+}
+
+#[test]
 fn scripted_inline_rename_ime_and_key_journey() {
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1600, 1000]))
         .expect("launch headless app");

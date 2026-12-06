@@ -432,6 +432,7 @@ impl<'a> PanelContentContext<'a> {
         let slider = PanelSliderDraw { label, readout: &readout, fill, rect, state: state.with(Interaction::DISABLED, !enabled) };
         let (layout, thumb) = self.with_inventory(|paint, theme, record| slider.paint(paint, theme, pool, key, record));
         if let Some(hit) = self.bind_slider(id.clone(), thumb, layout.track_rect, false, crate::panels::SliderSurface::Track, enabled.then_some(rect), layout.track_rect, numeric, value) {
+            self.parts.declare_tip(&PanelPartKey::Slider(id.clone()), label);
             let input = self.scoped_node(slider_input_node_id(self.panel, &id));
             self.declare_numeric(input, &id, numeric, value, layout.readout_rect, NumericNode::Readout(hit));
         }

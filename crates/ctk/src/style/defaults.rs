@@ -403,6 +403,11 @@ impl TooltipCatalog for DefaultTheme {
             pad_x: 10.0,
             pad_y: 6.0,
             max_width: 280.0,
+            key_color: Color([0.96, 0.96, 0.98, 0.75]),
+            figure: TypeStyle { weight: 500.0, ..Self::regular_sized(t.typography.body.size, t.typography.body.line_height) },
+            row_gap: 4.0,
+            column_gap: 16.0,
+            section_gap: 6.0,
             motion: t.motion.popup(),
         }
     }

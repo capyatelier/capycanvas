@@ -1,7 +1,7 @@
 use std::hash::Hash;
 
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
-use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size, TextMeasureRequest, TextStyle};
+use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size};
 
 use crate::{PointerPhase, ScrollExtent};
 use contact_gestures::{Axis, Contacts, Intent, Phase, Policy};
@@ -13,6 +13,7 @@ use crate::placement::{Placement, PlacementRequest, PlacementSide, PlacementAlig
 use crate::style::{
     BuildMeasureCtx, MenuCatalog, MenuStyle, TooltipStyle, with_shared_measurer,
 };
+use crate::overlay::tooltip::{TooltipContent, TooltipLayout};
 use crate::text_edit::{
     KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_KP_ENTER, KEYSYM_LEFT,
     KEYSYM_PAGE_DOWN, KEYSYM_PAGE_UP, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KEYSYM_UP, KeyPress,
@@ -25,7 +26,7 @@ pub const TOOLTIP_ANCHOR_GAP: f32 = 4.0;
 #[derive(Clone, Debug)]
 pub enum PopupKind<M> {
     Menu { menu: M, title: String },
-    Tooltip { text: String },
+    Tooltip(TooltipContent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,34 +332,22 @@ impl<M, A> PopupModel<M, A> {
 
     pub fn tooltip(
         id: u64,
-        text: String,
+        content: TooltipContent,
         anchor_rect: Rect,
         style: &TooltipStyle,
         opened_input_ns: u64,
     ) -> Self {
-        let max_text_w = (style.max_width - style.pad_x * 2.0).max(40.0);
-        let measured = with_shared_measurer(|cached| {
-            let ts = TextStyle::new(style.text.size)
-                .with_weight(style.text.weight)
-                .with_line_height(Some(style.text.line_height / style.text.size.max(1.0)));
-            cached.measure(
-                TextMeasureRequest::new(&text, ts)
-                    .with_max_width(Some(max_text_w))
-                    .with_max_lines(Some(4)),
-            )
-        });
-        let w = (measured.width + style.pad_x * 2.0).clamp(44.0, style.max_width);
-        let h = (measured.height + style.pad_y * 2.0).max(style.text.line_height + style.pad_y * 2.0);
+        let size = TooltipLayout::new(&content, style).size;
         Self {
             id,
             rows_id: id,
-            kind: PopupKind::Tooltip { text },
+            kind: PopupKind::Tooltip(content),
             anchor_rect: normalize_anchor(anchor_rect),
             placement_side: PlacementSide::Bottom,
             placement_gap: TOOLTIP_ANCHOR_GAP,
             placement_align: PlacementAlign::Start,
-            logical_size: [w.ceil() as u32, h.ceil() as u32],
-            natural_size: [w.ceil() as u32, h.ceil() as u32],
+            logical_size: size,
+            natural_size: size,
             scroll_y: 0.0,
             grab: false,
             has_leading_gutter: false,
@@ -453,7 +442,7 @@ impl<M, A> PopupModel<M, A> {
 #[derive(Clone, Debug)]
 pub enum TooltipPhase<M, A> {
     Idle,
-    Armed { text: String, anchor_rect: Rect, due_ns: u64 },
+    Armed { content: TooltipContent, anchor_rect: Rect, due_ns: u64 },
     Browsing { until_ns: u64 },
     Visible(PopupModel<M, A>),
 }
@@ -954,10 +943,10 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub fn derive_tooltip(
-        &mut self, target: Option<(String, Rect)>, same_target: bool, style: &TooltipStyle, now_ns: u64,
+        &mut self, target: Option<(TooltipContent, Rect)>, same_target: bool, style: &TooltipStyle, now_ns: u64,
     ) -> bool {
         if !self.menus.is_empty() { return self.close_tooltip(); }
-        let Some((text, anchor_rect)) = target else {
+        let Some((content, anchor_rect)) = target else {
             if matches!(self.tooltip, TooltipPhase::Visible(_)) {
                 self.tooltip = TooltipPhase::Browsing { until_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS) };
                 self.bump_content_rev();
@@ -969,17 +958,17 @@ impl<M, A> PopupStack<M, A> {
             return false;
         };
         match &mut self.tooltip {
-            TooltipPhase::Visible(_) => self.show_tooltip(text, anchor_rect, style, now_ns, same_target),
+            TooltipPhase::Visible(_) => self.show_tooltip(content, anchor_rect, style, now_ns, same_target),
             TooltipPhase::Browsing { until_ns } if now_ns < *until_ns =>
-                self.show_tooltip(text, anchor_rect, style, now_ns, false),
-            TooltipPhase::Armed { text: armed, anchor_rect: anchor, .. } if same_target => {
-                *armed = text;
+                self.show_tooltip(content, anchor_rect, style, now_ns, false),
+            TooltipPhase::Armed { content: armed, anchor_rect: anchor, .. } if same_target => {
+                *armed = content;
                 *anchor = anchor_rect;
                 false
             }
             _ => {
                 self.tooltip = TooltipPhase::Armed {
-                    text, anchor_rect, due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
+                    content, anchor_rect, due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
                 };
                 false
             }
@@ -995,18 +984,18 @@ impl<M, A> PopupStack<M, A> {
         if !matches!(&self.tooltip, TooltipPhase::Armed { due_ns, .. } if now_ns >= *due_ns) {
             return false;
         }
-        let TooltipPhase::Armed { text, anchor_rect, .. } =
+        let TooltipPhase::Armed { content, anchor_rect, .. } =
             std::mem::replace(&mut self.tooltip, TooltipPhase::Idle) else { return false };
         self.hint = PopupFade::hint(style.motion, self.reduced_motion, now_ns);
-        self.show_tooltip(text, anchor_rect, style, now_ns, false)
+        self.show_tooltip(content, anchor_rect, style, now_ns, false)
     }
 
     fn show_tooltip(
-        &mut self, text: String, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64, same_target: bool,
+        &mut self, content: TooltipContent, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64, same_target: bool,
     ) -> bool {
         let anchor_rect = normalize_anchor(anchor_rect);
         let (id, opened_ns) = if let TooltipPhase::Visible(tip) = &mut self.tooltip {
-            if matches!(&tip.kind, PopupKind::Tooltip { text: t } if t == &text) {
+            if matches!(&tip.kind, PopupKind::Tooltip(shown) if *shown == content) {
                 if tip.anchor_rect == anchor_rect { return false; }
                 tip.anchor_rect = anchor_rect;
                 if !same_target { tip.opened_input_ns = input_ns; }
@@ -1015,14 +1004,14 @@ impl<M, A> PopupStack<M, A> {
             }
             (tip.id, if same_target { tip.opened_input_ns } else { input_ns })
         } else { (self.alloc_id(), input_ns) };
-        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, text, anchor_rect, style, opened_ns));
+        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, content, anchor_rect, style, opened_ns));
         self.bump_content_rev();
         true
     }
 
-    pub fn open_tooltip(&mut self, text: String, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64) -> bool {
+    pub fn open_tooltip(&mut self, content: TooltipContent, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64) -> bool {
         if !self.menus.is_empty() { return false; }
-        self.show_tooltip(text, anchor_rect, style, input_ns, true)
+        self.show_tooltip(content, anchor_rect, style, input_ns, true)
     }
 
     pub fn close_menu(&mut self) -> bool {
@@ -1516,10 +1505,10 @@ impl PopupA11yIds {
             }
         }
         if let Some(tip) = stack.tooltip()
-            && let PopupKind::Tooltip { text } = &tip.kind
+            && let PopupKind::Tooltip(content) = &tip.kind
         {
             let mut tooltip = Node::new(Role::Tooltip);
-            tooltip.set_label(text.as_str());
+            tooltip.set_label(content.plain());
             tooltip.set_bounds(ak_rect(tip.placed_rect(vp_rect)));
             tree.push_child(self.root, self.tooltip, tooltip);
         }

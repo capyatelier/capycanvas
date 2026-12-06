@@ -147,7 +147,7 @@ impl PanelModule for ToolSettingsPanel {
                     let amount = &dynamic.setting;
                     let rect = popup.row(i);
                     if rect.is_empty() { continue; }
-                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label,
+                    self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.label,
                         numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, enabled: true });
                 }
             });
@@ -220,6 +220,7 @@ impl NumericPanelControls {
 pub(crate) struct BoundNumber<'a> {
     pub id: SliderId,
     pub label: &'a str,
+    pub tooltip: &'a str,
     pub numeric: &'a NumericControl,
     pub value: f32,
     pub style: ToolNumberStyle,
@@ -239,7 +240,8 @@ impl NumericPanelControls {
         match field {
             ToolField::Text(label, role) => ctx.text(rect, label, role, TextAlign::Start),
             ToolField::Number(setting, style) => {
-                let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label,
+                let tooltip = setting.tooltip_localized(&ctx.snapshot.settings.localization);
+                let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label, tooltip: &tooltip,
                     numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), enabled: true });
                 return anchor.map(|rect| (setting.id, rect));
             }
@@ -265,7 +267,7 @@ impl NumericPanelControls {
     }
 
     pub(super) fn paint_number_bound(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, control: BoundNumber<'_>, bind: bool) -> Option<Rect> {
-        let BoundNumber { id, label, numeric, value, style, dynamics, enabled } = control;
+        let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, enabled } = control;
         let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
         if compact || matches!(style, ToolNumberStyle::Toolbar { .. }) { text = numeric.compact_text(f64::from(value)); }
@@ -312,9 +314,11 @@ impl NumericPanelControls {
         if layout.track_rect.is_some() {
             let surface = if matches!(row.mode, NumberRowMode::Slider { .. }) { super::SliderSurface::Track } else { super::SliderSurface::Scrub };
             ctx.bind_slider(id.clone(), thumb, track, vertical, surface, Some(layout.hit_rect), accessible, numeric, value);
+            ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
         }
         if !layout.label_rect.is_empty() {
             ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
+            ctx.parts.declare_tip(&PanelPartKey::NumericLabel(id.clone()), tooltip);
         }
         ctx.bind_number_input(&id, numeric, value, layout.readout_rect, editor.is_some());
         if let Some(dial) = layout.dial_rect {

@@ -1,6 +1,7 @@
 use std::{cell::RefCell, collections::HashMap, sync::Arc};
 use std::hash::Hash;
 
+use crate::TooltipContent;
 use crate::tree::{WidgetId, hash_key};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -114,10 +115,11 @@ pub struct PartTable<P, K = u64> {
     parts: Vec<(K, u64, P)>,
     by_key: HashMap<K, usize>,
     by_token: HashMap<u64, usize>,
+    tips: HashMap<usize, TooltipContent>,
 }
 
 impl<P: PartialEq, K: PartialEq> PartialEq for PartTable<P, K> {
-    fn eq(&self, other: &Self) -> bool { self.parts == other.parts }
+    fn eq(&self, other: &Self) -> bool { self.parts == other.parts && self.tips == other.tips }
 }
 
 impl<P, K> Default for PartTable<P, K> {
@@ -128,13 +130,14 @@ impl<P, K> Default for PartTable<P, K> {
 
 impl<P, K> PartTable<P, K> {
     pub fn new() -> Self {
-        Self { parts: Vec::new(), by_key: HashMap::new(), by_token: HashMap::new() }
+        Self { parts: Vec::new(), by_key: HashMap::new(), by_token: HashMap::new(), tips: HashMap::new() }
     }
 
     pub fn clear(&mut self) {
         self.parts.clear();
         self.by_key.clear();
         self.by_token.clear();
+        self.tips.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -160,12 +163,18 @@ impl<P, K> PartTable<P, K> {
         self.resolve(hit.local, hit.part_key)
     }
 
+    fn index(&self, id: LocalHitId, part_key: u64) -> Option<usize> {
+        let direct = id.0 as usize;
+        self.parts.get(direct).filter(|(_, token, _)| *token == part_key).map(|_| direct)
+            .or_else(|| self.by_token.get(&part_key).copied())
+    }
+
     pub fn resolve(&self, id: LocalHitId, part_key: u64) -> Option<&P> {
-        self.parts
-            .get(id.0 as usize)
-            .filter(|(_, token, _)| *token == part_key)
-            .map(|(_, _, p)| p)
-            .or_else(|| self.by_token.get(&part_key).and_then(|&idx| self.parts.get(idx)).map(|(_, _, p)| p))
+        self.parts.get(self.index(id, part_key)?).map(|(_, _, p)| p)
+    }
+
+    pub fn tip(&self, hit: LocalHit) -> Option<&TooltipContent> {
+        self.tips.get(&self.index(hit.local, hit.part_key)?)
     }
 
     pub fn lookup_hit(&self, mount: MountId, key: u64) -> Option<LocalHit> {
@@ -201,6 +210,11 @@ impl<P, K: Eq + Hash + Clone> PartTable<P, K> {
         self.by_key.insert(key, idx);
         self.by_token.insert(token, idx);
         LocalHit::new(mount, LocalHitId(idx as u32), token)
+    }
+
+    pub fn declare_tip(&mut self, key: &K, tip: impl Into<TooltipContent>) {
+        let tip = tip.into();
+        if let Some(&idx) = self.by_key.get(key) && !tip.is_empty() { self.tips.insert(idx, tip); }
     }
 
     pub fn resolve_by_key(&self, key: &K) -> Option<&P> {

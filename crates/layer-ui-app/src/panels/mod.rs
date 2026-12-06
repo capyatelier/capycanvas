@@ -390,6 +390,7 @@ pub(crate) fn bind_button_target(
     if options.enabled {
         ctx.bind_control(rect, part, crate::panel_ctx::MountedFocus::Button.control(node, options.cursor.unwrap_or_else(|| ctk::CursorRole::Widget(options.role).icon())), options.hit_mask,
             |hit, world| (crate::targets::A11yBinding::PanelButton(hit), semantics(world)));
+        ctx.parts.declare_tip(&key, label);
     } else if let Some((world, _)) = ctx.paint.resolve_hit_rect(rect) {
         let world = world.intersect(ctx.visible_clip());
         if !world.is_empty() { ctx.declare_scrolled(None, node, rect, || semantics(world)); }

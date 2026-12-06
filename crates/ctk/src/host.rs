@@ -514,7 +514,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         tooltip_epoch: u64,
         now_ns: u64,
         tooltip_style: &TooltipStyle,
-        tooltip_for: impl FnOnce(&T) -> Option<String>,
+        tooltip_for: impl FnOnce(&T) -> Option<crate::TooltipContent>,
     ) -> WindowOutcome<Msg>
     where
         O: Clone + PartialEq,
@@ -559,7 +559,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 self.popups.reanchor_tooltip(rect)
             } else {
                 self.last_tooltip_key = Some((target.clone(), tooltip_epoch));
-                self.popups.derive_tooltip(tooltip_for(target).map(|text| (text, rect)), same_target, tooltip_style, now_ns)
+                self.popups.derive_tooltip(tooltip_for(target).filter(|tip| !tip.is_empty()).map(|tip| (tip, rect)), same_target, tooltip_style, now_ns)
             }
         } else {
             self.last_tooltip_key = None;
