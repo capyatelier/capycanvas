@@ -7,7 +7,8 @@ use ctk::style::RetainedTweens;
 use ctk_scene::Rect;
 use layer_ui::{BubbleAdjustment, BubbleHit, BubbleKind, BubblePlacement, BubblePresentation, ContactPhase, FADED_BUBBLE, pinched_size};
 
-use super::{BubbleA11y, BubblePart, BubbleVisualState, bubble_fade_transition, bubble_lift_transition};
+use super::motion::BubbleMotions;
+use super::{BubbleA11y, BubbleMotionFrame, BubblePart, BubbleVisualState, bubble_fade_transition, bubble_lift_transition};
 
 pub trait BubbleBinding: Sized {
     fn tap(id: u32, local: [f32; 2]) -> Self;
@@ -45,6 +46,7 @@ pub struct BubbleInteraction {
     contact: Option<OptimisticDrag<BubblePress>>,
     lift: RetainedTweens<u32, f32>,
     fade: RetainedTweens<u32, f32>,
+    motion: BubbleMotions,
     last_adjust_click: DoubleClickTracker<BubblePart>,
 }
 
@@ -81,7 +83,9 @@ impl BubbleInteraction {
         }))
     }
 
-    pub fn step_layout_motion(&mut self, placements: &[BubblePlacement], faded: &[u32], now_ns: u64, reduced: bool) {
+    pub fn step_layout_motion(&mut self, bubbles: &[BubblePresentation], placements: &[BubblePlacement], faded: &[u32], now_ns: u64, reduced: bool) {
+        let turning = self.contact.as_ref().filter(|d| matches!(d.kind.contact, Contact::Adjust(BubbleAdjustment::Beads))).map(|d| d.kind.id);
+        self.motion.step(bubbles, turning, now_ns, reduced);
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);
         self.lift.retain(live);
         self.fade.retain(live);
@@ -95,7 +99,8 @@ impl BubbleInteraction {
         self.fade.step(now_ns);
     }
     pub fn has_layout_motion(&self) -> bool { self.motion_ids().next().is_some() }
-    pub fn motion_ids(&self) -> impl Iterator<Item=u32> + '_ { self.lift.active().chain(self.fade.active()).copied() }
+    pub fn motion_ids(&self) -> impl Iterator<Item=u32> + '_ { self.lift.active().chain(self.fade.active()).copied().chain(self.motion.active()) }
+    pub fn motion_frame<'a>(&'a self, bubble: &'a BubblePresentation) -> BubbleMotionFrame<'a> { self.motion.frame(bubble) }
 
     pub fn visual_state(&self, id: u32, placements: &[BubblePlacement], ids: BubbleA11y,
         mut probe: impl FnMut(BubblePart, NodeId) -> Interaction,
@@ -103,7 +108,7 @@ impl BubbleInteraction {
         let p = self.placement_for(id, placements);
         let press = self.contact.as_ref().filter(|drag| drag.kind.id == id).map(|drag| drag.kind.contact);
         let held = press.and_then(|contact| match contact { Contact::Face(hit) => Some(hit), _ => None });
-        let opacity = self.fade.sample(&id, 1.);
+        let (opacity, face_in) = (self.fade.sample(&id, 1.), self.motion.face(id));
         let mut state_of = |part: BubblePart, node| {
             let state = probe(part, node);
             if p.lifted || held.is_some() {
@@ -113,8 +118,9 @@ impl BubbleInteraction {
         BubbleVisualState {
             face: state_of(BubblePart::Face { id }, ids.root),
             history_halves: [0, 1].map(|index| state_of(BubblePart::HistoryHalf { id, index }, ids.half(index))),
-            lifted: p.lifted, homing: p.homing, lift_scale: self.lift.sample(&id, p.lift_scale()) * press.map_or(1., Contact::pinch),
-            opacity, targetable: self.fade.target(&id).is_none_or(|target| target >= 1.) && opacity > FADED_BUBBLE,
+            lifted: p.lifted, homing: p.homing,
+            lift_scale: self.lift.sample(&id, p.lift_scale()) * press.map_or(1., Contact::pinch) * (0.6 + 0.4 * face_in),
+            opacity: opacity * face_in, targetable: self.fade.target(&id).is_none_or(|target| target >= 1.) && opacity > FADED_BUBBLE,
         }
     }
 

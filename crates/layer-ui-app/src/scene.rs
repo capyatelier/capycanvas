@@ -436,7 +436,7 @@ pub(crate) fn build_scene_inner(
         scene_component_keys(state, snap, resolved_owned.as_deref().unwrap())
     } else if let Some(snap) = snapshot.as_ref() {
         let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
-        state.bubbles.interaction.step_layout_motion(&snap.bubble_placements, &snap.faded_bubbles, now_ns, reduced);
+        state.bubbles.interaction.step_layout_motion(&snap.bubbles, &snap.bubble_placements, &snap.faded_bubbles, now_ns, reduced);
         motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
             state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
         header_geom = Some(Arc::new(resolve_header_geometry_with_order(

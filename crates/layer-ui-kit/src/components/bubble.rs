@@ -1,5 +1,7 @@
 mod contact;
+mod motion;
 pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction};
+pub use motion::BubbleMotionFrame;
 
 use accesskit::{NodeId, Role};
 use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, hash_key};
@@ -130,7 +132,7 @@ fn bubble_pose(face: Rect, bubble: &BubblePresentation) -> ([f32; 2], f32) {
 pub struct BubblePaintResult {
     pub bounds: Rect,
     pub face_rect: Rect,
-    pub face_radii: Radii,
+    pub clip: (Rect, Radii),
 }
 
 fn square_at(center: [f32; 2], size: f32) -> Rect {
@@ -160,13 +162,14 @@ pub fn paint_bubble<T, O>(
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
+    motion: &BubbleMotionFrame<'_>,
     glass: GlassState,
     a11y: Option<BubbleA11y>,
     hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
     let glass = GlassState { include_in_backdrops: glass.include_in_backdrops && state.targetable, ..glass };
     ctx.with_interactive(ctx.interactive && state.targetable, |ctx|
-        paint_bubble_parts(ctx, theme, bubble, stamp_texture, brush_swatch, wheel_display, state, glass, a11y, hit))
+        paint_bubble_parts(ctx, theme, bubble, stamp_texture, brush_swatch, wheel_display, state, motion, glass, a11y, hit))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,6 +181,7 @@ fn paint_bubble_parts<T, O>(
     brush_swatch: impl Fn(u32) -> Option<super::controls::BrushSwatchTexture>,
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
+    motion: &BubbleMotionFrame<'_>,
     glass: GlassState,
     a11y: Option<BubbleA11y>,
     mut hit: impl FnMut(BubblePart) -> T,
@@ -194,14 +198,16 @@ fn paint_bubble_parts<T, O>(
         let [w, h] = card.size;
         let rect = Rect::new(-w * 0.5, -h * 0.5, w, h);
         let radii = Radii::uniform(theme.metrics.radius.surface);
-        dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, (rect, radii),
-            glass, false, Some(ShadowCutout { rect, radii, shape: ShapeKind::Squircle }));
+        let unfold = 0.6 + 0.4 * motion.card;
+        let (shell, shell_radii) = (rect.scale(unfold), radii.scale(unfold));
+        dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, (shell, shell_radii),
+            glass, false, Some(ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }));
         ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
         if let Some(a11y) = a11y {
             ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));
             ctx.a11y(Some(a11y.root), a11y.card, || labeled_node(Role::Group, "bubble-card", &bubble.view.label, Some(rect)));
         }
-        return BubblePaintResult { bounds: rect, face_rect: rect, face_radii: radii };
+        return BubblePaintResult { bounds: rect, face_rect: rect, clip: (shell, shell_radii) };
     }
     let m = &theme.metrics;
     let c = &theme.palette;
@@ -215,7 +221,10 @@ fn paint_bubble_parts<T, O>(
     let mut bounds = face_rect;
     let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
 
-    for (ring_idx, (ring, geom)) in bubble.view.rings.iter().zip(bubble.rings.iter()).enumerate() {
+    let halo_scale = scale * (0.85 + 0.15 * motion.halo);
+    for (ring_idx, &(ring, geom)) in motion.rings.iter().enumerate() {
+        let (scale, alpha) = (halo_scale, alpha * motion.halo);
+        let sp = |pt: [f32; 2]| [pt[0] * scale, pt[1] * scale];
         let ring_alpha = alpha * if ring.enabled { 1.0 } else { BUBBLE_RING_DISABLED_ALPHA };
         let arc = ring.arc;
         let [ix, iy] = arc.icon_point();
@@ -276,7 +285,7 @@ fn paint_bubble_parts<T, O>(
             .border(Border::new(c.text.with_alpha(RING_THUMB_BORDER_ALPHA * ring_alpha), 1.0))
             .finish();
         bounds = bounds.union(icon_rect).union(thumb_rect);
-        if ring.enabled {
+        if ring.enabled && motion.rings_live {
             ctx.arc_hit(
                 Rect::new(-outer, -outer, outer * 2.0, outer * 2.0),
                 HitArc { radius: r_scaled, start: band_start_deg.to_radians(), sweep: band_sweep_deg.to_radians(), thickness: band_scaled },
@@ -425,8 +434,7 @@ fn paint_bubble_parts<T, O>(
             .finish();
     }
 
-    for (bead_idx, (bead, rgba)) in bubble.view.beads.iter().zip(bubble.bead_colors.iter()).enumerate() {
-        let p = bead.placement;
+    for (bead_idx, &(bead, p, rgba)) in motion.beads.iter().enumerate() {
         if p.alpha <= 0.01 {
             continue;
         }
@@ -467,22 +475,20 @@ fn paint_bubble_parts<T, O>(
             .fill(fill)
             .finish();
         bounds = bounds.union(halo_rect);
-        ctx.shaped_hit(
-            bead_rect,
-            ShapeKind::Circle,
-            bead_radii,
-            idle_cursor,
-            hit(BubblePart::Bead { id, bead_index: bead_idx }),
-        );
+        if bead_idx < bubble.view.beads.len() {
+            ctx.shaped_hit(bead_rect, ShapeKind::Circle, bead_radii, idle_cursor, hit(BubblePart::Bead { id, bead_index: bead_idx }));
+        }
     }
 
-    for (index, item) in bubble.view.chooser.iter().enumerate() {
-        let [w, h] = item.size().map(|v| v * scale);
+    for (index, &(item, shown)) in motion.items.iter().enumerate() {
+        if shown <= 0. { continue; }
+        let grow = 0.6 + 0.4 * shown;
+        let [w, h] = item.size().map(|v| v * scale * grow);
         let [x, y] = sp(item.center);
         let r = Rect::new(x - w * 0.5, y - h * 0.5, w, h);
         let radii = Radii::uniform(h * 0.5);
         let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
-        let item_alpha = alpha * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
+        let item_alpha = alpha * shown * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
         ctx.declare(r).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
@@ -494,7 +500,7 @@ fn paint_bubble_parts<T, O>(
                 .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
         } else {
             ctx.declare(square_at([x, y], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();
-            if item.shown {
+            if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
                 ctx.declare(tag).radii(Radii::uniform(tag.height * 0.5)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
@@ -502,7 +508,7 @@ fn paint_bubble_parts<T, O>(
                 bounds = bounds.union(tag);
             }
         }
-        if item.enabled { ctx.shaped_hit(r, ShapeKind::Squircle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
+        if item.enabled && motion.items_live { ctx.shaped_hit(r, ShapeKind::Squircle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
         bounds = bounds.union(r);
     }
 
@@ -545,7 +551,7 @@ fn paint_bubble_parts<T, O>(
         bounds = bounds.union(stamp_rect);
     }
     if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii); }
-    BubblePaintResult { bounds, face_rect, face_radii: radii }
+    BubblePaintResult { bounds, face_rect, clip: (face_rect, radii) }
 }
 
 #[cfg(test)]
@@ -693,6 +699,7 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 state,
+                &BubbleMotionFrame::still(&bubble),
                 GlassState::new(GlassMode::StillContentBlur, true),
                 None,
                 test_hit,
@@ -750,6 +757,7 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 homing_state,
+                &BubbleMotionFrame::still(&bubble),
                 GlassState::new(GlassMode::MovingOwnsBlur, false),
                 None,
                 test_hit,
@@ -779,6 +787,7 @@ mod tests {
                 |_| None,
                 (0., SdrRendition::default()),
                 lifted_state,
+                &BubbleMotionFrame::still(&bubble),
                 GlassState::new(GlassMode::MovingOwnsBlur, false),
                 None,
                 test_hit,
@@ -791,5 +800,64 @@ mod tests {
                 if (blur_radius - bubble_shadow(true)[0] * BUBBLE_LIFTED_SCALE).abs() < 0.05
                     && (color[3] - bubble_shadow(true)[2]).abs() < 0.01
         )));
+    }
+
+    #[test]
+    fn bubble_motion_tweens_the_halo_beads_items_and_card_through_their_spans() {
+        let open = sample_bubble();
+        let mut closed = open.clone();
+        (closed.view.rings, closed.rings) = (Vec::new(), Vec::new());
+        let mut moved = closed.clone();
+        moved.view.beads[0].placement.center = [0., 40.];
+        let item = |label: &str| layer_ui::ChooserItem { kind: ChooserKind::Tool, center: [0., -60.], label: label.into(), icon: "brush-symbolic",
+            preview: None, selected: false, shown: false, enabled: true, tag: layer_ui::Bounds { x: 0., y: 0., width: 10., height: 10. } };
+        let mut chooser = moved.clone();
+        chooser.view.chooser = vec![item("Pen"), item("Pencil")];
+        let mut card = moved.clone();
+        card.view.card = Some(layer_ui::BubbleCard { size: [200., 300.], metrics: None, full: false, properties: false, disclosure: String::new() });
+        let placements = [layer_ui::BubblePlacement { id: 1, center: [0.; 2], lifted: false, homing: false }];
+        let mut motion = BubbleInteraction::default();
+        let at = |motion: &mut BubbleInteraction, bubble: &BubblePresentation, ms: u64|
+            motion.step_layout_motion(std::slice::from_ref(bubble), &placements, &[], ms * 1_000_000, false);
+        at(&mut motion, &open, 0);
+        at(&mut motion, &closed, 10);
+        at(&mut motion, &closed, 60);
+        let fading = motion_frame_of(&motion, &closed, |f| (f.halo, f.rings.len(), f.rings_live));
+        assert!(fading.0 > 0. && fading.0 < 1. && fading.1 == 1 && !fading.2, "a closing halo fades out its last rings: {fading:?}");
+        at(&mut motion, &closed, 200);
+        assert_eq!(motion_frame_of(&motion, &closed, |f| (f.halo, f.rings.len())), (0., 0));
+        at(&mut motion, &moved, 300);
+        at(&mut motion, &moved, 400);
+        let center = motion_frame_of(&motion, &moved, |f| f.beads[0].1.center);
+        assert!(center[0] > 0. && center[0] < 40. && center[1] > 0. && center[1] < 40., "beads tween to new places: {center:?}");
+        at(&mut motion, &moved, 600);
+        assert_eq!(motion_frame_of(&motion, &moved, |f| f.beads[0].1.center), [0., 40.]);
+        at(&mut motion, &chooser, 700);
+        at(&mut motion, &chooser, 710);
+        let born = motion_frame_of(&motion, &chooser, |f| f.items.iter().map(|(_, a)| *a).collect::<Vec<_>>());
+        assert!(born[0] > born[1] && born[1] >= 0. && born[0] < 1., "items grow in one after another: {born:?}");
+        at(&mut motion, &chooser, 1000);
+        at(&mut motion, &moved, 1010);
+        at(&mut motion, &moved, 1060);
+        let leaving = motion_frame_of(&motion, &moved, |f| (f.items.len(), f.items_live, f.items[0].1));
+        assert!(leaving.0 == 2 && !leaving.1 && leaving.2 > 0. && leaving.2 < 1., "closing items shrink away: {leaving:?}");
+        at(&mut motion, &moved, 1200);
+        assert!(motion_frame_of(&motion, &moved, |f| f.items.is_empty()));
+        at(&mut motion, &card, 1300);
+        at(&mut motion, &card, 1350);
+        let unfolding = motion_frame_of(&motion, &card, |f| f.card);
+        assert!(unfolding > 0. && unfolding < 1., "a card unfolds: {unfolding}");
+        at(&mut motion, &moved, 1600);
+        at(&mut motion, &moved, 1650);
+        let ids = BubbleA11y::new(NodeId(1), 1, 100);
+        let face = motion.visual_state(1, &placements, ids, |_, _| Interaction::default());
+        assert!(face.lift_scale < 1. && face.opacity < 1. && face.targetable, "the face grows back in after the card: {face:?}");
+        at(&mut motion, &moved, 1900);
+        assert_eq!(motion.visual_state(1, &placements, ids, |_, _| Interaction::default()).opacity, 1.);
+        assert!(!motion.has_layout_motion());
+    }
+
+    fn motion_frame_of<R>(motion: &BubbleInteraction, bubble: &BubblePresentation, read: impl FnOnce(&BubbleMotionFrame<'_>) -> R) -> R {
+        read(&motion.motion_frame(bubble))
     }
 }

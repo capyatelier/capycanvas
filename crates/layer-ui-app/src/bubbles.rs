@@ -170,13 +170,14 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
             swatch,
             wheel_display,
             visual,
+            &interaction.motion_frame(bubble),
             GlassState::new(mode, include),
             Some(ids),
             |part| parts.register_hit(mount, part.part_key(), part),
         );
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
             out.stamp_owner(owner);
-            out.with_clip(painted.face_rect, painted.face_radii, |out| {
+            out.with_clip(painted.clip.0, painted.clip.1, |out| {
                 paint_mounted_panel(s, f, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, output);
             });
         }
@@ -665,13 +666,13 @@ mod tests {
         assert!(down.consumed && down.ops.is_empty());
         let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
-        interaction.step_layout_motion(&snapshot.bubble_placements, &[], 0, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 0, false);
         let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + DEFAULT_DRAG_SLOP + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
         assert_eq!(moved.ops.len(), 2);
         assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
-        interaction.step_layout_motion(&snapshot.bubble_placements, &[], 1, false);
-        interaction.step_layout_motion(&snapshot.bubble_placements, &[], 60_000_001, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 1, false);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui::BUBBLE_LIFTED_SCALE);
         let release_pos = [100. + DEFAULT_DRAG_SLOP + 11., 100.];
@@ -683,7 +684,7 @@ mod tests {
         assert!(!interaction.reconcile(7));
         assert!(interaction.reconcile(8));
         assert!(!interaction.has_active_interaction());
-        interaction.step_layout_motion(&snapshot.bubble_placements, &[], 62_000_000, true);
+        interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 62_000_000, true);
         assert_eq!(visual(&interaction).lift_scale, 1.);
         assert!(!interaction.has_layout_motion());
     }
