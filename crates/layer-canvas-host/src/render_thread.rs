@@ -3,7 +3,7 @@
 use crate::{
     frame_clock::FrameClock,
     pacing::{StrokeFrame, StrokeTarget},
-    platform::CanvasPlatform,
+    platform::{CanvasPlatform, InkPresentation},
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
@@ -559,6 +559,22 @@ impl Presentation {
 }
 fn presentation_needed(view: Option<ViewState>, changed: bool, scene: impl FnOnce(ViewState) -> bool) -> bool {
     view.is_some_and(|view| changed || scene(view))
+}
+
+struct SurfacePresentation {
+    navigation_mode: wgpu::PresentMode,
+    navigation_usage: wgpu::TextureUsages,
+    ink_shared: bool,
+}
+
+impl SurfacePresentation {
+    fn mode(&self, presented: Option<ViewState>, view: ViewState) -> wgpu::PresentMode {
+        if self.ink_shared && presented.is_none_or(|presented| presented == view) {
+            wgpu::PresentMode::SharedDemandRefresh
+        } else {
+            self.navigation_mode
+        }
+    }
 }
 
 fn drop_transition_off_thread(native: NativeTransition) {
@@ -2064,6 +2080,8 @@ struct Worker {
     presenter: ViewportPresenter,
     prepared_color: Option<color::Prepared>,
     config: wgpu::SurfaceConfiguration,
+    presentation: SurfacePresentation,
+    presented_view: Option<ViewState>,
     surface_configured: bool,
     view_color: crate::display_color::ViewColor,
     last_view: Option<ViewState>,
@@ -2827,7 +2845,7 @@ impl Worker {
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
         let instance = platform.create_instance();
-        let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described) =
+        let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described, ink_shared) =
             if let Some(offscreen_format) = child.offscreen_format() {
                 let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
                     &instance,
@@ -2857,6 +2875,7 @@ impl Worker {
                     crate::display_color::ViewColor::Srgb,
                     false,
                     None,
+                    false,
                     false,
                 )
             } else {
@@ -2905,6 +2924,7 @@ impl Worker {
                     hdr_float_supported,
                     hdr_encoding,
                     sdr_described,
+                    platform.ink == InkPresentation::FrontBuffer && caps.present_modes.contains(&wgpu::PresentMode::SharedDemandRefresh),
                 )
             };
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
@@ -2926,7 +2946,9 @@ impl Worker {
             renderer,
             presenter,
             prepared_color: None,
+            presentation: SurfacePresentation { navigation_mode: config.present_mode, navigation_usage: config.usage, ink_shared },
             config,
+            presented_view: None,
             surface_configured: false,
             last_view: None,
             pending_presentation: None,
@@ -3278,6 +3300,9 @@ impl Worker {
         Ok(true)
     }
     fn configure_surface(&mut self) {
+        let shared = self.config.present_mode == wgpu::PresentMode::SharedDemandRefresh;
+        self.config.usage = if shared { wgpu::TextureUsages::RENDER_ATTACHMENT } else { self.presentation.navigation_usage };
+        self.config.desired_maximum_frame_latency = if shared { 1 } else { self.platform.frames_in_flight as u32 };
         let swap_chain_addresses = match &mut self.surface {
             WorkerSurface::Surface(surface) => {
                 surface.configure(self.renderer.device(), &self.config);
@@ -3418,7 +3443,9 @@ impl Worker {
         } else {
             [view.width_px, view.height_px]
         };
-        if !self.surface_configured || [self.config.width, self.config.height] != target_extent {
+        let present_mode = self.presentation.mode(self.presented_view, view);
+        if !self.surface_configured || [self.config.width, self.config.height] != target_extent || self.config.present_mode != present_mode {
+            self.config.present_mode = present_mode;
             self.config.width = target_extent[0];
             self.config.height = target_extent[1];
             self.configure_surface();
@@ -3538,6 +3565,7 @@ impl Worker {
         match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 self.renderer.queue().present(surface_texture);
+                self.presented_view = Some(camera);
                 self.latency_trace.record_present((self.platform.monotonic_ns)());
                 if let Some(ready) = ready {
                     let now_ns = self.platform.monotonic_ns;

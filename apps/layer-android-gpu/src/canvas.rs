@@ -3,7 +3,7 @@ use ctk_runtime::linux::{monotonic_ns, thread_cpu_ms};
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::StrokeFrame;
-use layer_canvas_host::platform::CanvasPlatform;
+use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
 use std::collections::VecDeque;
@@ -35,6 +35,7 @@ pub fn platform() -> CanvasPlatform {
         thread_cpu_ms,
         frames_in_flight: 2,
         release_after_gpu: false,
+        ink: InkPresentation::Retained,
     }
 }
 

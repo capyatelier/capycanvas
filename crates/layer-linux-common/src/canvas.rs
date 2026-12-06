@@ -1,4 +1,5 @@
 pub use layer_canvas_host::platform::CanvasPlatform;
+use layer_canvas_host::platform::InkPresentation;
 
 pub fn platform() -> CanvasPlatform {
     CanvasPlatform {
@@ -21,6 +22,7 @@ pub fn platform() -> CanvasPlatform {
         thread_cpu_ms: crate::clock::thread_cpu_ms,
         frames_in_flight: 2,
         release_after_gpu: false,
+        ink: InkPresentation::Retained,
     }
 }
 

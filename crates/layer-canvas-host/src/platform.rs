@@ -1,3 +1,9 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InkPresentation {
+    Retained,
+    FrontBuffer,
+}
+
 pub const EIGHT_BIT_SURFACE: &str = "The canvas requires an 8-bit swapchain format";
 
 #[derive(Clone, Copy)]
@@ -11,6 +17,7 @@ pub struct CanvasPlatform {
     pub thread_cpu_ms: fn() -> f64,
     pub frames_in_flight: usize,
     pub release_after_gpu: bool,
+    pub ink: InkPresentation,
 }
 
 impl CanvasPlatform {
@@ -44,6 +51,7 @@ impl CanvasPlatform {
             thread_cpu_ms: || 0.,
             frames_in_flight: 2,
             release_after_gpu: false,
+            ink: InkPresentation::Retained,
         }
     }
 }

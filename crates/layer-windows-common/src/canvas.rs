@@ -1,4 +1,4 @@
-use layer_canvas_host::platform::CanvasPlatform;
+use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 
 pub fn platform(qpc_now_ns: fn() -> u64, thread_cpu_ms: fn() -> f64) -> CanvasPlatform {
     CanvasPlatform {
@@ -14,6 +14,7 @@ pub fn platform(qpc_now_ns: fn() -> u64, thread_cpu_ms: fn() -> f64) -> CanvasPl
         thread_cpu_ms,
         frames_in_flight: 1,
         release_after_gpu: true,
+        ink: InkPresentation::Retained,
     }
 }
 
