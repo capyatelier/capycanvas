@@ -2,7 +2,6 @@
 mod appkit;
 #[cfg(target_vendor = "apple")]
 mod clock;
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod drop;
 #[cfg(target_vendor = "apple")]
 mod layers;

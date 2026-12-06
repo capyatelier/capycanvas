@@ -16,9 +16,13 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect};
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSSet, NSString, NSURL};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+use block2::RcBlock;
+use ctk_runtime::services::{DragSession, DropPhase};
+use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
+    UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
     UIHoverGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
     UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView,
@@ -32,6 +36,7 @@ use std::sync::{Arc, Mutex};
 pub(crate) struct ViewIvars {
     fingers: RefCell<FingerInput>,
     pencil: RefCell<PencilInput>,
+    drops: RefCell<Option<Retained<DropTarget>>>,
 }
 
 define_class!(
@@ -133,6 +138,10 @@ impl CtkView {
         let hover = unsafe { UIHoverGestureRecognizer::initWithTarget_action(UIHoverGestureRecognizer::alloc(mtm), Some(target), Some(sel!(pencilHovered:))) };
         hover.setAllowedTouchTypes(&NSArray::from_retained_slice(&[NSNumber::new_isize(UITouchType::Pencil.0)]));
         view.addGestureRecognizer(&hover);
+        let drops = DropTarget::new(mtm);
+        let interaction = UIDropInteraction::initWithDelegate(UIDropInteraction::alloc(mtm), ProtocolObject::from_ref(&*drops));
+        view.addInteraction(ProtocolObject::from_ref(&*interaction));
+        view.ivars().drops.replace(Some(drops));
         view
     }
 
@@ -208,6 +217,88 @@ impl CtkView {
             with_state(|state| state.touches(frame.into_iter().map(|sample| (sample.slot, phase, sample.position, sample.time_ns)).collect()));
         }
     }
+}
+
+#[derive(Default)]
+struct DropIvars {
+    drag: RefCell<DragSession>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkAppleDropTarget"]
+    #[ivars = DropIvars]
+    struct DropTarget;
+
+    unsafe impl NSObjectProtocol for DropTarget {}
+
+    unsafe impl UIDropInteractionDelegate for DropTarget {
+        #[unsafe(method(dropInteraction:canHandleSession:))]
+        fn can_handle(&self, _interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) -> bool {
+            session.hasItemsConformingToTypeIdentifiers(&NSArray::from_retained_slice(&[NSString::from_str(crate::drop::DROPPED_DATA)]))
+        }
+
+        #[unsafe(method(dropInteraction:sessionDidEnter:))]
+        fn entered(&self, interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) {
+            self.ivars().drag.replace(crate::drop::files());
+            self.route(interaction, session, DropPhase::Enter);
+        }
+
+        #[unsafe(method_id(dropInteraction:sessionDidUpdate:))]
+        fn updated(&self, interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) -> Retained<UIDropProposal> {
+            let operation = if self.route(interaction, session, DropPhase::Move) { UIDropOperation::Copy } else { UIDropOperation::Forbidden };
+            UIDropProposal::initWithDropOperation(UIDropProposal::alloc(MainThreadMarker::from(self)), operation)
+        }
+
+        #[unsafe(method(dropInteraction:sessionDidExit:))]
+        fn exited(&self, interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) {
+            self.route(interaction, session, DropPhase::Leave);
+            self.ivars().drag.take();
+        }
+
+        #[unsafe(method(dropInteraction:performDrop:))]
+        fn perform_drop(&self, interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) {
+            let drag = self.ivars().drag.take();
+            if !drag.accepts() { return; }
+            let position = location(interaction, session);
+            let providers: Vec<_> = session.items().iter().map(|item| item.itemProvider()).collect();
+            let gathered = Arc::new(Mutex::new(crate::drop::Kept::new(providers.len())));
+            for (item, provider) in providers.into_iter().enumerate() {
+                let (gathered, drag) = (Arc::clone(&gathered), drag.clone());
+                let kept = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
+                    let file = unsafe { url.as_ref() }.and_then(|url| url.path())
+                        .and_then(|path| crate::drop::keep(std::path::Path::new(&path.to_string())).ok());
+                    if let Some(files) = gathered.lock().unwrap().answer(item, file) {
+                        let input = drag.input(DropPhase::Drop, position, Some(files), uptime_ns());
+                        dispatch2::DispatchQueue::main().exec_async(move || { with_state(|state| state.route(RouterInput::Drop(input))); });
+                    }
+                });
+                let _ = unsafe { provider.loadFileRepresentationForTypeIdentifier_completionHandler(&NSString::from_str(crate::drop::DROPPED_DATA), &kept) };
+            }
+        }
+    }
+);
+
+impl DropTarget {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(DropIvars::default());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn route(&self, interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>, phase: DropPhase) -> bool {
+        let drag = self.ivars().drag.borrow().clone();
+        let input = drag.input(phase, location(interaction, session), None, uptime_ns());
+        with_state(|state| state.route(RouterInput::Drop(input)));
+        drag.accepts()
+    }
+}
+
+fn location(interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDropSession>) -> [f32; 2] {
+    interaction.view().map_or([0., 0.], |view| {
+        let point = session.locationInView(&view);
+        [point.x as f32, point.y as f32]
+    })
 }
 
 define_class!(
