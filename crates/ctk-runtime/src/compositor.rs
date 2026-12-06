@@ -201,6 +201,12 @@ impl AcquiredCompositorFrame {
 }
 
 impl CompositorTarget {
+    fn pre_rotate(&self, clockwise_quarter_turns: u32) {
+        if let Self::Surface(surface) = self {
+            pre_rotate_hal_ui_surface(surface, clockwise_quarter_turns);
+        }
+    }
+
     fn configure(&mut self, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
         match self {
             Self::Surface(surface) => surface.configure(device, config),
@@ -804,6 +810,16 @@ fn configure_hal_ui_surface(surface: &wgpu::Surface<'_>) {
 #[cfg(target_vendor = "apple")]
 fn configure_hal_ui_surface(_surface: &wgpu::Surface<'_>) {}
 
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn pre_rotate_hal_ui_surface(surface: &wgpu::Surface<'_>, clockwise_quarter_turns: u32) {
+    if let Some(hal_surface) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+        hal_surface.set_pre_rotation(clockwise_quarter_turns);
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+fn pre_rotate_hal_ui_surface(_surface: &wgpu::Surface<'_>, _clockwise_quarter_turns: u32) {}
+
 fn pick_surface_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
     for candidate in [
         wgpu::TextureFormat::Bgra8Unorm,
@@ -1198,13 +1214,19 @@ fn run_compositor<App: CtkApp>(
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
             .fitted(platform.crops_swapchain(), current_extent, !is_resizing && configure_serial == Some(0));
-        let needs_reconfig = extent.needs_reconfigure(current_extent);
+        let quarter_turns = shared.shell.layout.load().buffer_transform.quarter_turns();
+        let rotated = driver.composition.set_rotation(quarter_turns);
+        if rotated {
+            main_target.pre_rotate(quarter_turns);
+        }
+        let needs_reconfig = rotated || extent.needs_reconfigure(current_extent);
+        let buffer_extent = if quarter_turns % 2 == 1 { [extent.swapchain[1], extent.swapchain[0]] } else { extent.swapchain };
         let make_config = || wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: output.swapchain_space(),
-            width: extent.swapchain[0],
-            height: extent.swapchain[1],
+            width: buffer_extent[0],
+            height: buffer_extent[1],
             present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
@@ -1361,22 +1383,24 @@ fn run_compositor<App: CtkApp>(
             Some(active_scene),
         );
 
+        let physical = if quarter_turns % 2 == 1 { [extent.physical[1], extent.physical[0]] } else { extent.physical };
         let present_damage: Vec<wgpu::SurfaceDamageRect> = if profile.full_redraw {
             vec![wgpu::SurfaceDamageRect {
                 x: 0,
                 y: 0,
-                width: extent.physical[0],
-                height: extent.physical[1],
+                width: physical[0],
+                height: physical[1],
             }]
         } else {
             profile
                 .present_damage
                 .iter()
+                .map(|r| ctk_render::rotate_to_buffer(*r, extent.swapchain, quarter_turns))
                 .filter_map(|r| {
-                    let x0 = r.x.min(extent.physical[0]);
-                    let y0 = r.y.min(extent.physical[1]);
-                    let x1 = (r.x.saturating_add(r.width)).min(extent.physical[0]);
-                    let y1 = (r.y.saturating_add(r.height)).min(extent.physical[1]);
+                    let x0 = r.x.min(physical[0]);
+                    let y0 = r.y.min(physical[1]);
+                    let x1 = (r.x.saturating_add(r.width)).min(physical[0]);
+                    let y1 = (r.y.saturating_add(r.height)).min(physical[1]);
                     if x1 > x0 && y1 > y0 {
                         Some(wgpu::SurfaceDamageRect {
                             x: x0 as i32,

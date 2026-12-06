@@ -1,0 +1,36 @@
+diff --git a/vendor/wgpu-hal/src/vulkan/mod.rs b/vendor/wgpu-hal/src/vulkan/mod.rs
+index 82a8fd257..8a68597f5 100644
+--- a/vendor/wgpu-hal/src/vulkan/mod.rs
++++ b/vendor/wgpu-hal/src/vulkan/mod.rs
+@@ -260,6 +260,12 @@ impl Surface {
+         }
+     }
+ 
++    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
++        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
++            surface.set_pre_rotation(clockwise_quarter_turns);
++        }
++    }
++
+     pub fn set_retain_contents(&self, retain: bool) {
+         if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+             surface.set_retain_contents(retain);
+diff --git a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+index 61f00da0a..0de628dab 100644
+--- a/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/vendor/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -73,9 +73,13 @@ impl NativeSurface {
+             vk::SurfaceTransformFlagsKHR::ROTATE_270 => 3,
+             _ => 0,
+         };
+-        self.pre_transform.store(1 << turns, Ordering::Relaxed);
++        self.set_pre_rotation(turns);
+         Ok(turns)
+     }
++
++    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
++        self.pre_transform.store(1 << (clockwise_quarter_turns % 4), Ordering::Relaxed);
++    }
+ }
+ 
+ impl Drop for NativeSurface {

@@ -100,6 +100,16 @@ pub enum DisplayRotation {
     R270,
 }
 
+impl DisplayRotation {
+    pub fn from_quarter_turns(clockwise_quarter_turns: u32) -> Self {
+        [Self::R0, Self::R90, Self::R180, Self::R270][(clockwise_quarter_turns % 4) as usize]
+    }
+
+    pub fn quarter_turns(self) -> u32 {
+        self as u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
@@ -115,6 +125,7 @@ pub struct ShellLayout {
     pub configured: bool,
     pub insets: WindowInsets,
     pub rotation: DisplayRotation,
+    pub buffer_transform: DisplayRotation,
 }
 
 impl ShellLayout {
@@ -154,6 +165,7 @@ impl Default for ShellLayout {
             configured: false,
             insets: WindowInsets::default(),
             rotation: DisplayRotation::R0,
+            buffer_transform: DisplayRotation::R0,
         }
     }
 }

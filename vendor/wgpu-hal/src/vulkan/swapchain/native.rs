@@ -73,8 +73,12 @@ impl NativeSurface {
             vk::SurfaceTransformFlagsKHR::ROTATE_270 => 3,
             _ => 0,
         };
-        self.pre_transform.store(1 << turns, Ordering::Relaxed);
+        self.set_pre_rotation(turns);
         Ok(turns)
+    }
+
+    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
+        self.pre_transform.store(1 << (clockwise_quarter_turns % 4), Ordering::Relaxed);
     }
 }
 

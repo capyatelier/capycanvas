@@ -3305,7 +3305,8 @@ impl Worker {
         self.config.desired_maximum_frame_latency = if shared { 1 } else { self.platform.frames_in_flight as u32 };
         let swap_chain_addresses = match &mut self.surface {
             WorkerSurface::Surface(surface) => {
-                let turns = layer_render_wgpu::native_quarter_turns(surface, self.renderer.adapter()).unwrap_or(0);
+                let turns = self.child.buffer_quarter_turns();
+                layer_render_wgpu::pre_rotate_surface(surface, turns);
                 let mut native = self.config.clone();
                 if turns % 2 == 1 {
                     std::mem::swap(&mut native.width, &mut native.height);
@@ -3450,7 +3451,8 @@ impl Worker {
             [view.width_px, view.height_px]
         };
         let present_mode = self.presentation.mode(self.presented_view, view);
-        if !self.surface_configured || [self.config.width, self.config.height] != target_extent || self.config.present_mode != present_mode {
+        if !self.surface_configured || [self.config.width, self.config.height] != target_extent || self.config.present_mode != present_mode
+            || self.child.buffer_quarter_turns() != self.presenter.quarter_turns() {
             self.config.present_mode = present_mode;
             self.config.width = target_extent[0];
             self.config.height = target_extent[1];

@@ -2286,6 +2286,36 @@ fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha
 }
 
 #[test]
+fn a_rotated_surface_receives_the_logical_scene_and_its_damage_turned_into_buffer_orientation() {
+    let (device, queue) = headless_device();
+    let (logical, buffer) = ([96, 32], [32, 96]);
+    let (tex, view) = create_target(&device, buffer);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    assert!(driver.composition.set_rotation(1));
+    let strip = |fill: [f32; 4], full: bool| {
+        let mut list = DisplayList::new(Size::new(96., 32.), 1.);
+        list.push(DrawCmd::QuadSdf { rect: Rect::new(0., 0., 16., 32.), radii: Radii::uniform(0.),
+            shape: ShapeKind::Squircle, fill, border_color: [0.; 4], border_width: 0.,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+        let mut tx = empty_tx(list, ClipTree::new());
+        tx.full_redraw = full;
+        tx.dirty_rects.push(Rect::new(0., 0., 16., 16.));
+        tx
+    };
+    assert!(driver.render(&device, &queue, &view, logical, 0, None, Some(&strip([1., 0., 0., 1.], true))).full_redraw);
+    let pixels = readback_rgba8(&device, &queue, &tex, buffer);
+    assert_eq!(px_at(&pixels, buffer[0], 15, 8), [255, 0, 0, 255]);
+    assert_eq!(px_at(&pixels, buffer[0], 15, 80)[3], 0);
+    let profile = driver.render(&device, &queue, &view, logical, 1, None, Some(&strip([0., 0., 1., 1.], false)));
+    assert!(!profile.full_redraw);
+    let pixels = readback_rgba8(&device, &queue, &tex, buffer);
+    assert_eq!(px_at(&pixels, buffer[0], 24, 8), [0, 0, 255, 255]);
+    assert_eq!(px_at(&pixels, buffer[0], 7, 8), [255, 0, 0, 255]);
+    assert_eq!(crate::rotate_to_buffer(ctk_scene::PixelRect::new(0, 0, 16, 16), logical, 1), ctk_scene::PixelRect::new(16, 0, 16, 16));
+}
+
+#[test]
 fn glass_composes_real_p3_samples_in_each_surface_working_space() {
     let (device, queue) = headless_device();
     let extent = [64, 64];

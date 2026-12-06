@@ -533,6 +533,11 @@ cargo test --manifest-path vendor/wgpu-hal/Cargo.toml --features vulkan --lib \
   --config 'patch.crates-io.wgpu-types.path="vendor/wgpu-types"'
 ```
 
+`wgpu-vulkan-shell-pre-rotation.patch` lets a host set a Vulkan surface's
+pre-transform from the shell's buffer transform instead of querying
+`currentTransform`. The next swapchain is created in that orientation, so the
+compositor can show it without a rotation pass.
+
 Android uses shared presentation for retained SDR and HDR ink when the driver
 supports it; other drivers use FIFO ink with a frame latency of one. Camera
 navigation uses FIFO until a new paint contact. Other platform hosts retain

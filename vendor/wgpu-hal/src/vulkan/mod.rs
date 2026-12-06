@@ -260,6 +260,12 @@ impl Surface {
         }
     }
 
+    pub fn set_pre_rotation(&self, clockwise_quarter_turns: u32) {
+        if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
+            surface.set_pre_rotation(clockwise_quarter_turns);
+        }
+    }
+
     pub fn set_retain_contents(&self, retain: bool) {
         if let Some(surface) = self.inner.as_any().downcast_ref::<swapchain::NativeSurface>() {
             surface.set_retain_contents(retain);

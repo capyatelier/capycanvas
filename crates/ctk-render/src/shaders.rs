@@ -200,7 +200,33 @@ fn pq_to_linear_2020(encoded: vec3<f32>) -> vec3<f32> {
 }
 "#;
 
-pub(crate) fn resolve_pq_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -> String {
+pub(crate) fn resolve_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput, pq: bool, quarter_turns: u32) -> String {
+    let texel = match quarter_turns % 4 {
+        1 => "vec2<i32>(p.y, size.y - 1 - p.x)",
+        2 => "vec2<i32>(size.x - 1 - p.x, size.y - 1 - p.y)",
+        3 => "vec2<i32>(size.x - 1 - p.y, p.x)",
+        _ => "p",
+    };
+    let lookup = format!("fn logical_texel(p: vec2<i32>) -> vec2<i32> {{ let size = vec2<i32>(textureDimensions(working)); return {texel}; }}");
+    if pq {
+        format!("{}\n{lookup}", resolve_pq_shader(format, output))
+    } else {
+        format!("{COPY_WGSL}\n{lookup}")
+    }
+}
+
+const COPY_WGSL: &str = r#"
+@group(0) @binding(0) var working: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let corners = array(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
+    return vec4(corners[i], 0., 1.);
+}
+@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(working, logical_texel(vec2<i32>(p.xy)), 0);
+}
+"#;
+
+fn resolve_pq_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput) -> String {
     use crate::{OutputPrimaries as P, OutputTransfer as T};
     let primaries = match output.primaries {
         P::Srgb => format_matrix("output_rgb", BT2020_TO_SRGB),
@@ -226,7 +252,7 @@ const RESOLVE_WGSL: &str = r#"
     return vec4(corners[i], 0., 1.);
 }
 @fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let sample = textureLoad(working, vec2<i32>(p.xy), 0);
+    let sample = textureLoad(working, logical_texel(vec2<i32>(p.xy)), 0);
     if sample.a <= 0.0 { return vec4<f32>(0.0); }
     let linear = output_rgb(pq_to_linear_2020(sample.rgb / sample.a));
     let premul = output_encode(clamp(linear, vec3<f32>(0.), vec3<f32>(1.))) * sample.a;

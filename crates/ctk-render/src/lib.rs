@@ -4,7 +4,7 @@ pub mod icons;
 pub mod layer_cache;
 mod presentation;
 pub mod shaders;
-pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition};
+pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition, rotate_to_buffer};
 pub mod text;
 
 pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer};

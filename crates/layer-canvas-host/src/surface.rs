@@ -80,6 +80,9 @@ pub trait CanvasSurface: Send + 'static {
     fn observe_draw_work(&self, elapsed_ns: u64);
     fn set_clock(&mut self, clock: Arc<FrameClock>);
     fn has_viewport(&self) -> bool;
+    fn buffer_quarter_turns(&self) -> u32 {
+        0
+    }
     fn geometry(&mut self, geometry: Geometry) -> bool;
     fn initial_commit(&self);
     fn launch_frame(&self, completion: Arc<LaunchCompletion>);

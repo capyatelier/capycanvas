@@ -670,6 +670,7 @@ impl ShellBridge {
             configured: self.window.configured,
             insets: self.window.insets,
             rotation: self.window.rotation,
+            buffer_transform: Default::default(),
         }));
     }
 

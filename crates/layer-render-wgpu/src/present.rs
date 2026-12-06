@@ -95,6 +95,16 @@ pub fn native_quarter_turns(_surface: &wgpu::Surface<'_>, _adapter: &wgpu::Adapt
     Ok(0)
 }
 
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
+pub fn pre_rotate_surface(surface: &wgpu::Surface<'_>, clockwise_quarter_turns: u32) {
+    if let Some(surface) = unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() } {
+        surface.set_pre_rotation(clockwise_quarter_turns);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
+pub fn pre_rotate_surface(_surface: &wgpu::Surface<'_>, _clockwise_quarter_turns: u32) {}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TargetRetention {
     #[default]
@@ -1202,6 +1212,8 @@ impl ViewportPresenter {
     pub fn set_surface_rotation(&mut self, clockwise_quarter_turns: u32) {
         self.quarter_turns = clockwise_quarter_turns % 4;
     }
+
+    pub fn quarter_turns(&self) -> u32 { self.quarter_turns }
 
     /// Encode into the host's submission, allowing native GPU interop barriers
     /// and completion signals to surround the same viewport pass.

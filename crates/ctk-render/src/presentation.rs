@@ -30,13 +30,41 @@ pub struct SurfaceComposition {
     format: wgpu::TextureFormat,
     space: ChromeWorkingSpace,
     output: ChromeOutput,
+    quarter_turns: u32,
     resolve: Option<ColorResolve>,
     changed: bool,
 }
 
+pub fn rotate_to_buffer(rect: PixelRect, logical: [u32; 2], quarter_turns: u32) -> PixelRect {
+    let PixelRect { x, y, width, height } = rect;
+    let [w, h] = logical;
+    let (x, y, width, height) = match quarter_turns % 4 {
+        1 => (h.saturating_sub(y + height), x, height, width),
+        2 => (w.saturating_sub(x + width), h.saturating_sub(y + height), width, height),
+        3 => (y, w.saturating_sub(x + width), height, width),
+        _ => (x, y, width, height),
+    };
+    PixelRect { x, y, width, height }
+}
+
 impl SurfaceComposition {
     pub fn new(format: wgpu::TextureFormat) -> Self {
-        Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), resolve: None, changed: false }
+        Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), quarter_turns: 0, resolve: None, changed: false }
+    }
+
+    pub fn set_rotation(&mut self, quarter_turns: u32) -> bool {
+        let quarter_turns = quarter_turns % 4;
+        if self.quarter_turns == quarter_turns { return false; }
+        self.quarter_turns = quarter_turns;
+        self.resolve = None;
+        self.changed = true;
+        true
+    }
+
+    pub fn quarter_turns(&self) -> u32 { self.quarter_turns }
+
+    fn working_format(&self) -> wgpu::TextureFormat {
+        if self.space == ChromeWorkingSpace::Rec2100Pq { wgpu::TextureFormat::Rgba16Float } else { self.format }
     }
 
     pub fn set_color_policy(&mut self, space: ChromeWorkingSpace, output: ChromeOutput) -> bool {
@@ -50,10 +78,14 @@ impl SurfaceComposition {
     }
 
     pub(crate) fn needs_full_redraw(&self, extent: [u32; 2]) -> bool {
-        self.changed || (self.space == ChromeWorkingSpace::Rec2100Pq &&
+        self.changed || (self.resolves() &&
             self.resolve.as_ref().and_then(|resolve| resolve.working.as_ref()).is_none_or(|(view, _)| {
                 [view.texture().width(), view.texture().height()] != extent
             }))
+    }
+
+    fn resolves(&self) -> bool {
+        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0
     }
 
     pub fn select(&self, renderer: &mut UiRenderer, device: &wgpu::Device) {
@@ -64,12 +96,20 @@ impl SurfaceComposition {
         target: PassTarget<'_>, backdrop: Option<BackdropBinding<'_>>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
         self.changed = false;
-        if self.space == ChromeWorkingSpace::Srgb {
+        if !self.resolves() {
             return renderer.encode_pass(device, encoder, target, backdrop, timestamps);
         }
-        let resolve = self.resolve.get_or_insert_with(|| ColorResolve::new(device, self.format, self.output));
-        let extent = target.view.texture().size();
-        resolve.ensure_buffer(device, extent);
+        let (format, working_format, output, quarter_turns) = (self.format, self.working_format(), self.output, self.quarter_turns);
+        let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
+        let resolve = self.resolve.get_or_insert_with(|| ColorResolve::new(device, format, output, pq, quarter_turns));
+        let buffer = target.view.texture().size();
+        let extent = if quarter_turns % 2 == 1 {
+            wgpu::Extent3d { width: buffer.height, height: buffer.width, ..buffer }
+        } else {
+            buffer
+        };
+        resolve.ensure_buffer(device, extent, working_format);
+        let logical = [extent.width, extent.height];
         let (view, group) = resolve.working.as_ref().unwrap();
         let draws = renderer.encode_pass(device, encoder, PassTarget { view, ..target }, backdrop, timestamps);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -85,7 +125,8 @@ impl SurfaceComposition {
         });
         pass.set_pipeline(&resolve.pipeline);
         pass.set_bind_group(0, group, &[]);
-        for &PixelRect { x, y, width, height } in target.redraw_rects {
+        for &rect in target.redraw_rects {
+            let PixelRect { x, y, width, height } = rotate_to_buffer(rect, logical, quarter_turns);
             if width == 0 || height == 0 { continue; }
             pass.set_scissor_rect(x, y, width, height);
             pass.draw(0..3, 0..1);
@@ -100,10 +141,10 @@ struct ColorResolve {
 }
 
 impl ColorResolve {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, output: ChromeOutput) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("UI working color to surface"),
-            source: wgpu::ShaderSource::Wgsl(crate::shaders::resolve_pq_shader(format, output).into()),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::resolve_shader(format, output, pq, quarter_turns).into()),
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("UI working color to surface"), layout: None,
@@ -117,13 +158,13 @@ impl ColorResolve {
         Self { pipeline, working: None }
     }
 
-    fn ensure_buffer(&mut self, device: &wgpu::Device, size: wgpu::Extent3d) {
-        if let Some((view, _)) = &self.working && view.texture().size() == size {
+    fn ensure_buffer(&mut self, device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
+        if let Some((view, _)) = &self.working && view.texture().size() == size && view.texture().format() == format {
             return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("UI working color"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
