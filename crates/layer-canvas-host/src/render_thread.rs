@@ -1080,14 +1080,17 @@ impl RenderWorker {
     pub fn resize_transition(&self, extent: [u32; 2]) {
         if let Some(transition) = &self.transition { transition.resize(extent); }
     }
+    pub fn launch_request_due(&self, frame: Option<u64>) -> bool {
+        self.launch_requested.as_ref().map(|request| request.frame) != frame
+    }
     pub fn invalidate_launch_frame(&mut self, frame: Option<u64>) -> Result<bool, String> {
-        if self.launch_requested.as_ref().map(|request| request.frame) != frame {
+        if self.launch_request_due(frame) {
             self.request_launch_frame(None, 0)?;
         }
         Ok(frame.is_some() && self.launch_requested.is_none())
     }
     pub fn request_launch_frame(&mut self, frame: Option<u64>, owner: u64) -> Result<(), String> {
-        if self.launch_requested.as_ref().map(|request| request.frame) != frame {
+        if self.launch_request_due(frame) {
             let request = frame.map(|frame| LaunchRequest::new(frame, owner));
             self.send(Command::LaunchFrame(request.clone())).map_err(error)?;
             self.launch_requested = request;

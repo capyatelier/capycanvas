@@ -1215,12 +1215,27 @@ impl OwnerRuntime {
         owner_frame_demand(self.waiting_for_worker, navigating, has_fresh_input, self.frame_demand(now_ns))
     }
 
+    fn launch_readiness(&self) -> layer_ui::LaunchReadiness {
+        layer_ui::LaunchReadiness {
+            canvas: self.session.engine().backend().startup.canvas_ready,
+            brush: self.session.paint_ready(),
+            chrome: true,
+            failed: self.session.rendering_suspended() || self.session.state().host_error.is_some(),
+        }
+    }
+
+    fn launch_request_due(&self) -> bool {
+        let frame = self.session.launch_state(self.launch_readiness()).frame;
+        self.session.engine().backend().launch_request_due(frame)
+    }
+
     fn frame_demand(&self, now_ns: u64) -> Demand {
         if self.waiting_for_worker {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
         if self.needs_present
+            || self.launch_request_due()
             || self.session.holding_input()
             || self
                 .awaiting_document_frame
@@ -2295,13 +2310,7 @@ impl OwnerRuntime {
             .renderer_mut()
             .present_chrome()
             .map_err(|e| e.to_string())?;
-        let readiness = layer_ui::LaunchReadiness {
-            canvas: self.session.engine().backend().startup.canvas_ready,
-            brush: self.session.paint_ready(),
-            chrome: true,
-            failed: self.session.rendering_suspended()
-                || self.session.state().host_error.is_some(),
-        };
+        let readiness = self.launch_readiness();
         let launch = self.session.launch_state(readiness);
         let mut launch_wake = self
             .session

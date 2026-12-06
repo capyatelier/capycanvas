@@ -1785,6 +1785,18 @@ fn frames_idle_waits_for_worker_settled_pending_work_and_settling_submission() {
 }
 
 #[test]
+fn a_launch_frame_that_became_ready_stays_due_until_requested_and_a_withdrawn_one_until_cancelled() {
+    let (mut worker, commands, _chrome, _reply) = channels(Default::default());
+    assert!(!worker.launch_request_due(None));
+    assert!(worker.launch_request_due(Some(7)), "a launch frame that became ready since the owner's last frame is due");
+    worker.request_launch_frame(Some(7), 1).unwrap();
+    assert!(matches!(commands.try_recv(), Ok(Command::LaunchFrame(Some(_)))));
+    assert!(!worker.launch_request_due(Some(7)));
+    assert!(worker.launch_request_due(Some(8)), "a changed launch frame is due again");
+    assert!(worker.launch_request_due(None), "a launch frame that is no longer ready is due to be withdrawn");
+}
+
+#[test]
 fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
     let (worker, commands, _chrome, _reply) = channels(Default::default());
     worker.report.settled.store(true, Ordering::Release);
