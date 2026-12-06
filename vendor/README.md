@@ -418,6 +418,12 @@ loops then read Rust bits instead of remapping all browser feature strings on
 every call. The cache uses the features exposed by the actual device, not its
 adapter, and is recreated with each device.
 
+`wgpu-webgpu-premultiplied-canvas.patch` backports upstream trunk's WebGPU surface
+capabilities, which list `PreMultiplied` beside `Opaque`, the two alpha modes its
+canvas configuration maps. The ctk web UI canvas is stacked over the content
+canvas and needs premultiplied alpha to show it. Drop the patch with the next
+wgpu update that contains the upstream change.
+
 `wgpu-vulkan-incremental-present.patch` adds Vulkan swapchain buffer-age reporting, `VK_KHR_incremental_present` damage rectangles, retained `PRESENT_SRC_KHR` re-entry, one-shot narrowed render-pass `renderArea`, and a dedicated present queue option for GPU UI surfaces without changing Android shared presentation. `DeviceShared` owns both `submit_lock` and `present_queue_lock` and swapchain teardown holds both around `vkDeviceWaitIdle` so concurrent queue submissions, unlocked presents, and multi-surface swapchain releases stay externally synchronized.
 
 ## Android front-buffer presentation

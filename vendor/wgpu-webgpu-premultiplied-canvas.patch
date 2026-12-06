@@ -1,0 +1,15 @@
+diff --git a/vendor/wgpu/src/backend/webgpu.rs b/vendor/wgpu/src/backend/webgpu.rs
+index 798a45d585..96d1e65d41 100644
+--- a/vendor/wgpu/src/backend/webgpu.rs
++++ b/vendor/wgpu/src/backend/webgpu.rs
+@@ -4245,5 +4245,9 @@ impl dispatch::SurfaceInterface for WebSurface {
+             // Doesn't really have meaning on the web.
+             present_modes: vec![wgt::PresentMode::Fifo],
+-            alpha_modes: vec![wgt::CompositeAlphaMode::Opaque],
++            // https://gpuweb.github.io/gpuweb/#gpucanvasalphamode
++            alpha_modes: vec![
++                wgt::CompositeAlphaMode::Opaque,
++                wgt::CompositeAlphaMode::PreMultiplied,
++            ],
+             // Statically set to RENDER_ATTACHMENT for now. See https://gpuweb.github.io/gpuweb/#dom-gpucanvasconfiguration-usage
+             usages: wgt::TextureUsages::RENDER_ATTACHMENT,
