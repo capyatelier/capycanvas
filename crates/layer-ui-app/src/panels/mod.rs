@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use accesskit::NodeId;
 use ctk::{
-    ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress, LongPressEvent, MountId,
+    ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress, LongPressEvent, MountId,
     MountRegistry, NumberFieldState, NumericControlAction, NumericControlsUpdate, PointerEvent,
     PointerPhase, ScrollAreaKey, ScrollBinding, ScrollHitOffset, ScrollView, SecondaryClickEvent,
     SliderGroup, SliderHit, Update, controls_revision, hash_key,
@@ -243,7 +243,7 @@ pub(crate) trait PanelModule: Send {
     fn extra_revision(&self) -> u64 { 0 }
     fn has_extra_interaction(&self) -> bool { false }
     fn held_key(&self, _node: NodeId) -> Option<&ctk::HeldKey> { None }
-    fn active_editor(&self, _node: NodeId) -> Option<&InlineTextEditor> { None }
+    fn active_editor(&self, _node: NodeId) -> Option<&TextField> { None }
     fn ime_state(&mut self) -> Option<ImeCursorState> { None }
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect);
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent>;
@@ -528,16 +528,16 @@ impl PanelModule for StandardPanel {
 enum PanelBody {
     Layers(Box<LayersPanel>), ToolSet(ToolSetPanel),
     ToolSettings(Box<ToolSettingsPanel>), Standard(StandardPanel), Color(ColorPanel),
-    Palettes(PalettesPanel), Properties(Box<PropertiesPanel>), Adjustments(AdjustmentsPanel),
+    Palettes(Box<PalettesPanel>), Properties(Box<PropertiesPanel>), Adjustments(AdjustmentsPanel),
     Navigator(NavigatorPanel), Proof(ProofPanel), Toolbar(Box<ToolbarPanel>),
 }
 macro_rules! panel_module {
     ($body:expr, $access:ident) => {
         match $body {
             Self::Layers(p) => p.$access(), Self::ToolSettings(p) => p.$access(),
-            Self::Properties(p) => p.$access(), Self::Toolbar(p) => p.$access(),
+            Self::Properties(p) => p.$access(), Self::Toolbar(p) => p.$access(), Self::Palettes(p) => p.$access(),
             Self::ToolSet(p) => p, Self::Standard(p) => p, Self::Color(p) => p,
-            Self::Palettes(p) => p, Self::Adjustments(p) => p, Self::Navigator(p) => p, Self::Proof(p) => p,
+            Self::Adjustments(p) => p, Self::Navigator(p) => p, Self::Proof(p) => p,
         }
     };
 }
@@ -560,7 +560,7 @@ impl PanelBody {
             Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
-            Panel::Palettes => Self::Palettes(PalettesPanel::new(sk)),
+            Panel::Palettes => Self::Palettes(Box::new(PalettesPanel::new(sk))),
             Panel::Properties => Self::Properties(Box::new(PropertiesPanel::new(sk, secondary))),
             Panel::Adjustments => Self::Adjustments(AdjustmentsPanel::new(sk)),
             Panel::Navigator => Self::Navigator(NavigatorPanel::new()),
@@ -895,7 +895,7 @@ impl PanelRegistry {
     pub fn held_key(&self, mount: MountId, node: NodeId) -> Option<&ctk::HeldKey> {
         self.instances.get(&mount)?.body.as_module().held_key(node)
     }
-    pub fn active_editor(&self, mount: MountId, node: NodeId) -> Option<&InlineTextEditor> {
+    pub fn active_editor(&self, mount: MountId, node: NodeId) -> Option<&TextField> {
         let body = &self.instances.get(&mount)?.body;
         if let PanelBody::Layers(layers) = body && node == layers.rename_focus_node() && self.rename_owner != Some(mount) { return None; }
         body.as_module().active_editor(node)
@@ -904,7 +904,7 @@ impl PanelRegistry {
         if self.active_editor(mount, node).is_none() { return ImeCursorState::default(); }
         self.instances.get_mut(&mount).and_then(|i| i.body.as_module_mut().ime_state()).unwrap_or_default()
     }
-    pub fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
+    pub fn inline_rename_editor(&self) -> Option<(u64, &TextField)> {
         self.rename_owner_layers().and_then(LayersPanel::inline_rename_editor)
     }
     pub(crate) fn inline_rename_focus_node(&self) -> Option<NodeId> {
@@ -1017,7 +1017,7 @@ impl NumericPanelControls {
         crate::panel_ctx::scoped_panel_node(secondary, node)
     }
 
-    pub fn active_editor(&self, node: NodeId) -> Option<&InlineTextEditor> {
+    pub fn active_editor(&self, node: NodeId) -> Option<&TextField> {
         let id = self.state.editing_id()?;
         if Self::scoped(self.panel, self.secondary, id, true) != node { return None; }
         self.state.editor()

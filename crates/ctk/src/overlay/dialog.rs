@@ -1,11 +1,10 @@
 use std::hash::Hash;
 
-use accesskit::{Action, NodeId, Role};
+use accesskit::{NodeId, Role};
 use ctk_scene::{Color, Radii, Rect, TextAlign};
 
 use crate::a11y::{
     action_button, ak_rect, container_node, labeled_button, labeled_node, set_click_enabled,
-    text_run_node,
 };
 use crate::focus::{FocusScopeId, ModalFocus};
 use crate::interaction::Interaction;
@@ -13,10 +12,11 @@ use crate::mount::LocalHit;
 use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
 use crate::style::{ButtonCatalog, DialogCatalog, DialogStyle, TextInputCatalog, TypeStyle};
 use crate::text_edit::{
-    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP,
-    ImeEvent, InlineEditResult, InlineTextEditor, KeyPress, activation_key,
+    KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP, ImeEvent, KeyPress,
+    activation_key,
 };
-use crate::widget::Button;
+use crate::update::Update;
+use crate::widget::{Button, TextField, TextFieldEvent, TextFieldKind, TextFieldView};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogKey {
@@ -237,50 +237,53 @@ pub enum SearchKeyAction {
     Editing,
 }
 
-#[derive(Default)]
 pub struct SearchDialogState {
-    editor: Option<InlineTextEditor>,
+    field: TextField,
     param_key: Option<String>,
+}
+
+impl Default for SearchDialogState {
+    fn default() -> Self { Self { field: TextField::new(TextFieldKind::Search), param_key: None } }
 }
 
 impl SearchDialogState {
     pub fn sync(&mut self, open: bool, param: Option<&str>, initial: &str, font_size: f32) -> Option<bool> {
-        if self.editor.is_some() == open && (!open || self.param_key.as_deref() == param) { return None; }
+        if self.field.is_open() == open && (!open || self.param_key.as_deref() == param) { return None; }
         self.param_key = param.map(str::to_owned);
-        self.editor = open.then(|| {
-            let mut editor = InlineTextEditor::new(initial, font_size, 1.0);
-            editor.set_text_and_select_end(initial);
-            editor
-        });
+        if open {
+            self.field.open(initial, font_size, 1.0);
+            self.field.move_to_end();
+        } else {
+            self.field.close();
+        }
         Some(open)
     }
 
-    pub fn editor(&self) -> Option<&InlineTextEditor> { self.editor.as_ref() }
-    pub fn editor_mut(&mut self) -> Option<&mut InlineTextEditor> { self.editor.as_mut() }
-    pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(InlineTextEditor::is_composing) }
+    pub fn field(&self) -> &TextField { &self.field }
+    pub fn field_mut(&mut self) -> &mut TextField { &mut self.field }
 
     pub fn handle_key(&mut self, key: &KeyPress, allow_move: bool) -> Option<SearchKeyAction> {
-        let editor = self.editor.as_mut()?;
-        if !editor.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
+        if !self.field.is_open() { return None; }
+        if !self.field.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
             return allow_move.then_some(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 }));
         }
-        let before = editor.committed_text();
-        Some(match editor.handle_key(key) {
-            InlineEditResult::Cancel => SearchKeyAction::Back,
-            InlineEditResult::Commit(_) => SearchKeyAction::Commit,
-            InlineEditResult::Continue if editor.committed_text() != before => SearchKeyAction::QueryEdited,
-            InlineEditResult::Continue => SearchKeyAction::Editing,
-        })
+        Some(Self::action(self.field.key(key)))
     }
 
     pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<SearchKeyAction> {
-        let editor = self.editor.as_mut()?;
-        let before = editor.committed_text();
-        editor.apply_ime(ime);
-        Some(if editor.committed_text() != before { SearchKeyAction::QueryEdited } else { SearchKeyAction::Editing })
+        self.field.is_open().then(|| Self::action(self.field.ime(ime)))
     }
 
-    pub fn committed_text(&self) -> String { self.editor.as_ref().map_or_else(String::new, InlineTextEditor::committed_text) }
+    fn action(update: Update<TextFieldEvent>) -> SearchKeyAction {
+        match update.into_intents().next() {
+            Some(TextFieldEvent::Cancelled) => SearchKeyAction::Back,
+            Some(TextFieldEvent::Submitted(_)) => SearchKeyAction::Commit,
+            Some(TextFieldEvent::Edited(_)) => SearchKeyAction::QueryEdited,
+            Some(TextFieldEvent::Blurred(_)) | None => SearchKeyAction::Editing,
+        }
+    }
+
+    pub fn committed_text(&self) -> String { self.field.value() }
 }
 
 pub struct SearchDialogIds<'a> {
@@ -302,7 +305,7 @@ pub struct SearchDialog<'a, C, O> {
     pub viewport: [f32; 2],
     pub frame: DialogFrame,
     pub row_h: f32,
-    pub editor: &'a InlineTextEditor,
+    pub field: &'a TextField,
     pub dialog_title: &'a str,
     pub input_label: &'a str,
     pub close_label: &'a str,
@@ -383,10 +386,12 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         let ids = &self.ids;
         let close_rect = Rect::new(rect.max_x() - SEARCH_BAR_HEIGHT, rect.y, SEARCH_BAR_HEIGHT, SEARCH_BAR_HEIGHT);
         let input_rect = Rect::new(rect.x, rect.y, (close_rect.x - self.frame.gap - rect.x).max(80.0), SEARCH_BAR_HEIGHT);
-        crate::TextInputView {
-            class: <Th as TextInputCatalog>::Class::default(), rect: input_rect,
-            geometry: &self.editor.paint_geometry_in(input_rect), state: Interaction::FOCUSED,
+        TextFieldView {
+            class: <Th as TextInputCatalog>::Class::default(), field: self.field, rect: input_rect,
+            state: Interaction::FOCUSED, placeholder: None, invalid: false,
         }.paint(ctx, theme);
+        self.field.set_node(ids.input);
+        self.field.place(Some(input_rect));
         ctx.hit_unconditional(input_rect, self.input_hit);
         MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
         ctx.declare(close_rect)
@@ -395,12 +400,10 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
             .finish();
         ctx.hit_unconditional(close_rect, self.close_hit);
         if !ctx.declares_a11y() { return; }
-        ctx.a11y(None, ids.run, || text_run_node(self.editor.raw_text().to_owned(), input_rect));
+        ctx.a11y(None, ids.run, || self.field.text_run(input_rect));
         ctx.a11y(Some(ids.dialog), ids.input, || {
-            let mut node = container_node(Role::SearchInput, ids.input_author, self.input_label, ak_rect(input_rect), vec![ids.run]);
-            node.set_value(self.editor.raw_text());
-            node.add_action(Action::SetValue);
-            node.add_action(Action::Focus);
+            let mut node = self.field.accessibility(ids.input_author, self.input_label, input_rect, false);
+            node.set_children(vec![ids.run]);
             node
         });
         ctx.a11y(Some(ids.dialog), ids.close, || labeled_button(ids.close_author, self.close_label, close_rect));
@@ -454,11 +457,13 @@ mod tests {
         assert_eq!((squeezed.card.height, squeezed.body.height), (200.0, 70.0));
         assert_eq!(squeezed.body_overflow, 400.0 - squeezed.body.height);
 
+        let mut search_field = TextField::new(TextFieldKind::Search);
+        search_field.open("zoom", 13.0, 1.0);
         let mut search_out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
         SearchDialog {
             class: DefaultDialogClass::Search, viewport,
             frame: DialogFrame { area: Rect::new(120.0, 48.0, 560.0, 552.0), width: 560.0, align: DialogAlign::Top, inset: 12.0, gap: 8.0 },
-            row_h: 32.0, editor: &InlineTextEditor::new("zoom", 13.0, 1.0), dialog_title: "Search", input_label: "Query",
+            row_h: 32.0, field: &search_field, dialog_title: "Search", input_label: "Query",
             close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 1,
             scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7,
             ids: SearchDialogIds {
@@ -489,23 +494,21 @@ mod tests {
 
         let mut search = SearchDialogState::default();
         assert_eq!(search.sync(true, None, "zoom", 13.0), Some(true));
-        assert_eq!(search.editor().unwrap().raw_text(), "zoom");
+        assert_eq!(search.field().text(), "zoom");
         assert_eq!(search.sync(true, None, "ignored", 13.0), None);
         assert_eq!(search.handle_key(&press(KEYSYM_DOWN, ""), true), Some(SearchKeyAction::Move(1)));
         assert_eq!(search.handle_key(&press(KEYSYM_UP, ""), false), None);
         assert_eq!(search.handle_key(&press(0x20, " "), true), Some(SearchKeyAction::QueryEdited));
-        assert_eq!(search.editor().unwrap().raw_text(), "zoom ");
+        assert_eq!(search.field().text(), "zoom ");
         assert_eq!(
             search.handle_key(&press(crate::text_edit::KEYSYM_BACKSPACE, ""), true),
             Some(SearchKeyAction::QueryEdited),
         );
-        assert_eq!(search.editor().unwrap().raw_text(), "zoom");
-        let caret = search.editor().unwrap().paint_geometry().caret_rect.unwrap();
-        search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() });
-        let underline = search.editor().unwrap().paint_geometry().preedit_underline.unwrap();
-        assert!((underline.x - caret.x).abs() < 1.0 && underline.width > 1.0);
+        assert_eq!(search.field().text(), "zoom");
+        assert_eq!(search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() }), Some(SearchKeyAction::Editing));
+        assert!(search.field().is_composing());
         assert_eq!(search.sync(false, None, "", 13.0), Some(false));
-        assert!(search.editor().is_none());
+        assert!(!search.field().is_open());
         assert_eq!(search.sync(false, None, "", 13.0), None);
     }
 }

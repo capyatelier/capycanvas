@@ -74,7 +74,7 @@ impl PanelModule for PropertiesPanel {
     fn extra_revision(&self) -> u64 { self.numbers.revision }
     fn has_extra_interaction(&self) -> bool { self.curve_drag.is_some() || self.gradient.dragging() || self.numbers.state.has_active_drag() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
-    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.numbers.active_editor(node) }
+    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.numbers.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.numbers.state.ime_state() }
 
 

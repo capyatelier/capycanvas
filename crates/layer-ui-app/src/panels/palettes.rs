@@ -1,7 +1,7 @@
 use accesskit::NodeId;
 
 use ctk::{
-    ImeCursorState, Interaction, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, Update,
+    ImeCursorState, Interaction, PointerEvent, PointerPhase, ScrollAreaKey, ScrollView, TextFieldEvent, Update,
     hash_key,
 };
 use ctk_scene::{CursorIcon, Rect};
@@ -15,7 +15,7 @@ use layer_ui_kit::components::charts::{
     PalettePanelPaint, PalettePanelPaintSpec, PaletteCell, PaletteSwatchGeometry,
 };
 use layer_ui_kit::components::controls::paint_panel_menu;
-use super::text_input::{EditEnd, PanelTextInput};
+use super::text_input::PanelTextInput;
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
@@ -77,7 +77,7 @@ pub struct PalettesPanel {
 
 impl PalettesPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), false), search: PanelTextInput::new(search_key(), true), last_query: String::new(), pending_name: None, revision: 0 }
+        Self { scroll: ScrollView::new(scroll_key), history_expanded: false, drag: None, name: None, editor: PanelTextInput::new(info_row_key(), ctk::TextFieldKind::Text), search: PanelTextInput::new(search_key(), ctk::TextFieldKind::Search), last_query: String::new(), pending_name: None, revision: 0 }
     }
     pub(crate) fn rename_focus_node(&self) -> Option<NodeId> { self.editor.opened().then(|| self.editor.node()).flatten() }
     pub(crate) fn arm_context_name(&mut self, request: u64, id: u64, ack_floor: u64) -> bool {
@@ -87,8 +87,7 @@ impl PalettesPanel {
     }
     fn finish_name(&mut self, commit: bool, restore_focus: bool) -> Update<AppIntent> {
         let Some(name) = self.name.take() else { return Update::ignored() };
-        let Some(editor) = self.editor.close() else { return Update::ignored(); };
-        let text = editor.committed_text();
+        let Some(text) = self.editor.close() else { return Update::ignored(); };
         let update = if commit && !text.trim().is_empty() {
             let action = match name.swatch {
                 Some(id) => ColorLibraryAction::Rename { id, name: text },
@@ -101,7 +100,7 @@ impl PalettesPanel {
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
     fn end_search(&mut self) {
-        if let Some(editor) = self.search.close() { self.last_query = editor.committed_text(); }
+        if let Some(text) = self.search.close() { self.last_query = text; }
     }
 
     fn close_browser(&mut self, ctx: &PanelEventCtx<'_>) -> Update<AppIntent> {
@@ -177,7 +176,7 @@ impl PalettesPanel {
         let (library, loc, m) = (&ctx.snapshot.brush.color_library, &ctx.snapshot.settings.localization, ctx.theme.metrics);
         let (search, add) = list.adjustment_fields(&m);
         let find = loc.text(MessageId::NATIVE_PALETTES_FIND);
-        self.search.paint_with_placeholder(ctx, search, &find, Some(&find));
+        self.search.paint(ctx, search, &find, Some(&find));
         let key = hash_key("palette-library-add");
         let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), None);
         paint_flat_icon_button(&mut ctx.paint, ctx.theme, add, "list-add-symbolic", m.icon.md, state);
@@ -263,7 +262,7 @@ impl PalettesPanel {
 impl PanelModule for PalettesPanel {
     fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.editor.revision()).wrapping_add(self.search.revision()) }
     fn has_extra_interaction(&self) -> bool { self.drag.is_some() }
-    fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.editor.active_editor(node).or_else(|| self.search.active_editor(node)) }
+    fn active_editor(&self, node: NodeId) -> Option<&ctk::TextField> { self.editor.active_editor(node).or_else(|| self.search.active_editor(node)) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.editor.ime_state().or_else(|| self.search.ime_state()) }
 
 
@@ -306,7 +305,7 @@ impl PanelModule for PalettesPanel {
         let sw_name = &plan.name;
         let detail = rects.info.paint_detail(&mut ctx.paint, ctx.theme, &plan.detail);
         ctx.record(ElementKind::TextRun, detail, Some(&plan.detail));
-        if !self.editor.paint(ctx, rects.info.name, sw_name) {
+        if !self.editor.paint(ctx, rects.info.name, sw_name, None) {
             let key = info_row_key();
             let enabled = !colors.transparent();
             let info_st = ctx.interaction_for_part(&PanelPartKey::Local(key), None).with(Interaction::DISABLED, !enabled);
@@ -322,20 +321,22 @@ impl PanelModule for PalettesPanel {
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         if let Some(edit) = self.search.event(&event) {
-            if edit.end == EditEnd::Cancel && let PanelEvent::Key { ctx, .. } = event { return self.close_browser(ctx); }
-            if edit.committed_change.is_some() { self.scroll.sync_offset(0., None); }
-            return edit.update;
+            return edit.flat_map(|edited| match (edited, &event) {
+                (TextFieldEvent::Cancelled, PanelEvent::Key { ctx, .. }) => self.close_browser(ctx),
+                (TextFieldEvent::Edited(_), _) => { self.scroll.sync_offset(0., None); Update::ignored() }
+                _ => Update::ignored(),
+            });
         }
         if let PanelEvent::Key { key, ctx, .. } = &event && self.search.opened() && key.keysym == ctk::text_edit::KEYSYM_ESCAPE {
             return self.close_browser(ctx);
         }
         if let Some(edit) = self.editor.event(&event) {
-            return match edit.end {
-                EditEnd::Commit => self.finish_name(true, true),
-                EditEnd::Cancel => self.finish_name(false, true),
-                EditEnd::Blur => { let mut update = self.finish_name(true, false); update.consumed = false; update }
-                EditEnd::Continue => edit.update,
-            };
+            return edit.flat_map(|edited| match edited {
+                TextFieldEvent::Submitted(_) => self.finish_name(true, true),
+                TextFieldEvent::Cancelled => self.finish_name(false, true),
+                TextFieldEvent::Blurred(_) => { let mut update = self.finish_name(true, false); update.consumed = false; update }
+                TextFieldEvent::Edited(_) => Update::ignored(),
+            });
         }
         match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.handle_pointer(event, part, ctx).unwrap_or_else(|| {

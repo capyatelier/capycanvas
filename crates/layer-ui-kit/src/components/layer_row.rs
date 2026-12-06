@@ -1,6 +1,6 @@
 use accesskit::{Action, NodeId, Role};
 use ctk::a11y::{FocusPriority, labeled_node};
-use ctk::{Border, Flex, InlineEditorGeometry, Interaction, Main, PaintCtx, Span, TextInputView, place};
+use ctk::{Border, Flex, Interaction, Main, PaintCtx, Span, TextField, TextFieldView, place};
 use ctk_scene::{Color, Edges, FillStyle, IconId, Radii, Rect, ShapeKind, StrokeAlign, TextAlign, TextTruncate};
 pub use layer_ui::LayerRowControl;
 use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState, Localizer, MessageId, NativeCaption};
@@ -251,15 +251,15 @@ pub struct LayerRowView<'a> {
     subtitle_rect: Option<Rect>,
     pub rename_box: Option<Rect>,
     pub layer: &'a LayerState,
-    rename: Option<&'a InlineEditorGeometry>,
+    rename: Option<&'a TextField>,
     subtitle: Option<String>,
 }
 
 impl<'a> LayerRowView<'a> {
-    pub fn new(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a InlineEditorGeometry>, opacity_override: Option<f32>) -> Self {
+    pub fn new(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a TextField>, opacity_override: Option<f32>) -> Self {
         Self::with_mode(row, layer, m, rename, opacity_override, false)
     }
-    pub fn with_mode(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a InlineEditorGeometry>, opacity_override: Option<f32>, compact: bool) -> Self {
+    pub fn with_mode(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a TextField>, opacity_override: Option<f32>, compact: bool) -> Self {
         let slots = LayerRowSlots::for_mode(row, layer, m, compact);
         let body = Rect::new(slots.thumb.x, row.y, (row.max_x() - slots.thumb.x).max(lm::BODY_HIT_MIN_WIDTH), row.height);
         let rename_box = rename.map(|_| layer_rename_box_rect(row, slots.label, m));
@@ -328,12 +328,16 @@ impl<'a> LayerRowView<'a> {
                     Role::Image, author("drawing"), loc.text(MessageId::NATIVE_LAYERS_DRAWING_TARGET).as_ref(), Some(bounds)));
             }
         }
-        if let (Some(geometry), Some(rect)) = (self.rename, self.rename_box.filter(|r| !visible(*r).is_empty())) {
+        if let (Some(field), Some(rect)) = (self.rename, self.rename_box.filter(|r| !visible(*r).is_empty())) {
             bind(ids.rename, LayerA11yKind::RenameInput);
             let label = loc.text(if layer.group { MessageId::RESOURCES_LAYER_MENU_RENAME_GROUP } else { MessageId::RESOURCES_LAYER_MENU_RENAME_LAYER });
-            let (input, text) = geometry.accessibility(author("rename"), &label, visible(rect), ids.rename_run);
-            ctx.a11y_owned_scrolled(None, ids.rename_run, owner.clone(), rect, clip, || text);
-            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), rect, clip, || input);
+            let bounds = visible(rect);
+            ctx.a11y_owned_scrolled(None, ids.rename_run, owner.clone(), rect, clip, || field.text_run(bounds));
+            ctx.a11y_owned_scrolled(Some(ids.row), ids.rename, owner.clone(), rect, clip, || {
+                let mut input = field.accessibility(author("rename"), &label, bounds, false);
+                input.set_children(vec![ids.rename_run]);
+                input
+            });
             ctx.request_focus(FocusPriority::INLINE_EDIT, ids.rename);
         } else {
             for (tag, rect, label) in [("name", Some(self.title), layer.label.as_str()),
@@ -412,9 +416,10 @@ impl<'a> LayerRowView<'a> {
             ctx.declare(slots.lock).icon(if layer.locked { "layer-lock-symbolic" } else { "layer-alpha-lock-symbolic" },
                 theme.palette.secondary_text, Some(ic.chevron)).finish();
         }
-        if let (Some(geometry), Some(r)) = (self.rename, self.rename_box) {
-            paint_layer_inline_rename(ctx, theme, r, geometry, interaction.rename);
-            element(E::TextRun, r, Some(&geometry.display_text));
+        if let (Some(field), Some(r)) = (self.rename, self.rename_box) {
+            TextFieldView { class: CapyClass, field, rect: r, state: interaction.rename | Interaction::FOCUSED, placeholder: None, invalid: false }
+                .paint(ctx, theme);
+            element(E::TextRun, r, Some(field.text()));
         } else {
             paint_layer_title(ctx, theme, self.title, &layer.label, self.subtitle_rect, self.subtitle.as_deref());
             element(E::TextRun, self.title, Some(&layer.label));
@@ -913,22 +918,6 @@ pub fn paint_layer_swipe_action<T, O>(
     } else {
         ctx.declare(rect).icon_id(IconId::intern(icon), ink, Some(icon_sz)).finish();
     }
-}
-
-pub fn paint_layer_inline_rename<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    geometry: &InlineEditorGeometry,
-    state: Interaction,
-) {
-    TextInputView {
-        class: CapyClass,
-        rect,
-        geometry,
-        state: state | Interaction::FOCUSED,
-    }
-    .paint(ctx, theme);
 }
 
 #[cfg(test)]

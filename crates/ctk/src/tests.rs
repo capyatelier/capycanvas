@@ -1809,12 +1809,13 @@ fn mounted_text_input_uses_its_measured_line_for_static_and_editable_text() {
     use ctk_scene::TextBaseline;
     let rect = Rect::new(2., 5., 120., 37.);
     let theme = DefaultTheme::dark();
-    let style = theme.text_input_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+    let style = theme.text_input_style(DefaultClass, crate::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
     let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([160., 64.], 1.5, true, crate::InteractionSnapshot::empty());
     let mut ctx = PaintCtx::from_builder(&mut out);
     TextInput { class: DefaultClass, rect, text: "Opacity", placeholder: None, state: Interaction::NONE }.paint(&mut ctx, &theme);
-    let geometry = crate::InlineEditorGeometry { display_text: "Opacity".into(), ..Default::default() };
-    crate::TextInputView { class: DefaultClass, rect, geometry: &geometry, state: Interaction::FOCUSED }.paint(&mut ctx, &theme);
+    let mut field = crate::TextField::default();
+    field.open("Opacity", 13.0, 1.5);
+    crate::TextFieldView { class: DefaultClass, field: &field, rect, state: Interaction::FOCUSED, placeholder: None, invalid: false }.paint(&mut ctx, &theme);
     let mut runs = out.list.commands.iter().filter_map(|c| if let DrawCmd::TextRun(r) = c { Some(r) } else { None });
     let run = runs.next().unwrap();
     let editing = runs.next().unwrap();

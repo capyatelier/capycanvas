@@ -290,7 +290,7 @@ pub trait MenuButtonCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextInputStyle {
-    pub fill: Color, pub border: Border, pub radius: f32,
+    pub fill: Color, pub border: Border, pub error_border: Border, pub radius: f32, pub icon: Option<(&'static str, f32)>,
     pub text_color: Color, pub placeholder_color: Color, pub selection_fill: Color,
     pub preedit_color: Color, pub caret_color: Color, pub caret_width: f32,
     pub text: TypeStyle, pub pad_x: f32,
@@ -299,7 +299,7 @@ pub struct TextInputStyle {
 
 pub trait TextInputCatalog {
     type Class: Copy + Default;
-    fn text_input_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> TextInputStyle;
+    fn text_input_style(&self, class: Self::Class, kind: crate::widget::TextFieldKind, tone: SurfaceTone, state: Interaction) -> TextInputStyle;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

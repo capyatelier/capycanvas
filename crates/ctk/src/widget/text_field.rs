@@ -1,0 +1,248 @@
+use std::cell::Cell;
+
+use accesskit::{Action, Invalid, Node, NodeId, Role};
+use ctk_scene::{Radii, Rect, TextAlign};
+
+use crate::a11y::{labeled_node, text_run_node};
+use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
+use crate::interaction::Interaction;
+use crate::paint::PaintCtx;
+use crate::style::TextInputCatalog;
+use crate::text_edit::{
+    ImeCursorState, ImeEvent, InlineEditResult, InlineTextEditor, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB,
+    KeyPress,
+};
+use crate::update::Update;
+use crate::widget::text_input::editor_line_rect;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFieldKind {
+    #[default]
+    Text,
+    Search,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextFieldEvent {
+    Edited(String),
+    Submitted(String),
+    Cancelled,
+    Blurred(String),
+}
+
+pub struct TextField {
+    kind: TextFieldKind,
+    editor: Option<Box<InlineTextEditor>>,
+    node: Cell<Option<NodeId>>,
+    rect: Cell<Option<Rect>>,
+    line_inset: Cell<Option<Rect>>,
+    scale: f32,
+    revision: u64,
+    selecting: bool,
+    clicks: DoubleClickTracker,
+}
+
+impl Default for TextField {
+    fn default() -> Self { Self::new(TextFieldKind::Text) }
+}
+
+impl TextField {
+    pub fn new(kind: TextFieldKind) -> Self {
+        Self {
+            kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None),
+            scale: 1.0, revision: 0, selecting: false, clicks: DoubleClickTracker::new(),
+        }
+    }
+
+    pub fn kind(&self) -> TextFieldKind { self.kind }
+    pub fn is_open(&self) -> bool { self.editor.is_some() }
+    pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(|e| e.is_composing()) }
+    pub fn is_selecting(&self) -> bool { self.selecting }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn node(&self) -> Option<NodeId> { self.node.get() }
+    pub fn text(&self) -> &str { self.editor.as_ref().map_or("", |e| e.raw_text()) }
+    pub fn value(&self) -> String { self.editor.as_ref().map_or_else(String::new, |e| e.committed_text()) }
+    pub fn focused_by(&self, focused: Option<NodeId>) -> bool { self.is_open() && focused.is_some() && focused == self.node() }
+
+    pub fn set_node(&self, node: NodeId) { self.node.set(Some(node)); }
+    pub fn place(&self, rect: Option<Rect>) { self.rect.set(rect); }
+
+    pub fn open(&mut self, text: &str, font_size: f32, scale: f32) -> Option<NodeId> {
+        self.scale = scale;
+        self.selecting = false;
+        self.editor = Some(Box::new(InlineTextEditor::new(text, font_size, scale)));
+        self.sync();
+        self.bump();
+        self.node()
+    }
+
+    pub fn move_to_end(&mut self) {
+        if let Some(editor) = self.editor.as_mut() { editor.move_to_text_end(); self.bump(); }
+    }
+
+    pub fn close(&mut self) -> Option<String> {
+        self.selecting = false;
+        let editor = self.editor.take()?;
+        self.bump();
+        Some(editor.committed_text())
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        if self.scale == scale { return; }
+        self.scale = scale;
+        if let Some(editor) = self.editor.as_mut() { editor.set_box_rect(editor.box_rect, scale); }
+    }
+
+    pub fn ime_state(&mut self) -> Option<ImeCursorState> {
+        self.sync();
+        Some(self.editor.as_mut()?.ime_state())
+    }
+
+    pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
+        self.sync();
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        match event.phase {
+            PointerPhase::Down if over => {
+                if self.clicks.record((), event.pos, event.now_ns) {
+                    editor.select_word_at(event.pos);
+                } else if event.modifiers.shift {
+                    editor.extend_to_point(event.pos);
+                } else {
+                    editor.move_to_point(event.pos);
+                }
+                self.selecting = true;
+                let out = self.changed().with_capture();
+                match self.node() { Some(node) => out.with_focus(node), None => out }
+            }
+            PointerPhase::Move if self.selecting => {
+                editor.extend_to_point(event.pos);
+                self.changed()
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.selecting => {
+                self.selecting = false;
+                Update::consumed().with_release()
+            }
+            _ => Update::ignored(),
+        }
+    }
+
+    pub fn key(&mut self, key: &KeyPress) -> Update<TextFieldEvent> {
+        if matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) { return Update::ignored(); }
+        self.sync();
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        let before = editor.committed_text();
+        match editor.handle_key(key) {
+            InlineEditResult::Continue => self.edited(before),
+            InlineEditResult::Commit(text) => self.changed().with_intent(TextFieldEvent::Submitted(text)),
+            InlineEditResult::Cancel => self.changed().with_intent(TextFieldEvent::Cancelled),
+        }
+    }
+
+    pub fn ime(&mut self, ime: &ImeEvent) -> Update<TextFieldEvent> {
+        self.sync();
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        let before = editor.committed_text();
+        editor.apply_ime(ime);
+        self.edited(before)
+    }
+
+    pub fn set_text(&mut self, text: &str) -> Update<TextFieldEvent> {
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        let before = editor.committed_text();
+        editor.set_text_and_select_end(text);
+        let out = self.edited(before);
+        match self.node() { Some(node) => out.with_focus(node), None => out }
+    }
+
+    pub fn blur(&mut self, lost: NodeId) -> Update<TextFieldEvent> {
+        if self.node() != Some(lost) { return Update::ignored(); }
+        let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
+        editor.apply_ime(&ImeEvent::default());
+        let value = editor.committed_text();
+        self.selecting = false;
+        let mut out = self.changed().with_intent(TextFieldEvent::Blurred(value));
+        out.consumed = false;
+        out
+    }
+
+    pub fn accessibility(&self, author_id: impl Into<String>, label: &str, bounds: Rect, invalid: bool) -> Node {
+        let role = match self.kind { TextFieldKind::Text => Role::TextInput, TextFieldKind::Search => Role::SearchInput };
+        let mut node = labeled_node(role, author_id, label, Some(bounds));
+        node.set_value(self.text());
+        if invalid { node.set_invalid(Invalid::True); }
+        node.add_action(Action::Focus);
+        node.add_action(Action::SetValue);
+        node
+    }
+
+    pub fn text_run(&self, bounds: Rect) -> Node { text_run_node(self.text().to_owned(), bounds) }
+
+    pub fn sync(&mut self) {
+        let Some(editor) = self.editor.as_mut() else { return };
+        if editor.sync_fonts() { self.revision = self.revision.wrapping_add(1); }
+        if let Some(rect) = self.rect.get() {
+            let line = self.line_inset.get().map_or(rect, |inset| inset.translate(rect.x, rect.y));
+            if editor.box_rect != line { editor.set_box_rect(line, self.scale); }
+        }
+    }
+
+    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    fn changed(&mut self) -> Update<TextFieldEvent> {
+        self.bump();
+        Update::consumed().with_ime_changed()
+    }
+
+    fn edited(&mut self, before: String) -> Update<TextFieldEvent> {
+        let after = self.value();
+        let out = self.changed();
+        if after == before { out } else { out.with_intent(TextFieldEvent::Edited(after)) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TextFieldView<'a, C> {
+    pub class: C,
+    pub field: &'a TextField,
+    pub rect: Rect,
+    pub state: Interaction,
+    pub placeholder: Option<&'a str>,
+    pub invalid: bool,
+}
+
+impl<C: Copy> TextFieldView<'_, C> {
+    pub fn paint<T, O, Th: TextInputCatalog<Class = C>>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        let style = theme.text_input_style(self.class, self.field.kind, ctx.tone, self.state);
+        let r = self.rect;
+        ctx.declare(r)
+            .radii(Radii::uniform(style.radius))
+            .fill(style.fill)
+            .border(if self.invalid { style.error_border } else { style.border })
+            .focus_ring(style.focus_ring)
+            .finish();
+        if let Some((icon, size)) = style.icon {
+            ctx.declare(Rect::new(r.x + style.pad_x, r.y + (r.height - size) * 0.5, size, size))
+                .icon(icon, style.placeholder_color, Some(size))
+                .finish();
+        }
+        let line = editor_line_rect(r, style);
+        self.field.line_inset.set(Some(line.translate(-r.x, -r.y)));
+        let geometry = self.field.editor.as_ref().map(|e| e.paint_geometry(line)).unwrap_or_default();
+        let focused = self.state.is_focused();
+        for sel in geometry.selection_rects.iter().filter(|_| focused) {
+            ctx.declare(sel.translate(line.x, line.y)).radii(Radii::uniform(2.0)).fill(style.selection_fill).finish();
+        }
+        let (text, ink) = match self.placeholder.filter(|_| geometry.display_text.is_empty()) {
+            Some(hint) => (hint, style.placeholder_color),
+            None => (geometry.display_text.as_str(), style.text_color),
+        };
+        ctx.declare(line).text(text, style.text, ink, TextAlign::Start).max_lines(Some(1)).finish();
+        if let Some(underline) = geometry.preedit_underline {
+            ctx.declare(Rect::new(line.x + underline.x, r.max_y() - 3.0, underline.width, underline.height))
+                .radii(Radii::uniform(0.5)).fill(style.preedit_color).finish();
+        }
+        if let Some(caret) = geometry.caret_rect.filter(|_| focused) {
+            ctx.declare(caret.translate(line.x, line.y)).radii(Radii::uniform(0.5)).fill(style.caret_color).finish();
+        }
+    }
+}

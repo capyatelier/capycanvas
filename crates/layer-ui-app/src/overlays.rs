@@ -129,7 +129,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
     let presentation = inputs.read(alert_presentation);
     let active_editor = search.as_deref().and_then(Option::as_ref)
-        .and_then(|search| inputs.current_frame().state().command_search.editor().map(|editor| (search, editor)));
+        .and_then(|search| Some((search, inputs.current_frame().state().command_search.field())).filter(|(_, field)| field.is_open()));
     let view = DialogView { area: wa, viewport, presentation, search: active_editor, alert: AlertPrompt::top(pending, recovery) };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
@@ -140,20 +140,11 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
 pub(crate) fn handle_popups_pointer(
     ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent,
 ) -> Update<AppIntent> {
-    if ev.phase != PointerPhase::Down { return Update::ignored(); }
-    let mut update = hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx.state(), p))).unwrap_or_else(Update::ignored);
-    if update.last_focus() == Some(a11y::COMMAND_SEARCH_NODE_ID)
-        && let Some(rect) = crate::targets::target_rect(ctx.state(), ctx.layout(), crate::TargetQuery::CommandSearch)
-    {
-        let state = ctx.state_mut();
-        let (style, scale) = (state.search_input_style(), state.last_scale);
-        if let Some(editor) = state.command_search.editor_mut() {
-            editor.set_box_rect(rect, scale);
-            editor.move_to_point(ev.pos, style.pad_x);
-            update.ime_changed = true;
-        }
-    }
-    update
+    let over_input = ev.phase == PointerPhase::Down
+        && hit.and_then(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::CommandSearchInput))).unwrap_or(false);
+    let selection = ctx.state_mut().command_search.field_mut().pointer(ev, over_input).flat_map(|_| Update::ignored());
+    if selection.consumed || ev.phase != PointerPhase::Down { return selection; }
+    hit.and_then(|h| ctx.parts().with_overlay(h, |p| popup_part_update(ctx.state(), p))).unwrap_or_else(Update::ignored)
 }
 
 fn alert_presentation(ctx: &CapyCtx<'_>) -> DialogPresentation {
@@ -241,7 +232,7 @@ pub(crate) fn handle_popups_key(
         };
         return alert_update(s, part);
     }
-    if s.popups.top_menu().is_some() && !(search_focused && s.command_search.is_composing()) {
+    if s.popups.top_menu().is_some() && !(search_focused && s.command_search.field().is_composing()) {
         let style = menu_style_for_state(s, s.popups.open_menu_key());
         let vp = s.popups.viewport();
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {

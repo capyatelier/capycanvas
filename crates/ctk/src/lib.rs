@@ -105,7 +105,7 @@ pub use style::{
     with_shared_measurer,
 };
 pub use text_edit::{
-    EditEnd, ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor, MountedTextEditor, TextEditEvent, TextEditResult,
+    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
     HeldKey, KeyEnd, KeyEvent, KeyModifiers, KeyPhase, KeyPress, KeyRepeat,
 };
 pub use tree::{
@@ -124,8 +124,8 @@ pub use widget::{
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
     RangeSliderState, RangeSliderStyle, SCRUB_DRAG_SLOP, ScrollAreaKey, ScrollBinding, Scrollbar,
-    SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextInput,
-    TextInputView, ToggleSwitch, connected_radii, slider_thumb_offset,
+    SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextField,
+    TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };
 pub use window_chrome::{
     FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities,

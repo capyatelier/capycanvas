@@ -240,6 +240,13 @@ impl<I> Update<I> {
         })
     }
 
+    pub fn into_intents(self) -> impl Iterator<Item = I> {
+        self.ops.into_iter().filter_map(|op| match op {
+            UpdateOp::Intent(i) => Some(i),
+            _ => None,
+        })
+    }
+
     pub fn effects_iter(&self) -> impl Iterator<Item = &Effect> {
         self.ops.iter().filter_map(|op| match op {
             UpdateOp::Effect(e) => Some(e),

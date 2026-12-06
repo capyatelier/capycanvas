@@ -29,7 +29,9 @@ pub(crate) fn action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<
     if req.target_node == COMMAND_SEARCH_NODE_ID && req.action == Action::SetValue {
         let Some(ActionData::Value(value)) = req.data.as_ref() else { return None };
         let state = ctx.state_mut();
-        state.command_search.editor_mut()?.set_text_and_select_end(value);
+        let field = state.command_search.field_mut();
+        if !field.is_open() { return None; }
+        let _ = field.set_text(value);
         return Some(crate::overlays::search_update(state, Some(ctk::SearchKeyAction::QueryEdited)));
     }
     let state = ctx.state_mut();

@@ -5,13 +5,10 @@ use crate::{Update, UpdateOp};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
 use crate::style::{Border, FocusRing, TextInputCatalog, TypeStyle};
-use crate::text_edit::{
-    ImeCursorState, ImeEvent, InlineEditResult, InlineEditorGeometry, InlineTextEditor,
-    KEYSYM_ESCAPE, KeyModifiers, KeyPress,
-};
+use crate::text_edit::{ImeCursorState, ImeEvent, KEYSYM_ESCAPE, KeyModifiers, KeyPress};
 use crate::widget::dial::{DialOutcome, DialState};
 use crate::widget::range_slider::{RANGE_SLIDER_INSET, RangeSliderOutcome, RangeSliderState};
-use crate::widget::text_input::TextInputView;
+use crate::widget::text_field::{TextField, TextFieldEvent, TextFieldView};
 
 pub const SCRUB_DRAG_SLOP: f32 = 3.0;
 pub const READOUT_PAD_X: f32 = 6.0;
@@ -137,7 +134,7 @@ pub enum NumberFieldState {
         moved: bool,
     },
     Editing {
-        editor: Box<InlineTextEditor>,
+        field: TextField,
         origin: f64,
         invalid: bool,
     },
@@ -187,32 +184,29 @@ impl NumberFieldState {
         }
     }
 
-    pub fn editor(&self) -> Option<&InlineTextEditor> {
+    pub fn field(&self) -> Option<&TextField> {
         match self {
-            Self::Editing { editor, .. } => Some(editor),
+            Self::Editing { field, .. } => Some(field),
             _ => None,
         }
     }
 
-    pub fn editor_mut(&mut self) -> Option<&mut InlineTextEditor> {
+    pub fn field_mut(&mut self) -> Option<&mut TextField> {
         match self {
-            Self::Editing { editor, .. } => Some(editor),
+            Self::Editing { field, .. } => Some(field),
             _ => None,
         }
-    }
-
-    pub fn paint_geometry(&self) -> Option<InlineEditorGeometry> {
-        self.editor().map(InlineTextEditor::paint_geometry)
     }
 
     pub fn ime_state(&mut self) -> Option<ImeCursorState> {
-        self.editor_mut().map(InlineTextEditor::ime_state)
+        self.field_mut().and_then(TextField::ime_state)
     }
 
-    pub fn set_editor_box(&mut self, rect: Rect, scale: f32) {
-        if let Some(editor) = self.editor_mut() {
-            editor.set_box_rect(rect, scale);
-        }
+    pub fn select_text(&mut self, event: &PointerEvent, rect: Rect, scale: f32) -> Update<TextFieldEvent> {
+        let Some(field) = self.field_mut() else { return Update::ignored() };
+        field.set_scale(scale);
+        field.place(Some(rect));
+        field.pointer(event, true)
     }
 
     pub fn begin_edit(
@@ -223,9 +217,10 @@ impl NumberFieldState {
         scale: f32,
         policy: &dyn NumberFieldPolicy,
     ) {
-        let mut editor = Box::new(InlineTextEditor::new(&policy.edit_text(value), font_size, scale));
-        editor.set_box_rect(rect, scale);
-        *self = Self::Editing { editor, origin: value, invalid: false };
+        let mut field = TextField::default();
+        field.open(&policy.edit_text(value), font_size, scale);
+        field.place(Some(rect));
+        *self = Self::Editing { field, origin: value, invalid: false };
     }
 
     pub fn rebase_fine(&mut self, next_fine: bool) -> bool {
@@ -335,16 +330,16 @@ impl NumberFieldState {
                 self.rebase_fine(key.modifiers.shift);
                 NumberFieldOutcome::Ignored
             }
-            Self::Editing { editor, origin, invalid } => match editor.handle_key(key) {
-                InlineEditResult::Continue => {
-                    *invalid = false;
-                    NumberFieldOutcome::EditingChanged
-                }
-                InlineEditResult::Commit(text) => self.commit_text(&text, policy),
-                InlineEditResult::Cancel => {
+            Self::Editing { field, origin, invalid } => match field.key(key).into_intents().next() {
+                Some(TextFieldEvent::Submitted(text)) => self.commit_text(&text, policy),
+                Some(TextFieldEvent::Cancelled) => {
                     let restored = *origin;
                     *self = Self::Idle;
                     NumberFieldOutcome::Restored(restored)
+                }
+                _ => {
+                    *invalid = false;
+                    NumberFieldOutcome::EditingChanged
                 }
             },
             Self::Idle => NumberFieldOutcome::Ignored,
@@ -362,10 +357,10 @@ impl NumberFieldState {
     }
 
     pub fn handle_ime(&mut self, ime: &ImeEvent) -> NumberFieldOutcome {
-        let Self::Editing { editor, invalid, .. } = self else {
+        let Self::Editing { field, invalid, .. } = self else {
             return NumberFieldOutcome::Ignored;
         };
-        editor.apply_ime(ime);
+        let _ = field.ime(ime);
         *invalid = false;
         NumberFieldOutcome::EditingChanged
     }
@@ -373,7 +368,7 @@ impl NumberFieldState {
     pub fn handle_focus_lost(&mut self, policy: &dyn NumberFieldPolicy) -> NumberFieldOutcome {
         let prev = std::mem::replace(self, Self::Idle);
         match prev {
-            Self::Editing { editor, origin, .. } => match policy.parse(&editor.committed_text()) {
+            Self::Editing { field, origin, .. } => match policy.parse(&field.value()) {
                 Some(value) => NumberFieldOutcome::Committed(value),
                 None => NumberFieldOutcome::Restored(origin),
             },
@@ -420,7 +415,6 @@ impl NumberFieldState {
 pub struct NumberReadoutStyle {
     pub fill: Color,
     pub border: Border,
-    pub error_border: Border,
     pub focus_ring: Option<FocusRing>,
     pub radius: f32,
     pub text_color: Color,
@@ -428,14 +422,14 @@ pub struct NumberReadoutStyle {
     pub pad_x: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct NumberReadout<'a, C> {
     pub input_class: C,
     pub rect: Rect,
     pub text: &'a str,
     pub style: NumberReadoutStyle,
     pub state: Interaction,
-    pub editor: Option<&'a InlineEditorGeometry>,
+    pub editor: Option<&'a TextField>,
     pub invalid: bool,
 }
 
@@ -445,21 +439,16 @@ impl<C: Copy> NumberReadout<'_, C> {
         ctx: &mut PaintCtx<'_, T, O>,
         theme: &Th,
     ) {
-        if let Some(geom) = self.editor {
-            let input_state = self.state | Interaction::FOCUSED;
-            TextInputView {
+        if let Some(field) = self.editor {
+            TextFieldView {
                 class: self.input_class,
-                geometry: geom,
+                field,
                 rect: self.rect,
-                state: input_state,
+                state: self.state | Interaction::FOCUSED,
+                placeholder: None,
+                invalid: self.invalid,
             }
             .paint(ctx, theme);
-            if self.invalid {
-                ctx.declare(self.rect)
-                    .radii(Radii::uniform(self.style.radius))
-                    .border(self.style.error_border)
-                    .finish();
-            }
             return;
         }
         ctx.declare(self.rect)
@@ -616,19 +605,19 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.field.as_ref().filter(|f| f.state.is_editing()).map(|f| &f.id)
     }
 
-    pub fn editor(&self) -> Option<&InlineTextEditor> {
-        self.field.as_ref().and_then(|f| f.state.editor())
+    pub fn editor(&self) -> Option<&TextField> {
+        self.field.as_ref().and_then(|f| f.state.field())
     }
 
     pub fn has_ime_preedit(&self) -> bool {
-        self.editor().is_some_and(InlineTextEditor::is_composing)
+        self.editor().is_some_and(TextField::is_composing)
     }
 
-    pub fn editing_geometry(&self, id: &K) -> Option<(InlineEditorGeometry, bool)> {
+    pub fn editing_field(&self, id: &K) -> Option<(&TextField, bool)> {
         self.field
             .as_ref()
             .filter(|f| &f.id == id)
-            .and_then(|f| f.state.paint_geometry().map(|g| (g, f.state.is_invalid())))
+            .and_then(|f| f.state.field().map(|field| (field, f.state.is_invalid())))
     }
 
     pub fn active_range_handles(&self, ids: &[K; 2]) -> (Option<u8>, Option<u8>) {
@@ -732,11 +721,9 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             && active.id == spec.id
         {
             active.rect = spec.rect;
-            active.state.set_editor_box(spec.rect, spec.scale);
-            if let Some(editor) = active.state.editor_mut() {
-                editor.move_to_point(event.pos, READOUT_PAD_X);
-            }
-            return Update::intent(NumericControlAction::FocusEdit(spec.id)).with_ime_changed();
+            let mut out = active.state.select_text(event, spec.rect, spec.scale).flat_map(|_| Update::ignored());
+            numeric_focus(&mut out, NumericControlAction::FocusEdit(spec.id));
+            return out;
         }
         let mut out = self.finish_editing();
         let mut state = NumberFieldState::Idle;
@@ -851,6 +838,9 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     ) -> Option<NumericControlsUpdate<K>> {
         if event.phase == PointerPhase::Down {
             return None;
+        }
+        if let Some(field) = self.field.as_mut().and_then(|f| f.state.field_mut()).filter(|f| f.is_selecting()) {
+            return Some(field.pointer(event, false).flat_map(|_| Update::ignored()));
         }
         if self.range.as_ref().is_some_and(|r| r.state.is_dragging()) {
             let mut active = self.range.take().unwrap();
@@ -1091,9 +1081,9 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         let steps = wheel_steps(delta_y)?;
         let mut base = f64::from(current);
         let mut out = Update::ignored();
-        if let Some(active) = self.field.as_mut() && let Some(editor) = active.state.editor() {
-            if editor.is_composing() { return Some(Update::consumed()); }
-            let text = editor.committed_text();
+        if let Some(active) = self.field.as_mut() && let Some(field) = active.state.field() {
+            if field.is_composing() { return Some(Update::consumed()); }
+            let text = field.value();
             let NumberFieldOutcome::Committed(value) = active.state.commit_text(&text, &active.policy) else {
                 return Some(Update::consumed().with_rebuild());
             };

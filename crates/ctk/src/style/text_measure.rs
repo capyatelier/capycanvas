@@ -1481,12 +1481,12 @@ mod tests {
         let mut measurer = ParleyTextMeasurer::with_fonts(store.clone());
         assert_eq!(measurer.measure("AAAA", 20.0, 400.0, None).width, 64.);
         let mut editor = crate::text_edit::InlineTextEditor::with_fonts("AAAA", 20., 1., store.clone());
-        assert_eq!(editor.paint_geometry().selection_rects[0].width, 64.);
+        assert_eq!(editor.paint_geometry(editor.box_rect).selection_rects[0].width, 64.);
         editor.set_text_and_select_end("A中");
         store.wait_idle();
         assert_eq!(opens.load(Ordering::Acquire), 1);
         editor.ime_state();
-        assert_eq!(editor.paint_geometry().caret_rect.unwrap().x, 36.);
+        assert_eq!(editor.paint_geometry(editor.box_rect).caret_rect.unwrap().x, 36.);
     }
 
     #[test]

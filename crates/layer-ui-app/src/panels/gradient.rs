@@ -169,10 +169,10 @@ impl GradientEditor {
         let numeric = NumericControl::percent();
         let position = ctx.slider_value(&id, stop.position);
         let readout = resolve_slider_fill_and_text(&numeric, position).1;
-        let editing = numbers.state.editing_geometry(&id);
+        let editing = numbers.state.editing_field(&id);
         let node = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
         let state = ctx.interaction_for_part(&PanelPartKey::NumericReadout(id.clone()), Some(node)).with(Interaction::DISABLED, !interior);
-        paint_numeric_readout(&mut ctx.paint, ctx.theme, layout.position, &readout, state, editing.as_ref().map(|(g, _)| g), editing.as_ref().is_some_and(|(_, invalid)| *invalid));
+        paint_numeric_readout(&mut ctx.paint, ctx.theme, layout.position, &readout, state, editing.map(|(field, _)| field), editing.is_some_and(|(_, invalid)| invalid));
         ctx.record(ElementKind::TextRun, layout.position, Some(&readout));
         ctx.bind_standalone_numeric(id, layout.position, &numeric, position, interior, editing.is_some());
         button(ctx, layout.remove, &loc.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "layer-minus-symbolic", "remove", GradientEdit::remove_stop(model.selected), interior);

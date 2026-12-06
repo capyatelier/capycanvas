@@ -9,6 +9,7 @@ pub mod segmented;
 pub mod separator;
 pub mod slider;
 pub mod tab_bar;
+pub mod text_field;
 pub mod text_input;
 pub mod toggle;
 
@@ -31,5 +32,6 @@ pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, 
 pub use tab_bar::{
     DockTabBar, DockTabItem, DocumentTabBar, EqualTabStrip, SheetColumn, TabBar, connected_radii,
 };
-pub use text_input::{TextInput, TextInputView};
+pub use text_field::{TextField, TextFieldEvent, TextFieldKind, TextFieldView};
+pub use text_input::TextInput;
 pub use toggle::ToggleSwitch;

@@ -7,7 +7,7 @@ use accesskit::{ActionRequest, NodeId, TreeUpdate};
 use ctk::text_edit::KEYSYM_ESCAPE;
 use ctk::{
     ComponentInput, Components, CompositorMotionState, Effect, EventOutcome,
-    ImeCursorState, ImeEvent, InlineTextEditor, KeyModifiers, KeyPress,
+    ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress,
     LocalHit, MountId, PodDamageTracker, PointerEvent, PointerPhase,
     PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, SearchDialogState,
     SecondaryClickEvent, StableTransformPool, StillBackdropRect, SurfaceTone,
@@ -185,9 +185,6 @@ impl HostState {
         computed
     }
 
-    pub(crate) fn search_input_style(&self) -> ctk::style::TextInputStyle {
-        ctk::TextInputCatalog::text_input_style(&self.resolved_theme(None), CapyClass, SurfaceTone::Opaque, ctk::Interaction::FOCUSED)
-    }
     pub(crate) fn localizer(&self) -> Arc<Localizer> {
         self.snapshot.as_deref().map(|s| s.settings.localization.clone())
             .unwrap_or_else(|| Localizer::shared(UiLanguage::English))
@@ -448,10 +445,10 @@ impl WorkspaceHost {
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
-    pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, editor)| editor.display_text()) }
+    pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
     fn search_input_focused(&self) -> bool {
         self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID)
-            && self.state.command_search.editor().is_some()
+            && self.state.command_search.field().is_open()
             && !self.state.workspace_close_recovery_open && self.state.pending_close_confirm().is_none()
     }
     fn focused_mount_node(&self) -> Option<(MountId, NodeId)> {
@@ -466,13 +463,13 @@ impl WorkspaceHost {
             .and_then(|(mount, _)| self.components.mounts().key_of(mount).copied())
             .or_else(|| self.components.focused_owner())
     }
-    fn focused_panel_editor(&self) -> Option<&InlineTextEditor> {
+    fn focused_panel_editor(&self) -> Option<&TextField> {
         let (mount, node) = self.focused_mount_node()?;
         self.state.panels.active_editor(mount, node)
     }
     fn has_ime_preedit(&self) -> bool {
-        (self.search_input_focused() && self.state.command_search.is_composing())
-            || self.focused_panel_editor().is_some_and(InlineTextEditor::is_composing)
+        (self.search_input_focused() && self.state.command_search.field().is_composing())
+            || self.focused_panel_editor().is_some_and(TextField::is_composing)
     }
     fn sync_ime_composing(&mut self) {
         let composing = self.has_ime_preedit();
@@ -503,14 +500,8 @@ impl WorkspaceHost {
     }
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
-        let scale = self.state.last_scale;
-        if self.search_input_focused()
-            && let Some(line) = self.target_rect(TargetQuery::CommandSearch)
-                .map(|rect| ctk::widget::text_input::editor_line_rect(rect, self.state.search_input_style()))
-            && let Some(editor) = self.state.command_search.editor_mut()
-        {
-            editor.set_box_rect(line, scale);
-            return editor.ime_state();
+        if self.search_input_focused() && let Some(state) = self.state.command_search.field_mut().ime_state() {
+            return state;
         }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
     }

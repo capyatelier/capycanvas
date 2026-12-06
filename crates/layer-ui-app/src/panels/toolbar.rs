@@ -92,7 +92,7 @@ impl PanelModule for ToolbarPanel {
     fn has_extra_interaction(&self) -> bool {
         self.tiles.brush_slider.is_dragging() || self.controls.state.has_active_drag()
     }
-    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
+    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
 

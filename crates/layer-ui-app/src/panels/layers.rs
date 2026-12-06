@@ -4,8 +4,7 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{labeled_node};
 use ctk::{
     DoubleClickTracker, GestureAxis,
-    ImeCursorState, ImeEvent, EditEnd, InlineEditorGeometry,
-    InlineTextEditor, MountedTextEditor, TextEditEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
+    ImeCursorState, ImeEvent, TextField, TextFieldEvent, Interaction, KeyPress, PointerEvent, PointerPhase, ScrollAreaKey,
     ScrollView, SliderGroup, Update, VirtualList, allows_drag_scroll,
     hash_key, in_scroll_hit_range,
 };
@@ -134,7 +133,7 @@ pub struct LayersPanel {
     swipe: Option<(u64, u64, f32)>,
     rename_node: NodeId,
     inline_rename: Option<u64>,
-    rename_editor: MountedTextEditor,
+    rename: TextField,
     optimistic_rename_layer: Option<u64>,
     last_layer_click: DoubleClickTracker<u64>,
     revision: u64,
@@ -149,7 +148,7 @@ impl LayersPanel {
             scroll: ScrollView::new(scroll_key),
             row_drag: None, swipe: None,
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
-            rename_node: crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID), inline_rename: None, rename_editor: MountedTextEditor::default(),
+            rename_node: crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID), inline_rename: None, rename: TextField::default(),
             optimistic_rename_layer: None, last_layer_click: DoubleClickTracker::new(),
             revision: 0,
         }
@@ -196,15 +195,15 @@ impl LayersPanel {
 
     fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
-    pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &InlineTextEditor)> {
-        Some((self.inline_rename?, self.rename_editor.editor()?))
+    pub(crate) fn inline_rename_editor(&self) -> Option<(u64, &TextField)> {
+        Some((self.inline_rename?, &self.rename)).filter(|(_, field)| field.is_open())
     }
     pub(crate) fn rename_focus_node(&self) -> NodeId { self.rename_node }
     pub(crate) fn set_inline_rename_text(&mut self, text: &str) {
-        self.rename_editor.handle(TextEditEvent::SetText(text), false);
+        let _ = self.rename.set_text(text);
     }
     pub(crate) fn sync_rename_box(&mut self) {
-        self.rename_editor.sync();
+        self.rename.sync();
     }
     fn set_swipe(&mut self, document: u64, id: u64, offset: f32) {
         self.swipe = (offset.abs() > POLICY_SWIPE_OFFSET_EPSILON).then_some((document, id, offset));
@@ -213,13 +212,12 @@ impl LayersPanel {
     fn start_rename(&mut self, id: u64, snapshot: Option<&UiSnapshot>, scale: f32) {
         let init = snapshot.and_then(|s| s.document.layers.iter().find(|l| l.id == id)).map_or("", |l| l.label.as_str());
         self.inline_rename = Some(id);
-        self.rename_editor.place(self.rename_node, None);
-        self.rename_editor.begin(init, RENAME_FONT_SIZE, scale, None);
+        self.rename.set_node(self.rename_node);
+        self.rename.open(init, RENAME_FONT_SIZE, scale);
     }
     fn finish_rename(&mut self, id: u64, name: Option<&str>) -> Update<AppIntent> {
         (self.inline_rename, self.optimistic_rename_layer) = (None, None);
-        self.rename_editor.close();
-        self.rename_editor.place(self.rename_node, None);
+        self.rename.close();
         let action = match name.map(str::trim).filter(|s| !s.is_empty()) {
             Some(trimmed) => LayerAction::Rename { id, name: trimmed.to_owned() },
             None => LayerAction::CancelRename,
@@ -228,8 +226,7 @@ impl LayersPanel {
     }
     fn commit_rename_on_focus_lost(&mut self) -> Update<AppIntent> {
         let Some(id) = self.inline_rename else { return Update::ignored() };
-        if self.rename_editor.handle(TextEditEvent::Blur(self.rename_node), false).is_none() { return Update::ignored(); }
-        let text = self.rename_editor.editor().unwrap().committed_text();
+        let Some(TextFieldEvent::Blurred(text)) = self.rename.blur(self.rename_node).into_intents().next() else { return Update::ignored() };
         let mut upd = self.finish_rename(id, Some(&text));
         upd.consumed = false;
         upd
@@ -242,7 +239,8 @@ impl LayersPanel {
     }
 
     fn handle_pointer(&mut self, event: &PointerEvent, part: Option<&PanelPart>, hit_r: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
-        self.rename_editor.set_scale(ctx.scale);
+        self.rename.set_scale(ctx.scale);
+        if self.rename.is_selecting() { return self.rename.pointer(event, false).flat_map(|_| Update::ignored()); }
         let document = ctx.snapshot.map_or(0, |s| s.document.document_file.epoch);
         if self.row_drag.as_ref().is_some_and(|drag| drag.document != document
             || drag.workspace.as_deref() != ctx.snapshot.and_then(|s| s.layout.workspace_id.as_deref())) { return self.cancel_interaction(); }
@@ -268,8 +266,8 @@ impl LayersPanel {
                     handle_scroll_view_pointer(&mut self.scroll, event, part, ctx)
                 }
                 Some(PanelPart::LayerRenameInput { .. }) => {
-                    self.rename_editor.handle(TextEditEvent::Press { rect: hit_r, pos: event.pos, padding: layer_ui_kit::CAPY_METRICS.spacing.sm }, false);
-                    Update::consumed().with_focus(self.rename_node).with_ime_changed()
+                    self.rename.place(Some(hit_r));
+                    self.rename.pointer(event, true).flat_map(|_| Update::ignored())
                 },
                 Some(part @ (PanelPart::LayerRow { .. } | PanelPart::LayerSwipeAction { .. })) => {
                     let (id, geometry, swipe, right_swipe, tap_action) = match part {
@@ -413,19 +411,15 @@ impl LayersPanel {
 
     fn handle_key(&mut self, key: &KeyPress, focused: Option<NodeId>) -> Update<AppIntent> {
         let Some(id) = self.inline_rename else { return Update::ignored(); };
-        let Some(edit) = self.rename_editor.handle(TextEditEvent::Key { key, focused: focused.or(Some(self.rename_node)) }, false) else { return Update::ignored(); };
-        match edit.end {
-            EditEnd::Commit => {
-                let text = self.rename_editor.editor().unwrap().committed_text();
-                self.finish_rename(id, Some(&text))
-            }
-            EditEnd::Cancel => self.finish_rename(id, None),
-            _ => Update::consumed().with_ime_changed(),
-        }
+        if !self.rename.focused_by(focused.or(Some(self.rename_node))) { return Update::ignored(); }
+        self.rename.key(key).flat_map(|edited| match edited {
+            TextFieldEvent::Submitted(text) => self.finish_rename(id, Some(&text)),
+            TextFieldEvent::Cancelled => self.finish_rename(id, None),
+            _ => Update::ignored(),
+        })
     }
     fn handle_ime(&mut self, ime: &ImeEvent) -> Update<AppIntent> {
-        self.rename_editor.handle(TextEditEvent::Ime(ime), false)
-            .map_or_else(Update::ignored, |_| Update::consumed().with_ime_changed())
+        self.rename.ime(ime).flat_map(|_| Update::ignored())
     }
     fn cancel_interaction(&mut self) -> Update<AppIntent> {
         let mut resp = cancel_slider_group(&mut self.sliders);
@@ -441,13 +435,12 @@ impl LayersPanel {
         let had = self.inline_rename.is_some() || self.optimistic_rename_layer.is_some();
         self.inline_rename = None;
         self.optimistic_rename_layer = None;
-        self.rename_editor.close();
-        self.rename_editor.place(self.rename_node, None);
+        self.rename.close();
         if had { self.bump(); }
         had
     }
     pub(crate) fn reconcile_layers(&mut self, snapshot: &UiSnapshot, scale: f32, allow_rename: bool) -> bool {
-        self.rename_editor.set_scale(scale);
+        self.rename.set_scale(scale);
         let mut changed = self.sliders.reconcile(snapshot.acked_action_seq);
         if let Some(drag) = &mut self.row_drag {
             let hint = drag.owner_hint(snapshot);
@@ -485,27 +478,26 @@ impl LayersPanel {
 }
 
 impl PanelModule for LayersPanel {
-    fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.rename_editor.revision()).wrapping_add(self.numbers.revision) }
+    fn extra_revision(&self) -> u64 { self.revision.wrapping_add(self.rename.revision()).wrapping_add(self.numbers.revision) }
     fn has_extra_interaction(&self) -> bool { self.row_drag.is_some() || self.numbers.state.has_active_drag() }
-    fn active_editor(&self, node: NodeId) -> Option<&InlineTextEditor> {
-        self.rename_editor.active_editor(node).or_else(|| self.numbers.active_editor(node))
+    fn active_editor(&self, node: NodeId) -> Option<&TextField> {
+        Some(&self.rename).filter(|field| field.focused_by(Some(node))).or_else(|| self.numbers.active_editor(node))
     }
     fn ime_state(&mut self) -> Option<ImeCursorState> {
-        self.rename_editor.ime_state().or_else(|| self.numbers.state.ime_state())
+        self.rename.ime_state().or_else(|| self.numbers.state.ime_state())
     }
 
 
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
-        let rename_geom = self.inline_rename_editor().map(|(id, e)| (id, e.paint_geometry()));
         let state = LayersPaintState {
             thumbnails: &ctx.shared.layer_thumbnails, swipe: self.swipe,
             dragging_id: self.active_drag_id(), drop_hint: self.drop_hint(ctx.snapshot),
-            numbers: &self.numbers, inline_rename: rename_geom.as_ref().map(|(id, g)| (*id, g)),
+            numbers: &self.numbers, inline_rename: self.inline_rename_editor(),
         };
         let rename_box = (body.width >= MIN_BODY_WIDTH && body.height >= MIN_BODY_HEIGHT)
             .then(|| paint_layers_content(ctx, body, &state)).flatten();
-        self.rename_editor.place(self.rename_node, rename_box);
+        self.rename.place(rename_box);
     }
 
     fn event(&mut self, mut event: PanelEvent<'_, '_>) -> Update<AppIntent> {
@@ -547,7 +539,7 @@ struct LayersPaintState<'a> {
     swipe: Option<(u64, u64, f32)>,
     dragging_id: Option<u64>,
     drop_hint: Option<LayerDropHint>,
-    inline_rename: Option<(u64, &'a InlineEditorGeometry)>,
+    inline_rename: Option<(u64, &'a TextField)>,
     numbers: &'a NumericPanelControls,
 }
 

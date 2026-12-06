@@ -339,7 +339,7 @@ mod tests {
         assert_ne!(swapped.checkbox_style(CapyCheckbox::Standard, SurfaceTone::Opaque, Interaction::SELECTED).box_fill, dark.palette.accent);
         assert_ne!(swapped.segmented_style(CapySegmented::Linked, SurfaceTone::Opaque, Interaction::SELECTED).item_fill, dark.palette.accent);
         assert_ne!(swapped.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Opaque, Interaction::NONE).text_color, dark.palette.text);
-        assert_ne!(swapped.text_input_style(CapyClass, SurfaceTone::Opaque, Interaction::FOCUSED).fill, dark.palette.text_input_fill);
+        assert_ne!(swapped.text_input_style(CapyClass, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::FOCUSED).fill, dark.palette.text_input_fill);
         assert_ne!(swapped.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::SELECTED).tab_fill, dark.palette.surface);
         assert_ne!(swapped.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill, dark.palette.secondary_text);
         assert_ne!(swapped.separator_style(CapySeparator::Border, SurfaceTone::Opaque).color, dark.palette.border);

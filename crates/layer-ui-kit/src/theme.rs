@@ -11,7 +11,7 @@ use ctk::{
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens,
     ScrollbarCatalog, ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog,
     SeparatorStyle, Shadow, SliderCatalog, SliderStyle, SpacingTokens, SurfaceCatalog, SurfaceTone,
-    TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle,
+    TabBarCatalog, TabBarStyle, TextFieldKind, TextInputCatalog, TextInputStyle, ToastCatalog, ToastStyle,
     ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, Transition, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, hash_key,
 };
@@ -1124,8 +1124,8 @@ impl MenuButtonCatalog for CapyTheme {
 impl TextInputCatalog for CapyTheme {
     type Class = CapyClass;
 
-    fn text_input_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> TextInputStyle {
-        let mut s = self.ctk_base().text_input_style(DefaultClass, tone, state);
+    fn text_input_style(&self, _: Self::Class, kind: TextFieldKind, tone: SurfaceTone, state: Interaction) -> TextInputStyle {
+        let mut s = self.ctk_base().text_input_style(DefaultClass, kind, tone, state);
         let focused = state.intersects(Interaction::FOCUSED | Interaction::SELECTED);
         let bg = self.palette.text_input_fill;
         s.fill = if state.contains(Interaction::DISABLED) {
@@ -1137,6 +1137,7 @@ impl TextInputCatalog for CapyTheme {
         };
         s.focus_ring = self.focus_ring(state);
         s.text = self.metrics.typography.body;
+        s.icon = (kind == TextFieldKind::Search).then_some(("system-search-symbolic", self.metrics.icon.sm));
         s
     }
 }

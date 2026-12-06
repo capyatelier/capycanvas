@@ -6584,6 +6584,52 @@ fn inline_rename_ime_preedit_owns_first_escape_and_outside_click_commits_via_foc
 }
 
 #[test]
+fn inline_rename_field_places_caret_drags_a_selection_types_and_submits() {
+    let viewport = [1600.0_f32, 1000.0_f32];
+    let mut session = test_session();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let layer = session.state().layers[0].clone();
+    let row = host.target_rect(TargetQuery::LayerRow(layer.id)).expect("layer row");
+    let title = [row.x + row.width * 0.6, row.y + row.height * 0.5];
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, title, viewport, 1_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, title, viewport, 2_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, title, viewport, 10_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, title, viewport, 11_000_000);
+    assert_eq!(host.layer_rename_text().as_deref(), Some(layer.label.as_str()));
+    let _ = host.build_scene(viewport, 1.0, Some(true), 12_000_000);
+    let field = host.target_rect(TargetQuery::LayerRenameInput).expect("rename field");
+    let (start, end) = ([field.x + 1.0, field.y + field.height * 0.5], [field.max_x() - 1.0, field.y + field.height * 0.5]);
+    let type_text = |host: &mut WorkspaceHost, text: &str, at: u64| for (i, ch) in text.chars().enumerate() {
+        let key = KeyPress { keysym: ch as u32, utf8: ch.to_string(), modifiers: KeyModifiers::default() };
+        assert!(host.key_event(&key, at + i as u64).consumed);
+    };
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, viewport, 1_000_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, start, viewport, 1_001_000_000);
+    type_text(&mut host, "Blue ", 1_002_000_000);
+    assert_eq!(host.layer_rename_text().unwrap(), format!("Blue {}", layer.label), "a press places the caret before the text");
+    let ime = host.ime_state().cursor_rect;
+    let caret_x = ime.x + ime.width * 0.5;
+    assert!(caret_x > start[0] && caret_x < end[0]);
+
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_500_000_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, end, viewport, 2_000_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [caret_x, end[1]], viewport, 2_001_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [caret_x, end[1]], viewport, 2_002_000_000);
+    type_text(&mut host, "Sky", 2_003_000_000);
+    assert_eq!(host.layer_rename_text().as_deref(), Some("Blue Sky"), "the drag selects the original name for replacement");
+
+    let enter = KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let submitted = host.key_event(&enter, 3_000_000_000);
+    assert!(host.layer_rename_text().is_none());
+    assert!(submitted.ui_actions().any(|a| matches!(a,
+        UiAction::Layer { action: LayerAction::Rename { id, name } } if *id == layer.id && name == "Blue Sky")));
+}
+
+#[test]
 fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     use ctk_scene::CursorIcon;
     let viewport = [1600.0_f32, 1000.0_f32];
@@ -8951,7 +8997,7 @@ fn palette_footer_opens_searchable_mounted_choices_and_returns_focus_after_selec
     h.host.build_scene(h.viewport, 1., Some(true), 10_000_000);
     assert!(h.host.active_menu_popup().is_none(), "GTK opens the palette browser over the swatches");
     let tree = h.tree();
-    let search = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some("Find a palette")).unwrap().0;
+    let search = tree.0.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::SearchInput && n.label() == Some("Find a palette")).unwrap().0;
     assert_eq!(search, tree.focus());
     assert_eq!(footer, non_empty_bounds(tree.req("palette-chooser").1));
     let choices = |h: &A11yHarness| h.tree().0.nodes.into_iter().filter(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("palette-choice-"))).count();
@@ -9502,7 +9548,7 @@ fn p6_adjustment_search_opens_with_focus_and_edits_the_real_query() {
     host.update_snapshot(next, 5_000_000);
     host.build_scene(viewport, 1.0, Some(true), 5_000_000);
     let tree = host.build_accessibility_tree();
-    let (node, field) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::TextInput && n.label() == Some(first.document.filter_picker.search_label.as_ref())).unwrap();
+    let (node, field) = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::SearchInput && n.label() == Some(first.document.filter_picker.search_label.as_ref())).unwrap();
     assert_eq!(field.value(), Some("blur"));
     assert!(field.supports_action(accesskit::Action::SetValue));
     let set = a11y_action(&mut host, accesskit::Action::SetValue, *node, Some(accesskit::ActionData::Value("curves".into())), 6_000_000);

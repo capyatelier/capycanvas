@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use accesskit::NodeId;
-use ctk::{ImeCursorState, Interaction, ScrollAreaKey, ScrollView, Update, hash_key};
+use ctk::{ImeCursorState, Interaction, ScrollAreaKey, ScrollView, TextFieldEvent, Update, hash_key};
 use ctk_scene::{Rect, TextAlign};
 use layer_ui::{ContextMenu, FilterPickerAction, MessageId, UiAction};
 use layer_ui_kit::components::charts::{
@@ -20,7 +20,7 @@ use crate::panels::{
 fn category_menu_key() -> u64 { hash_key((20u8, 0u64)) }
 fn search_toggle_key() -> u64 { hash_key((21u8, 0u64)) }
 fn search_field_key() -> u64 { hash_key("filter-search-field") }
-use super::text_input::{EditEnd, PanelTextInput};
+use super::text_input::PanelTextInput;
 
 pub struct AdjustmentsPanel {
     pub(crate) scroll: ScrollView,
@@ -31,13 +31,15 @@ pub struct AdjustmentsPanel {
 
 impl AdjustmentsPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self {
-        Self { scroll: ScrollView::new(scroll_key), search: PanelTextInput::new(search_field_key(), true), toggle_node: Cell::new(None), document_epoch: None }
+        Self { scroll: ScrollView::new(scroll_key), search: PanelTextInput::new(search_field_key(), ctk::TextFieldKind::Search), toggle_node: Cell::new(None), document_epoch: None }
     }
-    fn toggle_search(&mut self, scale: f32) -> Update<AppIntent> {
+    fn toggle_search(&mut self, scale: Option<f32>) -> Update<AppIntent> {
         let action = AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::ToggleSearch });
         let mut update = Update::intent(action).with_rebuild().with_ime_changed();
-        let focus = if self.search.close().is_some() { self.toggle_node.get() }
-            else { self.search.begin("", scale, None) };
+        let focus = match scale {
+            Some(scale) if !self.search.opened() => self.search.begin("", scale, None),
+            _ => { self.search.close(); self.toggle_node.get() }
+        };
         if let Some(node) = focus { update = update.with_focus(node); }
         update
     }
@@ -45,7 +47,7 @@ impl AdjustmentsPanel {
 
 impl PanelModule for AdjustmentsPanel {
     fn extra_revision(&self) -> u64 { self.search.revision() }
-    fn active_editor(&self, node: NodeId) -> Option<&ctk::InlineTextEditor> { self.search.active_editor(node) }
+    fn active_editor(&self, node: NodeId) -> Option<&ctk::TextField> { self.search.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.search.ime_state() }
 
 
@@ -65,7 +67,7 @@ impl PanelModule for AdjustmentsPanel {
             let active_cat = selected.map_or(default_cat.as_ref(), |c| c.label.as_ref());
 
             let (dd_r, search_r) = panel.adjustment_fields(&m);
-            if !self.search.paint(ctx, dd_r, picker.search_label.as_ref()) {
+            if !self.search.paint(ctx, dd_r, picker.search_label.as_ref(), None) {
                 let model = ContextMenu { title: active_cat.into(), sections: vec![categories.iter().map(|cat| {
                     menu_choice(cat.label.to_string(), UiAction::FilterPicker { action: FilterPickerAction::Category { category: cat.id.clone() } }, cat.id == picker.category)
                 }).collect()] };
@@ -118,18 +120,15 @@ impl PanelModule for AdjustmentsPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        if let Some(mut edit) = self.search.event(&event) {
-            if edit.end == EditEnd::Cancel {
-                let PanelEvent::Key { ctx, .. } = event else { unreachable!() };
-                return self.toggle_search(ctx.scale);
-            }
-            if let Some(query) = edit.committed_change {
-                edit.update.push_intent(AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::Search { query } }));
-            }
-            return edit.update;
+        if let Some(edit) = self.search.event(&event) {
+            return edit.flat_map(|event| match event {
+                TextFieldEvent::Cancelled => self.toggle_search(None),
+                TextFieldEvent::Edited(query) => Update::intent(AppIntent::from(UiAction::FilterPicker { action: FilterPickerAction::Search { query } })),
+                _ => Update::ignored(),
+            });
         }
         match event {
-            PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } if *key == search_toggle_key() => self.toggle_search(ctx.scale),
+            PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } if *key == search_toggle_key() => self.toggle_search(Some(ctx.scale)),
             PanelEvent::Reconcile { snapshot, scale } => {
                 let epoch = snapshot.document.document_file.epoch;
                 if self.document_epoch.replace(epoch).is_some_and(|old| old != epoch) { self.search.close(); }

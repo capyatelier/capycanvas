@@ -182,7 +182,7 @@ pub struct DialogView<'a> {
     pub area: Bounds,
     pub viewport: [f32; 2],
     pub presentation: DialogPresentation,
-    pub search: Option<(&'a CommandSearchView, &'a ctk::InlineTextEditor)>,
+    pub search: Option<(&'a CommandSearchView, &'a ctk::TextField)>,
     pub alert: Option<AlertPrompt>,
 }
 
@@ -321,7 +321,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A>(
 
 fn paint_command_search<O: Copy + Eq + std::hash::Hash, A>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A>>,
-    (search, editor): (&CommandSearchView, &ctk::InlineTextEditor), view: &DialogView<'_>, loc: &Localizer, theme: &CapyTheme,
+    (search, field): (&CommandSearchView, &ctk::TextField), view: &DialogView<'_>, loc: &Localizer, theme: &CapyTheme,
 ) {
     let viewport = view.viewport;
     let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(viewport, view.area, false));
@@ -338,7 +338,7 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A>(
             inset: COMMAND_SEARCH_STYLE.inset as f32, gap: COMMAND_SEARCH_STYLE.gap as f32,
         },
         row_h: COMMAND_SEARCH_STYLE.row_height as f32,
-        editor, dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
+        field, dialog_title: title.as_ref(), input_label, close_label: close.as_ref(),
         results_label: results.as_ref(), selected: search.selected,
         show_results: search.parameter.is_none(), result_count: search.results.len(),
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard),

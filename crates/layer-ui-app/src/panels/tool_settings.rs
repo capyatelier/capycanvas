@@ -106,7 +106,7 @@ impl PanelModule for ToolSettingsPanel {
     fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics_serial) }
     fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
-    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::InlineTextEditor> { self.controls.active_editor(node) }
+    fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
@@ -277,7 +277,7 @@ impl NumericPanelControls {
         if compact || matches!(style, ToolNumberStyle::Toolbar { .. }) { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
         let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
-        let editor = bind.then(|| self.state.editing_geometry(&id)).flatten();
+        let editor = bind.then(|| self.state.editing_field(&id)).flatten();
         let mut field_state = ctx.interaction_for(&part, Some(readout));
         if matches!(style, ToolNumberStyle::Panel) && numeric.kind == NumericKind::Dial {
             state = ctx.interaction_for_part(&PanelPartKey::NumericDial(id.clone()), Some(readout));
@@ -298,7 +298,7 @@ impl NumericPanelControls {
             ctx.paint.alloc_transform(ctx.allocator, crate::property_nodes::PropertyTarget::SliderMirror(ctx.panel_mount, id.clone()), offset, [1., 1.])
         };
         let row = NumberRow { layout, label, readout: &text, mode: NumberRowMode::for_control(style, numeric, fill, value, thumb),
-            row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.as_ref().map(|(g, _)| g), invalid: editor.as_ref().is_some_and(|(_, bad)| *bad) };
+            row_state: state.with(Interaction::DISABLED, !enabled), readout_state: field_state.with(Interaction::DISABLED, !enabled), editor: editor.map(|(field, _)| field), invalid: editor.is_some_and(|(_, bad)| bad) };
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
         let anchor = suffix.as_ref().map(|(button, _)| button.rect);

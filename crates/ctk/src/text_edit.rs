@@ -7,10 +7,6 @@ use parley::{
     StyleProperty,
 };
 
-use accesskit::{Action, Node, NodeId, Role};
-
-use crate::a11y::{ak_rect, text_run_node};
-
 pub const KEYSYM_BACKSPACE: u32 = 0xff08;
 pub const KEYSYM_TAB: u32 = 0xff09;
 pub const KEYSYM_ISO_LEFT_TAB: u32 = 0xfe20;
@@ -120,137 +116,6 @@ pub struct InlineEditorGeometry {
     pub preedit_underline: Option<Rect>,
 }
 
-impl InlineEditorGeometry {
-    pub fn accessibility(&self, author_id: String, label: &str, bounds: Rect, run_id: NodeId) -> (Node, Node) {
-        let run = text_run_node(self.display_text.clone(), bounds);
-        let mut input = Node::new(Role::TextInput);
-        input.set_author_id(author_id);
-        input.set_label(label);
-        input.set_value(self.display_text.clone());
-        input.set_bounds(ak_rect(bounds));
-        input.set_children(vec![run_id]);
-        input.add_action(Action::Focus);
-        input.add_action(Action::SetValue);
-        (input, run)
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum EditEnd { Continue, Commit, Cancel, Blur }
-
-pub enum TextEditEvent<'a> {
-    Press { rect: Rect, pos: [f32; 2], padding: f32 },
-    Key { key: &'a KeyPress, focused: Option<NodeId> },
-    SetText(&'a str),
-    Ime(&'a ImeEvent),
-    Blur(NodeId),
-}
-
-pub struct TextEditResult {
-    pub end: EditEnd,
-    pub committed_change: Option<String>,
-    pub focus: Option<NodeId>,
-}
-
-pub struct MountedTextEditor {
-    editor: Option<Box<InlineTextEditor>>,
-    node: std::cell::Cell<Option<NodeId>>,
-    rect: std::cell::Cell<Option<Rect>>,
-    scale: f32,
-    revision: u64,
-}
-
-impl Default for MountedTextEditor {
-    fn default() -> Self {
-        Self { editor: None, node: Default::default(), rect: Default::default(), scale: 1., revision: 0 }
-    }
-}
-
-impl MountedTextEditor {
-    pub fn opened(&self) -> bool { self.editor.is_some() }
-    pub fn revision(&self) -> u64 { self.revision }
-    pub fn node(&self) -> Option<NodeId> { self.node.get() }
-    pub fn editor(&self) -> Option<&InlineTextEditor> { self.editor.as_deref() }
-    pub fn active_editor(&self, node: NodeId) -> Option<&InlineTextEditor> {
-        (self.node() == Some(node)).then_some(self.editor()).flatten()
-    }
-    pub fn place(&self, node: NodeId, rect: Option<Rect>) { self.node.set(Some(node)); self.rect.set(rect); }
-    pub fn begin(&mut self, text: &str, font_size: f32, scale: f32, rect: Option<Rect>) -> Option<NodeId> {
-        self.scale = scale;
-        if let Some(rect) = rect { self.rect.set(Some(rect)); }
-        let mut editor = InlineTextEditor::new(text, font_size, scale);
-        if let Some(rect) = self.rect.get() { editor.set_box_rect(rect, scale); }
-        self.editor = Some(Box::new(editor));
-        self.bump();
-        self.node()
-    }
-    pub fn close(&mut self) -> Option<Box<InlineTextEditor>> {
-        let editor = self.editor.take()?;
-        self.bump();
-        Some(editor)
-    }
-    pub fn set_scale(&mut self, scale: f32) {
-        if self.scale != scale { self.scale = scale; self.sync(); }
-    }
-    fn bump(&mut self) { self.revision = self.revision.wrapping_add(1); }
-    pub fn sync(&mut self) {
-        if self.editor.as_mut().is_some_and(|editor| editor.sync_fonts()) { self.bump(); }
-        if let (Some(editor), Some(rect)) = (&mut self.editor, self.rect.get())
-            && (editor.box_rect != rect || (editor.scale - self.scale.max(0.5)).abs() > 1e-3)
-        { editor.set_box_rect(rect, self.scale); }
-    }
-    pub fn ime_state(&mut self) -> Option<ImeCursorState> {
-        self.sync();
-        Some(self.editor.as_mut()?.ime_state())
-    }
-    pub fn handle(&mut self, event: TextEditEvent<'_>, live: bool) -> Option<TextEditResult> {
-        let node = self.node();
-        self.sync();
-        let editor = self.editor.as_mut()?;
-        let (mut focus, mut before) = (None, None);
-        let end = match event {
-            TextEditEvent::Press { rect, pos, padding } => {
-                editor.set_box_rect(rect, self.scale);
-                self.rect.set(Some(rect));
-                editor.move_to_point(pos, padding);
-                focus = node;
-                EditEnd::Continue
-            }
-            TextEditEvent::Key { key, focused } if node == focused && node.is_some()
-                && !matches!(key.keysym, KEYSYM_TAB | KEYSYM_ISO_LEFT_TAB) => {
-                before = live.then(|| editor.committed_text());
-                match editor.handle_key(key) {
-                    InlineEditResult::Continue => EditEnd::Continue,
-                    InlineEditResult::Commit(_) => EditEnd::Commit,
-                    InlineEditResult::Cancel => EditEnd::Cancel,
-                }
-            }
-            TextEditEvent::SetText(text) => {
-                before = live.then(|| editor.committed_text());
-                editor.set_text_and_select_end(text);
-                focus = node;
-                EditEnd::Continue
-            }
-            TextEditEvent::Ime(ime) => {
-                before = live.then(|| editor.committed_text());
-                editor.apply_ime(ime);
-                EditEnd::Continue
-            }
-            TextEditEvent::Blur(lost) if node == Some(lost) => {
-                editor.apply_ime(&ImeEvent::default());
-                EditEnd::Blur
-            }
-            _ => return None,
-        };
-        let committed_change = before.and_then(|before| {
-            let after = editor.committed_text();
-            (before != after).then_some(after)
-        });
-        self.bump();
-        Some(TextEditResult { end, committed_change, focus })
-    }
-}
-
 pub struct InlineTextEditor {
     pub box_rect: Rect,
     scale: f32,
@@ -289,7 +154,7 @@ impl InlineTextEditor {
         this
     }
 
-    fn sync_fonts(&mut self) -> bool {
+    pub(crate) fn sync_fonts(&mut self) -> bool {
         if self.fonts.epoch() == self.font_epoch { return false; }
         (self.font_cx, self.font_epoch, _) = self.fonts.snapshot_font_context();
         self.editor.set_width(None);
@@ -454,10 +319,27 @@ impl InlineTextEditor {
         self.refresh_fonts_for_text();
     }
 
-    pub fn move_to_point(&mut self, point: [f32; 2], pad_x: f32) {
-        let x = (point[0] - self.box_rect.x - pad_x) * self.scale;
-        let y = (point[1] - self.box_rect.y - (self.box_rect.height - 15.0) * 0.5) * self.scale;
+    fn layout_point(&self, point: [f32; 2]) -> (f32, f32) {
+        ((point[0] - self.box_rect.x) * self.scale, (point[1] - self.box_rect.y).max(0.0) * self.scale)
+    }
+
+    pub fn move_to_point(&mut self, point: [f32; 2]) {
+        let (x, y) = self.layout_point(point);
         self.editor.driver(&mut self.font_cx, &mut self.layout_cx).move_to_point(x, y);
+    }
+
+    pub fn extend_to_point(&mut self, point: [f32; 2]) {
+        let (x, y) = self.layout_point(point);
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).extend_selection_to_point(x, y);
+    }
+
+    pub fn select_word_at(&mut self, point: [f32; 2]) {
+        let (x, y) = self.layout_point(point);
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).select_word_at_point(x, y);
+    }
+
+    pub fn move_to_text_end(&mut self) {
+        self.editor.driver(&mut self.font_cx, &mut self.layout_cx).move_to_text_end();
     }
 
     pub fn set_text_and_select_end(&mut self, text: &str) {
@@ -499,12 +381,10 @@ impl InlineTextEditor {
         }
     }
 
-    pub fn paint_geometry(&self) -> InlineEditorGeometry { self.paint_geometry_in(self.box_rect) }
-
-    pub fn paint_geometry_in(&self, rect: Rect) -> InlineEditorGeometry {
+    pub fn paint_geometry(&self, line: Rect) -> InlineEditorGeometry {
         let inv_scale = 1.0 / self.scale.max(0.5);
-        let max_w = (rect.width - 8.0).max(4.0);
-        let box_h = rect.height.max(14.0);
+        let max_w = line.width.max(4.0);
+        let box_h = line.height.max(14.0);
         let selection_rects: Vec<Rect> = self
             .editor
             .selection_geometry()
@@ -554,29 +434,6 @@ fn floor_char_boundary(s: &str, mut index: usize) -> usize {
 #[cfg(test)]
 mod context_menu_keys {
     use super::*;
-
-    #[test]
-    fn mounted_editor_rejects_unfocused_key_and_keeps_preedit_escape_local() {
-        let mut editor = MountedTextEditor::default();
-        let node = NodeId(7);
-        let rect = Rect::new(12., 16., 160., 28.);
-        let escape = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: Default::default() };
-        editor.place(node, Some(rect));
-        assert_eq!(editor.begin("original", 14., 1., None), Some(node));
-        let preedit = ImeEvent { preedit: Some("仮".into()), ..Default::default() };
-        assert!(editor.handle(TextEditEvent::Ime(&preedit), false).is_some());
-        assert!(editor.editor().unwrap().is_composing());
-        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(NodeId(8)) }, false).is_none());
-        assert!(editor.editor().unwrap().is_composing());
-        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(node) }, false).unwrap().end == EditEnd::Continue);
-        assert!(!editor.editor().unwrap().is_composing());
-        assert!(editor.handle(TextEditEvent::Key { key: &escape, focused: Some(node) }, false).unwrap().end == EditEnd::Cancel);
-        assert!(editor.handle(TextEditEvent::Blur(NodeId(8)), false).is_none());
-        assert_eq!(editor.handle(TextEditEvent::SetText("changed"), true).unwrap().committed_change.as_deref(), Some("changed"));
-        assert!(editor.handle(TextEditEvent::Blur(node), false).unwrap().end == EditEnd::Blur);
-        assert_eq!(editor.close().unwrap().committed_text(), "changed");
-        assert!(!editor.opened());
-    }
 
     #[test]
     fn context_menu_and_shift_f10_are_distinct_from_other_shortcuts() {

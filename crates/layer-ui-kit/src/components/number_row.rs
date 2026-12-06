@@ -5,7 +5,7 @@ use ctk::widget::number_field::{
 use ctk::widget::range_slider::{
     RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderStyle,
 };
-use ctk::{Border, FocusRing, InlineEditorGeometry, Interaction, PaintCtx, SliderCatalog};
+use ctk::{Border, FocusRing, Interaction, PaintCtx, SliderCatalog, TextField};
 use ctk_scene::{Color, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TransformId};
 use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS};
 use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled, toolbar_number_label_width, TOOLBAR_SLIDER_WIDTH};
@@ -151,7 +151,7 @@ pub struct NumberRowLayout {
     pub dial_rect: Option<Rect>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct NumberRow<'a> {
     pub layout: NumberRowLayout,
     pub label: &'a str,
@@ -159,13 +159,13 @@ pub struct NumberRow<'a> {
     pub mode: NumberRowMode,
     pub row_state: Interaction,
     pub readout_state: Interaction,
-    pub editor: Option<&'a InlineEditorGeometry>,
+    pub editor: Option<&'a TextField>,
     pub invalid: bool,
 }
 
 pub fn paint_numeric_readout<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, text: &str,
-    state: Interaction, editor: Option<&InlineEditorGeometry>, invalid: bool,
+    state: Interaction, editor: Option<&TextField>, invalid: bool,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
     let text_color = if state.contains(Interaction::DISABLED) { c.secondary_text.with_alpha(0.45) } else { c.text };
@@ -182,7 +182,7 @@ pub fn paint_numeric_readout<T, O>(
         input_class: CapyClass,
         rect, text,
         style: NumberReadoutStyle {
-            fill, border: Border::NONE, error_border: Border::new(c.error, m.border.emphasis),
+            fill, border: Border::NONE,
             focus_ring, radius: m.radius.control, text_color, text: m.typography.body, pad_x: READOUT_PAD_X,
         },
         state, editor, invalid,
@@ -425,7 +425,7 @@ impl NumberRow<'_> {
                 _ => record(E::TextRun, self.layout.label_rect, Some(self.label)),
             }
         }
-        if !matches!(self.mode, NumberRowMode::Compact { .. }) { record(E::TextRun, self.layout.readout_rect, Some(self.editor.map_or(self.readout, |e| e.display_text.as_str()))); }
+        if !matches!(self.mode, NumberRowMode::Compact { .. }) { record(E::TextRun, self.layout.readout_rect, Some(self.editor.map_or(self.readout, TextField::text))); }
     }
 
     fn paint_panel<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) -> NumberRowLayout {
@@ -732,7 +732,8 @@ mod tests {
         let numeric = NumericControl::percent();
         let rect = Rect::new(0., 0., 160., 36.);
         let style = ToolNumberStyle::Toolbar { icon: Some("hardness") };
-        let editor = InlineEditorGeometry { display_text: "37".into(), ..Default::default() };
+        let mut editor = TextField::default();
+        editor.open("37", 13., 1.);
         let (layout, commands) = capture([200., 40.], |ctx| {
             let state = Interaction::default();
             let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", None), state);
