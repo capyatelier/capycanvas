@@ -14,7 +14,6 @@ use layer_ui_driver::protocol::{DriverInput, JourneySession};
 use ctk_headless::{
     HeadlessEvent, ImeEvent, KEYSYM_ESCAPE, KeyEvent, KeyModifiers, PopupSlot, PresentationMode,
 };
-use layer_ui_driver::wait::wait_until;
 use std::time::Duration;
 
 fn rect_center(rect: [f32; 4]) -> [f32; 2] {
@@ -36,7 +35,7 @@ fn canvas_system_cursor_follows_tools_and_every_input_source() {
     for (command, expected) in [(CommandId::Hand, CursorIcon::Grab), (CommandId::Zoom, CursorIcon::ZoomIn),
         (CommandId::RotateView, CursorIcon::Crosshair), (CommandId::Pen, CursorIcon::Hidden)] {
         app.dispatch(UiAction::Invoke { command }).unwrap();
-        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == expected),
+        assert!(headless.wait_until(Duration::from_secs(3), || app.applied_cursor() == expected),
             "{command:?}: expected {expected:?}, got {:?}", app.applied_cursor());
     }
     let pen = |phase, position_logical| headless.inject(HeadlessEvent::Pen { phase, position_logical,
@@ -95,7 +94,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
     let shows = |point: [f32; 2], visible: bool| {
         let (x, y) = (point[0] as u32, point[1] as u32);
         headless.sync_shell();
-        wait_until(Duration::from_secs(2), || {
+        headless.wait_until(Duration::from_secs(2), || {
             headless.advance_ms(16);
             let image = app.readback_canvas().unwrap();
             let changed = (y-32..=y+32).flat_map(|py| (x-32..=x+32).map(move |px| (px,py)))
@@ -132,7 +131,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         headless.sync_shell();
         resume_tx.send(()).unwrap();
         assert!(shows(a,true), "missing reentered outline after touch, pen={pen}");
-        assert!(wait_until(Duration::from_secs(3), || app.applied_cursor() == ctk_scene::CursorIcon::Hidden));
+        assert!(headless.wait_until(Duration::from_secs(3), || app.applied_cursor() == ctk_scene::CursorIcon::Hidden));
         assert!(shows(b,false), "prior outline survives reentry after touch, pen={pen}");
     }
     headless.pointer_move(b);
@@ -272,7 +271,7 @@ fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
     headless.sync_shell();
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .query_owner()
@@ -282,7 +281,7 @@ fn scripted_slider_drag_updates_brush_and_records_tagged_frames() {
     );
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().window_frames().iter().any(|f| drag_ns.contains(&f.newest_input_ns))
         }),
         "no presentation reported input from the slider drag at {drag_ns:?}"
@@ -328,7 +327,7 @@ fn scripted_scroll_and_fling_journey() {
     headless.sync_shell();
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             let frames = headless.app().window_frames();
             frames.len() > frames_after_scroll + 1
                 && frames.iter().filter(|f| f.newest_input_ns > 0).count() >= 4
@@ -359,7 +358,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
     headless.sync_shell();
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().menu_popup_mapped()
                 && headless
                     .app()
@@ -381,7 +380,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
     headless.press_escape();
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
+        headless.wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
         "menu popup did not dismiss on Escape"
     );
 
@@ -389,7 +388,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
     headless.pointer_move(rect_center(zen_rect));
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().tooltip_popup_mapped()
         }),
         "tooltip popup did not map on hover"
@@ -406,7 +405,7 @@ fn scripted_popup_open_present_and_dismiss_journey() {
     ]);
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             !headless.app().tooltip_popup_mapped()
         }),
         "tooltip popup did not dismiss when moving onto canvas"
@@ -416,13 +415,13 @@ fn scripted_popup_open_present_and_dismiss_journey() {
     headless.pointer_click(menu_center);
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || headless.app().menu_popup_mapped()),
+        headless.wait_until(Duration::from_secs(10), || headless.app().menu_popup_mapped()),
         "menu popup did not reopen"
     );
     headless.dismiss_popup(PopupSlot::Menu);
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
+        headless.wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
         "menu popup did not dismiss on explicit PopupDismiss"
     );
 
@@ -448,15 +447,15 @@ fn pen_hover_shows_a_slider_tooltip_and_retires_it_off_the_control() {
         .and_then(|tree| tree.nodes.into_iter().find(|(_, node)| node.role() == Role::Tooltip))
         .and_then(|(_, node)| node.label().map(str::to_owned));
     hover(slider);
-    assert!(wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped() && tooltip().as_deref() == Some(&*caption)),
+    assert!(headless.wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped() && tooltip().as_deref() == Some(&*caption)),
         "pen hover did not show the slider tooltip: {:?}", tooltip());
     hover(canvas);
-    assert!(wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen hover onto the canvas kept the tooltip");
+    assert!(headless.wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen hover onto the canvas kept the tooltip");
     hover(slider);
-    assert!(wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped()), "pen hover did not show the tooltip again");
+    assert!(headless.wait_until(Duration::from_secs(10), || app.tooltip_popup_mapped()), "pen hover did not show the tooltip again");
     headless.inject(HeadlessEvent::PenLeave);
     headless.sync_shell();
-    assert!(wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen proximity loss kept the tooltip");
+    assert!(headless.wait_until(Duration::from_secs(10), || !app.tooltip_popup_mapped()), "pen proximity loss kept the tooltip");
     headless.close();
 }
 
@@ -476,7 +475,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
         })
         .expect("begin rename");
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().query_rename_text().is_some() && headless.ime_state().enabled
         }),
         "inline rename did not enable IME state"
@@ -489,7 +488,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
     });
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().query_rename_text().as_deref() == Some("にほん")
         }),
         "IME preedit was not reflected in rename editor"
@@ -501,7 +500,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
     });
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().query_rename_text().as_deref() == Some("日本")
         }),
         "IME commit was not reflected in rename editor"
@@ -510,7 +509,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
     headless.press_enter();
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .query_owner()
@@ -526,7 +525,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
             action: LayerAction::BeginRename { id: layer_id },
         })
         .expect("reopen rename");
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.app().query_rename_text().is_some()
     }));
     headless.key_press(KeyEvent {
@@ -541,7 +540,7 @@ fn scripted_inline_rename_ime_and_key_journey() {
     });
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().query_rename_text().is_none()
         }),
         "Escape did not close rename editor"
@@ -577,7 +576,7 @@ fn show_brushes_list(headless: &HeadlessApp) -> [f32; 4] {
         });
     }
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().target_rect(TargetQuery::BrushesList).is_some()
         }),
         "list:brushes never appeared"
@@ -604,7 +603,7 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
     };
     let parked = || app.shared.telemetry.ui_parked.load(std::sync::atomic::Ordering::Acquire);
     lifecycle(Lifecycle::Hidden);
-    assert!(wait_until(Duration::from_secs(10), parked), "the compositor never applied Hidden");
+    assert!(headless.wait_until(Duration::from_secs(10), parked), "the compositor never applied Hidden");
     let hidden = app.ui_presents();
     headless.advance_ms(1);
     let scroll_ns = headless.inject(HeadlessEvent::Scroll { position_logical: list, delta_logical: [0.0, 48.0] });
@@ -613,10 +612,10 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
     for _ in 0..8 {
         headless.advance_frame();
     }
-    assert!(!wait_until(Duration::from_millis(300), || app.ui_presents() > hidden), "a hidden window presented chrome");
+    assert!(!headless.wait_until(Duration::from_millis(300), || app.ui_presents() > hidden), "a hidden window presented chrome");
 
     lifecycle(Lifecycle::Active);
-    assert!(wait_until(Duration::from_secs(10), || app.window_frames().iter().any(|frame| frame.newest_input_ns >= scroll_ns)),
+    assert!(headless.wait_until(Duration::from_secs(10), || app.window_frames().iter().any(|frame| frame.newest_input_ns >= scroll_ns)),
         "returning presents the scroll made while hidden");
     headless.close();
 }
@@ -645,14 +644,14 @@ fn a_dragged_navigator_carries_its_overview_without_canvas_frames() {
         bgra[(y * extent[0] as usize + x) * 4 + 3]
     };
     headless.wait_compiled(Duration::from_secs(120)).expect("compiled and idle");
-    assert!(wait_until(Duration::from_secs(10), || overview_alpha() == 255), "the Navigator composites its overview texture");
+    assert!(headless.wait_until(Duration::from_secs(10), || overview_alpha() == 255), "the Navigator composites its overview texture");
     let grip = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Navigator)).expect("Navigator grip"));
     let at = |step: f32| [grip[0] + 20.0 * step, grip[1] + 6.0 * step];
     headless.pointer_press(ctk_headless::MouseButton::Primary, grip);
     for step in [1.0, 2.0] { headless.pointer_move(at(step)); headless.sync_shell(); app.sync_ui(); }
     let ui = headless.presentation().main_presents();
     for step in [3.0, 4.0, 5.0, 6.0] { headless.pointer_move(at(step)); headless.sync_shell(); app.sync_ui(); }
-    assert!(wait_until(Duration::from_secs(5), || headless.presentation().main_presents() > ui && overview_alpha() == 255),
+    assert!(headless.wait_until(Duration::from_secs(5), || headless.presentation().main_presents() > ui && overview_alpha() == 255),
         "the moved Navigator presents its overview at the new position");
     headless.pointer_release(ctk_headless::MouseButton::Primary, at(6.0));
     headless.close();
@@ -682,11 +681,11 @@ fn released_column_edge_reaches_quiet() {
             && gate.can_commit(epoch) && !gate.requires_commit(epoch) && app.ui_settled()
     };
     let timeout = Duration::from_secs(15);
-    assert!(wait_until(timeout, || { headless.tick_vblank(); settled() }));
+    assert!(headless.wait_until(timeout, || { headless.tick_vblank(); settled() }));
     let start = edge();
     touch(InputPhase::Down, start);
     touch(InputPhase::Move, [start[0] - 120.0, start[1]]);
-    assert!(wait_until(timeout, || {
+    assert!(headless.wait_until(timeout, || {
         headless.tick_vblank();
         edge()[0] < start[0] - 100.0
     }), "column edge never moved");
@@ -700,7 +699,7 @@ fn released_column_edge_reaches_quiet() {
     headless.sync_shell();
     app.sync_ui();
     let after_up = present();
-    assert!(wait_until(timeout, || {
+    assert!(headless.wait_until(timeout, || {
         headless.tick_vblank();
         (edge()[0] - start[0]).abs() < 1.0 && settled()
     }), "released column edge did not return to a quiet canvas");
@@ -733,7 +732,7 @@ fn scripted_window_resize_and_maximize_journey() {
     headless.resize([1140, 768], 1.0, true);
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .presentation()
                 .last_main_frame()
@@ -751,7 +750,7 @@ fn scripted_window_resize_and_maximize_journey() {
     headless.resize([1320, 920], 1.0, true);
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .presentation()
                 .last_main_frame()
@@ -764,7 +763,7 @@ fn scripted_window_resize_and_maximize_journey() {
 
     headless.app().maximize();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             let layout = headless.app().layout();
             layout.maximized && layout.logical_size() == [1600, 1000]
         }),
@@ -773,7 +772,7 @@ fn scripted_window_resize_and_maximize_journey() {
 
     headless.app().unmaximize();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             let layout = headless.app().layout();
             !layout.maximized && layout.logical_size() == [1320, 920]
         }),
@@ -825,7 +824,7 @@ fn manual_synthetic_clock_and_driver_stage_timing_journey() {
             point: Some(pt),
         }])[0];
         assert!(
-            wait_until(Duration::from_secs(10), || {
+            layer_ui_driver::wait::wait_until(Duration::from_secs(10), &|| { session.input().controller().step_idle(); }, || {
                 let presented = session.input().controller().presentation().pending_main_feedback();
                 let carries_input = session.app().unwrap().shared.telemetry.pending_feedback.lock().unwrap()
                     .iter().any(|(seq, meta)| meta.newest_input_ns >= inject_ns && presented.contains(seq));
@@ -848,7 +847,7 @@ fn manual_synthetic_clock_and_driver_stage_timing_journey() {
         slot: Some(0),
         point: Some([center[0] as f64, center[1] as f64]),
     }]);
-    if wait_until(Duration::from_millis(500), || {
+    if layer_ui_driver::wait::wait_until(Duration::from_millis(500), &|| { session.input().controller().step_idle(); }, || {
         !session
             .input()
             .controller()
@@ -916,7 +915,7 @@ fn accesskit_updates_and_action_roundtrip_journey() {
     }));
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().query_owner().is_ok_and(|q| q.zen_mode)
                 && headless.accessibility().update_count() > updates_before
         }),
@@ -933,7 +932,7 @@ fn accesskit_updates_and_action_roundtrip_journey() {
     headless.inject(HeadlessEvent::WindowFocus(false));
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             !headless.accessibility().focused()
         }),
         "WindowFocus(false) did not propagate to AccessibilityPlatform"
@@ -968,7 +967,7 @@ fn brush_outline_centers_on_the_physical_pointer_at_fractional_and_integer_scale
         headless.pointer_move(logical);
         headless.sync_shell();
         let mut center = None;
-        wait_until(Duration::from_secs(3), || {
+        headless.wait_until(Duration::from_secs(3), || {
             let image = app.readback_canvas().unwrap();
             let mut bounds = [u32::MAX, u32::MAX, 0, 0];
             for y in (area[1] * scale) as u32..((area[1] + area[3]) * scale) as u32 {
@@ -1034,7 +1033,7 @@ fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
                 headless.pointer_move(point);
             }
             headless.sync_shell();
-            assert!(wait_until(Duration::from_secs(3), || {
+            assert!(headless.wait_until(Duration::from_secs(3), || {
                 headless.advance_ms(16);
                 let image = app.readback_canvas().unwrap();
                 marker_visible(&image, x, y) && (index == 0 || !marker_visible(&image, x - 54, y))
@@ -1053,7 +1052,7 @@ fn captured_mouse_and_pen_move_the_painted_cursor_before_release() {
             headless.inject(HeadlessEvent::PointerLeave);
         }
         headless.sync_shell();
-        assert!(wait_until(Duration::from_secs(3), || {
+        assert!(headless.wait_until(Duration::from_secs(3), || {
             headless.advance_ms(16);
             !marker_visible(&app.readback_canvas().unwrap(), last_x, y)
         }), "stale cursor after {}", if pen { "pen cancellation" } else { "mouse leave" });
@@ -1117,7 +1116,7 @@ fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
     }
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.canvas().presents() > canvas_before
         }),
         "canvas did not present active pen stroke"
@@ -1155,7 +1154,7 @@ fn scripted_pen_stroke_commits_on_canvas_across_panel_without_ui_presents() {
     headless.sync_shell();
 
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        headless.wait_until(Duration::from_secs(15), || {
             headless
                 .app()
                 .query_owner()
@@ -1224,7 +1223,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         })
         .expect("modify drawing before window close");
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .shared
@@ -1250,7 +1249,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
     headless.sync_shell();
 
     assert!(
-        wait_until(Duration::from_secs(15), || !headless.app().is_open()),
+        headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()),
         "window close must keep drawings without prompt and close after workspace write"
     );
     let closed_snap = headless
@@ -1297,7 +1296,7 @@ fn window_close_keeps_drawings_without_prompt_and_persists_workspace() {
         data: None,
     }));
     assert!(
-        wait_until(Duration::from_secs(15), || !reopened.app().is_open()),
+        reopened.wait_until(Duration::from_secs(15), || !reopened.app().is_open()),
         "AccessKit window close did not finish shared session close"
     );
     reopened.close();
@@ -1324,7 +1323,7 @@ fn save_command_publishes_the_edit_before_clearing_modified() {
     let changed = headless.wait_idle(Duration::from_secs(10)).unwrap();
     assert_eq!(changed.layer_labels.len(), original_layers + 1);
     app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|snapshot| {
             !snapshot.document.document_file.modified && !snapshot.document.document_file.busy
@@ -1352,7 +1351,7 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     let chooser = headless.services();
     let initial_layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
     let app = headless.app();
-    let settled = |asked: usize, location: Option<&str>| wait_until(Duration::from_secs(10), || {
+    let settled = |asked: usize, location: Option<&str>| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         chooser.chooser_requests().len() == asked && app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
             !s.document.document_file.busy && s.host.requests.is_empty() && s.host.host_error.is_none()
@@ -1411,7 +1410,7 @@ fn lookup_import_starts_in_downloads_and_applies_the_chosen_cube() {
     let properties = snapshot().document.layer_properties.clone();
     chooser.answer(FileChoice::Selected(vec![FileHandle::local(&cube)]));
     app.dispatch(UiAction::Effect { action: EffectAction::ImportLookup { layer: properties.layer.unwrap(), epoch: properties.epoch } }).unwrap();
-    assert!(wait_until(Duration::from_secs(20), || {
+    assert!(headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         let s = snapshot();
         s.host.requests.is_empty() && s.host.host_error.is_none() && s.document.layer_properties.resource_name.as_deref() == Some("Harbor")
@@ -1434,7 +1433,7 @@ fn export_request_previews_in_the_shared_dialog_then_writes_the_chosen_file() {
     let chooser = headless.services();
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -1459,7 +1458,7 @@ fn document_properties_request_inspects_off_the_owner_thread_and_done_completes_
     let headless = HeadlessApp::launch_default().unwrap();
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -1477,7 +1476,7 @@ fn soft_proof_setup_reveals_the_proof_panel_and_completes_its_request() {
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     app.dispatch(UiAction::Invoke { command: CommandId::SoftProofSetup }).unwrap();
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.host.requests.is_empty()
             && s.layout.workspace.layout.panel_group(layer_ui::Panel::Proof).is_some())
@@ -1491,7 +1490,7 @@ fn new_drawing_request_opens_the_shared_dialog_and_adopts_the_created_drawing() 
     let headless = HeadlessApp::launch_default().unwrap();
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -1521,7 +1520,7 @@ fn copy_publishes_to_the_platform_clipboard_and_paste_reads_own_and_external_ima
     let (app, clipboard) = (headless.app(), headless.services());
     let run = |command| {
         app.dispatch(UiAction::Invoke { command }).unwrap();
-        assert!(wait_until(Duration::from_secs(20), || {
+        assert!(headless.wait_until(Duration::from_secs(20), || {
             headless.advance_frame();
             app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
                 s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
@@ -1537,7 +1536,7 @@ fn copy_publishes_to_the_platform_clipboard_and_paste_reads_own_and_external_ima
     assert_eq!(run(CommandId::PasteInPlace), layers + 1, "Paste reads this app's own copy");
 
     clipboard.write_clipboard(ClipboardSource::Clipboard, DataPayload { png: Some(png), ..DataPayload::default() }, Box::new(|_| {}));
-    assert!(wait_until(Duration::from_secs(5), || clipboard.clipboard().is_some_and(|payload| payload.app.is_none())));
+    assert!(headless.wait_until(Duration::from_secs(5), || clipboard.clipboard().is_some_and(|payload| payload.app.is_none())));
     assert_eq!(run(CommandId::PasteInPlace), layers + 2, "Paste imports another application's PNG");
     headless.close();
 }
@@ -1561,7 +1560,7 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
             payload: Some(DataPayload { files: vec![FileHandle::local(file)], ..DataPayload::default() }),
             feedback: Default::default(), time_ns: headless.clock().now_ns(),
         }));
-        assert!(wait_until(Duration::from_secs(20), || {
+        assert!(headless.wait_until(Duration::from_secs(20), || {
             headless.advance_frame();
             app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
                 landed(s) && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
@@ -1626,7 +1625,7 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
         headless.sync_shell();
         headless.advance_frame();
         if matches!(phase, DropPhase::Enter | DropPhase::Move) {
-            assert!(wait_until(Duration::from_secs(10), || feedback.accepts().is_some()), "the app answers the drag over {at:?}");
+            assert!(headless.wait_until(Duration::from_secs(10), || feedback.accepts().is_some()), "the app answers the drag over {at:?}");
         }
         headless.wait_idle(Duration::from_secs(10)).unwrap();
         feedback.accepts()
@@ -1651,7 +1650,7 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
     assert!(!painted(&place), "a layer row shows its own position hint, not the canvas label");
     assert_eq!(drag(DropPhase::Move, upper, &[&drawing]), Some(false), "a drawing cannot drop onto a layer row");
     drag(DropPhase::Drop, upper, &[&photo]);
-    assert!(wait_until(Duration::from_secs(20), || {
+    assert!(headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         let s = snapshot();
         s.document.layers.len() == before.len() + 1 && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
@@ -1659,7 +1658,7 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
     let after = snapshot().document.layers.clone();
     assert_eq!(after[row + 1].id, before[row].id, "the upper part of a row places the photo directly above it");
 
-    let settled = |tabs: usize| wait_until(Duration::from_secs(20), || {
+    let settled = |tabs: usize| headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         let s = snapshot();
         s.document.tabs.len() == tabs && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
@@ -1693,7 +1692,7 @@ fn launched_files_open_as_tabs_in_order_after_the_current_request() {
     let app = headless.app();
     app.open_files(vec![first, photo]);
     app.open_files(vec![second]);
-    assert!(wait_until(Duration::from_secs(30), || {
+    assert!(headless.wait_until(Duration::from_secs(30), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| {
             s.document.tabs.len() == 3 && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
@@ -1714,8 +1713,8 @@ fn workspace_manager_opens_creates_a_named_workspace_and_closes() {
         .expect("launch headless app");
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    assert!(wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
-    let settled = |done: &dyn Fn(Option<&layer_ui::WorkspaceView>) -> bool| wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
+    let settled = |done: &dyn Fn(Option<&layer_ui::WorkspaceView>) -> bool| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s.workspace_manager.as_deref()))
     });
@@ -1743,16 +1742,16 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
         .expect("launch headless app");
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    assert!(wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
+    assert!(headless.wait_until(Duration::from_secs(15), || app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)));
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
     app.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage }).unwrap();
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().workspace_manager.as_deref().is_some_and(|v| v.page == Some(ManagerPage::Workspaces) && !v.busy)
     }));
     let layers = snapshot().document.layers.len();
     app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().host.notice.is_some()
     }), "the refusal is shown as a notice");
@@ -1762,7 +1761,7 @@ fn an_action_refused_during_a_workspace_change_is_a_passing_notice_not_a_canvas_
     assert_eq!(refused.document.layers.len(), layers);
     app.dispatch(workspace_input_action(WorkspaceInput::Dismiss)).unwrap();
     app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::Invoke { command: CommandId::AddLayer }, seq: 0, accepted_ns: 0 });
-    assert!(wait_until(Duration::from_secs(10), || {
+    assert!(headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         snapshot().document.layers.len() == layers + 1
     }), "editing continues once the manager closes");
@@ -1778,14 +1777,14 @@ fn restart_canvas_clears_a_host_failure_and_painting_continues() {
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     app.owner.send(OwnerMsg::DispatchAsync { action: UiAction::CompleteRequest { id: u32::MAX, error: None }, seq: 0, accepted_ns: 0 });
-    assert!(wait_until(Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.host_error.is_some())), "a failed host report is a host failure");
+    assert!(headless.wait_until(Duration::from_secs(10), || app.query_owner().is_ok_and(|q| q.host_error.is_some())), "a failed host report is a host failure");
     app.owner.send(OwnerMsg::RestartCanvas);
     let before = headless.wait_idle(Duration::from_secs(10)).expect("Restart canvas clears the failure");
     let area = before.work_area_logical;
     let center = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
     headless.pen_stroke(&(0..=12).map(|i| ([center[0] + i as f32 * 10.0, center[1]], 0.7)).collect::<Vec<_>>(), 8);
     headless.sync_shell();
-    assert!(wait_until(Duration::from_secs(10), || app.query_owner()
+    assert!(headless.wait_until(Duration::from_secs(10), || app.query_owner()
         .is_ok_and(|q| q.document_revision > before.document_revision && q.frames_idle && q.host_error.is_none())),
         "a stroke after Restart canvas commits");
     headless.close();
@@ -1802,7 +1801,7 @@ fn keymap_exports_to_the_chosen_file_and_imports_it_into_the_shared_preview() {
     let chooser = headless.services();
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
-    let settled = |asked: usize, done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(10), || {
+    let settled = |asked: usize, done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
         chooser.chooser_requests().len() == asked && app.shared.model.snapshot.load().as_ref().as_ref()
             .is_some_and(|s| s.host.requests.is_empty() && s.host.host_error.is_none() && done(s))
@@ -1834,7 +1833,7 @@ fn place_image_asks_for_several_images_and_places_each_chosen_one() {
     let app = headless.app();
     chooser.answer(FileChoice::Selected(photos.iter().map(FileHandle::local).collect()));
     app.dispatch(UiAction::Invoke { command: CommandId::ImportImage }).unwrap();
-    assert!(wait_until(Duration::from_secs(20), || {
+    assert!(headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.document.layers.len() == layers + 2
             && s.host.requests.is_empty() && s.progress.is_none() && s.host.host_error.is_none())
@@ -1873,7 +1872,7 @@ fn converting_the_drawing_compares_applies_undoes_and_opens_a_flattened_copy() {
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(30), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(30), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -1928,7 +1927,7 @@ fn repairing_and_rasterizing_a_photo_source_compare_before_they_apply() {
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -1970,7 +1969,7 @@ fn a_profile_added_from_the_photo_prompt_is_saved_for_export_and_managed() {
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -2033,7 +2032,7 @@ fn opening_an_untagged_photo_asks_for_its_profile_when_settings_ask() {
     let mut settings = snapshot().settings.settings.clone();
     settings.photo_open.missing_profile = layer_ui::MissingProfilePolicy::Ask;
     app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
-    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| wait_until(Duration::from_secs(20), || {
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(20), || {
         headless.advance_frame();
         app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
     });
@@ -2089,7 +2088,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         })
         .expect("request per-drawing close");
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .shared
@@ -2112,7 +2111,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         data: None,
     }));
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .shared
@@ -2128,7 +2127,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         }),
         "Save on untitled drawing must keep modified drawing safely open"
     );
-    assert!(wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_SAVE_NODE_ID)), "the closed prompt leaves the accessibility tree");
+    assert!(headless.wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_SAVE_NODE_ID)), "the closed prompt leaves the accessibility tree");
     assert_eq!(
         headless.app().query_owner().unwrap().layer_labels.len(),
         initial_layers + 1
@@ -2141,7 +2140,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             command: CommandId::CloseDocument,
         })
         .expect("reopen close confirm");
-    assert!(wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_CANCEL_NODE_ID)));
+    assert!(headless.wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_CANCEL_NODE_ID)));
     assert!(headless.accessibility().send_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
@@ -2149,12 +2148,12 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         data: None,
     }));
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_none()
         }),
         "Cancel did not dismiss close confirmation"
     );
-    assert!(wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_CANCEL_NODE_ID)), "the cancelled prompt leaves the accessibility tree");
+    assert!(headless.wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_CANCEL_NODE_ID)), "the cancelled prompt leaves the accessibility tree");
     assert_eq!(
         headless.app().query_owner().unwrap().layer_labels.len(),
         initial_layers + 1
@@ -2167,7 +2166,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             command: CommandId::CloseDocument,
         })
         .expect("reopen close confirm for discard");
-    assert!(wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_DISCARD_NODE_ID)));
+    assert!(headless.wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_DISCARD_NODE_ID)));
     assert!(headless.accessibility().send_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
@@ -2175,7 +2174,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         data: None,
     }));
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        headless.wait_until(Duration::from_secs(15), || {
             headless
                 .app()
                 .query_owner()
@@ -2211,7 +2210,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         })
         .expect("open prompt before window close");
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless
                 .app()
                 .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
@@ -2241,7 +2240,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
     headless.pointer_click(rect_center(cancel_rect));
     headless.sync_shell();
     assert!(
-        wait_until(Duration::from_secs(15), || !headless.app().is_open()),
+        headless.wait_until(Duration::from_secs(15), || !headless.app().is_open()),
         "queued window close did not execute once the prompt resolved"
     );
 
@@ -2263,7 +2262,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
         .expect("ready");
 
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        headless.wait_until(Duration::from_secs(15), || {
             headless
                 .app()
                 .query_owner()
@@ -2349,7 +2348,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
     );
 
     assert!(
-        wait_until(Duration::from_secs(10), || {
+        headless.wait_until(Duration::from_secs(10), || {
             headless.app().target_rect(TargetQuery::DrawerGrip(Panel::Layers)).is_some()
         }),
         "drawer:layers grip did not appear"
@@ -2363,7 +2362,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
         })
     };
     assert!(
-        wait_until(Duration::from_secs(10), drawer_a11y),
+        headless.wait_until(Duration::from_secs(10), drawer_a11y),
         "the opened Layers drawer and its layer list must reach the accessibility tree"
     );
     let grip = headless
@@ -2411,7 +2410,7 @@ fn column_drawer_pull_and_workspace_switch_journey() {
         .switch_workspace(other_workspace.clone())
         .expect("switch workspace after drawer pull");
     assert!(
-        wait_until(Duration::from_secs(15), || {
+        headless.wait_until(Duration::from_secs(15), || {
             headless.app().query_owner().is_ok_and(|q| {
                 q.workspace_id.as_deref() == Some(other_workspace.as_str())
                     && q.workspace_ready
@@ -2458,8 +2457,8 @@ fn auto_select_drives_background_region_cache_frames_while_idle() {
         after = Some(query);
         finished
     };
-    wait_until(Duration::from_secs(10), || sample(|query| query.region_cache_prepared));
-    wait_until(Duration::from_secs(60), || sample(|query| query.region_cache_prepared
+    headless.wait_until(Duration::from_secs(10), || sample(|query| query.region_cache_prepared));
+    headless.wait_until(Duration::from_secs(60), || sample(|query| query.region_cache_prepared
         || query.frames_idle && !query.compiling_shaders && !query.pending_document_edits));
     let after = after.unwrap();
     headless.close();
@@ -2653,7 +2652,7 @@ fn a_finger_stroke_waiting_for_its_frame_is_a_pending_edit() {
     let queued = app.query_owner().unwrap();
     assert!(!queued.frames_idle || queued.pending_document_edits || queued.document_revision != before.document_revision,
         "the owner reads idle while the stroke waits for its frame");
-    assert!(wait_until(timeout, || {
+    assert!(headless.wait_until(timeout, || {
         headless.tick_vblank();
         app.query_owner().is_ok_and(|q| q.frames_idle && !q.pending_document_edits && q.document_revision != before.document_revision)
     }), "the stroke paints");
@@ -2682,7 +2681,7 @@ fn holding_a_finger_on_the_canvas_picks_its_color_and_a_moving_finger_does_not()
     touch(&headless, 0, InputPhase::Down, spot);
     hold();
     touch(&headless, 0, InputPhase::Up, spot);
-    assert!(wait_until(timeout, || { headless.advance_frame(); color()[..3].iter().all(|c| *c > 0.7) }),
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); color()[..3].iter().all(|c| *c > 0.7) }),
         "holding a finger on the paper picks it: {:?} -> {:?}", start, color());
     headless.close();
 }
@@ -2703,7 +2702,7 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     }
     let id = {
         let mut found = None;
-        assert!(wait_until(timeout, || {
+        assert!(headless.wait_until(timeout, || {
             headless.advance_frame();
             found = headless.accessibility().latest_tree().and_then(|tree| tree.nodes.iter()
                 .find_map(|(_, node)| node.author_id()?.strip_prefix("bubble-")?.parse::<u32>().ok()));
@@ -2714,14 +2713,14 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     let center = |app: &layer_ui_owner::GpuApp| rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
     let c = center(app);
     touch(&headless, 0, InputPhase::Down, c);
-    assert!(wait_until(timeout, || { headless.advance_ms(16); app.menu_popup_mapped() }), "holding a bubble opens its menu");
+    assert!(headless.wait_until(timeout, || { headless.advance_ms(16); app.menu_popup_mapped() }), "holding a bubble opens its menu");
     let to = [c[0] + 80., c[1] + 50.];
     touch(&headless, 0, InputPhase::Move, [c[0] + 30., c[1] + 20.]);
     touch(&headless, 0, InputPhase::Move, to);
-    assert!(wait_until(timeout, || { headless.advance_frame(); !app.menu_popup_mapped() }), "dragging after the hold closes the menu");
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); !app.menu_popup_mapped() }), "dragging after the hold closes the menu");
     touch(&headless, 0, InputPhase::Up, to);
     let mut landed = c;
-    assert!(wait_until(timeout, || { headless.advance_frame(); landed = center(app); (landed[0] - c[0]).hypot(landed[1] - c[1]) > 40. }),
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); landed = center(app); (landed[0] - c[0]).hypot(landed[1] - c[1]) > 40. }),
         "and moves the bubble: {c:?} -> {landed:?}");
     headless.wait_idle(timeout).unwrap();
     let c = center(app);
@@ -2734,7 +2733,7 @@ fn bubbles_answer_a_held_finger_with_their_menu_and_follow_two_fingers() {
     }
     for (slot, offset) in fingers.iter().enumerate() { touch(&headless, slot as i32, InputPhase::Up, [c[0] + offset[0] - 64., c[1] + offset[1] + 40.]); }
     let mut moved = c;
-    assert!(wait_until(timeout, || { headless.advance_frame(); moved = center(app); c[0] - moved[0] > 40. }),
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); moved = center(app); c[0] - moved[0] > 40. }),
         "two fingers on a face move the bubble: {c:?} -> {moved:?}");
     assert!(!app.menu_popup_mapped());
     headless.close();
@@ -2754,7 +2753,7 @@ fn recorded_strokes(tag: &str, draw: impl FnOnce(&HeadlessApp, &dyn Fn(f64, f64)
     draw(&headless, &|fx, fy| [(area[0] + area[2] * fx) as f32, (area[1] + area[3] * fy) as f32]);
     headless.wait_idle(timeout).unwrap();
     headless.app().owner.send(layer_ui_owner::OwnerMsg::StrokeRecording);
-    assert!(wait_until(timeout, || file.exists()), "the stroke recording is saved");
+    assert!(headless.wait_until(timeout, || file.exists()), "the stroke recording is saved");
     let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
     headless.close();
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
@@ -2810,7 +2809,7 @@ fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
             headless.inject(pencil(BatchKind::Real, phase, at(0.3 + 0.05 * step as f64, 0.4), 0.85, time_ns, None));
         }
         headless.sync_shell();
-        assert!(wait_until(timeout, || headless.app().query_owner().is_ok_and(|q| q.document_revision > before && q.frames_idle)));
+        assert!(headless.wait_until(timeout, || headless.app().query_owner().is_ok_and(|q| q.document_revision > before && q.frames_idle)));
         let painted = headless.wait_idle(timeout).unwrap().document_revision;
         headless.inject(pencil(BatchKind::Correction, PenPhase::Down, at(0.3, 0.4), 0.05, start, estimate(false)));
         headless.sync_shell();
@@ -2834,7 +2833,7 @@ fn quiesce(headless: &HeadlessApp) -> layer_ui_owner::owner_state::OwnerQuery {
         app.query_owner().expect("owner query");
         app.sync_ui();
         let mut drawn = None;
-        assert!(wait_until(Duration::from_secs(30), || {
+        assert!(headless.wait_until(Duration::from_secs(30), || {
             let query = app.query_owner().expect("owner query");
             let finished = query.frames_drawn && gate.offered_chrome().is_none();
             drawn = Some(query);
@@ -2898,7 +2897,7 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     for _ in 0..3 {
         vblank = refresh(&headless, vblank).0;
     }
-    assert!(wait_until(Duration::from_secs(30), || {
+    assert!(headless.wait_until(Duration::from_secs(30), || {
         headless.controller().advance_to_next_deadline();
         stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize
     }), "canvas feedback never arrived");
@@ -2987,7 +2986,7 @@ fn a_dragged_panel_shows_the_panel_beneath_it_as_it_does_at_rest() {
     }
     for floating in &mut fixture.layout.floating { (floating.width, floating.height) = (300.0, Some(360.0)); }
     app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(fixture) }).unwrap();
-    assert!(wait_until(Duration::from_secs(10), || app.target_rect(TargetQuery::GroupGrip(Panel::Sizes)).is_some()));
+    assert!(headless.wait_until(Duration::from_secs(10), || app.target_rect(TargetQuery::GroupGrip(Panel::Sizes)).is_some()));
     let settle = || { headless.sync_shell(); headless.wait_settled(Duration::from_secs(10)).unwrap(); };
     settle();
     let wheel = app.target_rect(TargetQuery::ColorWheel).expect("color wheel");
@@ -3041,7 +3040,7 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
         touch(&headless, 0, ctk_headless::InputPhase::Move, [from[0] + toward * 12.0 * step as f32, from[1]]);
         app.sync_ui();
     }
-    assert!(wait_until(Duration::from_secs(5), || { headless.sync_shell(); app.sync_ui(); glass_alpha() == 255 }),
+    assert!(headless.wait_until(Duration::from_secs(5), || { headless.sync_shell(); app.sync_ui(); glass_alpha() == 255 }),
         "the opening column's glass must cover the canvas with its blurred backdrop while the contact is held: alpha {}", glass_alpha());
     touch(&headless, 0, ctk_headless::InputPhase::Up, [from[0] + toward * 144.0, from[1]]);
     headless.close();
@@ -3082,14 +3081,14 @@ fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_un
         app.dispatch(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position: spot, viewport: size } }).unwrap();
     }
     let bubble = |headless: &HeadlessApp| snapshot(headless).layout.workspace.layout.bubbles.bubbles.first().map(|b| b.id);
-    assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_some() }), "the bubble reaches the canvas");
+    assert!(headless.wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_some() }), "the bubble reaches the canvas");
     let id = bubble(&headless).unwrap();
     let presented = |headless: &HeadlessApp| { headless.advance_frame(); app.target_rect(TargetQuery::Bubble(id)) };
     for mouse in [false, true] {
         for edge in 0..4 {
             let case = format!("{} toward edge {edge}", if mouse { "mouse" } else { "finger" });
             let mut face = None;
-            assert!(wait_until(timeout, || { face = presented(&headless); face.is_some() }), "{case}: the bubble is presented");
+            assert!(headless.wait_until(timeout, || { face = presented(&headless); face.is_some() }), "{case}: the bubble is presented");
             let from = rect_center(face.unwrap());
             let at = |distance: f32| match edge {
                 0 => [distance, from[1]], 1 => [size[0] - distance, from[1]],
@@ -3102,14 +3101,14 @@ fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_un
             headless.wait_idle(timeout).unwrap();
             assert_eq!(bubble(&headless), Some(id), "{case}: outside the edge tolerance keeps the bubble");
             contact(&headless, mouse, InputPhase::Move, at(4.));
-            assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_none() && presented(&headless).is_none() }),
+            assert!(headless.wait_until(timeout, || { headless.advance_frame(); bubble(&headless).is_none() && presented(&headless).is_none() }),
                 "{case}: the outward move puts the bubble back before release");
             contact(&headless, mouse, InputPhase::Move, spot);
             contact(&headless, mouse, InputPhase::Up, spot);
             headless.wait_idle(timeout).unwrap();
             assert!(bubble(&headless).is_none() && presented(&headless).is_none(), "{case}: a late release cannot bring it back");
             app.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
-            assert!(wait_until(timeout, || { headless.advance_frame(); bubble(&headless) == Some(id) }), "{case}: one workspace undo returns it");
+            assert!(headless.wait_until(timeout, || { headless.advance_frame(); bubble(&headless) == Some(id) }), "{case}: one workspace undo returns it");
         }
     }
     headless.close();
@@ -3143,7 +3142,7 @@ fn phone_shell_presents_the_phone_bars_and_a_finger_paints_the_canvas() {
     headless.advance_ms(400);
     headless.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Up, position_logical: [start[0] + 72., start[1] + 48.] });
     headless.sync_shell();
-    assert!(wait_until(Duration::from_secs(15), || headless.app().query_owner()
+    assert!(headless.wait_until(Duration::from_secs(15), || headless.app().query_owner()
         .is_ok_and(|q| q.document_revision > before.document_revision && q.frames_idle)),
         "a finger paints on a phone, whose shell declares the phone form factor");
     headless.close();
@@ -3185,7 +3184,7 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
         tap(mouse, brush);
         if drawer(&headless).is_none() { tap(mouse, brush); }
         assert!(drawer(&headless).is_some(), "{case}: the brush tool, selected again, opens its drawer");
-        assert!(wait_until(timeout, || { headless.advance_frame(); app.target_rect(TargetQuery::Drawer).is_some() }), "{case}: the drawer is presented");
+        assert!(headless.wait_until(timeout, || { headless.advance_frame(); app.target_rect(TargetQuery::Drawer).is_some() }), "{case}: the drawer is presented");
         let bubbles = snapshot(&headless).layout.workspace.layout.bubbles.bubbles.len();
         contact(&headless, mouse, InputPhase::Down, brush);
         for point in [[brush[0], brush[1] + 8.], [brush[0], brush[1] + 80.], spot] { contact(&headless, mouse, InputPhase::Move, point); }
@@ -3238,11 +3237,11 @@ fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     });
 
     let headless = launch();
-    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_DISCARD_NODE_ID)), "the first crashed drawing is offered");
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_DISCARD_NODE_ID)), "the first crashed drawing is offered");
     assert!(click(&headless, SESSION_RECOVERY_DISCARD_NODE_ID));
-    assert!(wait_until(Duration::from_secs(30), || listed().as_deref() == Some(&["second".to_owned()][..])), "Discard drops the drawing from the saved list");
-    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "the second crashed drawing is offered next");
-    assert!(wait_until(Duration::from_secs(30), || {
+    assert!(headless.wait_until(Duration::from_secs(30), || listed().as_deref() == Some(&["second".to_owned()][..])), "Discard drops the drawing from the saved list");
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "the second crashed drawing is offered next");
+    assert!(headless.wait_until(Duration::from_secs(30), || {
         if published(&headless, SESSION_RECOVERY_LATER_NODE_ID) { click(&headless, SESSION_RECOVERY_LATER_NODE_ID); }
         !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)
     }), "Later closes the prompt it was shown on");
@@ -3250,9 +3249,9 @@ fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
     headless.close();
 
     let headless = launch();
-    assert!(wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "a drawing left for later is offered again");
+    assert!(headless.wait_until(Duration::from_secs(30), || published(&headless, SESSION_RECOVERY_LATER_NODE_ID)), "a drawing left for later is offered again");
     assert!(click(&headless, SESSION_RECOVERY_LATER_NODE_ID));
-    assert!(wait_until(Duration::from_secs(30), || !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)));
+    assert!(headless.wait_until(Duration::from_secs(30), || !published(&headless, SESSION_RECOVERY_DIALOG_NODE_ID)));
     headless.close();
     let _ = std::fs::remove_dir_all(directory);
 }

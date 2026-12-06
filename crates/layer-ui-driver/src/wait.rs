@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-pub fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+pub fn wait_until(timeout: Duration, step: &dyn Fn(), mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         if done() {
@@ -9,6 +9,7 @@ pub fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
+        step();
         std::thread::sleep(Duration::from_millis(2));
     }
 }

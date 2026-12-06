@@ -622,6 +622,10 @@ impl HeadlessApp {
         &self.controller
     }
 
+    pub fn wait_until(&self, timeout: Duration, done: impl FnMut() -> bool) -> bool {
+        crate::wait::wait_until(timeout, &|| { self.controller.step_idle(); }, done)
+    }
+
     pub fn services(&self) -> &HeadlessServices {
         &self.services
     }

@@ -5,13 +5,13 @@ use std::time::Duration;
 
 pub fn assert_maximize_reaches_quiet(app: &GpuApp, step: &dyn Fn(), advance: &dyn Fn(Duration)) {
     let deadline = Duration::from_secs(15);
-    app.wait_configured(deadline).expect("initial configure");
-    assert!(wait_until(deadline, || app.target_rect(layer_ui_app::TargetQuery::LaunchCover).is_none()),
+    assert!(wait_until(deadline, step, || app.layout().configured && app.ui_presents() > 0), "initial configure");
+    assert!(wait_until(deadline, step, || app.target_rect(layer_ui_app::TargetQuery::LaunchCover).is_none()),
         "the launch cover never revealed the workspace");
     let before = app.ui_presents();
     let scene = app.shared.ui.presented_scene_seq();
     app.maximize();
-    assert!(wait_until(deadline, || app.layout().maximized && app.shared.ui.presented_scene_seq() > scene),
+    assert!(wait_until(deadline, step, || app.layout().maximized && app.shared.ui.presented_scene_seq() > scene),
         "maximized workspace frame was never presented");
     let settled = || wait_owner_idle_stepping(app, deadline, |query| !query.workspace_images_pending && app.ui_settled(),
         "maximized workspace never settled its images and scene", step).unwrap();
