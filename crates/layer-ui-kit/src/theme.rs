@@ -460,8 +460,6 @@ pub struct FormMetrics {
     pub caption_gap: f32,
     pub affix_pad: f32,
     pub toggle_width: f32,
-    pub well_pad: f32,
-    pub field_fill: f32,
     pub tile_thumb: f32,
     pub tile_pad: [f32; 2],
     pub preview_radius: f32,
@@ -532,8 +530,6 @@ impl FormMetrics {
         caption_gap: 10.0,
         affix_pad: 10.0,
         toggle_width: 26.0,
-        well_pad: 3.0,
-        field_fill: FIELD_METRICS.fill_opacity,
         tile_thumb: 36.0,
         tile_pad: [4.0, 12.0],
         preview_radius: 22.0,
@@ -698,9 +694,9 @@ impl CapyMetrics {
             drawer_title_gap: 22.0,
             drawer_min_body_height: 260.0,
             layer_row_height: m.layer_unit_height + 2. * m.compound_spacing,
-            prop_toggle_width: 40.0,
-            prop_toggle_height: 20.0,
-            prop_toggle_knob_diameter: 16.0,
+            prop_toggle_width: m.switch_size()[0],
+            prop_toggle_height: m.switch_size()[1],
+            prop_toggle_knob_diameter: m.switch_knob,
             histogram_bars: 32,
             histogram_checkbox_size: 16.0,
             bubble_history_btn_size: 48.0,
@@ -1411,13 +1407,13 @@ impl MenuButtonCatalog for CapyTheme {
         }
         match class {
             CapyMenuButton::Standard | CapyMenuButton::AlertChoice | CapyMenuButton::ChoiceMenu | CapyMenuButton::ChoiceField | CapyMenuButton::VerticalChoice => {
-                if class == CapyMenuButton::AlertChoice {
-                    let [rest, hover, active] = c.alert_controls;
-                    s.fill = if dis { rest.with_alpha(rest.0[3] * 0.5) } else if state.contains(Interaction::PRESSED) { active }
-                        else if state.contains(Interaction::HOVER) { hover } else { rest };
-                } else if class != CapyMenuButton::Standard {
-                    let base = if class == CapyMenuButton::VerticalChoice { Color::TRANSPARENT } else { c.text_input_fill };
-                    s.fill = if dis { base.with_alpha(base.0[3] * 0.5) } else { self.state_tint(base, state, 0.08, 0.16) };
+                if class != CapyMenuButton::Standard {
+                    let base = match class {
+                        CapyMenuButton::VerticalChoice => Color::TRANSPARENT,
+                        CapyMenuButton::AlertChoice => self.dialog_field_fill(),
+                        _ => c.text_input_fill,
+                    };
+                    s.fill = if dis { base.with_alpha(base.0[3] * m.field.disabled_opacity) } else { self.state_tint(base, state, 0.08, 0.16) };
                 }
                 s.text = m.typography.header;
                 s.dropdown_icon = "layer-chevron-down-symbolic";

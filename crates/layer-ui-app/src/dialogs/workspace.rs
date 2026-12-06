@@ -261,9 +261,10 @@ fn toolbar_list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a
         blocks.push(super::cells(vec![super::cell(D::NewToolbar, &copy.new_toolbar, FormControl::Action(&copy.new_toolbar), Caption::Hidden, 1.0)]));
     }
     blocks.push(if view.rows.is_empty() { FormBlock::Note(&copy.no_items) } else {
-        FormBlock::List { id: D::WorkspaceRows, entries: view.rows.iter().map(|item| FormEntry {
-            detail: &item.subtitle, selected: view.selected.as_ref() == Some(&item.id), ..entry(&item.title)
-        }).collect() }
+        FormBlock::Ordered { id: D::WorkspaceRows, rows: view.rows.iter().map(|item| FormOrdered {
+            entry: FormEntry { detail: &item.subtitle, selected: view.selected.as_ref() == Some(&item.id), ..entry(&item.title) },
+            toggle: None, grip: false, editor: None,
+        }).collect(), drag: None }
     });
     Form { blocks }
 }

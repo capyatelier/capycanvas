@@ -71,8 +71,14 @@ pub struct PanelControlMetrics {
     pub drop_hint_alpha: f32,
     pub drop_hint_body_alpha: f32,
     pub drop_hint_border: f32,
+    pub switch_knob: f32,
+    pub switch_knob_margin: f32,
 }
 impl PanelControlMetrics {
+    pub const fn switch_size(self) -> [f32; 2] {
+        [2. * (self.switch_knob + 2. * self.switch_knob_margin), self.control_height]
+    }
+
     pub fn tab_widths(self, label_width: f32) -> [f32; 2] {
         [2. * self.inset + self.icon_size + self.group_spacing + label_width.ceil(), self.tab_bar_height]
     }
@@ -111,6 +117,8 @@ pub const PANEL_CONTROL_METRICS: PanelControlMetrics = PanelControlMetrics {
     drop_hint_alpha: 0.95,
     drop_hint_body_alpha: 0.25,
     drop_hint_border: 2.,
+    switch_knob: 20.,
+    switch_knob_margin: 1.,
 };
 
 pub const CORNER_FIT: f32 = 0.54;

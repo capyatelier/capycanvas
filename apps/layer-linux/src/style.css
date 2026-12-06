@@ -289,7 +289,7 @@ window.capy-workspace dialog .number-panel.number-control scale trough, .phone-d
 .tool-settings .selection-modes.labeled button { padding: 0 6px; }
 .dock-panel button.tool-icon-action, .dock-panel button.panel-icon-action { min-width: var(--panel-control-height); min-height: var(--panel-control-height); padding: 0; }
 .dock-panel switch { min-height: var(--panel-control-height); padding: 0; }
-.dock-panel switch > slider { min-height: 20px; min-width: 20px; padding: 0; margin: 1px; }
+.dock-panel switch > slider { min-height: var(--panel-switch-knob); min-width: var(--panel-switch-knob); padding: 0; margin: var(--panel-switch-knob-margin); }
 .dock-panel checkbutton { min-height: 18px; padding: 4px 0; }
 .tool-settings dropdown > button, .tool-settings spinbutton { background: var(--input-bg); border-radius: var(--control-radius); }
 .dock-panel .number-panel spinbutton { min-height: var(--panel-control-height); padding: 0; }

@@ -241,9 +241,9 @@ mod tests {
             (m.elevation.expanded_offset, 8.0),
             (m.elevation.expanded_blur, 24.0),
             (m.elevation.expanded_opacity, 0.4),
-            (m.prop_toggle_width, 40.0),
-            (m.prop_toggle_height, 20.0),
-            (m.prop_toggle_knob_diameter, 16.0),
+            (m.prop_toggle_width, 44.0),
+            (m.prop_toggle_height, 26.0),
+            (m.prop_toggle_knob_diameter, 20.0),
             (m.dirty_expand_pad, 4.0),
             (m.layer_row_height, 40.0),
             (metrics::layers::SWIPE_ACTION_WIDTH, 72.0),
@@ -484,7 +484,7 @@ mod tests {
             assert_eq!(ink(CapyButton::Raised), theme.palette.text, "page-dialog buttons keep the window ink");
             assert_eq!(fill(CapyButton::Response), theme.palette.alert_controls[0]);
             let choice = theme.menu_button_style(CapyMenuButton::AlertChoice, SurfaceTone::Opaque, Interaction::NONE).fill;
-            assert_eq!(choice, theme.palette.alert_controls[0], "alert dropdowns share the alert button fill");
+            assert_eq!(choice, theme.dialog_field_fill(), "alert dropdowns share the dialog field fill");
             assert_ne!(theme.palette.alert_controls[0], theme.palette.native_control_fill, "alerts keep Adwaita's dialog ink, panels the window ink");
         }
     }

@@ -497,9 +497,9 @@ impl NumberRow<'_> {
             NumberRowMode::Scale { thumb_transform, .. } => {
                 if let Some(track) = layout.track_rect {
                     let radii = Radii::uniform(track.height * 0.5);
-                    let focus = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).focus_ring
-                        .map(|ring| FocusRing { offset: -m.border.standard, ..ring });
-                    ctx.declare(track).radii(radii).fill(c.text_input_fill).finish();
+                    let slider = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state);
+                    let focus = slider.focus_ring.map(|ring| FocusRing { offset: -m.border.standard, ..ring });
+                    ctx.declare(track).radii(radii).fill(slider.track_fill).finish();
                     let knob = m.icon.md + 2.0 * m.border.standard;
                     let shade = Color::rgba(0.0, 0.0, 6.0 / 255.0, 1.0);
                     ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb_transform, |ctx| {
@@ -518,11 +518,8 @@ impl NumberRow<'_> {
             NumberRowMode::Dial { degrees } => {
                 if let Some(dial_r) = layout.dial_rect {
                     let indicator = Color::alpha_over(c.panel_opaque, c.text, 0.5);
-                    let disc_fill = if disabled {
-                        c.text_input_fill.with_alpha(0.4)
-                    } else {
-                        theme.state_tint(c.text_input_fill, self.row_state, 0.08, 0.16)
-                    };
+                    let track = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).track_fill;
+                    let disc_fill = if disabled { track.with_alpha(track.0[3] * m.field.disabled_opacity) } else { track };
                     let dial_focus = self.row_state.contains(Interaction::FOCUS_VISIBLE).then_some(
                         FocusRing {
                             color: c.text.with_alpha(0.6),
