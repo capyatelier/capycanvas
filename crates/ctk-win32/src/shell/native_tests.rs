@@ -343,3 +343,17 @@ fn touch_on_a_control_keeps_its_capture_and_a_window_move_handoff_follows_the_sc
     assert!(window.ui.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { phase: PointerPhase::Down, .. })),
         "the released contact id routes to the UI again");
 }
+
+#[test]
+fn pen_hover_from_the_resize_edge_into_the_client_applies_the_requested_cursor() {
+    let window = NativeWindow::new("ctk.test.pen-edge-cursor");
+    window.message(WM_SETCURSOR, window.hwnd().0 as usize, HTTOP as isize | ((WM_MOUSEMOVE as isize) << 16));
+    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_SIZENS) }.unwrap(), "the top band shows the resize shape");
+    window.command(ShellCmd::SetCursor(CursorIcon::Hidden));
+    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE));
+    assert!(window.cursor().is_invalid(), "a client pen hover applies the canvas cursor without WM_SETCURSOR");
+    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERLEAVE));
+    window.command(ShellCmd::SetCursor(CursorIcon::Text));
+    window.on_shell(|cell, _| cell.borrow_mut().contact_cursor_input(WM_POINTERUPDATE));
+    assert_eq!(window.cursor(), unsafe { LoadCursorW(None, IDC_IBEAM) }.unwrap(), "the pen picks up a cursor requested while it was away");
+}

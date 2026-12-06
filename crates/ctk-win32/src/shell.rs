@@ -984,6 +984,11 @@ impl ShellState {
         if self.applied_cursor != Some(self.desired_cursor) { self.apply_cursor(); }
     }
 
+    fn contact_cursor_input(&mut self, msg: u32) {
+        self.pointer_in_client = msg != WM_POINTERLEAVE;
+        if self.pointer_in_client { self.apply_cursor(); } else { self.applied_cursor = None; }
+    }
+
     fn refresh_modifiers(&mut self) -> KeyModifiers {
         let mods = current_modifiers();
         self.cached_modifiers = mods;
@@ -1374,12 +1379,12 @@ impl ShellState {
         }
         match kind {
             PT_PEN => {
-                self.applied_cursor = None;
+                self.contact_cursor_input(msg);
                 self.handle_pen_pointer(msg, pointer_id);
                 PointerOutcome::Handled
             }
             PT_TOUCH => {
-                self.applied_cursor = None;
+                self.contact_cursor_input(msg);
                 self.handle_touch_pointer(msg, pointer_id);
                 PointerOutcome::Handled
             }
