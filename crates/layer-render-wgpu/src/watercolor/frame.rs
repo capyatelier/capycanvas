@@ -679,7 +679,8 @@ impl WgpuRasterizer {
         let layer = self.paint_layers.iter().position(|layer| layer.id == target);
         for chunk in ready.chunks(super::BAKE_BATCH) {
             let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-            wet.layer.prepare_reach(encoder, &mut self.uploads, chunk)?;
+            let states = &wet.state.written;
+            wet.layer.prepare_bake(encoder, &mut self.uploads, chunk, |tile| states.get(&tile).copied().unwrap_or_default().bake_region(tile))?;
             for &tile in chunk {
                 self.accepted_raster_output(target, RasterOutput::Color(tile))?;
                 let receipt = encoder.submission();
@@ -690,13 +691,24 @@ impl WgpuRasterizer {
                 let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
                 let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
                 write.value().preview.set(None);
-                wet.layer.bake_prepared(encoder, tile, base.map(|base| &base.view), &write.value().view, finish)?;
-                let written = write.encoded(layer_core::raster::ContentName::fresh()).certified(crate::resident::Delta::InPlace(PixelRect::full([PAGE_SIZE; 2])))
+                let previous = wet.state.written.get(&tile).copied().unwrap_or_default();
+                let same_base = previous.baked.is_some_and(|(name, old_finish)| old_finish == finish && intent.version().matches(&name.into()) == Some(true))
+                    || base.is_none() && intent.version().matches(&crate::raster::contents::empty_page(wet.layer.extent(), RasterPlane::Color, tile)) == Some(true);
+                let bounds = if write.complete() && same_base { previous.bake_region(tile) } else { PixelRect::full([PAGE_SIZE; 2]) };
+                if bounds.is_empty() {
+                    self.wet.wrote(target, tile);
+                    continue;
+                }
+                wet.layer.bake_region(encoder, tile, base.map(|base| &base.view), &write.value().view, finish, bounds)?;
+                let name = layer_core::raster::ContentName::fresh();
+                wet.state.written.entry(tile).or_default().baked = Some((name, finish));
+                let written = write.encoded(name).certified(crate::resident::Delta::InPlace(bounds))
                     .publish(&receipt);
                 self.record_raster_write(target, written)?;
                 self.wet.wrote(target, tile);
-                self.transform_damage.push((target, crate::page_rect(tile)));
-                if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, crate::page_rect(tile))]); }
+                let damage = bounds.translated(tile.map(|i| i * PAGE_SIZE));
+                self.transform_damage.push((target, damage));
+                if let Some(regions) = &mut self.regions { regions.damaged(scene, self.document_extent, vec![(target, damage)]); }
             }
         }
         Ok(())

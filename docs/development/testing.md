@@ -408,6 +408,10 @@ These fail on `main` independently of your change. Don't chase them unless they
 are your task, keep their assertions, deadlines and bounds, and remove an entry
 when you fix it. A commit names an unmodified build that reproduces the failure.
 
+- NVIDIA RTX PRO 6000 Blackwell Max-Q (`4369bc4dee`):
+  `a_navigator_following_a_contact_matches_one_that_reduces_the_whole_window_at_every_refresh`
+  fails at quarter zoom. A cell blocked on contact frame 11 still owes a draw
+  on the next frame and has neither a source nor a remembered copy.
 - NVIDIA RTX PRO 6000 Blackwell Max-Q (`0e049b338`):
   `accepted_photo_keeps_raw_lod_for_sparse_watercolor_and_transform_reopen`
   exceeds its limit of 16 source-page updates when reopening Transform. Main

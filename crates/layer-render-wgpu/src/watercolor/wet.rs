@@ -514,7 +514,22 @@ pub(crate) struct Plan {
 struct Sample { ticket: u64, session: u64, paper: u64, epoch: u64, steps: u64, taken: u64, slots: Arc<[(u32, [u32; 2], u32)]>, words: Option<Option<(Arc<[u32]>, bool)>> }
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub(crate) struct Written { pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64>, native_contact: bool }
+pub(crate) struct Written {
+    pub projection: u64, since: u64, drift: f32, peak: Option<f32>, frame: u64, due: Option<u64>, native_contact: bool,
+    support: Option<crate::PixelRect>,
+    pub(super) baked: Option<(layer_core::raster::ContentName, super::Finish)>,
+}
+
+impl Written {
+    fn include(&mut self, tile: [u32; 2], rect: crate::PixelRect) {
+        if let Some(support) = &mut self.support { *support = support.union(rect.intersect(crate::page_rect(tile))); }
+    }
+    pub(super) fn bake_region(&self, tile: [u32; 2]) -> crate::PixelRect {
+        let Some(support) = self.support else { return crate::PixelRect::full([TILE_PIXELS; 2]); };
+        let p = support.page_local(tile);
+        crate::PixelRect::new(p.min_x() / 16 * 16, p.min_y() / 16 * 16, p.max_x().div_ceil(16) * 16, p.max_y().div_ceil(16) * 16)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct WetBase {
@@ -603,11 +618,49 @@ impl WetTarget {
     }
     pub(crate) fn requested(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.state.requests.iter().copied().filter(|_| !self.frozen && !self.ended) }
     fn allocate(&mut self, encoder: &mut CommandEncoder, tiles: impl IntoIterator<Item = [u32; 2]>) -> Result<bool, GpuRasterError> {
-        let list: Vec<[u32; 2]> = tiles.into_iter().collect();
-        let allocated = self.layer.allocate_batch(encoder, &list).ok_or(GpuRasterError::StrokeMemory)?;
-        if allocated { self.state.epoch += 1; }
+        let missing: Vec<_> = tiles.into_iter().filter(|&tile| self.layer.slot(tile).is_none()).collect();
+        let allocated = self.layer.allocate_batch(encoder, &missing).ok_or(GpuRasterError::StrokeMemory)?;
+        if allocated {
+            self.state.epoch += 1;
+            for tile in missing { self.state.written.entry(tile).or_default().support = Some(crate::PixelRect::EMPTY); }
+        }
         Ok(allocated)
     }
+    fn add_support(&mut self, rect: crate::PixelRect) {
+        for tile in crate::page_coordinates(rect) {
+            if let Some(written) = self.state.written.get_mut(&tile) { written.include(tile, rect); }
+        }
+    }
+
+    fn spread_support(&mut self, cells: u32) {
+        let extent = self.tiles().map(|n| n * TILE_PIXELS);
+        let spread: Vec<_> = self.layer.tiles().map(|tile| {
+            self.state.written.get(&tile).and_then(|w| w.support).unwrap_or_else(|| crate::page_rect(tile)).expand(cells * CELL_PIXELS, extent)
+        }).collect();
+        for rect in spread { self.add_support(rect); }
+    }
+
+    fn add_contact_support(&mut self, centre: [f32; 2], sweep: [f32; 2], radius: f32) {
+        let [x, y] = centre;
+        let [dx, dy] = sweep;
+        let px = CELL_PIXELS as f32;
+        let rect = crate::PixelRect::new(
+            ((x.min(x - dx) - radius - 1.) * px).floor() as u32, ((y.min(y - dy) - radius - 1.) * px).floor() as u32,
+            ((x.max(x - dx) + radius + 2.) * px).ceil() as u32, ((y.max(y - dy) + radius + 2.) * px).ceil() as u32,
+        ).intersect(crate::PixelRect::full(self.tiles().map(|n| n * TILE_PIXELS)));
+        if rect.is_empty() { return; }
+        let first = [rect.min_x() / TILE_PIXELS, rect.min_y() / TILE_PIXELS];
+        let last = [(rect.max_x() - 1) / TILE_PIXELS, (rect.max_y() - 1) / TILE_PIXELS];
+        let pages = u64::from(last[0] - first[0] + 1) * u64::from(last[1] - first[1] + 1);
+        if pages <= self.state.written.len() as u64 {
+            self.add_support(rect);
+        } else {
+            for (&tile, written) in self.state.written.range_mut(first..=last) {
+                written.include(tile, rect);
+            }
+        }
+    }
+
     pub(crate) fn unread(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.state.bases.contains_key(tile)) }
     pub(crate) fn stale(&self) -> impl Iterator<Item = [u32; 2]> + '_ { self.layer.tiles().filter(|tile| !self.current(*tile)) }
     pub(crate) fn current(&self, tile: [u32; 2]) -> bool { self.state.written.get(&tile).is_some_and(|written| written.projection == self.state.projection) }
@@ -1700,6 +1753,7 @@ impl Wet {
             let timed = self.begin_early_coarse(device, queue, encoder);
             let wet = self.state.targets.get_mut(&target).unwrap();
             wet.layer.step_coarse(encoder, uploads)?;
+            wet.spread_support(2);
             wet.coarse_done_this_frame = true;
             if timed { self.end_early_coarse(encoder); }
         }
@@ -1733,6 +1787,7 @@ impl Wet {
                     if gpu_dabs.iter().any(|dab| dab.native_contact) {
                         for tile in &fresh { wet.state.written.entry(*tile).or_default().native_contact = true; }
                     }
+                    for dab in &gpu_dabs { wet.add_contact_support(dab.centre, dab.sweep, dab.contact_reach_cells); }
                     wet.fresh.extend(fresh);
                     wet.state.stroke = wet.state.stroke.max(stroke_id);
                     *any_mutated = true;
@@ -1776,6 +1831,7 @@ impl Wet {
                             }
                             wet.layer.apply_bead(encoder, uploads, &patch, dwell_factor, rec.slot)?;
                             let fresh: Vec<_> = bead_tiles(patch, BAKE_MARGIN, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                            wet.add_contact_support(patch.centre, [0.; 2], patch.reach);
                             wet.fresh.extend(fresh);
                             wet.state.stroke = wet.state.stroke.max(batch.stroke_id);
                             any_mutated = true;
@@ -1900,9 +1956,11 @@ impl Wet {
                 let tick = self.state.timeline.tick(wet.paper_offset);
                 if !wet.state.momentum || (step_i == 0 && std::mem::take(&mut wet.coarse_done_this_frame)) {
                     wet.layer.step_lattice(encoder, uploads, tick)?;
+                    wet.spread_support(2);
                 } else {
                     wet.layer.coarse.hold_contacts(wet.strokes.values().filter_map(StrokeRecord::held_drag));
                     wet.layer.step(encoder, uploads, tick)?;
+                    wet.spread_support(4);
                 }
                 wet.state.stepped += 1;
                 self.changed(target);

@@ -1410,6 +1410,25 @@ three trials.
 | Round Wash | 13.20 (12.89–13.35) | 11.84 (11.80–11.91) |
 | Wet-in-Wet | 13.48 (13.42–13.56) | 10.72 (10.65–10.77) |
 
+### Watercolor bake and composition at 512 px
+
+Measured 2026-12-06 with three ten-second strokes per arm at Fit on the tier photo, compared with
+`4369bc4dee`. GPU time includes work between surface draws. Separate
+runs with timestamp queries disabled count completed updates that show more
+of the current stroke. Both brushes remain below 90 updates/s. These
+fresh-document measurements omit the qualification recipe’s priming stroke and Undo.
+[Tablet measurements](../../artifacts/watercolor-v91/prod/opt-phase4-device/page-spread.tsv) and
+[completion receipts](../../artifacts/watercolor-v91/prod/opt-phase4-device/quiet-pooled.tsv).
+
+| Brush | Bake and reach, GPU ms/draw | Composition, GPU ms/draw | Completed updates/s |
+| --- | ---: | ---: | ---: |
+| Round Wash | 14.50 → 11.72 | 20.17 → 18.21 | 1.60 → 1.60 |
+| Wet-in-Wet | 13.27 → 12.06 | 18.99 → 19.05 | 1.60 → 1.53 |
+
+After the first second, both brushes completed 1.33 updates/s on both builds.
+One detailed Round Wash trial had a 7.3 s gap between renderer attempts.
+The reported pool includes it. The matched one-dab pose also reduced bake time.
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

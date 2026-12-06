@@ -2301,6 +2301,21 @@ three trials.
 | Round Wash | 28.36 (27.98–28.91) | 24.11 (23.78–24.70) |
 | Wet-in-Wet | 28.15 (28.02–28.40) | 23.96 (23.69–24.22) |
 
+### Watercolor bake and composition at 512 px
+
+Measured 2026-12-06 with three ten-second strokes per arm at Fit on the tier photo, compared with
+`4369bc4dee`. GPU time includes work between surface draws. Separate
+runs with timestamp queries disabled count completed updates that show more
+of the current stroke. Both brushes remain below 60 updates/s. These
+fresh-document measurements omit the qualification recipe’s priming stroke and Undo.
+[Tablet measurements](../../artifacts/watercolor-v91/prod/opt-phase4-device/page-spread.tsv) and
+[completion receipts](../../artifacts/watercolor-v91/prod/opt-phase4-device/quiet-pooled.tsv).
+
+| Brush | Bake and reach, GPU ms/draw | Composition, GPU ms/draw | Completed updates/s |
+| --- | ---: | ---: | ---: |
+| Round Wash | 19.90 → 17.58 | 24.69 → 21.88 | 0.83 → 0.83 |
+| Wet-in-Wet | 20.71 → 17.43 | 23.10 → 21.45 | 0.80 → 0.80 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

@@ -4337,3 +4337,48 @@ fn ordinary_wash_frames_share_the_budget_until_their_queue_receipts_complete() {
     drop(second);
     assert!(!flights.busy() && flights.admits(half.map(|v| 2 * v)));
 }
+#[test]
+fn a_moving_wash_certifies_the_pixels_rebaked_on_both_sides_of_a_seam() {
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let doc = paint_document(EXTENT, "wash crossing a page corner");
+    let target = target(&doc);
+    let pages = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let receipt = |r: &WgpuRasterizer, tile| {
+        let version = r.current_raster_version(target, RasterPlane::Color, tile).unwrap();
+        r.read_layer_color(target, tile, &version, None).unwrap().input()
+    };
+    submit_ready(&mut r, packet(doc.scene(), EXTENT)).unwrap();
+    r.wet.timeline_mut().stop();
+    let mut dab = blue([254., 252.], 31.);
+    let mut stroke = DabBatch { stroke_end: false, ..stroke_of(&doc, wash(), 1, &dab) };
+    submit_ready(&mut r, FramePacket { dabs: &[dab], dab_batches: &[stroke.clone()], ..packet(doc.scene(), EXTENT) }).unwrap();
+    let before = pages.map(|tile| (receipt(&r, tile), live_pixels(&r, target, tile)));
+    dab.center.x += 9.;
+    stroke.stroke_start = false;
+    stroke.first_stroke_dab = 1;
+    stroke.damage = dab.bounds();
+    submit_ready(&mut r, FramePacket { dabs: &[dab], dab_batches: &[stroke], ..packet(doc.scene(), EXTENT) }).unwrap();
+    for (tile, (prior, pixels)) in pages.into_iter().zip(before) {
+        let region = receipt(&r, tile).changed_since(&prior).expect("the second dab writes in place");
+        assert!(region.area() < u64::from(crate::PAGE_SIZE).pow(2) / 4, "{tile:?} reports {region:?}");
+        let actual = live_pixels(&r, target, tile);
+        let forced = crate::test_support::page_texture(&r, r.device.working_format());
+        let view = forced.create_view(&Default::default());
+        crate::test_support::submit_encoded(&mut r, |r, encoder| {
+            let wet = r.wet.target_mut(target).unwrap();
+            let finish = wet.layer.finished.as_ref().unwrap().0;
+            wet.layer.bake(encoder, &mut r.uploads, tile, None, &view, finish).unwrap();
+        });
+        let dense = float_pixels(&r, &forced);
+        let mut changed = 0;
+        for (i, (&pixel, &old)) in actual.iter().zip(&pixels).enumerate() {
+            assert_eq!(pixel.map(f32::to_bits), dense[i].map(f32::to_bits), "dense bake at {tile:?}/{i}");
+            if pixel.map(f32::to_bits) != old.map(f32::to_bits) {
+                let (x, y) = (i as u32 % crate::PAGE_SIZE, i as u32 / crate::PAGE_SIZE);
+                assert!(x >= region.min_x() && x < region.max_x() && y >= region.min_y() && y < region.max_y());
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "the moving dab changes pixels in {tile:?}");
+    }
+}

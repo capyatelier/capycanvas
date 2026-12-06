@@ -105,6 +105,7 @@ struct BeadParams {
 struct BakeBatch {
     tiles: array<vec4<u32>, 12>,
     info: vec4<u32>,
+    groups: array<vec4<u32>, 3>,
 }
 
 const DISPATCH_VECS: u32 = 1024u;
@@ -2765,6 +2766,7 @@ fn blur4_edge(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7:
 
 @compute @workgroup_size(8, 8)
 fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
+    if bake_batch.groups[gid.z / 4u][gid.z % 4u] == 0u { return; }
     let o = i32(id.x);
     let y = i32(id.y);
     if o >= PITCH || y >= 74 { return; }
@@ -2803,6 +2805,7 @@ fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
 
 @compute @workgroup_size(8, 8)
 fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
+    if bake_batch.groups[gid.z / 4u][gid.z % 4u] == 0u { return; }
     let x = i32(id.x);
     let o = i32(id.y);
     if x >= PITCH || o >= PITCH { return; }
@@ -2841,7 +2844,7 @@ fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
 
 @compute @workgroup_size(16)
 fn clear_reach_dirty(@builtin(local_invocation_index) lane: u32) {
-    if lane < bake_batch.info.x {
+    if lane < bake_batch.info.x && bake_batch.groups[lane / 4u][lane % 4u] != 0u {
         atomicStore(&tile_flags[bake_batch.tiles[lane].x], 0u);
     }
 }
@@ -2869,6 +2872,10 @@ fn bake_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let py = i32(id.y);
     if px >= PITCH || py >= PITCH { return; }
     let batch_idx = gid.z;
+    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * 4u;
+    let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * 4u;
+    if groups == 0u || any(id.xy < start) || any(id.xy > end + 1u) { return; }
     let tile_info = bake_batch.tiles[batch_idx];
     let index = tile_info.x;
     let tile_g = vec2<i32>(i32(tile_info.y), i32(tile_info.z)) * SLOT;
@@ -2911,9 +2918,11 @@ fn dry_cov_tap(base_at: vec2<i32>, tile_g: vec2<i32>, doc_max: vec2<i32>, c: vec
 }
 
 @compute @workgroup_size(16, 16)
-fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>) {
+fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let index = baked.x;
-    let pixel = vec2<i32>(id.xy);
+    let packed = bake_batch.groups[batch_index.x / 4u][batch_index.x % 4u];
+    let start = select(vec2<u32>(packed & 255u, (packed >> 8u) & 255u) * 16u, vec2<u32>(0u), all(groups.xy == vec2<u32>(16u)));
+    let pixel = vec2<i32>(id.xy + start);
     let local = pixel >> vec2<u32>(2u);
     let within = pixel & vec2<i32>(3);
     let level = level_at(textureLoad(words_in, padded(index) + local, 0).x, within);
