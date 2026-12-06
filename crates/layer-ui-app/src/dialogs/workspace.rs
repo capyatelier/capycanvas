@@ -9,6 +9,7 @@ use layer_ui_kit::components::form::{
 };
 use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
 
+use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
 
 use layer_ui_kit::components::header::overlays::{PageSidebar, PaneKind};
@@ -33,8 +34,6 @@ fn submit(view: &WorkspaceView, fields: &FormHost<D>) -> Option<UiAction> {
     }))
 }
 
-pub(super) const PROMPT_SCROLL: ctk::ScrollAreaKey = ctk::ScrollAreaKey(901);
-
 pub(super) fn prompt<'a>(
     view: &'a WorkspaceView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
@@ -53,7 +52,7 @@ pub(super) fn prompt<'a>(
     Some(PageDialog {
         name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Vec::new(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
-        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(PROMPT_SCROLL), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })

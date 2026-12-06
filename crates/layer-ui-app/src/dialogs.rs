@@ -1,5 +1,5 @@
 use ctk::text_edit::KeyModifiers;
-use ctk::{PointerPhase, ScrollAreaKey, StableTransformPool, TextFieldEvent};
+use ctk::{PointerPhase, StableTransformPool, TextFieldEvent};
 use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
@@ -18,9 +18,8 @@ use layer_ui_kit::components::form::{
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageSidebar, PaneKind}};
 
+use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
-
-pub(crate) const DIALOG_SCROLL: ScrollAreaKey = ScrollAreaKey(900);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DialogItem {
@@ -672,7 +671,7 @@ impl<'a> OpenDialog<'a> {
         };
         Some(PageDialog {
             name, title, intent, natural, presentation, start, end, footer, side, form, style,
-            scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(DIALOG_SCROLL), slider_key: PropertyTarget::FormSlider,
+            scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             shows_scrollbar,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
         })

@@ -19,7 +19,7 @@ use layer_ui_kit::components::surface::GlassState;
 use crate::glass::GlassSurfaceId;
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
-use crate::panel_ctx::resolve_slider_fill_and_text;
+use crate::panel_ctx::{resolve_slider_fill_and_text, scroll_keys::OverlayScroll};
 use crate::panels::AppIntent;
 use crate::panels::toolbar::brush_contact;
 use crate::property_nodes::{PropertyTarget, SliderId};
@@ -291,8 +291,6 @@ pub(crate) struct PhoneMenuComponent {
     scroll: ctk::DialogScroll,
 }
 
-pub(crate) const MENU_SCROLL: ctk::ScrollAreaKey = ctk::ScrollAreaKey(902);
-
 fn menu_open(snap: &UiSnapshot) -> bool { snap.layout.phone.menu && snap.phone_menu.is_some() }
 
 pub(crate) fn menu_visible(ctx: &CapyCtx<'_>) -> bool {
@@ -325,7 +323,7 @@ impl PhoneMenuComponent {
         self.scroll.show(ctk::hash_key(route.name()));
         let content = PhoneMenuContent {
             view, frame: &frame, route: &route, parent: parent.as_ref(), reveal: self.reveal, close_width: view.close_width,
-            viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: &self.scroll, shows_scrollbar: f.scrollbars.is_some(), pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(MENU_SCROLL),
+            viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: &self.scroll, shows_scrollbar: f.scrollbars.is_some(), pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
         let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);

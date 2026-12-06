@@ -1,5 +1,5 @@
 use accesskit::{Action, ActionData, ActionRequest};
-use ctk::{LocalHit, PointerEvent, PointerPhase, ScrollAreaKey, TextFieldEvent, Update};
+use ctk::{LocalHit, PointerEvent, PointerPhase, TextFieldEvent, Update};
 use ctk_scene::Rect;
 use layer_ui::{
     BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice, BrushSettingsSection, BrushSettingsView, ContactPhase,
@@ -18,9 +18,8 @@ use crate::hit::ComponentKey;
 use crate::overlays::OverlayPart;
 use crate::panels::AppIntent;
 use crate::popup::{AppPopupKey, MenuSource};
+use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
-
-const SCROLL: ScrollAreaKey = ScrollAreaKey(901);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrushItem {
@@ -263,7 +262,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
         side: view.available.then(|| rail(view, form.field(item(BrushItem::Search)), &search)),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
-        scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider,
+        scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         shows_scrollbar: frame.scrollbars.is_some(),
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
         id: FloatingPanelId::BrushSettings,

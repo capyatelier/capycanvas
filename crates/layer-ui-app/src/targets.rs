@@ -174,7 +174,7 @@ impl ScenePartTables {
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? {
             Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key),
-            Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::phone::MENU_SCROLL),
+            Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()),
             _ => None,
         }
     }

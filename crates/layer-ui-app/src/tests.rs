@@ -12950,3 +12950,16 @@ fn bridged_dock_shadows_are_cut_only_beside_the_attached_rail_tiles() {
         }
     }
 }
+
+#[test]
+fn l3_every_overlay_and_panel_scroll_area_has_its_own_key() {
+    use crate::panel_ctx::scroll_keys::{OverlayScroll, for_panel};
+    use layer_ui::Panel;
+    let panels = [Panel::Toolbar, Panel::Commands, Panel::Brushes, Panel::BrushSets, Panel::FilterTypes, Panel::SculptSets, Panel::Tools,
+        Panel::ToolSettings, Panel::Color, Panel::Palettes, Panel::Sizes, Panel::Layers, Panel::Adjustments, Panel::Properties, Panel::Stats,
+        Panel::Navigator, Panel::Proof, Panel::Histogram, Panel::Waveform, Panel::CustomToolbar(0), Panel::CustomToolbar(7)];
+    let overlays = [OverlayScroll::Dialog, OverlayScroll::WorkspacePrompt, OverlayScroll::BrushSettings, OverlayScroll::Calibration, OverlayScroll::PhoneMenu];
+    let keys: Vec<_> = panels.into_iter().map(for_panel).chain(overlays.into_iter().map(OverlayScroll::key)).collect();
+    let distinct: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), keys.len(), "each scroll area keeps its own transform and fling: {keys:?}");
+}

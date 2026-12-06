@@ -41,6 +41,11 @@ pub mod scroll_keys {
     pub const PALETTES: ScrollAreaKey = ScrollAreaKey(6);
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, BrushSettings, Calibration, PhoneMenu }
+    impl OverlayScroll {
+        pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
+    }
     pub const fn for_panel(panel: Panel) -> ScrollAreaKey {
         match panel {
             Panel::Layers => LAYERS, Panel::Brushes => BRUSHES,

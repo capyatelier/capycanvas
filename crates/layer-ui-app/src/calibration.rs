@@ -1,5 +1,5 @@
 use accesskit::{Action, ActionRequest};
-use ctk::{LocalHit, PointerEvent, PointerPhase, ScrollAreaKey, Update};
+use ctk::{LocalHit, PointerEvent, PointerPhase, Update};
 use layer_core::TiltAxes;
 use layer_ui::{
     ContactPhase, CurveEditorAction, CurveEditorTarget, PressureCalibrationAction, PressureCalibrationView, TiltCalibrationAction, TiltCalibrationView,
@@ -15,9 +15,9 @@ use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::overlays::OverlayPart;
 use crate::panels::AppIntent;
+use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
 
-const SCROLL: ScrollAreaKey = ScrollAreaKey(902);
 const AXES: [&str; 3] = ["layer-flip-horizontal-symbolic", "layer-flip-vertical-symbolic", "layer-swap-orientation-symbolic"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,7 +114,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
         tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
         side: None, form: form(calibration), scroll: state.calibration.form.scroll(), pool: &state.allocator,
-        scroll_key: PropertyTarget::Scroll(SCROLL), slider_key: PropertyTarget::FormSlider, pad: None,
+        scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None,
         shows_scrollbar: frame.scrollbars.is_some(),
         footer: vec![button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))],
