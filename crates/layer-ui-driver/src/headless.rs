@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const READY_HANG_GUARD: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Debug)]
 pub struct HeadlessAppConfig {
     pub window: HeadlessWindowConfig,
@@ -789,12 +791,13 @@ impl HeadlessApp {
         self.inject(HeadlessEvent::PopupDismiss { slot });
     }
 
-    pub fn wait_ready(&self, timeout: Duration) -> Result<OwnerQuery, String> {
-        let deadline = Instant::now() + timeout;
+    pub fn wait_ready(&self, quiet_timeout: Duration) -> Result<OwnerQuery, String> {
+        let start = Instant::now();
         loop {
             if self.presentation().mode() == PresentationMode::Manual {
                 self.tick_vblank();
             }
+            let mut quiet = None;
             if self.app.layout().configured && self.app.ui_presents() > 0 {
                 let query = self.app.query_owner()?;
                 if let Some(error) = &query.host_error {
@@ -815,8 +818,16 @@ impl HeadlessApp {
                     }
                     return Ok(query);
                 }
+                quiet = (query.frames_idle && !query.compiling_shaders && !query.workspace_busy && !query.pending_document_edits)
+                    .then_some(query);
             }
-            if Instant::now() >= deadline {
+            if let Some(query) = quiet.filter(|_| start.elapsed() >= quiet_timeout) {
+                return Err(format!("The headless app went idle with no shader compile outstanding but never became ready: \
+                    startup_complete={} paint_ready={} frames_rendered={} workspace_ready={} main_menu={} launch_cover={}",
+                    query.startup_complete, query.paint_ready, query.frames_rendered, query.workspace_ready,
+                    self.app.target_rect(TargetQuery::MainMenu).is_some(), self.app.target_rect(TargetQuery::LaunchCover).is_some()));
+            }
+            if start.elapsed() >= READY_HANG_GUARD {
                 return Err("Timed out waiting for headless app ready".into());
             }
             std::thread::sleep(Duration::from_millis(2));
