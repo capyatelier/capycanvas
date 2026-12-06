@@ -229,14 +229,14 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("dab_commit_brush", &[Binding::BrushRecordsRw, Binding::BrushDelta, Binding::DabMeta], false),
     ("settle_brush", &[Binding::BrushRecordsRw, Binding::DabMeta], false),
     ("dab_ridge", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::Pops, Binding::Deposit, Binding::Link, Binding::ActR32,
-        Binding::FluxBOut, Binding::PopsOut, Binding::DepositOut, Binding::TileFlags, Binding::Dabs, Binding::DabMeta], false),
+        Binding::FluxBOut, Binding::PopsOut, Binding::DepositOut, Binding::TileFlags, Binding::Dabs, Binding::DabMeta, Binding::FluxA], false),
     ("publish_contact", &[Binding::Slots, Binding::Dispatch, Binding::FluxB, Binding::Pops, Binding::Deposit,
         Binding::StateOut, Binding::PopsOut, Binding::DepositOut], false),
     ("shear_fwd", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::StateOut, Binding::FluxA], false),
     ("shear_mc", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Pops, Binding::Link, Binding::FluxA, Binding::FluxBOut], false),
-    ("shear_sum_tiles", &[Binding::Dispatch, Binding::State, Binding::StateOut, Binding::FluxB, Binding::DabMeta, Binding::ShearSumsRw], false),
+    ("shear_sum_tiles", &[Binding::Dispatch, Binding::State, Binding::StateOut, Binding::FluxB, Binding::DabMeta, Binding::ShearSumsRw, Binding::FluxA], false),
     ("shear_scales", &[Binding::DabMeta, Binding::ShearSumsRw], false),
-    ("shear_apply", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut, Binding::FluxB, Binding::ShearSumsRo], false),
+    ("shear_apply", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut, Binding::FluxB, Binding::ShearSumsRo, Binding::FluxA], false),
     ("bead_samples", &[Binding::State, Binding::Link, Binding::FluxAOut, Binding::FluxBOut, Binding::BrushRecords, Binding::BeadParams], false),
     ("bead_solve", &[Binding::FluxB, Binding::BrushRecords, Binding::BeadParams, Binding::BeadResultRw], false),
     ("bead_weights", &[Binding::FluxA, Binding::FluxBOut, Binding::BeadParams, Binding::BeadResultRo], false),
@@ -1290,6 +1290,8 @@ impl WetLayer {
             let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
             let (words_cur, words_spare) = (&self.atlas.fields[self.word_parity].words, &self.atlas.fields[1 - self.word_parity].words);
             let ridge_cap = 0.15 * (dab.exposure / 4.0).clamp(0.0, 1.0);
+            let run_ridge = run_ridge && dab.speed > 1e-3;
+            let run_shear = run_shear && dab.speed > 1e-3;
             let flags = u32::from(run_shear) | (u32::from(run_ridge) << 1);
             let meta_for = |count: u32| self.dab_meta([slot, ridge_cap.to_bits(), flags | (count << 2), i as u32]);
             let first_count = self.inject_list.counts.first().copied().unwrap_or(0);
@@ -1397,6 +1399,7 @@ impl WetLayer {
             self.dispatch(encoder, Entry::ShearSumTiles, &[
                 list.as_entire_binding(), current.state.resource(), spare.state.resource(), self.atlas.flux_b.resource(),
                 sum_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
+                self.atlas.flux_a.resource(),
             ], [1, 1, count]);
             offset += count;
         }
@@ -1408,6 +1411,7 @@ impl WetLayer {
             self.dispatch(encoder, Entry::ShearApply, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), spare.state.resource(),
                 current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
+                self.atlas.flux_a.resource(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         Ok(())
@@ -1421,6 +1425,7 @@ impl WetLayer {
                 current.deposit.resource(), self.atlas.link.resource(), self.atlas.act_r32.resource(),
                 self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
                 dabs.as_entire_binding(), meta.as_entire_binding(),
+                self.atlas.flux_a.resource(),
             ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
         }
         self.publish_contact(encoder);

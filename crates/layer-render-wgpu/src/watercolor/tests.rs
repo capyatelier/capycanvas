@@ -5154,10 +5154,15 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
     run(&mut layer);
     assert_eq!(h.tile_rgba(&layer, 0, tile), initial);
     let mut drive = vec![0u8; 64 * 64 * 4];
-    for i in cells.into_iter().chain(damp) { drive[i * 4..i * 4 + 4].copy_from_slice(&0.5f32.to_le_bytes()); }
+    for i in [cells[0], damp[0]] { drive[i * 4..i * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes()); }
     let origin = wgpu::Origin3d { x: (slot % ATLAS_SLOTS) * SLOT_CELLS, y: (slot / ATLAS_SLOTS) * SLOT_CELLS, z: 0 };
     h.r.queue.write_texture(wgpu::TexelCopyTextureInfo { origin, ..layer.atlas.act_r32.texture.as_image_copy() }, &drive,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 4), rows_per_image: None }, SLOT_EXTENT);
+    let mut groups = vec![[0u32; 4]; 64 * 64];
+    groups[32 * 64 + 24][1] = 2;
+    let packed: Vec<_> = groups.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+    h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot), &packed,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
     run(&mut layer);
     let after = h.tile_rgba(&layer, 0, tile);
     let transferred = after[cells[1]][0] - initial[cells[1]][0];
@@ -5579,7 +5584,7 @@ fn bristles_leave_fibre_held_pigment_until_the_brush_is_thirsty() {
             layer.prepare(enc, uploads).unwrap();
             layer.write_inject_list(enc, uploads, &[slot]).unwrap();
         });
-        let drive = [brush_saturation, 0., 1., 0.].map(f32::to_le_bytes).concat().repeat(64 * 64);
+        let drive = [brush_saturation, f32::from_bits(1), 1., 0.].map(f32::to_le_bytes).concat().repeat(64 * 64);
         h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot), &drive,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
         h.run(|enc| layer.displace_hair(enc, 1).unwrap());

@@ -1399,6 +1399,17 @@ and [completion receipts](../../artifacts/watercolor-v91/prod/opt-phase2-device/
 | Round Wash | 26.66 → 13.59 | 0.90 → 1.40 | 1,722 → 1,160 |
 | Wet-in-Wet Round | 27.25 → 13.68 | 0.90 → 1.33 | 1,778 → 1,142 |
 
+### Watercolor ridge and bristle displacement at 512 px
+
+Contact GPU milliseconds per committed dab at Fit on the tier photo, pooled over
+three ten-second CTK strokes per brush. Parentheses give the range across the
+three trials.
+
+| Brush | Phase 2 | With the skip |
+| --- | ---: | ---: |
+| Round Wash | 13.20 (12.89–13.35) | 11.84 (11.80–11.91) |
+| Wet-in-Wet | 13.48 (13.42–13.56) | 10.72 (10.65–10.77) |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

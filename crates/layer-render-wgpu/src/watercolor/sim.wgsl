@@ -1348,16 +1348,22 @@ fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, 
     return 0.0;
 }
 
+var<workgroup> displacement_flags: atomic<u32>;
+
 @compute @workgroup_size(8, 8)
-fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
+fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let index = dispatched(group.z);
+    let local = vec2<i32>(id.xy);
+    let i = dab_meta.w;
+    let bin = current_dab_bin(index, group.xy, false);
+    let at = padded(index) + local;
+    var magnitude = 0.0;
+    var d_shear = vec2<f32>(0.0);
+    var brush_sat = 0.0;
+    if lane == 0u { atomicStore(&displacement_flags, 0u); }
+    workgroupBarrier();
     if (dab_meta.z & 2u) != 0u {
-        let index = dispatched(group.z);
-        let local = vec2<i32>(id.xy);
-        let i = dab_meta.w;
-        let bin = current_dab_bin(index, group.xy, false);
-        var magnitude = 0.0;
         if bin.x < bin.y {
-            let at = padded(index) + local;
             let global = global_cell(index, local);
             let word = textureLoad(link, at, 0).x;
             if (word & LINK_ADMITTED) != 0u && within_dab(i, vec2<f32>(global), false) {
@@ -1371,44 +1377,53 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         textureStore(act_r32_out, origin(index) + local, vec4<u32>(bitcast<u32>(magnitude), 0u, 0u, 0u));
     }
     if (dab_meta.z & 1u) != 0u {
-        let index = dispatched(group.z);
-        let local = vec2<i32>(id.xy);
-        let at = padded(index) + local;
-        let edges = rim(local);
         let bslot = dab_meta.x;
-        let brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * dab_at(dab_meta.w).geom.w);
-        let bin = current_dab_bin(index, group.xy, false);
-        if bin.x >= bin.y {
-            for (var copy = 0; copy < 4; copy += 1) {
-                if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), vec4<u32>(bitcast<u32>(brush_sat), 0u, 0u, 0u)); }
-            }
-            return;
-        }
-        let global = global_cell(index, local);
-        let lword = textureLoad(link, at, 0).x;
-        var d_shear = vec2<f32>(0.0);
-        if (lword & LINK_ADMITTED) != 0u {
-            let sel_frac = eval_sel_frac(global);
-            if sel_frac > 0.0 {
-                let cell_pos = vec2<f32>(global);
-                let p_cell = height_of(lword);
-                let c_h = capacity(p_cell);
-                let w_h = textureLoad(state_in, at, 0).x;
-                let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
-                let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
-                let i = dab_meta.w;
-                if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
-                    let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
-                    let a = eval_dab_shape(bslot, i, cell_pos, bump).x;
-                    d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h, brush_sat);
+        brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * dab_at(i).geom.w);
+        if bin.x < bin.y {
+            let global = global_cell(index, local);
+            let lword = textureLoad(link, at, 0).x;
+            if (lword & LINK_ADMITTED) != 0u {
+                let sel_frac = eval_sel_frac(global);
+                if sel_frac > 0.0 {
+                    let cell_pos = vec2<f32>(global);
+                    let p_cell = height_of(lword);
+                    let c_h = capacity(p_cell);
+                    let w_h = textureLoad(state_in, at, 0).x;
+                    let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
+                    let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
+                    if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
+                        let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
+                        let a = eval_dab_shape(bslot, i, cell_pos, bump).x;
+                        d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h, brush_sat);
+                    }
                 }
             }
         }
-        let fa = bitcast<vec4<u32>>(vec4<f32>(brush_sat, 0.0, d_shear));
-        for (var copy = 0; copy < 4; copy += 1) {
-            if reaches(edges, copy) { textureStore(flux_a_out, copy_at(index, local, edges, copy), fa); }
-        }
     }
+    let flags = select(0u, 1u, length(shear_clamp_d(d_shear)) > 0.02) | select(0u, 2u, magnitude != 0.0);
+    if flags != 0u { atomicOr(&displacement_flags, flags); }
+    workgroupBarrier();
+    let mask = atomicLoad(&displacement_flags);
+    textureStore(flux_a_out, at, vec4<u32>(bitcast<u32>(brush_sat), mask, bitcast<vec2<u32>>(d_shear)));
+}
+
+fn displacement_group(index: u32, local: vec2<i32>) -> u32 {
+    return textureLoad(flux_a_in, padded(index) + (local / 8) * 8, 0).y;
+}
+
+fn ridge_neighbour(index: u32, local: vec2<i32>) -> bool {
+    let cell = source(index, local);
+    if !cell.inside { return false; }
+    return (displacement_group(cell.slot, cell.local) & 2u) != 0u;
+}
+
+fn has_ridge_face(index: u32, local: vec2<i32>) -> bool {
+    if (displacement_group(index, local) & 2u) != 0u { return true; }
+    let lane = local % 8;
+    return (lane.x == 0 && ridge_neighbour(index, local - vec2<i32>(1, 0)))
+        || (lane.x == 7 && ridge_neighbour(index, local + vec2<i32>(1, 0)))
+        || (lane.y == 0 && ridge_neighbour(index, local - vec2<i32>(0, 1)))
+        || (lane.y == 7 && ridge_neighbour(index, local + vec2<i32>(0, 1)));
 }
 
 fn eval_streak_f(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, w_h: f32, c_h: f32, blot: f32) -> f32 {
@@ -2141,6 +2156,7 @@ fn dab_ridge(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
+    if !has_ridge_face(index, local) { textureStore(flux_b_out, at, vec4<u32>(bitcast<u32>(-1.0))); return; }
     let me = textureLoad(state_in, at, 0);
     if me.x <= WET { textureStore(flux_b_out, at, vec4<u32>(bitcast<u32>(-1.0))); return; }
     let magnitude = bitcast<f32>(textureLoad(act_r32_in, origin(index) + local, 0).x);
@@ -2310,10 +2326,12 @@ fn shear_sample(index: u32, hit: ShearHit, anchor: vec3<f32>, field: texture_2d<
         let at = padded(cell.slot) + cell.local;
         let word = textureLoad(link, at, 0).x;
         if (word & LINK_ADMITTED) == 0u { continue; }
-        let sample = textureLoad(field, at, 0);
+        var sample = textureLoad(field, at, 0);
+        let stationary = !original && (displacement_group(cell.slot, cell.local) & 1u) == 0u;
+        if stationary { sample = textureLoad(state_in, at, 0); }
         var water = sample.x;
         var colour = sample.yzw;
-        if original {
+        if original || stationary {
             water *= shear_mobile_fraction(sample.x, word, brush_sat);
             colour /= max(sample.x, 1e-6);
         }
@@ -2333,6 +2351,7 @@ fn shear_sample(index: u32, hit: ShearHit, anchor: vec3<f32>, field: texture_2d<
 fn shear_fwd(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
+    if (displacement_group(index, local) & 1u) == 0u { return; }
     let at = padded(index) + local;
     let orig = textureLoad(state_in, at, 0);
     let drag = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
@@ -2355,6 +2374,7 @@ fn shear_fwd(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
 fn shear_mc(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
+    if (displacement_group(index, local) & 1u) == 0u { return; }
     let at = padded(index) + local;
     let drag = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
     let d = shear_clamp_d(drag.zw);
@@ -2382,7 +2402,8 @@ fn shear_sum_tiles(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
     let by = i32((lane >> 3u) * 8u);
     var sb = vec3<f32>(0.0);
     var sa = vec3<f32>(0.0);
-    for (var dy = 0; dy < 8; dy += 1) {
+    let rows = select(0, 8, (displacement_group(index, vec2<i32>(bx, by)) & 1u) != 0u);
+    for (var dy = 0; dy < rows; dy += 1) {
         for (var dx = 0; dx < 8; dx += 1) {
             let at = base + vec2<i32>(bx + dx, by + dy);
             let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
@@ -2446,6 +2467,7 @@ fn shear_scales(@builtin(local_invocation_index) lane: u32) {
 fn shear_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) group: vec3<u32>) {
     let index = dispatched(group.z);
     let local = vec2<i32>(id.xy);
+    if (displacement_group(index, local) & 1u) == 0u { return; }
     let at = padded(index) + local;
     let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
     if mc.x < 0.0 { return; }
