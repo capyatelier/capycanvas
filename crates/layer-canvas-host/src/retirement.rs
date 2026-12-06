@@ -78,11 +78,11 @@ pub(crate) fn local_callback(work: impl FnOnce() + 'static) -> Box<dyn FnOnce() 
     })
 }
 
-pub fn reap_with<T: Send + 'static, P: 'static>(
+pub fn reap_with<T: ctk_loop::MaybeSend + 'static, P: 'static>(
     thread: Box<dyn ctk_loop::ShellJoin>,
     resources: T,
     parent: P,
-    schedule_local: impl FnOnce(Box<dyn FnOnce() + Send>) + Send + 'static,
+    schedule_local: impl FnOnce(Box<dyn FnOnce() + Send>) + ctk_loop::MaybeSend + 'static,
 ) -> Retirement {
     let completion = Retirement::default();
     let finished = completion.clone();

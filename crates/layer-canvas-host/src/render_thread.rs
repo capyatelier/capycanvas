@@ -290,7 +290,7 @@ struct ChromeRequests {
     latest: Option<(u64, ChromePresentation)>,
 }
 enum PreparationCommand<T> { Command(T), Ready, Wait, Closed }
-fn preparation_command<T>(receiver: &mpsc::Receiver<T>, ready: bool) -> PreparationCommand<T> {
+fn preparation_command(receiver: &CommandInbox, ready: bool) -> PreparationCommand<Command> {
     match receiver.try_recv() {
         Ok(command) => PreparationCommand::Command(command),
         Err(mpsc::TryRecvError::Empty) if ready => PreparationCommand::Ready,
@@ -337,7 +337,7 @@ impl WorkerWait {
         let mut yielded = false;
         std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await
     }
-    async fn receive<T>(&self, receiver: &mpsc::Receiver<T>, demand: FrameDemand, report: &FrameReport) -> Result<T, mpsc::RecvTimeoutError> {
+    async fn receive(&self, receiver: &CommandInbox, demand: FrameDemand, report: &FrameReport) -> Result<Command, mpsc::RecvTimeoutError> {
         loop {
             let sent = report.sent.load(Ordering::Acquire);
             match receiver.try_recv() {
@@ -362,6 +362,7 @@ type WorkerRun = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 type WorkerFinish = Box<dyn FnOnce(Result<(), String>, WorkerRun)>;
 struct WorkerLoop {
     run: Option<WorkerRun>,
+    waker: std::task::Waker,
     wait: WorkerWait,
     finish: Option<WorkerFinish>,
     exited: Arc<AtomicBool>,
@@ -369,8 +370,9 @@ struct WorkerLoop {
 impl LoopBody for WorkerLoop {
     fn handle(&mut self) -> Handled {
         let Some(mut run) = self.run.take() else { return Handled::Stop };
+        self.wait.deadline_ns.set(None);
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            run.as_mut().poll(&mut std::task::Context::from_waker(&self.waker))
         }));
         let result = match polled {
             Ok(Poll::Pending) => {
@@ -396,11 +398,17 @@ struct WorkerThread { join: Box<dyn ShellJoin>, exited: Arc<AtomicBool> }
 impl WorkerThread {
     fn is_finished(&self) -> bool { self.exited.load(Ordering::Acquire) }
 }
-struct PreparationSignal { commands:ChannelSender<Command>,queued:AtomicBool }
+struct PreparationSignal { waker:Arc<dyn LoopWaker>,ready:AtomicBool }
 impl PreparationSignal {
+    fn new(waker: Arc<dyn LoopWaker>) -> Self { Self { waker, ready: AtomicBool::new(false) } }
     fn notify(&self) {
-        if !self.queued.swap(true,Ordering::AcqRel)
-            && self.commands.send(Command::PreparationReady).is_err() {self.queued.store(false,Ordering::Release);}
+        if !self.ready.swap(true,Ordering::AcqRel) { self.waker.wake(); }
+    }
+}
+struct CommandInbox { commands: mpsc::Receiver<Command>, preparation: Arc<PreparationSignal> }
+impl CommandInbox {
+    fn try_recv(&self) -> Result<Command, mpsc::TryRecvError> {
+        if self.preparation.ready.swap(false, Ordering::AcqRel) { Ok(Command::PreparationReady) } else { self.commands.try_recv() }
     }
 }
 fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
@@ -681,7 +689,7 @@ impl SurfacePresentation {
 }
 
 fn drop_transition_off_thread(native: NativeTransition) {
-    let _ = std::thread::Builder::new().name("capy-transition-drop".into()).spawn(move || drop(native));
+    ctk_loop::run_detached("capy-transition-drop", move || drop(native));
 }
 
 #[derive(Clone, Default)]
@@ -767,7 +775,7 @@ impl CanvasTransition {
     fn resize(&self, extent: [u32; 2]) {
         if extent == self.extent || self.invalidated.swap(true, Ordering::AcqRel) { return; }
         let transition = self.clone();
-        let _ = std::thread::Builder::new().name("capy-transition-drop".into()).spawn(move || {
+        ctk_loop::run_detached("capy-transition-drop", move || {
             let native = transition.state.lock().unwrap().value.take();
             drop(native);
         });
@@ -1247,14 +1255,15 @@ impl RenderWorker {
         let worker_probe_info = renderer.probe_info.clone();
         let worker_latency_trace = renderer.latency_trace.clone();
         if let Some(transition) = &transition { transition.listen(renderer.commands.clone()); }
-        let preparation = Arc::new(PreparationSignal { commands:renderer.commands.clone(),queued:AtomicBool::new(false) });
+        let preparation = Arc::new(PreparationSignal::new(waker.clone()));
         #[cfg(any(test, feature = "test-support"))]
         let worker_stats = renderer.stats.clone();
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = exited.clone();
+        let task_waker = ctk_loop::task_waker(waker.clone());
         let join = slot.start(Box::new(move || {
             let final_context = ContextRequest { value: worker_report.final_context.clone() };
-            let receiver = Rc::new(receiver);
+            let receiver = Rc::new(CommandInbox { commands: receiver, preparation: preparation.clone() });
             let worker_receiver = receiver.clone();
             let worker_reply = reply.clone();
             let wait = WorkerWait::new(clock);
@@ -1300,7 +1309,7 @@ impl RenderWorker {
                     wake_canvas(&failure_wake, &finished_chrome);
                 }
             });
-            Some(Box::new(WorkerLoop { run: Some(Box::pin(run)), wait, finish: Some(finish), exited: worker_exited }) as Box<dyn LoopBody>)
+            Some(Box::new(WorkerLoop { run: Some(Box::pin(run)), waker: task_waker, wait, finish: Some(finish), exited: worker_exited }) as Box<dyn LoopBody>)
         }))?;
         renderer.thread = Some(WorkerThread { join, exited });
         Ok(renderer)
@@ -2370,7 +2379,7 @@ impl Worker {
     async fn run(
         mut self,
         (receiver, chrome_requests, reply): (
-            &mpsc::Receiver<Command>,
+            &CommandInbox,
             &mpsc::Receiver<ChromeUpdate>,
             &mpsc::Sender<Reply>,
         ),
@@ -2952,7 +2961,6 @@ impl Worker {
                 Command::CanvasFrameOffered => self.pending_present = true,
                 Command::PreparationReady => {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
-                    if let Some(preparation) = &self.preparation { preparation.queued.store(false, Ordering::Release); }
                     self.check_backing_publications();
                     self.present_navigator()?;
                     if thumbnail_waiting {
@@ -3878,7 +3886,7 @@ pub mod test_worker {
     use super::*;
 
     pub struct CommandSender(ChannelSender<Command>);
-    pub struct CommandReceiver(mpsc::Receiver<Command>, Arc<dyn LoopWaker>);
+    pub struct CommandReceiver(CommandInbox, Arc<dyn LoopWaker>);
     pub struct ReplySender(mpsc::Sender<Reply>);
     pub struct ReplyReceiver(mpsc::Receiver<Reply>);
 
@@ -3895,7 +3903,8 @@ pub mod test_worker {
     pub fn command_channel() -> (CommandSender, CommandReceiver) {
         let waker: Arc<dyn LoopWaker> = Arc::new(ctk_loop::CondvarWaker::new(Arc::new(test_now_ns as fn() -> u64)));
         let (tx, rx) = ctk_loop::channel(waker.clone());
-        (CommandSender(tx), CommandReceiver(rx, waker))
+        let inbox = CommandInbox { commands: rx, preparation: Arc::new(PreparationSignal::new(waker.clone())) };
+        (CommandSender(tx), CommandReceiver(inbox, waker))
     }
 
     pub fn reply_channel() -> (ReplySender, ReplyReceiver) {

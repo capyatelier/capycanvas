@@ -146,7 +146,10 @@ pub fn channel<T>(waker: Arc<dyn LoopWaker>) -> (ChannelSender<T>, mpsc::Receive
     (ChannelSender::new(tx, waker), rx)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type ExitNotice = Box<dyn FnOnce() + Send>;
+#[cfg(target_arch = "wasm32")]
+pub type ExitNotice = Box<dyn FnOnce()>;
 
 pub trait ShellJoin: Send + 'static {
     fn join(self: Box<Self>);

@@ -96,10 +96,15 @@ impl ReadyPreparation {
     }
 }
 
+fn inbox() -> (mpsc::Sender<Command>, CommandInbox) {
+    let (commands, receiver) = mpsc::channel();
+    (commands, CommandInbox { commands: receiver, preparation: Arc::new(PreparationSignal::new(test_waker())) })
+}
+
 #[test]
 fn ready_preparation_finishes_each_cpu_step_without_a_receiver_wait() {
     const STEPS: usize = 37;
-    let (_commands, receiver) = mpsc::channel::<()>();
+    let (_commands, receiver) = inbox();
     let mut renderer = ReadyPreparation { remaining: STEPS, steps: 0 };
     for _ in 0..STEPS {
         assert!(matches!(preparation_command(&receiver, renderer.ready()), PreparationCommand::Ready));
@@ -113,14 +118,14 @@ fn ready_preparation_finishes_each_cpu_step_without_a_receiver_wait() {
 fn input_queued_during_ready_preparation_waits_at_most_one_cpu_step() {
     const STEPS: usize = 37;
     const INPUT_AT: usize = 11;
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = inbox();
     let mut renderer = ReadyPreparation { remaining: STEPS, steps: 0 };
     let mut handled_at = None;
     for _ in 0..STEPS {
-        if renderer.steps == INPUT_AT { commands.send(7).unwrap(); }
+        if renderer.steps == INPUT_AT { commands.send(Command::DisplayRate(7)).unwrap(); }
         renderer.step();
         match preparation_command(&receiver, renderer.ready()) {
-            PreparationCommand::Command(7) => handled_at = Some(renderer.steps),
+            PreparationCommand::Command(Command::DisplayRate(7)) => handled_at = Some(renderer.steps),
             PreparationCommand::Ready => assert!(renderer.ready()),
             PreparationCommand::Wait => assert!(!renderer.ready()),
             _ => panic!("preparation lost its input channel or command"),
@@ -133,20 +138,20 @@ fn input_queued_during_ready_preparation_waits_at_most_one_cpu_step() {
 
 #[test]
 fn preparation_waits_without_ready_work_and_prioritizes_queued_commands() {
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = inbox();
     assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Wait));
-    commands.send(7).unwrap();
-    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Command(7)));
-    commands.send(9).unwrap();
+    commands.send(Command::DisplayRate(7)).unwrap();
+    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Command(Command::DisplayRate(7))));
+    commands.send(Command::DisplayRate(9)).unwrap();
     drop(commands);
-    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Command(9)));
+    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Command(Command::DisplayRate(9))));
     assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Closed));
     assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Closed));
 }
 
 #[test]
 fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() {
-    let (commands, receiver) = mpsc::channel();
+    let (commands, receiver) = inbox();
     let soon = web_time::Instant::now() + Duration::from_millis(5);
     assert_eq!(FrameDemand::Wait.sooner(FrameDemand::Wait), FrameDemand::Wait);
     assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
@@ -154,15 +159,15 @@ fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() 
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
     let report = FrameReport::default();
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<u8, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
+    let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<Command, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
     assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::Work, &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
     assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(web_time::Instant::now()), &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
     let before = crate::platform::test_now_ns();
     let mut waiting = std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(soon + Duration::from_secs(1)), &report));
     assert!(poll(waiting.as_mut()).is_pending());
     assert!(wait.deadline_ns.get().is_some_and(|deadline| deadline > before + 900_000_000 && deadline <= crate::platform::test_now_ns() + 1_005_000_000));
-    commands.send(7u8).unwrap();
-    assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(7))));
+    commands.send(Command::DisplayRate(7)).unwrap();
+    assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(Command::DisplayRate(7)))));
     let mut idle = std::pin::pin!(wait.receive(&receiver, FrameDemand::Wait, &report));
     assert!(poll(idle.as_mut()).is_pending());
     assert_eq!(wait.deadline_ns.get(), None);
@@ -201,21 +206,14 @@ fn a_readback_wakes_its_waiter_when_the_worker_replies_or_drops_the_request() {
 
 #[test]
 fn preparation_notifications_coalesce_until_the_next_completion() {
-    let (commands, receiver) = ctk_loop::channel(test_waker());
-    let signal = PreparationSignal {
-        commands,
-        queued: AtomicBool::new(false),
-    };
-    for _ in 0..128 { signal.notify(); }
+    let (_commands, receiver) = inbox();
+    for _ in 0..128 { receiver.preparation.notify(); }
     assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
     assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)));
-    signal.queued.store(false, Ordering::Release);
-    signal.notify();
+    receiver.preparation.notify();
     assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
-    signal.queued.store(false, Ordering::Release);
-    signal.notify();
+    receiver.preparation.notify();
     assert!(matches!(receiver.try_recv(), Ok(Command::PreparationReady)));
-
 }
 
 #[test]
@@ -1831,6 +1829,7 @@ fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
     worker.send(Command::Wake).unwrap();
     assert!(!worker.frames_idle(), "a command the worker has not handled keeps it busy");
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+    let commands = CommandInbox { commands, preparation: Arc::new(PreparationSignal::new(test_waker())) };
     let receive = |demand| {
         let receive = std::pin::pin!(wait.receive(&commands, demand, &worker.report));
         match std::future::Future::poll(receive, &mut std::task::Context::from_waker(std::task::Waker::noop())) {
