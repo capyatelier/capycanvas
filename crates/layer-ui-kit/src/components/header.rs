@@ -730,7 +730,7 @@ pub fn paint_header_tool_tile<T, O>(
     } else {
         Color::TRANSPARENT
     };
-    let target_fill = if spec.state.is_disabled() {
+    let target_fill = if spec.state.is_disabled() || (spec.drawer_source.is_some() && !spec.state.is_selected()) {
         base_fill
     } else {
         theme.state_tint(base_fill, spec.state, 0.10, 0.16)
