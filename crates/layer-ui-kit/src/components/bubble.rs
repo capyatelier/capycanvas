@@ -155,7 +155,7 @@ pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Rad
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn paint_bubble<T, O>(
+pub fn paint_bubble<T: PartialEq + Clone, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
@@ -174,7 +174,7 @@ pub fn paint_bubble<T, O>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_bubble_parts<T, O>(
+fn paint_bubble_parts<T: PartialEq + Clone, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     bubble: &BubblePresentation,
@@ -221,6 +221,9 @@ fn paint_bubble_parts<T, O>(
     let radii = base_radii.scale(scale);
     let mut bounds = face_rect;
     let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
+    let face_target = hit(face);
+    ctx.shaped_hit(face_rect, shape, radii, face_cursor, face_target.clone());
+    let face_parts = ctx.begin_hit_children(&face_target);
 
     let halo_scale = scale * (0.85 + 0.15 * motion.halo);
     for (ring_idx, &(ring, geom)) in motion.rings.iter().enumerate() {
@@ -327,7 +330,6 @@ fn paint_bubble_parts<T, O>(
         .glass(face_tint, mode)
         .border(face_style.border)
         .finish();
-    ctx.shaped_hit(face_rect, shape, radii, face_cursor, hit(face));
 
     let history = bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2;
     if !history && let Some(a11y) = a11y {
@@ -549,6 +551,7 @@ fn paint_bubble_parts<T, O>(
         bounds = bounds.union(stamp_rect);
     }
     if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii, shape); }
+    ctx.end_hit_children(face_parts);
     BubblePaintResult { bounds, face_rect, clip: (face_rect, radii) }
 }
 
