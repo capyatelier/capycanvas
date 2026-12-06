@@ -1,0 +1,610 @@
+use crate::host::{Host, Layer, NativeWindow, ShellEvent, ViewState, host};
+use crate::looper::{FrameClock, FrameRequests, Looper, VsyncTimeline};
+use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
+use accesskit::TreeUpdate;
+use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
+use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, thread_cpu_ms};
+use ctk_runtime::platform::{
+    AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
+    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
+};
+use ctk_runtime::router::{
+    ContentEventSink, InputRouter, InputTimestamp, PenContactPhase, PenDeviceDescriptor, PenSample, PenToolKind,
+    RoutedContentEvent, RouterAction, RouterInput,
+};
+use ctk_runtime::state::{
+    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
+    ShellUiSender, SurfaceConfigure, SurfaceSize,
+};
+use ctk_scene::{HitTestRegions, Rect, Size};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+const BARREL_BUTTON: u32 = 0x14b;
+
+pub struct AndroidEmbeddedSurface {
+    pub canvas: Arc<NativeWindow>,
+    pub vsync: Arc<VsyncTimeline>,
+    pub surface_lease: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+#[derive(Default)]
+pub struct AndroidRuntimePlatform;
+
+struct InactiveAccessibility;
+
+impl AccessibilityPlatform for InactiveAccessibility {
+    fn is_active(&self) -> bool {
+        false
+    }
+    fn update_tree(&mut self, _update: TreeUpdate) {}
+    fn set_root_bounds(&mut self, _width: f64, _height: f64) {}
+    fn set_focused(&mut self, _focused: bool) {}
+}
+
+impl RuntimePlatform<AndroidEmbeddedSurface> for AndroidRuntimePlatform {
+    fn clock(&self) -> Arc<dyn RuntimeClock> {
+        Arc::new(MonotonicClock)
+    }
+
+    fn thread_cpu_ms(&self) -> f64 {
+        thread_cpu_ms()
+    }
+
+    fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {
+        Ok(Arc::new(EventFdLoopWaker::new()?))
+    }
+
+    fn accessibility_factory(&self) -> AccessibilityFactory {
+        Box::new(|_, _, _| Box::new(InactiveAccessibility))
+    }
+
+    fn spawn_shell(
+        self: Box<Self>,
+        _config: ShellLaunchConfig,
+        shared: Arc<RuntimeCore>,
+        comp_tx: CompSender,
+        ui_tx: ShellUiSender,
+    ) -> Result<SpawnedShell<AndroidEmbeddedSurface>, String> {
+        spawn_shell_thread(host()?, shared, comp_tx, ui_tx)
+    }
+}
+
+struct AndroidShellHandle {
+    tx: mpsc::Sender<ShellCmd>,
+    looper: Arc<Looper>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl ShellHandle for AndroidShellHandle {
+    fn send(&self, cmd: ShellCmd) {
+        let _ = self.tx.send(cmd);
+        crate::host::Wake::wake(&*self.looper);
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        crate::host::Wake::wake(&*self.looper);
+    }
+}
+
+struct AndroidCompositorPlatform {
+    host: &'static Host,
+    requests: Arc<FrameRequests>,
+}
+
+impl AndroidCompositorPlatform {
+    fn surface(&self, instance: &wgpu::Instance, layer: Layer) -> Result<wgpu::Surface<'static>, String> {
+        unsafe { instance.create_surface_unsafe(self.host.window(layer).target()) }
+            .map_err(|error| format!("Android {layer:?} surface: {error}"))
+    }
+}
+
+impl CompositorPlatform for AndroidCompositorPlatform {
+    fn create_main_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        self.surface(instance, Layer::Ui)
+    }
+
+    fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
+        self.surface(instance, popup_layer(slot))
+    }
+
+    fn crops_swapchain(&self) -> bool {
+        false
+    }
+
+    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
+
+    fn request_main_frame_callback(&self) {
+        self.requests.frame();
+    }
+
+    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
+        self.requests.presentation(None, seq);
+        true
+    }
+
+    fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
+
+    fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
+        self.requests.presentation(Some(slot), seq);
+        true
+    }
+
+    fn commit_main_only(&self) {}
+
+    fn flush(&self) {}
+}
+
+struct NoopPopupAck;
+
+impl PopupAck for NoopPopupAck {
+    fn ack(&self, _serial: u32, _logical: [u32; 2]) {}
+}
+
+fn popup_layer(slot: PopupSlot) -> Layer {
+    match slot {
+        PopupSlot::Menu => Layer::Menu,
+        PopupSlot::Tooltip => Layer::Tooltip,
+    }
+}
+
+struct PlacedPopup {
+    input_region: Option<HitTestRegions>,
+    generation: u64,
+    rect_logical: [f32; 4],
+}
+
+struct ShellState {
+    host: &'static Host,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+    router: InputRouter,
+    content_sink: Option<Arc<dyn ContentEventSink>>,
+    content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
+    cmd_rx: mpsc::Receiver<ShellCmd>,
+    stopped: Arc<AtomicBool>,
+    view: ViewState,
+    configure_serial: u32,
+    menu: Option<PlacedPopup>,
+    tooltip: Option<PlacedPopup>,
+    pens: HashMap<i32, Arc<PenDeviceDescriptor>>,
+    pen_sequence: u64,
+    pen_barrels: HashMap<i32, bool>,
+    mouse_down: bool,
+}
+
+impl ShellState {
+    fn scale(&self) -> f64 {
+        f64::from(self.view.density).max(0.5)
+    }
+
+    fn logical(&self, physical: [f32; 2]) -> [f32; 2] {
+        Point::<PhysicalPx>::from_array(physical).to_logical(OutputScale::new(self.scale())).to_array()
+    }
+
+    fn sync_content_sink(&mut self) {
+        while let Ok(sink) = self.content_bind_rx.try_recv() {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
+            self.content_sink = Some(sink);
+        }
+    }
+
+    fn dispatch_router_action(&mut self, action: RouterAction) {
+        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
+            self.close_popup(surface.slot, Some(surface.generation), false);
+        }
+    }
+
+    fn route_input(&mut self, input: RouterInput) {
+        self.sync_content_sink();
+        let mut actions = Vec::new();
+        self.router.handle(input, |action| actions.push(action));
+        for action in actions {
+            self.dispatch_router_action(action);
+        }
+    }
+
+    fn apply_view(&mut self, view: ViewState, input_ns: u64) {
+        let previous = std::mem::replace(&mut self.view, view);
+        if previous.physical != view.physical || previous.density != view.density || previous.visible != view.visible {
+            self.publish_layout(input_ns);
+        }
+    }
+
+    fn publish_layout(&mut self, input_ns: u64) {
+        let physical = self.view.physical;
+        if physical.contains(&0) {
+            return;
+        }
+        self.host.place(Layer::Canvas, [0, 0], physical, true);
+        self.host.place(Layer::Ui, [0, 0], physical, true);
+        self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
+        let previous = self.shared.shell.layout.load();
+        let layout = ShellLayout {
+            geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
+            size: SurfaceSize::Physical(physical),
+            scale: self.scale(),
+            refresh_hz: f64::from(self.view.refresh_hz).max(1.0),
+            maximized: true,
+            fullscreen: false,
+            tiled: TiledEdges::default(),
+            capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
+            activated: self.view.visible,
+            configured: true,
+        };
+        let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
+        self.shared.shell.layout.store(Arc::new(layout));
+        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
+        let _ = self.comp_tx.send(CompMsg::Configure(configure));
+        self.ui_tx.send(ShellUiMsg::Viewport(configure));
+        self.sync_content_sink();
+        if let Some(sink) = &self.content_sink {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
+        }
+    }
+
+    fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
+        let menu = self.menu.as_ref()?;
+        let [x, y, width, height] = menu.rect_logical;
+        let rect = Rect::new(x, y, width, height);
+        if !rect.contains(position) {
+            return None;
+        }
+        let local = Point::<WindowLogical>::from_array(position).to_popup_local(rect).to_array();
+        if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) {
+            return None;
+        }
+        Some((PopupSurface { slot: PopupSlot::Menu, generation: menu.generation }, local))
+    }
+
+    fn open_popup(&mut self, spec: PopupOpenSpec) {
+        let size = Size::new(spec.logical_size[0].max(1) as f32, spec.logical_size[1].max(1) as f32);
+        let window = self.shared.shell.layout.load().logical_size();
+        let rect = match spec.placed_origin {
+            Some([x, y]) => Rect::new(x, y, size.width, size.height),
+            None => ctk::place_anchored(ctk::PlacementRequest::new(
+                spec.anchor_rect,
+                size,
+                Rect::new(0.0, 0.0, window[0].max(1) as f32, window[1].max(1) as f32),
+            )).rect,
+        };
+        let scale = self.scale();
+        let physical = SurfaceSize::Logical(spec.logical_size).physical_extent(OutputScale::new(scale));
+        let origin = [(f64::from(rect.x) * scale).round() as i32, (f64::from(rect.y) * scale).round() as i32];
+        self.host.place(popup_layer(spec.slot), origin, physical, true);
+        self.router.set_popup_generation(spec.slot, spec.input_generation());
+        let placed = PlacedPopup { input_region: spec.input_region, generation: spec.generation, rect_logical: [rect.x, rect.y, rect.width, rect.height] };
+        match spec.slot {
+            PopupSlot::Menu => self.menu = Some(placed),
+            PopupSlot::Tooltip => self.tooltip = Some(placed),
+        }
+        let _ = self.comp_tx.send(CompMsg::PopupConfigure {
+            slot: spec.slot,
+            generation: spec.generation,
+            serial: 0,
+            ack: Box::new(NoopPopupAck),
+            logical_size: spec.logical_size,
+            scale,
+            opened_input_ns: spec.opened_input_ns,
+        });
+    }
+
+    fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) {
+        let popup = match slot {
+            PopupSlot::Menu => &mut self.menu,
+            PopupSlot::Tooltip => &mut self.tooltip,
+        };
+        if expected_generation.is_some_and(|expected| popup.as_ref().map(|p| p.generation) != Some(expected)) {
+            return;
+        }
+        let previous = popup.take();
+        self.router.set_popup_generation(slot, None);
+        self.host.place(popup_layer(slot), [0, 0], [1, 1], false);
+        let mapped = match slot {
+            PopupSlot::Menu => &self.shared.telemetry.menu_popup_mapped,
+            PopupSlot::Tooltip => &self.shared.telemetry.tooltip_popup_mapped,
+        };
+        mapped.store(false, Ordering::Release);
+        if let Some(previous) = previous {
+            let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: previous.generation });
+            if notify_ui {
+                self.ui_tx.send(ShellUiMsg::PopupDismissed { slot, generation: previous.generation });
+            }
+        }
+    }
+
+    fn drain_commands(&mut self) {
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            match cmd {
+                ShellCmd::OpenPopup(spec) => self.open_popup(spec),
+                ShellCmd::ClosePopup { slot, generation } => self.close_popup(slot, Some(generation), false),
+                ShellCmd::SetCursor(icon) => *self.shared.telemetry.current_cursor.lock().unwrap() = icon,
+                ShellCmd::RequestClose => {
+                    self.sync_content_sink();
+                    if let Some(sink) = &self.content_sink {
+                        sink.on_content_event(RoutedContentEvent::RequestClose);
+                    }
+                }
+                ShellCmd::CloseWindow => {
+                    self.shared.telemetry.closed.store(true, Ordering::Release);
+                    self.stopped.store(true, Ordering::Release);
+                    self.host.finish();
+                }
+                ShellCmd::Minimize
+                | ShellCmd::Maximize
+                | ShellCmd::Unmaximize
+                | ShellCmd::ToggleMaximize
+                | ShellCmd::SetFullscreen(_)
+                | ShellCmd::StartMove(_)
+                | ShellCmd::ShowWindowMenu(_)
+                | ShellCmd::SetLogicalSize(_)
+                | ShellCmd::SetTitle(_)
+                | ShellCmd::SetImeState(_) => {}
+            }
+        }
+    }
+
+    fn drain_events(&mut self) {
+        for event in self.host.take_events() {
+            match event {
+                ShellEvent::View => {
+                    let view = self.host.view();
+                    self.apply_view(view, ctk_runtime::linux::monotonic_ns());
+                }
+                ShellEvent::Motion(event) => self.route_motion(&event),
+            }
+        }
+    }
+
+    fn route_motion(&mut self, event: &MotionEvent) {
+        let action = event.action();
+        let flags = event.flags();
+        let modifiers = motion::modifiers(event.meta_state());
+        for pointer in 0..event.pointer_count() {
+            let Some(contact) = motion::contact(action, flags, pointer) else { continue };
+            let id = event.pointer_id(pointer);
+            let samples = event.samples(pointer, contact);
+            match motion::tool(event.tool_type(pointer)) {
+                tool @ (Tool::Pen | Tool::Eraser) => {
+                    let device = self.pen_device(event.device_id());
+                    let barrel = event.button_state() & motion::BUTTON_STYLUS_PRIMARY != 0;
+                    for sample in &samples {
+                        self.route_pen(&device, id, tool, contact, sample, barrel, modifiers, event.receipt_ns);
+                    }
+                }
+                Tool::Finger => {
+                    for sample in &samples {
+                        self.route_touch(id, contact, sample, event.receipt_ns);
+                    }
+                }
+                Tool::Mouse => {
+                    if let Some(sample) = samples.last() {
+                        self.route_mouse(contact, sample, modifiers);
+                    }
+                }
+            }
+        }
+    }
+
+    fn pen_device(&mut self, device_id: i32) -> Arc<PenDeviceDescriptor> {
+        Arc::clone(self.pens.entry(device_id).or_insert_with(|| {
+            Arc::new(PenDeviceDescriptor {
+                device_id: u64::from(device_id.unsigned_abs()).max(1),
+                vendor_hex: None,
+                product_hex: None,
+                name: String::new(),
+                hardware_serial: 0,
+                hardware_id_wacom: 0,
+                indirect_pointer: false,
+            })
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_pen(
+        &mut self,
+        device: &Arc<PenDeviceDescriptor>,
+        pointer_id: i32,
+        tool: Tool,
+        contact: Contact,
+        sample: &Sample,
+        barrel: bool,
+        modifiers: KeyModifiers,
+        receipt_ns: u64,
+    ) {
+        self.sync_content_sink();
+        let mut actions = Vec::new();
+        let phase = match contact {
+            Contact::Down => PenContactPhase::Down,
+            Contact::Move => PenContactPhase::Move,
+            Contact::Up => PenContactPhase::Up,
+            Contact::Cancel => PenContactPhase::Cancel,
+            Contact::Hover => PenContactPhase::Hover,
+            Contact::Leave => {
+                self.pen_barrels.remove(&pointer_id);
+                self.router.pen_leave(device.device_id, sample.time_ns, |action| actions.push(action));
+                for action in actions {
+                    self.dispatch_router_action(action);
+                }
+                return;
+            }
+        };
+        let position_logical = self.logical(sample.position);
+        let (surface, routed) = self.popup_hit(position_logical).map_or((None, position_logical), |(surface, local)| (Some(surface), local));
+        let deliver = self.router.route_pen(device.device_id, surface, phase, routed, modifiers, None, sample.time_ns.min(receipt_ns), |action| actions.push(action));
+        for action in actions {
+            self.dispatch_router_action(action);
+        }
+        if !deliver {
+            return;
+        }
+        let previous_barrel = self.pen_barrels.insert(pointer_id, barrel).unwrap_or(false);
+        self.pen_sequence = self.pen_sequence.wrapping_add(1).max(1);
+        let sample = PenSample {
+            device: Arc::clone(device),
+            sequence: self.pen_sequence,
+            timestamp_ns: sample.time_ns.min(receipt_ns),
+            phase,
+            position_physical: sample.position,
+            pressure: if matches!(phase, PenContactPhase::Down | PenContactPhase::Move) { sample.pressure } else { 0.0 },
+            tilt_radians: sample.tilt,
+            twist_radians: 0.0,
+            distance: sample.distance,
+            tool: if tool == Tool::Eraser { PenToolKind::Eraser } else { PenToolKind::Pen },
+            has_tilt: true,
+            has_rotation: false,
+            buttons: if previous_barrel != barrel { vec![(BARREL_BUTTON, barrel)] } else { Vec::new() },
+        };
+        if let Some(sink) = &self.content_sink {
+            self.router.deliver_content_pen(sample, sink.as_ref());
+        }
+        if matches!(phase, PenContactPhase::Cancel) {
+            self.pen_barrels.remove(&pointer_id);
+        }
+    }
+
+    fn route_touch(&mut self, pointer_id: i32, contact: Contact, sample: &Sample, receipt_ns: u64) {
+        let phase = match contact {
+            Contact::Down => PointerPhase::Down,
+            Contact::Move => PointerPhase::Move,
+            Contact::Up => PointerPhase::Up,
+            Contact::Cancel => PointerPhase::Cancel,
+            Contact::Hover | Contact::Leave => return,
+        };
+        let position_logical = self.logical(sample.position);
+        let popup = if phase == PointerPhase::Down {
+            self.popup_hit(position_logical)
+        } else {
+            self.router.touch_popup(pointer_id).and_then(|surface| {
+                let menu = self.menu.as_ref().filter(|menu| menu.generation == surface.generation)?;
+                Some((surface, [position_logical[0] - menu.rect_logical[0], position_logical[1] - menu.rect_logical[1]]))
+            })
+        };
+        let (surface, position) = popup.map_or((None, position_logical), |(surface, local)| (Some(surface), local));
+        let scale = self.scale() as f32;
+        self.route_input(RouterInput::Touch {
+            slot: pointer_id,
+            surface,
+            phase,
+            position_logical: Some(position),
+            scale,
+            press_grant: None,
+            time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns),
+        });
+    }
+
+    fn route_mouse(&mut self, contact: Contact, sample: &Sample, modifiers: KeyModifiers) {
+        let position_logical = self.logical(sample.position);
+        let scale = self.scale() as f32;
+        let time = InputTimestamp::same(sample.time_ns);
+        if contact == Contact::Leave {
+            self.route_input(RouterInput::PointerLeave { time_ns: sample.time_ns });
+            return;
+        }
+        self.route_input(RouterInput::PointerMove { position_logical, scale, modifiers, time });
+        let pressed = match contact {
+            Contact::Down => true,
+            Contact::Up | Contact::Cancel => false,
+            Contact::Move | Contact::Hover | Contact::Leave => return,
+        };
+        if pressed == self.mouse_down {
+            return;
+        }
+        self.mouse_down = pressed;
+        if pressed && let Some((popup, local)) = self.popup_hit(position_logical) {
+            self.route_input(RouterInput::PopupPointerClick {
+                slot: popup.slot,
+                generation: popup.generation,
+                source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+                position_logical: local,
+                time_ns: sample.time_ns,
+            });
+            return;
+        }
+        self.route_input(RouterInput::PointerButton { button: MouseButton::Primary, pressed, scale, modifiers, press_grant: None, time });
+    }
+}
+
+fn spawn_shell_thread(
+    host: &'static Host,
+    shared: Arc<RuntimeCore>,
+    comp_tx: CompSender,
+    ui_tx: ShellUiSender,
+) -> Result<SpawnedShell<AndroidEmbeddedSurface>, String> {
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<ShellReady<AndroidEmbeddedSurface>, String>>();
+    let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
+    let thread = std::thread::Builder::new()
+        .name("ctk-android-shell".into())
+        .spawn(move || {
+            let looper = match Looper::prepare() {
+                Ok(looper) => Arc::new(looper),
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let requests = Arc::new(FrameRequests::new(Arc::clone(&looper)));
+            let timeline = Arc::new(VsyncTimeline::default());
+            let view = host.connect(looper.clone());
+            let clock = match FrameClock::new(Arc::clone(&shared), comp_tx.clone(), Arc::clone(&requests), Arc::clone(&timeline), view.refresh_hz) {
+                Ok(clock) => clock,
+                Err(error) => {
+                    host.disconnect();
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let canvas = host.window(Layer::Canvas);
+            let ready = ShellReady {
+                embedded: AndroidEmbeddedSurface {
+                    surface_lease: Arc::clone(&canvas) as Arc<dyn std::any::Any + Send + Sync>,
+                    canvas,
+                    vsync: timeline,
+                },
+                compositor: Box::new(AndroidCompositorPlatform { host, requests }),
+                shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
+                initial_scale: f64::from(view.density).max(0.5),
+            };
+            let mut state = ShellState {
+                host,
+                router: InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone()),
+                shared,
+                comp_tx,
+                ui_tx,
+                content_sink: None,
+                content_bind_rx,
+                cmd_rx,
+                stopped,
+                view: ViewState::default(),
+                configure_serial: 0,
+                menu: None,
+                tooltip: None,
+                pens: HashMap::new(),
+                pen_sequence: 0,
+                pen_barrels: HashMap::new(),
+                mouse_down: false,
+            };
+            state.apply_view(view, ctk_runtime::linux::monotonic_ns());
+            if ready_tx.send(Ok(ready)).is_err() {
+                host.disconnect();
+                return;
+            }
+            while !state.stopped.load(Ordering::Acquire) {
+                looper.poll();
+                state.drain_events();
+                state.drain_commands();
+                state.sync_content_sink();
+                clock.service(state.view.visible);
+            }
+            host.disconnect();
+            drop(clock);
+        })
+        .map_err(|error| format!("spawn ctk-android-shell failed: {error}"))?;
+    let ready = ready_rx.recv().map_err(|_| "ctk-android-shell exited before initialization".to_string())??;
+    Ok((ready, content_bind_tx, thread))
+}

@@ -1,0 +1,124 @@
+package art.capycanvas.ctk
+
+import android.app.Activity
+import android.content.Context
+import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceControl
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.FrameLayout
+
+object CtkShell : SurfaceHolder.Callback {
+    private val layerNames = arrayOf("ctk-canvas", "ctk-ui", "ctk-menu", "ctk-tooltip")
+    private const val SHOWN_LAYERS = 2
+
+    @Volatile private var layers: Array<SurfaceControl>? = null
+    private var host: SurfaceView? = null
+    private var activity: Activity? = null
+    private var onFirstSurface: (() -> Unit)? = null
+
+    fun attach(activity: Activity, onFirstSurface: () -> Unit) {
+        this.activity = activity
+        this.onFirstSurface = onFirstSurface
+        val view = InputView(activity).apply {
+            setZOrderOnTop(true)
+            holder.addCallback(this@CtkShell)
+        }
+        host = view
+        activity.setContentView(FrameLayout(activity).apply {
+            addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+            setOnApplyWindowInsetsListener { _, insets ->
+                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.layoutParams = (view.layoutParams as FrameLayout.LayoutParams).apply {
+                    setMargins(safe.left, safe.top, safe.right, safe.bottom)
+                }
+                WindowInsets.CONSUMED
+            }
+        })
+        activity.window.apply {
+            setDecorFitsSystemWindows(false)
+            attributes = attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            insetsController?.apply {
+                hide(WindowInsets.Type.systemBars())
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
+    }
+
+    private class InputView(context: Context) : SurfaceView(context) {
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(event)
+            nativeMotion(event)
+            return true
+        }
+
+        override fun onHoverEvent(event: MotionEvent): Boolean {
+            nativeMotion(event)
+            return true
+        }
+
+        override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+            nativeMotion(event)
+            return true
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val parent = host?.surfaceControl ?: return
+        val existing = layers
+        val created = existing ?: Array(layerNames.size) { index ->
+            SurfaceControl.Builder().setName(layerNames[index]).setBufferSize(1, 1).setOpaque(index == 0).build()
+        }
+        SurfaceControl.Transaction().apply {
+            created.forEachIndexed { index, layer ->
+                reparent(layer, parent)
+                setLayer(layer, index + 1)
+                if (existing == null) setVisibility(layer, index < SHOWN_LAYERS)
+            }
+        }.apply()
+        if (existing == null) {
+            layers = created
+            nativeAttach(Array(created.size) { Surface(created[it]) })
+        }
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val view = host ?: return
+        nativeConfigure(width, height, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, true)
+        onFirstSurface?.also { onFirstSurface = null }?.invoke()
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        val view = host ?: return
+        nativeConfigure(0, 0, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, false)
+        layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
+    }
+
+    @JvmStatic
+    fun placeLayer(layer: Int, x: Int, y: Int, width: Int, height: Int, visible: Boolean) {
+        val control = layers?.getOrNull(layer) ?: return
+        SurfaceControl.Transaction().apply {
+            if (visible) {
+                setBufferSize(control, width, height)
+                setPosition(control, x.toFloat(), y.toFloat())
+            }
+            setVisibility(control, visible)
+        }.apply()
+    }
+
+    @JvmStatic
+    fun finish() {
+        activity?.let { it.runOnUiThread { it.finishAndRemoveTask() } }
+    }
+
+    @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
+    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, refreshHz: Float, visible: Boolean)
+    @JvmStatic private external fun nativeMotion(event: MotionEvent)
+}

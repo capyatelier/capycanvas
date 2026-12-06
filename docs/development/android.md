@@ -115,6 +115,18 @@ or pass `-PcapyRustProfile=release` to Gradle to override the selection; the Gra
 property takes precedence. Each variant has its own JNI output directory, and
 profile/ABI changes invalidate its Rust task.
 
+### GPU UI shell
+
+The `:gpu` module builds the ctk GPU UI as its own app, labelled Capy GPU
+Android, from `crates/ctk-android` and `apps/layer-android-gpu`. It needs
+API 31, and Rust output reaches logcat under the `CapyGpu` tag. Install it
+only under your own application ID:
+
+```bash
+(cd apps/layer-android && ./gradlew :gpu:assembleDebug -PcapyAbi=arm64-v8a \
+  "-PcapyApplicationId=$(python3 ../../tools/devices/devices.py appid)")
+```
+
 ### Isolated installs
 
 Release builds use the Google Play application ID `art.capycanvas.editor`.
