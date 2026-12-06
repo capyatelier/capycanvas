@@ -429,7 +429,8 @@ fn main() {
     );
     let compile_ms = renderer.compile_ms();
     register_capy_render_nodes(&mut renderer);
-    renderer.prewarm_pipelines(&device);
+    let prewarm = renderer.prewarm_pipelines(&device);
+    std::thread::spawn(move || prewarm.run());
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let backdrop = BackdropBinding::new(
         &backdrop_view,

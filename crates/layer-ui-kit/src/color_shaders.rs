@@ -1688,7 +1688,7 @@ pub(crate) mod gpu_tests {
             let mut renderer = UiRenderer::new(&device, &queue, format, space, None);
             register_capy_render_nodes(&mut renderer);
             assert!(!renderer.pipelines_ready());
-            renderer.prewarm_pipelines(&device).wait();
+            renderer.prewarm_pipelines(&device).run();
             assert!(
                 renderer.pipelines_ready(),
                 "prewarm did not ready all pipelines for ({format:?}, {space:?})"
@@ -1715,7 +1715,7 @@ pub(crate) mod gpu_tests {
             None,
         );
         register_capy_render_nodes(&mut renderer);
-        renderer.prewarm_pipelines(&device).wait();
+        renderer.prewarm_pipelines(&device).run();
         let mut driver = CompositorDriver::new(&device, &queue, renderer);
 
         let ok = layer_color::okhsv_hue_parameters(RgbSpace::Srgb, 30.0);

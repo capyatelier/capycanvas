@@ -1889,7 +1889,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
     let bake_calls = node.bake_calls.clone();
     renderer.register_custom_node(*TEST_CUSTOM_NODE, Box::new(node));
     assert!(!renderer.pipelines_ready());
-    renderer.prewarm_pipelines(&device).wait();
+    renderer.prewarm_pipelines(&device).run();
     assert!(renderer.pipelines_ready());
 
     let baseline_in_use = renderer.layer_cache.in_use_bytes();

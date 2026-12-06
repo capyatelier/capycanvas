@@ -79,6 +79,7 @@ impl<App: CtkApp> CtkAppHost<App> {
         )?;
         let comp_thread = start_compositor_loop::<App>(
             comp_slot,
+            loop_host.job_lane("ui-shader-prewarm")?,
             shell_ready.compositor,
             gpu_factory.clone(),
             thread_cpu_ms,

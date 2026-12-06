@@ -11,7 +11,7 @@ use ctk_scene::{
 };
 
 use crate::custom::{
-    CustomDrawSpec, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer, PrewarmHandle,
+    CustomDrawSpec, CustomRenderInfo, CustomRenderNode, CustomStorageBuffer,
     PrewarmQueue, custom_cache_format,
 };
 use crate::icons::{IconAtlas, IconSet};
@@ -769,7 +769,7 @@ impl UiRenderer {
         self.icon_atlas.register(icons);
     }
 
-    pub fn prewarm_pipelines(&mut self, device: &wgpu::Device) -> PrewarmHandle {
+    pub fn prewarm_pipelines(&mut self, device: &wgpu::Device) -> PrewarmQueue {
         let mut queue = PrewarmQueue::new();
         {
             let info = custom_render_info(&self.pipelines);
@@ -778,7 +778,7 @@ impl UiRenderer {
             }
         }
         self.pipelines.enqueue_lazy_prewarms(device, &mut queue);
-        queue.spawn()
+        queue
     }
 
     pub fn pipelines_ready(&self) -> bool {

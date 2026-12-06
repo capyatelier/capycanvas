@@ -860,6 +860,7 @@ version = "1.1.0"
 name = "ctk-render"
 version = "1.1.0"
 dependencies = [
+ "ctk-loop",
  "ctk-scene",
  "etagere",
  "parley",

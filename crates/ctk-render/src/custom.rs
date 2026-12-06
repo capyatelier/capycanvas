@@ -1,3 +1,4 @@
+use ctk_loop::{Job, JobLane, MaybeSend};
 use std::sync::{Arc, OnceLock};
 
 use ctk_scene::{CustomDraw, CustomParamData, Rect};
@@ -20,25 +21,10 @@ pub struct CustomRenderInfo<'a> {
     pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
 }
 
-#[derive(Default)]
-pub struct PrewarmHandle {
-    #[cfg(not(target_arch = "wasm32"))]
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl PrewarmHandle {
-    pub fn wait(self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(thread) = self.thread {
-            let _ = thread.join();
-        }
-    }
-}
-
+#[must_use]
 #[derive(Default)]
 pub struct PrewarmQueue {
-    #[cfg(not(target_arch = "wasm32"))]
-    tasks: Vec<Box<dyn FnOnce() + Send + 'static>>,
+    tasks: Vec<Job>,
 }
 
 impl PrewarmQueue {
@@ -46,31 +32,20 @@ impl PrewarmQueue {
         Self::default()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn push(&mut self, task: impl FnOnce() + Send + 'static) {
+    pub(crate) fn push(&mut self, task: impl FnOnce() + MaybeSend + 'static) {
         self.tasks.push(Box::new(task));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn spawn(self) -> PrewarmHandle {
-        if self.tasks.is_empty() {
-            return PrewarmHandle { thread: None };
+    pub fn submit(self, lane: &JobLane) {
+        for task in self.tasks {
+            lane.submit(task);
         }
-        let tasks = self.tasks;
-        let thread = std::thread::Builder::new()
-            .name("ui-shader-prewarm".into())
-            .spawn(move || {
-                for task in tasks {
-                    task();
-                }
-            })
-            .ok();
-        PrewarmHandle { thread }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn spawn(self) -> PrewarmHandle {
-        PrewarmHandle {}
+    pub fn run(self) {
+        for task in self.tasks {
+            task();
+        }
     }
 }
 
@@ -307,13 +282,6 @@ impl CustomPipelineSlot {
             return;
         }
         self.slots.prewarm_queued = true;
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (device, queue, label, extra_layouts, wgsl_body, vs_entry, fs_entry);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let device = device.clone();
             let globals_layout = info.globals_layout.clone();

@@ -1596,9 +1596,6 @@ impl LazyPipeline {
     fn enqueue_prewarm(&mut self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>, queue: &mut PrewarmQueue) {
         if self.prewarm_queued || self.slot.get().is_some() { return; }
         self.prewarm_queued = true;
-        #[cfg(target_arch = "wasm32")]
-        let _ = (device, spec, queue);
-        #[cfg(not(target_arch = "wasm32"))]
         {
             let (device, layout, prelude) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude));
             let (label, body, format, cache) = (spec.label, spec.body, spec.format, spec.cache.cloned());
