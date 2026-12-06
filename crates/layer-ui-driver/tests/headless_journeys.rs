@@ -286,38 +286,7 @@ fn scripted_scroll_and_fling_journey() {
         .wait_ready(Duration::from_secs(30))
         .expect("ready");
 
-    headless
-        .app()
-        .dispatch(UiAction::SelectBrush { id: 1 })
-        .expect("select scrollable brush group");
-    headless
-        .app()
-        .dispatch(UiAction::Customize {
-            action: layer_ui::CustomizationAction::SetPanelVisible {
-                panel: Panel::Brushes,
-                visible: true,
-            },
-        })
-        .expect("show Brushes panel");
-    if let Some(snap) = headless.app().shared.model.snapshot.load_full().as_ref() {
-        if let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes) {
-            let _ = headless.app().dispatch(UiAction::SelectPanelTab {
-                group,
-                panel: Panel::Brushes,
-            });
-        }
-    }
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            headless.app().target_rect(TargetQuery::BrushesList).is_some()
-        }),
-        "list:brushes never appeared"
-    );
-
-    let list = headless
-        .app()
-        .target_rect(TargetQuery::BrushesList)
-        .expect("list:brushes target");
+    let list = show_brushes_list(&headless);
     let center = rect_center(list);
 
     headless.app().clear_window_frames();
@@ -530,6 +499,71 @@ fn scripted_inline_rename_ime_and_key_journey() {
         "日本"
     );
 
+    headless.close();
+}
+
+fn show_brushes_list(headless: &HeadlessApp) -> [f32; 4] {
+    headless
+        .app()
+        .dispatch(UiAction::SelectBrush { id: 1 })
+        .expect("select scrollable brush group");
+    headless
+        .app()
+        .dispatch(UiAction::Customize {
+            action: layer_ui::CustomizationAction::SetPanelVisible {
+                panel: Panel::Brushes,
+                visible: true,
+            },
+        })
+        .expect("show Brushes panel");
+    if let Some(snap) = headless.app().shared.model.snapshot.load_full().as_ref() {
+        if let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes) {
+            let _ = headless.app().dispatch(UiAction::SelectPanelTab {
+                group,
+                panel: Panel::Brushes,
+            });
+        }
+    }
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            headless.app().target_rect(TargetQuery::BrushesList).is_some()
+        }),
+        "list:brushes never appeared"
+    );
+    headless
+        .app()
+        .target_rect(TargetQuery::BrushesList)
+        .expect("list:brushes target")
+}
+
+#[test]
+fn hidden_window_presents_no_chrome_frames_until_it_returns() {
+    use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1100, 760])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let list = rect_center(show_brushes_list(&headless));
+    headless.wait_idle(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let lifecycle = |state| {
+        headless.inject(HeadlessEvent::Platform(PlatformEvent::Lifecycle(state)));
+        headless.sync_shell();
+        app.sync_ui();
+    };
+    lifecycle(Lifecycle::Hidden);
+    let hidden = app.ui_presents();
+    headless.scroll(list, [0.0, 48.0]);
+    headless.resize([900, 640], 1.0, false);
+    headless.sync_shell();
+    app.sync_ui();
+    for _ in 0..8 {
+        headless.advance_frame();
+    }
+    assert!(!wait_until(Duration::from_millis(300), || app.ui_presents() > hidden), "a hidden window presented chrome");
+
+    lifecycle(Lifecycle::Active);
+    headless.wait_ui_present(hidden, Duration::from_secs(10)).expect("returning presents the resize made while hidden");
+    assert_eq!(app.layout().logical_size(), [900, 640]);
     headless.close();
 }
 

@@ -145,5 +145,6 @@ pub enum HeadlessEvent {
         activated: bool,
     },
     WindowFocus(bool),
+    Platform(ctk_runtime::lifecycle::PlatformEvent),
     CloseWindow,
 }

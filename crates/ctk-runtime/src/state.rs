@@ -1,4 +1,5 @@
 pub use crate::pacing::{PresentationClock, UiLatchPacer};
+use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
 use crate::platform::{BackdropSource, LoopWaker, PopupAck, RuntimeClock, StdMonotonicClock};
 use arc_swap::ArcSwap;
@@ -9,7 +10,7 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -573,10 +574,19 @@ pub struct PointerHoverSample {
 pub struct ShellOwned {
     hover: Mutex<Option<PointerHoverSample>>,
     next_input_seq: AtomicU64,
+    lifecycle: AtomicU8,
     pub layout: ArcSwap<ShellLayout>,
 }
 
 impl ShellOwned {
+    pub fn lifecycle(&self) -> Lifecycle {
+        Lifecycle::from_raw(self.lifecycle.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_lifecycle(&self, state: Lifecycle) -> bool {
+        self.lifecycle.swap(state as u8, Ordering::AcqRel) != state as u8
+    }
+
     pub fn hover_sample(&self) -> Option<PointerHoverSample> { *self.hover.lock().unwrap() }
 
     pub(crate) fn remember_hover(&self, sample: Option<PointerHoverSample>) {
@@ -759,6 +769,7 @@ impl RuntimeCore {
             shell: ShellOwned {
                 hover: Mutex::new(None),
                 next_input_seq: AtomicU64::new(1),
+                lifecycle: AtomicU8::new(Lifecycle::Active as u8),
                 layout: ArcSwap::from_pointee(ShellLayout::default()),
             },
             ui: UiOwned {
@@ -968,6 +979,7 @@ pub enum CompMsg {
     FrameCallbackDone,
     ParentCommitOnly,
     CanvasReady,
+    Lifecycle(Lifecycle),
     SetBackdropSource(Arc<dyn BackdropSource>),
     PopupScene {
         slot: PopupSlot,
@@ -1049,6 +1061,7 @@ pub enum ShellUiMsg {
         input_ns: u64,
     },
     WindowFocus(bool),
+    Platform(PlatformEvent),
     Scroll {
         presentation: Option<Arc<PresentedHitSnapshot>>,
         position_logical: [f32; 2],
@@ -1168,6 +1181,7 @@ impl<S: Send + Sync + 'static, Q: Send + 'static> From<ShellUiMsg> for UiMsg<S, 
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
+            ShellUiMsg::Platform(event) => UiMsg::Platform(event),
             ShellUiMsg::Scroll {
                 presentation,
                 position_logical,
@@ -1242,6 +1256,7 @@ pub enum UiMsg<S: Send + Sync + 'static, Q: Send + 'static> {
         input_ns: u64,
     },
     WindowFocus(bool),
+    Platform(PlatformEvent),
     ContentFocus,
     AccessibilityActivated,
     AccessibilityAction(accesskit::ActionRequest),

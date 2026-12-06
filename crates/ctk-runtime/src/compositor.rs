@@ -909,11 +909,13 @@ fn run_compositor<App: CtkApp>(
     let mut backdrop_source: Option<Arc<dyn BackdropSource>> = None;
     let mut texture_pools = TexturePoolManager::default();
     let mut last_submitted_present_ns = 0u64;
+    let mut presents = shared.shell.lifecycle().presents();
 
     loop {
         let mut shutdown = false;
         let mut disconnected = false;
         let mut parent_commit_only = false;
+        let mut resumed = false;
 
         let mut process = |msg: CompMsg| match msg {
             CompMsg::Configure(cfg) => {
@@ -1009,6 +1011,7 @@ fn run_compositor<App: CtkApp>(
                 }
             }
             CompMsg::CanvasReady => {},
+            CompMsg::Lifecycle(_) => {}
             CompMsg::ParentCommitOnly => {
                 parent_commit_only = true;
             }
@@ -1065,6 +1068,10 @@ fn run_compositor<App: CtkApp>(
 
         loop {
             match rx.try_recv() {
+                Ok(CompMsg::Lifecycle(state)) => {
+                    resumed |= state.presents() && !presents;
+                    presents = state.presents();
+                }
                 Ok(msg) => process(msg),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1075,6 +1082,16 @@ fn run_compositor<App: CtkApp>(
         }
         if shutdown || disconnected {
             break;
+        }
+        if !presents {
+            waker.wait_until(None);
+            continue;
+        }
+        if resumed {
+            frame_callback_inflight = false;
+            driver.damage.clear();
+            pending_damage.mark_full();
+            dirty = true;
         }
 
         let cur_font_epoch = resident_fonts.epoch();

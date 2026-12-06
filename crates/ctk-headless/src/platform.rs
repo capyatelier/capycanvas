@@ -1169,6 +1169,7 @@ impl ShellBridge {
                     self.ui_tx.send(ShellUiMsg::WindowFocus(focused));
                 }
             }
+            HeadlessEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             HeadlessEvent::CloseWindow => {
                 self.request_close();
             }

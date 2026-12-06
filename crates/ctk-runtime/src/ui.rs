@@ -1,5 +1,6 @@
 use crate::state::{PopupGesture, PopupSurface};
 use crate::model::{self, Batch, Coalesce, Demand, Inbox, ModelApp, ModelMsg, NextWake, Route};
+use crate::lifecycle::PlatformEvent;
 use crate::platform::{AccessibilityFactory, AccessibilityPlatform, ShellHandle};
 use crate::state::{
     ActionSink, CompMsg, CompSender, Delivery, PopupOpenSpec,
@@ -188,6 +189,7 @@ pub enum AppEvent<S = (), Q = ()> {
         now_ns: u64,
     },
     AnimationTick,
+    Platform(PlatformEvent),
     Custom {
         query: Q,
         viewport: [f32; 2],
@@ -596,6 +598,19 @@ struct UiLoop<App: CtkApp> {
 }
 
 impl<App: CtkApp> UiLoop<App> {
+    fn answer_queries(&mut self, now_ns: u64) {
+        let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
+        let sc = self.scale.max(0.5) as f32;
+        for query in std::mem::take(&mut self.pending_queries) {
+            let _ = self.app.notify(AppEvent::Custom {
+                query,
+                viewport: vp,
+                scale: sc,
+                now_ns,
+            });
+        }
+    }
+
     fn capture_platform(&mut self, sc: f32) -> Arc<FramePlatform> {
         let next_ime = self.app.ime_state();
         let desired = DesiredPlatformState {
@@ -876,6 +891,7 @@ impl<App: CtkApp> UiLoop<App> {
                 self.a11y.set_focused(focused);
                 DispatchedMsg::input(AppInput::WindowFocus { focused, now_ns: now }, 0)
             }
+            UiMsg::Platform(event) => DispatchedMsg::event(AppEvent::Platform(event)),
             UiMsg::ContentFocus => DispatchedMsg::input(AppInput::ContentFocus { now_ns: now }, 0),
             UiMsg::AccessibilityAction(request) => {
                 DispatchedMsg::input(AppInput::AccessibilityAction { request, now_ns: now }, now)
@@ -1034,6 +1050,10 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     }
 
     fn render(&mut self, now_ns: u64, _: u64, _: Demand, _: &mut Inbox<Self::Msg>) {
+        if !self.shared.shell.lifecycle().presents() {
+            self.answer_queries(now_ns);
+            return;
+        }
         let mut dirty = std::mem::take(&mut self.dirty);
         let latest_input_ns = std::mem::take(&mut self.latest_input_ns);
         if self.app.set_accessibility_active(self.a11y.is_active()) {
@@ -1175,16 +1195,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             });
         }
 
-        let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
-        let sc = self.scale.max(0.5) as f32;
-        for query in std::mem::take(&mut self.pending_queries) {
-            let _ = self.app.notify(AppEvent::Custom {
-                query,
-                viewport: vp,
-                scale: sc,
-                now_ns,
-            });
-        }
+        self.answer_queries(now_ns);
     }
 
     fn next_wake(&mut self, _: u64) -> NextWake {
@@ -1685,6 +1696,7 @@ mod tests {
                 AppEvent::AnimationTick => {
                     ("animation_tick", NotifyOutcome::rebuild(self.animating))
                 }
+                AppEvent::Platform(_) => ("platform", NotifyOutcome::default()),
                 AppEvent::Custom { query: ToyQuery::Ping, .. } => {
                     ("custom", NotifyOutcome::rebuild(true))
                 }
@@ -2040,6 +2052,46 @@ mod tests {
         assert_eq!(*sink.actions.lock().unwrap(), vec!["key", "key"]);
         assert_eq!(*events.lock().unwrap(), vec!["window_chrome", "snapshot"]);
         assert_eq!(comp_rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn hidden_lifecycle_defers_scene_builds_until_the_window_presents_again() {
+        use crate::lifecycle::{Lifecycle, MemoryPressure, PlatformEvent};
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
+        let shell_ui_tx = crate::state::ShellUiSender::from_ui_tx(ui_tx.clone());
+        let app = ToyApp::new();
+        let events = Arc::clone(&app.events);
+        let handle = spawn_ui_thread(
+            app, Arc::clone(&shared), ui_tx.clone(), ui_rx, comp_tx.clone(),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+        );
+        let publish = |event: PlatformEvent| event.publish(&shared, &comp_tx, &shell_ui_tx);
+        let drain = || comp_rx.try_iter().map(|msg| match msg {
+            CompMsg::Scene { .. } => "scene",
+            CompMsg::Lifecycle(Lifecycle::Hidden) => "hidden",
+            CompMsg::Lifecycle(Lifecycle::Active) => "active",
+            _ => "other",
+        }).collect::<Vec<_>>();
+
+        publish(PlatformEvent::Lifecycle(Lifecycle::Hidden));
+        publish(PlatformEvent::Lifecycle(Lifecycle::Hidden));
+        publish(PlatformEvent::MemoryPressure(MemoryPressure::Critical));
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(shared.shell.lifecycle(), Lifecycle::Hidden);
+        assert_eq!(drain(), ["hidden"], "a hidden window builds no scene and repeats no transition");
+
+        publish(PlatformEvent::Lifecycle(Lifecycle::Active));
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(drain(), ["active", "scene"], "the change made while hidden presents on return");
+        assert_eq!(events.lock().unwrap().iter().filter(|tag| **tag == "platform").count(), 3);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join().unwrap();
     }
 
     #[test]

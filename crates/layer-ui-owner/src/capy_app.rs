@@ -1138,6 +1138,7 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
+            AppEvent::Platform(_) => NotifyOutcome::default(),
             AppEvent::Custom { query, viewport, scale, now_ns } => {
                 #[cfg(not(any(test, feature = "test-support")))]
                 let _ = (viewport, scale, now_ns);
