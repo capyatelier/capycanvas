@@ -490,13 +490,10 @@ pub fn headless_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
 }
 
 pub fn win32_pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {
-    let identity = &device.identity;
-    let name = if identity.name.is_empty() { "Windows Pen" } else { &identity.name };
-    let key = serde_json::json!([hex_id(identity.vendor), hex_id(identity.product), name, identity.serial, identity.hardware_id]);
     Arc::new(PenDeviceInfo {
         id: device.id,
-        key: format!("win32:{key}"),
-        label: name.to_owned(),
+        key: device.identity.os_key.as_deref().map_or_else(|| "windows:pen".to_owned(), |pen_id| format!("windows:pen:{pen_id}")),
+        label: String::new(),
         native_to_surface: TiltAxes::default(),
     })
 }
@@ -1428,10 +1425,21 @@ mod tests {
     }
 
     #[test]
-    fn win32_pen_device_info_uses_win32_key_format() {
-        let desc = test_pen_device(3, 0x045e, 0x0999, "Surface Slim Pen", 99, 0);
-        let info = win32_pen_device_info(&desc);
-        assert_eq!(info.key, r#"win32:["045e","0999","Surface Slim Pen",99,0]"#);
+    fn win1_windows_pens_keep_the_keys_and_calibration_the_shipped_app_saved() {
+        let pen_id = "{4b1e7c5a-09d2-4f6e-8a3b-1c2d3e4f5a6b}";
+        let keyed = InputDevice { identity: content_input::DeviceIdentity { os_key: Some(pen_id.into()), ..Default::default() },
+            ..test_pen_device(3, 0x045e, 0x0999, "Windows Pen", 0, 0) };
+        let unkeyed = test_pen_device(4, 0, 0, "Windows Pen", 0, 0);
+        let (keyed, unkeyed) = (win32_pen_device_info(&keyed), win32_pen_device_info(&unkeyed));
+        assert_eq!((keyed.key.as_str(), keyed.label.as_str()), ("windows:pen:{4b1e7c5a-09d2-4f6e-8a3b-1c2d3e4f5a6b}", ""));
+        assert_eq!(unkeyed.key, "windows:pen");
+
+        let released = concat!(env!("CARGO_MANIFEST_DIR"), "/../layer-ui/tests/compat/1.1.0/settings.json");
+        let mut saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(released).unwrap()).unwrap();
+        let calibration = saved["tilt_calibrations"]["coverage"].clone();
+        saved["tilt_calibrations"][&keyed.key] = calibration.clone();
+        let settings = layer_ui::Settings::restore(&saved.to_string());
+        assert_eq!(settings.tilt_calibrations.get(&keyed.key), Some(&serde_json::from_value(calibration).unwrap()));
     }
 
     #[test]

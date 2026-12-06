@@ -419,3 +419,28 @@ fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
     assert_eq!(batches.try_iter().collect::<Vec<_>>(),
         [vec![PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Down], vec![PointerPhase::Move, PointerPhase::Move]]);
 }
+
+#[test]
+fn win3_a_session_end_returns_only_after_the_requested_close_has_closed_the_window() {
+    struct CloseFromOwner(Arc<dyn ctk_runtime::platform::ShellHandle>);
+    impl ContentEventSink for CloseFromOwner {
+        fn on_content_event(&self, event: RoutedContentEvent) {
+            if let RoutedContentEvent::RequestClose = event {
+                let shell = Arc::clone(&self.0);
+                std::thread::spawn(move || shell.send(ShellCmd::CloseWindow));
+            }
+        }
+    }
+    let window = NativeWindow::new("ctk.test.end-session");
+    let shell = Arc::clone(&window.ready.shell);
+    window.on_shell(move |cell, _| {
+        let mut state = cell.borrow_mut();
+        let (content, bind) = ContentSinkSlot::new();
+        bind.send(Arc::new(CloseFromOwner(shell))).unwrap();
+        state.content = content;
+        let shared = state.shared.clone();
+        state.content.sync(&shared);
+    });
+    window.message(WM_ENDSESSION, 1, 0);
+    assert!(!unsafe { IsWindow(Some(window.hwnd())) }.as_bool());
+}

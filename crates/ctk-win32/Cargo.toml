@@ -17,6 +17,7 @@ accesskit = "0.25"
 accesskit_windows = "0.35.2"
 windows-core = "0.62"
 windows = { version = "0.62.2", features = [
+    "Devices_Input",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectComposition",

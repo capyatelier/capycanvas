@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GWL_STYLE,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
+    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE,
@@ -171,6 +171,7 @@ pub(crate) fn ime_cursor_rect_physical(
 }
 
 const WM_APP_SHELL_CMD: u32 = WM_APP + 1;
+type PenDevice = (Arc<content_input::InputDevice>, content_input::SampleFlags);
 const WM_APP_BIND_CONTENT: u32 = WM_APP + 3;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -916,7 +917,8 @@ struct ShellState {
     open_paths: Option<(usize, OpenFileHandler)>,
     menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
-    pen_devices: HashMap<usize, (Arc<content_input::InputDevice>, content_input::SampleFlags)>,
+    pen_devices: HashMap<(usize, Option<Arc<str>>), PenDevice>,
+    pen_keys: HashMap<u32, Option<Arc<str>>>,
     pen_down_ids: HashMap<u32, bool>,
     next_press_gen: u64,
     active_win32_grants: HashMap<u64, (u64, bool)>,
@@ -1304,6 +1306,19 @@ impl ShellState {
         }
     }
 
+    fn request_close(cell: &RefCell<Self>, hwnd: HWND) {
+        let Ok(mut state) = cell.try_borrow_mut() else { return };
+        state.sync_content_sink();
+        let sink = state.content.sink().cloned();
+        drop(state);
+        match sink {
+            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose),
+            None => {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+        }
+    }
+
     fn drain_commands(cell: &RefCell<Self>, hwnd: HWND) {
         loop {
             let Ok(cmd) = cell.borrow().cmd_rx.try_recv() else { return };
@@ -1410,17 +1425,17 @@ impl ShellState {
         }
     }
 
-    fn pen_device_for(&mut self, handle: HANDLE) -> (Arc<content_input::InputDevice>, content_input::SampleFlags) {
-        let key = handle.0 as usize;
+    fn pen_device_for(&mut self, handle: HANDLE, pointer_id: u32) -> PenDevice {
+        let os_key = self.pen_keys.entry(pointer_id).or_insert_with(|| crate::pen_id::pointer_pen_id_key(pointer_id)).clone();
+        let id = self.pen_devices.len() as u64 + 1;
         self.pen_devices
-            .entry(key)
+            .entry((handle.0 as usize, os_key.clone()))
             .or_insert_with(|| {
-                let id = if key == 0 { 1 } else { key as u64 };
                 let mut info = POINTER_DEVICE_INFO::default();
                 let external = unsafe { GetPointerDevice(handle, &mut info) }.is_ok()
                     && info.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN;
                 (Arc::new(content_input::InputDevice {
-                    identity: content_input::DeviceIdentity { name: "Windows Pen".into(), serial: id, ..Default::default() },
+                    identity: content_input::DeviceIdentity { name: "Windows Pen".into(), os_key, ..Default::default() },
                     ..content_input::InputDevice::pen(
                         id,
                         content_input::Axes(content_input::Axes::PRESSURE.0 | content_input::Axes::TILT.0 | content_input::Axes::TWIST.0),
@@ -1474,7 +1489,7 @@ impl ShellState {
         let entries = &entries_buf[..(count as usize).min(entries_buf.len())];
         self.sync_content_sink();
         let modifiers = self.cached_modifiers;
-        let (device, device_flags) = self.pen_device_for(base.sourceDevice);
+        let (device, device_flags) = self.pen_device_for(base.sourceDevice, pointer_id);
         let device_id = device.id;
         self.contact_cursor_input(msg, Some(ctk::CursorDevice::Pen(device_id)));
         let scale = self.scale.max(0.5) as f32;
@@ -1590,6 +1605,9 @@ impl ShellState {
         }
         if let Some(time_ns) = leave {
             self.route_input(RouterInput::ContactLeave { contact: device_id, time_ns });
+        }
+        if msg == WM_POINTERLEAVE {
+            self.pen_keys.remove(&pointer_id);
         }
     }
 
@@ -1815,6 +1833,23 @@ impl ShellState {
             key,
             time_ns: qpc_now_ns(),
         });
+    }
+}
+
+fn dispatch_until_destroyed(hwnd: HWND) {
+    let mut msg = MSG::default();
+    while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        match unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 {
+            -1 => return,
+            0 => {
+                unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+                return;
+            }
+            _ => {
+                let _ = unsafe { TranslateMessage(&msg) };
+                unsafe { DispatchMessageW(&msg) };
+            }
+        }
     }
 }
 
@@ -2163,14 +2198,12 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CLOSE => {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                state.sync_content_sink();
-                if let Some(sink) = state.content.sink() {
-                    sink.on_content_event(RoutedContentEvent::RequestClose);
-                } else {
-                    let _ = unsafe { DestroyWindow(hwnd) };
-                }
-            }
+            ShellState::request_close(cell, hwnd);
+            return LRESULT(0);
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            ShellState::request_close(cell, hwnd);
+            dispatch_until_destroyed(hwnd);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -2357,6 +2390,7 @@ fn spawn_win32_shell_thread(
                     menu_popup: None,
                     tooltip_popup: None,
                     pen_devices: HashMap::new(),
+                    pen_keys: HashMap::new(),
                     pen_down_ids: HashMap::new(),
                     next_press_gen: 0,
                     active_win32_grants: HashMap::new(),
