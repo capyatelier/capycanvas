@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ctk_scene::IconId;
-use etagere::{AtlasAllocator, size2};
+use etagere::{AllocId, AtlasAllocator, Size, size2};
 use resvg::tiny_skia;
 use resvg::usvg;
 
@@ -52,6 +52,12 @@ struct IconKey {
     ink: Option<[u8; 3]>,
 }
 
+struct Slot {
+    entry: IconEntry,
+    alloc: AllocId,
+    used: u64,
+}
+
 fn has_own_colors(svg: &str) -> bool {
     ["fill=\"#", "stroke=\"#", "fill:#", "stroke:#"].iter().any(|attribute| svg.contains(attribute))
 }
@@ -66,8 +72,9 @@ pub(crate) struct IconAtlas {
     view: wgpu::TextureView,
     allocator: AtlasAllocator,
     icons: Option<Arc<dyn IconSet>>,
-    entries: HashMap<IconKey, IconEntry>,
+    entries: HashMap<IconKey, Slot>,
     raster_count: u64,
+    frame: u64,
 }
 
 impl IconAtlas {
@@ -94,6 +101,7 @@ impl IconAtlas {
             icons: None,
             entries: HashMap::new(),
             raster_count: 0,
+            frame: 0,
         }
     }
 
@@ -101,6 +109,21 @@ impl IconAtlas {
         self.icons = Some(icons);
         self.entries.clear();
         self.allocator.clear();
+    }
+
+    pub(crate) fn begin_frame(&mut self) {
+        self.frame += 1;
+    }
+
+    fn allocate(&mut self, size: Size) -> Option<etagere::Allocation> {
+        loop {
+            if let Some(alloc) = self.allocator.allocate(size) {
+                return Some(alloc);
+            }
+            let stale = self.entries.iter().filter(|(_, slot)| slot.used < self.frame).min_by_key(|(_, slot)| slot.used).map(|(&key, _)| key)?;
+            let slot = self.entries.remove(&stale)?;
+            self.allocator.deallocate(slot.alloc);
+        }
     }
 
     pub(crate) fn view(&self) -> &wgpu::TextureView {
@@ -126,8 +149,9 @@ impl IconAtlas {
             .or_else(|| window_control_svg(icon.as_str()))?;
         let ink = has_own_colors(svg_src).then(|| [0, 1, 2].map(|i| (tint[i].clamp(0.0, 1.0) * 255.0).round() as u8));
         let key = IconKey { icon, size_px, ink };
-        if let Some(&entry) = self.entries.get(&key) {
-            return Some((entry, ink.is_some()));
+        if let Some(slot) = self.entries.get_mut(&key) {
+            slot.used = self.frame;
+            return Some((slot.entry, ink.is_some()));
         }
         let normalized = tinted_svg(svg_src, ink);
         let options = usvg::Options::default();
@@ -144,9 +168,7 @@ impl IconAtlas {
 
         let alloc_w = size_px + ICON_PADDING * 2;
         let alloc_h = size_px + ICON_PADDING * 2;
-        let alloc = self
-            .allocator
-            .allocate(size2(alloc_w as i32, alloc_h as i32))?;
+        let alloc = self.allocate(size2(alloc_w as i32, alloc_h as i32))?;
         let x = alloc.rectangle.min.x as u32 + ICON_PADDING;
         let y = alloc.rectangle.min.y as u32 + ICON_PADDING;
 
@@ -194,7 +216,7 @@ impl IconAtlas {
             width: size_px,
             height: size_px,
         };
-        self.entries.insert(key, entry);
+        self.entries.insert(key, Slot { entry, alloc: alloc.id, used: self.frame });
         self.raster_count = self.raster_count.saturating_add(1);
         Some((entry, ink.is_some()))
     }

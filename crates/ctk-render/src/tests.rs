@@ -3433,3 +3433,25 @@ fn web2_a_pipeline_that_fails_to_compile_leaves_its_slot_empty_instead_of_stoppi
     assert!(!driver.renderer.pipelines_ready());
     assert_eq!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls, 0);
 }
+
+#[test]
+fn uc3_icon_atlas_keeps_room_for_this_frame_after_animated_sizes_fill_it() {
+    struct Dot;
+    impl crate::IconSet for Dot {
+        fn svg(&self, _: &str) -> Option<&'static str> {
+            Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle fill="currentColor" cx="8" cy="8" r="6"/></svg>"#)
+        }
+    }
+    let (device, queue) = headless_device();
+    let mut atlas = crate::icons::IconAtlas::new(&device);
+    atlas.register(Arc::new(Dot));
+    let (chevron, page) = (ctk_scene::IconId::from_static("chevron-down"), ctk_scene::IconId::from_static("page"));
+    for size in 24..=200 {
+        atlas.begin_frame();
+        assert!(atlas.get_or_rasterize(&queue, chevron, size, [1.0; 4]).is_some(), "a dialog opening at {size} px");
+    }
+    atlas.begin_frame();
+    for size in [32, 48, 96] {
+        assert!(atlas.get_or_rasterize(&queue, page, size, [1.0; 4]).is_some(), "the settled dialog's {size} px icon draws nothing");
+    }
+}

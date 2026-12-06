@@ -1699,6 +1699,7 @@ impl UiRenderer {
     ) -> u64 {
         let mut frame_allocs = 0u64;
         self.layer_cache.begin_frame();
+        self.icon_atlas.begin_frame();
         if self.shadow_atlas_full {
             self.shadow_atlas_full = false;
             let cur = self.layer_cache.frame();
