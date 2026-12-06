@@ -1,16 +1,17 @@
 use accesskit::NodeId;
 use ctk::a11y::keyed_node;
 use ctk::{
-    PointerPhase, PointerSource, ScrollAreaKey, ScrollView, Update,
+    PointerPhase, ScrollAreaKey, ScrollView, Update,
 };
 use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
-    BubbleAction, BubbleGrab, ContactPhase, Panel, ToolSetView, UiAction, UiSnapshot,
+    BubbleGrab, Panel, ToolSetView, UiSnapshot,
 };
 use layer_ui_kit::CapySeparator;
 use layer_ui_kit::components::controls::{ToolSetChoice, ToolSetMounted, ToolSetPart};
 
 use crate::a11y::{BRUSH_ROW_BASE, BRUSHES_LIST_NODE_ID, TOOL_GROUP_BASE};
+use crate::bubbles::BubblePull;
 use crate::hit::{ComponentKey, PanelSlot};
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{
@@ -26,28 +27,21 @@ pub struct ToolSetPanel {
 
 impl ToolSetPanel {
     pub fn new(scroll_key: ScrollAreaKey) -> Self { Self { scroll: ScrollView::new(scroll_key), press: None } }
-    pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.tearing) }
+    pub(crate) fn is_tearing(&self) -> bool { self.press.as_ref().is_some_and(|press| press.pull.is_pulled()) }
     pub(super) fn view(panel: Panel, snapshot: &UiSnapshot) -> &ToolSetView {
         snapshot.brush.tool_panels.view(panel, &snapshot.brush.tool_set)
     }
 }
 
 struct ChoicePress {
-    grab: BubbleGrab,
+    pull: BubblePull,
     choice_key: u64,
     source: ComponentKey,
-    contact: PointerSource,
-    bounds: Rect,
-    moved: bool,
-    tearing: bool,
 }
 
 impl ChoicePress {
-    fn drag(&self, phase: ContactPhase, event: &ctk::PointerEvent) -> AppIntent {
-        AppIntent::from(UiAction::Bubble { action: BubbleAction::Drag { grab: self.grab, phase, position: event.pos, viewport: event.viewport } })
-    }
     fn same_choice(&self, part: &PanelPart) -> bool {
-        matches!(part, PanelPart::ToolChoice { key, grab, source, .. } if *grab == self.grab && *source == self.source && *key == self.choice_key)
+        matches!(part, PanelPart::ToolChoice { key, grab, source, .. } if *grab == self.pull.grab && *source == self.source && *key == self.choice_key)
     }
 }
 
@@ -83,46 +77,32 @@ impl PanelModule for ToolSetPanel {
                     if self.press.is_some() { return Update::consumed(); }
                     if let Some(PanelPart::ToolChoice { key, grab, source, .. }) = part &&
                         let Some((_, bounds)) = ctx.hits.hit_path(event.pos, ctx.scroll_offsets).find(|(r, _)| r.owner == *source) {
-                        self.press = Some(ChoicePress { grab: *grab, choice_key: *key, source: *source, contact: event.source,
-                            bounds, moved: matches!(event.gesture, Some(ctk::GestureIntent::Drag(_))), tearing: false });
+                        self.press = Some(ChoicePress { pull: BubblePull::press(*grab, event, bounds), choice_key: *key, source: *source });
                         return Update::consumed().with_capture();
                     }
                 }
                 let Some(press) = self.press.as_mut() else {
                     return dispatch_standard_panel_event(Some(scroll), None, PanelEvent::Pointer { event, part, hit_rect, ctx });
                 };
-                if press.contact != event.source { return Update::consumed(); }
-                if press.tearing {
-                    let update = Update::intent(press.drag(super::pointer_to_contact(event.phase), event));
-                    if event.phase == PointerPhase::Move { return update; }
-                    self.press = None;
-                    return update.with_release();
-                }
-                match event.phase {
-                    PointerPhase::Move => {
-                        let hit = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::Action(press.choice_key));
-                        if !hit.and_then(|h| ctx.parts.with_panel(h, |_, part| press.same_choice(part))).unwrap_or(false) {
-                            self.press = None;
-                            return scroll.cancel_drag().with_release();
-                        }
-                        if press.moved && !press.bounds.contains(event.pos) {
-                            let mut update = scroll.cancel_drag();
-                            press.tearing = true;
-                            update.merge(Update::intent(press.drag(ContactPhase::Down, event)).with_intent(press.drag(ContactPhase::Move, event)).with_capture());
-                            return update;
-                        }
-                        Update::consumed()
-                    }
-                    PointerPhase::Up => {
-                        let release = (!press.moved).then(|| part.filter(|part| press.same_choice(part))).flatten();
+                if press.pull.contact() != event.source { return Update::consumed(); }
+                if event.phase == PointerPhase::Move && !press.pull.is_pulled() {
+                    let hit = ctx.parts.panel_hit(ctx.panel_mount, &PanelPartKey::Action(press.choice_key));
+                    if !hit.and_then(|h| ctx.parts.with_panel(h, |_, part| press.same_choice(part))).unwrap_or(false) {
                         self.press = None;
-                        let mut update = Update::consumed().with_release();
-                        if let Some(action) = release.and_then(PanelPart::button_action) { update.push_intent(AppIntent::from(action.clone())); }
-                        update
+                        return scroll.cancel_drag().with_release();
                     }
-                    PointerPhase::Cancel | PointerPhase::Leave => { self.press = None; scroll.cancel_drag().with_release() }
-                    PointerPhase::Down => unreachable!(),
                 }
+                let (step, mut update) = press.pull.track(event);
+                let click = (step == ctk::PullStep::Clicked).then(|| part.filter(|part| press.same_choice(part))).flatten();
+                match step {
+                    ctk::PullStep::Pulled => { let mut pulled = scroll.cancel_drag(); pulled.merge(update); return pulled; }
+                    ctk::PullStep::Pending | ctk::PullStep::Following => return update,
+                    ctk::PullStep::Cancelled => update.merge(scroll.cancel_drag()),
+                    ctk::PullStep::Clicked | ctk::PullStep::Released => {}
+                }
+                self.press = None;
+                if let Some(action) = click.and_then(PanelPart::button_action) { update.push_intent(AppIntent::from(action.clone())); }
+                update
             }
             other => dispatch_standard_panel_event(Some(scroll), None, other),
         }

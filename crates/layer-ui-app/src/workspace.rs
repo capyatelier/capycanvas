@@ -10,9 +10,9 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, EffectId, Radii, Rect, TransformId};
 use layer_ui::{
-    Axis, Bounds, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
+    Axis, Bounds, BubbleGrab, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DividerDrag, DockLayout, LayoutResolveInput, DrawerDismissal, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
-    ResizeEdge, ResolvedLayout, TabHit, UiAction, UiSnapshot, WorkspaceDragPresentation,
+    ResizeEdge, ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
     GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
@@ -166,6 +166,7 @@ pub struct WorkspaceController {
     pub(crate) tabs: DockTabScroll,
     size_transitions: DockLayoutMotion,
     resize_start: Option<(u32, Bounds, u64)>,
+    tile_pull: Option<crate::bubbles::BubblePull>,
 }
 impl WorkspaceController {
     pub fn new() -> Self { Self::default() }
@@ -488,9 +489,23 @@ impl WorkspaceController {
     }
 
     pub(crate) fn tile_pointer(
-        state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, pressed: Option<(Panel, u32, Rect)>,
+        state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, pressed: Option<(Panel, u32, ToolbarControl, Rect)>,
     ) -> Option<Update<AppIntent>> {
-        if let Some((panel, tile, grab)) = pressed.filter(|_| ctk::Pickup::Hold.lifts(ev)) {
+        if let Some(pull) = state.workspace.tile_pull.as_mut().filter(|_| ev.phase != PointerPhase::Down) {
+            let (step, update) = pull.track(ev);
+            if !matches!(step, ctk::PullStep::Pending | ctk::PullStep::Pulled | ctk::PullStep::Following) { state.workspace.tile_pull = None; }
+            return Some(update);
+        }
+        if let Some((panel, tile, _, grab)) = pressed.filter(|(.., control, _)| matches!(ev.gesture, Some(ctk::GestureIntent::Drag(_)))
+            && ev.phase == PointerPhase::Down && layer_ui::BubbleSource::tears_without_hold(*control)) {
+            let snapshot = layout.snapshot.as_ref()?;
+            let source = snapshot.layout.workspace.layout.panel_group(panel)
+                .and_then(|group| layout.resolved.as_ref()?.groups.iter().find(|g| g.id == group).map(|g| bounds_to_rect(g.bounds)))
+                .unwrap_or(grab);
+            state.workspace.tile_pull = Some(crate::bubbles::BubblePull::press(BubbleGrab::Tile { panel, tile }, ev, source));
+            return Some(Update::consumed().with_capture());
+        }
+        if let Some((panel, tile, _, grab)) = pressed.filter(|_| ctk::Pickup::Hold.lifts(ev)) {
             let (snapshot, original) = (layout.snapshot.as_ref()?, presented_resolver(layout)?);
             let item = DockItem::Tile { panel, tile };
             let kind = WorkspaceDrag::new(WorkspaceDragKind::WorkspaceItem {

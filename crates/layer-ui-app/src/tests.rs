@@ -12692,3 +12692,77 @@ fn brush_settings_tip_and_texture_tiles_show_their_uploaded_images_with_tips_in_
         assert_eq!(tint != [1.0; 4], mask, "{section:?}: tips are masks painted in the ink colour, textures are pictures");
     }
 }
+
+struct PainterHeader { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, tool: [f32; 2], mouse: bool, now: u64 }
+
+impl PainterHeader {
+    const VIEWPORT: [f32; 2] = [1200., 900.];
+    fn new(mouse: bool) -> Self {
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter);
+        let snap = apply_host_measurements(&mut session, Self::VIEWPORT, 1., 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(Self::VIEWPORT, 1., Some(true), 0);
+        let tool = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })).expect("brush tool");
+        Self { session, host, snap, tool: [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], mouse, now: 0 }
+    }
+    fn contact(&mut self, phase: ContactPhase, at: [f32; 2]) -> Vec<UiAction> {
+        self.now += 20_000_000;
+        let out = if self.mouse { self.host.pointer_event(phase, PointerButton::Primary, at, Self::VIEWPORT, self.now) }
+            else { self.host.touch_event(1, phase, at, Self::VIEWPORT, self.now) };
+        let actions: Vec<_> = out.into_ui_actions().collect();
+        for action in actions.iter().cloned() { self.session.dispatch(action).unwrap(); }
+        self.snap = Arc::new(self.snap.publish_session(&mut self.session, UiChange { regions: !0, ..Default::default() }, self.now));
+        self.host.update_snapshot(self.snap.clone(), self.now);
+        self.host.build_scene(Self::VIEWPORT, 1., Some(true), self.now);
+        actions
+    }
+}
+
+#[test]
+fn a_header_tool_pulled_into_the_canvas_takes_its_bubble() {
+    for mouse in [false, true] {
+        let mut h = PainterHeader::new(mouse);
+        let from = h.tool;
+        h.contact(ContactPhase::Down, from);
+        assert!(h.contact(ContactPhase::Move, [from[0], from[1] + ctk::PULL_OUT_THRESHOLD - 1.]).is_empty(), "{mouse}: within the threshold the source keeps the contact");
+        let pulled: Vec<_> = [[from[0], from[1] + 80.], [540., 495.]].into_iter().flat_map(|at| h.contact(ContactPhase::Move, at)).collect();
+        assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Header { .. }, phase: ContactPhase::Down, .. } })), "{mouse}: {pulled:?}");
+        assert!(h.session.bubble_placements().iter().any(|p| p.lifted), "{mouse}: the bubble follows before release");
+        let released = h.contact(ContactPhase::Up, [600., 535.]);
+        assert!(!released.iter().any(|a| matches!(a, UiAction::ActivateHeaderItem { .. })), "{mouse}: a pull is not a click");
+        assert_eq!(h.session.state().workspace.layout.bubbles.bubbles.len(), 1);
+    }
+}
+
+#[test]
+fn a_toolbar_tile_that_tears_without_hold_pulls_its_bubble_once_the_contact_leaves_its_toolbar() {
+    let viewport = [1200., 900.];
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], preset);
+        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1., Some(true), 0);
+        let Some((panel, tile, rect)) = host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit)? {
+            (panel, PanelPart::ToolbarTile { tile_id, control }) if control.slider().is_none() && layer_ui::BubbleSource::tears_without_hold(control) => Some((panel, tile_id, *rect)),
+            _ => None,
+        }) else { continue };
+        let area = snap.layout_input.resolve(viewport).work_area;
+        let canvas = [area.x + area.width * 0.5, area.y + area.height * 0.5];
+        let from = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let mut actions = Vec::new();
+        for (step, (phase, at)) in [(ContactPhase::Down, from), (ContactPhase::Move, [from[0] + 12., from[1] + 3.]), (ContactPhase::Move, [from[0] + 14., from[1] + 4.])].into_iter().enumerate() {
+            actions.extend(host.touch_event(1, phase, at, viewport, (step as u64 + 1) * 10_000_000).into_ui_actions());
+        }
+        assert!(!actions.iter().any(|a| matches!(a, UiAction::Bubble { .. } | UiAction::DragWorkspace { .. })), "{preset:?}: inside its toolbar the tile keeps the contact: {actions:?}");
+        let pulled: Vec<_> = host.touch_event(1, ContactPhase::Move, canvas, viewport, 40_000_000).into_ui_actions().collect();
+        let grab = BubbleGrab::Tile { panel, tile };
+        assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: g, phase: ContactPhase::Down, .. } } if *g == grab)), "{preset:?}: {pulled:?}");
+        let released: Vec<_> = host.touch_event(1, ContactPhase::Up, canvas, viewport, 50_000_000).into_ui_actions().collect();
+        assert!(released.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { phase: ContactPhase::Up, .. } })), "{preset:?}: {released:?}");
+        assert!(!host.has_pointer_capture());
+        return;
+    }
+    panic!("no preset shows a toolbar tile that tears without a hold");
+}

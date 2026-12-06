@@ -3301,3 +3301,25 @@ fn a_tap_only_control_shows_its_press_yields_unclaimed_drags_to_its_ancestor_and
         assert_eq!(pressed(&components), None);
     }
 }
+
+#[test]
+fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_release() {
+    use crate::{PULL_OUT_THRESHOLD, PullOut, PullStep};
+    let source = Rect::new(0., 0., 100., 40.);
+    let event = |phase, x: f32, y: f32| PointerEvent::touch(1, phase, [x, y], [400., 300.], 0);
+    let mut tap = PullOut::press(&event(PointerPhase::Down, 50., 20.), source);
+    assert_eq!(tap.track(&event(PointerPhase::Move, 50., 20. + PULL_OUT_THRESHOLD - 1.)), PullStep::Pending);
+    assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.)), PullStep::Clicked);
+
+    let mut pull = PullOut::press(&event(PointerPhase::Down, 50., 30.), source);
+    assert_eq!(pull.track(&event(PointerPhase::Move, 50., 39.)), PullStep::Pending, "the threshold alone keeps the source's contact");
+    assert_eq!(pull.track(&PointerEvent::touch(2, PointerPhase::Move, [50., 200.], [400., 300.], 0)), PullStep::Pending, "another contact cannot pull");
+    assert_eq!(pull.track(&event(PointerPhase::Move, 50., 41.)), PullStep::Pulled);
+    assert!(pull.is_pulled());
+    assert_eq!(pull.track(&event(PointerPhase::Move, 20., 10.)), PullStep::Following, "a pulled contact follows even back over its source");
+    assert_eq!(pull.track(&event(PointerPhase::Up, 20., 10.)), PullStep::Released);
+
+    let mut dragged = PullOut::press(&event(PointerPhase::Down, 10., 20.), source);
+    assert_eq!(dragged.track(&event(PointerPhase::Move, 30., 20.)), PullStep::Pending);
+    assert_eq!(dragged.track(&event(PointerPhase::Up, 30., 20.)), PullStep::Cancelled, "a drag inside the source is not a click");
+}

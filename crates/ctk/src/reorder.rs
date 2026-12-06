@@ -31,6 +31,45 @@ impl Pickup {
     }
 }
 
+pub const PULL_OUT_THRESHOLD: f32 = 8.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PullStep { Pending, Pulled, Following, Released, Clicked, Cancelled }
+
+#[derive(Clone, Copy, Debug)]
+pub struct PullOut {
+    origin: [f32; 2],
+    source: Rect,
+    contact: PointerSource,
+    moved: bool,
+    pulled: bool,
+}
+
+impl PullOut {
+    pub fn press(event: &PointerEvent, source: Rect) -> Self {
+        Self { origin: event.pos, source, contact: event.source, moved: false, pulled: false }
+    }
+
+    pub fn contact(&self) -> PointerSource { self.contact }
+    pub fn is_pulled(&self) -> bool { self.pulled }
+
+    pub fn track(&mut self, event: &PointerEvent) -> PullStep {
+        if event.source != self.contact { return PullStep::Pending; }
+        self.moved |= (event.pos[0] - self.origin[0]).hypot(event.pos[1] - self.origin[1]) >= PULL_OUT_THRESHOLD;
+        match event.phase {
+            PointerPhase::Move if self.pulled => PullStep::Following,
+            PointerPhase::Move if self.moved && !self.source.contains(event.pos) => {
+                self.pulled = true;
+                PullStep::Pulled
+            }
+            PointerPhase::Down | PointerPhase::Move => PullStep::Pending,
+            PointerPhase::Up if self.pulled => PullStep::Released,
+            PointerPhase::Up if !self.moved => PullStep::Clicked,
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => PullStep::Cancelled,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ReorderStep { Moved([f32; 2]), Dropped([f32; 2]), Cancelled }
 

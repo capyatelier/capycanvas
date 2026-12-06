@@ -121,7 +121,8 @@ impl Component for CapyComponent {
                     } else { G::NONE }
                 }
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
-                P::ToolbarTile { control, .. } if control.slider().is_none() => ctk::Pickup::Hold.offers(),
+                P::ToolbarTile { control, .. } if control.slider().is_none() =>
+                    ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { G::DRAG } else { G::NONE },
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
                 p if (p.is_button() || matches!(p, P::Menu { .. })) && direct_touch => G::TAP_YIELDING_DRAGS,
                 _ => return None,
@@ -297,8 +298,8 @@ impl CapyComponent {
                 if let I::Pointer(ev, _) = input {
                     let layout = ctx.layout_arc();
                     let tile = down_hit.and_then(|hit| layout.parts.panel_for_mount(mount, hit)).and_then(|p| match p {
-                        PanelPart::ToolbarTile { tile_id, control } if control.slider().is_none() => Some(tile_id), _ => None });
-                    if let Some(update) = WorkspaceController::tile_pointer(ctx.state_mut(), &layout, ev, tile.map(|tile| (*panel, tile, hit_rect))) {
+                        PanelPart::ToolbarTile { tile_id, control } if control.slider().is_none() => Some((tile_id, control)), _ => None });
+                    if let Some(update) = WorkspaceController::tile_pointer(ctx.state_mut(), &layout, ev, tile.map(|(tile, control)| (*panel, tile, control, hit_rect))) {
                         return update;
                     }
                 }

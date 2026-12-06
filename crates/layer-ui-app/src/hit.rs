@@ -1,6 +1,6 @@
 use ctk::{LocalHit, OwnedHits};
 use ctk::WindowControlButton;
-use layer_ui::{ApplicationMenu, CloseDecision, ColorSlot, DrawerAnchor, Panel};
+use layer_ui::{ApplicationMenu, CloseDecision, ColorSlot, DrawerAnchor, Panel, ToolbarControl};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DrawerId {
@@ -57,6 +57,7 @@ pub enum TargetQuery {
     Tab(Panel),
     Collapsed(Panel),
     Bubble(u32),
+    HeaderTool(ToolbarControl),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

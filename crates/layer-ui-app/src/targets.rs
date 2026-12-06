@@ -379,6 +379,8 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::Tab(pan) => fw(&|w| matches!(w, WP::PanelTab { panel, .. } if *panel == pan)),
         Q::Collapsed(pan) => fw(&|w| matches!(w, WP::CollapsedColumnIcon { panel, .. } if *panel == pan)),
         Q::Bubble(id) => bubble_face_rect(layout, id),
+        Q::HeaderTool(tool) => h.iter().find_map(|(r, x)| matches!(p.header(*x),
+            Some(HeaderPart::Item { item: HeaderItem::Tool { control }, .. }) if control == tool).then_some(*r)),
     }
 }
 

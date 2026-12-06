@@ -23,6 +23,35 @@ use crate::{
 
 const BUBBLE_NODE_BASE: u64 = 85_000;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BubblePull {
+    pub(crate) grab: BubbleGrab,
+    pull: ctk::PullOut,
+}
+
+impl BubblePull {
+    pub(crate) fn press(grab: BubbleGrab, event: &PointerEvent, source: ctk_scene::Rect) -> Self {
+        Self { grab, pull: ctk::PullOut::press(event, source) }
+    }
+    pub(crate) fn contact(&self) -> ctk::PointerSource { self.pull.contact() }
+    pub(crate) fn is_pulled(&self) -> bool { self.pull.is_pulled() }
+    pub(crate) fn track(&mut self, event: &PointerEvent) -> (ctk::PullStep, Update<AppIntent>) {
+        use ctk::PullStep as S;
+        let pulled = self.pull.is_pulled();
+        let drag = |phase| AppIntent::from(UiAction::Bubble { action: BubbleAction::Drag { grab: self.grab, phase, position: event.pos, viewport: event.viewport } });
+        let step = self.pull.track(event);
+        let update = match step {
+            S::Pulled => Update::intent(drag(ContactPhase::Down)).with_intent(drag(ContactPhase::Move)).with_capture(),
+            S::Following => Update::intent(drag(ContactPhase::Move)),
+            S::Released => Update::intent(drag(ContactPhase::Up)).with_release(),
+            S::Cancelled if pulled => Update::intent(drag(ContactPhase::Cancel)).with_release(),
+            S::Cancelled | S::Clicked => Update::consumed().with_release(),
+            S::Pending => Update::consumed(),
+        };
+        (step, update)
+    }
+}
+
 pub use layer_ui_kit::components::bubble::BubblePart;
 
 impl BubbleBinding for AppIntent {
