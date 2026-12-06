@@ -4,13 +4,13 @@ use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use content_input::PenPhase;
 use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
 use ctk_runtime::linux::thread_cpu_ms;
-use ctk_runtime::shell::InactiveAccessibility;
+use ctk_runtime::shell::{ContentSinkSlot, InactiveAccessibility};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
-    ContactInput, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput, TouchInput,
+    ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput,
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
@@ -145,8 +145,7 @@ struct ShellState {
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
     router: InputRouter,
-    content_sink: Option<Arc<dyn ContentEventSink>>,
-    content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
+    content: ContentSinkSlot,
     cmd_rx: mpsc::Receiver<ShellCmd>,
     stopped: Arc<AtomicBool>,
     view: ViewState,
@@ -167,21 +166,14 @@ impl ShellState {
         Point::<PhysicalPx>::from_array(physical).to_logical(OutputScale::new(self.scale())).to_array()
     }
 
-    fn sync_content_sink(&mut self) {
-        while let Ok(sink) = self.content_bind_rx.try_recv() {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
-            self.content_sink = Some(sink);
-        }
-    }
-
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
+        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content.sink(), action) {
             self.close_popup(surface.slot, Some(surface.generation), false);
         }
     }
 
     fn route_input(&mut self, input: RouterInput) {
-        self.sync_content_sink();
+        self.content.sync(&self.shared);
         let mut actions = Vec::new();
         self.router.handle(input, |action| actions.push(action));
         for action in actions {
@@ -227,10 +219,7 @@ impl ShellState {
         self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
-        self.sync_content_sink();
-        if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
-        }
+        self.content.send_geometry(&self.shared);
     }
 
     fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
@@ -305,10 +294,7 @@ impl ShellState {
                 ShellCmd::ClosePopup { slot, generation } => self.close_popup(slot, Some(generation), false),
                 ShellCmd::SetCursor(decision) => *self.shared.telemetry.current_cursor.lock().unwrap() = decision.for_device(ctk::CursorDevice::Pointer),
                 ShellCmd::RequestClose => {
-                    self.sync_content_sink();
-                    if let Some(sink) = &self.content_sink {
-                        sink.on_content_event(RoutedContentEvent::RequestClose);
-                    }
+                    self.content.request_close(&self.shared);
                 }
                 ShellCmd::CloseWindow => {
                     self.shared.telemetry.closed.store(true, Ordering::Release);
@@ -492,7 +478,7 @@ fn spawn_shell_thread(
     ui_tx: ShellUiSender,
 ) -> Result<SpawnedShell<AndroidEmbeddedSurface>, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<ShellReady<AndroidEmbeddedSurface>, String>>();
-    let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
+    let (content, content_bind_tx) = ContentSinkSlot::new();
     let thread = std::thread::Builder::new()
         .name("ctk-android-shell".into())
         .spawn(move || {
@@ -537,8 +523,7 @@ fn spawn_shell_thread(
                 shared,
                 comp_tx,
                 ui_tx,
-                content_sink: None,
-                content_bind_rx,
+                content,
                 cmd_rx,
                 stopped,
                 view: ViewState::default(),
@@ -558,7 +543,7 @@ fn spawn_shell_thread(
                 looper.poll();
                 state.drain_events();
                 state.drain_commands();
-                state.sync_content_sink();
+                state.content.sync(&state.shared);
                 clock.service(state.view.visible);
             }
             host.disconnect();

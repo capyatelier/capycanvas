@@ -1,4 +1,5 @@
 use super::*;
+use ctk_runtime::router::ContentEventSink;
 use ctk_runtime::state::SurfaceConfigure;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, CWPSTRUCT, GetCursor, GetWindowThreadProcessId,
@@ -402,7 +403,11 @@ fn a_two_finger_pointer_frame_reaches_the_canvas_as_one_batch() {
     let [left, right] = [[300., 200.], [400., 200.]].map(|point| window.screen_point(point));
     window.on_shell(move |cell, _| {
         let mut state = cell.borrow_mut();
-        state.content_sink = Some(Arc::new(Batches(sent)));
+        let (content, bind) = ContentSinkSlot::new();
+        bind.send(Arc::new(Batches(sent))).unwrap();
+        state.content = content;
+        let shared = state.shared.clone();
+        state.content.sync(&shared);
         let info = |id, frame, point: POINT, flags| POINTER_INFO { pointerType: PT_TOUCH, pointerId: id, frameId: frame,
             ptPixelLocation: point, pointerFlags: POINTER_FLAGS(flags), ..Default::default() };
         state.route_touch_frame(WM_POINTERDOWN, 61, &[info(61, 1, left, DOWN)]);

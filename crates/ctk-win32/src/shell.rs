@@ -12,13 +12,14 @@ use ctk::{
     PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect};
+use ctk_runtime::shell::ContentSinkSlot;
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, LoopWaker, PopupAck, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
 };
 use ctk_runtime::router::{
-    ContactInput, ContentEventSink, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
+    ContactInput, InputRouter, InputTimestamp, PenPhase, RoutedContentEvent, RouterAction, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase,
     ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
@@ -913,8 +914,7 @@ struct ShellState {
     comp_tx: CompSender,
     ui_tx: ShellUiSender,
     router: InputRouter,
-    content_sink: Option<Arc<dyn ContentEventSink>>,
-    content_bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
+    content: ContentSinkSlot,
     cmd_rx: mpsc::Receiver<ShellCmd>,
     dcomp: Arc<Mutex<DCompTree>>,
     a11y: Win32ShellA11y,
@@ -1080,14 +1080,11 @@ impl ShellState {
     }
 
     fn sync_content_sink(&mut self) {
-        while let Ok(sink) = self.content_bind_rx.try_recv() {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
-            self.content_sink = Some(sink);
-        }
+        self.content.sync(&self.shared);
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
+        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content.sink(), action) {
             self.close_popup_if_generation(surface.slot, Some(surface.generation), false);
         }
     }
@@ -1170,10 +1167,7 @@ impl ShellState {
         self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
-        self.sync_content_sink();
-        if let Some(sink) = &self.content_sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: self.shared.shell.layout.load_full() });
-        }
+        self.content.send_geometry(&self.shared);
     }
 
     fn commit_popup_placement(&self) {
@@ -1371,10 +1365,8 @@ impl ShellState {
                 }
                 ShellCmd::RequestClose => {
                     let mut state = cell.borrow_mut();
-                    state.sync_content_sink();
-                    if let Some(sink) = &state.content_sink {
-                        sink.on_content_event(RoutedContentEvent::RequestClose);
-                    }
+                    let ShellState { content, shared, .. } = &mut *state;
+                    content.request_close(shared);
                 }
                 ShellCmd::CloseWindow => {
                     let _ = unsafe { DestroyWindow(hwnd) };
@@ -2106,7 +2098,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLOSE => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.sync_content_sink();
-                if let Some(sink) = &state.content_sink {
+                if let Some(sink) = state.content.sink() {
                     sink.on_content_event(RoutedContentEvent::RequestClose);
                 } else {
                     let _ = unsafe { DestroyWindow(hwnd) };
@@ -2142,7 +2134,7 @@ fn spawn_win32_shell_thread(
     ui_tx: ShellUiSender,
 ) -> Result<SpawnedShell<Win32EmbeddedSurface>, String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<ShellReady<Win32EmbeddedSurface>, String>>();
-    let (content_bind_tx, content_bind_rx) = mpsc::channel::<Arc<dyn ContentEventSink>>();
+    let (content, content_bind_tx) = ContentSinkSlot::new();
     let (cmd_tx, cmd_rx) = mpsc::channel::<ShellCmd>();
     let hwnd_atomic = Arc::new(AtomicUsize::new(0));
     let hwnd_for_shell = Arc::clone(&hwnd_atomic);
@@ -2286,8 +2278,7 @@ fn spawn_win32_shell_thread(
                     comp_tx,
                     ui_tx,
                     router,
-                    content_sink: None,
-                    content_bind_rx,
+                    content,
                     cmd_rx,
                     dcomp,
                     a11y,

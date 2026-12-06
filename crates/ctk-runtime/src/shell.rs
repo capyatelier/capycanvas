@@ -13,29 +13,41 @@ use ctk_scene::{Rect, Size};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
-pub struct ShellLink {
-    pub core: Arc<RuntimeCore>,
-    pub comp_tx: CompSender,
-    pub ui_tx: ShellUiSender,
+pub struct ContentSinkSlot {
     bind_rx: mpsc::Receiver<Arc<dyn ContentEventSink>>,
     sink: Option<Arc<dyn ContentEventSink>>,
     close_requested: bool,
 }
 
-impl ShellLink {
-    pub fn new(
-        core: Arc<RuntimeCore>,
-        comp_tx: CompSender,
-        ui_tx: ShellUiSender,
-    ) -> (Self, mpsc::Sender<Arc<dyn ContentEventSink>>) {
+impl ContentSinkSlot {
+    pub fn new() -> (Self, mpsc::Sender<Arc<dyn ContentEventSink>>) {
         let (bind_tx, bind_rx) = mpsc::channel();
-        (Self { core, comp_tx, ui_tx, bind_rx, sink: None, close_requested: false }, bind_tx)
+        (Self { bind_rx, sink: None, close_requested: false }, bind_tx)
     }
 
-    pub fn sync_sink(&mut self) {
-        let layout = self.core.shell.layout.load_full();
+    pub fn sync(&mut self, core: &RuntimeCore) {
+        let layout = core.shell.layout.load_full();
         if self.bind() && layout.configured && let Some(sink) = &self.sink {
             sink.on_content_event(RoutedContentEvent::ContentGeometry { layout });
+        }
+    }
+
+    pub fn send_geometry(&mut self, core: &RuntimeCore) {
+        self.bind();
+        if let Some(sink) = &self.sink {
+            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout: core.shell.layout.load_full() });
+        }
+    }
+
+    pub fn sink(&self) -> Option<&Arc<dyn ContentEventSink>> {
+        self.sink.as_ref()
+    }
+
+    pub fn request_close(&mut self, core: &RuntimeCore) {
+        self.sync(core);
+        match &self.sink {
+            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose),
+            None => self.close_requested = true,
         }
     }
 
@@ -50,25 +62,43 @@ impl ShellLink {
         }
         bound
     }
+}
+
+pub struct ShellLink {
+    pub core: Arc<RuntimeCore>,
+    pub comp_tx: CompSender,
+    pub ui_tx: ShellUiSender,
+    content: ContentSinkSlot,
+}
+
+impl ShellLink {
+    pub fn new(
+        core: Arc<RuntimeCore>,
+        comp_tx: CompSender,
+        ui_tx: ShellUiSender,
+    ) -> (Self, mpsc::Sender<Arc<dyn ContentEventSink>>) {
+        let (content, bind_tx) = ContentSinkSlot::new();
+        (Self { core, comp_tx, ui_tx, content }, bind_tx)
+    }
+
+    pub fn sync_sink(&mut self) {
+        self.content.sync(&self.core);
+    }
 
     pub fn route(&mut self, router: &mut InputRouter, input: RouterInput) -> Vec<PopupSurface> {
         self.sync_sink();
         let mut dismissed = Vec::new();
-        let sink = self.sink.as_ref();
+        let sink = self.content.sink();
         router.handle(input, |action| dismissed.extend(dispatch_content_action(sink, action)));
         dismissed
     }
 
     pub fn sink(&self) -> Option<&Arc<dyn ContentEventSink>> {
-        self.sink.as_ref()
+        self.content.sink()
     }
 
     pub fn request_close(&mut self) {
-        self.sync_sink();
-        match &self.sink {
-            Some(sink) => sink.on_content_event(RoutedContentEvent::RequestClose),
-            None => self.close_requested = true,
-        }
+        self.content.request_close(&self.core);
     }
 
     pub fn publish_layout(&mut self, layout: ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> SurfaceConfigure {
@@ -83,10 +113,7 @@ impl ShellLink {
         self.core.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
-        self.bind();
-        if let Some(sink) = &self.sink {
-            sink.on_content_event(RoutedContentEvent::ContentGeometry { layout });
-        }
+        self.content.send_geometry(&self.core);
         configure
     }
 }
