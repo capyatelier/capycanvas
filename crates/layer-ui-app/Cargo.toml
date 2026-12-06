@@ -16,4 +16,5 @@ serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }
+serde_json = "1"
 layer-render = { path = "../layer-render" }

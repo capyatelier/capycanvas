@@ -2409,6 +2409,7 @@ dependencies = [
  "layer-ui-kit",
  "proc-macro2",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

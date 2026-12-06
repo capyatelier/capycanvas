@@ -6401,6 +6401,14 @@ fn layer_ui_app_boundary_scan_forbids_raw_style_and_draw_cmds() {
     ui_boundary::scan();
 }
 
+#[path = "../../../tools/validation/layering.rs"]
+mod layering;
+
+#[test]
+fn l0_workspace_crates_keep_ctk_shells_and_shared_policy_apart() {
+    layering::check();
+}
+
 #[test]
 fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
     use ctk::{ColorTokens, DefaultTheme, Tokens};
