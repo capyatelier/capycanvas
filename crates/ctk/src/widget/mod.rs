@@ -25,7 +25,7 @@ pub use range_slider::{
     RANGE_SLIDER_INSET, RangeSlider, RangeSliderLayout, RangeSliderOutcome, RangeSliderState,
     RangeSliderStyle,
 };
-pub use scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar, ScrollbarPresentation, ScrollbarTrack};
+pub use scrollbar::{ScrollAreaKey, ScrollBinding, Scrollbar, ScrollbarPresentation, ScrollbarTrack, reveal_delta};
 pub use segmented::{SegmentedControl, SegmentedItem, SegmentedOptions};
 pub use separator::Separator;
 pub use slider::{AxisSlider, CompactSlider, LabeledSlider, LabeledSliderLayout, slider_thumb_offset};

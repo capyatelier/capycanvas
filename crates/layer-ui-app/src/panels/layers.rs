@@ -133,6 +133,7 @@ pub struct LayersPanel {
     optimistic_rename_layer: Option<u64>,
     last_layer_click: DoubleClickTracker<u64>,
     revision: u64,
+    pub(super) revealed: Option<(u64, Option<u64>)>,
 }
 
 fn layer_msg(action: LayerAction) -> AppIntent { AppIntent::from(UiAction::Layer { action }) }
@@ -146,8 +147,19 @@ impl LayersPanel {
             numbers: NumericPanelControls::new(layer_ui::Panel::Layers, secondary),
             rename_node: crate::panel_ctx::scoped_panel_node(secondary, LAYER_RENAME_NODE_ID), inline_rename: None, rename: TextField::default(),
             optimistic_rename_layer: None, last_layer_click: DoubleClickTracker::new(),
-            revision: 0,
+            revision: 0, revealed: None,
         }
+    }
+
+    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, card: &layer_ui::BubbleCard) {
+        let (document, m) = (&snapshot.document, &layer_ui_kit::CAPY_METRICS);
+        let epoch = document.document_file.epoch;
+        let target = (epoch, document.layer_tools.editing_layer.as_ref().map(|layer| layer.id));
+        let Some(index) = document.layer_tools.drawer_reveal_row(&document.layers, epoch, self.revealed.replace(target)) else { return };
+        let list = LayerPanelLayout::bubble_card(card.size, card.full, m).list;
+        let (row, offset) = (m.layer_row_height, self.scroll.offset_y());
+        let height = document.layer_tools.presented_rows(&document.layers) as f32 * row;
+        self.scroll.sync_offset(offset + ctk::widget::reveal_delta(index as f32 * row, row, offset, list.height), Some(height - list.height));
     }
 
     fn open_footer_more(part: &PanelPart, anchor: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {

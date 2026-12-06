@@ -449,6 +449,50 @@ mod tests {
     }
 
     #[test]
+    fn lb2_a_layers_card_scrolls_the_editing_layer_into_view_like_gtk() {
+        use crate::{hit::{ComponentKey, PanelSlot}, panels::PanelPart};
+        use layer_ui::{LayerAction, Panel};
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let control = ToolbarControl::Panel { panel: Panel::Layers };
+        layout.insert_tools(Panel::Toolbar, None, &[control]).unwrap();
+        let grab = layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| t.control == control)?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        }).expect("layers bubble tile");
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        for _ in 0..28 { session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap(); }
+        let bottom = session.state().layers.last().unwrap().id;
+        session.dispatch(UiAction::Layer { action: LayerAction::Select { id: bottom, mask: false } }).unwrap();
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        if session.bubbles().iter().find(|b| b.id == id).unwrap().card.is_none() {
+            session.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id, position: [0.; 2] } }).unwrap();
+        }
+        let layers_key = ComponentKey::Panel(PanelSlot::Bubble(id), Panel::Layers);
+        let mut host = WorkspaceHost::new();
+        let s0 = snap(&mut session, None, 1);
+        host.update_snapshot(s0.clone(), 0);
+        let built = host.build_scene(vp, 1., Some(true), 0);
+        if let Some(measure) = built.actions.iter().find(|a| matches!(a, UiAction::Bubble { action: BubbleAction::MeasureCard { .. } })) {
+            session.dispatch(measure.clone()).unwrap();
+        }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        host.update_snapshot(s1, 1);
+        host.build_scene(vp, 1., Some(true), 1);
+        let layout = host.latest_layout();
+        let list = layout.hits.iter_entries().find_map(|(r, _, owner, hit)| (*owner == layers_key
+            && matches!(layout.parts.panel(*hit)?.1, PanelPart::ScrollArea { .. })).then_some(*r)).expect("the card's layer list");
+        let row = layout.hits.iter_entries().find_map(|(r, _, owner, hit)| (*owner == layers_key
+            && matches!(layout.parts.panel(*hit)?.1, PanelPart::LayerRow { id, .. } if id == bottom)).then_some(*r)).expect("the editing row is mounted");
+        let offset = layout.scroll_bindings.iter().find(|(_, binding)| binding.viewport_rect == list).map_or(0.0, |(_, binding)| binding.built_offset_y);
+        assert!(offset > 0.0, "the list scrolled to the bottom layer");
+        assert!(row.y - offset >= list.y - 0.5 && row.max_y() - offset <= list.max_y() + 0.5, "the editing row is in view: {row:?} {list:?} {offset}");
+    }
+
+    #[test]
     fn mounted_layer_bubble_measures_scrolls_restores_focus_and_retires_its_real_panel() {
         use crate::{hit::{ComponentKey, PanelSlot}, panels::PanelPart};
         use layer_ui::{LayerAction, Panel};

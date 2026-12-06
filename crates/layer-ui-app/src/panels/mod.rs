@@ -743,6 +743,7 @@ impl PanelRegistry {
                 && let Some(scroll) = body.scroll_mut()
             {
                 scroll.sync_offset(index as f32 * CAPY_METRICS.layer_row_height + anchor.within, None);
+                if let PanelBody::Layers(layers) = &mut body { layers.revealed = Some((anchor.target.1, anchor.target.2)); }
             }
             new_mounts.push(mount);
             let show_indicator = mouse_scrollbars && body.scroll().is_some();
@@ -767,6 +768,12 @@ impl PanelRegistry {
             }
             for mount in new_mounts {
                 self.instances.get_mut(&mount).unwrap().body.reconcile(snap, scale, Some(mount) == owner);
+            }
+            for instance in self.instances.values_mut() {
+                let (PanelSlot::Bubble(id), PanelBody::Layers(layers)) = (instance.slot, &mut instance.body) else { continue };
+                if let Some(card) = snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()) {
+                    layers.reveal_editing_row(snap, card);
+                }
             }
         }
     }
