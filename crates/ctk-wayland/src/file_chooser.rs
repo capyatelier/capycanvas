@@ -24,11 +24,15 @@ fn options(request: &FileChooserRequest) -> HashMap<&'static str, Value<'_>> {
     let filters: Vec<(String, Vec<(u32, String)>)> = request.filters.iter()
         .map(|filter| (filter.name.to_string(), filter.extensions.iter().map(|extension| (0, glob(extension))).collect()))
         .collect();
+    let current = filters.first().cloned();
     let mut options = HashMap::from([
         ("modal", Value::from(true)),
         ("accept_label", Value::from(&*request.accept_label)),
         ("filters", Value::from(filters)),
     ]);
+    if let Some(current) = current {
+        options.insert("current_filter", Value::from(current));
+    }
     if let Some(folder) = request.folder.as_ref().and_then(|folder| folder.local_path()) {
         options.insert("current_folder", Value::from(folder.as_os_str().as_bytes().iter().copied().chain([0]).collect::<Vec<u8>>()));
     }
@@ -64,8 +68,7 @@ async fn portal_request(connection: &Connection, parent: &str, request: &FileCho
             let files = uris.iter().map(|uri| file_path(uri).map(FileHandle::local)).collect::<Result<Vec<_>, _>>().map_err(zbus::Error::Failure)?;
             Ok(if files.is_empty() { FileChoice::Cancelled } else { FileChoice::Selected(files) })
         }
-        1 => Ok(FileChoice::Cancelled),
-        _ => Err(zbus::Error::Failure("File chooser failed".into())),
+        _ => Ok(FileChoice::Cancelled),
     }
 }
 
@@ -100,6 +103,8 @@ mod tests {
         assert!(bool::try_from(&options["modal"]).unwrap());
         let filters: Vec<(String, Vec<(u32, String)>)> = options["filters"].try_clone().unwrap().try_into().unwrap();
         assert_eq!(filters, [("Drawings".to_owned(), vec![(0, glob("capy")), (0, glob("png"))])]);
+        let current: (String, Vec<(u32, String)>) = options["current_filter"].try_clone().unwrap().try_into().unwrap();
+        assert_eq!(current, filters[0], "the first filter starts selected, as GTK's default filter does");
     }
 
     #[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
@@ -145,7 +150,7 @@ mod tests {
         let choose = |request| choose("wayland:exported-owner", request);
         assert_eq!(choose(&save).unwrap(), FileChoice::Selected(vec![FileHandle::local("/tmp/test name.capy")]));
         assert_eq!(choose(&save).unwrap(), FileChoice::Cancelled);
-        assert!(choose(&save).is_err());
+        assert_eq!(choose(&save).unwrap(), FileChoice::Cancelled, "a portal interaction ended another way is dismissed, as in GTK");
         let open = FileChooserRequest { mode: FileChooserMode::Open { multiple: true }, folder: Some(FileHandle::local("/tmp/drawings")), ..save.clone() };
         assert_eq!(choose(&open).unwrap(), FileChoice::Selected(vec![FileHandle::local("/tmp/a.capy"), FileHandle::local("/tmp/b c.png")]));
     }
