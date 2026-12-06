@@ -25,6 +25,7 @@ pub(crate) struct OpenedWindow {
     pub(crate) link: Option<Retained<CADisplayLink>>,
     pub(crate) screen_extent: Option<[u32; 2]>,
     pub(crate) screen_ppi: Option<f32>,
+    pub(crate) form_factor: ctk_runtime::platform::FormFactor,
 }
 
 #[cfg(target_os = "macos")]

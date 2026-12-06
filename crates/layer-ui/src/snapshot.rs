@@ -195,6 +195,7 @@ pub struct UiSnapshot {
     pub application_menus: Arc<[(crate::ApplicationMenu, crate::ContextMenu)]>,
     pub zoom_menu: Option<Arc<crate::ZoomMenu>>,
     pub header_items: Arc<[crate::HeaderItemView]>,
+    pub phone_bar: Option<Arc<crate::PhoneBarView>>,
     toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
@@ -473,6 +474,7 @@ impl UiSnapshot {
             application_menus: Arc::from([]),
             zoom_menu: None,
             header_items: Arc::from([]),
+            phone_bar: None,
             toolbar_tiles: Self::resolve_toolbar_tiles(state),
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
@@ -681,6 +683,7 @@ impl UiSnapshot {
             application_menus: Arc::clone(&self.application_menus),
             zoom_menu: self.zoom_menu.clone(),
             header_items: self.header_items.clone(),
+            phone_bar: self.phone_bar.clone(),
             toolbar_tiles: if toolbar_context_changed || has(regions::LAYOUT | regions::COMMANDS | regions::BRUSH | regions::SETTINGS | regions::CUSTOMIZATION) {
                 Self::resolve_toolbar_tiles(state)
             } else { self.toolbar_tiles.clone() },
@@ -808,9 +811,11 @@ impl UiSnapshot {
         }
         if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();
+            next.phone_bar = session.state().phone_bar().map(Arc::new);
             let layout = &session.state().workspace.layout;
             let anchors = layout.header.entries().map(|entry| crate::DrawerAnchor::Header { id: entry.id })
-                .chain(layout.panels.iter().flat_map(|panel| panel.tiles().iter().map(|tile| crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id })));
+                .chain(layout.panels.iter().flat_map(|panel| panel.tiles().iter().map(|tile| crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id })))
+                .chain(layout.phone.iter().flatten().map(|tile| crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }));
             next.tool_menus = anchors.filter(|anchor| layout.anchor_control(*anchor).is_some_and(|control| control.opens_menu() || control.has_variants()))
                 .filter_map(|anchor| session.tool_variants_menu(anchor).ok().map(|menu| (anchor, menu))).collect::<Vec<_>>().into();
         }

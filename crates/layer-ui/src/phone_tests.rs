@@ -432,7 +432,7 @@ fn phone_metrics_are_host_reports_while_rendering_is_suspended() {
         assert_eq!(s.state.phone.insets, [19., 7., 13., 5.]);
         assert_eq!(s.state.phone.native, [32., 16.]);
         assert_eq!(s.state.phone.native_counts, [1, 1]);
-        assert!(s.state.phone.movable);
+        assert_eq!(s.state.phone.movable, s.finger.device == DeviceClass::Desktop, "{platform:?}: only desktop windows move from the bars");
         assert!(!s.state.phone.swapped);
     }
 }
@@ -1702,4 +1702,16 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
     assert_eq!(windows.state.workspace.layout.floating.len(), 1);
     assert!(windows.layout(narrow).groups.iter().any(|g| g.id == win_group && g.floating));
     drag(&mut windows, win_item, ContactPhase::Up, pull, narrow).unwrap();
+}
+
+#[test]
+fn only_desktop_windows_take_a_move_band_from_the_phone_bars() {
+    for (device, movable) in [(DeviceClass::Desktop, true), (DeviceClass::Phone, false), (DeviceClass::Tablet, false)] {
+        let mut s = phone_session([891, 412]);
+        let _ = s.set_device_class(device);
+        s.dispatch(UiAction::Phone { action: PhoneAction::Metrics { safe_area: [0.; 4], keyboard: 0., corners: [0.; 4],
+            native: [0.; 2], native_counts: [0; 2], insets: [0.; 4], movable: true } }).unwrap();
+        assert_eq!(s.state.phone.movable, movable, "{device:?}");
+        assert_eq!(s.phone_layout().unwrap().title.width > 0., movable, "{device:?}");
+    }
 }

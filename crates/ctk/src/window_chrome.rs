@@ -191,6 +191,12 @@ impl WindowControlOrder {
     }
 }
 
+impl WindowControlOrder {
+    pub fn side(self, side: usize, chrome: WindowChromeState) -> impl Iterator<Item = WindowControlButton> + Clone {
+        self.groups.get(side).copied().unwrap_or_default().into_iter().flatten().filter(move |button| chrome.has_button(*button))
+    }
+}
+
 impl Default for WindowControlOrder {
     fn default() -> Self { Self::RIGHT }
 }
@@ -315,40 +321,52 @@ impl<C: Copy> WindowControls<C> {
         let layout = self.metrics.layout_ordered(self.viewport_width, self.chrome, order);
         let mut bounds = Rect::ZERO;
         for &(button, rect) in layout.as_slice() {
-            let class = if button == WindowControlButton::Close {
-                self.class_close
-            } else {
-                self.class_standard
-            };
-            let state = window_control_interaction(bind(ctx, button, rect));
-            let style = theme.window_controls_style(class, ctx.tone, state);
-            ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
-            let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
-            let disc_d = (style.icon_size + 2.0 * style.disc_padding).min(rect.width).min(rect.height);
-            let disc_rect = Rect::new(
-                rect.x + (rect.width - disc_d) * 0.5,
-                rect.y + (rect.height - disc_d) * 0.5,
-                disc_d,
-                disc_d,
-            );
-            let icon_name = match button {
-                WindowControlButton::Minimize => style.minimize_icon,
-                WindowControlButton::Maximize if self.chrome.maximized => style.restore_icon,
-                WindowControlButton::Maximize => style.maximize_icon,
-                WindowControlButton::Close => style.close_icon,
-            };
-            ctx.declare(disc_rect)
-                .shape(ShapeKind::Circle)
-                .radius(disc_d * 0.5)
-                .fill(disc_fill)
-                .border(style.disc_border)
-                .focus_ring(style.focus_ring)
-                .icon(icon_name, style.icon_color, Some(style.icon_size))
-                .finish();
+            let state = bind(ctx, button, rect);
+            self.paint_button(ctx, theme, button, rect, state);
             bounds = if bounds.is_empty() { rect } else { bounds.union(rect) };
-            ctx.record_damage(rect);
         }
         bounds
+    }
+
+    pub fn paint_button<T, O, Th: WindowControlsCatalog<Class = C>>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &Th,
+        button: WindowControlButton,
+        rect: Rect,
+        state: Interaction,
+    ) {
+        let class = if button == WindowControlButton::Close {
+            self.class_close
+        } else {
+            self.class_standard
+        };
+        let state = window_control_interaction(state);
+        let style = theme.window_controls_style(class, ctx.tone, state);
+        ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
+        let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
+        let disc_d = (style.icon_size + 2.0 * style.disc_padding).min(rect.width).min(rect.height);
+        let disc_rect = Rect::new(
+            rect.x + (rect.width - disc_d) * 0.5,
+            rect.y + (rect.height - disc_d) * 0.5,
+            disc_d,
+            disc_d,
+        );
+        let icon_name = match button {
+            WindowControlButton::Minimize => style.minimize_icon,
+            WindowControlButton::Maximize if self.chrome.maximized => style.restore_icon,
+            WindowControlButton::Maximize => style.maximize_icon,
+            WindowControlButton::Close => style.close_icon,
+        };
+        ctx.declare(disc_rect)
+            .shape(ShapeKind::Circle)
+            .radius(disc_d * 0.5)
+            .fill(disc_fill)
+            .border(style.disc_border)
+            .focus_ring(style.focus_ring)
+            .icon(icon_name, style.icon_color, Some(style.icon_size))
+            .finish();
+        ctx.record_damage(rect);
     }
 }
 
@@ -368,9 +386,11 @@ impl WindowChromeInteraction {
             || self.chrome.fullscreen != chrome.fullscreen
             || self.chrome.capabilities != chrome.capabilities
             || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
+        let insets = self.chrome.insets != chrome.insets;
         if changed { self.chrome = chrome; }
         self.chrome.double_click = chrome.double_click;
-        changed
+        self.chrome.insets = chrome.insets;
+        changed || insets
     }
 
     pub fn clear_drag_click(&mut self) { self.drag_click.clear(); }

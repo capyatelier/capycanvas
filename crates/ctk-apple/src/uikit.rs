@@ -356,6 +356,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
         link,
         screen_extent: Some(extent),
         screen_ppi: None,
+        form_factor: ctk_runtime::platform::FormFactor::from_smallest_display_width(screen_bounds.size.width.min(screen_bounds.size.height) as f32),
     })
 }
 

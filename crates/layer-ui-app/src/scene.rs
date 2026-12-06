@@ -32,7 +32,7 @@ use crate::panels::{AppIntent, PanelEvent, PanelPart};
 use crate::workspace::{self, MountedDockSurface, WorkspaceController};
 
 pub(crate) enum CapyComponent {
-    Header(Box<HeaderComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
+    Header(Box<HeaderComponent>), Phone(Box<crate::phone::PhoneComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
     Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Popups,
     Panel(PanelSlot, Panel),
 }
@@ -48,7 +48,7 @@ impl CapyComponent {
     pub(crate) fn from_key(key: &ComponentKey) -> Self {
         use ComponentKey as K;
         match *key {
-            K::Header => Self::Header(Box::default()), K::Bridges => Self::Bridges,
+            K::Header => Self::Header(Box::default()), K::Phone => Self::Phone(Box::default()), K::Bridges => Self::Bridges,
             K::CollapsedColumn(id) => Self::CollapsedColumn(id, Vec::new()),
             K::Group(id) => Self::Group(id, MountedDockSurface::default()),
             K::Workspace => Self::Workspace, K::DropHint => Self::DropHint,
@@ -134,7 +134,7 @@ impl Component for CapyComponent {
     fn key(&self) -> ComponentKey {
         use ComponentKey as K;
         match self {
-            Self::Header(_) => K::Header, Self::Bridges => K::Bridges,
+            Self::Header(_) => K::Header, Self::Phone(_) => K::Phone, Self::Bridges => K::Bridges,
             Self::CollapsedColumn(id, _) => K::CollapsedColumn(*id), Self::Group(id, _) => K::Group(*id),
             Self::Workspace => K::Workspace, Self::DropHint => K::DropHint,
             Self::Drawer(id, _) => K::Drawer(*id), Self::Bubble(b) => K::Bubble(b.id),
@@ -145,7 +145,8 @@ impl Component for CapyComponent {
     fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
     fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
         match self {
-            Self::Header(_) => true, Self::Bridges => workspace::bridges_visible(ctx),
+            Self::Header(_) => !crate::phone::visible(ctx), Self::Phone(_) => crate::phone::visible(ctx),
+            Self::Bridges => workspace::bridges_visible(ctx),
             Self::CollapsedColumn(id, _) => workspace::collapsed_column_visible(*id, ctx),
             Self::Group(..) => true, Self::Workspace => workspace::workspace_visible(ctx),
             Self::DropHint => workspace::drop_hint_visible(ctx), Self::Drawer(..) => true,
@@ -170,6 +171,7 @@ impl Component for CapyComponent {
             Self::Bridges => workspace::build_bridges(inputs, out),
             Self::DropHint => workspace::build_drop_hint(inputs, out),
             Self::Header(h) => h.build(inputs, out),
+            Self::Phone(p) => p.build(inputs, out),
             Self::CollapsedColumn(id, dividers) => workspace::build_collapsed_column(*id, inputs, out, dividers),
             Self::Group(id, surface) => surface.build_group(*id, inputs.current_frame(), out),
             Self::Workspace => workspace::build_workspace(inputs, out),
@@ -248,6 +250,7 @@ impl CapyComponent {
             (Self::Header(h), I::Pointer(ev, inter)) => {
                 h.handle_pointer(ctx, hit_target, hit_rect, ev, inter)
             }
+            (Self::Phone(p), I::Pointer(ev, inter)) => p.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (component @ (Self::Header(_) | Self::Canvas), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
                 component.accessibility_action(ctx, &ActionRequest {
@@ -648,6 +651,7 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     if let Some(action) = state.bubbles.measure_card(snapshot.as_deref(), &theme.metrics) { actions.push(action); }
+    if let Some(action) = snapshot.as_deref().and_then(|snap| crate::phone::metrics(state, snap)) { actions.push(action); }
     actions.extend(crate::brush_settings::measure(state, snapshot.as_deref(), viewport, scale, &theme));
     let measure = snapshot.as_deref().and_then(|snap| snap.canvas_bar.as_ref().as_ref()
         .map(|bar| layer_ui_kit::components::header::canvas_bar_measure(bar, &theme)));
@@ -677,7 +681,7 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
-    let mut keys = vec![ComponentKey::Header, ComponentKey::Bridges];
+    let mut keys = vec![ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
     keys.extend(ordered.map(ComponentKey::Group));

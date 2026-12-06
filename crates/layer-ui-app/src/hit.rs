@@ -68,6 +68,7 @@ pub(crate) enum PanelSlot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ComponentKey {
     Header,
+    Phone,
     Bridges,
     CollapsedColumn(u32),
     Group(u32),

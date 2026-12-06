@@ -97,7 +97,18 @@ pub enum PhoneAction {
     Slider { control: ToolbarControl, phase: crate::ContactPhase },
     Metrics { native: [f32; 2], native_counts: [u32; 2], insets: [f32; 4], #[serde(default)] corners: [f32; 4], #[serde(default)] safe_area: [f32; 4], #[serde(default)] movable: bool, #[serde(default)] keyboard: f32 },
 }
+#[derive(Clone, Debug, Serialize)]
+pub struct PhoneBarView {
+    pub tools: Vec<crate::TileView>,
+    pub settings: crate::TileView,
+    pub capy: std::sync::Arc<str>,
+}
 impl crate::UiState {
+    pub fn phone_bar(&self) -> Option<PhoneBarView> {
+        self.phone.platform.filter(|platform| platform.presents_phone_layout())?;
+        self.workspace.layout.phone.as_ref()?;
+        Some(PhoneBarView { tools: self.phone_tools(), settings: self.phone_settings(), capy: self.phone.capy_caption(true, &self.localization) })
+    }
     pub fn phone_settings(&self) -> crate::TileView {
         let choice = crate::customization::tool_choice_localized(PhoneLayout::SETTINGS, &self.localization);
         let label = choice.label.clone();
@@ -112,6 +123,9 @@ impl crate::UiState {
     }
 }
 impl PhoneState {
+    pub fn capy_caption(&self, presented: bool, localization: &crate::Localizer) -> std::sync::Arc<str> {
+        localization.text(if presented && !self.hidden { crate::MessageId::MENU_MAIN_MENU } else { crate::MessageId::WORKSPACE_HEADER_CAPY })
+    }
     pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
         if !self.platform.is_some_and(crate::Platform::presents_phone_layout) { return None; }
         layout.phone.as_ref()?;

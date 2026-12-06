@@ -3010,3 +3010,36 @@ fn a_bubble_pulled_out_past_a_window_edge_leaves_before_release_and_workspace_un
     }
     headless.close();
 }
+
+#[test]
+fn phone_shell_presents_the_phone_bars_and_a_finger_paints_the_canvas() {
+    use ctk_headless::InputPhase;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([390, 844]).with_scale(2.0)
+        .with_form_factor(ctk_runtime::platform::FormFactor::Phone)).expect("launch headless phone");
+    headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    let before = headless.wait_idle(Duration::from_secs(10)).expect("idle");
+    let points: Vec<[f32; 2]> = (0..844 / 8).flat_map(|row| (0..390 / 8).map(move |col| [col as f32 * 8. + 4., row as f32 * 8. + 4.])).collect();
+    let hits = headless.app().query_hits(points.clone());
+    let find = |name: &str| points.iter().zip(&hits).find_map(|(point, hit)| (hit.as_deref() == Some(name)).then_some(*point));
+    let capy = find("PhoneCapy").expect("the phone bar shows Capy");
+    assert!(find("PhoneSlider(0)").is_some() && find("PhoneSettings").is_some(), "the Capy bar holds the sliders and Tool settings");
+    assert!(hits.iter().flatten().all(|hit| !hit.starts_with("Item") && !hit.starts_with("MenuButton")), "no title bar on a phone");
+    assert!(hits.iter().flatten().any(|hit| hit.starts_with("PhoneTool(")), "the phone toolbar shows its tools");
+    assert!(headless.app().blocks_canvas(capy));
+
+    let area = before.work_area_logical;
+    let start = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    headless.advance_ms(16);
+    headless.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Down, position_logical: start });
+    for step in 1..=12 {
+        headless.advance_ms(8);
+        headless.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Move, position_logical: [start[0] + step as f32 * 6., start[1] + step as f32 * 4.] });
+    }
+    headless.advance_ms(400);
+    headless.inject(HeadlessEvent::Touch { slot: 1, phase: InputPhase::Up, position_logical: [start[0] + 72., start[1] + 48.] });
+    headless.sync_shell();
+    assert!(wait_until(Duration::from_secs(15), || headless.app().query_owner()
+        .is_ok_and(|q| q.document_revision > before.document_revision && q.frames_idle)),
+        "a finger paints on a phone, whose shell declares the phone form factor");
+    headless.close();
+}

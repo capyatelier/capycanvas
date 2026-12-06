@@ -62,6 +62,11 @@ impl HeadlessAppConfig {
         self
     }
 
+    pub fn with_form_factor(mut self, form_factor: ctk_runtime::platform::FormFactor) -> Self {
+        self.window = self.window.with_form_factor(form_factor);
+        self
+    }
+
     pub fn with_refresh_hz(mut self, refresh_hz: f64) -> Self {
         self.window = self.window.with_refresh_hz(refresh_hz);
         self

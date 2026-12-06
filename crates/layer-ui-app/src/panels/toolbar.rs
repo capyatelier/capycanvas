@@ -196,9 +196,6 @@ impl ToolbarPanel {
 impl ToolbarInteraction {
     fn bump_rev(&mut self) { self.extra_rev = self.extra_rev.wrapping_add(1); }
 
-    fn brush_contact(control: ToolbarControl, phase: ContactPhase) -> AppIntent {
-        AppIntent::from(UiAction::Phone { action: PhoneAction::Slider { control, phase } })
-    }
 
     fn handle_brush_slider_pointer(
         &mut self, sliders: &mut AppSliderGroup, event: &PointerEvent, part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
@@ -218,7 +215,7 @@ impl ToolbarInteraction {
             let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding);
             let change = self.brush_slider.begin(tile, context, event.pos, event.viewport, value, fill, hit_rect, geom, &bookmarks, &snap.settings.localization);
             self.preview_serial = self.preview_serial.wrapping_add(1);
-            (tile, context, change, Update::intent(Self::brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
+            (tile, context, change, Update::intent(brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
         } else {
             let (tile, context) = self.brush_slider.target()?;
             let mut out = Update::consumed();
@@ -235,17 +232,21 @@ impl ToolbarInteraction {
             BrushSliderEvent::Updated { value, commit, .. } => {
                 let msg = AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(value)) });
                 out.merge(sliders.set_value(id, value, commit.then(|| ctx.alloc_action_seq()), msg));
-                if commit { out.push_intent(Self::brush_contact(tile.control(), ContactPhase::Up)); }
+                if commit { out.push_intent(brush_contact(tile.control(), ContactPhase::Up)); }
                 self.bump_rev();
             }
             BrushSliderEvent::Cancelled { origin_value } => {
-                out.merge(sliders.set_value(id, origin_value, Some(ctx.alloc_action_seq()), Self::brush_contact(tile.control(), ContactPhase::Cancel)));
+                out.merge(sliders.set_value(id, origin_value, Some(ctx.alloc_action_seq()), brush_contact(tile.control(), ContactPhase::Cancel)));
                 self.bump_rev();
             }
             BrushSliderEvent::None => {}
         }
         Some(out)
     }
+}
+
+pub(crate) fn brush_contact(control: ToolbarControl, phase: ContactPhase) -> AppIntent {
+    AppIntent::from(UiAction::Phone { action: PhoneAction::Slider { control, phase } })
 }
 
 fn bind_toolbar_tile(ctx: &mut PanelContentContext<'_>, panel: Panel, rect: Rect, tile_id: u32, view: &TileView) {

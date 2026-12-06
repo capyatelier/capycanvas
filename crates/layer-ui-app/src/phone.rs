@@ -1,0 +1,189 @@
+use ctk::{Interaction, LocalHit, PointerEvent, PointerPhase, Update, button_pointer_update};
+use ctk_scene::Rect;
+use layer_ui::{
+    ContactPhase, DrawerAnchor, MessageId, PhoneAction, PhoneDrawerAnchor, PhoneLayout, ToolbarContext, ToolbarNumericBinding,
+    UiAction, UiSnapshot,
+};
+use layer_ui_kit::bounds_to_rect;
+use layer_ui_kit::components::brush_slider::{
+    BrushSliderEvent, BrushSliderState, BrushSliderTile, bookmark_values_for, toolbar_binding_value,
+};
+use layer_ui_kit::components::header::phone::{
+    PhoneBarContent, PhonePart, PhoneSlider, mount_phone_bar, phone_slider_geometry,
+};
+use layer_ui_kit::components::surface::GlassState;
+
+use crate::glass::GlassSurfaceId;
+use crate::hit::ComponentKey;
+use crate::host::{CapyCtx, CapyEventCtx, HostState};
+use crate::panel_ctx::resolve_slider_fill_and_text;
+use crate::panels::AppIntent;
+use crate::panels::toolbar::brush_contact;
+use crate::property_nodes::{PropertyTarget, SliderId};
+use crate::retained::CapyPaintCtx;
+use crate::scene::BuildInputs;
+
+pub(crate) struct PhoneComponent {
+    slider: BrushSliderState<ToolbarContext>,
+    scrub: Option<(usize, f32)>,
+}
+
+impl Default for PhoneComponent {
+    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None } }
+}
+
+pub(crate) fn phone_layout<'a>(ctx: &'a CapyCtx<'_>) -> Option<&'a PhoneLayout> {
+    ctx.frame().resolved?.phone.as_ref()
+}
+
+pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool { phone_layout(ctx).is_some() }
+
+fn binding(index: usize) -> ToolbarNumericBinding {
+    PhoneLayout::SLIDERS[index].slider().unwrap_or(ToolbarNumericBinding::BrushSize)
+}
+
+fn slider_value(snap: &UiSnapshot, binding: ToolbarNumericBinding) -> f32 {
+    toolbar_binding_value(binding, &snap.brush.tool_settings, snap.brush.brush.diameter, snap.brush.brush.opacity)
+}
+
+fn slider_id(index: usize) -> SliderId {
+    if index == 0 { SliderId::ToolbarSize(u32::MAX) } else { SliderId::ToolbarStrength(u32::MAX) }
+}
+
+pub(crate) fn metrics(state: &mut HostState, snap: &UiSnapshot) -> Option<UiAction> {
+    let chrome = state.window_chrome.chrome();
+    let counts = [0, 1].map(|side| state.window_control_order.side(side, chrome).count() as u32);
+    let native = counts.map(|count| count as f32 * layer_ui::HeaderSize::Medium.tile());
+    let edges = |e: ctk::EdgeInsets| [e.left, e.top, e.right, e.bottom];
+    let insets = chrome.insets;
+    let phone = &snap.layout.phone;
+    let safe = edges(insets.safe_area);
+    let bars = edges(insets.system_bars);
+    let next = (native, counts, safe, std::array::from_fn(|side| safe[side].max(bars[side])), !chrome.fullscreen, insets.keyboard.bottom);
+    let action = UiAction::Phone { action: PhoneAction::Metrics {
+        native, native_counts: counts, insets: next.2, corners: phone.corners, safe_area: next.3, movable: next.4, keyboard: next.5,
+    } };
+    (next != (phone.native, phone.native_counts, phone.insets, phone.safe_area, phone.movable, phone.keyboard)
+        && state.phone_metrics.replace(action.clone()).as_ref() != Some(&action)).then_some(action)
+}
+
+impl PhoneComponent {
+    pub(crate) fn build(&mut self, inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        let ctx = inputs.current_frame();
+        let f = ctx.frame();
+        let (Some(snap), Some(layout)) = (f.snapshot, phone_layout(ctx)) else { return };
+        let Some(view) = snap.phone_bar.as_deref() else { return };
+        let Some(mount) = out.mount_id(&ComponentKey::Phone) else { return };
+        let state = ctx.state();
+        let loc = &snap.settings.localization;
+        let tools: Vec<Rect> = layout.tools.iter().take(view.tools.len()).map(|b| bounds_to_rect(*b)).collect();
+        let texts = [0, 1].map(|index| {
+            let binding = binding(index);
+            let numeric = binding.numeric();
+            let value = self.scrub.filter(|(i, _)| *i == index).map_or_else(|| slider_value(snap, binding), |(_, v)| v);
+            let fill = resolve_slider_fill_and_text(&numeric, value).0;
+            let title = loc.text(if binding == ToolbarNumericBinding::BrushSize { MessageId::TOOL_CONTROL_GROUP_SIZE } else { binding.label() });
+            let offset = phone_slider_geometry(layout, index).thumb_offset(fill);
+            let thumb = out.alloc_transform(&state.allocator, PropertyTarget::SliderThumb(mount, slider_id(index)), offset, [1., 1.]);
+            (binding, numeric.compact_value(f64::from(value)), numeric.unit.clone(), title, thumb)
+        });
+        let sliders = [0, 1].map(|index| {
+            let (binding, value, unit, title, thumb) = &texts[index];
+            PhoneSlider { binding: *binding, value_text: value, unit, title, thumb: *thumb, enabled: true }
+        });
+        let drawer = f.drawers.iter().find_map(|d| match d.anchor {
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => Some((Some(id), d.source()?)),
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::ToolSettings } => Some((None, d.source()?)),
+            _ => None,
+        });
+        let color_pair = view.tools.iter().any(|v| v.resolved_control == layer_ui::ToolbarControl::Color)
+            .then(|| crate::panels::color::color_pair(snap, f.optimistic_sdr));
+        let content = PhoneBarContent {
+            layout, view, tools: &tools, lifted: None, sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, color_pair,
+            chrome: f.chrome, window_control_order: f.window_control_order, loc,
+        };
+        let (mode, backdrop) = state.glass.surface_state(GlassSurfaceId::Header, false);
+        let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &f.theme, &content, GlassState::new(mode, backdrop));
+        inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts)));
+    }
+
+    pub(crate) fn handle_pointer(
+        &mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent, interaction: Interaction,
+    ) -> Update<AppIntent> {
+        if let Some(update) = self.slide(ctx, hit, hit_rect, event) { return update; }
+        let Some((hit, part)) = hit.and_then(|hit| Some((hit, ctx.parts().phone(hit)?))) else { return Update::ignored() };
+        let window = |ctx: &mut CapyEventCtx<'_>, drag: bool, control| ctx.state_mut().window_chrome.handle_pointer(drag, control, event, interaction)
+            .unwrap_or_else(|| if event.phase == PointerPhase::Down { Update::ignored() } else { Update::ignored().with_release() });
+        match part {
+            PhonePart::WindowControl(button) => window(ctx, false, Some(button)),
+            PhonePart::Bar(_) | PhonePart::Title => window(ctx, true, None),
+            PhonePart::Slider(_) => Update::consumed(),
+            part => button_pointer_update(event.phase, interaction.is_hovered(), || activate(ctx, part, hit, hit_rect, event)),
+        }
+    }
+
+    fn slide(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent) -> Option<Update<AppIntent>> {
+        let (tile, context, change, mut out) = if event.phase == PointerPhase::Down {
+            let Some(PhonePart::Slider(index)) = hit.and_then(|h| ctx.parts().phone(h)) else { return None };
+            let snap = ctx.state().snapshot.clone()?;
+            let layout = ctx.layout().resolved.as_ref()?.phone.clone()?;
+            let tile = BrushSliderTile { id: index as u32, binding: binding(index) };
+            let value = slider_value(&snap, tile.binding);
+            let fill = resolve_slider_fill_and_text(&tile.binding.numeric(), value).0;
+            let bookmarks = bookmark_values_for(&snap.settings.settings, snap.brush.brush.preset, tile.binding);
+            let context = snap.brush.toolbar_context;
+            let change = self.slider.begin(tile, context, event.pos, event.viewport, value, fill, hit_rect,
+                phone_slider_geometry(&layout, index), &bookmarks, &snap.settings.localization);
+            (tile, context, change, Update::intent(brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
+        } else {
+            let (tile, context) = self.slider.target()?;
+            let change = match event.phase {
+                PointerPhase::Move => self.slider.move_pointer(event.pos, event.viewport),
+                PointerPhase::Up => self.slider.release(event.pos, event.viewport),
+                _ => self.slider.cancel(),
+            };
+            let out = if event.phase == PointerPhase::Move { Update::consumed() } else { Update::consumed().with_release().with_rebuild() };
+            (tile, context, change, out)
+        };
+        let index = tile.id as usize;
+        match change {
+            BrushSliderEvent::Updated { value, commit, .. } => {
+                self.scrub = (!commit).then_some((index, value));
+                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(value)) }));
+                if commit { out.push_intent(brush_contact(tile.control(), ContactPhase::Up)); }
+                out = out.with_rebuild();
+            }
+            BrushSliderEvent::Cancelled { origin_value } => {
+                self.scrub = None;
+                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(origin_value)) }));
+                out.push_intent(brush_contact(tile.control(), ContactPhase::Cancel));
+            }
+            BrushSliderEvent::None => {}
+        }
+        if event.phase != PointerPhase::Down && event.phase != PointerPhase::Move { self.scrub = None; }
+        Some(out)
+    }
+}
+
+fn activate(ctx: &mut CapyEventCtx<'_>, part: PhonePart, hit: LocalHit, rect: Rect, event: &PointerEvent) -> Update<AppIntent> {
+    let Some(snap) = ctx.state().snapshot.clone() else { return Update::consumed() };
+    let action = match part {
+        PhonePart::Capy => PhoneAction::Capy,
+        PhonePart::Settings => PhoneAction::ToolSettings,
+        PhonePart::Tool(tile) => {
+            let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) };
+            let view = snap.phone_bar.as_deref().and_then(|bar| bar.tools.iter().find(|view| view.id == Some(tile)));
+            if view.is_some_and(|view| view.menu) {
+                return crate::popup::tool_menu(&snap, anchor, rect, (hit.mount, Some(part.node()))).map_or_else(Update::consumed, Update::intent);
+            }
+            if let Some(update) = ctx.tool_click(view.and_then(|view| Some((anchor, view.double_click.as_ref()?))), event) { return update; }
+            PhoneAction::Tool { tile }
+        }
+        _ => return Update::consumed(),
+    };
+    Update::intent(AppIntent::from(UiAction::Phone { action }))
+}
+
+#[cfg(test)]
+#[path = "phone/tests.rs"]
+pub(crate) mod tests;

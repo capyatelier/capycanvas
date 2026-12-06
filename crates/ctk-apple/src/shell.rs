@@ -126,6 +126,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             shell: Arc::new(AppleShellHandle { tx: cmd_tx }),
             services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
             initial_scale: opened.scale,
+            form_factor: opened.form_factor,
         };
         Ok((ready, content_bind_tx, Box::new(exit)))
     }
@@ -159,6 +160,7 @@ struct OpenedShell {
     scale: f64,
     screen_extent: Option<[u32; 2]>,
     screen_ppi: Option<f32>,
+    form_factor: ctk_runtime::platform::FormFactor,
 }
 
 fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: ShellParts) -> Result<OpenedShell, String> {
@@ -173,6 +175,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         scale,
         screen_extent: window.screen_extent,
         screen_ppi: window.screen_ppi,
+        form_factor: window.form_factor,
     };
     let state = ShellState {
         native: window.native,

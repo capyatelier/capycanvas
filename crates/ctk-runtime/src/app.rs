@@ -1,7 +1,7 @@
 use crate::compositor::start_compositor_loop;
 use crate::pacing::PresentationClock;
 use crate::platform::{
-    GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
+    FormFactor, GpuBackendFactory, LoopHost, RuntimePlatform, ShellHandle, ShellJoin, ShellLaunchConfig,
 };
 use crate::router::ContentEventSink;
 use crate::services::PlatformServices;
@@ -23,6 +23,7 @@ pub struct CtkAppHost<App: CtkApp> {
     pub services: Arc<dyn PlatformServices>,
     pub loop_host: Arc<dyn LoopHost>,
     pub initial_scale: f64,
+    pub form_factor: FormFactor,
     content_bind_tx: Option<mpsc::Sender<Arc<dyn ContentEventSink>>>,
     gpu_factory: Arc<dyn GpuBackendFactory>,
     ui_thread: Option<Box<dyn ShellJoin>>,
@@ -93,6 +94,7 @@ impl<App: CtkApp> CtkAppHost<App> {
                 services: shell_ready.services,
                 loop_host,
                 initial_scale: shell_ready.initial_scale,
+                form_factor: shell_ready.form_factor,
                 content_bind_tx: Some(content_bind_tx),
                 gpu_factory,
                 ui_thread: Some(ui_thread),

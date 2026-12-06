@@ -7,7 +7,7 @@ use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhas
 use ctk_runtime::linux::{EventFdLoopWaker, MonotonicClock, thread_cpu_ms};
 use ctk_runtime::platform::{
     AccessibilityFactory, AccessibilityPlatform, CompositorPlatform, LoopWaker, PopupAck, RuntimeClock, RuntimePlatform,
-    ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
+    FormFactor, ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{
     ContactInput, ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterAction, RouterInput, TouchInput,
@@ -548,6 +548,7 @@ fn spawn_shell_thread(
                 shell: Arc::new(AndroidShellHandle { tx: cmd_tx, looper: Arc::clone(&looper), stopped: Arc::clone(&stopped) }),
                 services: Arc::new(ctk_runtime::services::UnsupportedServices::default()),
                 initial_scale: f64::from(view.density).max(0.5),
+                form_factor: FormFactor::from_smallest_display_width(view.smallest_display_dp),
             };
             let mut state = ShellState {
                 host,

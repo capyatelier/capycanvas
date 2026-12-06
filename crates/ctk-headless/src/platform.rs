@@ -548,6 +548,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
         }
 
         let initial_scale = self.window.clamped_scale();
+        let form_factor = self.window.form_factor;
         let embedded = HeadlessEmbeddedHost {
             driver: self.driver.clone(),
         };
@@ -582,6 +583,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
                 shell: shell_handle,
                 services: Arc::new(self.services),
                 initial_scale,
+                form_factor,
             },
             content_bind_tx,
             Box::new(thread),

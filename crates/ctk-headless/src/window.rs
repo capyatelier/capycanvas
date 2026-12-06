@@ -15,6 +15,7 @@ pub struct HeadlessWindowConfig {
     pub(crate) initial_time_ns: u64,
     pub(crate) presentation_mode: PresentationMode,
     pub(crate) surface_format: wgpu::TextureFormat,
+    pub(crate) form_factor: ctk_runtime::platform::FormFactor,
 }
 
 impl Default for HeadlessWindowConfig {
@@ -28,6 +29,7 @@ impl Default for HeadlessWindowConfig {
             initial_time_ns: DEFAULT_INITIAL_TIME_NS,
             presentation_mode: PresentationMode::Auto,
             surface_format: wgpu::TextureFormat::Bgra8Unorm,
+            form_factor: ctk_runtime::platform::FormFactor::Desktop,
         }
     }
 }
@@ -50,6 +52,11 @@ impl HeadlessWindowConfig {
 
     pub fn with_refresh_hz(mut self, refresh_hz: f64) -> Self {
         self.refresh_hz = refresh_hz;
+        self
+    }
+
+    pub fn with_form_factor(mut self, form_factor: ctk_runtime::platform::FormFactor) -> Self {
+        self.form_factor = form_factor;
         self
     }
 

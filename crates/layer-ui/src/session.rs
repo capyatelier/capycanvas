@@ -2687,9 +2687,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         else { UiAction::Invoke { command: CommandId::ZenMode } }
     }
     pub fn capy_caption(&self, viewport: [f32; 2]) -> std::sync::Arc<str> {
-        self.localization().text(if self.state.phone_presentation(viewport).is_some() && !self.state.phone.hidden {
-            MessageId::MENU_MAIN_MENU
-        } else { MessageId::WORKSPACE_HEADER_CAPY })
+        self.state.phone.capy_caption(self.state.phone_presentation(viewport).is_some(), self.localization())
     }
     pub fn phone_layout(&self) -> Option<crate::PhoneLayout> {
         self.state.phone_presentation(self.workspace_viewport())
@@ -3503,6 +3501,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         let before = self.phone_layout().map(|p| p.edge);
                         let viewport = self.workspace_viewport();
+                        let movable = movable && self.finger.device == DeviceClass::Desktop;
                         let state = &mut self.state.phone;
                         if (state.native, state.native_counts, state.insets, state.corners, state.safe_area, state.movable, state.keyboard) == (native, native_counts, insets, corners, safe_area, movable, keyboard) { return Ok(UiChange::default()); }
                         state.keyboard_phone = (keyboard > 0.).then(|| state.keyboard_phone.unwrap_or_else(|| crate::phone_window(viewport)));

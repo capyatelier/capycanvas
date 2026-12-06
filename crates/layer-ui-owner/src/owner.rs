@@ -334,6 +334,7 @@ pub struct OwnerInit {
     pub waker: Arc<dyn LoopWaker>,
     pub initial_logical: [u32; 2],
     pub initial_scale: f64,
+    pub form_factor: ctk_runtime::platform::FormFactor,
     pub screen: Option<layer_ui::ScreenInfo>,
     pub non_canvas_focus: Arc<AtomicBool>,
     pub chrome: Arc<CapyChrome>,
@@ -346,6 +347,15 @@ pub struct OwnerSender(ChannelSender<OwnerMsg>);
 impl OwnerSender {
     pub fn send(&self, msg: OwnerMsg) {
         let _ = self.0.send(msg);
+    }
+}
+
+fn device_class(form_factor: ctk_runtime::platform::FormFactor) -> layer_ui::DeviceClass {
+    use ctk_runtime::platform::FormFactor;
+    match form_factor {
+        FormFactor::Desktop => layer_ui::DeviceClass::Desktop,
+        FormFactor::Tablet => layer_ui::DeviceClass::Tablet,
+        FormFactor::Phone => layer_ui::DeviceClass::Phone,
     }
 }
 
@@ -2760,6 +2770,7 @@ impl OwnerRuntime {
             renderer, startup_doc, None, physical, platform, localization.clone(),
         )?;
         session.mark_startup_drawing();
+        let _ = session.set_device_class(device_class(init.form_factor));
         if let Some(saved) = saved_settings {
             let restored = layer_ui::Settings::restore_localized(&saved, &localization);
             let _ = session.dispatch(UiAction::RestoreSettings {

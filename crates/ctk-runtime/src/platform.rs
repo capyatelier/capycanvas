@@ -140,12 +140,22 @@ pub struct ShellLaunchConfig {
     pub min_size: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFactor { Desktop, Tablet, Phone }
+
+impl FormFactor {
+    pub fn from_smallest_display_width(width: f32) -> Self {
+        if width >= 600.0 { Self::Tablet } else { Self::Phone }
+    }
+}
+
 pub struct ShellReady<E> {
     pub embedded: E,
     pub compositor: Box<dyn CompositorPlatform>,
     pub shell: Arc<dyn ShellHandle>,
     pub services: Arc<dyn PlatformServices>,
     pub initial_scale: f64,
+    pub form_factor: FormFactor,
 }
 
 pub struct ShellExit(mpsc::Receiver<()>);

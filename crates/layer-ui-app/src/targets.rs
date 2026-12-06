@@ -6,6 +6,7 @@ use ctk::{LocalHit, MountId, MountedPartBuilder, PartTable, ScrollAreaKey, Scrol
 use ctk_scene::Rect;
 use layer_ui_kit::components::form::{FormPart, FormTarget};
 use layer_ui_kit::components::header::window_control_labels;
+use layer_ui_kit::components::header::phone::PhonePart;
 use layer_ui::{
     ApplicationMenu, Axis, ColorAction, ContextTarget, DrawerAnchor, HeaderItem, Localizer, MessageId,
     Panel, UiAction,
@@ -20,7 +21,7 @@ use crate::{
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum MountedParts {
-    Header(PartTable<HeaderPart>), Workspace(PartTable<WorkspacePart>),
+    Header(PartTable<HeaderPart>), Phone(PartTable<PhonePart>), Workspace(PartTable<WorkspacePart>),
     Bubble(PartTable<BubblePart>),
     Overlay(PartTable<OverlayPart>),
     Panel(Panel, MountedPanelParts),
@@ -51,7 +52,7 @@ impl MountedParts {
 
 #[derive(Clone, Copy)]
 enum Part<'a> {
-    Header(&'a HeaderPart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Panel(Panel, &'a PanelPart),
+    Header(&'a HeaderPart), Phone(PhonePart), Workspace(WorkspacePart), Bubble(BubblePart), Overlay(&'a OverlayPart), Panel(Panel, &'a PanelPart),
 }
 
 #[derive(Clone, Default)]
@@ -90,6 +91,7 @@ impl ScenePartTables {
     fn resolve(&self, hit: LocalHit) -> Option<Part<'_>> {
         match self.0.get(&hit.mount)?.as_ref() {
             MountedParts::Header(slot) => slot.resolve_hit(hit).map(Part::Header),
+            MountedParts::Phone(slot) => slot.resolve_hit(hit).copied().map(Part::Phone),
             MountedParts::Workspace(slot) => slot.resolve_hit(hit).copied().map(Part::Workspace),
             MountedParts::Bubble(slot) => slot.resolve_hit(hit).copied().map(Part::Bubble),
             MountedParts::Overlay(slot) => slot.resolve_hit(hit).map(Part::Overlay),
@@ -98,6 +100,9 @@ impl ScenePartTables {
     }
     pub(crate) fn header(&self, hit: LocalHit) -> Option<HeaderPart> {
         if let Part::Header(part) = self.resolve(hit)? { Some(part.clone()) } else { None }
+    }
+    pub(crate) fn phone(&self, hit: LocalHit) -> Option<PhonePart> {
+        if let Part::Phone(part) = self.resolve(hit)? { Some(part) } else { None }
     }
     pub(crate) fn bubble(&self, hit: LocalHit) -> Option<BubblePart> {
         if let Part::Bubble(part) = self.resolve(hit)? { Some(part) } else { None }
@@ -197,6 +202,7 @@ impl ScenePartTables {
         match self.resolve(hit) {
             Some(Part::Panel(panel, p)) => format!("{panel:?}::{p:?}"),
             Some(Part::Header(p)) => format!("{p:?}"),
+            Some(Part::Phone(p)) => format!("Phone{p:?}"),
             Some(Part::Workspace(p)) => format!("{p:?}"),
             Some(Part::Bubble(p)) => format!("{p:?}"),
             Some(Part::Overlay(p)) => format!("{p:?}"),
@@ -295,6 +301,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         layout.tabs.strip(gid).map(|tab| tab.grip).or_else(|| fw(&|w| matches!(w, WP::GroupGrip { group, .. } if *group == gid)))
     };
     let menu = |m| fh(&|hp| matches!(hp, HP::MenuButton(x) if *x == m));
+    let phone = |part| h.iter().find_map(|(r, x)| (p.phone(*x) == Some(part)).then_some(*r));
     match target {
         Q::WindowControl(b) => fh(&|hp| matches!(hp, HP::WindowControl(x) if *x == b)),
         Q::HeaderDrag => fh(&|hp| matches!(hp, HP::DragRegion { documents: false })),
@@ -305,7 +312,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::CommandSearch => fo(&|op| matches!(op, OP::CommandSearchInput)),
         Q::CanvasViewInfo => fw(&|w| matches!(w, WP::CanvasViewInfo)),
         Q::Zen => fh(&|hp| matches!(hp, HP::ZenButton)),
-        Q::MainMenu => menu(ApplicationMenu::Primary).or_else(|| menu(ApplicationMenu::File)),
+        Q::MainMenu => menu(ApplicationMenu::Primary).or_else(|| menu(ApplicationMenu::File)).or_else(|| phone(PhonePart::Capy)),
         Q::Menu(m) => menu(m),
         Q::PopupMenu => state.popups.top_menu().map(|pm| pm.placed_rect(vp)),
         Q::PopupTooltip => state.popups.tooltip().map(|pm| pm.placed_rect(vp)),

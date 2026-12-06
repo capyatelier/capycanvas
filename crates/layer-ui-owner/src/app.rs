@@ -135,6 +135,7 @@ impl GpuApp {
                 waker: owner_waker,
                 initial_logical: initial_size,
                 initial_scale: host.initial_scale,
+                form_factor: host.form_factor,
                 screen: canvas_init.screen,
                 non_canvas_focus,
                 chrome,

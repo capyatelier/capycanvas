@@ -384,6 +384,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
         link: Some(link),
         screen_extent,
         screen_ppi: None,
+        form_factor: ctk_runtime::platform::FormFactor::Desktop,
     })
 }
 

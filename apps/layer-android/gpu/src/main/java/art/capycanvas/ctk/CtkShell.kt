@@ -132,12 +132,17 @@ object CtkShell : SurfaceHolder.Callback {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         val view = host ?: return
-        nativeConfigure(0, 0, view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, false, bufferTransformHint(view))
+        nativeConfigure(0, 0, view.resources.displayMetrics.density, smallestDisplayDp(view), view.display?.refreshRate ?: 60f, false, bufferTransformHint(view))
         layers?.let { detached -> SurfaceControl.Transaction().apply { detached.forEach { reparent(it, null) } }.apply() }
     }
 
     private fun configure(view: SurfaceView, transformHint: Int) {
-        nativeConfigure(surfaceSize[0], surfaceSize[1], view.resources.displayMetrics.density, view.display?.refreshRate ?: 60f, true, transformHint)
+        nativeConfigure(surfaceSize[0], surfaceSize[1], view.resources.displayMetrics.density, smallestDisplayDp(view), view.display?.refreshRate ?: 60f, true, transformHint)
+    }
+
+    private fun smallestDisplayDp(view: SurfaceView): Float {
+        val bounds = view.context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+        return minOf(bounds.width(), bounds.height()) / view.resources.displayMetrics.density
     }
 
     private fun bufferTransformHint(view: SurfaceView): Int =
@@ -168,6 +173,6 @@ object CtkShell : SurfaceHolder.Callback {
     }
 
     @JvmStatic private external fun nativeAttach(surfaces: Array<Surface>)
-    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
+    @JvmStatic private external fun nativeConfigure(width: Int, height: Int, density: Float, smallestDisplayDp: Float, refreshHz: Float, visible: Boolean, transformHint: Int)
     @JvmStatic private external fun nativeMotion(event: MotionEvent, predicted: Boolean, predictionAvailable: Boolean)
 }

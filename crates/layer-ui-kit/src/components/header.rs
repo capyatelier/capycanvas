@@ -2,6 +2,7 @@ pub mod editor;
 pub mod ids;
 pub mod mounted;
 pub mod overlays;
+pub mod phone;
 
 use std::sync::Arc;
 use ctk::{

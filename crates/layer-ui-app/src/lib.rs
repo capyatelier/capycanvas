@@ -13,6 +13,7 @@ mod inventory;
 mod overlays;
 mod panel_ctx;
 mod panels;
+mod phone;
 mod popup;
 mod property_nodes;
 mod retained;

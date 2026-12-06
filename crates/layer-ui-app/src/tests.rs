@@ -170,7 +170,7 @@ fn test_session() -> UiSession<DummyRenderer> {
     test_session_for(Platform::Gtk)
 }
 
-fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
+pub(super) fn snap_from(session: &mut UiSession<DummyRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
     Arc::new(published_snapshot(session, prev, seq))
 }
 
@@ -11402,17 +11402,22 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
 fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_area_and_edits_by_touch() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_ui::{BrushSettingsAction, PhoneAction};
+    use layer_ui::BrushSettingsAction;
     use layer_ui_kit::components::form::FormTarget as T;
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let viewport = [1180.0, 820.0];
     let mut session = test_session_for_viewport(Platform::Ios, [2360, 1640]);
     let safe_area = [24.0, 24.0, 24.0, 20.0];
-    session.dispatch(UiAction::Phone { action: PhoneAction::Metrics { native: [0.0; 2], native_counts: [0; 2], insets: [0.0; 4], corners: [0.0; 4],
-        safe_area, movable: false, keyboard: 0.0 } }).unwrap();
     let mut snap = apply_host_measurements(&mut session, viewport, 2.0, 1);
     let mut host = WorkspaceHost::with_platform(Platform::Ios);
+    let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    chrome.insets.safe_area = ctk::EdgeInsets { left: 24.0, top: 24.0, right: 24.0, bottom: 20.0 };
+    host.set_window_chrome(chrome);
     host.set_accessibility_active(true);
+    host.update_snapshot(snap.clone(), 0);
+    for action in host.build_scene(viewport, 2.0, Some(true), 0).actions { session.dispatch(action).unwrap(); }
+    assert_eq!(session.state().phone.safe_area, safe_area, "the shell's safe area reaches the shared model");
+    snap = snap_from(&mut session, Some(&snap), 1);
     host.update_snapshot(snap.clone(), 0);
     let _ = host.build_scene(viewport, 2.0, Some(true), 0);
     let rect_of = |host: &WorkspaceHost, pick: &dyn Fn(&crate::panels::PanelPart) -> bool| host.latest_layout().hits.iter()

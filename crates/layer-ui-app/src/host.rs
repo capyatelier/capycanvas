@@ -133,6 +133,7 @@ pub(crate) struct HostState {
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) last_canvas_bar_measure: Option<layer_ui::CanvasBarMeasure>,
+    pub(crate) phone_metrics: Option<UiAction>,
     canvas_bar_reveal: Option<(layer_ui::CanvasBarContext, u32, u64)>,
     notice_deadline: Option<(u64, u64)>,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
@@ -180,7 +181,7 @@ impl HostState {
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
-            last_canvas_bar_measure: None, canvas_bar_reveal: None, notice_deadline: None,
+            last_canvas_bar_measure: None, phone_metrics: None, canvas_bar_reveal: None, notice_deadline: None,
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
         }

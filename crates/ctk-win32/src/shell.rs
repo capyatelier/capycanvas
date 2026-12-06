@@ -2323,6 +2323,7 @@ fn spawn_win32_shell_thread(
                     shell: shell_handle,
                     services: Arc::new(crate::services::Win32Services::new(Arc::clone(&hwnd_for_shell))),
                     initial_scale: scale,
+                    form_factor: ctk_runtime::platform::FormFactor::Desktop,
                 };
                 Ok((state, ready))
             })();

@@ -2548,6 +2548,7 @@ fn run_shell(
         }),
         services: state.services.clone(),
         initial_scale,
+        form_factor: ctk_runtime::platform::FormFactor::Desktop,
     }));
 
     match content_bind_rx.recv() {

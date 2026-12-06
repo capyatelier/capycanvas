@@ -1920,13 +1920,13 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_ne!(before_resize.generation, spec_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 300]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
         let short = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_eq!(short.generation, before_resize.generation);
-        assert!(short.logical_size[1] <= 300, "native bounds {short:?} after resizing {before_resize:?}");
+        assert!(short.logical_size[1] <= 480, "native bounds {short:?} after resizing {before_resize:?}");
         let surface = PopupSurface { slot: short.slot, generation: short.generation };
         router.set_popup_generation(short.slot, Some(short.generation));
         let menu_item = snap.application_menu(menu).unwrap().sections.iter().flatten()
