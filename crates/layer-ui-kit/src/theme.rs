@@ -852,7 +852,13 @@ impl CapyTheme {
         Self::for_theme(&Settings::default(), Theme::Light, default_platform())
     }
 
+    pub fn install_ui_font() {
+        static RESIDENT: std::sync::Once = std::sync::Once::new();
+        RESIDENT.call_once(|| Self::UI_FONT.install_as_sans(ctk::style::text_measure::shared_resident_fonts()));
+    }
+
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {
+        Self::install_ui_font();
         let capy = CapyPalette::from_palette(palette, dark);
         let metrics = CAPY_METRICS;
         Self {
