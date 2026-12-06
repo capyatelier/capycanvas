@@ -205,7 +205,7 @@ impl HeaderComponent {
         if let Some(u) = self.handle_edit_drag(ctx, part.as_ref(), event, hit_rect) { return u; }
         if let Some(u) = self.handle_press(ctx.state(), part.as_ref(), event, hovered) { return u; }
         if let (Some(p), Some(hit)) = (part.as_ref(), hit)
-            && !matches!(p, P::WindowControl(_) | P::DragRegion)
+            && !matches!(p, P::WindowControl(_) | P::DragRegion { .. })
         {
             if down && !control_enabled(ctx.state(), p) { return Update::consumed(); }
             let rect = if hit_rect.is_empty() { ctx.layout().find_header_rect(|part| part == p).unwrap_or(hit_rect) } else { hit_rect };
@@ -222,7 +222,7 @@ impl HeaderComponent {
                 ctx.tool_click(declared, event).unwrap_or_else(|| control_intent(ctx, p, hit, rect).map_or_else(Update::consumed, Update::intent))
             });
         }
-        let is_drag = down && matches!(&part, Some(P::DragRegion));
+        let is_drag = down && matches!(&part, Some(P::DragRegion { .. }));
         let control = match part { Some(P::WindowControl(b)) => Some(b), _ => None };
         ctx.state_mut().window_chrome
             .handle_pointer(is_drag, control, event, interaction)
@@ -827,10 +827,10 @@ mod tests {
         let parts: Vec<_> = (0..1400).step_by(4).map(|x| {
             let pt = [x as f32, row];
             let part = layout.hits.hit_test(pt).and_then(|(_, hit, _)| layout.parts.header(*hit));
-            assert_eq!(built.scene.hit_regions.window_drag_at(pt), matches!(part, Some(HeaderPart::DragRegion)), "{pt:?} {part:?}");
+            assert_eq!(built.scene.hit_regions.window_drag_at(pt), matches!(part, Some(HeaderPart::DragRegion { .. })), "{pt:?} {part:?}");
             part
         }).collect();
-        for expected in [|p: &HeaderPart| matches!(p, HeaderPart::DragRegion), |p: &HeaderPart| matches!(p, HeaderPart::DrawingTab { .. }),
+        for expected in [|p: &HeaderPart| matches!(p, HeaderPart::DragRegion { .. }), |p: &HeaderPart| matches!(p, HeaderPart::DrawingTab { .. }),
             |p: &HeaderPart| matches!(p, HeaderPart::WindowControl(_))] {
             assert!(parts.iter().flatten().any(expected));
         }

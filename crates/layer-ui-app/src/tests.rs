@@ -4680,7 +4680,7 @@ fn header_window_controls_and_empty_strip_emit_expected_window_commands() {
         .map(|x| [x as f32, 22.0])
         .find(|&pt| {
             host.latest_layout().hits.hit_test(pt).is_some_and(|(_, hit, _)| {
-                matches!(host.latest_layout().parts.header(*hit), Some(crate::header::HeaderPart::DragRegion))
+                matches!(host.latest_layout().parts.header(*hit), Some(crate::header::HeaderPart::DragRegion { .. }))
             })
         })
         .expect("empty header drag point");

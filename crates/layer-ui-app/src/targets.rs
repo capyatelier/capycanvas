@@ -150,7 +150,8 @@ impl ScenePartTables {
         match self.resolve(hit.target)? {
             Part::Panel(Panel::Layers, _) => hit_test_layer_row_scrolled(hits, self, hit.target.mount, pos, scrolls)
                 .map(|(id, geometry)| T::Layer { id, fraction: ((pos[1] - geometry.row.y) / geometry.row.height.max(1.)).clamp(0., 1.) }),
-            Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabClose { .. } | HeaderPart::DrawingTabCompact { .. }) => Some(T::Tabs),
+            Part::Header(HeaderPart::DrawingTab { .. } | HeaderPart::DrawingTabClose { .. } | HeaderPart::DrawingTabCompact { .. }
+                | HeaderPart::DragRegion { documents: true }) => Some(T::Tabs),
             _ => None,
         }
     }
@@ -296,7 +297,7 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
     let menu = |m| fh(&|hp| matches!(hp, HP::MenuButton(x) if *x == m));
     match target {
         Q::WindowControl(b) => fh(&|hp| matches!(hp, HP::WindowControl(x) if *x == b)),
-        Q::HeaderDrag => fh(&|hp| matches!(hp, HP::DragRegion)),
+        Q::HeaderDrag => fh(&|hp| matches!(hp, HP::DragRegion { documents: false })),
         Q::CloseConfirm(d) => fo(&|op| matches!(op, OP::CloseConfirmAction { decision, .. } if *decision == d)),
         Q::WorkspaceClose { discard: d } => {
             fo(&|op| matches!(op, OP::WorkspaceCloseRecoveryAction { discard } if *discard == d))

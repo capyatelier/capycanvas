@@ -19,7 +19,7 @@ const MENU_IDS: [&str; 9] = [
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeaderPart {
-    DragRegion, WindowControl(WindowControlButton), ZenButton, MenuButton(ApplicationMenu),
+    DragRegion { documents: bool }, WindowControl(WindowControlButton), ZenButton, MenuButton(ApplicationMenu),
     Item { id: u32, item: HeaderItem }, DrawingTab { id: String }, DrawingTabClose { id: String },
     WorkspaceSwitch { id: String }, WorkspaceCompact, WorkspaceOptions, DrawingTabCompact { id: u32 },
     Overflow { zone: usize },
@@ -28,7 +28,7 @@ pub enum HeaderPart {
 impl HeaderPart {
     pub fn part_key(&self) -> u64 {
         match self {
-            Self::DragRegion => hash_key(1u8), Self::WindowControl(b) => hash_key((2u8, *b)),
+            Self::DragRegion { documents } => hash_key((1u8, *documents)), Self::WindowControl(b) => hash_key((2u8, *b)),
             Self::ZenButton => hash_key(3u8),
             Self::MenuButton(m) => hash_key((4u8, std::mem::discriminant(m))),
             Self::Item { id, .. } => hash_key((5u8, *id)),
@@ -188,7 +188,7 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     let bounds = if let Some(content) = content.as_ref() {
         paint_header_into(glass, &mut controls, f, content, out, &mut ch, &mut painted)
     } else {
-        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(HeaderPart::DragRegion)); }
+        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(HeaderPart::DragRegion { documents: false })); }
         let m = &f.theme.metrics;
         let i = m.header_fallback_inset;
         let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
@@ -240,10 +240,10 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };
     if !zen {
-        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(P::DragRegion)); }
+        if !painted.rect.is_empty() { out.window_drag_hit(painted.rect, controls.hit(P::DragRegion { documents: false })); }
         for region in &geom.native_drag_regions {
             let r = bounds_to_rect(*region);
-            if !r.is_empty() { out.window_drag_hit(r, controls.hit(P::DragRegion)); }
+            if !r.is_empty() { out.window_drag_hit(r, controls.hit(P::DragRegion { documents: false })); }
         }
     }
     for bar in &geom.bars {
@@ -287,6 +287,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
                 painted.tab_strip = rect;
+                if live { out.window_drag_hit(rect, controls.hit(P::DragRegion { documents: true })); }
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });

@@ -1584,13 +1584,18 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
         let s = snapshot();
         s.document.tabs.len() == tabs && s.host.requests.is_empty() && !s.document.document_file.busy && s.host.host_error.is_none()
     });
-    app.open_files(vec![drawing.clone()]);
-    assert!(settled(2));
-    headless.wait_idle(Duration::from_secs(10)).unwrap();
-    let header = app.query_inventory().unwrap().header.rect;
-    let tab = app.query_inventory().unwrap().text_runs.into_iter().find(|run| run.text == "Dragged drawing.capy" && run.rect[1] < header[1] + header[3])
-        .expect("the drawing tab is painted in the header");
-    drag(DropPhase::Drop, [tab.rect[0] + tab.rect[2] * 0.5, tab.rect[1] + tab.rect[3] * 0.5], &[&drawing, &photo]);
+    let header_text = |starts: &str| {
+        headless.advance_frame();
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        let header = app.query_inventory().unwrap().header.rect;
+        let run = app.query_inventory().unwrap().text_runs.into_iter().find(|run| run.text.starts_with(starts) && run.rect[1] < header[1] + header[3])
+            .unwrap_or_else(|| panic!("{starts} is painted in the header"));
+        [run.rect[0] + run.rect[2] * 0.5, run.rect[1] + run.rect[3] * 0.5]
+    };
+    let title = snapshot().document.tabs[0].title.clone();
+    drag(DropPhase::Drop, header_text(&title), &[&drawing]);
+    assert!(settled(2), "a drawing dropped on the single drawing's title opens beside it");
+    drag(DropPhase::Drop, header_text("Dragged drawing.capy"), &[&drawing, &photo]);
     assert!(settled(4), "files dropped on the tabs open as drawings, even a drawing with a photo");
     headless.close();
     std::fs::remove_dir_all(directory).unwrap();

@@ -844,7 +844,7 @@ impl WorkspaceHost {
         let scrollbar_changed = self.state.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion)),
+            |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion { .. })),
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;
@@ -1210,7 +1210,7 @@ impl WorkspaceHost {
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
-                if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion)) {
+                if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion { .. })) {
                     state.window_chrome.clear_drag_click();
                 }
                 if ev.phase == PointerPhase::Down && let Some((routed, _)) = hit
