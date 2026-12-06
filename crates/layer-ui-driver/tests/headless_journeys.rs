@@ -2572,6 +2572,35 @@ fn a_single_finger_on_the_canvas_draws_moves_or_rests_as_the_finger_setting_says
 }
 
 #[test]
+fn a_finger_stroke_waiting_for_its_frame_is_a_pending_edit() {
+    use ctk_headless::InputPhase;
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default()
+        .with_initial_size([1200, 900])
+        .with_presentation_mode(PresentationMode::Manual)).unwrap();
+    let timeout = Duration::from_secs(10);
+    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settings = layer_ui::Settings { finger_drawing: layer_ui::FingerDrawing::On, ..Default::default() };
+    app.dispatch(UiAction::RestoreSettings { settings: Box::new(settings) }).unwrap();
+    let before = headless.wait_ready(timeout).unwrap();
+    let area = before.work_area_logical;
+    let at = |step: f32| [(area[0] + area[2] * 0.35) as f32 + step * 20., (area[1] + area[3] * 0.5) as f32];
+    let touch = |phase, step| headless.inject(HeadlessEvent::Touch { slot: 0, phase, position_logical: at(step) });
+    touch(InputPhase::Down, 0.);
+    for step in 1..=8 { touch(InputPhase::Move, step as f32); }
+    touch(InputPhase::Up, 8.);
+    headless.sync_shell();
+    let queued = app.query_owner().unwrap();
+    assert!(!queued.frames_idle || queued.pending_document_edits || queued.document_revision != before.document_revision,
+        "the owner reads idle while the stroke waits for its frame");
+    assert!(wait_until(timeout, || {
+        headless.tick_vblank();
+        app.query_owner().is_ok_and(|q| q.frames_idle && !q.pending_document_edits && q.document_revision != before.document_revision)
+    }), "the stroke paints");
+    headless.close();
+}
+
+#[test]
 fn holding_a_finger_on_the_canvas_picks_its_color_and_a_moving_finger_does_not() {
     use ctk_headless::InputPhase;
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900])).unwrap();
