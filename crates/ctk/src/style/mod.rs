@@ -104,7 +104,7 @@ pub struct SpacingTokens {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RadiusTokens {
     pub hairline: f32, pub tiny: f32, pub xs: f32, pub sm: f32, pub input: f32,
-    pub md: f32, pub control: f32, pub tab: f32, pub surface: f32,
+    pub md: f32, pub control: f32, pub tab: f32, pub surface: f32, pub corner_shape: ShapeKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,7 +173,7 @@ impl Tokens {
                 title: ts(13.0, 20.0, 600.0),
             },
             spacing: SpacingTokens { xs: 2.0, sm: 4.0, md: 6.0, lg: 8.0, xl: 10.0, pad_compact: 5.0, panel_inset: 6.0, separator: 1.0 },
-            radius: RadiusTokens { hairline: 0.5, tiny: 1.0, xs: 2.0, sm: 3.0, input: 5.0, md: 6.0, control: 8.0, tab: 8.0, surface: 14.0 },
+            radius: RadiusTokens { hairline: 0.5, tiny: 1.0, xs: 2.0, sm: 3.0, input: 5.0, md: 6.0, control: 8.0, tab: 8.0, surface: 14.0, corner_shape: ShapeKind::Squircle },
             border: BorderTokens { thin: 0.75, standard: 1.0, selected: 1.25, emphasis: 1.5, thumb: 2.0 },
             icon: IconTokens { xs: 10.0, chevron: 12.0, sm: 14.0, md: 16.0, lg: 18.0, xl: 20.0 },
             icons: IconNames::GENERIC,
@@ -223,7 +223,7 @@ pub trait SliderCatalog {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ToggleStyle {
-    pub track_fill: Color, pub track_border: Border, pub knob_fill: Color,
+    pub shape: ShapeKind, pub track_fill: Color, pub track_border: Border, pub knob_fill: Color,
     pub knob_diameter: f32, pub width: f32, pub height: f32,
     pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
 }

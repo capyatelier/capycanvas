@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ctk_scene::{Color, ShapeKind};
+use ctk_scene::Color;
 
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::interaction::Interaction;
@@ -138,7 +138,7 @@ impl ButtonCatalog for DefaultTheme {
         }
         ButtonStyle {
             fill, border, focus_ring: self.focus_ring(state),
-            radius: t.radius.control, shape: ShapeKind::Squircle,
+            radius: t.radius.control, shape: t.radius.corner_shape,
             text_color, icon_color: text_color, text: t.typography.label,
             icon_size: t.icon.md, pad_x: t.spacing.lg, gap: t.spacing.md,
             transition: Some(HOVER_TR),
@@ -194,7 +194,7 @@ impl ToggleCatalog for DefaultTheme {
     fn toggle_style(&self, _: Self::Class, _: SurfaceTone, state: Interaction) -> ToggleStyle {
         let c = &self.tokens.color;
         ToggleStyle {
-            track_fill: self.toggle_fill(state), track_border: self.press_border(state),
+            shape: self.tokens.radius.corner_shape, track_fill: self.toggle_fill(state), track_border: self.press_border(state),
             knob_fill: if state.is_disabled() { c.secondary_text } else { c.accent_fg },
             knob_diameter: 16.0, width: 40.0, height: 20.0,
             focus_ring: self.focus_ring(state), transition: Some(HOVER_TR),
@@ -370,7 +370,7 @@ impl MenuCatalog for DefaultTheme {
         MenuStyle {
             surface_fill: self.popup_surface(), surface_border: self.std_border(c.border),
             surface_shadows: [Some((Shadow { color: c.shadow, offset: [0.0, t.elevation.panel_offset], blur_radius: t.elevation.panel_blur }, 0.)), None],
-            surface_radius: t.radius.control + 4.0, surface_shape: ShapeKind::Squircle,
+            surface_radius: t.radius.control + 4.0, surface_shape: t.radius.corner_shape,
             pad_x: 6.0, pad_y: 6.0, row_height: 28.0,
             separator_height: 9.0, separator_color: c.border,
             anchor_align: crate::PlacementAlign::Start, anchor_gap: 0.0, has_pointer: false, background_clip: ctk_scene::BackgroundClip::BorderBox,

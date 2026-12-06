@@ -4,7 +4,7 @@ pub mod overlays;
 
 use std::sync::Arc;
 use ctk::{
-    Border, ButtonCatalog, FocusRing, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
+    Border, ButtonCatalog, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
     TypeStyle, fit_strip, hash_key, with_shared_measurer, strip_natural_width,
     WindowChromeState, WindowControlLabels, WindowControlMetrics,
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
@@ -162,10 +162,6 @@ fn measure_text_style(text: &str, style: TypeStyle, max_width: Option<f32>, max_
     })
 }
 
-fn header_focus_ring(theme: &CapyTheme, state: Interaction) -> Option<FocusRing> {
-    theme.button_style(CapyButton::Header, ctk::SurfaceTone::Opaque, state).focus_ring
-}
-
 fn bar_button_fill(theme: &CapyTheme, accent: bool, selected: bool, state: Interaction) -> Color {
     let c = &theme.palette;
     if state.is_disabled() {
@@ -197,21 +193,21 @@ pub fn paint_zen_button<T, O>(
     state: Interaction,
     glass: GlassState,
 ) {
-    let radius = rect.width.min(rect.height) * 0.5;
+    let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
+    let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
     let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, Radii::uniform(radius));
+        ctx.push_still_backdrop(rect, radii);
     }
     ctx.declare(rect)
-        .shape(ShapeKind::Circle)
-        .radius(radius)
+        .shape(btn_style.shape)
+        .radii(radii)
         .glass(surface.tint, glass.mode)
         .border(surface.border)
         .finish();
-    let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
     let overlay_target = theme.state_tint(Color::TRANSPARENT, state, 0.10, 0.16);
     let overlay = ctx.transition_fill(overlay_target, btn_style.transition);
-    ctx.declare(rect).shape(ShapeKind::Circle).radius(radius).fill(overlay).focus_ring(btn_style.focus_ring).finish();
+    ctx.declare(rect).shape(btn_style.shape).radii(radii).fill(overlay).focus_ring(btn_style.focus_ring).finish();
     let icon_size = preferred_icon_size
         .min((rect.width - 2.0).max(theme.metrics.icon.sm))
         .max(theme.metrics.icon.sm);
@@ -676,8 +672,8 @@ pub fn paint_document_tabs<T, O>(
 
         if let Some(cr) = close_r {
             let close_fill_target = theme.state_tint(Color::TRANSPARENT, close_state, 0.10, 0.16);
-            let close_ring = header_focus_ring(theme, close_state);
-            ctx.declare(cr).shape(ShapeKind::Circle).radius(cr.width * 0.5).fill(close_fill_target).focus_ring(close_ring).finish();
+            let close_style = theme.button_style(CapyButton::Header, ctx.tone, close_state);
+            ctx.declare(cr).shape(close_style.shape).radius(cr.width * 0.5).fill(close_fill_target).focus_ring(close_style.focus_ring).finish();
             ctx.declare(cr)
                 .icon(m.icons.window_close, c.text, Some(TAB_CLOSE_ICON_SIZE))
                 .finish();
@@ -1304,6 +1300,8 @@ mod tests {
         });
         assert_eq!(rest.len(), 2);
         assert_eq!(zen_selected.len(), 2);
+        assert!(rest.iter().any(|c| matches!(c,
+            DrawCmd::GlassPanel { shape: ShapeKind::Squircle, radii, .. } if *radii == Radii::uniform(18.0))));
         let has_accent_quad = zen_selected.iter().any(|c| match c {
             DrawCmd::QuadSdf { fill, .. } => *fill == theme.palette.accent.0,
             _ => false,

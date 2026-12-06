@@ -451,7 +451,7 @@ impl CapyMetrics {
         Self {
             typography,
             spacing,
-            radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, ..base.radius },
+            radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, corner_shape: ShapeKind::Squircle, ..base.radius },
             border: base.border,
             icon: IconTokens { md: m.icon_size, ..base.icon },
             icons: CAPY_ICONS,
@@ -619,7 +619,6 @@ pub enum CapySurface {
     HeaderWorkspaces,
     CollapsedColumn,
     ZenButton,
-    ZenButtonActive,
     Sheet,
     Bridge,
     BubbleFace,
@@ -806,7 +805,7 @@ impl ButtonCatalog for CapyTheme {
             border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
             radius: m.radius.control,
-            shape: ShapeKind::Squircle,
+            shape: m.radius.corner_shape,
             text_color: c.text,
             icon_color: c.text,
             text: t.body,
@@ -1389,7 +1388,7 @@ impl SurfaceCatalog for CapyTheme {
             CapySurface::Panel | CapySurface::CollapsedColumn | CapySurface::Sheet
             | CapySurface::BubbleFace => {}
             CapySurface::PanelElevated => s.shadow = self.shadow(true),
-            CapySurface::HeaderBar | CapySurface::ZenButton | CapySurface::ZenButtonActive => {
+            CapySurface::HeaderBar | CapySurface::ZenButton => {
                 s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
             }

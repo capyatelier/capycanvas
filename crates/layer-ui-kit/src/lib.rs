@@ -72,6 +72,18 @@ mod tests {
     }
 
     #[test]
+    fn controls_resolve_the_theme_squircle_corner() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let corner = theme.metrics.radius.corner_shape;
+            assert_eq!(corner, ctk_scene::ShapeKind::Squircle);
+            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill] {
+                assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
+            }
+            assert_eq!(theme.toggle_style(CapyClass, SurfaceTone::Opaque, Interaction::default()).shape, corner);
+        }
+    }
+
+    #[test]
     fn popup_menu_uses_native_rows_foreground_and_anchored_outline_in_both_themes() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));

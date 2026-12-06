@@ -143,14 +143,13 @@ fn mul_alpha(color: Color, factor: f32) -> Color {
     color.with_alpha(color.0[3] * factor)
 }
 
-pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Radii) {
+pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Radii, ShapeKind) {
     let [fw, fh] = bubble.view.face;
-    let radius = match bubble.view.kind {
-        BubbleKind::Layers => theme.metrics.radius.surface,
-        BubbleKind::History => fh * 0.5,
-        _ => fw.min(fh) * 0.5,
+    let (radius, shape) = match bubble.view.kind {
+        BubbleKind::Layers => (theme.metrics.radius.surface, theme.metrics.radius.corner_shape),
+        _ => (fw.min(fh) * 0.5, ShapeKind::Circle),
     };
-    (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius))
+    (Rect::new(-fw * 0.5, -fh * 0.5, fw, fh), Radii::uniform(radius), shape)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -215,7 +214,7 @@ fn paint_bubble_parts<T, O>(
     let alpha = state.alpha(bubble.view.enabled);
     let sp = |pt: [f32; 2]| [pt[0] * scale, pt[1] * scale];
     let fw = bubble.view.face[0] * scale;
-    let (base_face_rect, base_radii) = bubble_face(bubble, theme);
+    let (base_face_rect, base_radii, shape) = bubble_face(bubble, theme);
     let face_rect = base_face_rect.scale(scale);
     let radii = base_radii.scale(scale);
     let mut bounds = face_rect;
@@ -295,11 +294,6 @@ fn paint_bubble_parts<T, O>(
         }
     }
 
-    let shape = if matches!(bubble.view.kind, BubbleKind::Layers | BubbleKind::History) {
-        ShapeKind::Squircle
-    } else {
-        ShapeKind::Circle
-    };
     let face_class = if bubble.view.selected_face() {
         CapySurface::BubbleFaceSelected
     } else {
@@ -358,7 +352,7 @@ fn paint_bubble_parts<T, O>(
                 );
                 if half_fill.0[3] > 0.0 {
                     ctx.declare(hr)
-                        .shape(ShapeKind::Circle)
+                        .shape(m.radius.corner_shape)
                         .radii(hr_radii)
                         .fill(half_fill)
                         .finish();
@@ -370,7 +364,7 @@ fn paint_bubble_parts<T, O>(
                 .finish();
             ctx.shaped_hit(
                 hr,
-                ShapeKind::Circle,
+                m.radius.corner_shape,
                 hr_radii,
                 face_cursor,
                 hit(BubblePart::HistoryHalf { id, index: idx }),
@@ -489,7 +483,7 @@ fn paint_bubble_parts<T, O>(
         let radii = Radii::uniform(h * 0.5);
         let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
         let item_alpha = alpha * shown * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
-        ctx.declare(r).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
+        ctx.declare(r).shape(ShapeKind::Circle).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
                 swatch.paint(ctx, theme, Rect::new(x - w * 0.34, r.y + 6. * scale, w * 0.68, 14. * scale), item_alpha);
@@ -503,12 +497,12 @@ fn paint_bubble_parts<T, O>(
             if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
-                ctx.declare(tag).radii(Radii::uniform(tag.height * 0.5)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
+                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(tag.height * 0.5)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
                     .text(item.label.as_str(), m.typography.caption, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
                 bounds = bounds.union(tag);
             }
         }
-        if item.enabled && motion.items_live { ctx.shaped_hit(r, ShapeKind::Squircle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
+        if item.enabled && motion.items_live { ctx.shaped_hit(r, ShapeKind::Circle, radii, idle_cursor, hit(BubblePart::Choose { id, index })); }
         bounds = bounds.union(r);
     }
 
@@ -520,6 +514,7 @@ fn paint_bubble_parts<T, O>(
         let pill = Rect::new(rc[0] - pw * 0.5, rc[1] - ph * 0.5, pw, ph);
         let pill_style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         ctx.declare(pill)
+            .shape(ShapeKind::Circle)
             .radii(Radii::uniform(ph * 0.5))
             .glass(mul_alpha(pill_style.tint, alpha), mode)
             .border(pill_style.border)
@@ -733,6 +728,17 @@ mod tests {
             DrawCmd::Icon { rect, icon, .. } if icon.as_str() == "brush-symbolic" && (rect.width - 20.0).abs() < 0.01
         )));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.tabular_nums && run.text.as_ref() == "24 px")));
+    }
+
+    #[test]
+    fn bubble_faces_stay_round_except_the_layers_face_on_the_theme_corner() {
+        let theme = CapyTheme::dark_default();
+        let mut bubble = sample_bubble();
+        for (kind, shape) in [(BubbleKind::Brush, ShapeKind::Circle), (BubbleKind::History, ShapeKind::Circle),
+            (BubbleKind::Layers, theme.metrics.radius.corner_shape)] {
+            bubble.view.kind = kind;
+            assert_eq!(bubble_face(&bubble, &theme).2, shape, "{kind:?}");
+        }
     }
 
     #[test]

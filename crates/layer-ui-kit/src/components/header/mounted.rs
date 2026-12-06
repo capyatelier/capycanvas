@@ -222,7 +222,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let hit = controls.hit(P::ZenButton);
         let st = out.interaction_for_owned(&controls.owner, &hit, Some(ZEN_NODE_ID));
         paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, glass);
-        out.shaped_hit(r, ShapeKind::Circle, Radii::uniform(r.width.min(r.height) * 0.5), ctk_scene::CursorIcon::Default, hit);
+        let shape = theme.button_style(CapyButton::Header, out.tone, st).shape;
+        out.shaped_hit(r, shape, Radii::uniform(r.width.min(r.height) * 0.5), ctk_scene::CursorIcon::Default, hit);
         ctk::paint::MountedFocus::Button.register(out, controls.owner, hit, ZEN_NODE_ID);
         push_a11y(out, ch, ZEN_NODE_ID, || toggle_button("zen-capy", loc.text(MessageId::COMMAND_ZEN_MODE).as_ref(), r, content.zen_mode, true));
     };

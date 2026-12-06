@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, ShapeKind};
+use ctk_scene::{Radii, Rect};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -23,7 +23,7 @@ impl<C: Copy> ToggleSwitch<C> {
         let track_fill = ctx.transition_fill(style.track_fill, style.transition);
         let rect = self.rect;
         ctx.declare(rect)
-            .shape(ShapeKind::Circle)
+            .shape(style.shape)
             .radii(Radii::uniform(rect.height * 0.5))
             .fill(track_fill)
             .border(style.track_border)
@@ -33,7 +33,7 @@ impl<C: Copy> ToggleSwitch<C> {
         let inset = (rect.height - knob) * 0.5;
         let knob_x = if self.on { rect.max_x() - knob - inset } else { rect.x + inset };
         ctx.declare(Rect::new(knob_x, rect.y + inset, knob, knob))
-            .shape(ShapeKind::Circle)
+            .shape(style.shape)
             .radii(Radii::uniform(knob * 0.5))
             .fill(style.knob_fill)
             .finish();

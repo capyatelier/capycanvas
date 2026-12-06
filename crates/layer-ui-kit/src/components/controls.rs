@@ -572,20 +572,10 @@ pub fn paint_brush_preview_row<T, O>(
     );
     paint_text_styled(ctx, label_rect, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
 
-    let dot_rect = spec.changed.then(|| {
-        let dr = Rect::new(
-            (name_pill.x - m.spacing.sm - BRUSH_SETTING_DOT_SIZE).max(icon_pill.max_x() + 2.0),
-            caption_rect.y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5,
-            BRUSH_SETTING_DOT_SIZE,
-            BRUSH_SETTING_DOT_SIZE,
-        );
-        ctx.declare(dr)
-            .shape(ShapeKind::Circle)
-            .radius(BRUSH_SETTING_DOT_SIZE * 0.5)
-            .fill(c.accent)
-            .finish();
-        dr
-    });
+    let dot_rect = spec.changed.then(|| paint_changed_dot(ctx, theme, [
+        (name_pill.x - m.spacing.sm - BRUSH_SETTING_DOT_SIZE).max(icon_pill.max_x() + 2.0),
+        caption_rect.y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5,
+    ]));
 
     BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect }
 }
@@ -633,19 +623,18 @@ pub fn paint_tool_set_row_styled<T, O>(
         },
     );
     if changed {
-        let dot = Rect::new(
+        paint_changed_dot(ctx, theme, [
             rect.max_x() - m.spacing.lg - BRUSH_SETTING_DOT_SIZE,
             rect.y + (rect.height - BRUSH_SETTING_DOT_SIZE) * 0.5,
-            BRUSH_SETTING_DOT_SIZE,
-            BRUSH_SETTING_DOT_SIZE,
-        );
-        ctx.declare(dot)
-            .shape(ShapeKind::Circle)
-            .radius(BRUSH_SETTING_DOT_SIZE * 0.5)
-            .fill(c.accent)
-            .finish();
+        ]);
     }
     res
+}
+
+fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
+    let dot = Rect::new(x, y, BRUSH_SETTING_DOT_SIZE, BRUSH_SETTING_DOT_SIZE);
+    ctx.declare(dot).shape(theme.metrics.radius.corner_shape).radius(BRUSH_SETTING_DOT_SIZE * 0.5).fill(theme.palette.accent).finish();
+    dot
 }
 
 pub fn paint_leading_panel_button<T, O>(
@@ -692,17 +681,10 @@ pub fn paint_tool_action_button<T, O>(
     let tr = Rect::new(x, rect.y + (rect.height - style.line_height) * 0.5, avail_text_w.min(text_w + 2.0), style.line_height);
     paint_text_styled(ctx, tr, label, style, fg, TextAlign::Start, Some(1));
     if changed_dot {
-        let dr = Rect::new(
+        paint_changed_dot(ctx, theme, [
             (tr.max_x() + m.spacing.md).min(rect.max_x() - m.spacing.md - BRUSH_SETTING_DOT_SIZE),
             rect.y + (rect.height - BRUSH_SETTING_DOT_SIZE) * 0.5,
-            BRUSH_SETTING_DOT_SIZE,
-            BRUSH_SETTING_DOT_SIZE,
-        );
-        ctx.declare(dr)
-            .shape(ShapeKind::Circle)
-            .radius(BRUSH_SETTING_DOT_SIZE * 0.5)
-            .fill(c.accent)
-            .finish();
+        ]);
     }
     tr
 }
@@ -1988,7 +1970,7 @@ mod tests {
         });
         assert!(btn_cmds.iter().any(|c| matches!(
             c,
-            DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } if rect.width == BRUSH_SETTING_DOT_SIZE
+            DrawCmd::QuadSdf { rect, shape: ShapeKind::Squircle, .. } if rect.width == BRUSH_SETTING_DOT_SIZE
         )));
     }
 }

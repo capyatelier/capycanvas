@@ -2,7 +2,7 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
 use ctk::glass::{SignedGlass, backdrop_radii};
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, TAB_FOOT_RADIUS, TabSlideTracker};
-use ctk::{Border, ButtonCatalog, DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
+use ctk::{Border, DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
@@ -484,46 +484,6 @@ pub fn drawer_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThe
         return;
     }
     ctx.declare(Rect::new(x, y, 1.0, height)).fill(theme.palette.divider).finish();
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn zen_button<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    rect: Rect,
-    icon: &'static str,
-    preferred_icon_size: f32,
-    zen_mode: bool,
-    state: Interaction,
-    glass: GlassState,
-) {
-    let radius = rect.width.min(rect.height) * 0.5;
-    if zen_mode {
-        header_pill(ctx, theme, CapySurface::ZenButtonActive, rect, Radii::uniform(radius), glass);
-    }
-    let btn_class = if zen_mode { CapyButton::Accent } else { CapyButton::Header };
-    let effective = state.with(Interaction::SELECTED, zen_mode);
-    let style = theme.button_style(btn_class, ctx.tone, effective);
-    let fill = ctx.transition_fill(style.fill, style.transition);
-    if !zen_mode && (fill.0[3] > 0.0 || style.border.width > 0.0 || style.focus_ring.is_some()) {
-        ctx.declare(rect)
-            .shape(ShapeKind::Circle)
-            .radius(radius)
-            .fill(fill)
-            .border(style.border)
-            .focus_ring(style.focus_ring)
-            .finish();
-    } else if let Some(ring) = style.focus_ring {
-        ctx.declare(rect)
-            .shape(ShapeKind::Circle)
-            .radius(radius)
-            .focus_ring(Some(ring))
-            .finish();
-    }
-    let sz = preferred_icon_size
-        .min(rect.width - theme.metrics.spacing.md)
-        .max(theme.metrics.icon.sm);
-    ctx.declare(rect).icon(icon, style.icon_color, Some(sz)).finish();
 }
 
 pub fn header_icon<T, O>(
