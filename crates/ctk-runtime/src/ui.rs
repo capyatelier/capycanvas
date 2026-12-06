@@ -710,12 +710,12 @@ impl<App: CtkApp> UiLoop<App> {
         applied == Some(generation) && desired == Some(generation)
     }
 
-    fn sync_presented_scene(&mut self) {
+    fn sync_presented_scene(&mut self, before_build: bool) {
         let (snap, retain_from) = self.shared.ui.presentation();
         let scene_seq = snap.scene_seq;
         let viewport = snap.viewport;
         let scroll_changed = self.last_presented_scrolls != snap.scroll_offsets;
-        if scene_seq != 0 && (scene_seq != self.last_presented_scene_seq || retain_from != self.retained_from || scroll_changed) {
+        if scene_seq != 0 && (before_build || scene_seq != self.last_presented_scene_seq || retain_from != self.retained_from || scroll_changed) {
             let advanced = scene_seq != self.last_presented_scene_seq;
             self.last_presented_scrolls = snap.scroll_offsets.clone();
             self.dirty.a11y |= (advanced || scroll_changed) && self.a11y.is_active();
@@ -1039,7 +1039,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             self.last_font_epoch = font_epoch;
             self.dirty.rebuild |= self.initialized;
         }
-        self.sync_presented_scene();
+        self.sync_presented_scene(false);
         for query in std::mem::take(&mut self.pending_custom) {
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
@@ -1095,7 +1095,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         }
         let repaint = std::mem::take(&mut self.repaint);
         if dirty.rebuild || repaint {
-            self.sync_presented_scene();
+            self.sync_presented_scene(true);
             dirty.merge(std::mem::take(&mut self.dirty));
             let vp = [self.logical_size[0].max(1) as f32, self.logical_size[1].max(1) as f32];
             let sc = self.scale.max(0.5) as f32;
@@ -1776,6 +1776,7 @@ mod tests {
         }
 
         fn build_scene(&mut self, vp: [f32; 2], scale: f32, _now_ns: u64) -> BuiltAppScene<&'static str> {
+            self.events.lock().unwrap().push("build");
             let mut scene = SceneTransaction::empty(Size::new(vp[0], vp[1]), scale);
             let tx = scene.transforms.push(Some(TransformId::ROOT), [0., 0.], [1., 1.]);
             let scroll_id = crate::state::push_test_scroll(&mut scene.scrolls, tx);
@@ -1846,6 +1847,39 @@ mod tests {
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(UiMsg::App(ToyQuery::BoxRect(reply_tx), Delivery::AfterRender)).unwrap();
         reply_rx.recv().unwrap()
+    }
+
+    #[test]
+    fn every_build_resolves_the_pointer_against_the_presented_scene_first_even_when_nothing_new_was_presented() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, comp_rx) = mpsc::channel();
+        let app = ToyApp::new();
+        let events = Arc::clone(&app.events);
+        let handle = start_ui_loop(
+            ui_slot,
+            app, shared.clone(), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()), Arc::new(RecordingShell::default()),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let first = comp_rx.try_iter().find_map(|msg| match msg { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).unwrap();
+        shared.ui.present_frame(&first);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: first.scene_seq }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let order = || events.lock().unwrap().iter().copied().filter(|event| matches!(*event, "scene_presented" | "build")).collect::<Vec<_>>();
+        let before = order().len();
+        for snapshot in [2, 3] {
+            ui_tx.send(UiMsg::Snapshot(Arc::new(snapshot))).unwrap();
+            let _ = sync_ui_barrier(&ui_tx);
+        }
+        assert_eq!(order()[before..], ["scene_presented", "build", "scene_presented", "build"],
+            "a popup closing or any other change under a still pointer is built with hover resolved from the current pointer");
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
     }
 
     #[test]

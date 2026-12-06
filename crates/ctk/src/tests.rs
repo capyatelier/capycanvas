@@ -2836,7 +2836,9 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
         crate::KeyModifiers::default(), &[], 1, due + 4, &style, |_| None);
     assert_eq!(shell.desired_cursor(), CursorIcon::Default, "a grabbing menu shows the arrow over the canvas, as GTK does");
     assert!(shell.dismiss_top_popup(&mut comps));
-    assert_eq!(shell.desired_cursor(), CursorIcon::Hidden, "closing the menu restores the canvas cursor");
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &next, false, Some([150.0, 80.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 1, due + 4, &style, |_| None);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Hidden, "the frame after the menu closes resolves the canvas cursor under the still pointer");
     shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &menu_style, due + 4);
     shell.popup_pointer_motion([5.0, 5.0]);
     shell.popups.close_menu();

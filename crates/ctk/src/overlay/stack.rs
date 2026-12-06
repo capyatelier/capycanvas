@@ -470,7 +470,6 @@ pub struct PopupStack<M, A> {
     prefer_pages: bool,
     touch: Option<MenuTouch>,
     opener: Option<(MountId, Option<NodeId>)>,
-    group_switch: Option<NodeId>,
     entrance: Option<PopupFade>,
     exit: Option<PopupExit<M, A>>,
     dismissed_surface: Option<u64>,
@@ -492,7 +491,6 @@ impl<M, A> Default for PopupStack<M, A> {
             prefer_pages: false,
             touch: None,
             opener: None,
-            group_switch: None,
             entrance: None,
             exit: None,
             dismissed_surface: None,
@@ -1005,7 +1003,6 @@ impl<M, A> PopupStack<M, A> {
             .map(|fade| PopupExit { content: ExitContent::Menus(menus), fade });
         self.touch = None;
         self.opener = None;
-        self.group_switch = None;
         self.entrance = None;
         self.bump_content_rev();
         true
@@ -1033,12 +1030,6 @@ impl<M, A> PopupStack<M, A> {
 
     pub(crate) fn opener_node(&self) -> Option<NodeId> {
         self.opener.filter(|_| !self.menus.is_empty()).and_then(|(_, node)| node)
-    }
-
-    pub(crate) fn arm_group_switch(&mut self, node: NodeId) { self.group_switch = Some(node); }
-
-    pub(crate) fn take_group_switch(&mut self, node: NodeId) -> bool {
-        self.group_switch.take_if(|armed| *armed == node).is_some()
     }
 
     pub(crate) fn sibling_step(&self, keysym: u32) -> Option<bool> {

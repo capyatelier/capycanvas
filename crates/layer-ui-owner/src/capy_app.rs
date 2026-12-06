@@ -1942,7 +1942,9 @@ mod tests {
         );
         assert_eq!(
             outside_actions,
-            vec![RouterAction::DismissPopup { slot: PopupSlot::Menu, generation: spec_a.generation }]
+            vec![RouterAction::DismissPopup { slot: PopupSlot::Menu, generation: spec_a.generation },
+                RouterAction::ContentPointerHover(Some(([800.0, 500.0], 320)))],
+            "a click outside only closes the menu, and its release hands the canvas its hover and cursor back"
         );
         sync_ui(&ui_tx);
         assert!(shell.closed.lock().unwrap().contains(&(PopupSlot::Menu, spec_a.generation)));

@@ -969,7 +969,47 @@ mod tests {
     }
 
     #[test]
-    fn menu_bar_press_transfers_toggles_and_confirms_hover_switched_menus() {
+    fn a_title_whose_menu_a_press_closes_goes_from_open_to_hover_without_a_blank_frame() {
+        let (mut host, _) = make_host_with_tabs(1);
+        host.set_reduced_motion(true);
+        let vp = [1400.0, 800.0];
+        let mut seq = 0;
+        let mut frame = |host: &mut WorkspaceHost, now| {
+            let scene = host.build_scene(vp, 1.0, Some(true), now);
+            seq += 1;
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            scene
+        };
+        let _ = frame(&mut host, 1_000);
+        let r = host.target_rect(TargetQuery::Menu(ApplicationMenu::File)).unwrap();
+        let file = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        let fill = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, fill, .. } if (rect.x - r.x).abs() < 0.01 && (rect.width - r.width).abs() < 0.01 => Some(fill[3]),
+            _ => None,
+        }).fold(0.0f32, f32::max);
+        let mouse = ctk::PointerSource::Mouse { button: MouseButton::Primary };
+        let _ = host.pointer_hover(Some(file), 2_000);
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, file, vp, 2_010));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, file, vp, 2_020));
+        assert!(host.active_menu_popup().is_some());
+        let _ = frame(&mut host, 3_000);
+        let _ = host.presented_hover(Some((file, mouse, Default::default())), 4_000);
+        let open = fill(&frame(&mut host, 1_000_000_000));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, file, vp, 1_000_000_010));
+        assert!(host.active_menu_popup().is_none());
+        let mut lit = Vec::new();
+        for now in [1_000_000_020, 1_030_000_000, 1_090_000_000, 2_000_000_000] {
+            let _ = host.presented_hover(Some((file, mouse, Default::default())), now);
+            lit.push(fill(&frame(&mut host, now)));
+        }
+        let hover = *lit.last().unwrap();
+        assert!(open > hover && hover > 0.0, "open {open} is darker than hover {hover}, and hover is not blank");
+        assert!(lit.iter().all(|alpha| *alpha >= hover - 0.001), "no frame between open and hover is blank: {lit:?}");
+    }
+
+    #[test]
+    fn menu_bar_press_on_the_open_title_closes_it_whether_a_click_or_hover_opened_it() {
         let (mut host, _) = make_host_with_tabs(1);
         let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), 1_000);
         let center = |m| { let r = host.target_rect(TargetQuery::Menu(m)).unwrap(); [r.x + r.width * 0.5, r.y + r.height * 0.5] };
@@ -994,9 +1034,7 @@ mod tests {
         assert!(host.pointer_hover(Some(image), 3_000).popup_changed);
         assert_eq!(open(&host), Some(ApplicationMenu::Image));
         press(&mut host, image);
-        assert_eq!(open(&host), Some(ApplicationMenu::Image));
-        press(&mut host, image);
-        assert_eq!(open(&host), None);
+        assert_eq!(open(&host), None, "one press on the hover-switched title closes its menu");
         press(&mut host, file);
         let (down, up) = press(&mut host, [700.0, 500.0]);
         assert!(down.consumed && down.ops_besides_chrome().is_empty() && up.ops_besides_chrome().is_empty());

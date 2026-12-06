@@ -13,6 +13,7 @@ use crate::interaction::InteractionSnapshot;
 use crate::motion::CompositorMotionState;
 use crate::mount::MountId;
 use crate::overlay::stack::{PopupItemSpec, PopupStack};
+use crate::overlay::{PopupTrigger, TriggerPress};
 use crate::pointer::{CURSOR_DEVICES, CursorDecision, CursorDevice, SecondaryClickEvent, allows_hover, resolve_cursor};
 use crate::style::{MenuStyle, TooltipStyle};
 use crate::text_edit::KeyModifiers;
@@ -400,7 +401,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         self.last_tooltip_key = None;
         if closed {
             components.clear_hover_for(&self.popup_key);
-            self.hovered_cursor = None;
         }
         changed
     }
@@ -415,7 +415,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         self.last_tooltip_key = None;
         if menu {
             components.clear_hover_for(&self.popup_key);
-            self.hovered_cursor = None;
         }
         menu || tip
     }
@@ -466,8 +465,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
         if upd.dismiss_menu && self.popups.close_menu() {
             components.clear_hover_for(&self.popup_key);
-            self.hovered_cursor = None;
-            (out.popup_changed, out.a11y_changed, out.cursor_changed) = (true, true, true);
+            (out.popup_changed, out.a11y_changed) = (true, true);
         }
         if upd.ime_changed {
             out.ime_changed = true;
@@ -494,9 +492,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             components.clear_hover_for(&self.popup_key);
             out.popup_changed = true;
             out.a11y_changed = true;
-        }
-        if previous_id.is_some() && self.popups.top_menu().is_none() {
-            out.cursor_changed = self.set_hovered_cursor(None);
         }
         out
     }
@@ -650,7 +645,6 @@ pub fn reconcile_closed_menu<C, S, PK, PM, G>(
     let shell = state.as_mut();
     if shell.popups.top_menu().is_some() || components.focus().active_scope_kind() != FocusScopeKind::MenuCascade { return; }
     components.clear_hover_for(&shell.popup_key);
-    out.cursor_changed |= shell.set_hovered_cursor(None);
     let (_, lost) = components.pop_focus_scope(&mut make_ctx(state), FocusScopeKind::MenuCascade);
     out.a11y_changed = true;
     out.needs_rebuild = true;
@@ -674,14 +668,10 @@ where
     let closed = {
         let shell = state.as_mut();
         components.clear_hover_for(&shell.popup_key);
-        if shell.set_hovered_cursor(None) {
-            out.cursor_changed = true;
-        }
         let closed = shell.popups.close_menu();
         if closed {
             out.popup_changed = true;
             out.a11y_changed = true;
-            out.cursor_changed = true;
         }
         closed
     };
@@ -703,15 +693,12 @@ where
     G: Copy + Eq + Hash,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    let popups = &mut state.as_mut().popups;
+    let popups = &state.as_mut().popups;
     if popups.top_menu().is_none() { return false; }
     let open = popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t);
     let pressed = components.popup_trigger_at(pos).map(|(_, t)| *t);
-    match (open, pressed) {
-        (Some(open), Some(pressed)) if open.group == pressed.group && open.node != pressed.node => return false,
-        (Some(open), Some(pressed)) if open.node == pressed.node && popups.take_group_switch(open.node) => {}
-        _ => { close_menu_popup(components, state, now_ns, out, make_ctx); }
-    }
+    if PopupTrigger::press_while_open(open, pressed) == TriggerPress::Switch { return false; }
+    close_menu_popup(components, state, now_ns, out, make_ctx);
     out.consumed = true;
     true
 }
@@ -727,7 +714,6 @@ where
     C: Component,
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
-    state.as_mut().popups.arm_group_switch(node);
     components.clear_hover_for(&owner);
     let click = ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
     let Some(upd) = components.route_accessibility_action_owned(&mut make_ctx(state), &click, Some(owner), false) else { return false };
@@ -748,7 +734,7 @@ where
 {
     let Some(open) = state.as_mut().popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t) else { return false };
     let Some((owner, hovered)) = components.popup_trigger_at(pos).cloned() else { return false };
-    if !open.group.switch_on_hover || hovered.group != open.group || hovered.node == open.node { return false; }
+    if !PopupTrigger::hover_switches(open, hovered) { return false; }
     switch_popup_trigger(components, state, (owner, hovered.node), out, make_ctx)
 }
 

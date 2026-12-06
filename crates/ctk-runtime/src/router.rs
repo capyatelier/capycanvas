@@ -420,6 +420,25 @@ impl InputRouter {
         }
     }
 
+    fn hover_at(&mut self, pos: [f32; 2], scale: f32, modifiers: KeyModifiers, time: InputTimestamp, emit: &mut impl FnMut(RouterAction)) {
+        self.remember_hover(pos, MOUSE_HOVER, modifiers);
+        let over_ui = self.hits_ui(pos);
+        if over_ui || self.pointer_over_chrome || self.tooltip_generation.is_some() {
+            self.pointer_over_chrome = over_ui;
+            if over_ui { self.note_ui_input(time.event_ns); }
+            self.ui_tx.send(ShellUiMsg::PointerHover { position_logical: Some(pos), source: Some(MOUSE_HOVER), modifiers, input_ns: time.event_ns });
+        }
+        if over_ui {
+            self.withdraw_content_hover(emit);
+        } else {
+            self.content_hover = Some(MOUSE_HOVER);
+            emit(RouterAction::ContentPointerHover(Some((
+                Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
+                time.receipt_ns,
+            ))));
+        }
+    }
+
     fn remember_hover(&self, pos: [f32; 2], source: PointerSource, modifiers: KeyModifiers) {
         self.shared.shell.remember_hover(pos.iter().all(|v| v.is_finite())
             .then_some(PointerHoverSample { pos, source, modifiers }));
@@ -826,7 +845,7 @@ impl InputRouter {
                 }
                 self.flush_touch(&mut emit);
                 *self.shared.telemetry.observed_pointer.lock().unwrap() = Some(position_logical);
-                if self.pointer_capture.is_none() || matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) {
+                if matches!(self.pointer_capture, Some((CaptureTarget::Ui, _))) {
                     self.remember_hover(position_logical, PointerSource::Mouse { button: MouseButton::Primary }, modifiers);
                 }
                 match self.pointer_capture {
@@ -851,37 +870,7 @@ impl InputRouter {
                         time_ns: time.receipt_ns,
                     }),
                     Some((CaptureTarget::Popup(_) | CaptureTarget::PopupDismissal, _)) => {}
-                    None if self.hits_ui(position_logical) => {
-                        self.withdraw_content_hover(&mut emit);
-                        self.pointer_over_chrome = true;
-                        self.note_ui_input(time.event_ns);
-                        self.ui_tx.send(ShellUiMsg::PointerHover {
-                            position_logical: Some(position_logical),
-                            source: Some(PointerSource::Mouse {
-                                button: MouseButton::Primary,
-                            }),
-                            modifiers,
-                            input_ns: time.event_ns,
-                        });
-                    }
-                    None => {
-                        if self.pointer_over_chrome || self.tooltip_generation.is_some() {
-                            self.pointer_over_chrome = false;
-                            self.ui_tx.send(ShellUiMsg::PointerHover {
-                                position_logical: Some(position_logical),
-                                source: Some(PointerSource::Mouse { button: MouseButton::Primary }),
-                                modifiers,
-                                input_ns: time.event_ns,
-                            });
-                        }
-                        self.content_hover = Some(MOUSE_HOVER);
-                        emit(RouterAction::ContentPointerHover(Some((
-                            Point::<WindowLogical>::from_array(position_logical)
-                                .to_physical(OutputScale::new(scale))
-                                .to_array(),
-                            time.receipt_ns,
-                        ))));
-                    }
+                    None => self.hover_at(position_logical, scale, modifiers, time, &mut emit),
                 }
             }
             RouterInput::PointerCancel { scale, time } => {
@@ -927,17 +916,23 @@ impl InputRouter {
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                     }
                     self.finish_pointer((active_target, button), PointerPhase::Up, scale, modifiers, time, &mut emit);
-                    if active_target == CaptureTarget::Content {
-                        self.content_hover = Some(MOUSE_HOVER);
-                        if self.pointer_surface.is_some() || self.hits_ui(pos) {
-                            self.withdraw_content_hover(&mut emit);
+                    match active_target {
+                        CaptureTarget::Content => {
+                            self.content_hover = Some(MOUSE_HOVER);
+                            if self.pointer_surface.is_some() || self.hits_ui(pos) {
+                                self.withdraw_content_hover(&mut emit);
+                            }
+                            if self.pointer_surface.is_none() && self.hits_ui(pos) {
+                                self.pointer_over_chrome = true;
+                                self.ui_tx.send(ShellUiMsg::PointerHover {
+                                    position_logical: Some(pos), source: Some(MOUSE_HOVER), modifiers, input_ns: time.event_ns,
+                                });
+                            }
                         }
-                        if self.pointer_surface.is_none() && self.hits_ui(pos) {
-                            self.pointer_over_chrome = true;
-                            self.ui_tx.send(ShellUiMsg::PointerHover {
-                                position_logical: Some(pos), source: Some(MOUSE_HOVER), modifiers, input_ns: time.event_ns,
-                            });
+                        CaptureTarget::PopupDismissal | CaptureTarget::Popup(_) if self.pointer_surface.is_none() => {
+                            self.hover_at(pos, scale, modifiers, time, &mut emit);
                         }
+                        _ => {}
                     }
                     return;
                 }
@@ -2691,7 +2686,7 @@ mod tests {
             })
             .is_empty()
         );
-        assert!(
+        assert_eq!(
             f.send(RouterInput::PointerButton {
                 button: MouseButton::Primary,
                 pressed: false,
@@ -2699,17 +2694,19 @@ mod tests {
                 modifiers: mods,
                 press_grant: None,
                 time: InputTimestamp::same(52),
-            })
-            .is_empty()
+            }),
+            [RouterAction::ContentPointerHover(Some(([460.0, 85.0], 52)))],
+            "releasing a press that only dismissed the menu gives the canvas its hover and cursor back"
         );
-        assert!(f.ui_rx.try_recv().is_err());
+        assert!(f.ui_rx.try_iter().all(|msg| matches!(msg, ShellUiMsg::PointerHover { position_logical: Some([460.0, 85.0]), .. })),
+            "and the chrome learns where the pointer is");
 
         f.router.set_popup_generation(PopupSlot::Menu, Some(22));
         let (to_content, pen_out) = f.pen(88, PenPhase::Down, [450.0, 80.0], 60);
         assert!(!to_content);
         assert_eq!(
             pen_out,
-            vec![RouterAction::DismissPopup {
+            vec![RouterAction::ContentPointerHover(None), RouterAction::DismissPopup {
                 slot: PopupSlot::Menu,
                 generation: 22
             }]

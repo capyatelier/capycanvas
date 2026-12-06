@@ -19,7 +19,7 @@ pub use dialog::{
     DialogLayout, DialogMotion, DialogPage, DialogResponse, DialogScroll, DialogScrollArea, DialogSlot, DialogSurface, SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult,
     dialog_key,
 };
-pub use group::{PopupGroup, PopupTrigger};
+pub use group::{PopupGroup, PopupTrigger, TriggerPress};
 pub use inline_nav::{InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample};
 pub use menu::MenuPopup;
 pub use popover::{InlineMenu, PageReveal, Popover, PopoverBlock, PopoverMenu};
