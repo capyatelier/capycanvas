@@ -1996,7 +1996,7 @@ pub struct ToolbarPrompt {
     name: String,
     error: Option<CustomizationError>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ToolbarPromptView {
     pub dialog: crate::DialogIntent,
     pub title: std::sync::Arc<str>,

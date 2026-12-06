@@ -216,9 +216,10 @@ struct ToolbarManagerUi {
 }
 impl ToolbarManagerUi {
     fn new() -> Self {
+        let [width, height] = layer_ui::TOOLBAR_MANAGER_DIALOG_SIZE.map(|extent| extent as i32);
         let dialog = adw::Dialog::builder()
-            .content_width(480)
-            .content_height(420)
+            .content_width(width)
+            .content_height(height)
             .build();
         dialog.set_widget_name("toolbar-manager");
         dialog.add_css_class("layer-preferences");
@@ -407,9 +408,10 @@ impl Customization {
         self.animation.borrow().as_ref().is_some_and(|animation| animation.state() == adw::AnimationState::Playing)
     }
     pub fn new() -> Self {
+        let [width, height] = layer_ui::TOOL_PICKER_DIALOG_SIZE.map(|extent| extent as i32);
         let picker = adw::Dialog::builder()
-            .content_width(480)
-            .content_height(560)
+            .content_width(width)
+            .content_height(height)
             .build();
         picker.set_widget_name("tool-picker");
         picker.add_css_class("layer-preferences");

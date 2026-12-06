@@ -39,7 +39,7 @@ mod phone;
 mod dialog_presentation;
 mod menu_presentation;
 pub use menu_presentation::{MenuAnchor, MenuPresentation, MenuTarget};
-pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE};
+pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, PREFERENCES_DIALOG_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE};
 pub use phone::{phone_ui, phone_window, phone_bar_begin, phone_bar_valid, phone_bar_step, PhoneBarInput, PhoneBarReply, CommandSearchPlacement, PhoneAction, PhoneBarContact, PhoneBarOutcome, PhoneLayout, PhoneMenu, PhoneMenuGeometry, PhoneMenuNavigation, PhoneMenuContact, PhoneMenuSwipe, PhoneMenuHit, PhoneMenuSettle, PhoneMenuInput, PhoneMenuReply, PhoneMenuRoute, PhoneMenuRow, PhoneMenuEllipsis, PhoneMenuClose, PhoneMenuPageView, PhoneMenuSwitcher, PhoneMenuView, PhoneState};
 pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
 mod document_sessions;
@@ -199,7 +199,7 @@ pub use cursor::{BrushOutline, CanvasCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
     PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,
-    TabStyle, TilePresentation, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarTile,
+    TabStyle, TilePresentation, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
     canonical_tool_choice, tool_choice_localized,
 };
 pub use interaction::{

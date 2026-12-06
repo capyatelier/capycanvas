@@ -34,6 +34,7 @@ pub enum OverlayPart<A, I = ()> {
     Form(FormPart<I>),
     DialogBody,
     ProgressCancel { job: u64 },
+    ToolbarPromptAction { confirm: bool },
 }
 impl<A, I: Hash> OverlayPart<A, I> {
     pub fn node(&self) -> Option<NodeId> {
@@ -52,6 +53,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
             Self::Form(_) => Some(ctk::a11y::keyed_node(FORM_NODE_BASE, self.part_key())),
             Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
+            Self::ToolbarPromptAction { .. } => Some(ctk::a11y::keyed_node(a11y::TOOLBAR_PROMPT_ACTION_BASE, self.part_key())),
             _ => None,
         }
     }
@@ -72,6 +74,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::Form(part) => hash_key((13u8, part)),
             Self::DialogBody => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
+            Self::ToolbarPromptAction { confirm } => hash_key((16u8, *confirm)),
         }
     }
 }
@@ -157,6 +160,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 pub enum AlertPrompt {
     CloseConfirm { id: u32, heading: String },
     WorkspaceCloseRecovery,
+    Toolbar(std::sync::Arc<layer_ui::ToolbarPromptView>),
 }
 
 impl AlertPrompt {
@@ -171,11 +175,16 @@ impl AlertPrompt {
                 .map(|decision| OverlayPart::CloseConfirmAction { id: *id, decision }).into(),
             Self::WorkspaceCloseRecovery => [false, true]
                 .map(|discard| OverlayPart::WorkspaceCloseRecoveryAction { discard }).into(),
+            Self::Toolbar(_) => [false, true].map(|confirm| OverlayPart::ToolbarPromptAction { confirm }).into(),
         }
     }
 
     fn default_response(&self) -> usize {
-        match self { Self::CloseConfirm { .. } => 2, Self::WorkspaceCloseRecovery => 0 }
+        match self {
+            Self::CloseConfirm { .. } => 2,
+            Self::WorkspaceCloseRecovery => 0,
+            Self::Toolbar(view) => usize::from(view.can_confirm),
+        }
     }
 
     pub fn escape<A, I>(&self, escape: DialogEscape) -> Option<OverlayPart<A, I>> {
@@ -373,6 +382,10 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
                 (copy.recovery.close_without_saving.as_ref(), CapyButton::Destructive),
             ])
         }
+        AlertPrompt::Toolbar(view) => (view.title.as_ref(), view.error.as_deref().unwrap_or(&view.message), a11y::TOOLBAR_PROMPT_DIALOG_NODE_ID, vec![
+            (view.cancel_label.as_ref(), CapyButton::Standard),
+            (view.confirm_label.as_ref(), if view.destructive { CapyButton::Destructive } else { CapyButton::Accent }),
+        ]),
     };
     let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(labels).map(|(part, (label, class))| {
         let node = part.node().expect("alert responses have accessible nodes");

@@ -200,6 +200,9 @@ pub struct UiSnapshot {
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
     pub drawing_selector_menu: Option<Arc<crate::ContextMenu>>,
     tool_menus: Arc<[(crate::DrawerAnchor, crate::ContextMenu)]>,
+    pub tool_picker: Option<Arc<crate::ToolPickerView>>,
+    pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
+    pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
 }
@@ -464,6 +467,7 @@ impl UiSnapshot {
             workspace_switcher_options: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
+            tool_picker: None, toolbar_manager: None, toolbar_prompt: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -672,6 +676,7 @@ impl UiSnapshot {
             workspace_switcher_options: self.workspace_switcher_options.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             tool_menus: self.tool_menus.clone(),
+            tool_picker: self.tool_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
             color_menu_context: self.color_menu_context,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
         }
@@ -791,6 +796,11 @@ impl UiSnapshot {
                 .chain(layout.panels.iter().flat_map(|panel| panel.tiles().iter().map(|tile| crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id })));
             next.tool_menus = anchors.filter(|anchor| layout.anchor_control(*anchor).is_some_and(|control| control.opens_menu() || control.has_variants()))
                 .filter_map(|anchor| session.tool_variants_menu(anchor).ok().map(|menu| (anchor, menu))).collect::<Vec<_>>().into();
+        }
+        if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::SETTINGS) != 0 {
+            next.tool_picker = session.tool_picker().map(Arc::new);
+            next.toolbar_manager = session.toolbar_manager().map(Arc::new);
+            next.toolbar_prompt = session.toolbar_prompt().map(Arc::new);
         }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)

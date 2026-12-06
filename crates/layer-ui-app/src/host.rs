@@ -451,10 +451,18 @@ impl WorkspaceHost {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
-    fn search_input_focused(&self) -> bool {
-        self.components.focused_node() == Some(a11y::COMMAND_SEARCH_NODE_ID)
-            && self.state.command_search.field().is_open()
-            && !self.state.workspace_close_recovery_open && self.state.pending_close_confirm().is_none()
+    fn dialog_focus(&self) -> Option<(NodeId, bool)> {
+        if self.state.workspace_close_recovery_open || self.state.pending_close_confirm().is_some() { return None; }
+        let node = self.components.focused_node()?;
+        Some((node, node == a11y::COMMAND_SEARCH_NODE_ID && self.state.command_search.field().is_open()))
+    }
+    fn dialog_field(&self) -> Option<&TextField> {
+        let (node, search) = self.dialog_focus()?;
+        if search { Some(self.state.command_search.field()) } else { self.state.dialogs.focused(Some(node)) }
+    }
+    fn dialog_field_mut(&mut self) -> Option<&mut TextField> {
+        let (node, search) = self.dialog_focus()?;
+        if search { Some(self.state.command_search.field_mut()) } else { self.state.dialogs.focused_field(Some(node)) }
     }
     fn focused_mount_node(&self) -> Option<(MountId, NodeId)> {
         let node = self.components.focused_node()?;
@@ -472,24 +480,14 @@ impl WorkspaceHost {
         let (mount, node) = self.focused_mount_node()?;
         self.state.panels.active_editor(mount, node)
     }
-    fn focused_dialog_field(&mut self) -> Option<&mut TextField> {
-        let focused = self.components.focused_node();
-        self.state.dialogs.focused_field(focused)
-    }
-    fn has_ime_preedit(&mut self) -> bool {
-        (self.search_input_focused() && self.state.command_search.field().is_composing())
-            || self.focused_panel_editor().is_some_and(TextField::is_composing)
-            || self.focused_dialog_field().is_some_and(|field| field.is_composing())
+    fn has_ime_preedit(&self) -> bool {
+        self.dialog_field().is_some_and(TextField::is_composing) || self.focused_panel_editor().is_some_and(TextField::is_composing)
     }
     fn sync_ime_composing(&mut self) {
         let composing = self.has_ime_preedit();
         self.components.focus_mut().set_ime_composing(composing);
     }
-    pub fn text_input_active(&self) -> bool {
-        let focused = self.components.focused_node();
-        self.search_input_focused() || self.focused_panel_editor().is_some()
-            || self.state.dialogs.field_focused(focused)
-    }
+    pub fn text_input_active(&self) -> bool { self.dialog_field().is_some() || self.focused_panel_editor().is_some() }
     pub fn update_renderer_stats(&mut self, sample: &layer_ui::snapshot::RendererStatsUpdate) -> bool {
         self.state.panels.contains(Panel::Stats) && self.state.snapshot.as_mut().is_some_and(|current| sample.apply(current))
     }
@@ -514,10 +512,7 @@ impl WorkspaceHost {
     }
     pub fn ime_state(&mut self) -> ImeCursorState {
         self.sync_ime_composing();
-        if self.search_input_focused() && let Some(state) = self.state.command_search.field_mut().ime_state() {
-            return state;
-        }
-        if let Some(state) = self.focused_dialog_field().and_then(TextField::ime_state) { return state; }
+        if let Some(state) = self.dialog_field_mut().and_then(TextField::ime_state) { return state; }
         self.focused_mount_node().map_or_else(ImeCursorState::default, |(mount, node)| self.state.panels.ime_state(mount, node))
     }
     pub fn target_rect(&self, target: TargetQuery) -> Option<Rect> {

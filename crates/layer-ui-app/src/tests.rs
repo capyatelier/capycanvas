@@ -2824,6 +2824,65 @@ fn held_toolbar_tile_reorders_once_and_persists_while_a_cancelled_drag_changes_n
 }
 
 #[test]
+fn tool_picker_searches_selects_and_adds_tools_and_the_manager_deletes_after_its_prompt() {
+    use crate::{dialogs::DialogItem, overlays::OverlayPart};
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    let form = |item, target| move |p: &OverlayPart| *p == OverlayPart::Form(FormPart { item, target });
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session();
+    let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::new();
+    let tiles = |session: &UiSession<DummyRenderer>| session.durable_workspace().layout.panel(Panel::Toolbar).ok().map(|p| p.tiles().len());
+    let before = tiles(&session);
+    let mut t = 0;
+    let mut run = |session: &mut UiSession<DummyRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, actions: Vec<UiAction>| {
+        for action in actions {
+            let change = session.dispatch(action).unwrap();
+            *snap = Arc::new(snap.publish_session(session, change, 0));
+        }
+        t += 1_000_000;
+        host.update_snapshot(Arc::clone(snap), t);
+        let _ = host.build_scene(viewport, 1.0, Some(true), t);
+    };
+    let click = |host: &mut WorkspaceHost, part: &dyn Fn(&OverlayPart) -> bool| {
+        let rect = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_overlay(*h, |p| part(p).then_some(*r)).flatten()).unwrap();
+        let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, center, viewport, 1).into_ui_actions().collect();
+        actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, center, viewport, 2).into_ui_actions());
+        actions
+    };
+    run(&mut session, &mut host, &mut snap, vec![UiAction::Customize { action: CustomizationAction::InsertTools { panel: Panel::Toolbar, before: None } }]);
+    let card = host.latest_layout().hits.iter().find_map(|(r, h)| host.latest_layout().parts.with_overlay(*h, |p| (*p == OverlayPart::DialogCard).then_some(*r)).flatten()).unwrap();
+    assert!(host.scroll_event([card.x + card.width * 0.5, card.y + card.height * 0.5], [0., 200.], 3).needs_rebuild, "the long tool list scrolls");
+    assert!(click(&mut host, &form(DialogItem::ToolSearch, FormTarget::Field)).is_empty());
+    let typed: Vec<_> = "zoom in".chars().flat_map(|c| host.key_event(&KeyPress { keysym: c as u32, utf8: c.to_string(), modifiers: KeyModifiers::default() }, 5)
+        .into_ui_actions().collect::<Vec<_>>()).collect();
+    assert!(matches!(typed.last(), Some(UiAction::Customize { action: CustomizationAction::PickerSearch { query } }) if query == "zoom in"));
+    run(&mut session, &mut host, &mut snap, typed);
+    let choice = snap.tool_picker.as_ref().unwrap().choices[0].control;
+    let select = click(&mut host, &form(DialogItem::ToolChoices, FormTarget::Option(0)));
+    assert!(matches!(select.as_slice(), [UiAction::Customize { action: CustomizationAction::PickerSelect { control, selected: true } }] if *control == choice));
+    run(&mut session, &mut host, &mut snap, select);
+    let confirm = click(&mut host, &form(DialogItem::Header(layer_ui::DialogHeaderAction::Primary), FormTarget::Activate));
+    run(&mut session, &mut host, &mut snap, confirm);
+    assert!(snap.tool_picker.is_none());
+    assert_eq!(tiles(&session), before.map(|n| n + 1), "the confirmed tool is saved in the workspace");
+
+    run(&mut session, &mut host, &mut snap, vec![UiAction::Invoke { command: CommandId::ManageToolbars }]);
+    let toolbar = snap.toolbar_manager.as_ref().unwrap().toolbars.iter().position(|t| t.panel == Panel::Toolbar).unwrap();
+    let row = click(&mut host, &form(DialogItem::Toolbars, FormTarget::Option(toolbar)));
+    run(&mut session, &mut host, &mut snap, row);
+    let delete = click(&mut host, &form(DialogItem::DeleteToolbar, FormTarget::Activate));
+    run(&mut session, &mut host, &mut snap, delete);
+    assert!(snap.toolbar_prompt.as_ref().is_some_and(|p| p.destructive));
+    let confirm = click(&mut host, &|p| matches!(p, OverlayPart::ToolbarPromptAction { confirm: true }));
+    run(&mut session, &mut host, &mut snap, confirm);
+    assert_eq!(tiles(&session), None, "the deleted toolbar leaves the saved workspace");
+    assert!(host.key_event(&KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 9)
+        .ui_actions().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::CloseToolbarManager })));
+}
+
+#[test]
 fn retained_toolbar_reacts_to_published_command_availability_without_rebuilding_equal_snapshot() {
     let viewport = [1600.0, 1000.0];
     let mut session = test_session();

@@ -5,12 +5,13 @@ use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{labeled_node, set_click_enabled, toggled};
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
 use ctk::text_edit::{ImeEvent, KeyPress};
-use ctk::{Border, Button, DialogKey, DialogScroll, Interaction, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase,
+use ctk::{Border, Button, Checkbox, DialogKey, DialogScroll, Interaction, LocalHit, MenuButton, PaintCtx, PointerEvent, PointerPhase,
     SegmentedControl, SegmentedItem, TextField, TextFieldEvent, TextFieldKind, TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use layer_ui::{NumericControl, NumericOperation};
 
+use crate::theme::CapyCheckbox;
 use crate::{CapyButton, CapyClass, CapyMenuButton, CapySegmented, CapyTheme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,6 +55,7 @@ impl FormSwatch {
 pub struct FormEntry<'a> {
     pub label: &'a str,
     pub detail: &'a str,
+    pub icon: Option<&'static str>,
     pub swatch: Option<FormSwatch>,
     pub selected: bool,
     pub enabled: bool,
@@ -73,6 +75,7 @@ pub enum FormBlock<'a, I> {
     Note(&'a str),
     Row(FormRow<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
+    Checks { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
 }
 
@@ -132,7 +135,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Heading(_) => m.heading.line_height + m.pad,
             FormBlock::Note(text) => ctx.measure_text(text, m.detail, Some(width)).height + m.gap,
             FormBlock::Row(row) => self.row_height(ctx, theme, row, width),
-            FormBlock::List { entries, .. } => entries.iter().map(|e| m.entry_height(e)).sum(),
+            FormBlock::List { entries, .. } | FormBlock::Checks { entries, .. } => entries.iter().map(|e| m.entry_height(e)).sum(),
             FormBlock::Tiles { entries, size, .. } => {
                 let columns = m.tile_columns(width, size.min_width());
                 let rows = entries.len().div_ceil(columns) as f32;
@@ -162,14 +165,15 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     ctx.declare(area).text(*text, m.detail, m.muted, TextAlign::Start).max_lines(None).finish();
                 }
                 FormBlock::Row(row) => self.paint_row(ctx, theme, row, area, binding),
-                FormBlock::List { id, entries } => {
+                FormBlock::List { id, entries } | FormBlock::Checks { id, entries } => {
+                    let checks = matches!(block, FormBlock::Checks { .. });
                     let mut top = area.y;
                     for (index, entry) in entries.iter().enumerate() {
                         let cell = Rect::new(area.x, top, area.width, m.entry_height(entry));
                         top = cell.max_y();
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-                        paint_entry(ctx, theme, &m, entry, cell, state);
+                            MountedFocus::Button, |r| if checks { check_node(entry, r) } else { choice_node(Role::Tab, entry, r) });
+                        paint_entry(ctx, theme, &m, entry, cell, state, checks);
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {
@@ -297,6 +301,13 @@ fn bind_control<O: Copy + Eq + Hash, I>(
     state.with(Interaction::DISABLED, !enabled)
 }
 
+fn check_node(entry: &FormEntry<'_>, rect: Rect) -> Node {
+    let mut node = labeled_node(Role::CheckBox, "", entry.label, Some(rect));
+    if !entry.detail.is_empty() { node.set_description(entry.detail); }
+    node.set_toggled(toggled(entry.selected));
+    node
+}
+
 fn choice_node(role: Role, entry: &FormEntry<'_>, rect: Rect) -> Node {
     let mut node = labeled_node(role, "", entry.label, Some(rect));
     if !entry.detail.is_empty() { node.set_description(entry.detail); }
@@ -311,11 +322,24 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
     (theme.state_tint(base, state, 0.08, 0.16), border)
 }
 
-fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction) {
-    let (fill, border) = selection(theme, entry.selected, state);
+fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, entry: &FormEntry<'_>, cell: Rect, state: Interaction, check: bool) {
+    let (fill, border) = selection(theme, entry.selected && !check, state);
     ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.ink } else { m.muted };
     let mut x = cell.x + m.pad;
+    let mut right = cell.max_x() - m.pad;
+    if check {
+        let size = theme.metrics.icon.md;
+        right -= size;
+        let rect = Rect::new(right, cell.y, size, cell.height);
+        Checkbox { class: CapyCheckbox::Standard, rect, checked: entry.selected, label: None, state }.paint(ctx, theme);
+        right -= m.gap;
+    }
+    if let Some(icon) = entry.icon {
+        let size = theme.metrics.icon.md;
+        ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).icon(icon, ink, Some(size)).finish();
+        x += size + m.gap;
+    }
     if let Some(swatch) = entry.swatch {
         let size = m.control - m.gap * 2.0;
         ctx.declare(Rect::new(x, cell.y + (cell.height - size) * 0.5, size, size)).radii(Radii::uniform(size * 0.5)).fill(swatch.color).finish();
@@ -323,7 +347,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
     let lines = m.label.line_height + if entry.detail.is_empty() { 0.0 } else { m.detail.line_height };
     let top = cell.y + (cell.height - lines) * 0.5;
-    let width = (cell.max_x() - x - m.pad).max(0.0);
+    let width = (right - x).max(0.0);
     ctx.declare(Rect::new(x, top, width, m.label.line_height)).text(entry.label, m.label, ink, TextAlign::Start).max_lines(Some(1)).finish();
     if !entry.detail.is_empty() {
         ctx.declare(Rect::new(x, top + m.label.line_height, width, m.detail.line_height)).text(entry.detail, m.detail, m.muted, TextAlign::Start).max_lines(Some(1)).finish();
@@ -424,7 +448,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn field(&self, id: I) -> Option<&TextField> { self.fields.get(&id) }
     pub fn scroll(&self) -> &DialogScroll { &self.scroll }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
-    pub fn field_focused(&self, focused: Option<NodeId>) -> bool { self.fields.values().any(|field| field.focused_by(focused)) }
+    pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 
     pub fn step(&self, part: FormPart<I>) -> Option<FormEvent<I>> {
         let FormTarget::Step(steps) = part.target else { return None };

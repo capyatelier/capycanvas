@@ -5,7 +5,7 @@ use ctk::{
     dialog_key, hash_key, open_menu_popup,
 };
 use ctk_scene::Rect;
-use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, DialogEscape,
+use layer_ui::{ApplicationMenu, Bounds, CanvasBarContext, CanvasBarMenuId, CommandSearchAction, CustomizationAction, DialogEscape,
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
@@ -117,7 +117,7 @@ pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     })
 }
 
-pub(crate) fn modal_open(snap: &UiSnapshot) -> bool { OpenDialog::of(snap).is_some() || snap.progress.is_some() }
+pub(crate) fn modal_open(snap: &UiSnapshot) -> bool { OpenDialog::of(snap).is_some() || snap.progress.is_some() || snap.toolbar_prompt.is_some() }
 pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let loc = loc.as_ref();
@@ -139,9 +139,10 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let editor = presentation(frame.snapshot, frame.resolved, viewport, DialogRole::Editor);
     let (back, cancel) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL));
     let dialog = frame.snapshot.and_then(OpenDialog::of);
-    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, &back, editor, &state.allocator));
+    let page = dialog.as_ref().map(|dialog| dialog.page(&state.dialogs, (&back, &cancel), editor, &state.allocator));
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
-    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: AlertPrompt::top(pending, recovery), page, progress };
+    let prompt = AlertPrompt::top(pending, recovery).or_else(|| frame.snapshot?.toolbar_prompt.clone().map(AlertPrompt::Toolbar));
+    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, page, progress };
     let overlay = out.begin_overlay();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view);
     out.end_overlay(overlay);
@@ -191,6 +192,7 @@ fn single_pane(state: &HostState) -> bool {
 
 fn alert_prompt(state: &HostState) -> Option<AlertPrompt> {
     AlertPrompt::top(state.pending_close_confirm().map(|(id, heading)| (id, heading.to_owned())), state.workspace_close_recovery_open)
+        .or_else(|| state.snapshot.as_deref()?.toolbar_prompt.clone().map(AlertPrompt::Toolbar))
 }
 
 fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppIntent> {
@@ -199,6 +201,9 @@ fn alert_update(state: &HostState, part: Option<OverlayPart>) -> Update<AppInten
             SessionCommand::CloseConfirm(id, decision),
         Some(OverlayPart::WorkspaceCloseRecoveryAction { discard }) if state.workspace_close_recovery_open =>
             SessionCommand::WorkspaceCloseRecovery(discard),
+        Some(OverlayPart::ToolbarPromptAction { confirm }) => SessionCommand::Ui(UiAction::Customize {
+            action: if confirm { CustomizationAction::ConfirmToolbar } else { CustomizationAction::CancelToolbar },
+        }),
         _ => return Update::consumed(),
     };
     Update::intent(AppIntent::Session(command))

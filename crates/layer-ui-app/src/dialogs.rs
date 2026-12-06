@@ -1,8 +1,8 @@
 use ctk::{ScrollAreaKey, StableTransformPool, TextFieldEvent};
 use layer_ui::{
-    ChoicePresentation, ContextMenu, ContextMenuItem, DialogEscape, DialogHeaderAction, DialogPresentation,
+    ChoicePresentation, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape, DialogHeaderAction, DialogPresentation,
     NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView, Orientation, PreferenceAction,
-    PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, UiAction, UiSnapshot,
+    PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot,
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{
@@ -22,6 +22,7 @@ pub enum DialogItem {
     PresetSearch, PresetTabs, PresetTiles, SavePreset, DeletePreset, PresetName, PresetGroup,
     PaperTiles, Relief, Transparent, PaperColors, AddPaperColor,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
+    ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
 }
 
 pub(crate) enum Activation {
@@ -33,6 +34,8 @@ pub(crate) enum Activation {
 pub(crate) enum OpenDialog<'a> {
     NewDrawing(&'a NewDrawingDialogView),
     Preferences(&'a PreferencesView),
+    ToolPicker(&'a ToolPickerView),
+    ToolbarManager(&'a ToolbarManagerView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -45,8 +48,9 @@ fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, 
 
 fn new_drawing(action: NewDrawingAction) -> UiAction { UiAction::NewDrawing { action } }
 fn preference(action: PreferenceAction) -> UiAction { UiAction::Preferences { action } }
+fn customize(action: CustomizationAction) -> UiAction { UiAction::Customize { action } }
 
-fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", swatch: None, selected: false, enabled: true } }
+fn entry(label: &str) -> FormEntry<'_> { FormEntry { label, detail: "", icon: None, swatch: None, selected: false, enabled: true } }
 
 fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a>) -> FormBlock<'a, DialogItem> {
     FormBlock::Row(FormRow { id, label, description: "", control, enabled: true })
@@ -55,12 +59,14 @@ fn row<'a>(id: DialogItem, label: &'a str, control: FormControl<'a>) -> FormBloc
 impl<'a> OpenDialog<'a> {
     pub(crate) fn of(snap: &'a UiSnapshot) -> Option<Self> {
         snap.document.new_drawing.as_ref().map(Self::NewDrawing).or_else(|| snap.preferences.as_ref().as_ref().map(Self::Preferences))
+            .or_else(|| snap.tool_picker.as_deref().map(Self::ToolPicker)).or_else(|| snap.toolbar_manager.as_deref().map(Self::ToolbarManager))
     }
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool {
         match self {
             Self::NewDrawing(view) => view.drawer.is_some(),
             Self::Preferences(view) => PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage,
+            Self::ToolPicker(_) | Self::ToolbarManager(_) => false,
         }
     }
 
@@ -69,6 +75,8 @@ impl<'a> OpenDialog<'a> {
             Self::NewDrawing(view) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key((2u8, view.page, self.subpage(single_pane), view.query.is_empty())),
+            Self::ToolPicker(view) => ctk::hash_key((3u8, view.name.is_some())),
+            Self::ToolbarManager(_) => ctk::hash_key(4u8),
         }
     }
 
@@ -92,11 +100,18 @@ impl<'a> OpenDialog<'a> {
                         PreferenceKind::Number { control, value } if row.visible => Some((DialogItem::Preference(row.id), FormValue::Number(control, f64::from(*value)))),
                         _ => None,
                     })).collect(),
+            Self::ToolPicker(view) => view.name.as_deref().map(|name| (DialogItem::ToolName, FormValue::Text(name)))
+                .into_iter().chain([(DialogItem::ToolSearch, FormValue::Search(&view.query))]).collect(),
+            Self::ToolbarManager(_) => Vec::new(),
         }
     }
 
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
-        let search_item = match self { Self::NewDrawing(_) => DialogItem::PresetSearch, Self::Preferences(_) => DialogItem::Search };
+        let search_item = match self {
+            Self::NewDrawing(_) => DialogItem::PresetSearch,
+            Self::Preferences(_) => DialogItem::Search,
+            Self::ToolPicker(_) | Self::ToolbarManager(_) => DialogItem::ToolSearch,
+        };
         let search = focused.filter(|(item, _)| *item == search_item).map(|(_, text)| text);
         let escape = layer_ui::dialog_escape(self.subpage(single_pane), search.is_some(), search.is_some_and(|text| !text.is_empty()));
         match (self, escape) {
@@ -105,6 +120,8 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(PreferenceAction::Search { query: String::new() })),
             (Self::Preferences(_), DialogEscape::Back) => self.header(DialogHeaderAction::Back, single_pane),
             (Self::Preferences(_), DialogEscape::Cancel) => Some(UiAction::CloseSettings),
+            (Self::ToolPicker(_), DialogEscape::ClearSearch) => Some(customize(CustomizationAction::PickerSearch { query: String::new() })),
+            (Self::ToolPicker(_) | Self::ToolbarManager(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
         }
     }
 
@@ -122,6 +139,9 @@ impl<'a> OpenDialog<'a> {
             (Self::Preferences(view), DialogHeaderAction::Back) => view.navigation.back.clone()
                 .or_else(|| single_pane.then_some(PreferenceAction::PageList)).map(preference),
             (Self::Preferences(_), _) => Some(UiAction::CloseSettings),
+            (Self::ToolPicker(_), DialogHeaderAction::Primary) => Some(customize(CustomizationAction::ConfirmTools)),
+            (Self::ToolPicker(_), _) => Some(customize(CustomizationAction::CancelTools)),
+            (Self::ToolbarManager(_), _) => Some(customize(CustomizationAction::CloseToolbarManager)),
         }
     }
 
@@ -192,11 +212,21 @@ impl<'a> OpenDialog<'a> {
                     _ => None,
                 }
             }
+            (Self::ToolPicker(view), D::ToolChoices, T::Option(index)) => {
+                let choice = view.choices.get(index).filter(|choice| !view.disabled.contains(&choice.control))?;
+                Some(Activation::Action(customize(CustomizationAction::PickerSelect { control: choice.control, selected: !choice.selected })))
+            }
+            (Self::ToolbarManager(view), D::Toolbars, T::Option(index)) =>
+                Some(Activation::Action(customize(CustomizationAction::SelectManagedToolbar { panel: Some(view.toolbars.get(index)?.panel) }))),
+            (Self::ToolbarManager(view), D::DeleteToolbar, _) => view.delete_action.clone().map(|action| Activation::Action(customize(action))),
             _ => None,
         }
     }
 
     pub(crate) fn commit(&self, item: DialogItem, event: &TextFieldEvent) -> Option<UiAction> {
+        if let (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) = (self, event) {
+            return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools));
+        }
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
@@ -204,6 +234,8 @@ impl<'a> OpenDialog<'a> {
             (Self::NewDrawing(_), DialogItem::PresetSearch) => Some(new_drawing(NewDrawingAction::Search { query: text })),
             (Self::NewDrawing(_), DialogItem::PresetName) => Some(new_drawing(NewDrawingAction::PresetName { text })),
             (Self::Preferences(_), DialogItem::Search) => Some(preference(PreferenceAction::Search { query: text })),
+            (Self::ToolPicker(_), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { query: text })),
+            (Self::ToolPicker(_), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { name: text })),
             _ => None,
         }
     }
@@ -220,7 +252,7 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn page(
-        &self, fields: &'a FormHost<DialogItem>, back: &'a str, presentation: DialogPresentation,
+        &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str), presentation: DialogPresentation,
         pool: &'a StableTransformPool<PropertyTarget>,
     ) -> PageDialog<'a, DialogItem, PropertyTarget> {
         let single_pane = presentation.single_pane();
@@ -243,11 +275,13 @@ impl<'a> OpenDialog<'a> {
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
+            Self::ToolPicker(view) => (view.dialog, &*view.title, layer_ui::TOOL_PICKER_DIALOG_SIZE, None, tool_picker_form(view, fields)),
+            Self::ToolbarManager(view) => (view.dialog, &*view.title, layer_ui::TOOLBAR_MANAGER_DIALOG_SIZE, None, toolbar_manager_form(view)),
         };
         let header = intent.header(self.subpage(single_pane));
         let button = |action: DialogHeaderAction| {
             let item = FormPart { item: DialogItem::Header(action), target: FormTarget::Activate };
-            let (label, enabled, class) = self.header_label(action, back);
+            let (label, enabled, class) = self.header_label(action, labels);
             PageButton { item, label, back: action == DialogHeaderAction::Back, class, enabled }
         };
         PageDialog {
@@ -256,7 +290,7 @@ impl<'a> OpenDialog<'a> {
         }
     }
 
-    fn header_label(&self, action: DialogHeaderAction, back: &'a str) -> (&'a str, bool, CapyButton) {
+    fn header_label(&self, action: DialogHeaderAction, (back, cancel): (&'a str, &'a str)) -> (&'a str, bool, CapyButton) {
         match (*self, action) {
             (_, DialogHeaderAction::Back) => (back, true, CapyButton::Standard),
             (Self::NewDrawing(view), DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
@@ -273,8 +307,39 @@ impl<'a> OpenDialog<'a> {
                 (label, enabled, CapyButton::Accent)
             }
             (Self::Preferences(view), _) => (&view.close_label, true, CapyButton::Standard),
+            (Self::ToolPicker(view), DialogHeaderAction::Primary) => (&view.confirm_label, view.can_confirm, CapyButton::Accent),
+            (Self::ToolPicker(_), _) => (cancel, true, CapyButton::Standard),
+            (Self::ToolbarManager(view), _) => (&view.close_label, true, CapyButton::Accent),
         }
     }
+}
+
+fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+    use DialogItem as D;
+    let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
+    let mut blocks: Vec<_> = view.name.as_ref().map(|_| row(D::ToolName, &view.name_label, field(D::ToolName, &view.name_label))).into_iter().collect();
+    blocks.push(row(D::ToolSearch, "", field(D::ToolSearch, &view.search_hint)));
+    blocks.push(FormBlock::Checks { id: D::ToolChoices, entries: view.choices.iter().map(|choice| FormEntry {
+        detail: &choice.description, icon: Some(choice.icon), selected: choice.selected, enabled: !view.disabled.contains(&choice.control),
+        ..entry(&choice.label)
+    }).collect() });
+    blocks.push(FormBlock::Note(&view.selected_label));
+    blocks.extend(view.error.as_deref().map(FormBlock::Note));
+    Form { blocks }
+}
+
+fn toolbar_manager_form(view: &ToolbarManagerView) -> Form<'_, DialogItem> {
+    let list = if view.toolbars.is_empty() { FormBlock::Note(&view.empty_label) } else {
+        FormBlock::List { id: DialogItem::Toolbars, entries: view.toolbars.iter().map(|toolbar| FormEntry {
+            detail: &toolbar.subtitle, icon: Some(toolbar.icon), selected: view.selected == Some(toolbar.panel), ..entry(&toolbar.title)
+        }).collect() }
+    };
+    Form { blocks: vec![
+        FormBlock::Note(&view.description),
+        list,
+        FormBlock::Row(FormRow { id: DialogItem::DeleteToolbar, label: "", description: "", control: FormControl::Action(&view.delete_label),
+            enabled: view.delete_action.is_some() }),
+    ] }
 }
 
 fn current<T: PartialEq>(choices: &[layer_ui::NewDrawingChoice<T>], value: T) -> &str {
@@ -296,7 +361,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
                 .map(|(label, icon, value)| FormOption { label, icon: Some(icon), selected: view.page.orientation == value }).into();
             (&copy.title, Form { blocks: vec![
                 FormBlock::Tiles { id: D::Presets, entries: vec![FormEntry { label: &view.page.preset, detail: &view.page.size,
-                    swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), selected: false, enabled: true }], size: TileSize::Preview },
+                    icon: None, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), selected: false, enabled: true }], size: TileSize::Preview },
                 row(D::Name, &copy.name, field(D::Name, &view.untitled, "", false)),
                 FormBlock::Heading(&copy.size),
                 row(D::Width, &copy.width_name, field(D::Width, "", "", true)),
@@ -332,7 +397,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
                     ];
                     blocks.extend(browser.empty.as_deref().map(FormBlock::Note));
                     blocks.push(FormBlock::Tiles { id: D::PresetTiles, size: TileSize::Large, entries: browser.tiles.iter().map(|tile| FormEntry {
-                        label: &tile.name, detail: &tile.dimensions, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
+                        label: &tile.name, detail: &tile.dimensions, icon: None, swatch: Some(FormSwatch::rgb(tile.sheet.color, sheet(tile.sheet.extent))),
                         selected: tile.selected, enabled: tile.enabled,
                     }).collect() });
                     blocks.push(FormBlock::Note(&browser.summary.details));
@@ -351,7 +416,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
             row(D::Transparent, &copy.transparent, FormControl::Switch(drawer.transparent)),
             FormBlock::Heading(&copy.paper_colors),
             FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
-                label: &choice.name, detail: "", swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, enabled: true,
+                label: &choice.name, detail: "", icon: None, swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, enabled: true,
             }).collect() },
             FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
         ] }),
