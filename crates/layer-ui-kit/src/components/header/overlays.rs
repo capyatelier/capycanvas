@@ -250,6 +250,7 @@ pub struct PageDialog<'a, I, K> {
 
 pub struct FloatingPanel<'a, I, K> {
     pub bounds: Rect,
+    pub narrow: bool,
     pub modal: bool,
     pub eyebrow: &'a str,
     pub title: &'a str,
@@ -301,12 +302,13 @@ struct PaneForms<'p, 'a, I, K> {
     scroll_key: &'p K,
     slider_key: fn(u64) -> K,
     parent: NodeId,
+    stacked: bool,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>) -> Self {
         Self { side: page.side.as_ref(), form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, parent: a11y::PAGE_DIALOG_NODE_ID }
+            slider_key: page.slider_key, parent: a11y::PAGE_DIALOG_NODE_ID, stacked: false }
     }
 }
 
@@ -459,9 +461,11 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
 ) {
     let owner = controls.owner;
     let gap = theme.metrics.spacing.lg;
-    let pane = page.side.map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
+    let pane = page.side.filter(|_| !page.stacked).map(|_| Rect::new(body.x, body.y, (body.width * 0.32).clamp(120.0, 220.0), body.height));
     let content = pane.map_or(body, |pane| Rect::new(pane.max_x() + gap, body.y, (body.width - pane.width - gap).max(0.0), body.height));
-    let height = page.form.height(ctx, theme, content.width);
+    let leading = page.side.filter(|_| page.stacked).map(|side| (side, side.height(ctx, theme, content.width)));
+    let lead = leading.map_or(0.0, |(_, height)| height + gap);
+    let height = lead + page.form.height(ctx, theme, content.width);
     let target = controls.hit(OverlayPart::DialogBody);
     let mut bind = |part: FormPart<I>| {
         let part = OverlayPart::Form(part);
@@ -476,7 +480,12 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height };
     page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
-        page.form.paint(ctx, theme, rect, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb });
+        if let Some((side, height)) = leading {
+            let top = Rect::new(rect.x, rect.y, rect.width, height);
+            side.paint(ctx, theme, top, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb });
+        }
+        let rest = Rect::new(rect.x, rect.y + lead, rect.width, (rect.height - lead).max(0.0));
+        page.form.paint(ctx, theme, rest, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb });
     });
 }
 
@@ -503,7 +512,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let dialog = a11y::FLOATING_PANEL_NODE_ID;
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref(), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, parent: dialog };
+        slider_key: panel.slider_key, parent: dialog, stacked: panel.narrow };
     DialogSurface {
         class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,

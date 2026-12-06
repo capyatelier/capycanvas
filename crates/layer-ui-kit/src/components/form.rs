@@ -112,6 +112,7 @@ pub enum FormBlock<'a, I> {
     List { id: I, entries: Vec<FormEntry<'a>> },
     Checks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a>>, drag: Option<OrderedDrag> },
+    Chips { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
     Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str> },
@@ -145,6 +146,17 @@ impl Metrics {
     }
     fn control_height<I>(&self, control: &FormControl<'_, I>) -> f32 {
         match control { FormControl::Grid { columns, options } => self.grid(*columns, options.len())[1].max(self.control), _ => self.control }
+    }
+    fn chips<'e>(&self, ctx: &PaintCtx<'_, LocalHit, impl Sized>, entries: &'e [FormEntry<'_>], width: f32) -> Vec<(Rect, &'e FormEntry<'e>)> {
+        let (mut x, mut y) = (0.0_f32, 0.0_f32);
+        entries.iter().map(|entry| {
+            let dot = if entry.marked { self.label.line_height * 0.4 + self.gap } else { 0.0 };
+            let w = (ctx.measure_text(entry.label, self.label, None).width.ceil() + self.pad * 2.0 + dot).min(width);
+            if x > 0.0 && x + w > width { (x, y) = (0.0, y + self.control + self.gap); }
+            let cell = Rect::new(x, y, w, self.control);
+            x += w + self.gap;
+            (cell, entry)
+        }).collect()
     }
     fn trailing(&self, setting: &FormSetting<'_, impl Sized>) -> f32 { setting.toggles.len() as f32 * (self.control + self.gap) }
     fn tile_columns(&self, width: f32, min_width: f32) -> usize { (((width + self.gap) / (min_width + self.gap)).floor() as usize).max(1) }
@@ -221,6 +233,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormBlock::Setting(setting) => self.row_height(ctx, theme, &setting.row, width - m.trailing(setting)),
             FormBlock::List { entries, .. } | FormBlock::Checks { entries, .. } => entries.iter().map(|e| m.entry_height(e)).sum(),
             FormBlock::Ordered { rows, .. } => rows.iter().map(|row| m.entry_height(&row.entry)).sum(),
+            FormBlock::Chips { entries, .. } => m.chips(ctx, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
             FormBlock::Tiles { entries, size, .. } => {
                 let columns = m.tile_columns(width, size.min_width());
                 let rows = entries.len().div_ceil(columns) as f32;
@@ -324,6 +337,19 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
                             paint_entry(ctx, theme, &m, &row.entry, rect, state, Trailing::Reserve(0.0));
                         });
+                    }
+                }
+                FormBlock::Chips { id, entries } => {
+                    for (index, (cell, entry)) in m.chips(ctx, entries, area.width).into_iter().enumerate() {
+                        let cell = cell.translate(area.x, area.y);
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
+                        Button::new(CapyButton::PanelAction, cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
+                        if entry.marked {
+                            let dot = m.label.line_height * 0.4;
+                            ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
+                                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(theme.palette.accent).finish();
+                        }
                     }
                 }
                 FormBlock::Tiles { id, entries, size } => {

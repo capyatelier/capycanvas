@@ -149,9 +149,11 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
     }
     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::Search), label: "", description: "", enabled: true,
         control: FormControl::Field { field, placeholder: search, unit: "", steps: false } }));
-    blocks.push(FormBlock::List { id: item(BrushItem::Sections), entries: view.sections.iter().map(|group| FormEntry {
+    let entries = view.sections.iter().map(|group| FormEntry {
         selected: view.query.is_empty() && group.section == view.section, marked: group.changed, ..entry(&group.label)
-    }).collect() });
+    }).collect();
+    let id = item(BrushItem::Sections);
+    blocks.push(if view.narrow || view.phone { FormBlock::Chips { id, entries } } else { FormBlock::List { id, entries } });
     Form { blocks }
 }
 
@@ -250,7 +252,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         vec![close]
     };
     let panel = FloatingPanel {
-        bounds: layer_ui_kit::bounds_to_rect(view.bounds), modal: view.dialog.modal, eyebrow: &eyebrow, title: &view.title,
+        bounds: layer_ui_kit::bounds_to_rect(view.bounds), narrow: view.narrow || view.phone, modal: view.dialog.modal, eyebrow: &eyebrow, title: &view.title,
         name: form.field(item(BrushItem::Name)).filter(|_| view.naming).map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
