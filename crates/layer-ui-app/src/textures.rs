@@ -1,0 +1,40 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureNamespace {
+    BrushStamp,
+    LayerThumb,
+    ProofDial,
+    BrushSwatch,
+    Waveform,
+    FilterPreview,
+    Comparison,
+    TileImage,
+    StrokePad,
+}
+
+impl TextureNamespace {
+    const ALL: [Self; 9] = [Self::BrushStamp, Self::LayerThumb, Self::ProofDial, Self::BrushSwatch, Self::Waveform,
+        Self::FilterPreview, Self::Comparison, Self::TileImage, Self::StrokePad];
+
+    pub const fn id(self) -> u32 { self as u32 + 1 }
+
+    pub fn of(id: u32) -> Option<Self> { Self::ALL.into_iter().find(|namespace| namespace.id() == id) }
+
+    pub const fn texture_base(self) -> u64 { 0x5000_0000 + ((self as u64) << 24) }
+
+    pub const fn texture(self, index: u64) -> u64 { self.texture_base() + index }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn namespaces_and_texture_ranges_are_distinct() {
+        for (index, namespace) in TextureNamespace::ALL.into_iter().enumerate() {
+            assert_eq!(TextureNamespace::of(namespace.id()), Some(namespace));
+            for other in &TextureNamespace::ALL[index + 1..] {
+                assert!(namespace.id() != other.id() && namespace.texture_base().abs_diff(other.texture_base()) >= 1 << 24);
+            }
+        }
+    }
+}

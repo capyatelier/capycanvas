@@ -3150,7 +3150,7 @@ impl OwnerLoopState {
             OwnerMsg::BrushPixelsReady(ready) => {
                 if let Some(msg) = self.rt.brush_textures.accept(ready) {
                     if let CompMsg::UploadTexture { key, .. } = &msg
-                        && key.namespace == crate::capy_app::BRUSH_SWATCH_NAMESPACE
+                        && key.namespace == layer_ui_app::TextureNamespace::BrushSwatch.id()
                     {
                         for (id, known) in &mut self.rt.pending_brush_swatches {
                             if u64::from(*id) == key.id { *known = Some(key.revision); }
@@ -5826,7 +5826,7 @@ mod tests {
             owner,
             Arc::new(CapyChrome::default()),
         );
-        let base_tex = layer_ui_app::BRUSH_SWATCH_TEXTURE_BASE;
+        let base_tex = layer_ui_app::TextureNamespace::BrushSwatch.texture_base();
         let _ = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(b1, w1, h1, rev1),
             texture_id: base_tex,
@@ -5909,7 +5909,7 @@ mod tests {
         match next_upload(&mut uploads) {
             CompMsg::UploadTexture { key, pool, width, height, rgba } => {
                 assert_eq!(key.id, 17);
-                assert_eq!(key.namespace, crate::capy_app::BRUSH_STAMP_NAMESPACE);
+                assert_eq!(key.namespace, layer_ui_app::TextureNamespace::BrushStamp.id());
                 assert_eq!(pool, brush_stamp_pool());
                 assert_eq!(key.revision, (u64::from(width) << 32) | u64::from(height));
                 assert_eq!(rgba.len(), (width * height * 4) as usize);

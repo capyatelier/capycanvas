@@ -40,7 +40,6 @@ use crate::{
     targets::{A11yBinding, hit_test_layer_row_scrolled},
 };
 
-pub const LAYER_THUMB_TEXTURE_BASE: u64 = 30_000;
 pub const LAYER_THUMB_POOL_CAPACITY: usize = 96;
 
 pub(crate) fn footer_more_key() -> u64 { hash_key((9u8, 0u64)) }

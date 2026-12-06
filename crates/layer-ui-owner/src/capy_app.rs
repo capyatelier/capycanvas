@@ -27,33 +27,24 @@ use layer_ui::{
 };
 use layer_ui_kit::components::{charts::NavigatorOverviewSpec, header::{SystemStatus, ids::{DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id}}};
 use layer_ui_app::{
-    BRUSH_STAMP_TEXTURE_BASE, BRUSH_SWATCH_TEXTURE_BASE, LAYER_THUMB_POOL_CAPACITY,
-    LAYER_THUMB_TEXTURE_BASE, PROOF_DIAL_TEXTURE_EDGE, PROOF_DIAL_TEXTURE_ID, DRAWING_CANVAS_NODE_ID,
-    TargetQuery, UiEventOutcome, WAVEFORM_TEXTURE_ID, WorkspaceHost,
+    LAYER_THUMB_POOL_CAPACITY, PROOF_DIAL_TEXTURE_EDGE, DRAWING_CANVAS_NODE_ID,
+    TargetQuery, TextureNamespace, UiEventOutcome, WorkspaceHost,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
-pub const BRUSH_STAMP_NAMESPACE: u32 = 1;
-pub const LAYER_THUMB_NAMESPACE: u32 = 2;
-pub const PROOF_DIAL_NAMESPACE: u32 = 3;
-pub const BRUSH_SWATCH_NAMESPACE: u32 = 4;
-pub const WAVEFORM_NAMESPACE: u32 = 5;
-pub const FILTER_PREVIEW_NAMESPACE: u32 = 6;
-pub const COMPARISON_NAMESPACE: u32 = 7;
-
 pub fn filter_preview_key(id: &str, revision: Option<u64>) -> TextureKey {
-    TextureKey { namespace: FILTER_PREVIEW_NAMESPACE, id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
+    TextureKey { namespace: TextureNamespace::FilterPreview.id(), id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
 }
 
 pub fn filter_preview_pool() -> TexturePoolSpec {
-    TexturePoolSpec::LruPool { pool_id: FILTER_PREVIEW_NAMESPACE, base_texture_id: 0x5200_0000, capacity: 64 }
+    TexturePoolSpec::LruPool { pool_id: TextureNamespace::FilterPreview.id(), base_texture_id: TextureNamespace::FilterPreview.texture_base(), capacity: 64 }
 }
 
 pub fn brush_swatch_key(brush_id: u32, width: u32, height: u32, rev: u64) -> TextureKey {
     TextureKey {
-        namespace: BRUSH_SWATCH_NAMESPACE,
+        namespace: TextureNamespace::BrushSwatch.id(),
         id: u64::from(brush_id),
         sub_id: (u64::from(width) << 32) | u64::from(height),
         revision: rev,
@@ -64,15 +55,15 @@ pub const BRUSH_SWATCH_POOL_CAPACITY: usize = 64;
 
 pub fn brush_swatch_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool {
-        pool_id: BRUSH_SWATCH_NAMESPACE,
-        base_texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+        pool_id: TextureNamespace::BrushSwatch.id(),
+        base_texture_id: TextureNamespace::BrushSwatch.texture_base(),
         capacity: BRUSH_SWATCH_POOL_CAPACITY,
     }
 }
 
 pub fn waveform_key(width: u32, height: u32, rev: u64) -> TextureKey {
     TextureKey {
-        namespace: WAVEFORM_NAMESPACE,
+        namespace: TextureNamespace::Waveform.id(),
         id: 0,
         sub_id: (u64::from(width) << 32) | u64::from(height),
         revision: rev,
@@ -81,12 +72,12 @@ pub fn waveform_key(width: u32, height: u32, rev: u64) -> TextureKey {
 
 pub fn waveform_pool() -> TexturePoolSpec {
     TexturePoolSpec::Direct {
-        texture_id: WAVEFORM_TEXTURE_ID,
+        texture_id: TextureNamespace::Waveform.texture_base(),
     }
 }
 
 pub const PROOF_TEXTURE_KEY: TextureKey = TextureKey {
-    namespace: PROOF_DIAL_NAMESPACE,
+    namespace: TextureNamespace::ProofDial.id(),
     id: 0,
     sub_id: 0,
     revision: 0,
@@ -94,19 +85,19 @@ pub const PROOF_TEXTURE_KEY: TextureKey = TextureKey {
 
 pub fn brush_stamp_key(token: u64, stamp: &layer_ui::BrushStamp) -> TextureKey {
     TextureKey {
-        namespace: BRUSH_STAMP_NAMESPACE, id: token,
+        namespace: TextureNamespace::BrushStamp.id(), id: token,
         sub_id: (u64::from(stamp.extent.to_bits()) << 32) | u64::from(stamp.view_scale.to_bits()),
         revision: (u64::from(stamp.width) << 32) | u64::from(stamp.height),
     }
 }
 
 pub fn brush_stamp_pool() -> TexturePoolSpec {
-    TexturePoolSpec::Direct { texture_id: BRUSH_STAMP_TEXTURE_BASE }
+    TexturePoolSpec::Direct { texture_id: TextureNamespace::BrushStamp.texture_base() }
 }
 
 pub fn layer_thumb_key(layer_id: u64, mask: bool, revision: u64) -> TextureKey {
     TextureKey {
-        namespace: LAYER_THUMB_NAMESPACE,
+        namespace: TextureNamespace::LayerThumb.id(),
         id: layer_id,
         sub_id: u64::from(mask),
         revision,
@@ -115,8 +106,8 @@ pub fn layer_thumb_key(layer_id: u64, mask: bool, revision: u64) -> TextureKey {
 
 pub fn layer_thumb_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool {
-        pool_id: LAYER_THUMB_NAMESPACE,
-        base_texture_id: LAYER_THUMB_TEXTURE_BASE,
+        pool_id: TextureNamespace::LayerThumb.id(),
+        base_texture_id: TextureNamespace::LayerThumb.texture_base(),
         capacity: LAYER_THUMB_POOL_CAPACITY,
     }
 }
@@ -840,10 +831,10 @@ impl CtkApp for CapyCtkApp {
             &proof_rgba,
         );
         let proof_view = proof_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        renderer.register_texture(device, PROOF_DIAL_TEXTURE_ID, &proof_view);
+        renderer.register_texture(device, TextureNamespace::ProofDial.texture_base(), &proof_view);
         let _ = ui_tx.send(UiMsg::TextureReady {
             key: PROOF_TEXTURE_KEY,
-            texture_id: PROOF_DIAL_TEXTURE_ID,
+            texture_id: TextureNamespace::ProofDial.texture_base(),
         });
         vec![proof_texture]
     }
@@ -1023,8 +1014,8 @@ impl CtkApp for CapyCtkApp {
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
             AppEvent::TextureReady { key, texture_id } => {
-                let changed = match key.namespace {
-                    BRUSH_STAMP_NAMESPACE if key.id == self.preview_token => {
+                let changed = match TextureNamespace::of(key.namespace) {
+                    Some(TextureNamespace::BrushStamp) if key.id == self.preview_token => {
                         let extent = f32::from_bits((key.sub_id >> 32) as u32);
                         let view_scale = f32::from_bits(key.sub_id as u32);
                         let mut changed = false;
@@ -1036,30 +1027,30 @@ impl CtkApp for CapyCtkApp {
                         }
                         changed
                     }
-                    BRUSH_STAMP_NAMESPACE => false,
-                    FILTER_PREVIEW_NAMESPACE
+                    Some(TextureNamespace::BrushStamp) => false,
+                    Some(TextureNamespace::FilterPreview)
                         if key.sub_id == 1 || (key.revision == self.filter_preview_revision
                             && self.filter_preview_retained.iter().any(|id| ctk::hash_key(id.as_ref()) == key.id)) => {
                         let changed = self.host.set_filter_preview_texture(key.id, key.sub_id == 1, key.revision, texture_id);
                         self.filter_preview_dirty |= changed;
                         changed
                     }
-                    FILTER_PREVIEW_NAMESPACE => {
+                    Some(TextureNamespace::FilterPreview) => {
                         let changed = self.host.discard_filter_preview_slot(texture_id);
                         self.filter_preview_dirty |= changed;
                         changed
                     }
-                    LAYER_THUMB_NAMESPACE => self.host.set_layer_thumbnail(
+                    Some(TextureNamespace::LayerThumb) => self.host.set_layer_thumbnail(
                         key.id,
                         key.sub_id != 0,
                         key.revision,
                         texture_id,
                     ),
-                    PROOF_DIAL_NAMESPACE => self.host.set_proof_texture_ready(true),
-                    BRUSH_SWATCH_NAMESPACE => self.host.set_brush_swatch(
+                    Some(TextureNamespace::ProofDial) => self.host.set_proof_texture_ready(true),
+                    Some(TextureNamespace::BrushSwatch) => self.host.set_brush_swatch(
                         key.id as u32, key.revision, texture_id, (key.sub_id >> 32) as u32, key.sub_id as u32,
                     ),
-                    WAVEFORM_NAMESPACE => self.host.set_waveform_texture(
+                    Some(TextureNamespace::Waveform) => self.host.set_waveform_texture(
                         key.revision,
                         texture_id,
                         (key.sub_id >> 32) as u32,
@@ -3265,33 +3256,33 @@ mod tests {
 
         let first = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(1, 128, 32, 10),
-            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+            texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(first.dirty.rebuild);
         let same = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(1, 128, 32, 10),
-            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+            texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(!same.dirty.rebuild);
         let edited_same_size = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(1, 128, 32, 11),
-            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+            texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(edited_same_size.dirty.rebuild);
         let reused_slot = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(2, 128, 32, 12),
-            texture_id: BRUSH_SWATCH_TEXTURE_BASE,
+            texture_id: TextureNamespace::BrushSwatch.texture_base(),
         });
         assert!(reused_slot.dirty.rebuild);
         let reuploaded_evicted = app.notify(AppEvent::TextureReady {
             key: brush_swatch_key(1, 128, 32, 11),
-            texture_id: BRUSH_SWATCH_TEXTURE_BASE + 1,
+            texture_id: TextureNamespace::BrushSwatch.texture_base() + 1,
         });
         assert!(reuploaded_evicted.dirty.rebuild);
 
         let wf_without_panel = app.notify(AppEvent::TextureReady {
             key: waveform_key(256, 256, k_data),
-            texture_id: WAVEFORM_TEXTURE_ID,
+            texture_id: TextureNamespace::Waveform.texture_base(),
         });
         assert!(!wf_without_panel.dirty.rebuild);
     }

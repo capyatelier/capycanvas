@@ -443,14 +443,14 @@ impl HostRequests {
         if self.preview.as_ref().is_none_or(|job| job.id != id || job.revision != revision || job.control.is_cancelled()) { return None; }
         let (before, after, preview) = images.ok()?;
         let upload = |texture_id: u64, ([width, height], rgba): Pixels| CompMsg::UploadTexture {
-            key: TextureKey { namespace: crate::capy_app::COMPARISON_NAMESPACE, id: texture_id, sub_id: u64::from(id.request), revision },
+            key: TextureKey { namespace: layer_ui_app::TextureNamespace::Comparison.id(), id: texture_id, sub_id: u64::from(id.request), revision },
             pool: TexturePoolSpec::Direct { texture_id }, width, height, rgba,
         };
         if let Some(before) = before {
             self.before = Some((id, preview.transparent));
-            let _ = self.comp.send(upload(layer_ui_app::COMPARISON_TEXTURE_IDS[0], before));
+            let _ = self.comp.send(upload(layer_ui_app::TextureNamespace::Comparison.texture(0), before));
         }
-        let _ = self.comp.send(upload(layer_ui_app::COMPARISON_TEXTURE_IDS[1], after));
+        let _ = self.comp.send(upload(layer_ui_app::TextureNamespace::Comparison.texture(1), after));
         Some(preview)
     }
 

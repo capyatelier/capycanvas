@@ -1,7 +1,5 @@
-use crate::capy_app::{
-    BRUSH_STAMP_NAMESPACE, BRUSH_SWATCH_NAMESPACE, brush_stamp_key, brush_stamp_pool,
-    brush_swatch_key, brush_swatch_pool,
-};
+use crate::capy_app::{brush_stamp_key, brush_stamp_pool, brush_swatch_key, brush_swatch_pool};
+use layer_ui_app::TextureNamespace;
 use crate::owner::OwnerSender;
 use crate::owner_state::{BrushPixelsReady, OwnerMsg};
 use crate::{pixel_work::premultiply_rgba8, worker::SerialWorker};
@@ -118,14 +116,14 @@ impl BrushTextureUploads {
     }
 
     pub fn accept(&mut self, ready: BrushPixelsReady) -> Option<CompMsg> {
-        let accepted = match ready.key.namespace {
-            BRUSH_SWATCH_NAMESPACE => {
+        let accepted = match TextureNamespace::of(ready.key.namespace) {
+            Some(TextureNamespace::BrushSwatch) => {
                 let id = ready.key.id as u32;
                 if self.swatches.get(&id) != Some(&ready.ticket) { return None; }
                 self.swatches.remove(&id);
                 true
             }
-            BRUSH_STAMP_NAMESPACE => {
+            Some(TextureNamespace::BrushStamp) => {
                 if self.preview_inflight != Some(ready.ticket) { return None; }
                 self.preview_inflight = None;
                 self.preview_expected.take() == Some(ready.ticket)

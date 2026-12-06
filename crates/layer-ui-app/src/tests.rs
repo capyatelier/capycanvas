@@ -19,7 +19,7 @@ use crate::{AppOutputOp, SessionCommand};
 
 use crate::inventory::ElementKind;
 use crate::{
-    hit::DrawerId, PROOF_DIAL_TEXTURE_ID, panels::PanelPart, TargetQuery,
+    hit::DrawerId, panels::PanelPart, TargetQuery,
     WorkspaceHost, measure_header_action, measure_panel_batch,
 };
 
@@ -1369,7 +1369,7 @@ fn proof_dial_renders_cached_texture_and_dispatches_optimistic_dial_actions() {
         DrawCmd::Image {
             texture_id,
             ..
-        } if *texture_id == PROOF_DIAL_TEXTURE_ID
+        } if *texture_id == crate::TextureNamespace::ProofDial.texture_base()
     )));
 
     let dial = host.target_arr(TargetQuery::ProofDial).expect("proof:dial");

@@ -21,7 +21,6 @@ use crate::panels::{
     cancel_slider_group, bind_button_target, bind_panel_button, PanelButtonOptions, dispatch_standard_panel_event, menu_choice, paint_context_menu_button, selected_choice_menu,
 };
 
-pub const PROOF_DIAL_TEXTURE_ID: u64 = 20_000;
 pub const PROOF_DIAL_TEXTURE_EDGE: u32 = 256;
 
 pub(crate) fn mode_button_key(mode: ProofMode) -> u64 {
@@ -114,7 +113,7 @@ impl PanelModule for ProofPanel {
                 let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
                 let recipe = effective_proof_recipe(ctx);
                 let spec = ProofDialSpec {
-                    dial_rect, texture_id: PROOF_DIAL_TEXTURE_ID, texture_ready: ctx.shared.proof_texture_ready,
+                    dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture_ready,
                     sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
                 };
                 ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));

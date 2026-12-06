@@ -21,7 +21,6 @@ use crate::{
     retained::CapyPaintCtx,
 };
 
-pub const BRUSH_STAMP_TEXTURE_BASE: u64 = 0x5000_0000;
 const BUBBLE_NODE_BASE: u64 = 85_000;
 
 pub use layer_ui_kit::components::bubble::BubblePart;

@@ -546,7 +546,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
                 shown(view.show_location, row(D::ExportRemoveLocation, &view.metadata.remove_location, FormControl::Switch(view.fields.metadata.remove_location))),
                 note(view.metadata.note.as_deref().filter(|_| view.show_metadata_note)),
                 Some(FormBlock::Comparison { labels: [&view.comparison_labels[0], &view.comparison_labels[1]],
-                    textures: view.preview_ready.then_some(crate::COMPARISON_TEXTURE_IDS), aspect: width as f32 / height.max(1) as f32 }),
+                    textures: view.preview_ready.then(|| [0, 1].map(|index| crate::TextureNamespace::Comparison.texture(index))), aspect: width as f32 / height.max(1) as f32 }),
                 shown(view.show_rendition, row(D::ExportRendition, &copy.preview_rendition, FormControl::Options(rendition))),
                 note(view.compression_note.then_some(&*copy.compression_note)),
                 Some(row(D::ExportPage(0), &copy.size, FormControl::Action(&view.size_subtitle))),
