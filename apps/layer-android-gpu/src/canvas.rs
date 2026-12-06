@@ -35,7 +35,7 @@ pub fn platform() -> CanvasPlatform {
         thread_cpu_ms,
         frames_in_flight: 2,
         release_after_gpu: false,
-        ink: InkPresentation::Retained,
+        ink: InkPresentation::FrontBuffer,
     }
 }
 
