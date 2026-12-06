@@ -807,6 +807,27 @@ impl HeadlessApp {
         }
     }
 
+    pub fn present_latest_frame(&self, timeout: Duration) -> Result<(), String> {
+        let gate = &self.app.shared.canvas_geometry;
+        let deadline = Instant::now() + timeout;
+        loop {
+            let awaiting_vblank = self.presentation().main_frame_callback_pending()
+                && self.presentation().main_presents() == self.app.ui_presents();
+            if awaiting_vblank && gate.can_parent_commit() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("Timed out presenting canvas epoch {:?}", gate.requested()));
+            }
+            if awaiting_vblank {
+                self.tick_vblank();
+            } else {
+                self.advance_frame();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     pub fn wait_idle(&self, timeout: Duration) -> Result<OwnerQuery, String> {
         let deadline = Instant::now() + timeout;
         self.app.sync_ui();

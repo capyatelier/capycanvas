@@ -2213,9 +2213,6 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
         assert!(count > 0, "empty opaque region for {rect:?}");
         ((sum / count as f64) as f32, min_l, max_l)
     };
-    let mean_luma = |extent: [u32; 2], bgra: &[u8], rect: [f32; 4]| -> f32 {
-        luma_stats(extent, bgra, rect).0
-    };
 
     let headless = HeadlessApp::launch(
         HeadlessAppConfig::default()
@@ -2223,42 +2220,34 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
             .with_presentation_mode(PresentationMode::Manual),
     )
     .expect("launch headless app");
-    assert!(
-        wait_until(Duration::from_secs(30), || {
-            if headless.app().ui_presents() == 0 {
-                headless.tick_vblank();
-            }
-            headless.app().query_owner().is_ok_and(|q| {
-                q.startup_complete && q.paint_ready && q.frames_rendered > 0 && q.workspace_ready && !q.workspace_busy
-            }) && headless.app().ui_presents() > 0
-        }),
-        "headless manual app not ready"
-    );
-
-    let present_one = |app: &HeadlessApp| {
-        let before = app.app().ui_presents();
-        app.tick_vblank();
-        assert!(wait_until(Duration::from_secs(5), || app.app().ui_presents() > before));
+    headless.wait_ready(Duration::from_secs(30)).expect("headless manual app ready");
+    let app = headless.app();
+    let present = || headless.present_latest_frame(Duration::from_secs(5)).unwrap();
+    let header_rect = app.target_rect(TargetQuery::MainMenu).expect("MainMenu rect");
+    let left_panel_rect = app.target_rect(TargetQuery::SizeSlider).expect("SizeSlider rect");
+    let panel_rect = app.target_rect(TargetQuery::LayersList).expect("LayersList rect");
+    let expect_theme = |theme: Theme, when: &str| {
+        let (ext, bgra) = headless.readback_main_bgra8().expect("main readback");
+        let (header, header_min, header_max) = luma_stats(ext, &bgra, header_rect);
+        let left = luma_stats(ext, &bgra, left_panel_rect).0;
+        let panel = luma_stats(ext, &bgra, panel_rect).0;
+        if theme == Theme::Dark {
+            assert!(header < 75.0 && header_max > 170.0, "expected dark header chip with light ink {when}, got mean={header} max={header_max} (panel={panel})");
+            assert!(left < 95.0, "expected dark left panel {when}, got luma {left}");
+            assert!(panel < 90.0, "expected dark panel {when}, got luma {panel} (header={header})");
+        } else {
+            assert!(header > 105.0 && header_min < 85.0, "expected light header chip with dark ink {when}, got mean={header} min={header_min} (panel={panel})");
+            assert!(left > 140.0, "expected light left panel {when}, got luma {left}");
+            assert!(panel > 160.0, "expected light panel {when}, got luma {panel} (header={header})");
+        }
     };
 
-    headless.app().dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
-    headless.app().sync_ui();
-    present_one(&headless);
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    app.sync_ui();
+    present();
+    expect_theme(Theme::Dark, "in dark theme");
 
-    let header_rect = headless.app().target_rect(TargetQuery::MainMenu).expect("MainMenu rect");
-    let left_panel_rect = headless.app().target_rect(TargetQuery::SizeSlider).expect("SizeSlider rect");
-    let panel_rect = headless.app().target_rect(TargetQuery::LayersList).expect("LayersList rect");
-
-    let (ext, bgra_light) = headless.readback_main_bgra8().expect("light readback");
-    let (light_header, light_header_min, _) = luma_stats(ext, &bgra_light, header_rect);
-    let light_left = mean_luma(ext, &bgra_light, left_panel_rect);
-    let light_panel = mean_luma(ext, &bgra_light, panel_rect);
-    assert!(light_header > 105.0 && light_header_min < 85.0, "expected light header chip with dark ink in light theme, got mean={light_header} min={light_header_min} (panel={light_panel})");
-    assert!(light_left > 140.0, "expected light left panel, got luma {light_left}");
-    assert!(light_panel > 160.0, "expected light panel, got luma {light_panel} (header={light_header})");
-
-    let first_layer_id = headless
-        .app()
+    let first_layer_id = app
         .shared
         .model
         .snapshot
@@ -2268,45 +2257,23 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
         .and_then(|s| s.document.layers.first().map(|l| l.id))
         .expect("initial layer id");
 
-    let presents_before_dark = headless.app().ui_presents();
-    headless.app().dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
-    headless.app().sync_ui();
-    headless.app().dispatch(UiAction::SetLayerOpacity { id: Some(first_layer_id), opacity: 0.5 }).unwrap();
-    headless.app().sync_ui();
-    assert_eq!(
-        headless.app().ui_presents(),
-        presents_before_dark,
-        "manual mode must coalesce both scenes before tick_vblank"
-    );
-    present_one(&headless);
+    let presents_before_light = app.ui_presents();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
+    app.sync_ui();
+    app.dispatch(UiAction::SetLayerOpacity { id: Some(first_layer_id), opacity: 0.5 }).unwrap();
+    app.sync_ui();
+    assert_eq!(app.ui_presents(), presents_before_light, "manual mode must coalesce both scenes before tick_vblank");
+    present();
+    expect_theme(Theme::Light, "after coalesced switch");
 
-    let (ext, bgra_dark) = headless.readback_main_bgra8().expect("dark readback");
-    let (dark_header, _, dark_header_max) = luma_stats(ext, &bgra_dark, header_rect);
-    let dark_left = mean_luma(ext, &bgra_dark, left_panel_rect);
-    let dark_panel = mean_luma(ext, &bgra_dark, panel_rect);
-    assert!(dark_header < 75.0 && dark_header_max > 170.0, "expected dark header chip with light ink in dark theme after coalesced switch, got mean={dark_header} max={dark_header_max} (panel={dark_panel})");
-    assert!(dark_left < 95.0, "expected dark left panel after coalesced theme switch, got luma {dark_left}");
-    assert!(dark_panel < 90.0, "expected dark panel after coalesced theme switch, got luma {dark_panel} (header={dark_header})");
-
-    let presents_before_light = headless.app().ui_presents();
-    headless.app().dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
-    headless.app().sync_ui();
-    headless.app().dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
-    headless.app().sync_ui();
-    assert_eq!(
-        headless.app().ui_presents(),
-        presents_before_light,
-        "manual mode must coalesce theme switch and follow-up rebuild before tick_vblank"
-    );
-    present_one(&headless);
-
-    let (ext, bgra_back_light) = headless.readback_main_bgra8().expect("back-to-light readback");
-    let (back_header, back_header_min, _) = luma_stats(ext, &bgra_back_light, header_rect);
-    let back_left = mean_luma(ext, &bgra_back_light, left_panel_rect);
-    let back_panel = mean_luma(ext, &bgra_back_light, panel_rect);
-    assert!(back_header > 105.0 && back_header_min < 85.0, "expected light header chip with dark ink after coalesced return to light, got mean={back_header} min={back_header_min} (panel={back_panel})");
-    assert!(back_left > 140.0, "expected light left panel after coalesced return to light, got luma {back_left}");
-    assert!(back_panel > 160.0, "expected light panel after coalesced return to light, got luma {back_panel} (header={back_header})");
+    let presents_before_dark = app.ui_presents();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    app.sync_ui();
+    app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
+    app.sync_ui();
+    assert_eq!(app.ui_presents(), presents_before_dark, "manual mode must coalesce theme switch and follow-up rebuild before tick_vblank");
+    present();
+    expect_theme(Theme::Dark, "after coalesced return to dark");
 
     headless.close();
 }
