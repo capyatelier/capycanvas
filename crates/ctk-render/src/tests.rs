@@ -580,7 +580,7 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
 }
 
 #[test]
-fn control_baselines_center_cap_ink_without_recentering_descenders_or_authored_text() {
+fn uc4_control_baselines_center_cap_ink_in_their_box_without_recentering_descenders_or_authored_text() {
     use ctk_scene::TextBaseline;
     let mut fonts = parley::FontContext::new();
     let mut families: Vec<_> = ["Segoe UI", "Adwaita Sans", "Cantarell"].into_iter()
@@ -594,13 +594,13 @@ fn control_baselines_center_cap_ink_without_recentering_descenders_or_authored_t
     for family in families {
         for scale in [1., 1.5] {
             let row = (32. * scale) as usize;
-            let size = Size::new(128., 32. * 7.);
+            let size = Size::new(128., 32. * 8.);
             let extent = [(size.width * scale) as u32, (size.height * scale) as u32];
             let mut list = DisplayList::new(size, scale);
             for (i, (text, height)) in [("H", 16.), ("H", 18.), ("H", 24.), ("H    gjpq", 18.),
-                ("H", 18.), ("H", 18.), ("H\nH", 16.)].into_iter().enumerate() {
-                let top = if i == 6 { 0. } else { (32. - height) * 0.5 };
-                let rect = Rect::new(2., 32. * i as f32 + top, 120., if i == 6 { 32. } else { height });
+                ("H", 18.), ("H", 18.), ("H\nH", 16.), ("H", 18.)].into_iter().enumerate() {
+                let top = if i >= 6 { 0. } else { (32. - height) * 0.5 };
+                let rect = Rect::new(2., 32. * i as f32 + top, 120., if i >= 6 { 32. } else { height });
                 let mut run = TextRun::new(text, rect, 11. * 96. / 72., [1.; 4], TransformId::ROOT, None, EffectId::ROOT)
                     .with_family(FontFamilyKind::Named(family)).with_control_line(height);
                 if i == 4 || i == 5 { run.baseline = TextBaseline::FromTop(if i == 4 { 13. } else { 17. }); }
@@ -624,7 +624,7 @@ fn control_baselines_center_cap_ink_without_recentering_descenders_or_authored_t
             let cap = bands(1, width);
             let cap_mid = (*cap.first().unwrap() + cap.last().unwrap() + 1) as f32 * 0.5;
             assert!((cap_mid - row as f32 * 0.5).abs() <= 1., "{family} at {scale}× cap ink {cap:?}");
-            for i in [0, 2, 3] { assert_eq!(bands(i, (20. * scale) as usize), cap, "{family} row {i} at {scale}×"); }
+            for i in [0, 2, 3, 7] { assert_eq!(bands(i, (20. * scale) as usize), cap, "{family} row {i} at {scale}×"); }
             assert!(bands(3, width).last().unwrap() > cap.last().unwrap(), "{family} descenders");
             assert_eq!(bands(4, width).into_iter().map(|y| y + (4. * scale) as usize).collect::<Vec<_>>(), bands(5, width));
             let wrapped = bands(6, width);

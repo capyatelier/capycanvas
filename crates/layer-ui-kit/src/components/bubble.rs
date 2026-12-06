@@ -528,9 +528,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             ctx.shaped_hit(button, ShapeKind::Circle, Radii::uniform(side * 0.5), idle_cursor, hit(BubblePart::PaletteStep { id, step }));
         }
         let label = Rect::new(pill.x + side, pill.y, pill.width - side * 2.0, pill.height);
-        let lh = m.typography.body.line_height * scale;
-        ctx.declare(Rect::new(label.x, label.y + (label.height - lh) * 0.5, label.width, lh))
-            .text(name.as_str(), m.typography.body, ink, TextAlign::Center).max_lines(Some(1)).finish();
+        ctx.declare(label).text(name.as_str(), m.typography.body, ink, TextAlign::Center).max_lines(Some(1)).finish();
         ctx.shaped_hit(label, ShapeKind::Squircle, Radii::ZERO, idle_cursor, hit(BubblePart::PaletteMenu { id }));
         bounds = bounds.union(pill);
     }

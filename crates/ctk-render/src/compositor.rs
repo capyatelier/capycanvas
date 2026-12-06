@@ -2540,6 +2540,7 @@ impl UiRenderer {
                     let shaped = self.glyph_atlas.shape_text_run(run, scale);
                     let baseline_shift = match run.baseline {
                         ctk_scene::TextBaseline::Natural => 0.,
+                        ctk_scene::TextBaseline::ControlCenter if layout_px.height > 0.0 && layout_px.height.is_finite() => shaped.control_shift_px + (layout_px.height - shaped.block_px) * 0.5,
                         ctk_scene::TextBaseline::ControlCenter => shaped.control_shift_px,
                         ctk_scene::TextBaseline::FromTop(offset) => offset * tx.transforms.world_scale(run.transform)[1] * scale - shaped.baseline_px,
                     };

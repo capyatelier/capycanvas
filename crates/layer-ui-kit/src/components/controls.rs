@@ -116,8 +116,7 @@ pub fn paint_text<T, O>(
     align: TextAlign,
 ) {
     let (style, color) = role.resolve(theme);
-    let line = place(rect, Span::FILL, Span::Center { size: style.line_height.min(rect.height) });
-    paint_text_styled(ctx, line, text, style, color, align, Some(1));
+    paint_text_styled(ctx, rect, text, style, color, align, Some(1));
 }
 
 pub fn paint_text_styled<T, O>(

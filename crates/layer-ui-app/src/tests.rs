@@ -2024,7 +2024,7 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
             _ => None,
         }).expect(label);
         for (caption, value) in [("Color mode", "Full color"), ("Blend mode", "Normal")] {
-            let line_y = |r: &ctk_scene::TextRun| world_rect_of_cmd(&built.scene, r.rect, r.transform).y;
+            let line_y = |r: &ctk_scene::TextRun| { let rect = world_rect_of_cmd(&built.scene, r.rect, r.transform); rect.y + rect.height * 0.5 };
             assert_eq!(line_y(text(caption)), line_y(text(value)), "{caption} and {value} baseline");
         }
         let run = text("Full color");
@@ -9830,7 +9830,7 @@ fn scopes_mount_native_logarithmic_clipping_and_status_controls() {
             if run.text.as_ref() == "Exact" && {
                 let r = world_rect_of_cmd(&built.scene, run.rect, run.transform);
                 (r.y + r.height * 0.5 - ((bounds.y0 + bounds.y1) * 0.5) as f32).abs() < 0.5
-                    && r.height < (bounds.y1 - bounds.y0) as f32
+                    && r.height <= (bounds.y1 - bounds.y0) as f32
             })), "{prefix} status text must be centered in its footer");
         assert_eq!(status.label(), Some("Exact"));
         assert_eq!(status.role(), accesskit::Role::Label);
@@ -13614,3 +13614,4 @@ fn g3_the_popup_fact_the_session_saw_equals_host_state_after_every_way_a_menu_cl
         settle(&mut host, out, &mut seen, &mut t, step);
     }
 }
+
