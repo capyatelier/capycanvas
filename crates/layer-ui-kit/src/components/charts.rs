@@ -1492,7 +1492,7 @@ pub(crate) fn paint_flat_button_background<T, O>(
     } else if state.contains(Interaction::PRESSED) {
         c.text.with_alpha(0.16)
     } else if state.contains(Interaction::HOVER) {
-        c.control_hover
+        c.text.with_alpha(0.07)
     } else {
         Color::TRANSPARENT
     };
@@ -1829,7 +1829,7 @@ pub fn paint_adjustment_item_row<T, O>(
     } else if state.contains(Interaction::PRESSED) {
         c.text.with_alpha(0.12)
     } else if state.contains(Interaction::HOVER) {
-        c.control_hover
+        c.text.with_alpha(0.07)
     } else {
         Color::TRANSPARENT
     };

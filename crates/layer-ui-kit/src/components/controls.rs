@@ -1749,6 +1749,14 @@ mod tests {
         capture_at_scale(size, 1.0, f)
     }
 
+    #[test]
+    fn flat_panel_buttons_hover_with_gtk_flat_ink() {
+        let theme = CapyTheme::default();
+        let (_, cmds) = capture([100., 40.], |ctx| super::super::charts::paint_flat_button_background(ctx, &theme, Rect::new(4., 4., 35., 26.), Interaction::HOVER));
+        let fills: Vec<_> = cmds.iter().filter_map(|c| match c { DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None }).collect();
+        assert_eq!(fills, [theme.palette.text.with_alpha(0.07).0]);
+    }
+
     fn capture_at_scale<R>(size: [f32; 2], scale: f32, f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
         let mut out = None;
         let mut comps = Components::new();
