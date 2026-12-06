@@ -3,7 +3,6 @@ use ctk_loop::{
     AsyncJob, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, NextTurn, RuntimeClock,
     ShellJoin, WorkerLane,
 };
-use ctk_runtime::state::FrameTarget;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -23,7 +22,6 @@ struct Driver {
     frame_handle: Cell<Option<i32>>,
     timer: Cell<Option<i32>>,
     period: RefCell<FramePeriod>,
-    target: Cell<Option<FrameTarget>>,
     port: Option<web_sys::MessagePort>,
     _on_message: Closure<dyn FnMut()>,
     on_frame: Closure<dyn FnMut(f64)>,
@@ -47,7 +45,6 @@ impl Driver {
             frame_handle: Cell::new(None),
             timer: Cell::new(None),
             period: RefCell::new(FramePeriod::new(DEFAULT_PERIOD_NS)),
-            target: Cell::new(None),
             port,
             _on_message: on_message,
             on_frame: Closure::new(|time_ms: f64| frame(crate::clock::event_ns(time_ms))),
@@ -174,10 +171,6 @@ pub(crate) fn period_ns() -> u64 {
     DRIVER.with(|driver| driver.period.borrow().period_ns())
 }
 
-pub fn frame_target() -> Option<FrameTarget> {
-    DRIVER.with(|driver| driver.target.get())
-}
-
 pub fn wake() {
     DRIVER.with(|driver| {
         if !driver.delivery_posted.replace(true)
@@ -246,13 +239,11 @@ fn handle_turn(due_by_ns: Option<u64>, posted: bool) -> bool {
 }
 
 fn frame(time_ns: u64) {
-    let (target, due_by_ns) = DRIVER.with(|driver| {
+    let (period_ns, due_by_ns) = DRIVER.with(|driver| {
         driver.requests.borrow_mut().settle();
         driver.frame_handle.set(None);
         let period_ns = driver.period.borrow_mut().observe(time_ns);
-        let target = FrameTarget { expected_present_ns: time_ns + period_ns, deadline_ns: time_ns + period_ns / 2, period_ns };
-        driver.target.set(Some(target));
-        (target, driver.requests.borrow().due_by(time_ns, period_ns).max(now_ns()))
+        (period_ns, driver.requests.borrow().due_by(time_ns, period_ns).max(now_ns()))
     });
     let posted = DRIVER.with(|driver| driver.delivery_posted.replace(true));
     before_turn();
@@ -262,7 +253,7 @@ fn frame(time_ns: u64) {
     let next = SCHEDULER.with(|scheduler| scheduler.frame(due_by_ns));
     after_turn();
     finish_turn(posted);
-    schedule(next, due_by_ns, target.period_ns);
+    schedule(next, due_by_ns, period_ns);
 }
 
 fn before_turn() {

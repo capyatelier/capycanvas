@@ -30,7 +30,7 @@ pub use files::on_launch_files;
 #[cfg(target_arch = "wasm32")]
 pub use gpu::WebGpu;
 #[cfg(target_arch = "wasm32")]
-pub use host::{FrameLoopHost, frame_target, wake};
+pub use host::{FrameLoopHost, wake};
 #[cfg(target_arch = "wasm32")]
 pub use services::WebServices;
 #[cfg(target_arch = "wasm32")]
