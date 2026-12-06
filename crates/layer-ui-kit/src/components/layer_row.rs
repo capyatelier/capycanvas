@@ -190,8 +190,8 @@ pub struct LayerRowHitGeometry {
 }
 
 impl LayerRowHitGeometry {
-    fn relative_to_body(row: Rect, slots: LayerRowSlots, title: Rect, body: Rect) -> Self {
-        Self { row, title, thumb: slots.thumb, grip: slots.grip }.translated(-body.x, -body.y)
+    fn relative_to(hit: Rect, row: Rect, slots: LayerRowSlots, title: Rect) -> Self {
+        Self { row, title, thumb: slots.thumb, grip: slots.grip }.translated(-hit.x, -hit.y)
     }
 
     pub fn translated(self, dx: f32, dy: f32) -> Self {
@@ -201,7 +201,7 @@ impl LayerRowHitGeometry {
         }
     }
 
-    pub fn at_body(self, body: Rect) -> Self { self.translated(body.x, body.y) }
+    pub fn at_hit(self, hit: Rect) -> Self { self.translated(hit.x, hit.y) }
 }
 
 #[derive(Default)]
@@ -258,7 +258,8 @@ impl<'a> LayerRowView<'a> {
     }
 
     pub fn wants_thumbnail(&self) -> bool { self.layer.has_thumbnail && !self.layer.adjustment_effect }
-    pub fn hit_geometry(&self) -> LayerRowHitGeometry { LayerRowHitGeometry::relative_to_body(self.row, self.slots, self.title, self.body) }
+    pub fn hit_rect(&self) -> Rect { self.controls().fold(self.row.union(self.body), |rect, (_, control)| rect.union(control)) }
+    pub fn hit_geometry(&self) -> LayerRowHitGeometry { LayerRowHitGeometry::relative_to(self.hit_rect(), self.row, self.slots, self.title) }
     pub fn controls(&self) -> impl Iterator<Item = (LayerRowControl, Rect)> {
         use LayerRowControl as C;
         let s = self.slots;
@@ -937,8 +938,8 @@ mod tests {
         let mut reported = Vec::new();
         let commands = paint_with(|ctx, theme| {
             let view = LayerRowView::new(row, &layer, &theme.metrics, None, None);
-            let hit = view.body.translate(-52.0, -4.0);
-            let geometry = view.hit_geometry().at_body(hit);
+            let hit = view.hit_rect().translate(-52.0, -4.0);
+            let geometry = view.hit_geometry().at_hit(hit);
             assert_eq!(geometry.row, row.translate(-52.0, -4.0));
             assert_eq!(geometry.thumb, view.slots.thumb.translate(-52.0, -4.0));
             assert_eq!(geometry.grip, view.slots.grip.map(|r| r.translate(-52.0, -4.0)));

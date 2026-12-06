@@ -264,7 +264,7 @@ impl LayersPanel {
                 Some(part @ (PanelPart::LayerRow { .. } | PanelPart::LayerSwipeAction { .. })) => {
                     let (id, geometry, swipe, right_swipe, tap_action) = match part {
                         PanelPart::LayerRow { id, geometry, swipe, right_swipe, .. } =>
-                            (*id, Some(geometry.at_body(hit_r)), *swipe, right_swipe.clone(), None),
+                            (*id, Some(geometry.at_hit(hit_r)), *swipe, right_swipe.clone(), None),
                         PanelPart::LayerSwipeAction { id, key, swipe, action, .. } =>
                             (*id, None, *swipe, None, Some((*key, action.clone()))),
                         _ => unreachable!(),
@@ -716,7 +716,7 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
     interaction.row = ctx.interaction_for(&row_part, Some(row_node));
     let focus = crate::panel_ctx::MountedFocus::Button;
     let owner = ctx.component_key();
-    let body_hit = ctx.mount_control(view.body, row_part, focus.control(row_node, CursorIcon::Default), None);
+    let body_hit = ctx.mount_control(view.hit_rect(), row_part, focus.control(row_node, CursorIcon::Default), None);
     if ctx.snapshot.settings.platform == layer_ui::Platform::Windows && view.rename_box.is_none() && let Some((hit, _)) = body_hit {
         focus.register(&mut ctx.paint, owner, hit, LayerRowSemantics::name(row_node));
     }

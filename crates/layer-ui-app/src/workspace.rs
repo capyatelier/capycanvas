@@ -263,7 +263,7 @@ impl WorkspaceController {
             Some(W::PanelTab { .. } | W::TabStripDrag { .. }) => EdgeContact::Pickup,
             None => layout.parts.with_panel(leaf.target, |_, part| match part {
                 crate::panels::PanelPart::ScrollArea { .. } => Some(EdgeContact::Free),
-                crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_body(rect).grip.is_some_and(|r| r.contains(origin)) => Some(EdgeContact::Pickup),
+                crate::panels::PanelPart::LayerRow { geometry, .. } if !geometry.at_hit(rect).grip.is_some_and(|r| r.contains(origin)) => Some(EdgeContact::Pickup),
                 _ => None,
             })??,
             _ => return None,

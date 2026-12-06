@@ -253,7 +253,7 @@ pub fn hit_test_layer_row_scrolled(
     hits.hit_test_scrolled_with(pos, scroll_offsets, |_, _, hit, rect, _| {
         (hit.mount == mount).then(|| {
             parts.with_panel(*hit, |_, part| match part {
-                PanelPart::LayerRow { id, geometry, .. } => Some((*id, geometry.at_body(rect))),
+                PanelPart::LayerRow { id, geometry, .. } => Some((*id, geometry.at_hit(rect))),
                 _ => None,
             }).flatten()
         }).flatten()

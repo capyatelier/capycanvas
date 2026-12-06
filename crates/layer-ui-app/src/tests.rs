@@ -4409,7 +4409,7 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let (id, hit, mounted) = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
         match host.latest_layout().parts.panel(*hit) {
             Some((_, PanelPart::LayerRow { id, geometry, swipe, .. })) if swipe.can_reveal() =>
-                Some((id, *rect, geometry.at_body(*rect))),
+                Some((id, *rect, geometry.at_hit(*rect))),
             _ => None,
         }
     }).expect("mounted swipeable row");
@@ -4419,7 +4419,7 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let _ = host.touch_event(1, ContactPhase::Move, end, viewport, 2_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000);
     let (row_receipt, moved) = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some((*hit, geometry.at_body(*r))),
+        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some((*hit, geometry.at_hit(*r))),
         _ => None,
     }).expect("same mounted row after swipe");
     assert_eq!(moved.thumb, mounted.thumb.translate(-60.0, 0.0));
@@ -4438,7 +4438,7 @@ fn layer_row_mounted_swipe_keeps_painted_geometry_and_accessibility_on_the_same_
     let _ = host.touch_event(1, ContactPhase::Move, near_origin, viewport, 4_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_000_000);
     let resting = host.latest_layout().hits.iter().find_map(|(r, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some(geometry.at_body(*r)),
+        Some((_, PanelPart::LayerRow { id: current, geometry, .. })) if current == id => Some(geometry.at_hit(*r)),
         _ => None,
     }).expect("same row when the visual swipe offset is below epsilon");
     assert_eq!(resting, mounted, "hit geometry snaps to rest with the painted row");
@@ -4457,7 +4457,7 @@ fn layer_reorder_drag_paints_on_the_first_sample_even_without_a_drop_target() {
     host.update_snapshot(snap.clone(), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 0);
     let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect))),
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_hit(*rect))),
         _ => None,
     }).collect();
     let (id, geometry) = rows.iter().copied().find(|(id, g)| g.grip.is_some()
@@ -10757,7 +10757,7 @@ fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_
     let rest = present(&mut host, 0);
     let row = |host: &WorkspaceHost, id| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
         Some((_, PanelPart::LayerRow { id: current, geometry, swipe, .. })) if current == id =>
-            Some((*rect, geometry.at_body(*rect).row, swipe)),
+            Some((*rect, geometry.at_hit(*rect).row, swipe)),
         _ => None
     });
     let (id, (body, original, policy)) = snapshot.document.layers.iter().filter(|l| l.swipe_actions.len() == 3 && l.swipe_actions.iter().all(|a| a.enabled))
@@ -10864,7 +10864,7 @@ fn mounted_layer_right_swipe_follows_the_finger_caps_and_springs_back_without_ov
     };
     present(&mut host, 0);
     let row = |host: &WorkspaceHost| host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { geometry, right_swipe: Some(LayerAction::ToggleAlphaLock { .. }), .. })) => Some(geometry.at_body(*rect).row),
+        Some((_, PanelPart::LayerRow { geometry, right_swipe: Some(LayerAction::ToggleAlphaLock { .. }), .. })) => Some(geometry.at_hit(*rect).row),
         _ => None,
     });
     let original = row(&host).expect("mounted row with an alpha-lock right swipe");
@@ -10909,7 +10909,7 @@ fn mounted_layer_thumbnail_selection_ring_contracts_in_and_expands_out_on_the_sq
     host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
     host.build_scene(viewport, 1., Some(true), 0);
     let thumbs: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect).thumb)),
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_hit(*rect).thumb)),
         _ => None,
     }).collect();
     let editing = |s: &UiSession<DummyRenderer>| s.state().layers.iter().find(|l| l.content_selected).map(|l| l.id).unwrap();
@@ -11162,7 +11162,7 @@ fn mounted_layer_drop_preview_only_paints_the_current_owner_receipt() {
     host.update_snapshot(snapshot.clone(), 0);
     host.build_scene(viewport, 1., Some(true), 0);
     let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
-        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_body(*rect))),
+        Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_hit(*rect))),
         _ => None,
     }).collect();
     let (source, geometry, target, other, destination, expected) = rows.iter().find_map(|(source, geometry)| {
@@ -14103,7 +14103,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     fn layer_row(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| match layout.parts.panel(*hit) {
-            Some((_, PP::LayerRow { id: 101, geometry, .. })) => Some(geometry.at_body(*rect).row),
+            Some((_, PP::LayerRow { id: 101, geometry, .. })) => Some(geometry.at_hit(*rect).row),
             _ => None,
         })
     }

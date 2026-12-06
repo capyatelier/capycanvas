@@ -120,7 +120,7 @@ impl Component for CapyComponent {
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => G::TAP | axis(*vertical),
                 P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
                 P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
-                    let grip = geometry.at_body(rect).grip.is_some_and(|r| r.contains(ev.pos));
+                    let grip = geometry.at_hit(rect).grip.is_some_and(|r| r.contains(ev.pos));
                     G::TAP | G::HOLD | if grip { G::DRAG } else { G::HORIZONTAL }
                 }
                 P::LayerSwipeAction { .. } if direct_touch || ev.source.is_pen() => G::TAP | G::HORIZONTAL,

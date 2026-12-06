@@ -489,7 +489,7 @@ mod tests {
         let (row_id, thumb) = host.latest_layout().hits.iter_entries().find_map(|(r, _, owner, hit)| {
             if *owner != layers_key { return None; }
             match host.latest_layout().parts.panel(*hit)?.1 {
-                PanelPart::LayerRow { id, geometry, .. } if s1.document.layers.iter().any(|l| l.id == id && l.has_thumbnail && !l.adjustment_effect) => Some((id, geometry.at_body(*r).thumb)),
+                PanelPart::LayerRow { id, geometry, .. } if s1.document.layers.iter().any(|l| l.id == id && l.has_thumbnail && !l.adjustment_effect) => Some((id, geometry.at_hit(*r).thumb)),
                 _ => None,
             }
         }).expect("mounted thumbnail row");
