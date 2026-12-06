@@ -457,6 +457,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn popup_trigger(&mut self, rect: Rect, node: accesskit::NodeId, group: crate::PopupGroup) {
         self.out.popup_triggers.push(crate::PopupTrigger { group, node, rect });
     }
+    pub fn pen_surface(&mut self, rect: Rect) { self.out.pen_surfaces.push(rect); }
 
     pub fn end_surface_overlay(&mut self, scope: OverlayScope, generation: u64) {
         self.close_overlay(scope, Some(generation));

@@ -241,7 +241,7 @@ impl ModelMsg for OwnerMsg {
 
     fn route(&self) -> Route {
         match self {
-            OwnerMsg::Contact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
+            OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
         }
@@ -3453,7 +3453,7 @@ impl OwnerLoopState {
                 let _ = reply.send(res);
                 *immediate_expedite = true;
             }
-            OwnerMsg::Contact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
+            OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Shutdown => {}
         }
     }
 
@@ -3499,6 +3499,7 @@ impl ModelApp for OwnerLoopState {
         while let Some(msg) = input.next() {
             match msg {
                 OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, &mut pen_down_arrived, &mut immediate_expedite),
+                OwnerMsg::PenSurfaceContact { batch, info } => pen_surface_contact(&mut self.rt.session, &mut self.rt.pen_sequence, &batch, &info),
                 OwnerMsg::Touch(contacts) => {
                     for contact in contacts {
                         if !self.rt.workspace_admits(&contact.phase) { continue; }
@@ -4048,6 +4049,15 @@ pub fn clear_frame_pace(
     *next_deadline_ns = 0;
     *last_stroke_lead = None;
     *timer_is_frame_pace = false;
+}
+
+fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: &mut u64, batch: &content_input::ContentBatch, info: &layer_ui::PenDeviceInfo) {
+    session.register_pen_device(info);
+    let view_revision = session.state().camera.revision;
+    for sample in batch.samples.as_slice() {
+        *sequence += 1;
+        session.calibration_input(PenEvent { view_revision, ..PenEvent::from_sample(batch, sample, *sequence) });
+    }
 }
 
 #[cfg(test)]
@@ -5338,6 +5348,33 @@ mod tests {
             }
         }
         assert!(readings.iter().all(|(display, camera)| display == camera), "held, first release, last release: {readings:?}");
+    }
+
+    #[test]
+    fn pen_samples_over_the_calibration_panel_move_its_meter_without_drawing() {
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        session.frame(0, 0).unwrap();
+        session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::PenPressure }).unwrap();
+        let device = Arc::new(content_input::InputDevice {
+            id: 4, class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity { vendor: Some(1), product: Some(2), name: "Pen".into(), serial: 0, hardware_id: 0, os_key: None },
+            axes: content_input::Axes::PRESSURE, features: content_input::DeviceFeatures::HOVER, buttons: 1, tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let info = crate::capy_app::headless_pen_device_info(&device);
+        let sample = |phase, pressure, time_ns| content_input::Sample { position: [600., 400.], pressure, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
+        let mut sequence = 0;
+        let revision = session.engine().document().revision;
+        for (phase, pressure, time_ns) in [(PenPhase::Down, 0.6, 1_000_000), (PenPhase::Move, 0.8, 2_000_000)] {
+            let batch = content_input::ContentBatch::new(Arc::clone(&device), 4, content_input::ToolKind::Pen, content_input::BatchKind::Real,
+                content_input::SampleFlags::NONE, 1, content_input::SampleRun::new(sample(phase, pressure, time_ns)));
+            pen_surface_contact(&mut session, &mut sequence, &batch, &info);
+        }
+        assert!(session.input_ui_pending());
+        let change = session.frame(10_000_000, 18_000_000).unwrap();
+        assert_ne!(change.regions & layer_ui::regions::PRESSURE_CALIBRATION, 0, "the next frame publishes the meter");
+        let marker = session.state().pressure_calibration.as_ref().and_then(|view| view.editor.marker).expect("the panel shows the pen's pressure");
+        assert!((marker[0] - 0.8).abs() < 1e-6);
+        assert!(!session.engine().has_active_stroke() && session.engine().document().revision == revision, "samples over the panel never draw");
     }
 
     #[test]

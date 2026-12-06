@@ -1008,15 +1008,16 @@ impl NonmodalTransient {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct HitTestRegions(pub Arc<[HitRegion]>, pub Option<NonmodalTransient>, pub Arc<[Rect]>);
+pub struct HitTestRegions(pub Arc<[HitRegion]>, pub Option<NonmodalTransient>, pub Arc<[Rect]>, pub Arc<[Rect]>);
 
 impl Default for HitTestRegions {
     fn default() -> Self { Self::from_vec(Vec::new()) }
 }
 
 impl HitTestRegions {
-    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None, Arc::from([])) }
+    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None, Arc::from([]), Arc::from([])) }
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
+    pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
         self.0.iter().rev().find(|r| r.contains(point))
     }

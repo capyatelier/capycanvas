@@ -118,6 +118,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         footer: vec![button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))],
     };
+    out.pen_surface(floating.bounds);
     let natural = floating.natural_height(out, &frame.theme);
     let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, &frame.theme, frame.viewport, &floating);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {

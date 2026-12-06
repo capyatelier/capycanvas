@@ -276,6 +276,7 @@ pub struct Components<C: Component> {
     surface_ranges: Vec<(u64, std::ops::Range<usize>)>,
     transient: Option<ctk_scene::NonmodalTransient>,
     popup_triggers: Vec<(C::Key, crate::PopupTrigger)>,
+    pen_surfaces: Vec<Rect>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
@@ -299,7 +300,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gestures: None, interaction: InteractionState::default(),
@@ -704,6 +705,7 @@ impl<C: Component> Components<C> {
         self.surface_ranges.clear();
         self.transient = None;
         self.popup_triggers.clear();
+        self.pen_surfaces.clear();
         let mut overlays = Vec::new();
         let mut modal = None;
         for component in &mut self.entries {
@@ -776,6 +778,7 @@ impl<C: Component> Components<C> {
             let offsets = subtree.splice_into(translation, dragged, target, |_| key.clone());
             if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
             self.popup_triggers.extend(subtree.popup_triggers.iter().map(|t| (key.clone(), t.translated(translation))));
+            self.pen_surfaces.extend(subtree.pen_surfaces.iter().map(|rect| rect.translate(translation[0], translation[1])));
             if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
             on_spliced(&*component, subtree, translation);
         }
@@ -813,6 +816,7 @@ impl<C: Component> Components<C> {
     pub fn publish_input_receipts(&self, regions: &mut ctk_scene::HitTestRegions) {
         regions.1 = self.transient;
         regions.2 = self.popup_triggers.iter().map(|(_, t)| t.rect).collect();
+        regions.3 = self.pen_surfaces.iter().copied().collect();
     }
 
     pub fn popup_trigger(&self, node: NodeId) -> Option<&(C::Key, crate::PopupTrigger)> {

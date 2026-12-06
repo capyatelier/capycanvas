@@ -12498,6 +12498,10 @@ fn pressure_calibration_panel_edits_the_curve_by_contact_and_sensitivity_then_ap
     for action in lighter { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
 
+    let bounds = snap.pressure_calibration.as_ref().as_ref().unwrap().bounds;
+    let regions = host.build_scene(viewport, 1.0, Some(true), 3_500_000).scene.hit_regions;
+    assert!(regions.pen_surface_at([bounds.x + 4.0, bounds.y + 4.0]) && !regions.pen_surface_at([bounds.x - 4.0, bounds.y + 4.0]),
+        "the pen's pressure and tilt over the panel reach the shared meter");
     let tree = host.build_accessibility_tree();
     let plot = tree.nodes.iter().find(|(n, _)| *n == node(C::Curve, T::Surface)).and_then(|(_, n)| n.bounds()).expect("the curve is mounted");
     let at = [((plot.x0 + plot.x1) * 0.5) as f32, ((plot.y0 + plot.y1) * 0.5) as f32];

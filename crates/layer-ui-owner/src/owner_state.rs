@@ -89,6 +89,10 @@ pub enum OwnerMsg {
         batch: content_input::ContentBatch,
         info: Arc<PenDeviceInfo>,
     },
+    PenSurfaceContact {
+        batch: content_input::ContentBatch,
+        info: Arc<PenDeviceInfo>,
+    },
     PointerHover(Option<PenEvent>),
     Touch(Vec<CanvasTouch>),
     Pointer {

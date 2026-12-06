@@ -696,6 +696,10 @@ impl ContentEventSink for CapyContentSink {
                 let info = self.resolve_pen_info(&batch.device);
                 self.owner.send(OwnerMsg::Contact { batch, info });
             }
+            RoutedContentEvent::PenSurfaceContact { batch } => {
+                let info = self.resolve_pen_info(&batch.device);
+                self.owner.send(OwnerMsg::PenSurfaceContact { batch, info });
+            }
             RoutedContentEvent::ContentGeometry { layout } => {
                 self.owner.send(OwnerMsg::CanvasGeometry { layout });
             }

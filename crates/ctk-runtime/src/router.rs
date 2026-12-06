@@ -106,6 +106,7 @@ pub enum RoutedContentEvent {
     },
     Scroll(ContentScroll),
     Contact { batch: ContentBatch, route: ContactRoute },
+    PenSurfaceContact { batch: ContentBatch },
     ContentGeometry { layout: Arc<crate::state::ShellLayout> },
     RequestClose,
 }
@@ -227,6 +228,7 @@ pub enum RouterAction {
     },
     ContentScroll(ContentScroll),
     ContentContact { batch: ContentBatch, route: ContactRoute },
+    PenSurfaceContact { batch: ContentBatch },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1121,6 +1123,9 @@ impl InputRouter {
             BatchKind::Predicted | BatchKind::Correction => surface.is_none() && !self.pen_captures.contains_key(&tool_id),
         };
         if !deliver {
+            if batch.kind == BatchKind::Real && surface.is_none() && self.shared.ui.presented_hits.load().regions.pen_surface_at(logical(&last)) {
+                emit(RouterAction::PenSurfaceContact { batch });
+            }
             return;
         }
         let ends_hover = last.phase == PenPhase::Up && self.content_hover.is_none();
@@ -1364,6 +1369,7 @@ pub fn dispatch_content_action(
         },
         RouterAction::ContentPointerHover(hover) => RoutedContentEvent::PointerHover(hover),
         RouterAction::ContentContact { batch, route } => RoutedContentEvent::Contact { batch, route },
+        RouterAction::PenSurfaceContact { batch } => RoutedContentEvent::PenSurfaceContact { batch },
         RouterAction::ContentTouch(contacts) => RoutedContentEvent::Touch(contacts),
         RouterAction::ContentPinch {
             phase,
@@ -2486,6 +2492,26 @@ mod tests {
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Pointer { phase: PointerPhase::Move, position_logical: [125.0, 80.0], .. }));
         let ignored = test_batch(9, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 160.0], 7)]);
         assert!(f.send(contact(ignored)).is_empty());
+    }
+
+    #[test]
+    fn a_pen_over_a_pen_surface_reaches_the_ui_and_hands_its_real_samples_to_content() {
+        let mut f = RouterFixture::new();
+        let mut regions = f.shared.ui.presented_hits().regions.as_ref().clone();
+        regions.3 = Arc::from([Rect::new(100.0, 50.0, 100.0, 100.0)]);
+        f.shared.ui.set_hit_regions(regions);
+        let contact = |batch| RouterInput::Contact(ContactInput { surface: None, batch, scale: 2., modifiers: KeyModifiers::default(), press_grant: None });
+        let hover = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Hover, [240.0, 160.0], 1)]);
+        assert!(matches!(f.send(contact(hover.clone())).as_slice(), [RouterAction::PenSurfaceContact { batch }] if *batch == hover));
+        let press = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Down, [240.0, 160.0], 2), test_sample(PenPhase::Move, [250.0, 170.0], 3)]);
+        assert!(matches!(f.send(contact(press.clone())).as_slice(), [RouterAction::PenSurfaceContact { batch }] if *batch == press));
+        assert!(f.ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, position_logical: [120.0, 80.0], .. })));
+        let predicted = test_batch(9, BatchKind::Predicted, &[test_sample(PenPhase::Move, [260.0, 170.0], 4)]);
+        assert!(f.send(contact(predicted)).is_empty());
+        let outside = test_batch(9, BatchKind::Real, &[test_sample(PenPhase::Move, [500.0, 170.0], 5)]);
+        assert!(f.send(contact(outside)).is_empty(), "the panel keeps the drag but samples outside its surface stay private");
+        let chrome = test_batch(11, BatchKind::Real, &[test_sample(PenPhase::Hover, [100.0, 600.0], 6)]);
+        assert!(f.send(contact(chrome)).is_empty());
     }
 
     #[test]
