@@ -32,13 +32,21 @@ fn trigger_groups(view: &PreferencesView) -> Vec<(&str, Vec<&TriggerRow>)> {
     groups
 }
 
-pub(super) fn trigger_blocks<'a>(view: &'a PreferencesView, blocks: &mut Vec<FormBlock<'a, D>>) {
+pub(super) fn trigger_rows<'a>(view: &'a PreferencesView, section: &str, blocks: &mut Vec<FormBlock<'a, D>>) {
     if !trigger_page(view) { return; }
-    for (index, (section, rows)) in trigger_groups(view).into_iter().enumerate() {
+    for (index, (_, rows)) in trigger_groups(view).into_iter().enumerate().filter(|(_, (title, _))| *title == section) {
+        blocks.extend(rows.into_iter().enumerate().map(|(row, trigger)| FormBlock::Row(FormRow {
+            id: D::Trigger(index as u16, row as u16), label: &trigger.label, description: "",
+            control: FormControl::Detail { value: &trigger.action, next: true }, enabled: true,
+        })));
+    }
+}
+
+pub(super) fn trigger_blocks<'a>(view: &'a PreferencesView, grouped: &[&str], blocks: &mut Vec<FormBlock<'a, D>>) {
+    if !trigger_page(view) { return; }
+    for (section, _) in trigger_groups(view).into_iter().filter(|(section, _)| !grouped.contains(section)) {
         blocks.push(FormBlock::Heading(section));
-        blocks.push(FormBlock::List { id: D::Triggers(index as u16), entries: rows.into_iter().map(|trigger| FormEntry {
-            detail: &trigger.action, ..entry(&trigger.label)
-        }).collect() });
+        trigger_rows(view, section, blocks);
     }
 }
 
@@ -102,9 +110,9 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         (D::ShortcutShow, _) => Some(menu(&copy.choose_actions, page.shows.iter().map(|c| (c.show, c.label.clone())), &page.show,
             |show| PreferenceAction::ShortcutShow { show })),
         (D::ShortcutCategories, FormTarget::Option(index)) => action(PreferenceAction::ShortcutCategory { id: Some(page.categories.get(index)?.id.clone()) }),
-        (D::ShortcutGroup(group), FormTarget::Option(index)) => {
+        (D::Shortcut(group, index), _) => {
             let groups = groups(view);
-            action(PreferenceAction::EditShortcut { id: groups.get(usize::from(group))?.1.get(index)?.id.clone() })
+            action(PreferenceAction::EditShortcut { id: groups.get(usize::from(group))?.1.get(usize::from(index))?.id.clone() })
         }
         (D::ResetAllShortcuts, _) => action(PreferenceAction::ResetAllShortcuts),
         (D::ImportKeymap, _) => action(PreferenceAction::ChooseKeymapFile),
@@ -124,9 +132,9 @@ pub(super) fn activate(view: &PreferencesView, item: D, target: FormTarget) -> O
         }
         (D::ResetModifier, _) => action(PreferenceAction::ResetModifierKey { key: modifier(view)?.key.clone() }),
         (D::RemoveModifier, _) => action(PreferenceAction::RemoveModifierKey { key: modifier(view)?.key.clone() }),
-        (D::Triggers(group), FormTarget::Option(index)) if trigger_page(view) => {
+        (D::Trigger(group, index), _) if trigger_page(view) => {
             let groups = trigger_groups(view);
-            let trigger = groups.get(usize::from(group))?.1.get(index)?.id.clone();
+            let trigger = groups.get(usize::from(group))?.1.get(usize::from(index))?.id.clone();
             let pen = GESTURE_TRIGGERS.iter().any(|t| t.id == trigger && t.held);
             action(if pen { PreferenceAction::EditPenButton { trigger } } else { PreferenceAction::OpenActionPicker { trigger } })
         }
@@ -222,9 +230,10 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
     } else if page.category.is_some() || page.filtering {
         for (index, (title, rows)) in groups(view).into_iter().enumerate() {
             if !title.is_empty() { blocks.push(FormBlock::Heading(title)); }
-            blocks.push(FormBlock::List { id: D::ShortcutGroup(index as u16), entries: rows.into_iter().map(|spec| FormEntry {
-                detail: label(view, spec), ..entry(&spec.label)
-            }).collect() });
+            blocks.extend(rows.into_iter().enumerate().map(|(row, spec)| FormBlock::Row(FormRow {
+                id: D::Shortcut(index as u16, row as u16), label: &spec.label, description: &spec.detail,
+                control: FormControl::Detail { value: label(view, spec), next: false }, enabled: true,
+            })));
         }
     } else {
         blocks.push(FormBlock::List { id: D::ShortcutCategories, entries: page.categories.iter().map(|category| FormEntry {
@@ -384,7 +393,7 @@ mod tests {
         let category = m.click(D::ShortcutCategories, FormTarget::Option(1));
         assert!(matches!(&category[..], [UiAction::Preferences { action: PreferenceAction::ShortcutCategory { id: Some(_) } }]));
         m.sync(category);
-        let edit = m.click(D::ShortcutGroup(0), FormTarget::Option(0));
+        let edit = m.click(D::Shortcut(0, 0), FormTarget::Activate);
         let [UiAction::Preferences { action: PreferenceAction::EditShortcut { id } }] = &edit[..] else { panic!("{edit:?}") };
         let id = id.clone();
         m.sync(edit);
@@ -435,6 +444,28 @@ mod tests {
     }
 
     #[test]
+    fn touch_trigger_rows_join_their_preference_group_like_gtk() {
+        let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
+        m.sync([UiAction::OpenSettings { page: SettingsPage::Touch }]);
+        let view = m.view();
+        let fields = FormHost::default();
+        let form = super::super::preferences_form(&view, &fields);
+        let names: Vec<String> = form.blocks.iter().map(|block| match block {
+            FormBlock::Heading(title) => format!("# {title}"),
+            FormBlock::Row(row) => row.label.to_string(),
+            _ => String::new(),
+        }).collect();
+        let groups = trigger_groups(&view);
+        let (section, rows) = groups.first().expect("touch triggers");
+        let heading = format!("# {section}");
+        assert_eq!(names.iter().filter(|name| **name == heading).count(), 1, "one {section} group");
+        let start = names.iter().position(|name| *name == heading).unwrap();
+        let end = names.iter().skip(start + 1).position(|name| name.starts_with("# ")).map_or(names.len(), |at| at + start + 1);
+        assert!(rows.iter().all(|trigger| names[start..end].contains(&trigger.label)), "trigger rows sit in the {section} group: {names:?}");
+        assert_eq!(m.click(D::Trigger(0, 0), FormTarget::Activate).len(), 1, "a trigger row opens its action picker");
+    }
+
+    #[test]
     fn pen_button_rows_open_their_per_tool_page_and_the_action_picker() {
         let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, [1400, 900]), host: WorkspaceHost::new(), t: 0 };
         m.sync([UiAction::OpenSettings { page: SettingsPage::Input }]);
@@ -443,7 +474,7 @@ mod tests {
         let (group, index) = groups.iter().enumerate().find_map(|(g, (_, rows))| rows.iter()
             .position(|t| GESTURE_TRIGGERS.iter().any(|known| known.id == t.id && known.held)).map(|i| (g, i))).expect("a pen button row");
         let trigger = groups[group].1[index].id.clone();
-        let edit = m.click(D::Triggers(group as u16), FormTarget::Option(index));
+        let edit = m.click(D::Trigger(group as u16, index as u16), FormTarget::Activate);
         assert_eq!(edit, [preference(PreferenceAction::EditPenButton { trigger: trigger.clone() })]);
         m.sync(edit);
         let pick = m.click(D::PenActions, FormTarget::Option(0));

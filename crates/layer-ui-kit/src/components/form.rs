@@ -43,6 +43,7 @@ pub enum FormControl<'a, I> {
     Slider { numeric: &'a NumericControl, value: f32 },
     Color(FormSwatch),
     Next,
+    Detail { value: &'a str, next: bool },
     MenuBelow(&'a str),
     Check(bool),
 }
@@ -314,6 +315,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
             FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.control + m.gap } else { 0.0 },
             FormControl::Value(value) => text(value),
+            FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } => f32::MAX,
             FormControl::Color(_) => m.control * 2.0,
@@ -803,6 +805,19 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 ctx.declare(chevron).icon(theme.metrics.icons.dropdown_arrow, text_ink, Some(icon)).finish();
                 let text = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), (chevron.x - m.f.suffix_gap - control.x).max(0.0), m.label.line_height);
                 ctx.declare(text).text(shown, m.label, text_ink, TextAlign::End).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            }
+            FormControl::Detail { value, next } => {
+                let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| named(Role::Button, r));
+                let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                let icon = theme.metrics.icon.md;
+                let end = if *next {
+                    ctx.declare(Rect::new(control.max_x() - icon, area.y + ((area.height - icon) * 0.5).round(), icon, icon))
+                        .icon(theme.metrics.icons.submenu_arrow, text_ink, Some(icon)).finish();
+                    control.max_x() - icon - m.f.suffix_gap
+                } else { control.max_x() };
+                let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), (end - control.x).max(0.0), m.label.line_height);
+                ctx.declare(r).text(*value, m.label, if row.enabled { m.dim } else { m.off }, TextAlign::End).max_lines(Some(1)).finish();
             }
             FormControl::Next => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| named(Role::Button, r));

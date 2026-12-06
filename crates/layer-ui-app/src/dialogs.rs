@@ -38,9 +38,9 @@ pub enum DialogItem {
     PropertyRow, PropertiesAppearance, InterpretProfile, PackageCopy, PackageExport, SourceProfile, ChangeResult, ChangeIntent, ChangeDither, ProfileAdd, ProfileSearch, ProfileRows, ProfileLibrary,
     WorkspaceTabs, WorkspaceSearch, WorkspaceRows, NewWorkspace, DeleteWorkspace, NewToolbar, DetailAction(u8), DetailMore,
     PromptName, PromptDescription, PromptChoice, PromptHeader(DialogHeaderAction), RowName,
-    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, ShortcutGroup(u16), ShortcutModifiers,
+    ShortcutKeymap, ShortcutSearch, ShortcutContext, ShortcutShow, ShortcutCategories, Shortcut(u16, u16), ShortcutModifiers,
     AddModifier, ModifierSame, ModifierActions, ResetModifier, RemoveModifier, PickerSearch, PickerNothing, PickerSection(u16),
-    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Triggers(u16), PenSame, PenActions, ResetPen,
+    ImportKeymap, ExportKeymap, CancelKeymapImport, ConfirmKeymapImport, KeymapDetails, KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     ResetAllShortcuts, ShortcutBinding(u8), AddShortcut, ResetShortcut, CancelCapture, ConfirmCapture,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
     ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
@@ -1264,10 +1264,12 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
             if let Some(entries) = tiles { blocks.push(FormBlock::Tiles { id, entries, size: TileSize::Medium }); }
             if let Some((layout, chips)) = chips { blocks.push(FormBlock::Swatches { id, chips, add: None, layout }); }
         }
+        shortcuts::trigger_rows(view, &group.title, &mut blocks);
     }
     if let Some([title, help, manage]) = &view.profile_library {
         blocks.push(FormBlock::Row(FormRow { id: DialogItem::ProfileLibrary, label: title, description: help, control: FormControl::Action(manage), enabled: true }));
     }
-    shortcuts::trigger_blocks(view, &mut blocks);
+    let grouped: Vec<&str> = view.pages.iter().filter(|page| page.id == view.page).flat_map(|page| &page.groups).map(|group| group.title.as_str()).collect();
+    shortcuts::trigger_blocks(view, &grouped, &mut blocks);
     Form { blocks }
 }
