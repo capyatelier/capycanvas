@@ -262,6 +262,8 @@ impl CapyComponent {
             (Self::Phone(p), I::Pointer(ev, inter)) => p.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (Self::Phone(p), I::LongPress(_)) => p.long_press(ctx, hit_target),
             (Self::PhoneMenu(m), I::Pointer(ev, inter)) => m.handle_pointer(ctx, hit_target, ev, inter),
+            (Self::PhoneMenu(m), I::Scroll(scroll)) => m.wheel(scroll.delta[1]),
+            (Self::PhoneMenu(m), I::Key(key, _)) => m.key(ctx, key),
             (component @ (Self::Header(_) | Self::Canvas), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
                 component.accessibility_action(ctx, &ActionRequest {
@@ -624,7 +626,7 @@ pub(crate) fn build_scene_inner(
         }
         state.panels.shared.desired_waveform_key = output.waveform_request.as_ref().map(|source| source.revision);
         for (&key, b) in scroll_bindings.iter() {
-            let live = state.panels.on_scroll_built(key, *b);
+            let live = state.panels.on_scroll_built(key, *b).unwrap_or(b.built_offset_y);
             if live != b.built_offset_y {
                 assembly.scrolls.scroll_by(b.scroll_id, [0., live - b.built_offset_y], &mut assembly.transforms);
                 scroll_damage.push(b.viewport_rect);

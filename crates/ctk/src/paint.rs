@@ -155,7 +155,7 @@ impl MountedButton {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect,
         parent: ButtonParent<'_>, make_node: impl FnOnce() -> Node) -> Interaction
     {
-        ctx.hit_unconditional(rect, self.hit);
+        if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
         if self.enabled {
             MountedFocus::Button.register(ctx, owner, self.hit, self.node);
         }
@@ -528,7 +528,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         res
     }
 
-    pub(crate) fn with_modal_focus<R>(&mut self, modal: crate::ModalFocus, f: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn with_modal_focus<R>(&mut self, modal: crate::ModalFocus, f: impl FnOnce(&mut Self) -> R) -> R {
         let prev = std::mem::replace(&mut self.focus_scope, modal.scope);
         let res = f(self);
         self.focus_scope = prev;

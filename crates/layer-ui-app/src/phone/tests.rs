@@ -109,6 +109,10 @@ fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared
         phone.apply(actions);
         assert!(phone.session.state().phone.menu);
         let actions = phone.tap(center(layout.settings));
+        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::Capy }], "a tap outside the open menu only closes it");
+        phone.apply(actions);
+        assert!(!phone.session.state().phone.menu);
+        let actions = phone.tap(center(layout.settings));
         assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
     }
 }
@@ -329,4 +333,34 @@ fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
         assert!(probe(viewport[1] * 0.5).contains("Form("), "{viewport:?}: the tool picker page mounts: {}", probe(viewport[1] * 0.5));
         assert!(!probe(20.).contains("Form("), "{viewport:?}: the page keeps out of the status bar: {}", probe(20.));
     }
+}
+
+#[test]
+fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pages() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::new(PHONES[0], ctk::EdgeInsets::default());
+    let layout = phone.layout();
+    let actions = phone.tap(center(layout.capy));
+    phone.apply(actions);
+    let view = phone.snap.phone_menu.clone().unwrap();
+    let longest = view.pages.iter().filter(|page| page.parent.is_some()).max_by_key(|page| page.sections.iter().flatten().count()).unwrap().id.clone();
+    phone.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: longest.clone() } }]);
+    let page = menu_rect(&phone, M::Page).unwrap();
+    let rows = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == longest).unwrap().sections.iter().flatten().count();
+    assert!(rows > 12, "the longest page overflows the menu: {rows} rows");
+    let point = [page.x + page.width * 0.5, page.y + page.height * 0.5];
+    let before = phone.tap(point);
+    phone.now += 1_000_000;
+    let wheel = phone.host.scroll_event(point, [0., 240.], phone.now);
+    assert!(wheel.consumed, "the wheel scrolls a long page");
+    phone.settle();
+    let after = phone.tap(point);
+    assert!(!after.is_empty() && after != before, "the same point reaches a later row after scrolling: {before:?} -> {after:?}");
+    let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
+    phone.now += 1_000_000;
+    let down = phone.host.key_event(&key(ctk::text_edit::KEYSYM_DOWN), phone.now);
+    assert!(down.consumed, "Down walks the page's rows");
+    phone.now += 1_000_000;
+    let escape: Vec<_> = phone.host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), phone.now).into_ui_actions().collect();
+    assert_eq!(escape, [UiAction::Phone { action: PhoneAction::MenuBack { route: longest } }]);
 }

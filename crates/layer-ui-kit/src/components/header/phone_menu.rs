@@ -3,7 +3,7 @@ use super::mounted::{ChromeControl, ChromeMount};
 use accesskit::{Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node};
 use ctk::paint::ButtonParent;
-use ctk::{ChoiceIndicator, InlineMenu, LocalHit, MenuStyle, MountId, PageReveal, PartTable, PopupItemSpec};
+use ctk::{ChoiceIndicator, DialogScroll, DialogScrollArea, InlineMenu, LocalHit, MenuStyle, MountId, PageReveal, PartTable, PopupItemSpec, StableTransformPool};
 use ctk_scene::{IconId, TransformId};
 use layer_ui::{DrawerPlacement, PhoneLayout, PhoneMenuGeometry, PhoneMenuHit, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuView};
 use crate::components::controls::paint_separator;
@@ -16,7 +16,7 @@ const BACK_ICON: &str = "go-previous-symbolic";
 const CLOSE_ICON: &str = "window-close-symbolic";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PhoneMenuPart { Strip(usize), Back, Row([usize; 2]), Close([usize; 2]), Switcher, Page }
+pub enum PhoneMenuPart { Strip(usize), Back, Row([usize; 2]), Close([usize; 2]), Switcher, Page, Outside }
 
 impl PhoneMenuPart {
     pub fn key(&self) -> u64 { hash_key(("phone-menu", *self)) }
@@ -28,14 +28,19 @@ impl PhoneMenuPart {
             Self::Row(p) => PhoneMenuHit::Row(position(p)),
             Self::Close(p) => PhoneMenuHit::Close(position(p)),
             Self::Switcher => PhoneMenuHit::Switcher,
-            Self::Page => return None,
+            Self::Page | Self::Outside => return None,
         })
     }
+    pub fn node(&self) -> NodeId { ctk::a11y::keyed_node(PHONE_MENU_PART_BASE, self.key()) }
+}
+
+pub fn phone_menu_parts(view: &PhoneMenuView, route: &PhoneMenuRoute) -> Vec<PhoneMenuPart> {
+    page(view, route).map(|page| page_rows(view, page).1).unwrap_or_default()
 }
 
 impl ChromeControl for PhoneMenuPart {
     fn key(&self) -> u64 { PhoneMenuPart::key(self) }
-    fn focus_node(&self) -> Option<NodeId> { Some(ctk::a11y::keyed_node(PHONE_MENU_PART_BASE, self.key())) }
+    fn focus_node(&self) -> Option<NodeId> { Some(self.node()) }
 }
 
 pub fn phone_menu_style(theme: &CapyTheme) -> MenuStyle { theme.popup_menu_style(CapyMenu::Context, None) }
@@ -85,18 +90,23 @@ pub fn place_phone_menu(view: &PhoneMenuView, layout: &PhoneLayout, viewport: [f
     Some(PhoneMenuFrame { placement, geometry })
 }
 
-pub struct PhoneMenuContent<'a> {
+pub struct PhoneMenuContent<'a, K> {
     pub view: &'a PhoneMenuView,
     pub frame: &'a PhoneMenuFrame,
     pub route: &'a PhoneMenuRoute,
     pub parent: Option<&'a PhoneMenuRoute>,
     pub reveal: f32,
     pub close_width: f32,
+    pub viewport: [f32; 2],
+    pub scroll: &'a DialogScroll,
+    pub shows_scrollbar: bool,
+    pub pool: &'a StableTransformPool<K>,
+    pub scroll_key: K,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_>,
+pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::hash::Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_, K>,
     glass: GlassState, transform: TransformId, label: &str,
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
@@ -104,8 +114,15 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash>(
     let PhoneMenuFrame { placement, geometry } = content.frame;
     let bounds = bounds_to_rect(placement.bounds);
     let origin = |b: layer_ui::Bounds| bounds_to_rect(b).translate(bounds.x, bounds.y);
+    let outside = controls.hit(PhoneMenuPart::Outside);
+    out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
     let Some(surface) = DrawerSurfaceGeometry::resolve(placement, placement.bounds, &theme.metrics) else { return controls.parts };
     let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, transform);
+    let initial = page(content.view, content.route).and_then(|current| {
+        let (sections, parts) = page_rows(content.view, current);
+        sections.into_iter().flatten().zip(parts).find(|(spec, part)| !spec.heading && spec.enabled && *part != PhoneMenuPart::Back).map(|(_, part)| part)
+    }).unwrap_or(PhoneMenuPart::Strip(0)).node();
+    out.with_modal_focus(ctk::ModalFocus { scope: ctk::FocusScopeId::modal(PHONE_MENU_NODE_ID), initial }, |out| {
     let style = phone_menu_style(theme);
     let list = origin(geometry.list);
     let page_hit = controls.hit(PhoneMenuPart::Page);
@@ -128,42 +145,47 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash>(
         let Some(current) = page(content.view, content.route) else { return };
         let (sections, parts) = page_rows(content.view, current);
         let menu = InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style);
-        let mut states = vec![Interaction::NONE; menu.rows.len()];
         let swiping = content.reveal > 0.;
-        for (row, &part) in menu.rows.iter().zip(&parts) {
-            if row.heading || swiping { continue; }
-            let close = match part {
-                PhoneMenuPart::Row(position) => current.sections.get(position[0]).and_then(|s| s.get(position[1]))
-                    .and_then(|row| row.close.as_ref()).map(|close| (position, close)),
-                _ => None,
-            };
-            let width = row.rect.width - close.map_or(0., |_| content.close_width);
-            let rect = Rect::new(row.rect.x, row.rect.y, width.max(0.), row.rect.height);
-            let label = row.label.clone();
-            states[row.index] = controls.button(part, row.enabled).bind(out, owner, rect, ButtonParent::Children(&mut children), || {
-                let mut node = Node::new(if row.has_submenu { Role::MenuItem } else if row.selected.is_some() { Role::MenuItemCheckBox } else { Role::MenuItem });
-                node.set_label(label);
-                node.set_bounds(ak_rect(rect));
-                node
-            });
-            if let Some((position, close)) = close {
-                let target = Rect::new(rect.max_x(), row.rect.y, content.close_width, row.rect.height);
-                let close_label = close.label.clone();
-                let state = controls.button(PhoneMenuPart::Close(position), true).bind(out, owner, target, ButtonParent::Children(&mut children),
-                    || ctk::a11y::labeled_button(format!("phone-menu-close-{}-{}", position[0], position[1]), close_label, target));
-                paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                    rect: target, glyph: ControlGlyph::Symbol(CLOSE_ICON), icon_size: theme.metrics.icon.sm, state,
-                    drawer_source: None, group_marker_content: None,
-                });
-            }
-        }
         let parent = content.parent.and_then(|route| page(content.view, route)).filter(|_| swiping).map(|parent| {
             let (sections, _) = page_rows(content.view, parent);
             InlineMenu::place(sections, [list.x, list.y + style.pad_y], Some(list.width), &style)
         });
+        let area = DialogScrollArea { pool: content.pool, key: content.scroll_key.clone(), class: crate::CapyClass, viewport: list,
+            content_height: menu.size.height + 2. * style.pad_y, shows_scrollbar: content.shows_scrollbar };
         PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
             |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Context, &style, [0., 0.], |_| Interaction::NONE) },
-            |out, offset| menu.paint(out, theme, CapyMenu::Context, &style, offset, |index| states[index]));
+            |out, offset| content.scroll.paint(out, theme, area, page_hit, |out, _| {
+                let mut states = vec![Interaction::NONE; menu.rows.len()];
+                for (row, &part) in menu.rows.iter().zip(&parts) {
+                    if row.heading || swiping { continue; }
+                    let close = match part {
+                        PhoneMenuPart::Row(position) => current.sections.get(position[0]).and_then(|s| s.get(position[1]))
+                            .and_then(|row| row.close.as_ref()).map(|close| (position, close)),
+                        _ => None,
+                    };
+                    let width = row.rect.width - close.map_or(0., |_| content.close_width);
+                    let rect = Rect::new(row.rect.x, row.rect.y, width.max(0.), row.rect.height);
+                    let label = row.label.clone();
+                    states[row.index] = controls.button(part, row.enabled).bind(out, owner, rect, ButtonParent::Children(&mut children), || {
+                        let mut node = Node::new(if row.selected.is_some() && !row.has_submenu { Role::MenuItemCheckBox } else { Role::MenuItem });
+                        node.set_label(label);
+                        node.set_bounds(ak_rect(rect));
+                        node
+                    });
+                    if let Some((position, close)) = close {
+                        let target = Rect::new(rect.max_x(), row.rect.y, content.close_width, row.rect.height);
+                        let close_label = close.label.clone();
+                        let state = controls.button(PhoneMenuPart::Close(position), true).bind(out, owner, target, ButtonParent::Children(&mut children),
+                            || ctk::a11y::labeled_button(format!("phone-menu-close-{}-{}", position[0], position[1]), close_label, target));
+                        paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
+                            rect: target, glyph: ControlGlyph::Symbol(CLOSE_ICON), icon_size: theme.metrics.icon.sm, state,
+                            drawer_source: None, group_marker_content: None,
+                        });
+                    }
+                }
+                menu.paint(out, theme, CapyMenu::Context, &style, offset, |index| states[index]);
+            }));
+    });
     });
     if out.declares_a11y() && !children.is_empty() {
         out.a11y(None, PHONE_MENU_NODE_ID, || container_node(Role::Menu, "phone-menu", label, ak_rect(bounds), children));

@@ -834,21 +834,16 @@ impl PanelRegistry {
     fn scroll_view_by_key(&self, key: ScrollAreaKey) -> Option<&ScrollView> {
         self.instances.values().filter_map(|i| i.body.scroll()).find(|sv| sv.key() == key)
     }
-    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 {
-        self.scroll_view_by_key(key).map_or(0.0, ScrollView::offset_y)
-    }
+    pub fn scroll_offset(&self, key: ScrollAreaKey) -> f32 { self.live_scroll_offset(key).unwrap_or(0.0) }
+    pub fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_view_by_key(key).map(ScrollView::offset_y) }
     pub fn sync_scroll_offset(&mut self, key: ScrollAreaKey, offset_y: f32, max_y: Option<f32>) -> bool {
         self.instances.values_mut().filter_map(|i| i.body.scroll_mut()).find(|sv| sv.key() == key)
             .is_some_and(|sv| sv.sync_offset(offset_y, max_y))
     }
-    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) -> f32 {
-        for inst in self.instances.values_mut() {
-            if let Some(sv) = inst.body.scroll_mut() && sv.key() == key {
-                sv.on_binding(binding);
-                return sv.offset_y();
-            }
-        }
-        0.0
+    pub fn on_scroll_built(&mut self, key: ScrollAreaKey, binding: ScrollBinding) -> Option<f32> {
+        let view = self.instances.values_mut().filter_map(|inst| inst.body.scroll_mut()).find(|sv| sv.key() == key)?;
+        view.on_binding(binding);
+        Some(view.offset_y())
     }
     pub fn optimistic_slider(&self, id: &SliderId) -> Option<f32> {
         self.instances.values().filter_map(|i| i.body.sliders())

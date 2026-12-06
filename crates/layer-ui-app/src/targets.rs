@@ -172,7 +172,11 @@ impl ScenePartTables {
         match self.0.get(&hit.mount)?.as_ref() { MountedParts::Panel(_, parts) => parts.hits.tip(hit), _ => None }
     }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
-        match self.resolve(hit)? { Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key), _ => None }
+        match self.resolve(hit)? {
+            Part::Panel(_, PanelPart::ScrollArea { key, .. }) => Some(*key),
+            Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::phone::MENU_SCROLL),
+            _ => None,
+        }
     }
     pub(crate) fn with_header<R>(&self, hit: LocalHit, f: impl FnOnce(&HeaderPart) -> R) -> Option<R> {
         if let Part::Header(part) = self.resolve(hit)? { Some(f(part)) } else { None }

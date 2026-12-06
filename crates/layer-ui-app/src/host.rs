@@ -104,7 +104,7 @@ impl LayoutTree {
     fn scroll_hit_offsets(&self, live: Option<&PanelRegistry>, captured: Option<&[(ScrollAreaKey, f32)]>, out: &mut Vec<ScrollHitOffset>) {
         let sampled = captured.or(self.sampled_scroll_offsets.as_deref());
         self.scroll_bindings.fill_hit_offsets(|key| {
-            live.map(|panels| panels.scroll_offset(key)).or_else(|| {
+            live.and_then(|panels| panels.live_scroll_offset(key)).or_else(|| {
                 sampled?.iter().find(|(k, _)| *k == key).map(|(_, y)| *y)
             })
         }, out);
