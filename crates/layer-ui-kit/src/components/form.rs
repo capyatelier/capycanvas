@@ -239,6 +239,7 @@ impl Metrics {
         }).collect()
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
+    fn stacked<I>(&self, control: &FormControl<'_, I>) -> bool { !self.boxed && !self.panel && matches!(control, FormControl::Slider { .. }) }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
     fn check(&self) -> (CapyCheckbox, f32) {
         if self.panel { (CapyCheckbox::Standard, self.panel_check) } else { (CapyCheckbox::Dialog, self.f.check_box[0]) }
@@ -341,6 +342,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             m.f.subtitle_gap + ctx.measure_text(subtitle, m.subtitle, Some(label)).height
         };
         if m.panel { return text.max(m.control_height(&row.control)) + m.gap * 2.0; }
+        if m.stacked(&row.control) { return m.label.line_height * 2.0; }
         if !m.boxed { return text.max(m.control_height(&row.control)); }
         (text.max(m.control_height(&row.control)) + m.f.row_pad[1] * 2.0).max(m.f.row_height)
     }
@@ -697,13 +699,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     ) {
         let pad = if m.boxed { m.f.row_pad[0] } else { 0.0 };
         let inner = Rect::new(area.x + pad, area.y, area.width - pad * 2.0, area.height);
-        let control_width = self.control_width(ctx, theme, m, row, inner.width);
-        let label_width = (inner.width - control_width - m.f.row_spacing).max(0.0);
+        let stacked = m.stacked(&row.control);
+        let control_width = if stacked { inner.width } else { self.control_width(ctx, theme, m, row, inner.width) };
+        let label_width = if stacked { inner.width } else { (inner.width - control_width - m.f.row_spacing).max(0.0) };
         let text_ink = if row.enabled { m.fg } else { m.off };
         let subtitle = row.subtitle();
         let description = (!subtitle.is_empty()).then(|| ctx.measure_text(subtitle, m.subtitle, Some(label_width)).height);
         let text_height = m.label.line_height + description.map_or(0.0, |h| m.f.subtitle_gap + h);
-        let top = if m.panel { area.y + m.gap } else { area.y + ((area.height - text_height) * 0.5).round() };
+        let top = if m.panel { area.y + m.gap } else if stacked { area.y } else { area.y + ((area.height - text_height) * 0.5).round() };
         let label = Rect::new(inner.x, top, label_width, m.label.line_height);
         ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         if let Some(tooltip) = reset {
@@ -721,8 +724,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let below = Rect::new(inner.x, label.max_y() + m.f.subtitle_gap, label_width, height);
             ctx.declare(below).text(subtitle, m.subtitle, m.dim, TextAlign::Start).max_lines(None).finish();
         }
-        let control_height = m.control_height(&row.control);
-        let control = Rect::new(inner.max_x() - control_width, area.y + ((area.height - control_height) * 0.5).round(), control_width, control_height);
+        let control = if stacked {
+            Rect::new(inner.x, label.max_y(), inner.width, (area.max_y() - label.max_y()).max(0.0))
+        } else {
+            let control_height = m.control_height(&row.control);
+            Rect::new(inner.max_x() - control_width, area.y + ((area.height - control_height) * 0.5).round(), control_width, control_height)
+        };
         self.paint_control(ctx, theme, m, row, control, area, radii, binding);
     }
 

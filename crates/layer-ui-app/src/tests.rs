@@ -12041,6 +12041,8 @@ fn frequency_separation_sheet_slides_its_radius_cancels_on_escape_and_applies() 
     let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("radius slider");
     let card = tree.nodes.iter().find(|(id, _)| *id == layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID).and_then(|(_, n)| n.bounds()).unwrap();
     assert!(card.y1 > f64::from(viewport[1]) * 0.75, "the sheet sits at the bottom so the canvas preview stays visible");
+    assert_eq!(card.width(), 360.0, "GTK's preview sheet is 360 px wide");
+    assert!(bounds.width() > card.width() * 0.6, "the radius slider spans the sheet under its label, like GTK's number control");
     let accent = layer_ui_kit::CapyTheme::light_default().palette.accent.0;
     let built = host.build_scene(viewport, 1.0, Some(true), 1);
     assert!(!built.scene.display_list.commands.iter().any(|cmd| {

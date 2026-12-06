@@ -434,6 +434,7 @@ pub struct FormMetrics {
     pub response_height: f32,
     pub response_radius_pad: [f32; 2],
     pub alert_spacing: [ctk::AlertSpacing; 2],
+    pub sheet_width: f32,
     pub spin_pad: f32,
     pub entry_pad: f32,
     pub check_box: [f32; 3],
@@ -483,6 +484,7 @@ impl FormMetrics {
         sheet_gap: 12.0,
         response_height: 44.0,
         response_radius_pad: [12.0, 20.0],
+        sheet_width: 360.0,
         alert_spacing: [
             ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },
             ctk::AlertSpacing { inset: 18.0, top: 24.0, heading_body: 6.0, before_child: [18.0, 14.0], before_responses: 18.0 },

@@ -559,7 +559,8 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
         [message, page.form.height(out, theme, width, page.style), footer]
     };
     let presentation = if sheet { page.presentation } else { DialogPresentation::Floating };
-    let mut frame = presented_frame(presentation, viewport, alert.width, spacing.inset, 0.0, heights);
+    let width = if sheet { alert.width.min(theme.metrics.form.sheet_width) } else { alert.width };
+    let mut frame = presented_frame(presentation, viewport, width, spacing.inset, 0.0, heights);
     if sheet && presentation == DialogPresentation::Floating { frame.align = ctk::DialogAlign::Bottom; }
     let layout = frame.layout(heights(frame.content_width()));
     let initial = responses.last().map_or(dialog, |response| response.node);
