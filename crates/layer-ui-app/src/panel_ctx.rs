@@ -147,7 +147,7 @@ pub(crate) struct LayerCard<'a> {
 fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'_>, layout: &BubbleCardLayout) {
     use crate::panels::{bind_panel_button, PanelButtonOptions};
     use layer_ui::LayerFooterButton;
-    use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, LayerIconTone};
+    use layer_ui_kit::components::layer_row::{paint_layer_footer_button, paint_layer_icon, paint_property_disclosure_button, LayerIconTone};
     let (snapshot, theme) = (ctx.snapshot, ctx.theme);
     let m = &theme.metrics;
     ctx.separator(layout.divider, CapySeparator::Divider);
@@ -163,7 +163,7 @@ fn paint_layer_card_footer(ctx: &mut PanelContentContext<'_>, card: &LayerCard<'
     let label = if card.full { if card.properties { props.disclosure.return_label.as_str() } else { props.disclosure.label.as_str() } } else { card.compact_label };
     let key = card.key;
     let state = ctx.action_state(key, enabled);
-    paint_layer_footer_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, "layer-chevron-down-symbolic", state);
+    paint_property_disclosure_button(&mut ctx.paint, ctx.theme, layout.disclosure, layout.chevron, card.properties, state);
     if let Some(icon) = layout.icon {
         paint_layer_icon(&mut ctx.paint, ctx.theme, icon, "layer-properties-symbolic", m.icon.md, LayerIconTone::Panel, Interaction::default());
     }

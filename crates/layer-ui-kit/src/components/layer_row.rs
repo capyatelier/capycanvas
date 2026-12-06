@@ -760,6 +760,16 @@ pub fn paint_layer_footer_button<T, O>(
         .finish();
 }
 
+pub fn paint_property_disclosure_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, chevron: Rect, open: bool, state: Interaction,
+) {
+    let ink = super::charts::paint_flat_button_background(ctx, theme, rect, state.with(Interaction::SELECTED, false));
+    ctx.declare(chevron)
+        .icon_id(IconId::intern("layer-chevron-down-symbolic"), ink, Some(theme.metrics.icon.md))
+        .atlas_rotation(if open { 0. } else { 180. })
+        .finish();
+}
+
 pub fn paint_layer_connection<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
