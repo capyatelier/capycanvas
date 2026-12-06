@@ -21,7 +21,7 @@ use ctk_runtime::router::{
     PenToolKind, RoutedContentEvent, RouterAction, RouterInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
     ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use windows::Win32::Foundation::{
@@ -472,47 +472,7 @@ impl VBlankPacer {
                     let (vblank_ns, period_ns) = query_dwm_timing()
                         .unwrap_or((now_ns, 16_666_667));
                     let presented_ns = if vblank_ns > 0 { vblank_ns } else { now_ns };
-                    shared.compositor.ui_clock.observe(presented_ns, period_ns);
-
-                    if !main_seqs.is_empty() {
-                        let mut pending = shared.telemetry.pending_feedback.lock().unwrap();
-                        let mut samples = Vec::with_capacity(main_seqs.len());
-                        for seq in main_seqs {
-                            if let Some(meta) = pending.remove(&seq) {
-                                if meta.target_present_ns > 0 {
-                                    shared.compositor.ui_latch.lock().unwrap().observe_presentation(
-                                        meta.target_present_ns,
-                                        presented_ns,
-                                        period_ns,
-                                    );
-                                }
-                                samples.push(meta.into_sample(presented_ns));
-                            }
-                        }
-                        drop(pending);
-                        if !samples.is_empty() {
-                            shared.telemetry.window_frames.lock().unwrap().extend(samples);
-                        }
-                    }
-
-                    if !popup_seqs.is_empty() {
-                        let mut pending = shared.telemetry.pending_popup_feedback.lock().unwrap();
-                        let mut samples = Vec::with_capacity(popup_seqs.len());
-                        for (_, seq) in popup_seqs {
-                            if let Some(meta) = pending.remove(&seq) {
-                                samples.push(PopupFrameSample {
-                                    is_menu: meta.slot == PopupSlot::Menu,
-                                    generation: meta.generation,
-                                    opened_input_ns: meta.opened_input_ns,
-                                    presented_ns,
-                                });
-                            }
-                        }
-                        drop(pending);
-                        if !samples.is_empty() {
-                            shared.telemetry.popup_frames.lock().unwrap().extend(samples);
-                        }
-                    }
+                    shared.record_vblank_presentation(presented_ns, period_ns, main_seqs, popup_seqs.into_iter().map(|(_, seq)| seq));
 
                     if want_cb {
                         let _ = comp_tx.send(CompMsg::FrameCallbackDone);

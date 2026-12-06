@@ -783,6 +783,38 @@ impl RuntimeCore {
     pub(crate) fn on_wait_timeout(&self, deadline_ns: u64) {
         self.clock.on_wait_timeout(deadline_ns);
     }
+
+    pub fn record_vblank_presentation(
+        &self,
+        presented_ns: u64,
+        period_ns: u64,
+        main_seqs: impl IntoIterator<Item = u64>,
+        popup_seqs: impl IntoIterator<Item = u64>,
+    ) {
+        self.compositor.ui_clock.observe(presented_ns, period_ns);
+        let mut pending = self.telemetry.pending_feedback.lock().unwrap();
+        let samples: Vec<_> = main_seqs.into_iter().filter_map(|seq| pending.remove(&seq)).map(|meta| {
+            if meta.target_present_ns > 0 {
+                self.compositor.ui_latch.lock().unwrap().observe_presentation(meta.target_present_ns, presented_ns, period_ns);
+            }
+            meta.into_sample(presented_ns)
+        }).collect();
+        drop(pending);
+        if !samples.is_empty() {
+            self.telemetry.window_frames.lock().unwrap().extend(samples);
+        }
+        let mut pending = self.telemetry.pending_popup_feedback.lock().unwrap();
+        let samples: Vec<_> = popup_seqs.into_iter().filter_map(|seq| pending.remove(&seq)).map(|meta| PopupFrameSample {
+            is_menu: meta.slot == PopupSlot::Menu,
+            generation: meta.generation,
+            opened_input_ns: meta.opened_input_ns,
+            presented_ns,
+        }).collect();
+        drop(pending);
+        if !samples.is_empty() {
+            self.telemetry.popup_frames.lock().unwrap().extend(samples);
+        }
+    }
 }
 
 impl Default for RuntimeCore {
