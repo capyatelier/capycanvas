@@ -2686,3 +2686,39 @@ fn a_dragged_panel_shows_the_panel_beneath_it_as_it_does_at_rest() {
     assert!(resting > 8 && moving + 3 >= resting, "the wheel beneath a dragged panel must show through its glass as at rest: moving {moving}, resting {resting}");
     headless.close();
 }
+
+#[test]
+fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1400, 900])).unwrap();
+    headless.wait_ready(Duration::from_secs(30)).expect("ready");
+    let app = headless.app();
+    let layout = app.shared.model.snapshot.load_full().as_ref().clone().unwrap().layout.workspace.layout.clone();
+    let column = layout.column_for_group(layout.panel_group(Panel::Layers).unwrap()).unwrap();
+    for action in [layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: false },
+        layer_ui::CustomizationAction::SetColumnCollapsed { group: column, collapsed: true }] {
+        app.dispatch(UiAction::Customize { action }).unwrap();
+    }
+    let rail = || { app.sync_ui(); app.target_rect(TargetQuery::Collapsed(Panel::Layers)) };
+    assert!(wait_until(Duration::from_secs(10), || { let before = rail(); std::thread::sleep(Duration::from_millis(50)); before.is_some() && before == rail() }),
+        "the Layers column never settled into its rail");
+    let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+    let icon = rail().unwrap();
+    let x = icon[0] + icon[2] * 0.5;
+    let toward = ((area[0] + area[2] * 0.5) as f32 - x).signum();
+    let from = [x, icon[1] + 300.0];
+    let glass_alpha = || {
+        let (extent, bgra) = headless.readback_main_bgra8().unwrap();
+        (4..18).map(|k| bgra[((from[1] as usize) * extent[0] as usize + (from[0] + toward * 12.0 * k as f32) as usize) * 4 + 3]).min().unwrap()
+    };
+    touch(&headless, 0, ctk_headless::InputPhase::Down, from);
+    for step in 1..=12 {
+        headless.advance_ms(16);
+        touch(&headless, 0, ctk_headless::InputPhase::Move, [from[0] + toward * 12.0 * step as f32, from[1]]);
+        app.sync_ui();
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(wait_until(Duration::from_secs(5), || { headless.sync_shell(); app.sync_ui(); glass_alpha() == 255 }),
+        "the opening column's glass must cover the canvas with its blurred backdrop while the contact is held: alpha {}", glass_alpha());
+    touch(&headless, 0, ctk_headless::InputPhase::Up, [from[0] + toward * 144.0, from[1]]);
+    headless.close();
+}

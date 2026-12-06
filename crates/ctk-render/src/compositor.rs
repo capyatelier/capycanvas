@@ -1869,7 +1869,7 @@ impl UiRenderer {
 
         let mut pending_blits = blits.iter().peekable();
         let commands = tx.display_list.commands.iter().enumerate();
-        let backdrops = commands.clone().filter(|(_, cmd)| has_backdrop && blurs_moving_backdrop(cmd));
+        let backdrops = commands.clone().filter(|(_, cmd)| has_backdrop && owns_its_blur(cmd, &tx.transforms));
         for (backdrop_pass, (cmd_idx, cmd)) in backdrops.map(|c| (true, c)).chain(commands.map(|c| (false, c))) {
             while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
@@ -3153,10 +3153,12 @@ impl UiRenderer {
     }
 }
 
-fn blurs_moving_backdrop(cmd: &DrawCmd) -> bool {
-    matches!(cmd, DrawCmd::GlassPanel { mode: GlassMode::MovingOwnsBlur, .. }
-        | DrawCmd::GlassPath { mode: GlassMode::MovingOwnsBlur, .. }
-        | DrawCmd::GlassArc { mode: GlassMode::MovingOwnsBlur, .. })
+fn owns_its_blur(cmd: &DrawCmd, transforms: &ctk_scene::TransformTree) -> bool {
+    let mode = match cmd {
+        DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => mode,
+        _ => return false,
+    };
+    *mode == GlassMode::MovingOwnsBlur || transforms.is_moving(cmd.transform())
 }
 
 fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {
