@@ -2316,6 +2316,24 @@ fresh-document measurements omit the qualification recipe’s priming stroke and
 | Round Wash | 19.90 → 17.58 | 24.69 → 21.88 | 0.83 → 0.83 |
 | Wet-in-Wet | 20.71 → 17.43 | 23.10 → 21.45 | 0.80 → 0.80 |
 
+### Watercolor dabs joined within a cell
+
+Measured 2026-12-06 with three quiet trials per row against `2d056f1e4d`, counting
+updates that add GPU dabs of the current stroke while the pen is down. Dabs that
+advance less than one simulation cell on a straight steady run now reach the GPU
+as one swept dab, so small brushes no longer queue hundreds of dabs per frame.
+Brushes whose spacing exceeds a cell are unchanged. The ten-second Detail Round
+stroke still needs per-frame batching.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/M1/report.md).
+
+| Stroke | Completed updates/s | Pen-up lag, document px p50 |
+| --- | ---: | ---: |
+| Detail Round 32 px, R5 scene strokes | 1.65 → 60.0 | 467 → 8 |
+| Detail Round 20 px, ten-second tier stroke | 0.50 → 2.00 | — |
+| Round Wash 512 px, ten-second tier stroke | 0.80 → 0.80 | — |
+| Owner diagonal 479 px | 0.62 → 0.62 | — |
+| Owner scrub 396 px | 1.00 → 1.00 | — |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

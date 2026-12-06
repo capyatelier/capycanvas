@@ -1429,6 +1429,24 @@ After the first second, both brushes completed 1.33 updates/s on both builds.
 One detailed Round Wash trial had a 7.3 s gap between renderer attempts.
 The reported pool includes it. The matched one-dab pose also reduced bake time.
 
+### Watercolor dabs joined within a cell
+
+Measured 2026-12-06 with three quiet trials per row against `2d056f1e4d`, counting
+updates that add GPU dabs of the current stroke while the pen is down. Dabs that
+advance less than one simulation cell on a straight steady run now reach the GPU
+as one swept dab, so small brushes no longer queue hundreds of dabs per frame.
+Brushes whose spacing exceeds a cell are unchanged. The ten-second Detail Round
+stroke still needs per-frame batching.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/M1/report.md).
+
+| Stroke | Completed updates/s | Pen-up lag, document px p50 |
+| --- | ---: | ---: |
+| Detail Round 32 px, R5 scene strokes | 39.0 → 114.0 | 72 → 1 |
+| Detail Round 20 px, ten-second tier stroke | 0.80 → 3.30 | — |
+| Round Wash 512 px, ten-second tier stroke | 1.50 → 1.50 | — |
+| Owner diagonal 479 px | 1.09 → 1.09 | — |
+| Owner scrub 396 px | 2.25 → 2.00 | — |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

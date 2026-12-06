@@ -318,6 +318,46 @@ fn travelled_film_exposure_adds_across_samples_and_counts_equal_times_once() {
 }
 
 #[test]
+fn dabs_within_a_cell_on_a_straight_steady_run_join_one_swept_dab_with_the_same_travel_and_time() {
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorDetail);
+    let mut style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    style.diameter = 32.;
+    let run = |moves: &[f32]| {
+        let mut dab = crate::tests::test_dab([64.; 2], [0.5; 4], brush.flow);
+        dab.contact[0] = 1.0;
+        dab.previous_contact = [0.; 4];
+        let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut joined, mut separate) = (Vec::new(), Vec::new());
+        for (step, &dx) in std::iter::once(&0.).chain(moves).enumerate() {
+            if step > 0 {
+                dab.motion = [dx, 0.];
+                dab.center.x += dx;
+                dab.previous_contact[0] = 1. / 480.;
+            }
+            let gpu = record.advance(&dab, &style).unwrap().0;
+            separate.push(gpu);
+            record.admit(gpu, &mut joined);
+        }
+        record.release(&mut joined);
+        (joined, separate)
+    };
+    let (joined, separate) = run(&[1.; 96]);
+    let travel = 96. / super::CELL_PIXELS as f32;
+    assert!(joined.len() as f32 <= travel + 2., "{} GPU dabs for {travel} cells of travel", joined.len());
+    assert!(joined.len() * 3 < separate.len(), "{} of {} dabs", joined.len(), separate.len());
+    assert_eq!(joined[0], separate[0], "the opening dab stays on its own");
+    let sum = |dabs: &[super::Dab], f: fn(&super::Dab) -> f32| dabs.iter().map(f).sum::<f32>();
+    assert!((sum(&joined, |d| d.sweep[0]) - sum(&separate, |d| d.sweep[0])).abs() < 1e-4);
+    assert!((sum(&joined, |d| d.exposure) - sum(&separate, |d| d.exposure)).abs() < 1e-4);
+    assert!((sum(&joined, |d| d.release_exposure.abs()) - sum(&separate, |d| d.release_exposure.abs())).abs() < 1e-3);
+    assert_eq!(joined.last().unwrap().centre, separate.last().unwrap().centre);
+    let (back, separate) = run(&[1., 1., -1., -1.]);
+    assert_eq!(back.len(), 3, "a reversal ends the span: {back:?} from {separate:?}");
+    let turning: Vec<f32> = (0..8).map(|i| if i % 2 == 0 { 0.4 } else { -0.4 }).collect();
+    assert_eq!(run(&turning).0.len(), 9, "alternating moves never join");
+}
+
+#[test]
 fn first_contact_takes_the_pen_lean_and_keeps_its_heading_at_rest() {
     let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
     let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);

@@ -95,6 +95,19 @@ pub(crate) struct Dab {
     pub absorbance: [f32; 3],
 }
 impl Dab {
+    pub(crate) fn absorb(&mut self, next: Dab) {
+        let release = self.release_exposure.abs() + next.release_exposure.abs();
+        *self = Dab {
+            sweep: [self.sweep[0] + next.sweep[0], self.sweep[1] + next.sweep[1]],
+            exposure: self.exposure + next.exposure,
+            release_exposure: release.copysign(next.release_exposure),
+            reach_cells: self.reach_cells.max(next.reach_cells),
+            contact_reach_cells: self.contact_reach_cells.max(next.contact_reach_cells),
+            native_contact: self.native_contact || next.native_contact,
+            ..next
+        };
+    }
+
     fn uses_cell_midpoint(&self) -> bool {
         self.rb >= 3.0 && self.sweep.iter().all(|d| d.abs() <= 0.25 * self.rb)
     }

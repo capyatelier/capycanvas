@@ -103,6 +103,7 @@ pub(crate) struct StrokeRecord {
     pub dwell_s: f32,
     p_prev: f32,
     pub last_patch: Option<LastPatch>,
+    span: Option<Span>,
 }
 
 impl StrokeRecord {
@@ -179,6 +180,7 @@ impl StrokeRecord {
             dwell_s: 0.0,
             p_prev: 0.0,
             last_patch: None,
+            span: None,
         };
         (record, init, tip)
     }
@@ -362,6 +364,20 @@ impl StrokeRecord {
         Some((gpu_dab, force))
     }
 
+    pub(crate) fn admit(&mut self, dab: Dab, out: &mut Vec<Dab>) {
+        if let Some(span) = &mut self.span && span.joins(&dab) {
+            if span.take(dab) { out.extend(self.span.take().map(|span| span.dab)); }
+            return;
+        }
+        out.extend(self.span.take().map(|span| span.dab));
+        match Span::open(dab) {
+            Some(span) => self.span = Some(span),
+            None => out.push(dab),
+        }
+    }
+
+    pub(crate) fn release(&mut self, out: &mut Vec<Dab>) { out.extend(self.span.take().map(|span| span.dab)); }
+
     fn held_drag(&self) -> Option<CoarseForce> {
         self.last_drag.map(|pose| CoarseForce { segment: pose.segment, ..CoarseForce::from_velocity(pose.center, pose.radius, [0.; 2], 4.) })
     }
@@ -372,6 +388,50 @@ impl StrokeRecord {
 
     pub(crate) fn dwell_factor(&self) -> f32 {
         (self.dwell_s / DWELL_FULL_SECONDS).clamp(0.0, 1.0)
+    }
+}
+
+const SPAN_EXPOSURE: f32 = 4.0;
+const SPAN_CHORD: f32 = 0.9;
+const SPAN_POSE: f32 = 0.985;
+
+#[derive(Clone, Copy, Debug)]
+struct Span { dab: Dab, arc: f32, narrowest: f32, step: f32 }
+
+impl Span {
+    fn limit(narrowest: f32) -> f32 { (0.5 * narrowest).min(1.0) }
+
+    fn open(dab: Dab) -> Option<Self> {
+        let step = dab.sweep[0].hypot(dab.sweep[1]);
+        let span = Self { dab, arc: step, narrowest: dab.rb, step };
+        (step > 0.0 && dab.exposure > 0.0 && !span.full(dab.exposure)).then_some(span)
+    }
+
+    fn full(&self, dt: f32) -> bool {
+        self.arc + self.step > Self::limit(self.narrowest) || self.dab.exposure + dt > SPAN_EXPOSURE
+    }
+
+    fn joins(&self, next: &Dab) -> bool {
+        let step = next.sweep[0].hypot(next.sweep[1]);
+        let chord = self.dab.sweep;
+        let along = chord[0] * next.sweep[0] + chord[1] * next.sweep[1];
+        let facing = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1] >= SPAN_POSE;
+        step > 0.0 && next.exposure > 0.0
+            && along >= SPAN_CHORD * step * chord[0].hypot(chord[1])
+            && facing(self.dab.axis, next.axis) && facing(self.dab.chisel, next.chisel)
+            && next.release_exposure.is_sign_negative() == self.dab.release_exposure.is_sign_negative()
+            && next.absorbance == self.dab.absorbance && next.exchange_rate == self.dab.exchange_rate
+            && next.native_contact == self.dab.native_contact
+            && self.arc + step <= Self::limit(self.narrowest.min(next.rb))
+            && self.dab.exposure + next.exposure <= SPAN_EXPOSURE
+    }
+
+    fn take(&mut self, next: Dab) -> bool {
+        self.step = next.sweep[0].hypot(next.sweep[1]);
+        self.arc += self.step;
+        self.narrowest = self.narrowest.min(next.rb);
+        self.dab.absorb(next);
+        self.full(next.exposure)
     }
 }
 
@@ -463,23 +523,23 @@ pub(crate) fn preview_batch_support(
 ) -> (BTreeSet<[u32; 2]>, BTreeSet<[u32; 2]>) {
     let mut alloc = BTreeSet::new();
     let mut bake = BTreeSet::new();
-    if !slice.is_empty() {
-        if !strokes.contains_key(&batch.stroke_id)
-            && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
-        {
-            let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
-            strokes.insert(batch.stroke_id, rec);
-        }
-        if let Some(rec) = strokes.get_mut(&batch.stroke_id) {
-            let gpu_dabs: Vec<Dab> = slice.iter().filter_map(|d| rec.advance(d, &batch.style).map(|(g, _)| g)).collect();
-            let transport = rec.transport_margin_cells();
-            alloc.extend(dab_support_tiles(&gpu_dabs, 0.0, layer_render::WATERCOLOR_TRANSPORT_MARGIN, false, tiles));
-            alloc.extend(footprint(slice, true, tiles));
-            bake.extend(dab_support_tiles(&gpu_dabs, transport, BAKE_MARGIN, true, tiles));
-        } else {
-            alloc.extend(footprint(slice, true, tiles));
-        }
+    if !strokes.contains_key(&batch.stroke_id)
+        && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
+    {
+        let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
+        strokes.insert(batch.stroke_id, rec);
     }
+    if let Some(rec) = strokes.get_mut(&batch.stroke_id) {
+        let mut gpu_dabs = Vec::new();
+        for dab in slice {
+            if let Some((gpu_dab, _)) = rec.advance(dab, &batch.style) { rec.admit(gpu_dab, &mut gpu_dabs); }
+        }
+        if batch.stroke_end { rec.release(&mut gpu_dabs); }
+        let transport = rec.transport_margin_cells();
+        alloc.extend(dab_support_tiles(&gpu_dabs, 0.0, layer_render::WATERCOLOR_TRANSPORT_MARGIN, false, tiles));
+        bake.extend(dab_support_tiles(&gpu_dabs, transport, BAKE_MARGIN, true, tiles));
+    }
+    alloc.extend(footprint(slice, true, tiles));
     if batch.stroke_end
         && let Some(rec) = strokes.remove(&batch.stroke_id)
         && rec.dwell_factor() > 0.0
@@ -1811,7 +1871,7 @@ impl Wet {
                         let (_, dabs) = pending.get_or_insert_with(|| (batch.stroke_id, Vec::with_capacity(slice.len())));
                         for dab in slice {
                             if let Some((gpu_dab, force)) = rec.advance(dab, &batch.style) {
-                                dabs.push(gpu_dab);
+                                rec.admit(gpu_dab, dabs);
                                 if collect_forces && let Some(force) = force {
                                     forces.push(force);
                                 }
@@ -1820,6 +1880,10 @@ impl Wet {
                     }
                 }
                 if closed_edge {
+                    if let Some(rec) = wet.strokes.get_mut(&batch.stroke_id) {
+                        let (_, dabs) = pending.get_or_insert_with(|| (batch.stroke_id, Vec::new()));
+                        rec.release(dabs);
+                    }
                     flush(wet, encoder, uploads, &mut pending, &mut any_mutated)?;
                     if let Some(rec) = wet.strokes.remove(&batch.stroke_id) {
                         wet.free_brush_slot(rec.slot);
