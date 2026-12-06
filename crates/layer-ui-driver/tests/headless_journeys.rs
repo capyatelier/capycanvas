@@ -2059,6 +2059,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         .wait_ready(Duration::from_secs(30))
         .expect("ready");
     let initial_layers = initial.layer_labels.len();
+    let published = |node| headless.accessibility().latest_tree().is_some_and(|tree| tree.nodes.iter().any(|(id, _)| *id == node));
 
     headless
         .app()
@@ -2086,9 +2087,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
                 .as_ref()
                 .as_ref()
                 .is_some_and(|s| pending_close_confirm(&s.host.requests).is_some())
-                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel)).is_some()
-                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard)).is_some()
-                && headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Save)).is_some()
+                && [CLOSE_CONFIRM_CANCEL_NODE_ID, CLOSE_CONFIRM_DISCARD_NODE_ID, CLOSE_CONFIRM_SAVE_NODE_ID].into_iter().all(published)
         }),
         "CommandId::CloseDocument on modified drawing did not open Save/Discard/Cancel prompt"
     );
@@ -2117,6 +2116,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         }),
         "Save on untitled drawing must keep modified drawing safely open"
     );
+    assert!(wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_SAVE_NODE_ID)), "the closed prompt leaves the accessibility tree");
     assert_eq!(
         headless.app().query_owner().unwrap().layer_labels.len(),
         initial_layers + 1
@@ -2129,22 +2129,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             command: CommandId::CloseDocument,
         })
         .expect("reopen close confirm");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            headless
-                .app()
-                .target_rect(TargetQuery::CloseConfirm(CloseDecision::Cancel))
-                .is_some_and(|r| {
-                    headless
-                        .app()
-                        .shared
-                        .ui
-                        .presented_hits()
-                        .regions
-                        .opaque_at(rect_center(r))
-                })
-        })
-    );
+    assert!(wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_CANCEL_NODE_ID)));
     assert!(headless.accessibility().send_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
@@ -2157,6 +2142,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
         }),
         "Cancel did not dismiss close confirmation"
     );
+    assert!(wait_until(Duration::from_secs(10), || !published(CLOSE_CONFIRM_CANCEL_NODE_ID)), "the cancelled prompt leaves the accessibility tree");
     assert_eq!(
         headless.app().query_owner().unwrap().layer_labels.len(),
         initial_layers + 1
@@ -2169,11 +2155,7 @@ fn per_drawing_close_keeps_window_open_and_queues_window_close_during_prompt() {
             command: CommandId::CloseDocument,
         })
         .expect("reopen close confirm for discard");
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            headless.app().target_rect(TargetQuery::CloseConfirm(CloseDecision::Discard)).is_some()
-        })
-    );
+    assert!(wait_until(Duration::from_secs(10), || published(CLOSE_CONFIRM_DISCARD_NODE_ID)));
     assert!(headless.accessibility().send_action(ActionRequest {
         action: Action::Click,
         target_tree: TreeId::ROOT,
