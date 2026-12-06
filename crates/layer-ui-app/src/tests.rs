@@ -14008,7 +14008,7 @@ impl ClaimRig {
                 seen.scrolled = host.live_scroll_offsets() != start;
                 let out = send(&mut host, ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], t + 8_000_000);
                 record(&mut seen, out, false);
-                let _ = host.build_scene(vp, 1.0, Some(true), t + 100_000_000);
+                for settle in [100_000_000, 600_000_000] { let _ = host.build_scene(vp, 1.0, Some(true), t + settle); }
                 seen.swipe = Self::swiped(&host);
             }
         }
@@ -14055,7 +14055,16 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     let viewport = [1440.0, 720.0];
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     let base = apply_host_measurements(&mut session, viewport, 1., 1);
-    let workspace = snap_with_n_layers(&base, 40);
+    let workspace = {
+        let mut snap = (*snap_with_n_layers(&base, 40)).clone();
+        let mut document = (*snap.document).clone();
+        document.layers = document.layers.iter().cloned().map(|mut layer| {
+            layer.swipe_actions = vec![layer_ui::LayerSwipeAction { id: "delete", label: Arc::from("Delete"), enabled: true, action: LayerAction::Delete { id: layer.id } }];
+            layer
+        }).collect();
+        snap.document = Arc::new(document);
+        Arc::new(snap)
+    };
     let mut scenes = vec![(Workspace, workspace.clone(), viewport)];
     let roomy_viewport = [1440.0, 1100.0];
     let mut roomy = test_session_with_preset(Platform::Gtk, [1440, 1100], WorkspacePreset::Illustrator);
