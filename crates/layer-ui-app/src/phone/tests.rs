@@ -68,10 +68,23 @@ impl Phone {
 
     pub fn tap(&mut self, point: [f32; 2]) -> Vec<UiAction> {
         self.now += 1_000_000;
-        let mut actions: Vec<_> = self.host.touch_event(1, ContactPhase::Down, point, self.viewport, self.now).into_ui_actions().collect();
+        let down = self.host.touch_event(1, ContactPhase::Down, point, self.viewport, self.now);
+        let mut actions = self.deliver(down);
         self.now += 20_000_000;
-        actions.extend(self.host.touch_event(1, ContactPhase::Up, point, self.viewport, self.now).into_ui_actions());
+        let up = self.host.touch_event(1, ContactPhase::Up, point, self.viewport, self.now);
+        actions.extend(self.deliver(up));
         actions
+    }
+
+    pub fn deliver(&mut self, out: crate::UiEventOutcome) -> Vec<UiAction> {
+        out.ops.into_iter().filter_map(|op| match op {
+            crate::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) => {
+                self.session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap();
+                None
+            }
+            crate::AppOutputOp::Action(crate::SessionCommand::Ui(action)) => Some(action),
+            _ => None,
+        }).collect()
     }
 }
 
@@ -118,7 +131,7 @@ fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared
         phone.apply(actions);
         assert!(phone.session.state().phone.menu);
         let actions = phone.tap(center(layout.settings));
-        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::Capy }], "a tap outside the open menu only closes it");
+        assert!(actions.is_empty(), "a tap outside the open menu only closes it: {actions:?}");
         phone.apply(actions);
         assert!(!phone.session.state().phone.menu);
         let actions = phone.tap(center(layout.settings));
@@ -151,7 +164,8 @@ fn phone_sliders_scrub_the_brush_and_stretch_over_two_tiles() {
 
 fn touch(phone: &mut Phone, phase: ContactPhase, point: [f32; 2], after: u64) -> Vec<UiAction> {
     phone.now += after;
-    phone.host.touch_event(1, phase, point, phone.viewport, phone.now).into_ui_actions().collect()
+    let out = phone.host.touch_event(1, phase, point, phone.viewport, phone.now);
+    phone.deliver(out)
 }
 
 #[test]

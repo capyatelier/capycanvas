@@ -303,6 +303,12 @@ fn menu_frame(snap: &UiSnapshot, layout: &PhoneLayout, viewport: [f32; 2], theme
     place_phone_menu(snap.phone_menu.as_deref()?, layout, viewport, theme)
 }
 
+pub(crate) fn menu_outline(state: &HostState, snap: &UiSnapshot, layout: &crate::host::LayoutTree) -> Option<(layer_ui::Bounds, Option<layer_ui::Bounds>)> {
+    let phone = layout.resolved.as_ref()?.phone.as_ref().filter(|_| menu_open(snap))?;
+    let placement = menu_frame(snap, phone, layout.viewport, &state.frame_theme(None))?.placement;
+    Some((placement.bounds, placement.connection().map(|connection| connection.bounds)))
+}
+
 fn time_ms(now_ns: u64) -> u32 { (now_ns / 1_000_000) as u32 }
 
 impl PhoneMenuComponent {
@@ -319,7 +325,7 @@ impl PhoneMenuComponent {
         self.scroll.show(ctk::hash_key(route.name()));
         let content = PhoneMenuContent {
             view, frame: &frame, route: &route, parent: parent.as_ref(), reveal: self.reveal, close_width: view.close_width,
-            viewport: f.viewport, scroll: &self.scroll, shows_scrollbar: f.scrollbars.is_some(), pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(MENU_SCROLL),
+            viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: &self.scroll, shows_scrollbar: f.scrollbars.is_some(), pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(MENU_SCROLL),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
         let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);
@@ -339,9 +345,7 @@ impl PhoneMenuComponent {
         match event.phase {
             PointerPhase::Down => {
                 let Some(part) = hit.and_then(|hit| ctx.parts().phone_menu(hit)) else { return Update::ignored() };
-                if part == PhoneMenuPart::Outside {
-                    return Update::intent(AppIntent::from(UiAction::Phone { action: PhoneAction::Capy })).with_rebuild();
-                }
+                if part == PhoneMenuPart::Outside { return Update::consumed(); }
                 if let Some(hit) = part.hit() { self.contact.press(&route, hit); } else { self.contact.cancel_press(); }
                 self.contact.begin_swipe_at(&route, time, navigation.parent().is_some());
                 self.press = Some((part, event.pos, 0.));

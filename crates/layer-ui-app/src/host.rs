@@ -1258,7 +1258,8 @@ impl WorkspaceHost {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
         let drawer = snapshot.customization.drawer.as_ref()
-            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline);
+            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
+            .or_else(|| crate::phone::menu_outline(&self.state, snapshot, layout));
         let facts = layer_ui::ChromeFacts {
             popup_open: self.state.popups.top_menu().is_some(),
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),

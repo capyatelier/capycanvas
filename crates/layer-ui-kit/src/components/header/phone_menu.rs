@@ -135,6 +135,7 @@ pub struct PhoneMenuContent<'a, K> {
     pub reveal: f32,
     pub close_width: f32,
     pub viewport: [f32; 2],
+    pub capy_hit: Rect,
     pub scroll: &'a DialogScroll,
     pub shows_scrollbar: bool,
     pub pool: &'a StableTransformPool<K>,
@@ -150,7 +151,11 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
     let bounds = bounds_to_rect(placement.bounds);
     let origin = |b: layer_ui::Bounds| bounds_to_rect(b).translate(bounds.x, bounds.y);
     let outside = controls.hit(PhoneMenuPart::Outside);
-    out.hit_unconditional(Rect::new(0., 0., content.viewport[0], content.viewport[1]), outside);
+    let ([width, height], capy) = (content.viewport, content.capy_hit);
+    for rect in [Rect::new(0., 0., width, capy.y), Rect::new(0., capy.max_y(), width, height - capy.max_y()),
+        Rect::new(0., capy.y, capy.x, capy.height), Rect::new(capy.max_x(), capy.y, width - capy.max_x(), capy.height)] {
+        if rect.width > 0. && rect.height > 0. { out.hit_unconditional(rect, outside); }
+    }
     let Some(surface) = DrawerSurfaceGeometry::resolve(placement, placement.bounds, &theme.metrics) else { return controls.parts };
     let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, out.transform);
     let initial = page(content.view, content.route).and_then(|current| {
