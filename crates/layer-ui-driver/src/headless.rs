@@ -9,7 +9,7 @@ use ctk_headless::{
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
-use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
+use layer_canvas_host::surface::{CameraFeedbackSample, CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, ScreenInfo};
 use layer_ui_app::TargetQuery;
@@ -169,7 +169,7 @@ struct HeadlessCanvasSurface {
     pending_feedback: VecDeque<PendingCanvasFeedback>,
     presenting: HashMap<u64, PendingCanvasFeedback>,
     presented: Vec<[u64; 4]>,
-    camera_feedback: Vec<(u64, [f32; 6], u64, u64, Option<usize>)>,
+    camera_feedback: Vec<CameraFeedbackSample>,
     seen_vblank_epoch: u64,
 }
 
@@ -265,7 +265,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
         std::mem::take(&mut self.presented)
     }
 
-    fn take_camera_feedback(&mut self) -> Vec<(u64, [f32; 6], u64, u64, Option<usize>)> {
+    fn take_camera_feedback(&mut self) -> Vec<CameraFeedbackSample> {
         std::mem::take(&mut self.camera_feedback)
     }
 

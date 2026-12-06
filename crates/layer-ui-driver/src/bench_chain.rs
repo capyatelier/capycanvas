@@ -727,18 +727,16 @@ impl Bench {
         let was_visible = self.app()?.target_rect(TargetQuery::BrushesList).is_some();
         if !was_visible {
             self.show_panel("brushes", true)?;
-            if let Some(snap) = self.app()?.shared.model.snapshot.load_full().as_ref() {
-                if let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes) {
-                    if snap.layout.workspace.layout.active_panel(layer_ui::Panel::Brushes)
-                        != Some(layer_ui::Panel::Brushes)
-                    {
-                        let _ = self.dispatch(json!({
-                            "type": "select_panel_tab",
-                            "group": group,
-                            "panel": "brushes"
-                        }));
-                    }
-                }
+            if let Some(snap) = self.app()?.shared.model.snapshot.load_full().as_ref()
+                && let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes)
+                && snap.layout.workspace.layout.active_panel(layer_ui::Panel::Brushes)
+                    != Some(layer_ui::Panel::Brushes)
+            {
+                let _ = self.dispatch(json!({
+                    "type": "select_panel_tab",
+                    "group": group,
+                    "panel": "brushes"
+                }));
             }
             self.settle("brushes panel")?;
         }
@@ -1091,14 +1089,13 @@ impl Bench {
             let deadline = Instant::now() + Duration::from_secs(10);
             let ready = loop {
                 let app = self.app()?;
-                if app.menu_popup_mapped() {
-                    if let Some(sample) = app
+                if app.menu_popup_mapped()
+                    && let Some(sample) = app
                         .popup_frames()
                         .into_iter()
                         .find(|f| f.is_menu && f.presented_ns >= input)
-                    {
-                        break sample.presented_ns;
-                    }
+                {
+                    break sample.presented_ns;
                 }
                 if Instant::now() >= deadline {
                     return fail("main menu popup did not present");
@@ -1154,14 +1151,13 @@ impl Bench {
             .load_full()
             .as_deref()
             .map(|s| s.layout.workspace.layout.clone());
-        if let Some(layout) = layout {
-            if layout.active_panel(panel) != Some(panel) {
-                if let Some(group) = layout.panel_group(panel) {
-                    let _ = self
-                        .app()?
-                        .dispatch(UiAction::SelectPanelTab { group, panel });
-                }
-            }
+        if let Some(layout) = layout
+            && layout.active_panel(panel) != Some(panel)
+            && let Some(group) = layout.panel_group(panel)
+        {
+            let _ = self
+                .app()?
+                .dispatch(UiAction::SelectPanelTab { group, panel });
         }
         let deadline = Instant::now() + Duration::from_secs(15);
         let ready = loop {
@@ -1429,18 +1425,17 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
             if target_layers > 0
                 && !stress_layers_seeded
                 && !matches!(kind, "launch" | "open" | "close")
+                && let Some(app) = bench.app.as_ref()
             {
-                if let Some(app) = bench.app.as_ref() {
-                    let current = app.query_owner().map(|q| q.layer_labels.len()).unwrap_or(0);
-                    let to_add = target_layers.saturating_sub(current);
-                    for _ in 0..to_add {
-                        let _ = app.dispatch(UiAction::Invoke {
-                            command: CommandId::AddLayer,
-                        });
-                    }
-                    let _ = bench.settle("stress layers");
-                    stress_layers_seeded = true;
+                let current = app.query_owner().map(|q| q.layer_labels.len()).unwrap_or(0);
+                let to_add = target_layers.saturating_sub(current);
+                for _ in 0..to_add {
+                    let _ = app.dispatch(UiAction::Invoke {
+                        command: CommandId::AddLayer,
+                    });
                 }
+                let _ = bench.settle("stress layers");
+                stress_layers_seeded = true;
             }
             let is_ui_step = id.starts_with("ui.") || id == "layers.opacity";
             let stall_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1508,10 +1503,11 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
             } else {
                 None
             };
-            if is_ui_step && (stress.active_brush || stress.owner_stall_ms > 0) {
-                if let Some(app) = bench.app.as_ref() {
-                    app.clear_action_to_snapshot_ns();
-                }
+            if is_ui_step
+                && (stress.active_brush || stress.owner_stall_ms > 0)
+                && let Some(app) = bench.app.as_ref()
+            {
+                app.clear_action_to_snapshot_ns();
             }
             let res = catch_unwind(AssertUnwindSafe(|| {
                 if kind != "launch" {
@@ -1545,16 +1541,17 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
             if let Some(t) = brush_thread {
                 let _ = t.join();
             }
-            if is_ui_step && (stress.active_brush || stress.owner_stall_ms > 0) {
-                if let Some(app) = bench.app.as_ref() {
-                    let mut samples = app.action_to_snapshot_ns();
-                    samples.sort_unstable();
-                    if !samples.is_empty() {
-                        let p95 = samples[(samples.len() - 1) * 95 / 100] as f64 / 1_000_000.0;
-                        bench
-                            .extra()
-                            .insert("action_to_snapshot_p95_ms".into(), json!(p95));
-                    }
+            if is_ui_step
+                && (stress.active_brush || stress.owner_stall_ms > 0)
+                && let Some(app) = bench.app.as_ref()
+            {
+                let mut samples = app.action_to_snapshot_ns();
+                samples.sort_unstable();
+                if !samples.is_empty() {
+                    let p95 = samples[(samples.len() - 1) * 95 / 100] as f64 / 1_000_000.0;
+                    bench
+                        .extra()
+                        .insert("action_to_snapshot_p95_ms".into(), json!(p95));
                 }
             }
             res
@@ -2146,7 +2143,7 @@ pub fn run_native_l1b_widgets_motion(app_id: &str, launch_app: AppLauncher) {
     let span = if vertical {
         (slider[3] as f64 * 0.35).max(32.0)
     } else {
-        (slider[2] as f64 * 0.45).min(120.0).max(24.0)
+        (slider[2] as f64 * 0.45).clamp(24.0, 120.0)
     };
     let mut slider_events = Vec::new();
     for i in 0..=250 {
@@ -2173,13 +2170,13 @@ pub fn run_native_l1b_widgets_motion(app_id: &str, launch_app: AppLauncher) {
         },
     })
     .unwrap();
-    if let Some(snap) = app.shared.model.snapshot.load_full().as_ref() {
-        if let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes) {
-            let _ = app.dispatch(UiAction::SelectPanelTab {
-                group,
-                panel: layer_ui::Panel::Brushes,
-            });
-        }
+    if let Some(snap) = app.shared.model.snapshot.load_full().as_ref()
+        && let Some(group) = snap.layout.workspace.layout.panel_group(layer_ui::Panel::Brushes)
+    {
+        let _ = app.dispatch(UiAction::SelectPanelTab {
+            group,
+            panel: layer_ui::Panel::Brushes,
+        });
     }
     wait_quiet(&app);
     app.clear_window_frames();
@@ -2226,16 +2223,15 @@ pub fn run_native_l1e_gpu_inventory_and_captures(launch_app: AppLauncher) {
     let wait_quiet = |app: &GpuApp| {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if let Ok(q) = app.query_owner() {
-                if q.startup_complete
-                    && q.paint_ready
-                    && q.frames_idle
-                    && q.workspace_ready
-                    && !q.workspace_busy
-                    && !q.pending_document_edits
-                {
-                    break;
-                }
+            if let Ok(q) = app.query_owner()
+                && q.startup_complete
+                && q.paint_ready
+                && q.frames_idle
+                && q.workspace_ready
+                && !q.workspace_busy
+                && !q.pending_document_edits
+            {
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2318,16 +2314,15 @@ pub fn run_native_hdr_picker_intensity_shape_and_input(launch_app: AppLauncher) 
     let wait_quiet = |app: &GpuApp| {
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
-            if let Ok(q) = app.query_owner() {
-                if q.startup_complete
-                    && q.paint_ready
-                    && q.frames_idle
-                    && q.workspace_ready
-                    && !q.workspace_busy
-                    && !q.pending_document_edits
-                {
-                    break;
-                }
+            if let Ok(q) = app.query_owner()
+                && q.startup_complete
+                && q.paint_ready
+                && q.frames_idle
+                && q.workspace_ready
+                && !q.workspace_busy
+                && !q.pending_document_edits
+            {
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -2799,8 +2794,8 @@ fn run_genuine_ibus_cjk_composition() -> Result<(String, String), String> {
         let wait_deadline = Instant::now() + Duration::from_secs(4);
         use futures_lite::StreamExt;
         while (preedit.is_empty() || committed.is_empty()) && Instant::now() < wait_deadline {
-            if preedit.is_empty() {
-                if let Ok(Some(msg)) = futures_lite::future::or(
+            if preedit.is_empty()
+                && let Ok(Some(msg)) = futures_lite::future::or(
                     async { Ok::<_, ()>(preedit_stream.next().await) },
                     async {
                         async_io::Timer::after(Duration::from_millis(80)).await;
@@ -2808,14 +2803,12 @@ fn run_genuine_ibus_cjk_composition() -> Result<(String, String), String> {
                     },
                 )
                 .await
-                {
-                    if let Some(t) = extract_preedit_text(&msg) {
-                        preedit = t;
-                    }
-                }
+                && let Some(t) = extract_preedit_text(&msg)
+            {
+                preedit = t;
             }
-            if committed.is_empty() {
-                if let Ok(Some(msg)) = futures_lite::future::or(
+            if committed.is_empty()
+                && let Ok(Some(msg)) = futures_lite::future::or(
                     async { Ok::<_, ()>(commit_stream.next().await) },
                     async {
                         async_io::Timer::after(Duration::from_millis(80)).await;
@@ -2823,11 +2816,9 @@ fn run_genuine_ibus_cjk_composition() -> Result<(String, String), String> {
                     },
                 )
                 .await
-                {
-                    if let Some(t) = extract_commit_text(&msg) {
-                        committed = t;
-                    }
-                }
+                && let Some(t) = extract_commit_text(&msg)
+            {
+                committed = t;
             }
         }
         if preedit.is_empty() || committed.is_empty() {
@@ -2842,10 +2833,12 @@ fn run_genuine_ibus_cjk_composition() -> Result<(String, String), String> {
 fn wait_l1d_quiet(app: &GpuApp) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if let Ok(q) = app.query_owner() {
-            if q.startup_complete && q.frames_idle && !q.pending_document_edits {
-                return;
-            }
+        if let Ok(q) = app.query_owner()
+            && q.startup_complete
+            && q.frames_idle
+            && !q.pending_document_edits
+        {
+            return;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -2889,14 +2882,13 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
         let press_ns = trace.get(1).copied().unwrap_or(before_press_ns);
         let deadline = Instant::now() + Duration::from_secs(5);
         let presented_ns = loop {
-            if app.menu_popup_mapped() {
-                if let Some(frame) = app
+            if app.menu_popup_mapped()
+                && let Some(frame) = app
                     .popup_frames()
                     .into_iter()
                     .find(|f| f.is_menu && f.presented_ns >= press_ns)
-                {
-                    break frame.presented_ns;
-                }
+            {
+                break frame.presented_ns;
             }
             assert!(
                 Instant::now() < deadline,

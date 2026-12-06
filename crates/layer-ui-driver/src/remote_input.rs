@@ -76,6 +76,12 @@ impl RemoteInput {
     }
 }
 
+impl Default for RemoteInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InputDriver for RemoteInput {
     fn ready(&self) {
         RemoteInput::ready(self);

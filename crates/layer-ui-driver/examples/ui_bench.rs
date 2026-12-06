@@ -186,10 +186,8 @@ fn parse_args() -> Args {
             if let Ok(n) = v.parse() {
                 args.canvas_mp = n;
             }
-        } else if let Some(v) = arg.strip_prefix("--frames=") {
-            if let Ok(n) = v.parse() {
-                args.frames = n;
-            }
+        } else if let Some(v) = arg.strip_prefix("--frames=") && let Ok(n) = v.parse() {
+            args.frames = n;
         }
     }
     args
@@ -471,7 +469,7 @@ fn main() {
             Some(&warmup_scene),
         );
         warm_frames += 1;
-        if warm_frames % 8 == 0 {
+        if warm_frames.is_multiple_of(8) {
             let _ = device.poll(wgpu::PollType::Poll);
         }
     }

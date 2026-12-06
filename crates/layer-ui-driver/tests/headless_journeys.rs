@@ -192,7 +192,7 @@ fn launch_initial_scene_and_offscreen_pixel_readback() {
         .expect("main offscreen texture snapshot");
     assert_eq!(extent, [1200, 900]);
     assert_eq!(bgra.len(), (1200 * 900 * 4) as usize);
-    let opaque_pixels = bgra.chunks_exact(4).filter(|px| px[3] > 0).count();
+    let opaque_pixels = bgra.as_chunks::<4>().0.iter().filter(|px| px[3] > 0).count();
     assert!(
         opaque_pixels > 1000,
         "expected rendered offscreen chrome pixels, got {opaque_pixels}"
@@ -578,13 +578,13 @@ fn show_brushes_list(headless: &HeadlessApp) -> [f32; 4] {
             },
         })
         .expect("show Brushes panel");
-    if let Some(snap) = headless.app().shared.model.snapshot.load_full().as_ref() {
-        if let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes) {
-            let _ = headless.app().dispatch(UiAction::SelectPanelTab {
-                group,
-                panel: Panel::Brushes,
-            });
-        }
+    if let Some(snap) = headless.app().shared.model.snapshot.load_full().as_ref()
+        && let Some(group) = snap.layout.workspace.layout.panel_group(Panel::Brushes)
+    {
+        let _ = headless.app().dispatch(UiAction::SelectPanelTab {
+            group,
+            panel: Panel::Brushes,
+        });
     }
     assert!(
         wait_until(Duration::from_secs(10), || {

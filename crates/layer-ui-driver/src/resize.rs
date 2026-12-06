@@ -60,10 +60,13 @@ pub fn run_native_window_resize_presentations(launch_app: AppLauncher) {
     app.wait_configured(Duration::from_secs(30)).unwrap();
     let ready_deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < ready_deadline {
-        if let Ok(q) = app.query_owner() {
-            if q.startup_complete && q.frames_rendered > 0 && q.workspace_ready && !q.workspace_busy {
-                break;
-            }
+        if let Ok(q) = app.query_owner()
+            && q.startup_complete
+            && q.frames_rendered > 0
+            && q.workspace_ready
+            && !q.workspace_busy
+        {
+            break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
