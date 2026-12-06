@@ -550,10 +550,12 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
         headless.sync_shell();
         app.sync_ui();
     };
+    let parked = || app.shared.telemetry.ui_parked.load(std::sync::atomic::Ordering::Acquire);
     lifecycle(Lifecycle::Hidden);
+    assert!(wait_until(Duration::from_secs(10), parked), "the compositor never applied Hidden");
     let hidden = app.ui_presents();
-    headless.scroll(list, [0.0, 48.0]);
-    headless.resize([900, 640], 1.0, false);
+    headless.advance_ms(1);
+    let scroll_ns = headless.inject(HeadlessEvent::Scroll { position_logical: list, delta_logical: [0.0, 48.0] });
     headless.sync_shell();
     app.sync_ui();
     for _ in 0..8 {
@@ -562,8 +564,8 @@ fn hidden_window_presents_no_chrome_frames_until_it_returns() {
     assert!(!wait_until(Duration::from_millis(300), || app.ui_presents() > hidden), "a hidden window presented chrome");
 
     lifecycle(Lifecycle::Active);
-    headless.wait_ui_present(hidden, Duration::from_secs(10)).expect("returning presents the resize made while hidden");
-    assert_eq!(app.layout().logical_size(), [900, 640]);
+    assert!(wait_until(Duration::from_secs(10), || app.window_frames().iter().any(|frame| frame.newest_input_ns >= scroll_ns)),
+        "returning presents the scroll made while hidden");
     headless.close();
 }
 

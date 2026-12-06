@@ -964,6 +964,7 @@ fn run_compositor<App: CtkApp>(
     let mut texture_pools = TexturePoolManager::default();
     let mut last_submitted_present_ns = 0u64;
     let mut presents = shared.shell.lifecycle().presents();
+    shared.telemetry.ui_parked.store(!presents, Ordering::Release);
 
     loop {
         let mut shutdown = false;
@@ -1125,6 +1126,7 @@ fn run_compositor<App: CtkApp>(
                 Ok(CompMsg::Lifecycle(state)) => {
                     resumed |= state.presents() && !presents;
                     presents = state.presents();
+                    shared.telemetry.ui_parked.store(!presents, Ordering::Release);
                 }
                 Ok(msg) => process(msg),
                 Err(mpsc::TryRecvError::Empty) => break,

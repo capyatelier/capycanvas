@@ -496,6 +496,7 @@ pub struct SharedTelemetry {
     pub(crate) ui_presents: AtomicU64,
     pub menu_popup_mapped: AtomicBool,
     pub tooltip_popup_mapped: AtomicBool,
+    pub ui_parked: AtomicBool,
     pub closed: AtomicBool,
 }
 
@@ -515,6 +516,7 @@ impl Default for SharedTelemetry {
             ui_presents: AtomicU64::new(0),
             menu_popup_mapped: AtomicBool::new(false),
             tooltip_popup_mapped: AtomicBool::new(false),
+            ui_parked: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
     }
