@@ -69,6 +69,7 @@ try {
     if (document.querySelector('canvas.ctk-ui') && window.presents.get(document.querySelector('canvas.ctk-ui')) > 0) resolve();
     else if (performance.now() - start > 90000) reject(Error('the UI never presented')); else setTimeout(poll, 50); })(); })`);
   await sleep(3000);
+  assert.equal(await cdp.evaluate("document.getElementById('launch')"), null, 'the splash is gone once the app has started');
   const file = () => tap(73, 23);
   await step(file, true, 'press on File');
   await step(escape, false, 'Escape');

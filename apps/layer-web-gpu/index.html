@@ -5,16 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Capy Canvas</title>
 <link rel="manifest" href="manifest.webmanifest">
-<style>html, body { margin: 0; height: 100%; overflow: hidden; background: #1e1e1e; } #capy { width: 100vw; height: 100dvh; }</style>
+<style>
+:root { color-scheme: dark light; --launch-background: #333333; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-mark-size: min(252px, calc(0.4 * min(100vw, 100dvh))); }
+@media (prefers-color-scheme: light) { :root { --launch-background: #b8b8b8; --launch-mark: #2e2e32; --launch-notice: #666666; } }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); }
+#capy { width: 100vw; height: 100dvh; }
+#launch { position: fixed; inset: 0; z-index: 1; display: grid; place-content: center; background: var(--launch-background); }
+#launch-mark { width: var(--launch-mark-size); height: var(--launch-mark-size); color: var(--launch-mark); }
+#launch-notice { position: absolute; left: 0; right: 0; top: calc(50% + var(--launch-mark-size) * 0.4232 + 18px); margin: 0; padding: 0 20px; color: var(--launch-notice); font: 14.67px/1.4 "Adwaita Sans", system-ui, sans-serif; text-align: center; }
+</style>
 </head>
 <body>
 <div id="capy"></div>
+<main id="launch">
+<svg id="launch-mark" viewBox="-50 4.84 428 428" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M36 379C18 372 5 339 4 311C1 269 17 239 47 215L93 187C104 180 110 163 117 150L130 134C112 128 111 111 122 104C132 99 141 104 147 109L151 107C139 100 143 89 151 88C158 87 163 93 166 97C189 80 231 66 264 66C276 63 288 81 295 100C303 121 298 135 284 148L257 174C244 188 245 209 247 231C252 266 246 292 234 315C230 327 227 350 226 367C226 376 230 377 239 381C246 384 248 393 242 395H239C239 390 237 387 233 386C235 390 236 394 231 395H210C200 395 199 392 196 383C191 362 188 343 189 321C184 326 179 331 172 333L166 375C164 382 176 384 178 394C179 398 176 400 173 400H171C171 396 169 391 165 391L166 396C167 400 164 400 159 400H141C133 400 131 398 131 390C130 367 126 339 122 318C121 312 117 314 118 320L123 372C124 378 116 379 107 381C97 382 87 382 78 382C78 390 80 396 69 396H40C29 396 31 386 36 379Z M186 122C188 112 195 108 203 108C209 108 210 114 204 114C198 114 194 117 192 124C191 129 185 128 186 122Z M267 78C279 73 289 94 292 108C294 115 290 115 289 109C285 95 279 83 271 84C264 85 262 80 267 78Z M279 37L287 17C290 10 299 12 296 20L288 39C286 45 277 44 279 37Z M302 48L320 35C327 31 331 38 324 43L307 56C301 61 296 53 302 48Z"/></svg>
+<p id="launch-notice" role="status"></p>
+</main>
 <script type="module">
 import init, {start} from "./pkg/layer_web_gpu.js";
 import {createWorkspaceClient} from "./workspace-store.js";
+import {gpuEnvironment} from "./gpu.js";
+
+function unsupportedNotice() {
+  const {system, browser} = gpuEnvironment(navigator);
+  if (!isSecureContext) return "Open Capy Canvas from a secure https:// link.";
+  if (system === "ios") return "Update iOS or iPadOS to 26 or later, then reopen this page in Safari.";
+  if (system === "android") return "Update Chrome and Android, then reopen this page in Chrome.";
+  if (system === "linux" && browser === "chromium") return "Google Chrome on Linux doesn’t support WebGPU with Vulkan on your graphics card yet.";
+  return "This browser doesn’t support WebGPU yet.";
+}
+
 const workspaces = createWorkspaceClient(new URL("./workspace-worker.js", import.meta.url), {preload: true});
 await init();
-await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
+try {
+  await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
+  document.getElementById("launch").remove();
+} catch (error) {
+  console.warn(error);
+  document.getElementById("launch-notice").textContent = unsupportedNotice();
+}
 </script>
 </body>
 </html>
