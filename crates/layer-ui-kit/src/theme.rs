@@ -425,6 +425,7 @@ pub struct CapyMetrics {
     pub brush_thumb_radius: f32,
     pub menu_radio_ring: f32,
     pub menu_radio_dot: f32,
+    pub window_control_disc_padding: f32,
 }
 
 impl CapyMetrics {
@@ -527,6 +528,7 @@ impl CapyMetrics {
             brush_thumb_radius: TOOLBAR_SLIDER_PAINT.radius / crate::metrics::CORNER_FIT,
             menu_radio_ring: 18.0,
             menu_radio_dot: 8.0,
+            window_control_disc_padding: 4.0,
         }
     };
 
@@ -1384,6 +1386,7 @@ impl WindowControlsCatalog for CapyTheme {
             focus_ring: self.focus_ring(state),
             icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
             icon_size: m.icon.md,
+            disc_padding: m.window_control_disc_padding,
             minimize_icon: m.icons.name(IconRole::WindowMinimize),
             maximize_icon: m.icons.name(IconRole::WindowMaximize),
             restore_icon: m.icons.name(IconRole::WindowRestore),

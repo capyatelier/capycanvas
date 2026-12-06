@@ -1493,6 +1493,30 @@ mod tests {
     }
 
     #[test]
+    fn window_control_discs_keep_the_gtk_icon_padding_at_every_bar_size() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for size in HeaderSize::ALL {
+                let metrics = window_control_metrics(size);
+                let cmds = capture_cmds([1200., 800.], |ctx| {
+                    ctk::WindowControls { class_standard: crate::theme::CapyWindowControl::Standard,
+                        class_close: crate::theme::CapyWindowControl::Close, metrics, viewport_width: 1200., chrome: Default::default() }
+                        .paint_ordered(ctx, &theme, WindowControlOrder::RIGHT, |_, _, _| Interaction::NONE);
+                });
+                let buttons = metrics.buttons(1200., Default::default());
+                let discs: Vec<_> = cmds.iter().filter_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } => Some(*rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(discs.len(), buttons.len(), "{size:?}");
+                for (disc, (_, button)) in discs.iter().zip(&buttons) {
+                    assert_eq!([disc.width, disc.height], [24., 24.], "{size:?}");
+                    assert_eq!([disc.x + 12., disc.y + 12.], [button.x + button.width * 0.5, button.y + button.height * 0.5], "{size:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn workspace_switcher_nat_width_includes_options_and_scroller_cap_once() {
         let m = &CAPY_METRICS;
         let pad = m.spacing.pad_compact * 2.0;

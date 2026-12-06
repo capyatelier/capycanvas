@@ -412,7 +412,7 @@ pub trait ToastCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowControlsStyle {
     pub disc_fill: Color, pub disc_border: Border, pub focus_ring: Option<FocusRing>,
-    pub icon_color: Color, pub icon_size: f32,
+    pub icon_color: Color, pub icon_size: f32, pub disc_padding: f32,
     pub minimize_icon: &'static str, pub maximize_icon: &'static str,
     pub restore_icon: &'static str, pub close_icon: &'static str, pub transition: Option<Transition>,
 }

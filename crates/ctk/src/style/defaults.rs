@@ -480,7 +480,7 @@ impl WindowControlsCatalog for DefaultTheme {
             else { c.surface_subtle };
         WindowControlsStyle {
             disc_fill, disc_border: Border::NONE, focus_ring: self.focus_ring(state),
-            icon_color: self.fg(state.is_disabled()), icon_size: t.icon.md,
+            icon_color: self.fg(state.is_disabled()), icon_size: t.icon.md, disc_padding: t.spacing.sm,
             minimize_icon: t.icons.name(IconRole::WindowMinimize),
             maximize_icon: t.icons.name(IconRole::WindowMaximize),
             restore_icon: t.icons.name(IconRole::WindowRestore),
