@@ -1,0 +1,234 @@
+use crate::{
+    CommandId, CommandState, MessageId, SelectionTool, ToolActionGroup, ToolActionRow, ToolOption, ToolSetItem,
+    ToolSetting, ToolSettingAction, ToolbarContext, UiAction, UiState,
+};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPanelView {
+    pub context: ToolbarContext,
+    pub rows: Vec<ToolPanelRow>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolPanelEntry { Slider, Inline, Spin }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPanelNumber {
+    pub setting: ToolSetting,
+    pub entry: ToolPanelEntry,
+    pub reset: UiAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPanelCommand {
+    pub command: CommandId,
+    pub label: Arc<str>,
+    pub name: Arc<str>,
+    pub tooltip: Arc<str>,
+    pub icon: Option<&'static str>,
+    pub enabled: bool,
+    pub visible: bool,
+    pub selected: bool,
+    pub changed: bool,
+    pub action: UiAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPanelChoice {
+    pub id: &'static str,
+    pub label: Arc<str>,
+    pub items: Vec<ToolSetItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolPanelRow {
+    Modes { label: Arc<str>, items: Vec<ToolPanelCommand> },
+    SelectMenu { label: Arc<str> },
+    Sampler { source: Option<ToolPanelChoice>, size: ToolPanelChoice },
+    Option(ToolOption),
+    Heading { id: &'static str, text: Arc<str> },
+    Number(ToolPanelNumber),
+    Range { id: &'static str, label: Arc<str>, bounds: [ToolPanelNumber; 2] },
+    Grid { choice: ToolOption, numbers: Vec<ToolPanelNumber> },
+    Dropdown { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand> },
+    Check(ToolPanelCommand),
+    Button(ToolPanelCommand),
+    Buttons { row: ToolActionRow, items: Vec<ToolPanelCommand> },
+}
+
+impl ToolPanelView {
+    pub fn edit(&self, action: UiAction) -> UiAction {
+        UiAction::ToolbarEdit { context: self.context, action: Box::new(action) }
+    }
+
+    pub fn same_schema(&self, other: &Self) -> bool {
+        self.context == other.context && self.rows.len() == other.rows.len()
+            && self.rows.iter().zip(&other.rows).all(|(a, b)| a.same_schema(b))
+    }
+
+    pub fn numbers(&self) -> impl Iterator<Item = &ToolPanelNumber> {
+        self.rows.iter().flat_map(|row| match row {
+            ToolPanelRow::Number(number) => std::slice::from_ref(number),
+            ToolPanelRow::Range { bounds, .. } => bounds.as_slice(),
+            ToolPanelRow::Grid { numbers, .. } => numbers.as_slice(),
+            _ => &[],
+        })
+    }
+}
+
+impl ToolPanelNumber {
+    fn same_schema(&self, other: &Self) -> bool {
+        let (a, b) = (&self.setting, &other.setting);
+        a.id == b.id && a.group_id == b.group_id && self.entry == other.entry
+            && a.details.dynamics.is_empty() == b.details.dynamics.is_empty()
+            && if self.entry == ToolPanelEntry::Inline { a.numeric == b.numeric } else { a.numeric.kind == b.numeric.kind }
+    }
+}
+
+fn same_commands(a: &[ToolPanelCommand], b: &[ToolPanelCommand]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.command == b.command)
+}
+
+impl ToolPanelRow {
+    pub fn same_schema(&self, other: &Self) -> bool {
+        use ToolPanelRow as R;
+        match (self, other) {
+            (R::Modes { items: a, .. }, R::Modes { items: b, .. }) => same_commands(a, b),
+            (R::SelectMenu { .. }, R::SelectMenu { .. }) => true,
+            (R::Sampler { source: a, size: x }, R::Sampler { source: b, size: y }) =>
+                a.as_ref().map(|c| c.items.len()) == b.as_ref().map(|c| c.items.len()) && x.items.len() == y.items.len(),
+            (R::Option(a), R::Option(b)) => a.same_schema(b),
+            (R::Heading { id: a, .. }, R::Heading { id: b, .. }) => a == b,
+            (R::Number(a), R::Number(b)) => a.same_schema(b),
+            (R::Range { id: a, bounds: x, .. }, R::Range { id: b, bounds: y, .. }) =>
+                a == b && x.iter().zip(y).all(|(x, y)| x.same_schema(y) && x.setting.numeric == y.setting.numeric),
+            (R::Grid { choice: a, numbers: x }, R::Grid { choice: b, numbers: y }) =>
+                a.same_schema(b) && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.same_schema(y)),
+            (R::Dropdown { id: a, items: x, .. }, R::Dropdown { id: b, items: y, .. }) => a == b && same_commands(x, y),
+            (R::Check(a), R::Check(b)) | (R::Button(a), R::Button(b)) => a.command == b.command,
+            (R::Buttons { row: a, items: x }, R::Buttons { row: b, items: y }) => a == b && same_commands(x, y),
+            _ => false,
+        }
+    }
+}
+
+impl UiState {
+    pub fn tool_settings_panel(&self) -> ToolPanelView {
+        let context = self.toolbar_context();
+        let edit = |action: UiAction| UiAction::ToolbarEdit { context, action: Box::new(action) };
+        let items = |items: Vec<ToolSetItem>| items.into_iter().map(|mut item| { item.action = edit(item.action); item }).collect::<Vec<_>>();
+        let option = |option: &ToolOption| {
+            let mut option = option.clone();
+            if let ToolOption::Choice { items: list, .. } | ToolOption::Checklist { items: list, .. } = &mut option {
+                *list = items(std::mem::take(list));
+            }
+            ToolPanelRow::Option(option)
+        };
+        let l = &self.localization;
+        if self.layer_tools.tool.picks_color() {
+            let mut choices: Vec<_> = self.color_picker.panel_choices(l)
+                .map(|(id, label, list)| ToolPanelChoice { id, label, items: items(list) }).collect();
+            let size = choices.pop();
+            return ToolPanelView { context, rows: size.into_iter().map(|size| ToolPanelRow::Sampler { source: choices.pop(), size }).collect() };
+        }
+        let find = |id: CommandId| self.commands.iter().find(|c| c.id == id);
+        let caption = |c: &CommandState| self.canvas_bar.as_ref().into_iter().flat_map(|bar| &bar.completion)
+            .find_map(|item| match &item.option { ToolOption::Action { state, .. } if state.id == c.id => Some(item.label.clone()), _ => None })
+            .unwrap_or_else(|| crate::tool_action_label(c, l));
+        let command = |a: &ToolSettingAction, c: &CommandState, label: Arc<str>| ToolPanelCommand {
+            command: c.id, label, name: c.label.clone(), tooltip: c.tooltip.as_str().into(), icon: c.icon,
+            enabled: c.enabled, selected: c.selected,
+            visible: c.enabled || !a.row().is_some_and(ToolActionRow::hides_disabled),
+            changed: c.id == CommandId::EditBrush && self.brush_changed,
+            action: edit(UiAction::Invoke { command: c.id }),
+        };
+        let compact = self.layer_tools.tool.selection_tool() == Some(SelectionTool::Tonal);
+        let mut rows = Vec::new();
+        if let Some(group) = self.tool_actions.iter().find_map(|a| a.group().filter(|g| g.segmented())) {
+            let items = self.tool_actions.iter().filter(|a| a.group().is_some_and(ToolActionGroup::segmented))
+                .filter_map(|a| find(a.command).map(|c| command(a, c, caption(c)))).collect();
+            rows.push(ToolPanelRow::Modes { label: group.localized_label(l), items });
+            if !compact && self.layer_tools.tool.selection_tool().is_some() {
+                rows.push(ToolPanelRow::SelectMenu { label: l.text(MessageId::MENU_SELECT) });
+            }
+        }
+        rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none()).map(option));
+        let number = |setting: &ToolSetting, entry| ToolPanelNumber {
+            setting: setting.clone(), entry, reset: edit(UiAction::ResetToolSetting { id: setting.id.into() }),
+        };
+        let controls: Vec<_> = self.tool_panel_settings().collect();
+        let mut group = "";
+        let mut grid = None;
+        for control in &controls {
+            if compact && control.id == "tonal_upper" { continue; }
+            if compact && control.id == "tonal_lower" && let Some(upper) = controls.iter().find(|f| f.id == "tonal_upper") {
+                rows.push(ToolPanelRow::Range {
+                    id: "tonal", label: l.text(MessageId::TOOLBAR_RANGE_IN_STOPS_RELATIVE_TO_REFERENCE_WHITE_0),
+                    bounds: [number(control, ToolPanelEntry::Inline), number(upper, ToolPanelEntry::Inline)],
+                });
+                continue;
+            }
+            if group.is_empty() || group != control.group_id {
+                group = control.group_id;
+                grid = None;
+                let opening = |own: bool| self.tool_extra.iter().filter(move |o| matches!(o,
+                    ToolOption::Choice { before: Some(id), heading, .. } if *id == control.id && heading.is_some() == own));
+                for choice in opening(true) {
+                    if let ToolOption::Choice { id, heading: Some(text), .. } = choice { rows.push(ToolPanelRow::Heading { id, text: text.clone() }); }
+                    rows.push(option(choice));
+                }
+                let beside = self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == control.id));
+                if !group.is_empty() {
+                    let text = match beside { Some(ToolOption::Choice { label, .. }) => label.clone(), _ => control.group.clone() };
+                    rows.push(ToolPanelRow::Heading { id: control.id, text });
+                }
+                rows.extend(opening(false).map(option));
+                match beside.map(option) {
+                    Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. })) => {
+                        rows.push(ToolPanelRow::Grid { choice, numbers: Vec::new() });
+                        grid = Some(rows.len() - 1);
+                    }
+                    other => rows.extend(other),
+                }
+            }
+            match grid.and_then(|index| rows.get_mut(index)) {
+                Some(ToolPanelRow::Grid { numbers, .. }) => numbers.push(number(control, ToolPanelEntry::Spin)),
+                _ => rows.push(ToolPanelRow::Number(number(control, if compact { ToolPanelEntry::Inline } else { ToolPanelEntry::Slider }))),
+            }
+        }
+        let mut dropdowns = Vec::new();
+        let mut open_row = None;
+        for action in &self.tool_actions {
+            let Some(state) = find(action.command) else { continue };
+            if let Some(group) = action.group() {
+                if group.segmented() { continue; }
+                if action.checkable {
+                    open_row = None;
+                    if !dropdowns.contains(&group) {
+                        dropdowns.push(group);
+                        let items = self.tool_actions.iter().filter(|a| a.checkable && a.group() == Some(group))
+                            .filter_map(|a| find(a.command).map(|c| command(a, c, c.label.clone()))).collect();
+                        rows.push(ToolPanelRow::Dropdown { id: group.id(), label: group.localized_label(l), items });
+                    }
+                    continue;
+                }
+            }
+            let item = command(action, state, caption(state));
+            match (action.row(), open_row) {
+                (Some(row), Some((open, index))) if row == open => {
+                    if let Some(ToolPanelRow::Buttons { items, .. }) = rows.get_mut(index) { items.push(item); }
+                }
+                (Some(row), _) => {
+                    rows.push(ToolPanelRow::Buttons { row, items: vec![item] });
+                    open_row = Some((row, rows.len() - 1));
+                }
+                (None, _) => {
+                    open_row = None;
+                    rows.push(if action.checkable { ToolPanelRow::Check(item) } else { ToolPanelRow::Button(item) });
+                }
+            }
+        }
+        ToolPanelView { context, rows }
+    }
+}

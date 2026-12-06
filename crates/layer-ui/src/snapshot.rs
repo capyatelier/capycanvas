@@ -163,6 +163,7 @@ pub struct UiSnapshot {
     pub brush: Arc<BrushSnapshot>,
     pub document: Arc<DocumentSnapshot>,
     pub commands: Arc<[CommandState]>,
+    pub tool_panel: Arc<crate::ToolPanelView>,
     pub settings: Arc<SettingsSnapshot>,
     pub camera: Arc<Camera>,
     pub host: Arc<HostSnapshot>,
@@ -417,6 +418,7 @@ impl UiSnapshot {
                 fill_gesture: state.fill_gesture.clone(),
             }),
             commands: Arc::from(state.commands.clone()),
+            tool_panel: Arc::new(state.tool_settings_panel()),
             settings: Arc::new(SettingsSnapshot {
                 settings: state.settings.clone(),
                 theme: state.theme,
@@ -588,6 +590,9 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.commands)
             },
+            tool_panel: (brush_dirty || doc_dirty || settings_dirty || has(regions::COMMANDS))
+                .then(|| state.tool_settings_panel()).filter(|next| *next != *self.tool_panel)
+                .map_or_else(|| Arc::clone(&self.tool_panel), Arc::new),
             settings: if settings_dirty {
                 Arc::new(SettingsSnapshot {
                     settings: state.settings.clone(),
@@ -1261,6 +1266,23 @@ mod tests {
             total_us < 2000.0,
             "1000-layer SetLayerOpacity + publish_delta took {total_us:.1} us (>= 2000 us budget)"
         );
+    }
+
+    #[test]
+    fn publishing_an_unchanged_state_keeps_the_tool_panel_view() {
+        let mut session = UiSession::blank_localized(Recorder::default(), [1600, 1000], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let initial = UiSnapshot::from_state(session.state(), UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() }, 0);
+        assert_eq!(*initial.tool_panel, session.state().tool_settings_panel());
+        assert_eq!(session.state().tool_settings_panel(), session.state().tool_settings_panel());
+        let revision = session.state().revision;
+        let all = initial.publish_session(&mut session, UiChange { revision, regions: regions::ALL, ..Default::default() }, 1);
+        assert!(Arc::ptr_eq(&initial.tool_panel, &all.tool_panel), "an unchanged declaration keeps its Arc");
+        let quiet = all.publish_session(&mut session, UiChange { revision, regions: 0, ..Default::default() }, 2);
+        assert!(Arc::ptr_eq(&all.tool_panel, &quiet.tool_panel));
+        let change = session.dispatch(crate::UiAction::SetToolSetting { id: "size".into(), value: 40. }).unwrap();
+        let edited = quiet.publish_session(&mut session, change, 3);
+        assert!(!Arc::ptr_eq(&quiet.tool_panel, &edited.tool_panel));
+        assert_eq!(*edited.tool_panel, session.state().tool_settings_panel());
     }
 
     #[test]

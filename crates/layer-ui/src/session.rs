@@ -8410,6 +8410,7 @@ mod tests {
     include!("clipboard_tests.rs");
     include!("blend_menu_tests.rs");
     include!("clone_source_tests.rs");
+    include!("tool_panel_tests.rs");
     include!("color_mixing_tests.rs");
     include!("smoothing_tests.rs");
     include!("brush_settings_tests.rs");

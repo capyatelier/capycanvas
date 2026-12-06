@@ -120,6 +120,8 @@ pub use brush_settings::{
 pub use layer_core::BrushTipOrder;
 mod toolbar_components;
 pub use toolbar_components::*;
+mod tool_panel;
+pub use tool_panel::*;
 mod toolbar_transport;
 pub use toolbar_transport::*;
 mod toolbar_preview;
