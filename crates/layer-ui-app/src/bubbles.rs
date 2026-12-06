@@ -58,8 +58,8 @@ impl BubbleBinding for AppIntent {
     fn tap(id: u32, position: [f32; 2]) -> Self {
         Self::from(UiAction::Bubble { action: BubbleAction::Tap { id, position } })
     }
-    fn drag(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Self {
-        Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Bubble { id }, phase, position, viewport } })
+    fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Self {
+        Self::from(UiAction::Bubble { action: BubbleAction::Drag { grab, phase, position, viewport } })
     }
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self {
         Self::from(UiAction::Bubble { action: part.action(id, phase, local) })
@@ -678,7 +678,7 @@ mod tests {
     fn face_press_ends_at_drag_slop_without_losing_drag() {
         use super::*;
         use accesskit::NodeId;
-        use ctk::{DEFAULT_DRAG_SLOP, Interaction};
+        use ctk::{Interaction, PULL_OUT_THRESHOLD};
         let mut session = make_session();
         let id = spawn_bubble(&mut session, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } }, [500., 360.]);
         let snapshot = snap(&mut session, None, 1);
@@ -695,7 +695,7 @@ mod tests {
         let visual = |interaction: &BubbleInteraction| interaction.visual_state(id, &snapshot.bubble_placements, ids, |_, _| Interaction::HOVER);
         assert_eq!(visual(&interaction).face, Interaction::PRESSED);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 0, false);
-        let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + DEFAULT_DRAG_SLOP + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
+        let moved = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Move, [100. + PULL_OUT_THRESHOLD + 1., 100.], [240., 240.], 1), input(None), bubbles, || 1, &mut effect);
         assert_eq!(moved.ops.len(), 2);
         assert!(visual(&interaction).lifted && effect == BubbleFeedback::Grabbing);
         assert_eq!(visual(&interaction).face, Interaction::NONE);
@@ -703,7 +703,7 @@ mod tests {
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
         assert!(visual(&interaction).lift_scale < layer_ui::BUBBLE_LIFTED_SCALE);
-        let release_pos = [100. + DEFAULT_DRAG_SLOP + 11., 100.];
+        let release_pos = [100. + PULL_OUT_THRESHOLD + 11., 100.];
         let up = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
             input(None), bubbles, || 8, &mut effect);
         assert!(up.consumed && up.ops.len() == 1);
@@ -1069,6 +1069,184 @@ mod tests {
         let view = &after.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
         assert!(view.diameter > size + 10., "pinching enlarges the ring ({size} -> {})", view.diameter);
         assert!(after.bubble_placements.iter().find(|b| b.id == id).unwrap().center[0] > c[0] + 15., "two fingers move the ring");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Device { Mouse, Touch, Pen }
+    #[derive(Clone, Copy, Debug)]
+    enum Gesture { Tap, Hold, Nudge, Drag, DragOut, EdgeOut, Secondary, Pinch }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome { Taps, Picks, Moves, LiftsByRim, Resizes, Menu, Nothing, Other }
+    type Spot = fn([f32; 2], f32) -> [f32; 2];
+    type Row = (Device, Gesture, Spot, Outcome);
+    const VIEW: [f32; 2] = [1600., 1000.];
+    const FACE: Spot = |c, _| c;
+
+    fn perform(snapshot: &Arc<UiSnapshot>, id: u32, (device, gesture): (Device, Gesture), at: [f32; 2], diameter: f32) -> (Vec<UiAction>, bool) {
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snapshot.clone(), 0);
+        let _ = host.build_scene(VIEW, 1., Some(true), 0);
+        let send = |host: &mut WorkspaceHost, finger: u64, phase: ContactPhase, p: [f32; 2], now: u64| -> Vec<UiAction> {
+            match device {
+                Device::Mouse => host.pointer_event(phase, PointerButton::Primary, p, VIEW, now),
+                Device::Touch => host.touch_event(finger, phase, p, VIEW, now),
+                Device::Pen => host.pen_event_with_tool(0, phase, p, VIEW, now),
+            }.into_ui_actions().collect()
+        };
+        let mut now = 1_000_000_000;
+        let mut actions = Vec::new();
+        let path: Vec<[f32; 2]> = match gesture {
+            Gesture::Nudge => vec![at, [at[0] + 3., at[1] + 2.], [at[0] + 6., at[1] + 3.]],
+            Gesture::Drag => (0..=6).map(|i| [at[0] + i as f32 * 8., at[1] + i as f32 * 4.]).collect(),
+            Gesture::DragOut => (0..=12).map(|i| [at[0] - diameter * 1.3 * i as f32 / 12., at[1]]).collect(),
+            Gesture::EdgeOut => (0..=12).map(|i| [at[0] + (VIEW[0] - 1. - at[0]) * i as f32 / 12., at[1]]).collect(),
+            _ => vec![at],
+        };
+        match gesture {
+            Gesture::Secondary => actions.extend(host.secondary_click(at, now).into_ui_actions()),
+            Gesture::Hold => {
+                actions.extend(send(&mut host, 1, ContactPhase::Down, at, now));
+                let due = host.next_timer_ns().expect("a resting contact arms the hold");
+                actions.extend(host.tick_timers(due).into_ui_actions());
+                let open = bubble_menu_open(&host, id);
+                actions.extend(send(&mut host, 1, ContactPhase::Up, at, due + 1_000_000));
+                return (actions, open);
+            }
+            Gesture::Pinch => {
+                let fingers = [(1, -24.), (2, 24.)];
+                let spread = |x: f32, step: f32| [at[0] + x * (1. + step * 0.12) + step * 6., at[1]];
+                for (finger, x) in fingers { now += 10_000_000; actions.extend(send(&mut host, finger, ContactPhase::Down, spread(x, 0.), now)); }
+                for step in 1..=6 {
+                    for (finger, x) in fingers { now += 8_000_000; actions.extend(send(&mut host, finger, ContactPhase::Move, spread(x, step as f32), now)); }
+                }
+                for (finger, x) in fingers { now += 8_000_000; actions.extend(send(&mut host, finger, ContactPhase::Up, spread(x, 6.), now)); }
+            }
+            _ => {
+                actions.extend(send(&mut host, 1, ContactPhase::Down, path[0], now));
+                for p in &path[1..] { now += 8_000_000; actions.extend(send(&mut host, 1, ContactPhase::Move, *p, now)); }
+                actions.extend(send(&mut host, 1, ContactPhase::Up, path[path.len() - 1], now + 8_000_000));
+            }
+        }
+        (actions, bubble_menu_open(&host, id))
+    }
+
+    fn outcome(actions: &[UiAction], menu: bool, id: u32) -> Outcome {
+        let phases = |want: BubbleGrab| actions.iter().filter_map(|a| match a {
+            UiAction::Bubble { action: BubbleAction::Drag { grab, phase, .. } } if *grab == want => Some(*phase),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let ended = |p: &[ContactPhase]| p.first() == Some(&ContactPhase::Down) && p.last() == Some(&ContactPhase::Up);
+        let wheel: Vec<_> = actions.iter().filter_map(|a| match a {
+            UiAction::Bubble { action: BubbleAction::Wheel { id: w, phase, .. } } if *w == id => Some(*phase), _ => None,
+        }).collect();
+        let tap = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Tap { id: t, .. } } if *t == id));
+        let resize = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { id: r, .. } } if *r == id));
+        let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
+        let still = moved.is_empty() && rim.is_empty();
+        let picked = wheel.first() == Some(&ContactPhase::Down);
+        if menu && still && !tap && wheel.is_empty() { return Outcome::Menu; }
+        if ended(&rim) && moved.is_empty() && picked && !wheel.iter().any(|p| matches!(p, ContactPhase::Up | ContactPhase::Cancel)) {
+            return Outcome::LiftsByRim;
+        }
+        if ended(&moved) && rim.is_empty() && !tap && wheel.is_empty() { return if resize { Outcome::Resizes } else { Outcome::Moves }; }
+        if tap && still && wheel.is_empty() { return Outcome::Taps; }
+        if picked && wheel.last() == Some(&ContactPhase::Up) && still { return Outcome::Picks; }
+        if !actions.iter().any(|a| matches!(a, UiAction::Bubble { .. })) { return Outcome::Nothing; }
+        Outcome::Other
+    }
+
+    fn check_rows(grab: impl FnOnce(&mut UiSession<StubRenderer>) -> BubbleGrab, kind: layer_ui::BubbleKind, rows: &[Row]) {
+        let mut session = make_session();
+        let grab = grab(&mut session);
+        let id = spawn_bubble(&mut session, grab, [720., 450.]);
+        let snapshot = snap(&mut session, None, 1);
+        let view = &snapshot.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
+        assert_eq!(view.kind, kind);
+        let center = snapshot.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
+        let failures: Vec<_> = rows.iter().filter_map(|&(device, gesture, spot, expected)| {
+            let (actions, menu) = perform(&snapshot, id, (device, gesture), spot(center, view.diameter), view.diameter);
+            let got = outcome(&actions, menu, id);
+            (got != expected).then(|| format!("{device:?} {gesture:?}: GTK {expected:?}, ctk {got:?} {actions:?}"))
+        }).collect();
+        assert!(failures.is_empty(), "{kind:?} bubble rows differ from GTK:\n{}", failures.join("\n"));
+    }
+
+    fn face_rows(spot: Spot, tap: Outcome) -> Vec<Row> {
+        use {Device::*, Gesture::*};
+        let mut rows = vec![(Mouse, Secondary, spot, Outcome::Menu), (Touch, Pinch, spot, Outcome::Moves)];
+        for device in [Mouse, Touch, Pen] {
+            rows.extend([(device, Tap, spot, tap), (device, Nudge, spot, tap), (device, Drag, spot, Outcome::Moves), (device, EdgeOut, spot, Outcome::Moves)]);
+            if device != Mouse { rows.push((device, Hold, spot, Outcome::Menu)); }
+        }
+        rows
+    }
+
+    fn control_grab(control: ToolbarControl) -> impl FnOnce(&mut UiSession<StubRenderer>) -> BubbleGrab {
+        move |session| {
+            let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+            session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+            let _ = session.finish_workspace_startup();
+            let layout = &session.state().workspace.layout;
+            layout.panels.iter().find_map(|cfg| {
+                let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+                tiles.iter().find(|t| t.control == control).map(|t| BubbleGrab::Tile { panel: cfg.id, tile: t.id })
+            }).or_else(|| layout.header.entries().find_map(|e| match e.item {
+                layer_ui::HeaderItem::Tool { control: c } if c == control => Some(BubbleGrab::Header { id: e.id }),
+                _ => None,
+            })).unwrap_or_else(|| panic!("{control:?} is on a Painter toolbar or the title bar"))
+        }
+    }
+
+    #[test]
+    fn brush_bubble_gestures_match_gtk() {
+        let grab = |_: &mut UiSession<StubRenderer>| BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
+        check_rows(grab, layer_ui::BubbleKind::Brush, &face_rows(FACE, Outcome::Taps));
+    }
+
+    #[test]
+    fn medium_bubble_gestures_match_gtk() {
+        let grab = |_: &mut UiSession<StubRenderer>| BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Pastel } };
+        check_rows(grab, layer_ui::BubbleKind::Medium, &face_rows(FACE, Outcome::Taps));
+    }
+
+    #[test]
+    fn dial_bubble_gestures_match_gtk() {
+        let control = ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush };
+        check_rows(control_grab(control), layer_ui::BubbleKind::Dial, &face_rows(FACE, Outcome::Taps));
+    }
+
+    #[test]
+    fn controls_bubble_gestures_match_gtk() {
+        check_rows(control_grab(ToolbarControl::ColorPicker), layer_ui::BubbleKind::Controls, &face_rows(FACE, Outcome::Taps));
+    }
+
+    #[test]
+    fn history_bubble_gestures_match_gtk() {
+        let undo: Spot = |c, _| [c[0] - layer_ui::HISTORY_BUBBLE[0] * 0.25, c[1]];
+        let mut rows = face_rows(undo, Outcome::Taps);
+        rows.retain(|row| !matches!(row.1, Gesture::Pinch));
+        let grab = |session: &mut UiSession<StubRenderer>| {
+            let grab = control_grab(ToolbarControl::Command { command: layer_ui::CommandId::Undo })(session);
+            session.dispatch(UiAction::Layer { action: layer_ui::LayerAction::New { group: false, clipped: false } }).unwrap();
+            grab
+        };
+        check_rows(grab, layer_ui::BubbleKind::History, &rows);
+    }
+
+    #[test]
+    fn color_bubble_gestures_match_gtk() {
+        use {Device::*, Gesture::*};
+        let wheel: Spot = |c, _| [c[0] + 8., c[1] - 6.];
+        let plate: Spot = |c, d| [c[0] - d * 0.5 + 3., c[1]];
+        let mut rows = vec![(Mouse, Secondary, wheel, Outcome::Menu), (Touch, Pinch, wheel, Outcome::Resizes)];
+        for device in [Mouse, Touch, Pen] {
+            rows.extend([
+                (device, Tap, wheel, Outcome::Picks), (device, Nudge, wheel, Outcome::Picks), (device, Drag, wheel, Outcome::Picks),
+                (device, DragOut, wheel, Outcome::LiftsByRim), (device, Drag, plate, Outcome::Moves),
+            ]);
+            if device != Mouse { rows.push((device, Hold, wheel, Outcome::Menu)); }
+        }
+        check_rows(control_grab(ToolbarControl::Color), layer_ui::BubbleKind::Color, &rows);
     }
 
     #[test]

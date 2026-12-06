@@ -2202,6 +2202,35 @@ fn a_color_ring_starts_as_the_medium_circle_and_comes_back_as_it_was_left() {
 }
 
 #[test]
+fn b1_a_wheel_drag_lifts_the_ring_only_past_two_radii_and_restores_the_color_it_picked() {
+    let mut s = desk();
+    let id = take_control(&mut s, ToolbarControl::Color, [500., 400.]);
+    let ring = view(&s, id);
+    let size = ring.diameter;
+    for (pressed, at, lifts) in [
+        (BubbleHit::Wheel, [size * 0.9, 0.], false),
+        (BubbleHit::Wheel, [0., size * 1.05], true),
+        (BubbleHit::Ring, [0., size * 1.05], false),
+        (BubbleHit::Intensity, [size * 1.05, 0.], false),
+        (BubbleHit::Face, [-size * 1.05, 0.], false),
+        (BubbleHit::Bead, [size, size], false),
+    ] {
+        assert_eq!(ring.lifts_out(pressed, at), lifts, "{pressed:?} at {at:?}");
+    }
+    let before = s.state.colors.clone();
+    wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [20., -10.]).unwrap();
+    wheel_contact(&mut s, id, ContactPhase::Move, ColorWheelPart::Field, [size * 0.4, size * 0.2]).unwrap();
+    assert_ne!(s.state.colors, before, "the wheel picks below the threshold");
+    let grab = BubbleGrab::Rim { id };
+    contact(&mut s, grab, ContactPhase::Down, [500. - size * 1.1, 400.]).unwrap();
+    assert_eq!(s.state.colors, before, "lifting the ring restores the color the wheel changed");
+    assert!(s.bubble_placements().into_iter().any(|p| p.id == id && p.lifted), "and the whole ring moves");
+    assert_eq!(wheel_contact(&mut s, id, ContactPhase::Up, ColorWheelPart::Field, [0.; 2]).unwrap().regions, 0, "the wheel contact is over");
+    contact(&mut s, grab, ContactPhase::Up, [500. - size * 1.3, 400.]).unwrap();
+    assert_eq!(s.state.colors, before);
+}
+
+#[test]
 fn a_drag_out_of_the_wheel_grabs_the_nearest_rim_and_catches_up_smoothly() {
     let mut s = desk();
     let id = take_control(&mut s, ToolbarControl::Color, [500., 400.]);

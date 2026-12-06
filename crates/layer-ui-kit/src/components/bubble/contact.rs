@@ -1,25 +1,25 @@
 use accesskit::NodeId;
 use ctk::{
-    ContactGesture, DEFAULT_DRAG_SLOP, DoubleClickTracker, GestureIntent, GestureOffers, Interaction, OptimisticDrag,
+    ContactGesture, DoubleClickTracker, GestureIntent, GestureOffers, Interaction, OptimisticDrag, PULL_OUT_THRESHOLD,
     PointerEvent, PointerPhase, PointerSource, Update,
 };
 use ctk::style::RetainedTweens;
 use ctk_scene::Rect;
-use layer_ui::{BubbleAdjustment, BubbleHit, BubbleKind, BubblePlacement, BubblePresentation, ContactPhase, FADED_BUBBLE, pinched_size};
+use layer_ui::{BubbleAdjustment, BubbleGrab, BubbleHit, BubbleKind, BubblePlacement, BubblePresentation, ContactPhase, FADED_BUBBLE, pinched_size};
 
 use super::motion::BubbleMotions;
 use super::{BubbleA11y, BubbleMotionFrame, BubblePart, BubbleVisualState, bubble_fade_transition, bubble_lift_transition};
 
 pub trait BubbleBinding: Sized {
     fn tap(id: u32, local: [f32; 2]) -> Self;
-    fn drag(id: u32, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Self;
+    fn drag(grab: BubbleGrab, phase: ContactPhase, position: [f32; 2], viewport: [f32; 2]) -> Self;
     fn adjust(id: u32, part: BubbleAdjustment, phase: ContactPhase, local: [f32; 2]) -> Self;
     fn reset(id: u32, hit: BubbleHit, local: [f32; 2]) -> Option<Self>;
     fn resize(id: u32, scale: f32) -> Self;
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Contact { Face(BubbleHit), Drag, Adjust(BubbleAdjustment), Pair { spread: f32, pinch: Option<f32> } }
+enum Contact { Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Pair { spread: f32, pinch: Option<f32> } }
 impl Contact {
     fn moves_bubble(self) -> bool { matches!(self, Self::Drag | Self::Pair { .. }) }
     fn pinch(self) -> f32 { if let Self::Pair { pinch: Some(pinch), .. } = self { pinch } else { 1. } }
@@ -84,7 +84,7 @@ impl BubbleInteraction {
     }
 
     pub fn step_layout_motion(&mut self, bubbles: &[BubblePresentation], placements: &[BubblePlacement], faded: &[u32], now_ns: u64, reduced: bool) {
-        let turning = self.contact.as_ref().filter(|d| matches!(d.kind.contact, Contact::Adjust(BubbleAdjustment::Beads))).map(|d| d.kind.id);
+        let turning = self.contact.as_ref().filter(|d| matches!(d.kind.contact, Contact::Adjust(_, BubbleAdjustment::Beads))).map(|d| d.kind.id);
         self.motion.step(bubbles, turning, now_ns, reduced);
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);
         self.lift.retain(live);
@@ -141,7 +141,7 @@ impl BubbleInteraction {
             let origin = pair_center(pair.origins);
             let press = BubblePress { id, center, scale, contact: Contact::Pair { spread: pair_spread(pair.origins), pinch } };
             self.contact = Some(OptimisticDrag::start(press, origin));
-            update = Update::intent(I::drag(id, C::Down, origin, viewport));
+            update = Update::intent(I::drag(BubbleGrab::Bubble { id }, C::Down, origin, viewport));
         }
         let Some(drag) = self.contact.as_mut().filter(|d| d.kind.id == id && !d.is_released() && d.kind.contact.moves_bubble()) else {
             return update;
@@ -155,17 +155,17 @@ impl BubbleInteraction {
         }
         let at = drag.current;
         match gesture.phase {
-            PointerPhase::Move => update.with_intent(I::drag(id, C::Move, at, viewport)),
+            PointerPhase::Move => update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Move, at, viewport)),
             PointerPhase::Up => {
                 let scale = drag.kind.contact.pinch();
                 let resized = (scale - 1.).abs() > 0.01;
                 drag.release(at, next_action_seq() + u64::from(resized));
-                let update = update.with_intent(I::drag(id, C::Up, at, viewport));
+                let update = update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Up, at, viewport));
                 if resized { update.with_intent(I::resize(id, scale)) } else { update }
             }
             _ => {
                 self.contact = None;
-                update.with_intent(I::drag(id, C::Cancel, at, viewport))
+                update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, at, viewport))
             }
         }
     }
@@ -192,7 +192,7 @@ impl BubbleInteraction {
                     layout.wheel_hit(local, colors.shape)
                 } else { None };
                 let Some(adjust) = BubbleAdjustment::for_hit(hit, wheel) else { return Update::consumed(); };
-                (Contact::Adjust(adjust), Update::intent(I::adjust(id, adjust, C::Down, local)))
+                (Contact::Adjust(hit, adjust), Update::intent(I::adjust(id, adjust, C::Down, local)))
             };
             self.contact = Some(OptimisticDrag::start(BubblePress { id, center, scale, contact }, pos));
             return update.with_capture();
@@ -204,14 +204,15 @@ impl BubbleInteraction {
         drag.move_to(pos);
         let update = match press.contact {
             Contact::Face(hit) => {
-                let within_slop = drag.distance() < DEFAULT_DRAG_SLOP;
+                let within_slop = drag.distance() < PULL_OUT_THRESHOLD;
                 match phase {
                     C::Move if within_slop => return Update::consumed(),
                     C::Move => {
                         drag.kind.contact = Contact::Drag;
                         *feedback = BubbleFeedback::Grabbing;
-                        return Update::intent(I::drag(press.id, C::Down, drag.origin, event.viewport))
-                            .with_intent(I::drag(press.id, C::Move, pos, event.viewport));
+                        let grab = BubbleGrab::Bubble { id: press.id };
+                        return Update::intent(I::drag(grab, C::Down, drag.origin, event.viewport))
+                            .with_intent(I::drag(grab, C::Move, pos, event.viewport));
                     }
                     _ => {
                         *feedback = BubbleFeedback::Remove(press.id);
@@ -222,13 +223,20 @@ impl BubbleInteraction {
                     }
                 }
             }
-            Contact::Adjust(adjust) => {
+            Contact::Adjust(hit, adjust) => {
+                let position = local(pos, press.center, press.scale);
+                if phase == C::Move && live.iter().find(|b| b.view.id == press.id).is_some_and(|b| b.view.lifts_out(hit, position)) {
+                    drag.kind.contact = Contact::Rim;
+                    *feedback = BubbleFeedback::Grabbing;
+                    return Update::intent(I::drag(BubbleGrab::Rim { id: press.id }, C::Down, pos, event.viewport));
+                }
                 if phase == C::Move && matches!(adjust, BubbleAdjustment::Ring | BubbleAdjustment::Intensity) {
                     self.last_adjust_click.clear();
                 }
-                Update::intent(I::adjust(press.id, adjust, phase, local(pos, press.center, press.scale)))
+                Update::intent(I::adjust(press.id, adjust, phase, position))
             }
-            Contact::Drag => Update::intent(I::drag(press.id, phase, pos, event.viewport)),
+            Contact::Drag => Update::intent(I::drag(BubbleGrab::Bubble { id: press.id }, phase, pos, event.viewport)),
+            Contact::Rim => Update::intent(I::drag(BubbleGrab::Rim { id: press.id }, phase, pos, event.viewport)),
             Contact::Pair { .. } => return Update::consumed(),
         };
         if phase == C::Move { return update; }

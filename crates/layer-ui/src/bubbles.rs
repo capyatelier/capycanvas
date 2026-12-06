@@ -1409,6 +1409,10 @@ impl BubbleView {
         self.face_enabled(pressed) && self.hit(position) == Some(pressed)
     }
 
+    pub fn lifts_out(&self, pressed: BubbleHit, position: [f32; 2]) -> bool {
+        pressed == BubbleHit::Wheel && color_drag_out(self.diameter, position)
+    }
+
     pub fn brush_previews(&self) -> impl Iterator<Item = u32> + '_ {
         self.preview.into_iter().chain(self.chooser.iter().filter(|item| item.kind == ChooserKind::Brush).filter_map(|item| item.preview))
     }

@@ -1721,9 +1721,9 @@ impl Bubble {
             w.bubbles.drag(w, BubbleGrab::Rim { id }, ContactPhase::Move, at);
             return true;
         }
-        let size = imp.view.borrow().as_ref().map_or(0., |v| v.diameter);
-        if hit != Some(BubbleHit::Wheel) || !color_drag_out(size, self.local(at)) { return false; }
-        self.cancel_contact(w, id, at);
+        let lifts = hit.zip(imp.view.borrow().as_ref()).is_some_and(|(hit, view)| view.lifts_out(hit, self.local(at)));
+        if !lifts { return false; }
+        imp.contact.set(None);
         let lifted = w.bubbles.drag(w, BubbleGrab::Rim { id }, ContactPhase::Down, at);
         match imp.press.borrow_mut().as_mut() {
             Some(press) if lifted => press.moving = true,

@@ -1305,6 +1305,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Err("Invalid drag position".into());
         }
         if phase == ContactPhase::Down {
+            if let BubbleGrab::Rim { id } = grab && self.bubble_state.wheel.is_some_and(|wheel| wheel.id == id) {
+                let restored = self.cancel_bubble_wheel()?.unwrap_or_default();
+                return Ok(merge_change(restored, self.drag_bubble(grab, phase, position, viewport)?));
+            }
             if self.bubble_state.moving() || self.workspace_drag.is_some() {
                 return Err("Another item is already moving".into());
             }
