@@ -496,9 +496,9 @@ pub fn paint_layer_row_frame<T, O>(
 }
 
 fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, solid: Option<Color>) {
-    let c = &theme.palette;
-    let element = ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
-        .border(Border::new(c.text.with_alpha(0.10), 1.0));
+    let (c, inner) = (&theme.palette, rect.inset(Edges::all(1.0)));
+    if inner.is_empty() { return; }
+    let element = ctx.declare(inner).radii(Radii::uniform(lm::THUMB_PICTURE_RADIUS)).shape(theme.metrics.radius.corner_shape);
     match solid {
         Some(color) => element.fill(color),
         None => element.fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0)),
@@ -535,7 +535,10 @@ fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
         .fill(theme.palette.text.with_alpha(alpha)).finish();
 }
 
-fn tile_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, ring: impl Hash, editing: bool, state: Interaction) {
+fn tile_frame<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, ring: impl Hash, editing: bool, state: Interaction) {
+    let ink = if editing { theme.palette.accent } else { theme.palette.text.with_alpha(0.10) };
+    ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
+        .stroke(ink, 1.0, 0.0, StrokeAlign::Inside).finish();
     paint_selection_ring(ctx, theme, rect, lm::THUMB_RADIUS, ring, editing || state.is_focus_visible());
 }
 
@@ -551,7 +554,7 @@ pub fn paint_layer_thumbnail<T, O>(
         tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
         tile_content(ctx, theme, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
     }
-    tile_ring(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
+    tile_frame(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
     for (icon, x, ink) in [
         (spec.type_badge_icon, spec.rect.max_x() - LAYER_TYPE_BADGE_SIZE, c.text),
         (spec.pass_through_icon, spec.rect.x, c.accent),
@@ -577,7 +580,7 @@ pub fn paint_layer_mask_thumbnail<T, O>(
     if disabled {
         ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(LAYER_TYPE_BADGE_ICON)).finish();
     }
-    tile_ring(ctx, theme, rect, ring, editing, state);
+    tile_frame(ctx, theme, rect, ring, editing, state);
 }
 
 pub fn paint_paper_tile<T, O>(
@@ -592,7 +595,7 @@ pub fn paint_paper_tile<T, O>(
     } else {
         ctx.declare(rect).icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm)).finish();
     }
-    tile_ring(ctx, theme, rect, ring, editing, state);
+    tile_frame(ctx, theme, rect, ring, editing, state);
 }
 
 pub fn paint_add_paper_row<T, O>(
@@ -990,7 +993,7 @@ mod tests {
             });
         });
         let stroke = cmds.iter().find_map(|c| match c {
-            DrawCmd::StrokeQuad { width, offset, align, color, .. } => Some((*width, *offset, *align, *color)),
+            DrawCmd::StrokeQuad { width, offset, align: align @ StrokeAlign::Outside, color, .. } => Some((*width, *offset, *align, *color)),
             _ => None,
         }).expect("editing accent stroke");
         assert_eq!(stroke.0, 3.0);
@@ -999,20 +1002,32 @@ mod tests {
         assert_eq!(stroke.3, CapyTheme::dark_default().palette.accent.0);
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 7, radii, rect, .. }
             if *radii == Radii::uniform(14.0) && rect.width == lm::THUMB_SIZE - 2.0)), "the picture is cut to GTK's 14 px squircle");
-        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::FillQuad(quad)
-            if quad.radii == Radii::uniform(15.0) && quad.shape == ctk_scene::ShapeKind::Squircle && quad.rect.width == lm::THUMB_SIZE)),
-            "the frame is GTK's 15 px squircle");
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { rect, radii, shape: ctk_scene::ShapeKind::Squircle, width, align: StrokeAlign::Inside, .. }
+            if *radii == Radii::uniform(15.0) && *width == 1.0 && rect.width == lm::THUMB_SIZE)),
+            "the frame is GTK's 1 px ring on a 15 px squircle");
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-folder-symbolic")));
     }
 
     #[test]
-    fn thumbnail_hover_and_press_tint_the_squircle_background_without_a_stroke() {
+    fn thumbnail_checker_and_picture_stay_inside_a_border_ring_drawn_on_top() {
+        let rect = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+        let cmds = paint_with(|ctx, t| paint_layer_mask_thumbnail(ctx, t, rect, Some(3), 1u8, false, false, Interaction::default()));
+        let index = |found: &dyn Fn(&DrawCmd) -> bool| cmds.iter().position(found);
+        let checker = index(&|c| matches!(c, DrawCmd::FillQuad(quad) if quad.rect == rect.inset(Edges::all(1.0)) && quad.radii == Radii::uniform(lm::THUMB_PICTURE_RADIUS)));
+        let picture = index(&|c| matches!(c, DrawCmd::Image { texture_id: 3, .. }));
+        let ring = index(&|c| matches!(c, DrawCmd::StrokeQuad { rect: r, width, align: StrokeAlign::Inside, radii, color, .. }
+            if *r == rect && *width == 1.0 && *radii == Radii::uniform(lm::THUMB_RADIUS) && *color == CapyTheme::dark_default().palette.text.with_alpha(0.10).0));
+        assert!(matches!((checker, picture, ring), (Some(a), Some(b), Some(c)) if a < b && b < c), "{checker:?} {picture:?} {ring:?}");
+    }
+
+    #[test]
+    fn thumbnail_hover_and_press_tint_the_squircle_background_without_a_hover_stroke() {
         let theme = CapyTheme::dark_default();
         let rect = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
         for (state, alpha) in [(Interaction::HOVER, 0.08), (Interaction::HOVER | Interaction::PRESSED, 0.16)] {
             let cmds = paint_with(|ctx, t| paint_layer_mask_thumbnail(ctx, t, rect, Some(3), 1u8, false, false, state));
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, fill, .. } if *r == rect && *fill == theme.palette.text.with_alpha(alpha).0)));
-            assert!(!cmds.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
+            assert_eq!(cmds.iter().filter(|c| matches!(c, DrawCmd::StrokeQuad { .. })).count(), 1, "only the border ring");
         }
     }
 
