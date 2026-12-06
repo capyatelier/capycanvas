@@ -1013,7 +1013,7 @@ fn service_window_requests<R: CanvasRenderer>(
     use layer_ui::HostRequestKind as K;
     let mut regions = 0;
     while let Some((id, kind)) = session.state().requests.iter().find(|request| matches!(request.kind,
-        K::SetFullscreen { .. } | K::AdjacentDrawing { .. } | K::SelectDrawing { .. } | K::Drawings | K::NewWindow | K::SdrRendition | K::SoftProofSetup))
+        K::SetFullscreen { .. } | K::AdjacentDrawing { .. } | K::SelectDrawing { .. } | K::Drawings | K::NewWindow | K::CloseWindow | K::SdrRendition | K::SoftProofSetup))
         .map(|request| (request.id, request.kind.clone()))
     {
         let mut error = None;
@@ -1024,6 +1024,7 @@ fn service_window_requests<R: CanvasRenderer>(
             K::SelectDrawing { id: tab, close: true } => owner.send(OwnerMsg::CloseDrawingTab(tab.to_string())),
             K::Drawings => owner.send(OwnerMsg::ShowDrawings),
             K::NewWindow => error = Some(layer_ui::DocumentHostError::NewWindowUnavailable.message(session.localization())),
+            K::CloseWindow => owner.send(OwnerMsg::RequestClose),
             _ => regions |= layer_ui::proof_panel::reveal(session)?.regions,
         }
         regions |= session.dispatch(UiAction::CompleteRequest { id, error })?.regions;
@@ -5139,6 +5140,28 @@ mod tests {
             assert_ne!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
             assert!(!selected(&session));
         }
+    }
+
+    #[test]
+    fn act12_ctrl_shift_w_closes_the_window_through_the_shared_command() {
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        struct NoShell;
+        impl ShellHandle for NoShell {
+            fn send(&self, _: ShellCmd) {}
+            fn stop(&self) {}
+        }
+        let mut session = UiSession::blank_localized(DummyRenderer, [1200, 800], Platform::Gtk, Localizer::shared(UiLanguage::English)).unwrap();
+        let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+        let key = ctk::KeyPress { keysym: 'W' as u32, utf8: "W".into(), modifiers: ctk::KeyModifiers { ctrl: true, shift: true, ..Default::default() } };
+        assert!(dispatch_session_key(&mut session, &key, true, Platform::Gtk).unwrap().1);
+        assert!(session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::CloseWindow)));
+        service_window_requests(&mut session, &NoShell, &layer_ui::DocumentTabs::default(), &owner).unwrap();
+        assert!(session.state().requests.is_empty());
+        assert!(inbox.try_iter().any(|msg| matches!(msg, OwnerMsg::RequestClose)), "the close goes through the window close path");
     }
 
     #[test]

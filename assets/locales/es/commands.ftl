@@ -138,6 +138,7 @@ command-put-back-bubbles = Devolver todas las burbujas
 command-zen-mode = Modo Zen
 command-fullscreen = Pantalla completa
 command-new-window = Nueva ventana
+command-close-window = Cerrar ventana
 command-drawings = Dibujos…
 command-show-canvas-action-bar = Mostrar barra de acciones del lienzo
 command-transform-flip-horizontal = Voltear horizontalmente

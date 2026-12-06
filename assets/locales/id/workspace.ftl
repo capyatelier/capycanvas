@@ -661,6 +661,7 @@ workspace-tool-description-customize-workspace-ui = Atur bilah judul dan bagian 
 workspace-tool-description-fullscreen = Masuk atau keluar layar penuh
 
 workspace-tool-description-new-window = Buka jendela gambar lain
+workspace-tool-description-close-window = Tutup jendela gambar ini
 
 workspace-tool-description-drawings = Pilih, ubah urutan, atau tutup gambar terbuka
 

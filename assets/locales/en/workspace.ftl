@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = Hide or show the editor controls
 workspace-tool-description-customize-workspace-ui = Arrange the title bar and footer inline
 workspace-tool-description-fullscreen = Enter or leave full screen
 workspace-tool-description-new-window = Open another drawing window
+workspace-tool-description-close-window = Close this drawing window
 workspace-tool-description-drawings = Select, reorder or close an open drawing
 workspace-tool-description-show-canvas-action-bar = Show next steps beside selections, transforms and placed images
 workspace-tool-description-transform-flip-horizontal = Mirror the transform box left to right

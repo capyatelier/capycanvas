@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = Düzenleyici denetimlerini gizleyin veya g
 workspace-tool-description-customize-workspace-ui = Başlık çubuğunu ve alt çubuğu yerinde düzenleyin
 workspace-tool-description-fullscreen = Tam ekrana girin veya çıkın
 workspace-tool-description-new-window = Başka bir çizim penceresi açın
+workspace-tool-description-close-window = Bu çizim penceresini kapatın
 workspace-tool-description-drawings = Açık bir çizimi seçin, yeniden sıralayın veya kapatın
 workspace-tool-description-show-canvas-action-bar = Seçimlerin, dönüşümlerin ve yerleştirilen görüntülerin yanında sonraki adımları gösterin
 workspace-tool-description-transform-flip-horizontal = Dönüşüm kutusunu soldan sağa aynalayın

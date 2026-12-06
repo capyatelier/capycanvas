@@ -138,6 +138,7 @@ command-put-back-bubbles = Put back all bubbles
 command-zen-mode = Zen mode
 command-fullscreen = Full screen
 command-new-window = New Window
+command-close-window = Close Window
 command-drawings = Drawings…
 command-show-canvas-action-bar = Show canvas action bar
 command-transform-flip-horizontal = Flip horizontally

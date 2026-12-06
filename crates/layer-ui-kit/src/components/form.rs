@@ -1559,6 +1559,7 @@ pub enum FormEvent<I> {
     Scrub { item: I, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers },
     Step { item: I, steps: f32, modifiers: KeyModifiers },
     Key { item: I, key: KeyPress },
+    Clipboard(ctk::text_edit::ClipboardCommand),
 }
 
 struct FieldPress<I> { item: I, drag: ctk::ScrubDrag }
@@ -1742,6 +1743,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn key(&mut self, focused: Option<NodeId>, surface: Option<I>, key: &KeyPress) -> Update<FormEvent<I>> {
         let escape = dialog_key(key) == DialogKey::Escape;
+        if let Some(command) = ctk::text_edit::clipboard_command(key).filter(|_| focused_in(&mut self.fields, focused).is_none()) {
+            return Update::intent(FormEvent::Clipboard(command));
+        }
         if let Some(item) = surface.filter(|_| dialog_key(key) == DialogKey::Swallow) {
             return Update::intent(FormEvent::Key { item, key: key.clone() });
         }

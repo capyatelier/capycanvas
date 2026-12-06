@@ -340,6 +340,7 @@ workspace-tool-description-zen-mode = Скрыть или показать эл�
 workspace-tool-description-customize-workspace-ui = Настроить заголовок и нижнюю панель на месте
 workspace-tool-description-fullscreen = Войти в полноэкранный режим или выйти из него
 workspace-tool-description-new-window = Открыть другое окно рисунка
+workspace-tool-description-close-window = Закрыть это окно рисунка
 workspace-tool-description-drawings = Выбрать, переставить или закрыть открытый рисунок
 workspace-tool-description-show-canvas-action-bar = Показать следующие действия рядом с выделением, трансформацией и размещёнными изображениями
 workspace-tool-description-transform-flip-horizontal = Отразить рамку трансформации слева направо

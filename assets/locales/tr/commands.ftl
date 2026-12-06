@@ -138,6 +138,7 @@ command-put-back-bubbles = Tüm baloncukları yerine koy
 command-zen-mode = Zen modu
 command-fullscreen = Tam ekran
 command-new-window = Yeni pencere
+command-close-window = Pencereyi kapat
 command-drawings = Çizimler…
 command-show-canvas-action-bar = Tuval eylem çubuğunu göster
 command-transform-flip-horizontal = Yatay çevir

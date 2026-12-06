@@ -224,6 +224,10 @@ impl Workspace {
                                     }
                                     Ok(())
                                 }
+                                HostRequestKind::CloseWindow => {
+                                    w.window.close();
+                                    Ok(())
+                                }
                                 HostRequestKind::NewWindow => w
                                     .window
                                     .application()

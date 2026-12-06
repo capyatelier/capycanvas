@@ -138,6 +138,7 @@ command-put-back-bubbles = 모든 버블을 제자리에 두기
 command-zen-mode = 집중 모드
 command-fullscreen = 전체 화면
 command-new-window = 새 창
+command-close-window = 창 닫기
 command-drawings = 그림 목록…
 command-show-canvas-action-bar = 캔버스 작업 표시줄 표시
 command-transform-flip-horizontal = 좌우 반전

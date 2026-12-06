@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = 編集画面の操作部分を非表示ま
 workspace-tool-description-customize-workspace-ui = タイトルバーとフッターを、その場で配置します。
 workspace-tool-description-fullscreen = 全画面表示を開始または終了します。
 workspace-tool-description-new-window = 別の作品ウィンドウを開きます。
+workspace-tool-description-close-window = この作品ウィンドウを閉じます。
 workspace-tool-description-drawings = 開いている作品を選択、並べ替え、または閉じます。
 workspace-tool-description-show-canvas-action-bar = 選択範囲、変形対象、配置した画像のそばに、次の操作を表示します。
 workspace-tool-description-transform-flip-horizontal = 変形枠を左右に反転します。

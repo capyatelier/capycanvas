@@ -138,6 +138,7 @@ command-put-back-bubbles = Ranger toutes les bulles
 command-zen-mode = Mode Zen
 command-fullscreen = Plein écran
 command-new-window = Nouvelle fenêtre
+command-close-window = Fermer la fenêtre
 command-drawings = Dessins…
 command-show-canvas-action-bar = Afficher la barre d’actions de la toile
 command-transform-flip-horizontal = Retourner horizontalement

@@ -6336,6 +6336,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.request(HostRequestKind::NewWindow)?;
                 Ok((HOST, false))
             }
+            CommandId::CloseWindow => {
+                self.request(HostRequestKind::CloseWindow)?;
+                Ok((HOST, false))
+            }
             CommandId::Drawings => {
                 self.request(HostRequestKind::Drawings)?;
                 Ok((HOST, false))

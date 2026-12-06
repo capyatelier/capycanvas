@@ -138,6 +138,7 @@ command-put-back-bubbles = เก็บบับเบิลทั้งหม�
 command-zen-mode = โหมดเซน
 command-fullscreen = เต็มจอ
 command-new-window = หน้าต่างใหม่
+command-close-window = ปิดหน้าต่าง
 command-drawings = ภาพวาด…
 command-show-canvas-action-bar = แสดงแถบการกระทำผืนผ้าใบ
 command-transform-flip-horizontal = พลิกตามแนวนอน

@@ -138,6 +138,7 @@ command-put-back-bubbles = すべてのバブルを片付ける
 command-zen-mode = 集中モード
 command-fullscreen = 全画面表示
 command-new-window = 新規ウィンドウ
+command-close-window = ウィンドウを閉じる
 command-drawings = 作品一覧…
 command-show-canvas-action-bar = キャンバス操作バーを表示
 command-transform-flip-horizontal = 左右反転

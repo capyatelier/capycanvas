@@ -525,6 +525,19 @@ impl<'a> OpenDialog<'a> {
         Some(color(ColorEditorAction::Wheel { action }))
     }
 
+    pub(crate) fn clipboard(&self, command: ctk::text_edit::ClipboardCommand) -> Option<ctk::Effect> {
+        let Self::ColorEditor(view, _) = self else { return None };
+        match command {
+            ctk::text_edit::ClipboardCommand::Copy => Some(ctk::Effect::WriteClipboardText(view.editor.hex.clone())),
+            ctk::text_edit::ClipboardCommand::Paste => Some(ctk::Effect::ReadClipboardText(PAGE_DIALOG_NODE_ID)),
+            ctk::text_edit::ClipboardCommand::Cut => None,
+        }
+    }
+
+    pub(crate) fn paste(&self, text: String) -> Option<UiAction> {
+        matches!(self, Self::ColorEditor(..)).then(|| color(ColorEditorAction::Text { text, row: None }))
+    }
+
     pub(crate) fn key(&self, item: DialogItem, key: &ctk::KeyPress, platform: layer_ui::Platform) -> Option<UiAction> {
         match self { Self::Preferences(_) => shortcuts::search_key(item, key, platform), _ => None }
     }

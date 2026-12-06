@@ -138,6 +138,7 @@ command-put-back-bubbles = Cất lại mọi bong bóng
 command-zen-mode = Chế độ Zen
 command-fullscreen = Toàn màn hình
 command-new-window = Cửa sổ mới
+command-close-window = Đóng cửa sổ
 command-drawings = Bản vẽ…
 command-show-canvas-action-bar = Hiện thanh thao tác khung vẽ
 command-transform-flip-horizontal = Lật ngang

@@ -337,6 +337,7 @@ workspace-tool-description-zen-mode = Ẩn hoặc hiện điều khiển trình 
 workspace-tool-description-customize-workspace-ui = Sắp xếp thanh tiêu đề và chân trang trực tiếp
 workspace-tool-description-fullscreen = Vào hoặc thoát toàn màn hình
 workspace-tool-description-new-window = Mở cửa sổ bản vẽ khác
+workspace-tool-description-close-window = Đóng cửa sổ bản vẽ này
 workspace-tool-description-drawings = Chọn, sắp xếp lại hoặc đóng bản vẽ đang mở
 workspace-tool-description-show-canvas-action-bar = Hiện các bước tiếp theo cạnh vùng chọn, phép biến đổi và ảnh đã đặt
 workspace-tool-description-transform-flip-horizontal = Lật hộp biến đổi từ trái sang phải

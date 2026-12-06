@@ -1482,6 +1482,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 }
                 CommandId::Fullscreen => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FULLSCREEN).to_string(),
                 CommandId::NewWindow => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_NEW_WINDOW).to_string(),
+                CommandId::CloseWindow => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_CLOSE_WINDOW).to_string(),
                 CommandId::Drawings => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DRAWINGS).to_string(),
                 CommandId::ShowCanvasActionBar => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHOW_CANVAS_ACTION_BAR).to_string(),
                 CommandId::TransformFlipHorizontal => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_FLIP_HORIZONTAL).to_string(),

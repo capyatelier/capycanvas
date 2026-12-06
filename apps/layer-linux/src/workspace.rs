@@ -1699,7 +1699,6 @@ impl Workspace {
                     return glib::Propagation::Proceed;
                 }
                 if this.command_bar.owns_input() { return glib::Propagation::Proceed; }
-                if this.documents.key(&this, key, modifiers) { return glib::Propagation::Stop; }
                 if gtk::prelude::GtkWindowExt::focus(&this.window)
                     .is_some_and(|focus| crate::number_control::NumberControl::owns_native_key(&focus, key)
                         || crate::color_library::owns_native_key(&focus, key) || crate::effects::owns_native_key(&focus, key, modifiers))

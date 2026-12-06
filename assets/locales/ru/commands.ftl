@@ -138,6 +138,7 @@ command-put-back-bubbles = Убрать все пузыри на место
 command-zen-mode = Режим дзен
 command-fullscreen = Полный экран
 command-new-window = Новое окно
+command-close-window = Закрыть окно
 command-drawings = Рисунки…
 command-show-canvas-action-bar = Показать панель действий холста
 command-transform-flip-horizontal = Отразить по горизонтали

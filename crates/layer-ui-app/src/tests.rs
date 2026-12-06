@@ -12027,6 +12027,28 @@ fn ce_1_color_editor_puts_its_wheel_pane_beside_one_line_value_rows_and_its_resp
 }
 
 #[test]
+fn act18_color_editor_copies_and_pastes_its_hex_outside_its_fields() {
+    use layer_ui::{ColorEditorAction, ColorEditorDialogAction, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let hex = snap.color_editor.as_ref().unwrap().editor.hex.clone();
+    let press = |host: &mut WorkspaceHost, keysym: u32, now| host.key_event(&ctk::KeyPress { keysym, utf8: String::new(),
+        modifiers: ctk::KeyModifiers { ctrl: true, ..Default::default() } }, now);
+    let effects = |out: crate::UiEventOutcome| out.ops.into_iter().filter_map(|op| match op { AppOutputOp::Effect(effect) => Some(effect), _ => None }).collect::<Vec<_>>();
+    assert_eq!(effects(press(&mut host, 'c' as u32, 1_000_000)), [ctk::Effect::WriteClipboardText(hex)]);
+    assert_eq!(effects(press(&mut host, 'v' as u32, 2_000_000)), [ctk::Effect::ReadClipboardText(PAGE_DIALOG_NODE_ID)]);
+    let pasted: Vec<_> = host.paste_text(PAGE_DIALOG_NODE_ID, "#c03080".into(), 3_000_000).into_ui_actions().collect();
+    assert_eq!(pasted, [UiAction::ColorEditor { action: ColorEditorDialogAction::Edit {
+        action: ColorEditorAction::Text { text: "#c03080".into(), row: None } } }]);
+}
+#[test]
 fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_opened_for() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{ColorEditorDialogAction, ColorSlot, DialogHeaderAction, HostRequestKind};

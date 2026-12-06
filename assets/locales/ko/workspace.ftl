@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = 편집 도구와 패널을 숨기거나 �
 workspace-tool-description-customize-workspace-ui = 제목 표시줄과 하단 표시줄을 화면에서 직접 배치합니다.
 workspace-tool-description-fullscreen = 전체 화면으로 전환하거나 종료합니다.
 workspace-tool-description-new-window = 다른 그림 창을 엽니다.
+workspace-tool-description-close-window = 이 그림 창을 닫습니다.
 workspace-tool-description-drawings = 열려 있는 그림을 선택하거나 순서를 바꾸거나 닫습니다.
 workspace-tool-description-show-canvas-action-bar = 선택 영역, 변형 영역, 배치한 이미지 옆에 다음 동작을 표시합니다.
 workspace-tool-description-transform-flip-horizontal = 변형 상자를 좌우로 반전합니다.

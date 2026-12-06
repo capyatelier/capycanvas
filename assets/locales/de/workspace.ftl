@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = Die Editorsteuerung ein- oder ausblenden
 workspace-tool-description-customize-workspace-ui = Titelleiste und Fußleiste direkt anordnen
 workspace-tool-description-fullscreen = Vollbildmodus aktivieren oder verlassen
 workspace-tool-description-new-window = Ein weiteres Zeichnungsfenster öffnen
+workspace-tool-description-close-window = Dieses Zeichnungsfenster schließen
 workspace-tool-description-drawings = Eine offene Zeichnung auswählen, neu anordnen oder schließen
 workspace-tool-description-show-canvas-action-bar = Nächste Schritte neben Auswahlen, Transformationen und platzierten Bildern anzeigen
 workspace-tool-description-transform-flip-horizontal = Den Transformationsrahmen von links nach rechts spiegeln

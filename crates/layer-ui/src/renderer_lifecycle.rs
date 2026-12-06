@@ -118,7 +118,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.state.settings_open || self.state.new_drawing.is_some()
             || self.state.requests.iter().any(|request| !matches!(request.kind,
                 HostRequestKind::SaveSettings { .. } | HostRequestKind::SetFullscreen { .. }
-                    | HostRequestKind::NewWindow | HostRequestKind::OpenLink { .. }))
+                    | HostRequestKind::NewWindow | HostRequestKind::CloseWindow | HostRequestKind::OpenLink { .. }))
     }
 
     pub(super) fn launch_covering(&self) -> bool {
@@ -437,6 +437,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | CommandId::ToggleTheme
                 | CommandId::Fullscreen
                 | CommandId::NewWindow
+                | CommandId::CloseWindow
                 | CommandId::About
                 | CommandId::Website
                 | CommandId::SourceCode

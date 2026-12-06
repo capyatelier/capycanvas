@@ -255,6 +255,7 @@ command-zen-mode = Mode Zen
 command-fullscreen = Layar penuh
 
 command-new-window = Jendela Baru
+command-close-window = Tutup Jendela
 
 command-drawings = Gambar…
 

@@ -700,6 +700,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.SaveDocumentAs" => key("s", true, true),
         "command.ExportDocument" => key("e", true, true),
         "command.CloseDocument" => key("w", true, false),
+        "command.CloseWindow" => key("w", true, true),
         "canvas.pan" => key(" ", false, false),
         "canvas.zoom" => key(" ", true, false),
         "canvas.rotate" => key(" ", false, true),
@@ -767,7 +768,7 @@ fn command_section(command: CommandId) -> ShortcutSection {
         C::SdrRendition | C::PreviewSdr | C::SoftProofSetup | C::SoftProof | C::GamutWarning | C::Histogram
         | C::AssignProfile | C::ConvertColorSpace | C::ChangeBitDepth | C::BlendPerceptual | C::BlendLinear => ShortcutSection::Color,
         C::NewDocument | C::OpenDocument | C::SaveDocument | C::SaveDocumentAs | C::ExportDocument | C::ExportAgain | C::CloseDocument
-        | C::ImportImage | C::DocumentProperties | C::NewWindow | C::NextDrawing | C::PreviousDrawing | C::Drawings => ShortcutSection::File,
+        | C::ImportImage | C::DocumentProperties | C::NewWindow | C::CloseWindow | C::NextDrawing | C::PreviousDrawing | C::Drawings => ShortcutSection::File,
         C::About | C::Website | C::SourceCode => ShortcutSection::Help,
         _ => ShortcutSection::Window,
     }

@@ -169,3 +169,11 @@ impl HostRequests {
         Ok(None)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn act19_clipboard_image_types_are_the_photo_decoder_types() {
+        assert!(layer_color::photo::mime_types().eq(ctk_runtime::services::IMAGE_TYPES));
+    }
+}

@@ -138,6 +138,7 @@ command-put-back-bubbles = 全部放回
 command-zen-mode = 專注模式
 command-fullscreen = 全螢幕
 command-new-window = 新增視窗
+command-close-window = 關閉視窗
 command-drawings = 繪畫…
 command-show-canvas-action-bar = 顯示畫布操作列
 command-transform-flip-horizontal = 水平翻轉

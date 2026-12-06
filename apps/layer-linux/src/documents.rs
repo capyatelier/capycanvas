@@ -561,19 +561,6 @@ impl Documents {
         let id = self.model.borrow().adjacent(forward);
         if let Some(id) = id { self.select(w, id, false); }
     }
-    pub fn key(&self, w: &Rc<Workspace>, key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
-        if !modifiers.contains(gdk::ModifierType::CONTROL_MASK)
-            || modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK)
-        {
-            return false;
-        }
-        let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
-        match key {
-            gdk::Key::w | gdk::Key::W if shift => w.window.close(),
-            _ => return false,
-        }
-        true
-    }
     pub fn enqueue(&self, w: &Rc<Workspace>, prepared: Prepared) {
         self.enqueue_prepared(w, prepared, None);
     }

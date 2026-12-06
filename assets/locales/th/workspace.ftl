@@ -335,6 +335,7 @@ workspace-tool-description-zen-mode = ซ่อนหรือแสดงตั
 workspace-tool-description-customize-workspace-ui = จัดแถบชื่อเรื่องและส่วนท้ายในหน้าจอ
 workspace-tool-description-fullscreen = เข้าออกโหมดเต็มจอ
 workspace-tool-description-new-window = เปิดหน้าต่างภาพวาดอีกหน้าต่าง
+workspace-tool-description-close-window = ปิดหน้าต่างภาพวาดนี้
 workspace-tool-description-drawings = เลือก เรียงใหม่ หรือปิดภาพวาดที่เปิด
 workspace-tool-description-show-canvas-action-bar = แสดงขั้นตอนถัดไปข้างพื้นที่เลือก การแปลงรูป และภาพที่วาง
 workspace-tool-description-transform-flip-horizontal = สะท้อนกรอบแปลงรูปซ้ายไปขวา

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use ctk_runtime::linux::monotonic_ns;
 use ctk_runtime::router::RouterInput;
-use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, DragSession, DropInput, DropPhase, FileHandle, ServiceError};
+use ctk_runtime::services::{AppData, ClipboardSource, DataKinds, DataPayload, DragSession, DropInput, DropPhase, FileHandle, IMAGE_TYPES, ServiceError};
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
@@ -40,7 +40,7 @@ fn offered(types: &[String], accept: DataKinds, app: Option<&'static str>) -> Ve
     let find = |candidates: &[&str]| candidates.iter().find(|candidate| types.iter().any(|offered| offered == *candidate)).map(|found| found.to_string());
     [
         (DataKinds::TEXT, find(&TEXT_TYPES)),
-        (DataKinds::PNG, find(&[PNG_TYPE])),
+        (DataKinds::PNG, find(&IMAGE_TYPES)),
         (DataKinds::FILES, find(&[URI_LIST_TYPE])),
         (DataKinds::APP, app.and_then(|app| find(&[app]))),
     ].into_iter().filter(|(kind, _)| accept.contains(*kind)).filter_map(|(kind, media_type)| Some((kind, media_type?))).collect()
@@ -403,6 +403,16 @@ mod tests {
         assert_eq!(offered(&types, DataKinds::TEXT | DataKinds::APP, Some("application/x-capycanvas-clip")),
             [(DataKinds::TEXT, "UTF8_STRING".to_owned()), (DataKinds::APP, "application/x-capycanvas-clip".to_owned())]);
         assert_eq!(offered_kinds(&types, None), DataKinds::TEXT | DataKinds::PNG);
+    }
+
+    #[test]
+    fn act19_every_photo_type_gtk_reads_is_taken_from_the_clipboard() {
+        for media_type in IMAGE_TYPES {
+            let types = ["text/plain".to_owned(), media_type.to_owned()];
+            assert_eq!(offered(&types, DataKinds::PNG, None), [(DataKinds::PNG, media_type.to_owned())]);
+        }
+        let types = ["image/jpeg", "image/png"].map(String::from);
+        assert_eq!(offered(&types, DataKinds::PNG, None), [(DataKinds::PNG, "image/png".to_owned())], "GTK's photo order decides");
     }
 
     #[test]

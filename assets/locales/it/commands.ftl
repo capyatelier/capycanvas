@@ -138,6 +138,7 @@ command-put-back-bubbles = Rimetti a posto tutte le bolle
 command-zen-mode = Modalità Zen
 command-fullscreen = Schermo intero
 command-new-window = Nuova finestra
+command-close-window = Chiudi finestra
 command-drawings = Disegni…
 command-show-canvas-action-bar = Mostra barra azioni della tela
 command-transform-flip-horizontal = Rifletti orizzontalmente

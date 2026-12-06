@@ -1011,6 +1011,7 @@ pub enum HostRequestKind {
     Workspace { command: crate::WorkspaceCommand },
     SetFullscreen { fullscreen: bool },
     NewWindow,
+    CloseWindow,
     OpenLink { link: crate::ApplicationLink },
     Document { request: crate::DocumentRequest },
     SaveSettings { settings: Box<Settings> },

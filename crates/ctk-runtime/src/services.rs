@@ -160,6 +160,11 @@ impl PlatformFile for LocalFile {
     fn write(&self) -> io::Result<Box<dyn Write + Send>> { Ok(Box::new(std::fs::File::create(&self.path)?)) }
 }
 
+pub const IMAGE_TYPES: [&str; 12] = [
+    "image/x-exr", "image/tiff", "image/png", "image/webp", "image/bmp", "image/x-bmp", "image/x-ms-bmp",
+    "image/jpeg", "image/gif", "image/heif", "image/heic", "image/avif",
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DataKinds(u8);
 

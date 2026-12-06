@@ -338,6 +338,7 @@ workspace-tool-description-zen-mode = 隱藏或顯示編輯控制項
 workspace-tool-description-customize-workspace-ui = 直接排列標題列與底列
 workspace-tool-description-fullscreen = 進入或離開全螢幕
 workspace-tool-description-new-window = 開啟另一個繪畫視窗
+workspace-tool-description-close-window = 關閉此繪畫視窗
 workspace-tool-description-drawings = 選擇、重新排序或關閉已開啟的繪畫
 workspace-tool-description-show-canvas-action-bar = 在選取範圍、變形與置入影像旁顯示接下來的動作
 workspace-tool-description-transform-flip-horizontal = 左右鏡像翻轉變形框

@@ -138,6 +138,7 @@ command-put-back-bubbles = Alle Blasen zurücklegen
 command-zen-mode = Zen-Modus
 command-fullscreen = Vollbild
 command-new-window = Neues Fenster
+command-close-window = Fenster schließen
 command-drawings = Zeichnungen…
 command-show-canvas-action-bar = Leinwandaktionsleiste anzeigen
 command-transform-flip-horizontal = Horizontal spiegeln

@@ -662,6 +662,7 @@ command_ids! {
     OneFingerDrag,
     Fullscreen,
     NewWindow,
+    CloseWindow,
     KeyboardShortcuts,
     About,
     Website,
@@ -799,7 +800,7 @@ impl CommandId {
     pub fn available_on(self, platform: Platform) -> bool {
         match self {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Web | Platform::Mac | Platform::Windows),
-            Self::NewWindow => platform.native_windows(),
+            Self::NewWindow | Self::CloseWindow => platform.native_windows(),
             Self::OneFingerDrag => platform.touch_gestures(),
             _ => true,
         }
@@ -991,6 +992,7 @@ impl CommandId {
             Self::ResetLayout => "reset-layout",
             Self::PutBackBubbles => "toolbar",
             Self::NewWindow | Self::Drawings => "new-window",
+            Self::CloseWindow => "close",
             Self::ShowCanvasActionBar => "toolbar",
             Self::TransformFlipHorizontal => "flip-horizontal",
             Self::TransformFlipVertical => "flip-vertical",
@@ -1303,6 +1305,7 @@ impl CommandId {
             Self::OneFingerDrag => MessageId::SETTINGS_ONE_FINGER_DRAG,
             Self::Fullscreen => MessageId::COMMAND_FULLSCREEN,
             Self::NewWindow => MessageId::COMMAND_NEW_WINDOW,
+            Self::CloseWindow => MessageId::COMMAND_CLOSE_WINDOW,
             Self::Drawings => MessageId::COMMAND_DRAWINGS,
             Self::ShowCanvasActionBar => MessageId::COMMAND_SHOW_CANVAS_ACTION_BAR,
             Self::TransformFlipHorizontal => MessageId::COMMAND_TRANSFORM_FLIP_HORIZONTAL,
