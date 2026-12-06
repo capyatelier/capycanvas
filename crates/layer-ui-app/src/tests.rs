@@ -8377,7 +8377,7 @@ fn increased_contrast_changes_live_control_borders_and_focus_ring_in_rendered_sc
     let (_, hc_border_w) = find_quad_at(&hc.scene, blend).expect("hc blend quad");
     let (hc_ring_color, hc_ring_w) = find_focus_ring_around(&hc.scene, blend).expect("hc focus ring");
     assert!(hc_border_w > 0.0);
-    assert!(hc_ring_w > normal_ring_w);
+    assert!(hc_ring_color[3] > normal_ring_color[3] && hc_ring_w == normal_ring_w, "libadwaita raises the ring to 80 % accent in high contrast");
     assert_ne!(hc_ring_color, normal_ring_color);
 
     let _ = session.dispatch(UiAction::SystemContrastChanged { high_contrast: false });

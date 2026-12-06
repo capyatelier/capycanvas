@@ -80,6 +80,16 @@ mod tests {
     }
 
     #[test]
+    fn focus_rings_follow_libadwaita_half_accent_inside_outline() {
+        let mut contrast = CapyTheme::light_default();
+        contrast.high_contrast = true;
+        for (theme, alpha) in [(CapyTheme::light_default(), 0.5), (contrast, 0.8)] {
+            let ring = theme.button_style(CapyButton::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE).focus_ring.unwrap();
+            assert_eq!((ring.color, ring.width, ring.offset), (theme.palette.accent.with_alpha(alpha), 2., -2.));
+        }
+    }
+
+    #[test]
     fn tooltip_text_sits_inside_the_border_and_gtk_padding() {
         let style = CapyTheme::light_default().tooltip_style(CapyClass, SurfaceTone::Opaque);
         assert_eq!((style.surface_border.width, style.pad_x, style.pad_y), (1., 11., 7.));

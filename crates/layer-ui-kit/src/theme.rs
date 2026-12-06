@@ -923,9 +923,9 @@ impl CapyTheme {
 
     fn focus_ring(&self, state: Interaction) -> Option<FocusRing> {
         state.contains(Interaction::FOCUS_VISIBLE).then_some(FocusRing {
-            color: if self.high_contrast { self.palette.text } else { self.palette.accent },
-            width: self.metrics.border.thumb + if self.high_contrast { 1.0 } else { 0.0 },
-            offset: 2.0,
+            color: self.palette.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),
+            width: self.metrics.border.thumb,
+            offset: -self.metrics.border.thumb,
         })
     }
 
