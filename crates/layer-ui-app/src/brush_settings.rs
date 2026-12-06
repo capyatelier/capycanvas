@@ -331,6 +331,40 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
     }
 }
 
+pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc: &layer_ui::Localizer) -> Option<String> {
+    use BrushItem as B;
+    use FormTarget as T;
+    use layer_ui::MessageId as M;
+    let DialogItem::Brush(brush_item) = part.item else { return None };
+    let text: &str = match (brush_item, part.target) {
+        (B::Undo, _) => return Some(loc.text(M::BRUSH_SETTINGS_UNDO).to_string()),
+        (B::Redo, _) => return Some(loc.text(M::BRUSH_SETTINGS_REDO).to_string()),
+        (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
+        (B::Close, _) => &view.close_tooltip,
+        (B::Name, _) => &view.name_tooltip,
+        (B::Type, _) => &view.brush_type.as_ref()?.description,
+        (B::Sections, T::Option(index)) => &view.sections.get(index)?.description,
+        (B::More, _) => &view.more.as_ref()?.tooltip,
+        (B::Setting(id), T::Reset) => &view.row(id)?.default_tooltip,
+        (B::Setting(id), T::Toggle(0)) if pen_toggle(view, part).is_some() => &view.row(id)?.setting.details.pen_tooltip,
+        (B::Setting(id), T::Toggle(_)) => &view.row(id)?.panel_tooltip,
+        (B::Setting(id), _) => &view.row(id)?.setting.details.description,
+        (B::Choice(id), T::Reset) => &view.choice(id)?.default_tooltip,
+        (B::Choice(id), _) => &view.choice(id)?.description,
+        (B::TipShape, T::Option(index)) => &view.tip_well.as_ref()?.shape_options.get(index)?.tooltip,
+        (B::TipShape, _) => &view.tip_well.as_ref()?.shape_description,
+        (B::TipImages, _) => &view.tip_well.as_ref()?.images_description,
+        (B::Textures, _) => &view.texture_well.as_ref()?.description,
+        (B::PenAmount(id), T::Toggle(_)) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove_tooltip,
+        (B::PenUnused, T::Option(index)) => &view.pen.unused.get(index)?.description,
+        (B::PenAdd(pen), _) => &view.pen.active.iter().find(|input| input.input == pen)?.add_tooltip,
+        (B::Dynamic(id), _) => &view.sections.iter().flat_map(|group| &group.rows).flat_map(|row| &row.setting.details.dynamics)
+            .find(|dynamic| dynamic.setting.id == id)?.setting.details.description,
+        _ => return None,
+    };
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
 fn row_menu(view: &BrushSettingsView, id: &str) -> Option<ContextMenu> {
     let items: Vec<_> = view.row(id).map(|row| &row.menu).or_else(|| view.choice(id).map(|choice| &choice.menu))?
         .iter().filter_map(|item| match item {

@@ -257,6 +257,7 @@ pub(crate) fn tooltip_for(
             }
             OverlayPart::NoticeAction { notice_id, action_id, .. } => snap?.host.notice.as_ref().filter(|n| n.id == *notice_id)?
                 .actions.iter().find(|action| action.id == *action_id)?.reason.clone(),
+            OverlayPart::Form(form) => crate::brush_settings::tooltip(snap?.brush_settings.as_deref()?, *form, loc),
             _ => None,
         },
         Part::Panel(panel, PanelPart::ToolbarTile { control, tile_id }) => snap?.toolbar_tile(panel, *tile_id, *control)

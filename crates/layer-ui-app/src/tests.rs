@@ -11197,6 +11197,12 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let slider = node(B::Setting(id), T::Slider);
     let tree = host.build_accessibility_tree();
     let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("slider row is mounted");
+    let _ = host.pointer_hover(Some(node_center(&host, slider)), 2_500_000);
+    let due = host.next_timer_ns().expect("tooltip timer armed");
+    let _ = host.tick_timers(due);
+    let tip = host.active_tooltip_popup().map(|popup| popup.kind.clone());
+    assert!(matches!(&tip, Some(ctk::PopupKind::Tooltip { text }) if *text == *row.setting.details.description), "{tip:?}");
+    let _ = host.pointer_hover(None, due + 1_000_000);
     let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
     let (left, right) = (bounds.x0 as f32 + 2.0, bounds.x1 as f32 - 2.0);
     let start = if row.setting.value > row.setting.numeric.soft_min as f32 { left } else { right };
