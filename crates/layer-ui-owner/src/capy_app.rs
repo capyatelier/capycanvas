@@ -2453,7 +2453,9 @@ mod tests {
 
         let _ = action_rx.try_iter().count();
         let mods = KeyModifiers::default();
+        let base = shared.now_ns();
         let mut click = |pt: [f32; 2], t: u64| -> Vec<RouterAction> {
+            let t = base + t;
             let mut out = Vec::new();
             router.handle(
                 RouterInput::PointerMove { position_logical: pt, scale: 1.0, modifiers: mods, time: InputTimestamp::same(t) },
