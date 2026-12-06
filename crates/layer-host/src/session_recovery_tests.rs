@@ -1212,3 +1212,40 @@ fn rec_1_released_apple_offers_the_drawings_behind_a_list_it_set_aside_in_its_wi
     }
     std::fs::remove_dir_all(sessions).unwrap();
 }
+
+#[test]
+fn rec_2_a_restore_cause_is_kept_for_the_next_start_and_cleared_only_by_an_accepted_restore() {
+    let sessions = scratch("causes");
+    place(&sessions, SessionLayout::WINDOWS, "window", &released(), &[("drawing-a", &compat("1.1.0").join("drawing-a"))]);
+    let store = sessions.join("packed").join("window").join("drawing-a");
+    let cause = || layer_core::package::session_store::restore_error(&store).unwrap();
+    let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, SessionLayout::WINDOWS).unwrap(), None).unwrap();
+    let (ticket, _) = attempt(&mut window, &[]);
+    window.end(&ticket, Err("The drawing could not be decoded".into())).unwrap();
+    assert_eq!(cause().as_deref(), Some("The drawing could not be decoded"));
+    drop(window);
+    let (mut window, _) = RecoveryWindow::open(Scripted::open(&sessions, SessionLayout::WINDOWS, [Fault::Pass, Fault::Refused]), None).unwrap();
+    let (ticket, restored) = attempt(&mut window, &[]);
+    restored.unwrap();
+    assert!(window.end(&ticket, Ok(5)).is_err());
+    assert_eq!(cause().as_deref(), Some("The drawing could not be decoded"), "a refused end keeps the saved cause");
+    assert_eq!(listed(&window), ["drawing-a"]);
+    window.end(&ticket, Ok(5)).unwrap();
+    assert_eq!(cause(), None, "an accepted restore clears it");
+    drop(window);
+    std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn rec_2_a_window_without_drawings_is_reused_instead_of_creating_another() {
+    for layout in LAYOUTS {
+        let sessions = scratch("reuse");
+        place(&sessions, layout, "empty", &serde_json::to_vec(&SessionManifest::default()).unwrap(), &[]);
+        let (window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_eq!(window.key(), "empty", "{layout:?}");
+        let storage = NativeSessionStorage::open(&sessions, layout).unwrap();
+        assert_eq!(storage.windows(&storage.scan().unwrap()).unwrap(), ["empty"], "{layout:?} no other window is left behind");
+        drop((window, storage));
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
+}

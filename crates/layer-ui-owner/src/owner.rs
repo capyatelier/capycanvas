@@ -5380,6 +5380,45 @@ mod tests {
     }
 
     #[test]
+    fn rec_2_a_failed_save_keeps_the_drawing_modified_and_an_edit_made_while_saving_outlives_the_save() {
+        let dir = std::env::temp_dir().join(format!("capy-save-states-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("drawing.capy");
+        let localization = Localizer::shared(UiLanguage::English);
+        let location = DocumentLocation { uri: format!("file://{}", path.display()), name: "drawing.capy".into() };
+        let mut session = UiSession::from_project_localized(DummyRenderer, layer_ui::new_drawing(64, 64, &localization).unwrap(),
+            Some(location), [800, 600], Platform::Gtk, localization).unwrap();
+        let is_save = |r: &layer_ui::HostRequest| matches!(r.kind, layer_ui::HostRequestKind::Document { request: layer_ui::DocumentRequest::Save { .. } });
+        let add_layer = |session: &mut UiSession<DummyRenderer>| { session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer }).unwrap(); };
+        let start = |session: &mut UiSession<DummyRenderer>| {
+            session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::SaveDocument }).unwrap();
+            let id = session.state().requests.iter().find(|r| is_save(r)).unwrap().id;
+            let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
+            (id, requests::CapturedSave::new(session, id, destination).unwrap())
+        };
+        let job = AtomicBool::new(false);
+        add_layer(&mut session);
+        let (id, save) = start(&mut session);
+        let failed = save.write(&job, |_, _| Err("The disk is full".into()));
+        requests::finish_save(&mut session, id, failed, &job).unwrap();
+        assert!(session.state().document_file.modified, "a failed save keeps the drawing modified");
+        assert!(session.state().host_error.is_some(), "a failed save is reported");
+        assert!(!path.exists());
+        let (id, save) = start(&mut session);
+        add_layer(&mut session);
+        let written = save.write(&job, |_, _| Ok(None));
+        assert!(written.is_ok(), "the retry writes the drawing");
+        requests::finish_save(&mut session, id, written, &job).unwrap();
+        assert!(path.exists());
+        assert!(session.state().document_file.modified, "an edit made while saving is still unsaved");
+        let (id, save) = start(&mut session);
+        let written = save.write(&job, |_, _| Ok(None));
+        requests::finish_save(&mut session, id, written, &job).unwrap();
+        assert!(!session.state().document_file.modified, "the next save covers it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn preference_edits_save_through_the_settings_request_and_reload_with_released_keys() {
         use layer_ui::{HostRequestKind, PreferenceAction, PreferenceKind, PreferenceValue, Settings, SettingsPage};
         let dir = std::env::temp_dir().join(format!("capy-settings-{}", layer_core::PortableId::random()));
