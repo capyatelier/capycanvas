@@ -2955,3 +2955,30 @@ fn spawned_release_and_queued_switch_progress_without_double_tick() {
 
 #[path = "phone_restore_command_tests.rs"]
 mod phone_restore_commands;
+#[test]
+fn a_pending_switch_admits_only_host_reports_and_the_end_of_held_gestures_and_contacts() {
+    use layer_ui::{CommandId, ContactPhase, DockItem, WorkspaceCommand};
+    let mut f = Fixture::new();
+    let original = f.controller.view.id.clone().unwrap();
+    f.input(serde_json::json!({"type":"form","action":{"type":"new"}}));
+    f.input(serde_json::json!({"type":"submit","name":"Painting"}));
+    let now = f.backend.now.get();
+    let drag = |phase| UiAction::DragWorkspace { item: DockItem::Group { group: 1 }, phase, position: [10., 10.], viewport: [1200., 900.], tabs: Default::default() };
+    let refused = [drag(ContactPhase::Down), drag(ContactPhase::Move), UiAction::Invoke { command: CommandId::AddLayer }];
+    let admitted = [drag(ContactPhase::Up), drag(ContactPhase::Cancel), UiAction::CompleteRequest { id: 1, error: None },
+        UiAction::WorkspaceManager { command: WorkspaceCommand::Manage }];
+    assert!(refused.iter().chain(&admitted).all(|action| f.controller.admits(action, now)));
+    let (release, gate) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(gate);
+    f.input(serde_json::json!({"type":"switch","id":original}));
+    assert!(f.controller.view.busy);
+    assert!(refused.iter().all(|action| !f.controller.admits(action, now)));
+    assert!(admitted.iter().all(|action| f.controller.admits(action, now)));
+    assert!([ContactPhase::Down, ContactPhase::Move].iter().all(|contact| !f.controller.admits(contact, now)));
+    assert!([ContactPhase::Up, ContactPhase::Cancel].iter().all(|contact| f.controller.admits(contact, now)));
+    let _ = release.try_send(());
+    f.pump();
+    assert_eq!(f.controller.view.id.as_deref(), Some(original.as_str()));
+    assert!(refused.iter().all(|action| f.controller.admits(action, now)));
+    assert!(f.controller.admits(&ContactPhase::Down, now));
+}

@@ -318,16 +318,7 @@ impl NativeWorkspaces {
         if self.paused.get() {
             return false;
         }
-        let controller = self.controller.borrow();
-        let Some(controller) = controller.as_ref() else {
-            return true;
-        };
-        let view = &controller.view;
-        !view.busy
-            && !view.owner_lost
-            && !view.closing
-            && !view.closed
-            && (!view.ready || controller.manager.lease_valid(now_ms()))
+        self.controller.borrow().as_ref().is_none_or(|controller| controller.accepts_input(now_ms()))
     }
     fn render(&self, w: &Rc<Workspace>) {
         let Some(view) = self

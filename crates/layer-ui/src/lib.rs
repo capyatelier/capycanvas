@@ -2140,6 +2140,36 @@ impl UiAction {
     }
 }
 
+pub trait WorkspaceAdmission {
+    fn admitted_while_workspace_busy(&self) -> bool;
+}
+
+impl WorkspaceAdmission for UiAction {
+    fn admitted_while_workspace_busy(&self) -> bool {
+        self.is_host_report()
+            || matches!(
+                self,
+                Self::WorkspaceManager { .. }
+                    | Self::Invoke { command: CommandId::ApplyTransform | CommandId::CancelTransform }
+                    | Self::DragWorkspace { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | Self::DragDivider { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+                    | Self::ResizeFloating { phase: ContactPhase::Up | ContactPhase::Cancel, .. }
+            )
+    }
+}
+
+impl WorkspaceAdmission for ContactPhase {
+    fn admitted_while_workspace_busy(&self) -> bool {
+        matches!(self, Self::Up | Self::Cancel)
+    }
+}
+
+impl WorkspaceAdmission for layer_engine::PenPhase {
+    fn admitted_while_workspace_busy(&self) -> bool {
+        matches!(self, Self::Up | Self::Cancel)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactPhase {

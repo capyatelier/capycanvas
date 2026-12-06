@@ -10,7 +10,7 @@ pub use saved_data::*;
 use layer_render::CanvasRenderer;
 use layer_ui::{
     CustomizationAction, DockLayout, HostRequestKind, LayoutChange, LayoutRead, LayoutRevision, Panel, PanelConfig, Platform,
-    PreparedWorkspace, UiAction, UiChange, UiSession, WorkspaceCommand, regions,
+    PreparedWorkspace, UiAction, UiChange, UiSession, WorkspaceAdmission, WorkspaceCommand, regions,
 };
 use std::{
     collections::VecDeque,
@@ -372,6 +372,13 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.resume_key = Some(key);
         self.initialize(now);
         self
+    }
+    pub fn accepts_input(&self, now: u64) -> bool {
+        let view = &self.view;
+        !view.busy && !view.owner_lost && !view.closing && !view.closed && (!view.ready || self.manager.lease_valid(now))
+    }
+    pub fn admits(&self, input: &impl WorkspaceAdmission, now: u64) -> bool {
+        input.admitted_while_workspace_busy() || self.accepts_input(now)
     }
     pub fn with_mobile_browser(self, mobile: bool) -> Self {
         self.manager.initial_workspace.set(layer_ui::WorkspacePreset::initial(self.manager.platform, mobile));

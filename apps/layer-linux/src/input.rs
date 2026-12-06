@@ -7,7 +7,7 @@ use glib::translate::IntoGlib;
 use gtk::{gdk, glib};
 use layer_core::Point;
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
-use layer_ui::{ContactPhase, Modifiers, PenButton, PointerButton, PointerKind, TouchPolicy, UiInput};
+use layer_ui::{ContactPhase, Modifiers, PenButton, PointerButton, PointerKind, TouchPolicy, UiInput, WorkspaceAdmission};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
@@ -1066,9 +1066,7 @@ impl Input {
         });
     }
     pub(crate) fn send(&self, workspace: &Rc<Workspace>, event: PenEvent) {
-        if !workspace.workspaces.accepts_input(workspace)
-            && !matches!(event.phase, PenPhase::Up | PenPhase::Cancel)
-        {
+        if !event.phase.admitted_while_workspace_busy() && !workspace.workspaces.accepts_input(workspace) {
             return;
         }
         self.deliver(workspace, event);

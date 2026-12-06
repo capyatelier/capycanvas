@@ -2410,37 +2410,7 @@ impl Workspace {
                 return;
             }
         self.remember_command_focus();
-        // Display-wide settings arrive from the host, including while another
-        // window owns this workspace or its layout is still loading.
-        if !matches!(
-            &action,
-            UiAction::WorkspaceManager { .. }
-                | UiAction::MeasureColumnDrawers { .. }
-                | UiAction::MeasureDrawerTiles { .. }
-                | UiAction::Invoke {
-                    command: CommandId::ApplyTransform | CommandId::CancelTransform
-                }
-                | UiAction::DragWorkspace {
-                    phase: ContactPhase::Up | ContactPhase::Cancel,
-                    ..
-                }
-                | UiAction::DragDivider {
-                    phase: ContactPhase::Up | ContactPhase::Cancel,
-                    ..
-                }
-                | UiAction::ResizeFloating {
-                    phase: ContactPhase::Up | ContactPhase::Cancel,
-                    ..
-                }
-                | UiAction::MeasureColumnScroll { .. }
-                | UiAction::MeasurePanels { .. }
-                | UiAction::MeasureTitlebar { .. }
-                | UiAction::MeasureHeader { .. }
-                | UiAction::SystemThemeChanged { .. } | UiAction::SystemMotionChanged { .. } | UiAction::SystemContrastChanged { .. }
-                | UiAction::RestoreSettings { .. }
-                | UiAction::WindowFullscreen { .. }
-        ) && !self.workspaces.accepts_input(self)
-        {
+        if !action.admitted_while_workspace_busy() && !self.workspaces.accepts_input(self) {
             return;
         }
         if self.workspaces.starting()

@@ -1788,6 +1788,11 @@ impl OwnerRuntime {
             self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
             return;
         }
+        if !self.workspace_admits(&action) {
+            self.batch_force_notify = true;
+            self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
+            return;
+        }
         let now_ns = self.now_ns();
         self.note_action_continuity(&action, now_ns);
         let moving = matches!(
@@ -1887,6 +1892,10 @@ impl OwnerRuntime {
         let changed = self.apply_workspace_change(change);
         self.advance_window_close();
         changed
+    }
+
+    fn workspace_admits(&self, input: &impl layer_ui::WorkspaceAdmission) -> bool {
+        self.workspaces.as_ref().is_none_or(|controller| controller.admits(input, wall_now_ms()))
     }
 
     fn surface_host_error(&mut self, error: String) {
@@ -2945,6 +2954,9 @@ impl OwnerLoopState {
         for sample in batch.samples.as_slice() {
             self.rt.pen_sequence += 1;
             let event = PenEvent { view_revision, ..PenEvent::from_sample(&batch, sample, self.rt.pen_sequence) };
+            if !self.rt.workspace_admits(&event.phase) {
+                continue;
+            }
             match batch.kind {
                 content_input::BatchKind::Real => self.handle_pen_event(event, pen_down_arrived, immediate_expedite),
                 content_input::BatchKind::Predicted => {
@@ -3044,6 +3056,7 @@ impl OwnerLoopState {
                 self.rt.session.cursor_input(event);
                 self.rt.update_cursor();
             }
+            OwnerMsg::Pointer { phase, .. } if !self.rt.workspace_admits(&phase) => {}
             OwnerMsg::Pointer { id, phase, button, position_physical, time_ns } => {
                 if phase == ContactPhase::Down {
                     self.rt.focus_canvas_if_needed();
@@ -3147,6 +3160,9 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::ChromeChanged => self.rt.needs_present = true,
+            OwnerMsg::Dispatch(action, reply) if !self.rt.workspace_admits(&action) => {
+                let _ = reply.send(Ok(()));
+            }
             OwnerMsg::Dispatch(action, reply) => {
                 self.rt.flush_batch_snapshot();
                 let now_ns = self.rt.now_ns();
@@ -3485,6 +3501,7 @@ impl ModelApp for OwnerLoopState {
                 OwnerMsg::Contact { batch, info } => self.handle_contact(batch, &info, &mut pen_down_arrived, &mut immediate_expedite),
                 OwnerMsg::Touch(contacts) => {
                     for contact in contacts {
+                        if !self.rt.workspace_admits(&contact.phase) { continue; }
                         if contact.phase == ContactPhase::Down {
                             self.rt.focus_canvas_if_needed();
                         }

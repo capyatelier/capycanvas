@@ -3287,29 +3287,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended && !continuing_effect_gesture && !Self::action_without_renderer(&action) {
             return Err(renderer_lifecycle::PAINTING_UNAVAILABLE.into());
         }
-        if self.workspace_read_only
-            && !continuing_effect_gesture
-            && !action.is_host_report()
-            && !matches!(
-                &action,
-                UiAction::WorkspaceManager { .. }
-                    | UiAction::Invoke {
-                        command: CommandId::ApplyTransform | CommandId::CancelTransform
-                    }
-                    | UiAction::DragWorkspace {
-                        phase: ContactPhase::Up | ContactPhase::Cancel,
-                        ..
-                    }
-                    | UiAction::DragDivider {
-                        phase: ContactPhase::Up | ContactPhase::Cancel,
-                        ..
-                    }
-                    | UiAction::ResizeFloating {
-                        phase: ContactPhase::Up | ContactPhase::Cancel,
-                        ..
-                    }
-            )
-        {
+        if self.workspace_read_only && !continuing_effect_gesture && !action.admitted_while_workspace_busy() {
             return Err(if self.managed_workspace.is_none() {
                 "The workspace is still loading. Try again when it is ready."
             } else {
