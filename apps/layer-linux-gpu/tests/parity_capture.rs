@@ -364,7 +364,7 @@ fn with_native_workspace(run: impl FnOnce(&CaptureContext<'_>, &mut RemoteInput,
 
     InputDriver::ready(&input);
     InputDriver::perform(&mut input, &[DriverInput::WaitMs { ms: 200 }]);
-    let phone = app.shared.model.snapshot.load_full().as_ref().as_ref().is_some_and(|snapshot| snapshot.phone_bar.is_some());
+    let phone = layer_ui::phone_window(size.map(|v| v as f32));
 
     if fixture != "none" && !fixture.is_empty() {
         app.open_photo(PathBuf::from(&fixture))
