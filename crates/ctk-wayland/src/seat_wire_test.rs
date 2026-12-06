@@ -4,12 +4,14 @@ use wayland_client::protocol::{wl_callback, wl_compositor, wl_display};
 
 const GLOBALS: [&str; 3] = ["wl_compositor", "xdg_wm_base", "wl_seat"];
 const VERSIONS: [u32; 3] = [6, 6, 9];
+const TABLET_GLOBAL: u32 = 9;
 
 struct SeatServer {
     socket: UnixStream,
     registry: u32,
     globals: [u32; 4],
     color_version: Option<u32>,
+    tablet_manager: Option<u32>,
     surface: u32,
     devices: [u32; 3],
     created: Vec<u32>,
@@ -19,7 +21,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, registry: 0, globals: [0; 4], color_version: None, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -32,15 +34,22 @@ impl SeatServer {
 
     fn announce_globals(&mut self) {
         let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
-        for (index, (name, version)) in globals.enumerate() {
-            let mut bytes = name.as_bytes().to_vec();
-            bytes.push(0);
-            let mut args = vec![index as u32 + 1, bytes.len() as u32];
-            bytes.resize(bytes.len().next_multiple_of(4), 0);
-            args.extend(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes));
+        let tablet = self.tablet_manager.map(|_| (TABLET_GLOBAL, "zwp_tablet_manager_v2", 1));
+        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet) {
+            let mut args = vec![name];
+            args.extend(Self::string(interface));
             args.push(version);
             self.event(self.registry, wl_registry::EVT_GLOBAL_OPCODE, &args);
         }
+    }
+
+    fn string(text: &str) -> Vec<u32> {
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        let mut args = vec![bytes.len() as u32];
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+        args.extend(bytes.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes));
+        args
     }
 
     fn request(&mut self) -> (u32, u16, Vec<u32>) {
@@ -58,6 +67,8 @@ impl SeatServer {
                 wl_display::REQ_SYNC_OPCODE => self.event(args[0], wl_callback::EVT_DONE_OPCODE, &[0]),
                 _ => panic!("unexpected wl_display request {opcode}"),
             }
+        } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && args[0] == TABLET_GLOBAL {
+            self.tablet_manager = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE {
             let global = args[0] as usize - 1;
             self.globals[global] = *args.last().unwrap();
@@ -282,6 +293,50 @@ fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_ow
     assert!(shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupPointerClick {
         slot: PopupSlot::Menu, generation: 4, position_logical: [20., 22.], ..
     })));
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
+
+struct PenContacts(mpsc::Sender<(PenPhase, content_input::SampleFlags)>);
+impl ContentEventSink for PenContacts {
+    fn on_content_event(&self, event: RoutedContentEvent) {
+        if let RoutedContentEvent::Contact { batch, .. } = event { self.0.send((batch.last().phase, batch.flags)).unwrap(); }
+    }
+}
+
+#[test]
+fn display_tablet_tool_cursor_follows_the_decision_while_drawing() {
+    use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.tablet_manager = Some(0);
+    let (pen_tx, pen_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(PenContacts(pen_tx)));
+    let mut manager = 0;
+    while manager == 0 || server.devices.contains(&0) {
+        if let (object, zwp_tablet_manager_v2::REQ_GET_TABLET_SEAT_OPCODE, args) = server.request()
+            && Some(object) == server.tablet_manager { manager = args[0]; }
+    }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let (tablet, tool) = (0xff00_0000, 0xff00_0001);
+    server.event(manager, zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE, &[tablet]);
+    server.event(tablet, zwp_tablet_v2::EVT_NAME_OPCODE, &SeatServer::string("ctk wire display pen"));
+    server.event(tablet, zwp_tablet_v2::EVT_DONE_OPCODE, &[]);
+    server.event(manager, zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE, &[tool]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_TYPE_OPCODE, &[0x140]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_DONE_OPCODE, &[]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE, &[300, tablet, server.surface]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[200 << 8, 200 << 8]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[1]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[301]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[2]);
+    server.roundtrip(302);
+    let contacts: Vec<_> = pen_rx.try_iter().collect();
+    assert_eq!(contacts.last().map(|(phase, _)| *phase), Some(PenPhase::Down));
+    assert!(contacts.iter().all(|(_, flags)| !flags.contains(content_input::SampleFlags::INDIRECT_POINTER)), "a display tablet is a screen pointer");
+    ready.shell.send(ShellCmd::SetCursor(CursorIcon::Hidden));
+    assert_eq!(server.wait_request(tool, zwp_tablet_tool_v2::REQ_SET_CURSOR_OPCODE), [300, 0, 0, 0],
+        "the drawing tool hides its own cursor with its proximity serial");
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }
