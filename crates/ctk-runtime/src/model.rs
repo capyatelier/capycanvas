@@ -202,6 +202,10 @@ impl<A: ModelApp> ModelLoop<A> {
     pub fn new(app: A, inbox: Inbox<A::Msg>) -> Self {
         Self { app, inbox }
     }
+
+    pub fn app(&self) -> &A {
+        &self.app
+    }
 }
 
 impl<A: ModelApp + 'static> LoopBody for ModelLoop<A> {

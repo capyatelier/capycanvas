@@ -1,4 +1,6 @@
 mod requests;
+#[cfg(test)]
+mod fixture;
 pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
 
@@ -2793,28 +2795,39 @@ impl OwnerRuntime {
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
     ) -> Result<Self, String> {
-        let platform = init.services.platform();
         let saved_settings = init.services.storage_roots().ok().flatten().and_then(|roots| layer_host::storage::read_saved_settings(&roots.settings()));
         let localization = match saved_settings.as_deref() {
             Some(saved) => layer_ui::launch_localization(saved, &[]),
             None => Localizer::shared(UiLanguage::English),
         };
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
-        let color = startup_doc.composition().color;
-        let latency_trace = init
-            .services
-            .wants_launch_probe()
-            .then(|| Arc::new(LatencyTrace::new()));
         let renderer = RenderWorker::new_with_host(
             init.loop_host.as_ref(),
             init.services.canvas_platform(),
             init.parent.clone(),
             Some(Box::new(init.surface_lease.clone())),
             wake.clone(),
-            color,
+            startup_doc.composition().color,
             localization.clone(),
             None,
         )?;
+        Self::with_renderer(init, shared, owner_tx, wake, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
+    }
+
+    fn with_renderer(
+        init: OwnerInit,
+        shared: Arc<SharedState>,
+        owner_tx: OwnerSender,
+        wake: Arc<dyn WakeHost>,
+        ui_tx: CapyUiSender,
+        comp_tx: CompSender,
+        (renderer, startup_doc, localization, saved_settings): (RenderWorker, layer_core::Document, Arc<Localizer>, Option<String>),
+    ) -> Result<Self, String> {
+        let platform = init.services.platform();
+        let latency_trace = init
+            .services
+            .wants_launch_probe()
+            .then(|| Arc::new(LatencyTrace::new()));
         renderer.clock.set_dedicated_owner(true);
         renderer.set_latency_trace(latency_trace.clone());
         let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
@@ -4124,6 +4137,21 @@ mod tests {
     use super::requests::{Opened, read_open};
     use ctk_runtime::services::FileHandle;
     use layer_ui::Platform;
+
+    #[test]
+    fn launch_readiness_that_arrives_while_the_owner_is_idle_asks_for_the_frame_that_requests_the_launch() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(64);
+        assert_eq!(owner.worker.take_launch_requests().into_iter().flatten().count(), 0, "a canvas that shows no drawing has no launch frame");
+        owner.worker.show_drawing();
+        owner.deliver();
+        assert_eq!(owner.frame_demand(), Demand::Work, "readiness that arrives while the owner is idle needs an owner frame");
+        owner.turn();
+        assert_eq!(owner.worker.take_launch_requests().into_iter().flatten().count(), 1, "that frame requests the launch frame");
+        owner.settle(64);
+    }
 
     #[test]
     fn coalesce_owner_batch_keeps_latest_continuous_controls_and_preserves_barriers() {

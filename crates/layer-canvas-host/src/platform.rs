@@ -36,8 +36,8 @@ impl CanvasPlatform {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test() -> Self {
         Self {
             instance_descriptor: || {
                 let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -57,7 +57,7 @@ impl CanvasPlatform {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_now_ns() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64

@@ -63,6 +63,12 @@ impl SyntheticClock {
     }
 }
 
+impl ctk_runtime::platform::RuntimeClock for SyntheticClock {
+    fn now_ns(&self) -> u64 {
+        SyntheticClock::now_ns(self)
+    }
+}
+
 impl Default for SyntheticClock {
     fn default() -> Self {
         Self::new(DEFAULT_INITIAL_TIME_NS, DEFAULT_REFRESH_HZ)

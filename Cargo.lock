@@ -2450,6 +2450,7 @@ dependencies = [
  "arc-swap",
  "content-input",
  "ctk",
+ "ctk-headless",
  "ctk-render",
  "ctk-runtime",
  "ctk-scene",

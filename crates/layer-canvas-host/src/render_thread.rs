@@ -1288,6 +1288,16 @@ impl RenderWorker {
         renderer.thread = Some(WorkerThread { join, exited });
         Ok(renderer)
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn detached(color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>, waker: Arc<dyn LoopWaker>) -> (Self, DetachedWorker) {
+        let (mut worker, commands, chrome, replies) = Self::channels(CanvasPlatform::test(), color, wake, waker);
+        worker.initialized = true;
+        let detached = DetachedWorker {
+            commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(),
+            startup_generation: 0, launch_requests: Vec::new(),
+        };
+        (worker, detached)
+    }
     fn channels(platform: CanvasPlatform, color: layer_core::color::DocumentColor, wake: Arc<dyn WakeHost>, waker: Arc<dyn LoopWaker>) -> (Self, mpsc::Receiver<Command>, mpsc::Receiver<ChromeUpdate>, mpsc::Sender<Reply>) {
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         let proof_owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
@@ -2157,6 +2167,42 @@ impl CanvasRenderer for RenderWorker {
         }
         self.canvas_transition_dirty = false;
         Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub struct DetachedWorker {
+    commands: mpsc::Receiver<Command>,
+    _chrome: mpsc::Receiver<ChromeUpdate>,
+    replies: mpsc::Sender<Reply>,
+    report: Arc<FrameReport>,
+    in_flight: Arc<AtomicUsize>,
+    startup_generation: u64,
+    launch_requests: Vec<Option<u64>>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl DetachedWorker {
+    pub fn handle_commands(&mut self) {
+        while let Ok(command) = self.commands.try_recv() {
+            match command {
+                Command::Startup(generation, _) => self.startup_generation = generation,
+                Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
+                Command::Frame(..) => { self.in_flight.fetch_sub(1, Ordering::AcqRel); }
+                _ => {}
+            }
+        }
+        self.report.settled.store(true, Ordering::Release);
+        self.report.handled.store(self.report.sent.load(Ordering::Acquire), Ordering::Release);
+    }
+    pub fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
+        let _ = self.replies.send(Reply::Startup(self.startup_generation, progress, HashMap::new()));
+    }
+    pub fn show_drawing(&self) {
+        self.report.showing_drawing.store(true, Ordering::Release);
+    }
+    pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
+        std::mem::take(&mut self.launch_requests)
     }
 }
 

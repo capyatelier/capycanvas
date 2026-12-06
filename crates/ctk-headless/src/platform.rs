@@ -29,14 +29,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
-struct RuntimeClockAdapter(Arc<SyntheticClock>);
-
-impl RuntimeClock for RuntimeClockAdapter {
-    fn now_ns(&self) -> u64 {
-        self.0.now_ns()
-    }
-}
-
 struct HeadlessLoopWaker {
     clock: Arc<SyntheticClock>,
     driver: HeadlessPresentationDriver,
@@ -493,7 +485,7 @@ impl HeadlessRuntimePlatform {
 
 impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
-        Arc::new(RuntimeClockAdapter(self.clock.clone()))
+        self.clock.clone()
     }
 
     fn create_loop_waker(&self) -> Result<Arc<dyn LoopWaker>, String> {

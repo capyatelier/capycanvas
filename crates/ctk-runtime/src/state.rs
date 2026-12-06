@@ -901,7 +901,7 @@ impl<S: Send + Sync + 'static> SharedState<S> {
         }
     }
 
-    fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
         Self::with_clocks(clock, Arc::new(NullPresentationClock))
     }
 
