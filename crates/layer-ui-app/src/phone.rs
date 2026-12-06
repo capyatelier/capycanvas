@@ -7,7 +7,8 @@ use layer_ui::{
 };
 use layer_ui_kit::bounds_to_rect;
 use layer_ui_kit::components::brush_slider::{
-    BrushSliderEvent, BrushSliderState, BrushSliderTile, bookmark_values_for, toolbar_binding_value,
+    BrushSliderEvent, BrushSliderPreviewSpec, BrushSliderState, BrushSliderTile, bookmark_values_for, paint_brush_slider_preview,
+    toolbar_binding_value,
 };
 use layer_ui_kit::components::header::phone::{
     PhoneBarContent, PhonePart, PhoneSlider, mount_phone_bar, phone_slider_geometry,
@@ -30,10 +31,11 @@ pub(crate) struct PhoneComponent {
     scrub: Option<(usize, f32)>,
     reorder: Option<(ReorderDrag<u32>, PhoneBarContact)>,
     capy: Option<ReorderDrag<()>>,
+    pub(crate) output: crate::panel_ctx::PanelRenderOutput,
 }
 
 impl Default for PhoneComponent {
-    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None, reorder: None, capy: None } }
+    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None, reorder: None, capy: None, output: Default::default() } }
 }
 
 pub(crate) fn gesture_offers(part: PhonePart) -> Option<GestureOffers> {
@@ -123,7 +125,29 @@ impl PhoneComponent {
         };
         let (mode, backdrop) = state.glass.surface_state(GlassSurfaceId::Header, false);
         let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &f.theme, &content, GlassState::new(mode, backdrop));
+        self.output.requested_toolbar_stamp = self.paint_preview(out, snap, layout, f, &state.panels.shared);
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts)));
+    }
+
+    fn paint_preview(&self, out: &mut CapyPaintCtx<'_>, snap: &UiSnapshot, layout: &PhoneLayout, f: &crate::host::BuildFrameCtx<'_>,
+        shared: &crate::panels::PanelSharedData) -> bool {
+        let Some(index) = self.slider.preview_tile().map(|tile| tile as usize).filter(|_| self.slider.is_dragging()) else { return false };
+        let binding = binding(index);
+        let value = self.scrub.filter(|(i, _)| *i == index).map_or_else(|| slider_value(snap, binding), |(_, v)| v);
+        let geometry = phone_slider_geometry(layout, index);
+        let camera = &snap.camera;
+        let scale = (camera.viewport[0] as f32 / f.viewport[0]).max(f32::EPSILON);
+        let overlay = out.begin_overlay();
+        paint_brush_slider_preview(out, &f.theme, &BrushSliderPreviewSpec {
+            control: PhoneLayout::SLIDERS[index], tile_style: layer_ui::TileStyle::Medium,
+            axis: if layout.edge == layer_ui::Edge::Top { layer_ui::Axis::Horizontal } else { layer_ui::Axis::Vertical },
+            value, handle_rect: geometry.thumb_rect_at(resolve_slider_fill_and_text(&binding.numeric(), value).0),
+            strip_rect: bounds_to_rect([layout.size, layout.strength][index]), viewport: Rect::from_size(f.viewport),
+            stamp_texture: shared.toolbar_stamp.map(|(id, w, h, extent, _)| (id, w, h, extent, camera.zoom / scale)),
+            bookmarked: false, bookmark_state: Interaction::NONE, localizer: &snap.settings.localization,
+        });
+        out.end_overlay(overlay);
+        true
     }
 
     pub(crate) fn handle_pointer(

@@ -592,6 +592,7 @@ pub(crate) fn build_scene_inner(
         let (panel_out, tab_allocation) = match comp {
             CapyComponent::Group(_, surface) | CapyComponent::Drawer(_, surface) => (Some(&surface.panel_output), surface.tabs.allocation()),
             CapyComponent::Bubble(b) => (b.panel_output.as_deref(), None),
+            CapyComponent::Phone(p) => (Some(&p.output), None),
             _ => (None, None),
         };
         if let Some(out) = panel_out { output.merge_from(out, tr, inventory.as_deref_mut()); }

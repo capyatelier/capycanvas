@@ -432,3 +432,20 @@ fn capy_joins_its_open_menu_and_its_drawer_with_the_bridge_corners() {
     phone.apply([UiAction::Phone { action: PhoneAction::Panel { panel: layer_ui::Panel::Layers } }]);
     assert!(phone.session.state().customization.drawer.is_some() && joined(&mut phone), "and those facing a drawer opened from it");
 }
+
+#[test]
+fn scrubbing_a_phone_slider_shows_its_value_and_brush_preview_until_release() {
+    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    let size = phone.layout().size;
+    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
+    touch(&mut phone, ContactPhase::Down, start, 1_000_000);
+    touch(&mut phone, ContactPhase::Move, [start[0] + 30., start[1]], 16_000_000);
+    let scrubbing = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
+    assert!(scrubbing.panels.requested_toolbar_stamp, "the preview asks for the brush stamp while scrubbing");
+    let cards = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter()
+        .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.max_y() <= size.y && rect.width > size.height)).count();
+    assert!(cards(&scrubbing.scene) > 0, "the value card sits above the Capy bar beside the handle");
+    touch(&mut phone, ContactPhase::Up, [start[0] + 30., start[1]], 16_000_000);
+    let released = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
+    assert!(!released.panels.requested_toolbar_stamp && cards(&released.scene) == 0, "the preview closes on release");
+}
