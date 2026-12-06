@@ -689,7 +689,7 @@ pub fn paint_layer_icon<T, O>(
         if bg.0[3] > 0.001 {
             ctx.declare(rect)
                 .fill(bg)
-                .radii(Radii::uniform(theme.metrics.radius.sm))
+                .radii(Radii::uniform(theme.metrics.radius.control))
                 .shape(theme.metrics.radius.corner_shape)
                 .finish();
         }
@@ -1030,6 +1030,14 @@ mod tests {
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, fill, .. } if *r == rect && *fill == theme.palette.text.with_alpha(alpha).0)));
             assert_eq!(cmds.iter().filter(|c| matches!(c, DrawCmd::StrokeQuad { .. })).count(), 1, "only the border ring");
         }
+    }
+
+    #[test]
+    fn row_icon_hover_uses_the_dock_button_control_radius() {
+        let theme = CapyTheme::dark_default();
+        let rect = Rect::new(6.0, 2.0, 26.0, 36.0);
+        let cmds = paint_with(|ctx, t| paint_layer_icon(ctx, t, rect, "layer-eye-symbolic", 16.0, LayerIconTone::Row, Interaction::HOVER));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect: r, radii, .. } if *r == rect && *radii == Radii::uniform(theme.metrics.radius.control))));
     }
 
     #[test]
