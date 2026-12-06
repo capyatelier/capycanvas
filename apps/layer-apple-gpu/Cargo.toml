@@ -1,0 +1,27 @@
+[package]
+name = "layer-apple-gpu"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+layer-core = { path = "../../crates/layer-core" }
+layer-color = { path = "../../crates/layer-color" }
+layer-host = { path = "../../crates/layer-host" }
+layer-render-wgpu = { path = "../../crates/layer-render-wgpu" }
+layer-ui = { path = "../../crates/layer-ui" }
+layer-canvas-host = { path = "../../crates/layer-canvas-host" }
+layer-ui-owner = { path = "../../crates/layer-ui-owner" }
+wgpu.workspace = true
+ctk-apple = { path = "../../crates/ctk-apple" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+layer-ui-app = { path = "../../crates/layer-ui-app" }
+dispatch2 = { version = "0.3.1", default-features = false, features = ["std", "objc2"] }
+objc2 = "0.6.4"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSEvent", "NSGraphics", "NSGraphicsContext", "NSResponder", "NSView", "NSWindow"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFCGTypes", "CFData"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGDataProvider", "CGImage", "CGWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSProcessInfo"] }
+png = "0.18"

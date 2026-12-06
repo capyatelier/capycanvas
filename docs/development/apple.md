@@ -167,6 +167,26 @@ open -n --env CAPY_STORAGE_DIR=capy-try-tool-panel \
   apps/layer-apple/DerivedData/Build/Products/Debug/CapyCanvas-Mac.app
 ```
 
+### GPU UI app
+
+`apps/layer-apple-gpu` runs the shared ctk app through the `crates/ctk-apple`
+AppKit and UIKit shell, without Xcode. Cargo builds the executable and
+`bundle.sh` wraps it with `macOS/Info.plist` or `iOS/Info.plist` under the
+private identity `art.capycanvas.ctkbringup`:
+
+```sh
+cargo build --release -p layer-apple-gpu --bin layer-apple-gpu
+sh apps/layer-apple-gpu/bundle.sh macos target/release/layer-apple-gpu CapyGPU.app
+open -n CapyGPU.app
+IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --target aarch64-apple-ios-sim -p layer-apple-gpu --bin layer-apple-gpu
+sh apps/layer-apple-gpu/bundle.sh ios target/aarch64-apple-ios-sim/release/layer-apple-gpu CapyGPU.app
+xcrun simctl install SIMULATOR_ID CapyGPU.app && xcrun simctl launch SIMULATOR_ID art.capycanvas.ctkbringup
+```
+
+The `native_journey` example clicks chrome and draws with synthetic AppKit
+mouse events and saves captures of its own window to `CAPY_JOURNEY_OUT`; bundle
+and `open` it the same way.
+
 ## Editor integration
 
 Swift presents shared state and forwards native input. Keep these contracts when

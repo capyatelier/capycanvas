@@ -2075,6 +2075,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-apple-gpu"
+version = "1.1.0"
+dependencies = [
+ "ctk-apple",
+ "dispatch2",
+ "layer-canvas-host",
+ "layer-color",
+ "layer-core",
+ "layer-host",
+ "layer-render-wgpu",
+ "layer-ui",
+ "layer-ui-app",
+ "layer-ui-owner",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "png 0.18.1",
+ "wgpu",
+]
+
+[[package]]
 name = "layer-apple-link"
 version = "1.1.0"
 dependencies = [
@@ -2917,6 +2940,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
+ "bitflags 2.13.1",
  "dispatch2",
  "objc2",
  "objc2-core-foundation",

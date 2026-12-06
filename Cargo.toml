@@ -39,6 +39,7 @@ members = [
     "apps/layer-windows/native",
     "apps/layer-windows/native/link",
     "apps/layer-windows-gpu",
+    "apps/layer-apple-gpu",
 ]
 resolver = "2"
 exclude = ["vendor/wgpu-core", "vendor/wgpu", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/image-webp", "vendor/rav1d", "vendor/rust_h265", "vendor/moxcms", "vendor/accesskit_windows", "fuzz"]
