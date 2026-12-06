@@ -3134,7 +3134,7 @@ mod tests {
         let surround=host.session.state().palette.surround_linear;
         let gpu=host.session.engine().backend().0.as_ref().unwrap();
         let mut presenter=layer_render_wgpu::ViewportPresenter::for_renderer(gpu,wgpu::TextureFormat::Rgba8UnormSrgb);
-        let hidden=presenter.readback_rgba8(gpu,view,surround).unwrap();
+        let hidden=pollster::block_on(presenter.readback_rgba8(gpu,view,surround)).unwrap();
         let (notify,notified)=mpsc::channel();
         host.set_wake(Arc::new(move || {let _=notify.send(());}));
         host.dispatch(UiAction::Layer {action:layer_ui::LayerAction::Visibility {id:layer_ui::occurrence_token(id),value:true}}).unwrap();
@@ -3151,7 +3151,7 @@ mod tests {
         }
         host.close_wake();
         let gpu=host.session.engine().backend().0.as_ref().unwrap();
-        let shown=presenter.readback_rgba8(gpu,view,surround).unwrap();
+        let shown=pollster::block_on(presenter.readback_rgba8(gpu,view,surround)).unwrap();
         assert!(hidden.bytes!=shown.bytes,"the resumed first-show frame must display its saved-selection tint");
     }
     #[test]

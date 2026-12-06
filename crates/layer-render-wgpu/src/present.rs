@@ -667,14 +667,13 @@ impl ViewportPresenter {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn readback_rgba8(
+    pub async fn readback_rgba8(
         &mut self, renderer: &WgpuRasterizer, view: ViewState, surround: [f32;4],
     ) -> Result<layer_render::ReadbackImage, GpuRasterError> {
         if !matches!(self.format,wgpu::TextureFormat::Rgba8Unorm|wgpu::TextureFormat::Rgba8UnormSrgb) {
             return Err(GpuRasterError::InvalidImage);
         }
-        pollster::block_on(self.prepare(renderer))?;
+        self.prepare(renderer).await?;
         let (texture,target)=crate::create_target(&renderer.device,[view.width_px,view.height_px],
             self.format,"explicit viewport capture");
         let mut encoder=renderer.device.create_command_encoder(&Default::default());
@@ -691,14 +690,7 @@ impl ViewportPresenter {
             layout:wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(stride),rows_per_image:None},
         },texture.size());
         renderer.submit_commands([encoder.finish()]);
-        let (done,ready)=std::sync::mpsc::channel();
-        buffer.map_async(wgpu::MapMode::Read,..,{let callback=move|result:Result<(),wgpu::BufferAsyncError>| {
-            let _=done.send(result.map_err(|error|error.to_string()));
-        }; #[cfg(not(target_arch="wasm32"))] let callback=renderer.device.callback(callback);callback});
-        crate::raster::wait_mapping(&renderer.device,&ready).map_err(GpuRasterError::MapFailed)?;
-        let bytes=buffer.get_mapped_range(..)
-            .map_err(|error|GpuRasterError::MapFailed(error.to_string()))?.to_vec();
-        buffer.unmap();
+        let bytes=crate::raster::read_mapped(&renderer.device,&buffer).await.map_err(GpuRasterError::MapFailed)?;
         Ok(layer_render::ReadbackImage {request_id:0,width:view.width_px,height:view.height_px,stride,bytes})
     }
 
@@ -2066,7 +2058,7 @@ mod tests {
         capture.set_overviews(&renderer,std::slice::from_ref(&overview));
         assert!(capture.pipeline.iter().any(|pipeline|!pipeline.ready()));
         assert!(!capture.overview_pipeline.as_ref().unwrap().ready());
-        let image=capture.readback_rgba8(&renderer,crate::test_support::view(extent),[0.;4]).unwrap();
+        let image=pollster::block_on(capture.readback_rgba8(&renderer,crate::test_support::view(extent),[0.;4])).unwrap();
         let paper=image.bytes.as_chunks::<4>().0.iter().filter(|pixel|pixel.iter().all(|channel|*channel>240)).count();
         assert!(paper>3000,"the first ready capture contains the paper, not an unencoded target: {paper}");
         assert!(capture.pipelines_ready(&renderer));

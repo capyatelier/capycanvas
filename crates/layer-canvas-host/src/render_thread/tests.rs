@@ -172,6 +172,34 @@ fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() 
 }
 
 #[test]
+fn a_readback_wakes_its_waiter_when_the_worker_replies_or_drops_the_request() {
+    let poll = |readback: &mut std::pin::Pin<Box<dyn Future<Output = Result<ReadbackImage, String>>>>, woken: &Arc<AtomicUsize>| {
+        let waker = ctk_loop::task_waker(Arc::new(CountingWaker(woken.clone())));
+        readback.as_mut().poll(&mut std::task::Context::from_waker(&waker))
+    };
+    struct CountingWaker(Arc<AtomicUsize>);
+    impl LoopWaker for CountingWaker {
+        fn wake(&self) { self.0.fetch_add(1, Ordering::AcqRel); }
+        fn wait_until(&self, _: Option<u64>) {}
+    }
+    let woken = Arc::new(AtomicUsize::new(0));
+    let (reply, readback) = Readback::channel();
+    let mut received: std::pin::Pin<Box<dyn Future<Output = _>>> = Box::pin(readback.received());
+    assert!(poll(&mut received, &woken).is_pending());
+    let image = ReadbackImage { request_id: 3, width: 1, height: 1, stride: 4, bytes: vec![1, 2, 3, 4] };
+    reply.send(Ok(image.clone()));
+    drop(reply);
+    assert_eq!(woken.load(Ordering::Acquire), 1);
+    assert!(matches!(poll(&mut received, &woken), Poll::Ready(Ok(received)) if received == image));
+    let (reply, readback) = Readback::channel();
+    let mut stopped: std::pin::Pin<Box<dyn Future<Output = _>>> = Box::pin(readback.received());
+    assert!(poll(&mut stopped, &woken).is_pending());
+    drop(reply);
+    assert_eq!(woken.load(Ordering::Acquire), 2);
+    assert!(matches!(poll(&mut stopped, &woken), Poll::Ready(Err(_))));
+}
+
+#[test]
 fn preparation_notifications_coalesce_until_the_next_completion() {
     let (commands, receiver) = ctk_loop::channel(test_waker());
     let signal = PreparationSignal {

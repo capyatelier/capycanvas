@@ -64,7 +64,7 @@ fn settled(doc: &layer_core::Document, view: layer_render::ViewState, preview: O
 fn presented(doc: &layer_core::Document, view: layer_render::ViewState, preview: Option<&layer_render::TransformPreview>) -> Vec<u8> {
     let (renderer, _) = settled(doc, view, preview);
     let mut capture = ViewportPresenter::for_surface(&renderer, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
-    capture.readback_rgba8(&renderer, view, [0.5, 0.5, 0.5, 1.]).unwrap().bytes.to_vec()
+    pollster::block_on(capture.readback_rgba8(&renderer, view, [0.5, 0.5, 0.5, 1.])).unwrap().bytes.to_vec()
 }
 
 fn compare(half: &[u8], full: &[u8], width: u32, patch: u32, label: &str) -> Vec<String> {

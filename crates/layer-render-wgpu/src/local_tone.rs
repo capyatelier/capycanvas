@@ -419,25 +419,7 @@ pub(crate) async fn read_buffer_async(
     let mut encoder = device.create_command_encoder(&Default::default());
     encoder.copy_buffer_to_buffer(source, 0, &output, 0, source.size());
     device.submit(queue,[encoder.finish()]);
-    #[cfg(not(target_arch = "wasm32"))]
-    let (tx, rx) = std::sync::mpsc::channel();
-    #[cfg(target_arch = "wasm32")]
-    let (tx, rx) = futures_channel::oneshot::channel();
-    output.slice(..).map_async(wgpu::MapMode::Read, {let callback=move |r:Result<(),wgpu::BufferAsyncError>| {
-        let _ = tx.send(r.map_err(|e| e.to_string()));
-    }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
-    device.request_poll();
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::raster::wait_mapping(device, &rx)?;
-    #[cfg(target_arch = "wasm32")]
-    rx.await.map_err(|e| e.to_string())??;
-    let bytes = output
-        .slice(..)
-        .get_mapped_range()
-        .map_err(|e| e.to_string())?
-        .to_vec();
-    output.unmap();
-    Ok(bytes)
+    crate::raster::read_mapped(device, &output).await
 }
 pub(crate) async fn range_async(
     device: &PipelineDevice,

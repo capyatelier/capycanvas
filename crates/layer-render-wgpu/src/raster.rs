@@ -302,6 +302,23 @@ impl Drop for PreparedCapture {
     }
 }
 
+pub(crate) async fn read_mapped(device: &PipelineDevice, buffer: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let (tx, rx) = mpsc::channel();
+    #[cfg(target_arch = "wasm32")]
+    let (tx, rx) = futures_channel::oneshot::channel();
+    buffer.slice(..).map_async(wgpu::MapMode::Read, {let callback = move |r: Result<(), wgpu::BufferAsyncError>| {
+        let _ = tx.send(r.map_err(|e| e.to_string()));
+    }; #[cfg(not(target_arch = "wasm32"))] let callback = device.callback(callback); callback});
+    device.request_poll();
+    #[cfg(not(target_arch = "wasm32"))]
+    wait_mapping(device, &rx)?;
+    #[cfg(target_arch = "wasm32")]
+    rx.await.map_err(|e| e.to_string())??;
+    let bytes = buffer.slice(..).get_mapped_range().map_err(|e| e.to_string())?.to_vec();
+    buffer.unmap();
+    Ok(bytes)
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wait_mapping(device:&PipelineDevice,ready:&mpsc::Receiver<Result<(),String>>)->Result<(),String> {
     wait_reply(device,ready,|cause|cause)

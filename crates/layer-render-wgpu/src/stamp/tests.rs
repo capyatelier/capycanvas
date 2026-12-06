@@ -4242,7 +4242,7 @@ fn undo_after_large_eraser_shows_restored_paint_when_settled() {
     )
     .unwrap();
     let sample_display = |r: &WgpuRasterizer, presenter: &mut crate::ViewportPresenter| -> [u8; 5] {
-        let img = presenter.readback_rgba8(r, view, [0.5, 0.5, 0.5, 1.0]).unwrap();
+        let img = pollster::block_on(presenter.readback_rgba8(r, view, [0.5, 0.5, 0.5, 1.0])).unwrap();
         [0.15f32, 0.3, 0.5, 0.7, 0.85].map(|t| {
             let sx = ((extent[0] as f32 * (0.08 + 0.84 * t)) * zoom) as usize;
             let sy = ((extent[1] as f32 * 0.5 + 40.0 * (t * std::f32::consts::TAU).sin()) * zoom) as usize;

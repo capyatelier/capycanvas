@@ -84,7 +84,7 @@ impl VariantFixture {
 
     fn assert_pixels(&self) {
         let mut reference = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
-        let expected = reference.readback_rgba8(&self.renderer, self.view, [0.; 4]).unwrap();
+        let expected = pollster::block_on(reference.readback_rgba8(&self.renderer, self.view, [0.; 4])).unwrap();
         assert_eq!(self.pixels(), expected.bytes);
     }
 }

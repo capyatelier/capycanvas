@@ -161,8 +161,27 @@ enum FirstChrome {
     Visible,
 }
 
-pub struct Readback(mpsc::Receiver<Result<ReadbackImage, String>>);
+type ReadbackWaker = Arc<std::sync::Mutex<Option<std::task::Waker>>>;
+pub struct Readback(mpsc::Receiver<Result<ReadbackImage, String>>, ReadbackWaker);
+struct ReadbackReply(Option<mpsc::Sender<Result<ReadbackImage, String>>>, ReadbackWaker);
+impl ReadbackReply {
+    fn send(&self, image: Result<ReadbackImage, String>) {
+        if let Some(sender) = &self.0 { let _ = sender.send(image); }
+    }
+}
+impl Drop for ReadbackReply {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        let waker = self.1.lock().unwrap().take();
+        if let Some(waker) = waker { waker.wake(); }
+    }
+}
 impl Readback {
+    fn channel() -> (ReadbackReply, Self) {
+        let (tx, rx) = mpsc::channel();
+        let waker = ReadbackWaker::default();
+        (ReadbackReply(Some(tx), waker.clone()), Self(rx, waker))
+    }
     pub fn wait(self) -> Result<ReadbackImage, String> {
         match self.0.recv_timeout(Duration::from_secs(30)) {
             Ok(image) => image,
@@ -171,17 +190,13 @@ impl Readback {
         }
     }
     pub async fn received(self) -> Result<ReadbackImage, String> {
-        let slot = Arc::new(std::sync::Mutex::new((None::<Result<ReadbackImage, String>>, None::<std::task::Waker>)));
-        let worker = slot.clone();
-        std::thread::Builder::new().name("capy-readback".into()).spawn(move || {
-            let result = self.wait();
-            let waker = { let mut guard = worker.lock().unwrap(); guard.0 = Some(result); guard.1.take() };
-            if let Some(waker) = waker { waker.wake(); }
-        }).map_err(error)?;
         std::future::poll_fn(|context| {
-            let mut guard = slot.lock().unwrap();
-            if let Some(result) = guard.0.take() { std::task::Poll::Ready(result) }
-            else { guard.1 = Some(context.waker().clone()); std::task::Poll::Pending }
+            *self.1.lock().unwrap() = Some(context.waker().clone());
+            match self.0.try_recv() {
+                Ok(image) => Poll::Ready(image),
+                Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(Err("GPU worker stopped".into())),
+                Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+            }
         }).await
     }
 }
@@ -847,8 +862,8 @@ enum Command {
     Asset(AssetId, layer_core::ProjectAsset),
     Release(AssetId),
     #[cfg(any(test, feature = "test-support"))]
-    DocumentPixels(u64, mpsc::Sender<Result<ReadbackImage, String>>),
-    Capture(crate::display_color::ViewColor, mpsc::Sender<Result<ReadbackImage, String>>),
+    DocumentPixels(u64, ReadbackReply),
+    Capture(crate::display_color::ViewColor, ReadbackReply),
     Stop,
     Park(TransitionReply),
     #[cfg(any(test, feature = "test-support"))]
@@ -1183,14 +1198,14 @@ impl RenderWorker {
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn request_document_pixels(&self, request_id: u64) -> Result<Readback, String> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Command::DocumentPixels(request_id, tx)).map_err(error)?;
-        Ok(Readback(rx))
+        let (reply, readback) = Readback::channel();
+        self.send(Command::DocumentPixels(request_id, reply)).map_err(error)?;
+        Ok(readback)
     }
     pub fn request_capture(&self, view: crate::display_color::ViewColor) -> Result<Readback, String> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Command::Capture(view, tx)).map_err(error)?;
-        Ok(Readback(rx))
+        let (reply, readback) = Readback::channel();
+        self.send(Command::Capture(view, reply)).map_err(error)?;
+        Ok(readback)
     }
     pub fn telemetry_enabled(&self) -> bool { self.telemetry_enabled }
 
@@ -2993,7 +3008,7 @@ impl Worker {
                 Command::DocumentPixels(request_id, reply) => {
                     let [width, height] = self.renderer.document_extent();
                     let pixels = self.renderer.readback_srgb_rgba8().map_err(error);
-                    let _ = reply.send(pixels.map(|bytes| ReadbackImage {
+                    reply.send(pixels.map(|bytes| ReadbackImage {
                         request_id,
                         width,
                         height,
@@ -3002,7 +3017,7 @@ impl Worker {
                     }));
                 }
                 Command::Capture(view, reply) => {
-                    let _ = reply.send(self.capture(view));
+                    reply.send(self.capture(view).await);
                 }
                 Command::CanvasTransition(alpha) => {
                     self.renderer.set_canvas_transition(alpha);
@@ -3844,7 +3859,7 @@ impl Worker {
         self.renderer.after_present();
         Ok(())
     }
-    fn capture(&mut self, color: crate::display_color::ViewColor) -> Result<ReadbackImage, String> {
+    async fn capture(&mut self, color: crate::display_color::ViewColor) -> Result<ReadbackImage, String> {
         let (view, geometry) = self.last_view.zip(self.geometry).ok_or("Canvas has not rendered")?;
         let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
@@ -3854,7 +3869,7 @@ impl Worker {
         presenter.set_color_picker(self.picker);
         presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
         presenter.set_overviews(&self.renderer, &self.overviews);
-        presenter.readback_rgba8(&self.renderer, view, self.surround).map_err(error)
+        presenter.readback_rgba8(&self.renderer, view, self.surround).await.map_err(error)
     }
 }
 

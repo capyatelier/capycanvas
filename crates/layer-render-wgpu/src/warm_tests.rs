@@ -186,8 +186,8 @@ fn a_drawing_resumed_at_another_zoom_and_size_presents_what_a_cold_renderer_does
     let mut cold = crate::memory::memory_tests::renderer(doc.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(4 << 30), ..Default::default() }).unwrap();
     submit_settled(&mut cold, FramePacket { composite_all: true, ..zoomed });
-    let pixels = |r: &WgpuRasterizer| ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap()
-        .readback_rgba8(r, zoomed.view, [0.; 4]).unwrap().bytes;
+    let pixels = |r: &WgpuRasterizer| pollster::block_on(ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap()
+        .readback_rgba8(r, zoomed.view, [0.; 4])).unwrap().bytes;
     let (warm, cold) = (pixels(&r), pixels(&cold));
     assert!(cold.chunks(4).any(|pixel| pixel != &cold[..4]), "the zoomed view shows the drawing");
     let differing = warm.iter().zip(&cold).filter(|(a, b)| a != b).count();
@@ -301,8 +301,8 @@ fn resumed_at_a_zoom_that_samples_the_next_level(park: bool) -> (usize, bool) {
     let mut cold = crate::memory::memory_tests::renderer(doc.composition().color,
         layer_core::DeviceMemoryFacts { budget_bytes: Some(4 << 30), ..Default::default() }).unwrap();
     submit_settled(&mut cold, FramePacket { composite_all: true, ..zoomed });
-    let pixels = |r: &WgpuRasterizer| ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap()
-        .readback_rgba8(r, zoomed.view, [0.; 4]).unwrap().bytes;
+    let pixels = |r: &WgpuRasterizer| pollster::block_on(ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap()
+        .readback_rgba8(r, zoomed.view, [0.; 4])).unwrap().bytes;
     let (warm, cold) = (pixels(&r), pixels(&cold));
     (warm.iter().zip(&cold).filter(|(a, b)| a != b).count(), next)
 }
