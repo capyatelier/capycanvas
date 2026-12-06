@@ -749,12 +749,13 @@ impl HostRequests {
         })
     }
 
-    pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled: u64,
+    pub(super) fn dispatch(&mut self, tabs: &layer_ui::DocumentTabs, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>,
     ) -> Result<u32, String> {
-        let mut regions = super::service_fullscreen_requests(session, shell)?;
+        let (tab, untitled) = (tabs.selected(), tabs.upcoming());
+        let mut regions = super::service_window_requests(session, shell, tabs, &self.owner)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors, mut proofs, mut parked, mut sources, mut prompts) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut parked, mut sources, mut prompts) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut changes = Vec::new();
         regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
@@ -823,10 +824,6 @@ impl HostRequests {
                 }
                 HostRequestKind::Document { request: DocumentRequest::ChangeColor { .. } | DocumentRequest::ColorHistory { .. } } => {
                     changes.push(id);
-                    continue;
-                }
-                HostRequestKind::SoftProofSetup => {
-                    proofs.push(id.request);
                     continue;
                 }
                 HostRequestKind::Document { request: DocumentRequest::Copy { .. } } => copies.push(id),
@@ -924,9 +921,6 @@ impl HostRequests {
         }
         for id in parked {
             if let Some(decision) = session.take_import_decision(id.request) { regions |= self.resume(id, decision, session)?; }
-        }
-        for id in proofs {
-            regions |= layer_ui::proof_panel::reveal(session)?.regions | session.dispatch(UiAction::CompleteRequest { id, error: None })?.regions;
         }
         Ok(regions)
     }

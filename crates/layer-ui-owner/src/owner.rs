@@ -974,16 +974,25 @@ fn poll_brush_swatches_for<R: CanvasRenderer>(
     *pending = still_pending;
 }
 
-fn service_fullscreen_requests<R: CanvasRenderer>(session: &mut UiSession<R>, shell: &dyn ShellHandle) -> Result<u32, String> {
+fn service_window_requests<R: CanvasRenderer>(
+    session: &mut UiSession<R>, shell: &dyn ShellHandle, tabs: &layer_ui::DocumentTabs, owner: &OwnerSender,
+) -> Result<u32, String> {
+    use layer_ui::HostRequestKind as K;
     let mut regions = 0;
-    while let Some((id, fullscreen)) = session.state().requests.iter().find_map(|request| {
-        match request.kind {
-            layer_ui::HostRequestKind::SetFullscreen { fullscreen } => Some((request.id, fullscreen)),
-            _ => None,
+    while let Some((id, kind)) = session.state().requests.iter().find(|request| matches!(request.kind,
+        K::SetFullscreen { .. } | K::AdjacentDrawing { .. } | K::SelectDrawing { .. } | K::NewWindow | K::SdrRendition | K::SoftProofSetup))
+        .map(|request| (request.id, request.kind.clone()))
+    {
+        let mut error = None;
+        match kind {
+            K::SetFullscreen { fullscreen } => shell.send(ShellCmd::SetFullscreen(fullscreen)),
+            K::AdjacentDrawing { forward } => if let Some(tab) = tabs.adjacent(forward) { owner.send(OwnerMsg::SelectDrawingTab(tab.to_string())) },
+            K::SelectDrawing { id: tab, close: false } => owner.send(OwnerMsg::SelectDrawingTab(tab.to_string())),
+            K::SelectDrawing { id: tab, close: true } => owner.send(OwnerMsg::CloseDrawingTab(tab.to_string())),
+            K::NewWindow => error = Some(layer_ui::DocumentHostError::NewWindowUnavailable.message(session.localization())),
+            _ => regions |= layer_ui::proof_panel::reveal(session)?.regions,
         }
-    }) {
-        shell.send(ShellCmd::SetFullscreen(fullscreen));
-        regions |= session.dispatch(UiAction::CompleteRequest { id, error: None })?.regions;
+        regions |= session.dispatch(UiAction::CompleteRequest { id, error })?.regions;
     }
     Ok(regions)
 }
@@ -1454,7 +1463,7 @@ impl OwnerRuntime {
 
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
-        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref(), self.screen, self.drawing_tabs.tabs.upcoming()) {
+        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen) {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -4912,7 +4921,8 @@ mod tests {
             let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
             let sink = crate::capy_app::CapyActionSink::new(owner.clone());
             let mut app = crate::capy_app::CapyCtkApp::new(
-                Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+                Arc::new(AtomicBool::new(false)), owner.clone(), Arc::new(CapyChrome::default()));
+            let tabs = layer_ui::DocumentTabs::default();
             let change = UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
             let snap = UiSnapshot::from_state(session.state(), change, 0).publish_session(&mut session, change, 0);
             let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
@@ -4935,7 +4945,7 @@ mod tests {
             };
             assert!(!selected(&session));
             press(&mut session);
-            assert_ne!(service_fullscreen_requests(&mut session, &shell).unwrap() & layer_ui::regions::HOST, 0);
+            assert_ne!(service_window_requests(&mut session, &shell, &tabs, &owner).unwrap() & layer_ui::regions::HOST, 0);
             assert_eq!(&*shell.0.lock().unwrap(), &[true]);
             assert!(!session.state().requests.iter().any(|r| matches!(r.kind, layer_ui::HostRequestKind::SetFullscreen { .. })));
             assert!(!selected(&session), "request acceptance is not compositor state");
@@ -4945,13 +4955,63 @@ mod tests {
             assert!(selected(&session));
             assert_eq!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
             press(&mut session);
-            service_fullscreen_requests(&mut session, &shell).unwrap();
+            service_window_requests(&mut session, &shell, &tabs, &owner).unwrap();
             assert_eq!(&*shell.0.lock().unwrap(), &[true, false]);
             assert!(selected(&session));
             layout.fullscreen = false;
             assert_ne!(sync_shell_fullscreen(&mut session, &layout).unwrap().regions, 0);
             assert!(!selected(&session));
         }
+    }
+
+    #[test]
+    fn act1_drawing_tab_new_window_and_sdr_rendition_requests_are_answered_by_the_owner() {
+        use layer_ui::CommandId;
+        struct NoopWaker;
+        impl LoopWaker for NoopWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        struct NoShell;
+        impl ShellHandle for NoShell {
+            fn send(&self, _: ShellCmd) {}
+            fn stop(&self) {}
+        }
+        struct FloatRenderer(layer_core::color::DocumentColor);
+        impl layer_render::CanvasRenderer for FloatRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn document_color(&self) -> layer_core::color::DocumentColor { self.0 }
+        }
+        let (owner, inbox) = owner_channel(Arc::new(NoopWaker));
+        let mut document = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+            layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        document.artwork.compositions.get_mut(document.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F32;
+        let color = document.composition().color;
+        let mut session = UiSession::from_project_localized(FloatRenderer(color), document, None, [1200, 800], Platform::Gtk,
+            Localizer::shared(UiLanguage::English)).unwrap();
+        let mut tabs = layer_ui::DocumentTabs::default();
+        let first = tabs.selected();
+        tabs.add();
+        assert!(session.state().workspace.layout.active_panel(layer_ui::Panel::Proof).is_none());
+        for command in [CommandId::NextDrawing, CommandId::SdrRendition] {
+            session.dispatch(UiAction::Invoke { command }).unwrap();
+        }
+        service_window_requests(&mut session, &NoShell, &tabs, &owner).unwrap();
+        assert!(session.state().requests.is_empty(), "{:?}", session.state().requests);
+        assert!(matches!(inbox.try_recv(), Ok(OwnerMsg::SelectDrawingTab(id)) if id == first.to_string()), "the next drawing wraps to the first tab");
+        assert_eq!(session.state().workspace.layout.active_panel(layer_ui::Panel::Proof), Some(layer_ui::Panel::Proof), "SDR rendition opens the proof panel");
+        session.dispatch(UiAction::Invoke { command: CommandId::NewWindow }).unwrap();
+        service_window_requests(&mut session, &NoShell, &tabs, &owner).unwrap();
+        assert!(session.state().requests.is_empty());
+        assert_eq!(session.state().host_error.as_deref(),
+            Some(layer_ui::DocumentHostError::NewWindowUnavailable.message(session.localization()).as_str()));
     }
 
     #[test]
