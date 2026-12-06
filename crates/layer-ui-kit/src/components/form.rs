@@ -1265,7 +1265,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                 FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
                 FormValue::Number(control, value) => {
                     self.numbers.insert(id, (control.clone(), value));
-                    (TextFieldKind::Text, control.resolve(value, NumericOperation::Format).map(|v| v.text).unwrap_or_default())
+                    (TextFieldKind::Text, control.resolve(value, NumericOperation::Format).map(|v| v.edit).unwrap_or_default())
                 }
             };
             let field = self.fields.entry(id).or_insert_with(|| TextField::new(kind));
@@ -1518,6 +1518,14 @@ mod tests {
         assert_eq!(style.shadows.map(|s| (s.blur, s.spread)), [(14.0, 2.0), (5.0, 2.0), (0.0, 1.0)]);
         let switch = theme.toggle_style(CapyToggle::Row, ctk::SurfaceTone::Opaque, Interaction::NONE);
         assert_eq!((switch.width, switch.height, switch.knob_diameter, switch.knob_shadow.blur), (46.0, 26.0, 20.0, 4.0));
+    }
+
+    #[test]
+    fn number_fields_show_the_bare_value_like_gtk_spin_buttons() {
+        let control = NumericControl::number(1., 4000., 1., 0).unit("px");
+        let mut host = FormHost::<u8>::default();
+        host.sync((1, 0), [(1, FormValue::Number(&control, 640.))], None, 13.);
+        assert_eq!(host.field(1).unwrap().text(), "640");
     }
 
     #[test]
