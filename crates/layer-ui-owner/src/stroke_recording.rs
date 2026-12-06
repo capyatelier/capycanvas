@@ -1,4 +1,4 @@
-use crate::{HostServices, OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
+use crate::{FileChooserMode, FileChooserRequest, FileFilter, HostServices, OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
 use layer_ui::{Localizer, MessageId, snapshot::RecordingButton};
 use std::{io::Write, path::PathBuf, sync::Arc};
@@ -56,9 +56,15 @@ impl RecordingWork {
         self.deadline = None;
         let origin = self.origin.as_ref().unwrap().clone();
         let owner = self.owner.clone();
-        let title = loc.text(MessageId::NATIVE_COLOR_SAVE_STROKE_RECORDING).to_string();
+        let chooser = FileChooserRequest {
+            mode: FileChooserMode::Save { name: "stroke-recording.capystrokes".into() },
+            title: loc.text(MessageId::NATIVE_COLOR_SAVE_STROKE_RECORDING),
+            accept_label: loc.text(MessageId::COMMON_SAVE),
+            filters: vec![FileFilter { name: loc.text(MessageId::NATIVE_COLOR_STROKE_RECORDING_FILE_TYPE), extensions: vec!["capystrokes"] }],
+            folder: None,
+        };
         std::thread::Builder::new().name("stroke-recording-save".into()).spawn(move || {
-            let result = deliver(&origin, services.choose_save_file(&title, "stroke-recording.capystrokes"));
+            let result = deliver(&origin, services.choose_files(&chooser).map(crate::FileChoice::first));
             owner.send(OwnerMsg::StrokeRecordingDelivered(result));
         }).map_err(|error| error.to_string())?;
         self.saving = true;

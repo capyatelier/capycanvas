@@ -276,7 +276,7 @@ impl ChromePublisher {
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
 
 pub trait HostServices: Send + Sync + 'static {
-    fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String>;
+    fn choose_files(&self, request: &crate::FileChooserRequest) -> Result<crate::FileChoice, String>;
     fn init_process(&self) {}
     fn platform(&self) -> layer_ui::Platform {
         layer_ui::Platform::Gtk

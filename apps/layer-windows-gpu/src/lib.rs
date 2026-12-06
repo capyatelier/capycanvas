@@ -5,7 +5,7 @@ pub mod canvas;
 #[cfg(target_os = "windows")]
 pub mod display;
 #[cfg(target_os = "windows")]
-mod save_dialog;
+mod file_chooser;
 
 #[cfg(target_os = "windows")]
 mod host {
@@ -41,9 +41,8 @@ mod host {
             }
         }
 
-        fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String> {
-            let hwnd = self.window_id.load(Ordering::Acquire);
-            crate::save_dialog::choose(hwnd, title, suggested_name).map_err(|error| error.to_string())
+        fn choose_files(&self, request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
+            crate::file_chooser::choose(self.window_id.load(Ordering::Acquire), request).map_err(|error| error.to_string())
         }
 
         fn platform(&self) -> Platform {

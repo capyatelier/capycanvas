@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 pub use layer_ui_owner::app;
 
-mod save_file;
+mod file_chooser;
 
 #[derive(Default)]
 struct LinuxHostServices { portal_parent: std::sync::OnceLock<String> }
@@ -68,8 +68,8 @@ fn preferred_window_control_order() -> Option<layer_ui_owner::WindowControlOrder
 }
 
 impl HostServices for LinuxHostServices {
-    fn choose_save_file(&self, title: &str, suggested_name: &str) -> Result<Option<PathBuf>, String> {
-        save_file::choose(self.portal_parent.get().map(String::as_str).unwrap_or(""), title, suggested_name)
+    fn choose_files(&self, request: &layer_ui_owner::FileChooserRequest) -> Result<layer_ui_owner::FileChoice, String> {
+        file_chooser::choose(self.portal_parent.get().map(String::as_str).unwrap_or(""), request)
     }
     fn init_process(&self) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]

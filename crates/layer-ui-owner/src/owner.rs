@@ -1269,7 +1269,7 @@ impl OwnerRuntime {
 
     fn dispatch_host_requests(&mut self, change: &mut UiChange) {
         if change.regions & layer_ui::regions::HOST == 0 { return; }
-        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref(), &self.services) {
+        match self.requests.dispatch(self.drawing_tabs.selected(), &mut self.session, self.shell.as_ref()) {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -2688,7 +2688,7 @@ impl OwnerRuntime {
         let mut rt = Self {
             parent: init.parent,
             surface_lease: init.surface_lease,
-            services: init.services,
+            services: init.services.clone(),
             shell: init.shell,
             screen: init.screen,
             wake,
@@ -2734,7 +2734,7 @@ impl OwnerRuntime {
             brush_textures: BrushTextureUploads::new(pixel_work.clone(), owner_tx.clone()),
             filter_previews: FilterPreviewUpload::new(owner_tx.clone(), pixel_work.clone()),
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone()),
-            requests: HostRequests::new(owner_tx.clone())?,
+            requests: HostRequests::new(owner_tx.clone(), init.services)?,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             recording: crate::stroke_recording::RecordingWork::new(owner_tx.clone()),
@@ -3110,15 +3110,16 @@ impl OwnerLoopState {
             OwnerMsg::OpenPath(path, reply) => {
                 if self.rt.close_state == WindowCloseState::Open && !self.rt.window_close_queued {
                     self.rt.requests.open_path(path, self.rt.session.state().settings.photo_open,
-                        self.rt.localization.clone(), self.rt.services.clone(), reply);
+                        self.rt.localization.clone(), reply);
                 } else {
                     let _ = reply.send(Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string()));
                 }
             }
             OwnerMsg::OpenedPath(opened) => {
-                self.rt.requests.open_finished();
-                let result = opened.result.and_then(|(project, location, fingerprint)| {
-                    if self.rt.session.state().document_file.busy {
+                let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);
+                let OpenedPath { result, origin } = *opened;
+                let result = result.and_then(|(project, location, fingerprint)| {
+                    if !admitted {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
                     let size = self.rt.adopt_project(project, location.clone(), false, inbox)?;
@@ -3127,7 +3128,14 @@ impl OwnerLoopState {
                     }
                     Ok(size)
                 });
-                let _ = opened.reply.send(result);
+                match self.rt.requests.opened(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, result) {
+                    Ok(Some(change)) => {
+                        self.rt.action_seq += 1;
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.rt.surface_host_error(error),
+                }
                 self.rt.drain_queued_window_close();
                 *immediate_expedite = true;
             }
@@ -4851,10 +4859,12 @@ mod tests {
         use layer_engine::recording::{Record, Recording, RecordingPhase};
         struct Chooser(mpsc::Sender<std::thread::ThreadId>, std::sync::Mutex<mpsc::Receiver<Option<PathBuf>>>);
         impl HostServices for Chooser {
-            fn choose_save_file(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String> {
-                assert_eq!((title, name), ("Save stroke recording", "stroke-recording.capystrokes"));
+            fn choose_files(&self, request: &crate::FileChooserRequest) -> Result<crate::FileChoice, String> {
+                assert_eq!((&*request.title, &request.mode), ("Save stroke recording",
+                    &crate::FileChooserMode::Save { name: "stroke-recording.capystrokes".into() }));
+                assert_eq!(request.filters[0].extensions, ["capystrokes"]);
                 self.0.send(std::thread::current().id()).unwrap();
-                Ok(self.1.lock().unwrap().recv().unwrap())
+                Ok(self.1.lock().unwrap().recv().unwrap().map_or(crate::FileChoice::Cancelled, |path| crate::FileChoice::Selected(vec![path])))
             }
             fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform { unreachable!() }
             fn workspaces_dir(&self) -> Option<PathBuf> { None }

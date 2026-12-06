@@ -1,9 +1,12 @@
 use super::{DrawingTabStore, OwnerSender};
-use crate::{HostServices, OwnerMsg, worker::SerialWorker};
+use crate::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, HostServices, OwnerMsg, worker::SerialWorker};
 use ctk_runtime::platform::ShellHandle;
 use layer_render::CanvasRenderer;
-use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, UiAction, UiChange, UiSession};
+use layer_ui::{DestinationExpectation, DestinationFingerprint, DocumentLocation, DocumentRequest, HostRequestKind, Localizer, PhotoOpenPolicy, UiAction, UiChange, UiSession};
 use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+type Session = UiSession<layer_canvas_host::render_thread::RenderWorker>;
+type Tabs = DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RequestId {
@@ -15,6 +18,7 @@ struct RequestId {
 enum ResultKind {
     Action(Result<(), String>),
     Chosen(Result<Option<SaveDestination>, String>),
+    Picked(Result<FileChoice, String>),
     Stopped,
     Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
 }
@@ -28,11 +32,11 @@ pub(super) struct SaveDestination {
 impl SaveDestination {
     pub(super) fn existing(expected: DestinationExpectation) -> Self {
         let location = expected.location.clone();
-        let path = PathBuf::from(location.uri.strip_prefix("file://").unwrap_or(&location.uri));
+        let path = location_path(&location);
         Self { location, path, expectation: Some(expected) }
     }
 
-    fn choose(services: &dyn HostServices, request: &str, name: &str, expected: Option<DestinationExpectation>,
+    fn choose(services: &dyn HostServices, chooser: &FileChooserRequest, expected: Option<DestinationExpectation>,
         localization: &Localizer,
     ) -> Result<Option<Self>, String> {
         if let Some(expected) = expected {
@@ -41,10 +45,31 @@ impl SaveDestination {
                 return Ok(Some(existing));
             }
         }
-        services.choose_save_file(request, name)?.map(|path| {
+        services.choose_files(chooser)?.first().map(|path| {
             let location = native_location(&path, localization)?;
             Ok(Self { location, path, expectation: None })
         }).transpose()
+    }
+}
+
+fn location_path(location: &DocumentLocation) -> PathBuf {
+    PathBuf::from(location.uri.strip_prefix("file://").unwrap_or(&location.uri))
+}
+
+fn document_chooser(request: &DocumentRequest, session: &Session) -> FileChooserRequest {
+    let localization = session.localization();
+    let (name, extensions) = request.file_types(localization);
+    FileChooserRequest {
+        mode: match request {
+            DocumentRequest::Save { name, .. } => FileChooserMode::Save { name: name.clone() },
+            _ => FileChooserMode::Open { multiple: matches!(request, DocumentRequest::Open) },
+        },
+        title: request.title(localization),
+        accept_label: request.accept_label(localization),
+        filters: vec![FileFilter { name, extensions }],
+        folder: session.state().document_file.location.as_ref()
+            .and_then(|location| location_path(location).parent().map(Path::to_path_buf))
+            .filter(|folder| folder.is_absolute()),
     }
 }
 
@@ -56,42 +81,100 @@ pub struct HostCompletion {
 type OpenedDrawing = (layer_core::Document, Option<DocumentLocation>, Option<DestinationFingerprint>);
 type OpenReply = std::sync::mpsc::Sender<Result<[u32; 2], String>>;
 
+#[derive(Clone)]
+pub(super) struct OpenBatch {
+    id: RequestId,
+    rest: std::vec::IntoIter<PathBuf>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) enum OpenOrigin {
+    External(OpenReply),
+    Request(OpenBatch),
+}
+
 pub struct OpenedPath {
     pub(super) result: Result<OpenedDrawing, String>,
-    pub(super) reply: OpenReply,
+    pub(super) origin: OpenOrigin,
+}
+
+impl OpenedPath {
+    pub(super) fn admitted(&self, tab: u64, active: &Session) -> bool {
+        !active.state().document_file.busy || matches!(&self.origin, OpenOrigin::Request(batch)
+            if batch.id.tab == tab && batch.id.drawing == active.engine().document().owner)
+    }
+}
+
+fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> Option<(&'a mut Session, bool)> {
+    let selected = id.tab == tabs.selected();
+    let session = if selected { active } else { tabs.entries.get_mut(&id.tab)?.parked.as_deref_mut()? };
+    (session.engine().document().owner == id.drawing && session.state().requests.iter().any(|req| req.id == id.request))
+        .then_some((session, selected))
 }
 
 pub(super) struct HostRequests {
     worker: SerialWorker,
     owner: OwnerSender,
+    services: Arc<dyn HostServices>,
     running: HashMap<RequestId, Arc<AtomicBool>>,
     opening: usize,
 }
 
 impl HostRequests {
-    pub(super) fn new(owner: OwnerSender) -> Result<Self, String> {
-        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, running: HashMap::new(), opening: 0 })
+    pub(super) fn new(owner: OwnerSender, services: Arc<dyn HostServices>) -> Result<Self, String> {
+        Ok(Self { worker: SerialWorker::new("capy-file-requests")?, owner, services, running: HashMap::new(), opening: 0 })
     }
 
     pub(super) fn busy(&self) -> bool { self.opening > 0 || !self.running.is_empty() }
 
-    pub(super) fn open_finished(&mut self) { self.opening -= 1; }
+    pub(super) fn open_path(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, reply: OpenReply) {
+        self.open(path, policy, localization, OpenOrigin::External(reply));
+    }
 
-    pub(super) fn open_path(&mut self, path: PathBuf, policy: layer_ui::PhotoOpenPolicy, localization: Arc<Localizer>,
-        services: Arc<dyn HostServices>, reply: OpenReply,
-    ) {
-        let owner = self.owner.clone();
-        let completed = reply.clone();
+    fn open(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
+        let (owner, services, fallback) = (self.owner.clone(), self.services.clone(), origin.clone());
+        self.opening += 1;
         if !self.worker.submit(move || {
             let result = if is_capy_package(&path) {
                 open_capy_package(&path, policy, &localization)
             } else {
                 services.import_photo(&path, policy, &localization).map(|(drawing, location)| (drawing, location, None))
             };
-            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, reply: completed })));
+            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
         }) {
-            let _ = reply.send(Err("File worker stopped".into()));
-        } else { self.opening += 1; }
+            self.owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result: Err("File worker stopped".into()), origin: fallback })));
+        }
+    }
+
+    pub(super) fn opened(&mut self, tabs: &mut Tabs, active: &mut Session, origin: OpenOrigin, result: Result<[u32; 2], String>,
+    ) -> Result<Option<UiChange>, String> {
+        self.opening -= 1;
+        let mut batch = match origin {
+            OpenOrigin::External(reply) => {
+                let _ = reply.send(result);
+                return Ok(None);
+            }
+            OpenOrigin::Request(batch) => batch,
+        };
+        if let Err(error) = result { batch.error.get_or_insert(error); }
+        let cancelled = self.running.get(&batch.id).is_some_and(|job| job.load(Ordering::Relaxed));
+        if !cancelled && let Some(path) = batch.rest.next() {
+            self.open(path, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
+            return Ok(None);
+        }
+        self.running.remove(&batch.id);
+        let shown = match requester(tabs, active, batch.id) {
+            Some((session, selected)) => {
+                let change = session.complete_document_request(batch.id.request, batch.error.clone().map_or(Ok(!cancelled), Err))?;
+                selected.then_some(change)
+            }
+            None => None,
+        };
+        match (shown, batch.error) {
+            (None, Some(error)) => Err(error),
+            (shown, _) => Ok(shown),
+        }
     }
 
     fn submit(&self, id: RequestId, job: impl FnOnce() -> ResultKind + Send + 'static) {
@@ -103,32 +186,32 @@ impl HostRequests {
         }
     }
 
-    pub(super) fn dispatch(
-        &mut self, tab: u64, session: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>,
-        shell: &dyn ShellHandle, services: &Arc<dyn HostServices>,
-    ) -> Result<u32, String> {
+    pub(super) fn dispatch(&mut self, tab: u64, session: &mut Session, shell: &dyn ShellHandle) -> Result<u32, String> {
         let regions = super::service_fullscreen_requests(session, shell)?;
         for req in &session.state().requests {
             let id = RequestId { tab, drawing: session.engine().document().owner, request: req.id };
             if self.running.contains_key(&id) { continue; }
+            let services = self.services.clone();
             match &req.kind {
                 HostRequestKind::SaveSettings { settings } => {
                     let settings = settings.clone();
-                    let services = services.clone();
                     self.submit(id, move || ResultKind::Action(services.settings_path().and_then(|path| match path {
                         Some(path) => serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())
                             .and_then(|bytes| layer_core::package::session_store::atomic_replace(&path, &bytes)),
                         None => Ok(()),
                     })));
                 }
-                HostRequestKind::Document { request: request @ DocumentRequest::Save { location, name } } => {
+                HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let expectation = session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref());
-                    let (title, name) = (request.title(session.localization()), name.clone());
-                    let services = services.clone();
+                    let chooser = document_chooser(request, session);
                     let localization = session.localization().clone();
                     self.submit(id, move || ResultKind::Chosen(SaveDestination::choose(
-                        services.as_ref(), &title, &name, expectation, &localization,
+                        services.as_ref(), &chooser, expectation, &localization,
                     )));
+                }
+                HostRequestKind::Document { request: request @ DocumentRequest::Open } => {
+                    let chooser = document_chooser(request, session);
+                    self.submit(id, move || ResultKind::Picked(services.choose_files(&chooser)));
                 }
                 _ => continue,
             }
@@ -141,7 +224,7 @@ impl HostRequests {
         self.running.get(&RequestId { tab, drawing, request }).inspect(|job| job.store(true, Ordering::Relaxed)).is_some()
     }
 
-    fn save(&self, session: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>, id: RequestId, destination: SaveDestination, job: Arc<AtomicBool>) {
+    fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: Arc<AtomicBool>) {
         let capture = CapturedSave::new(session, id.request, destination).and_then(|save| {
             let renderer = session.engine().backend();
             Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
@@ -154,20 +237,11 @@ impl HostRequests {
         })));
     }
 
-    pub(super) fn complete(
-        &mut self, tabs: &mut DrawingTabStore<layer_canvas_host::render_thread::RenderWorker>,
-        active: &mut UiSession<layer_canvas_host::render_thread::RenderWorker>, completion: HostCompletion,
+    pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,
     ) -> Result<Option<UiChange>, String> {
         let id = completion.id;
         let Some(job) = self.running.remove(&id) else { return Ok(None) };
-        let selected = id.tab == tabs.selected();
-        let session = if selected { active } else {
-            let Some(session) = tabs.entries.get_mut(&id.tab).and_then(|tab| tab.parked.as_deref_mut()) else { return Ok(None) };
-            session
-        };
-        if session.engine().document().owner != id.drawing || !session.state().requests.iter().any(|req| req.id == id.request) {
-            return Ok(None);
-        }
+        let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
         let result = match completion.result {
             ResultKind::Chosen(Ok(Some(destination))) if !job.load(Ordering::Relaxed) => {
                 self.running.insert(id, job.clone());
@@ -175,6 +249,19 @@ impl HostRequests {
                 return Ok(None);
             }
             ResultKind::Chosen(result) => session.complete_document_request(id.request, result.map(|_| false)),
+            ResultKind::Picked(Ok(FileChoice::Selected(paths))) if !job.load(Ordering::Relaxed) => {
+                let mut rest = paths.into_iter();
+                match rest.next() {
+                    Some(path) => {
+                        self.running.insert(id, job);
+                        let (policy, localization) = (session.state().settings.photo_open, session.localization().clone());
+                        self.open(path, policy, localization, OpenOrigin::Request(OpenBatch { id, rest, error: None }));
+                        return Ok(None);
+                    }
+                    None => session.complete_document_request(id.request, Ok(false)),
+                }
+            }
+            ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false)),
             ResultKind::Saved(result) => finish_save(session, id.request, result, &job),
             ResultKind::Stopped if session.document_request(id.request).is_ok() =>
                 session.complete_document_request(id.request, Err("File worker stopped".into())),

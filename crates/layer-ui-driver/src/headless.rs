@@ -14,7 +14,7 @@ use layer_color::screen::ScreenColor;
 use layer_ui::{ContactPhase, DocumentLocation, ScreenInfo};
 use layer_ui_app::TargetQuery;
 use layer_ui_owner::{
-    CanvasHostInit, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
+    CanvasHostInit, FileChoice, FileChooserRequest, GpuApp, HostServices, OwnerQuery, headless_pen_device_info,
 };
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,26 @@ pub struct HeadlessAppConfig {
     pub window: HeadlessWindowConfig,
     pub workspaces_dir: Option<PathBuf>,
     pub screen: Option<ScreenInfo>,
+    pub file_chooser: HeadlessFileChooser,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HeadlessFileChooser(Arc<Mutex<(VecDeque<FileChoice>, Vec<FileChooserRequest>)>>);
+
+impl HeadlessFileChooser {
+    pub fn answer(&self, choice: FileChoice) {
+        self.0.lock().unwrap().0.push_back(choice);
+    }
+
+    pub fn requests(&self) -> Vec<FileChooserRequest> {
+        self.0.lock().unwrap().1.clone()
+    }
+
+    fn choose(&self, request: &FileChooserRequest) -> FileChoice {
+        let mut script = self.0.lock().unwrap();
+        script.1.push(request.clone());
+        script.0.pop_front().unwrap_or(FileChoice::Cancelled)
+    }
 }
 
 impl Default for HeadlessAppConfig {
@@ -40,6 +60,7 @@ impl Default for HeadlessAppConfig {
                 extent: [1600, 1000],
                 ppi: Some(96),
             }),
+            file_chooser: HeadlessFileChooser::default(),
         }
     }
 }
@@ -305,6 +326,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
 
 struct HeadlessHostServices {
     workspaces_dir: Option<PathBuf>,
+    file_chooser: HeadlessFileChooser,
 }
 
 impl HostServices for HeadlessHostServices {
@@ -314,7 +336,7 @@ impl HostServices for HeadlessHostServices {
         }
     }
 
-    fn choose_save_file(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> { Ok(None) }
+    fn choose_files(&self, request: &FileChooserRequest) -> Result<FileChoice, String> { Ok(self.file_chooser.choose(request)) }
 
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
         layer_linux_common::canvas::platform()
@@ -508,6 +530,7 @@ impl HeadlessApp {
         }));
         let services: Arc<dyn HostServices> = Arc::new(HeadlessHostServices {
             workspaces_dir: config.workspaces_dir,
+            file_chooser: config.file_chooser,
         });
         let (platform, controller_rx) = HeadlessRuntimePlatform::new(config.window);
         let canvas_slot = Arc::new(Mutex::new(None));

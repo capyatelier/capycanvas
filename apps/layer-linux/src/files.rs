@@ -415,14 +415,10 @@ async fn choose_file(
     {
         dialog.set_initial_folder(Some(&folder));
     }
-    let (label, extension) = request.filter(&w.localization());
+    let (label, extensions) = request.file_types(&w.localization());
     let filter = gtk::FileFilter::new();
     filter.set_name(Some(&label));
-    filter.add_suffix(extension);
-    if matches!(request, DocumentRequest::Open) {
-        filter.set_name(Some(&w.localization().text(MessageId::DOCUMENTS_OPEN_PHOTOS_FILTER)));
-        for suffix in layer_color::photo::extensions() { filter.add_suffix(suffix); }
-    }
+    for suffix in extensions { filter.add_suffix(suffix); }
     let filters = gio::ListStore::new::<gtk::FileFilter>();
     filters.append(&filter);
     dialog.set_filters(Some(&filters));
