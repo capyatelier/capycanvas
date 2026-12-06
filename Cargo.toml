@@ -15,6 +15,7 @@ members = [
     "crates/ctk-runtime",
     "crates/ctk-wayland",
     "crates/ctk-win32",
+    "crates/ctk-apple",
     "crates/ctk-headless",
     "crates/ctk-android",
     "crates/layer-ui-kit",

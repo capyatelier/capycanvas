@@ -1,0 +1,29 @@
+#[cfg(target_os = "macos")]
+mod appkit;
+#[cfg(target_vendor = "apple")]
+mod clock;
+#[cfg(target_vendor = "apple")]
+mod layers;
+#[cfg(target_vendor = "apple")]
+mod native;
+#[cfg(target_vendor = "apple")]
+mod presented;
+#[cfg(target_vendor = "apple")]
+mod shell;
+#[cfg(target_os = "ios")]
+mod uikit;
+#[cfg(target_vendor = "apple")]
+mod vsync;
+
+#[cfg(target_os = "macos")]
+pub use appkit::{run_app, terminate_app};
+#[cfg(target_os = "ios")]
+pub use uikit::{run_app, terminate_app};
+#[cfg(target_vendor = "apple")]
+pub use clock::{thread_cpu_ms, uptime_ns};
+#[cfg(target_vendor = "apple")]
+pub use presented::{PresentationFeedback, PresentedSink};
+#[cfg(target_vendor = "apple")]
+pub use shell::{AppleEmbeddedSurface, AppleRuntimePlatform};
+#[cfg(target_vendor = "apple")]
+pub use vsync::DisplayTiming;

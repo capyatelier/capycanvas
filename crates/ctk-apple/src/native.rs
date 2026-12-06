@@ -1,0 +1,33 @@
+use crate::shell::WindowState;
+use ctk::DoubleClickPolicy;
+use ctk_runtime::state::ShellCmd;
+use ctk_scene::CursorIcon;
+use objc2::rc::Retained;
+use objc2_quartz_core::{CADisplayLink, CALayer};
+use std::rc::Rc;
+
+pub(crate) trait NativeWindow {
+    fn logical_size(&self) -> [f64; 2];
+    fn scale(&self) -> f64;
+    fn window_state(&self) -> WindowState;
+    fn double_click(&self) -> DoubleClickPolicy {
+        DoubleClickPolicy::default()
+    }
+    fn apply(&self, command: &ShellCmd);
+    fn set_cursor(&self, icon: CursorIcon);
+    fn start_move(&self);
+    fn close(&self);
+}
+
+pub(crate) struct OpenedWindow {
+    pub(crate) native: Rc<dyn NativeWindow>,
+    pub(crate) host_layer: Retained<CALayer>,
+    pub(crate) link: Retained<CADisplayLink>,
+    pub(crate) screen_extent: Option<[u32; 2]>,
+    pub(crate) screen_ppi: Option<f32>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use crate::appkit::open_window;
+#[cfg(target_os = "ios")]
+pub(crate) use crate::uikit::open_window;
