@@ -6103,6 +6103,9 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     assert!((cursor_x(&at_start) - start.cursor_rect.x).abs() < 1.0);
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
     h.sync(escape.into_ui_actions());
+    assert_eq!(h.snap.command_search.as_ref().as_ref().map(|search| search.query.as_str()), Some(""), "CS-2: like GTK, the first Escape clears the query");
+    let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
+    h.sync(escape.into_ui_actions());
     assert!(h.snap.command_search.is_none() && !h.host.ime_state().enabled);
 }
 
@@ -12733,7 +12736,11 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
 
     snap = snap_from(&mut session, Some(&snap), 3);
     host.update_snapshot(snap.clone(), 3_000_000);
-    host.build_scene([1200.0, 900.0], 1.0, Some(true), 3_000_000);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), 3_000_000 + t * 20_000_000); }
+    let (import, cancel, apply) = (node_bounds(&host, dialog_node(D::PaperImport, T::Activate)),
+        node_bounds(&host, dialog_node(D::Header(DialogHeaderAction::Cancel), T::Activate)), node_bounds(&host, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate)));
+    assert!((import.y - cancel.y).abs() < 1.0 && (cancel.y - apply.y).abs() < 1.0 && import.max_x() < cancel.x && cancel.max_x() < apply.x,
+        "PK-2: like GTK, Import leads the footer before Cancel and Use texture");
     click_dialog(&mut host, &mut session, dialog_node(D::PaperImport, T::Activate), &mut snap, 4_000_000);
     assert!(snap.paper_picker.is_none());
     assert!(session.state().requests.iter().any(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::Import { layer: Some(id) } } if id == layer)));

@@ -708,6 +708,8 @@ impl<'a> OpenDialog<'a> {
                 PageFooter { lead: Form { blocks: Vec::new() }, buttons: [start, end].into_iter().flatten().collect() }),
             Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
             Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
+            Self::PaperPicker(view) if view.rename.is_none() => (start, end, PageFooter { buttons: Vec::new(), lead: Form { blocks: view.picker.import.as_ref()
+                .map(|import| cells(vec![cell(DialogItem::PaperImport, &import.label, FormControl::Action(&import.label), Caption::Hidden, 0.0)])).into_iter().collect() } }),
             _ => (start, end, PageFooter::default()),
         };
         let name: &str = match self {
@@ -1036,8 +1038,7 @@ fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<D
         image: tile.id.as_deref().and_then(|id| fields.image(crate::TileImage::Paper.key(id))), selected: view.selected == Some(index), ..entry(&tile.label)
     }).collect();
     let actions = view.selected.and_then(|index| view.picker.tiles.get(index)).map_or(&[][..], |tile| &tile.actions);
-    let mut blocks: Vec<_> = view.picker.import.as_ref().map(|import| row(DialogItem::PaperImport, "", FormControl::Action(&import.label))).into_iter().collect();
-    blocks.extend(actions.iter().enumerate().map(|(index, action)| row(DialogItem::PaperAction(index), "", FormControl::Action(&action.label))));
+    let mut blocks: Vec<_> = actions.iter().enumerate().map(|(index, action)| row(DialogItem::PaperAction(index), "", FormControl::Action(&action.label))).collect();
     blocks.push(FormBlock::Tiles { id: DialogItem::PaperChoices, entries: tiles, size: TileSize::Medium });
     Form { blocks }
 }

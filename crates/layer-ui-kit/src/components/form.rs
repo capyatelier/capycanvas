@@ -454,7 +454,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 _ if !m.boxed => m.group_gap,
                 FormBlock::Note(_) | FormBlock::Error(_) => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
-                _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. }) => m.group_gap,
+                _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
                 _ => 0.0,
             };
             let mut separator = false;

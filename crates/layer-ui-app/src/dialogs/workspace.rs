@@ -121,7 +121,7 @@ fn prompt_header(view: &WorkspaceView, action: DialogHeaderAction, fields: &Form
     }
 }
 
-pub(super) fn footer(view: &WorkspaceView) -> bool { view.page == Some(ManagerPage::Workspaces) }
+pub(super) fn footer(view: &WorkspaceView) -> bool { view.page.is_some_and(|page| !page.toolbar()) }
 
 pub(super) fn header_label<'a>(view: &'a WorkspaceView, action: DialogHeaderAction, back: &'a str) -> (&'a str, bool, CapyButton) {
     let copy = &view.copy;
@@ -407,10 +407,22 @@ mod tests {
         let dialog = Mounted::new(view);
         let (tabs, search, new, row) = (dialog.rect(D::WorkspaceTabs, FormTarget::Option(1)), dialog.rect(D::WorkspaceSearch, FormTarget::Field),
             dialog.rect(D::NewToolbar, FormTarget::Activate), dialog.rect(D::WorkspaceRows, FormTarget::Option(0)));
-        assert!(tabs.max_y() <= search.y && search.max_y() <= new.y && new.max_y() <= row.y, "tabs, then search, New Toolbar and the list");
+        assert!(tabs.max_y() <= search.y && search.max_y() < new.y && new.max_y() <= row.y, "tabs, then search, New Toolbar and the list, GTK's 12 px apart");
         assert!((new.width - search.width).abs() < 1.0, "New Toolbar spans the list column like the search");
         assert!(search.max_x() < VIEWPORT[0] * 0.5, "the list column sits beside the details, not in a filled sidebar with its own header");
         assert!(dialog.hit(D::Header(DialogHeaderAction::Close), FormTarget::Activate).is_some());
+    }
+
+    #[test]
+    fn wm_1_history_keeps_cancel_and_switch_in_the_footer_like_the_workspaces_page() {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut view = manager(&loc);
+        view.page = Some(ManagerPage::History);
+        view.dialog = Some(ManagerPage::History.dialog());
+        let dialog = Mounted::new(view);
+        let (switch, row, close) = (dialog.rect(D::Header(DialogHeaderAction::Primary), FormTarget::Activate),
+            dialog.rect(D::WorkspaceRows, FormTarget::Option(1)), dialog.rect(D::Header(DialogHeaderAction::Close), FormTarget::Activate));
+        assert!(switch.y > row.max_y() && close.max_y() < row.y, "History, like GTK, puts its responses in the footer and keeps the close button");
     }
 
     #[test]
