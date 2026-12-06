@@ -2714,9 +2714,10 @@ impl UiRenderer {
                         continue;
                     }
                     let icon_px = px_bounds.width.max(px_bounds.height).round().max(1.0) as u32;
-                    let Some(entry) = self.icon_atlas.get_or_rasterize(queue, *icon, icon_px) else {
+                    let Some((entry, inked)) = self.icon_atlas.get_or_rasterize(queue, *icon, icon_px, *tint) else {
                         continue;
                     };
+                    let tint = if inked { &[1.0, 1.0, 1.0, tint[3]] } else { tint };
                     let mut uv = entry.uv;
                     let Some((clip_rect, clip_radii)) = resolved_clip.atlas(*rotation, &mut px_bounds, &mut uv) else { continue };
                     let [cos_delta, sin] = rotation.shader_basis();

@@ -49,6 +49,16 @@ pub(crate) struct IconEntry {
 struct IconKey {
     icon: IconId,
     size_px: u32,
+    ink: Option<[u8; 3]>,
+}
+
+fn has_own_colors(svg: &str) -> bool {
+    ["fill=\"#", "stroke=\"#", "fill:#", "stroke:#"].iter().any(|attribute| svg.contains(attribute))
+}
+
+fn tinted_svg(svg: &str, ink: Option<[u8; 3]>) -> String {
+    let [r, g, b] = ink.unwrap_or([255; 3]);
+    svg.replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"))
 }
 
 pub(crate) struct IconAtlas {
@@ -106,19 +116,20 @@ impl IconAtlas {
         queue: &wgpu::Queue,
         icon: IconId,
         size_px: u32,
-    ) -> Option<IconEntry> {
+        tint: [f32; 4],
+    ) -> Option<(IconEntry, bool)> {
         let size_px = size_px.clamp(1, 256);
-        let key = IconKey { icon, size_px };
-        if let Some(&entry) = self.entries.get(&key) {
-            return Some(entry);
-        }
-
         let svg_src = self
             .icons
             .as_ref()
             .and_then(|icons| icons.svg_for_id(icon))
             .or_else(|| window_control_svg(icon.as_str()))?;
-        let normalized = svg_src.replace("currentColor", "#ffffff");
+        let ink = has_own_colors(svg_src).then(|| [0, 1, 2].map(|i| (tint[i].clamp(0.0, 1.0) * 255.0).round() as u8));
+        let key = IconKey { icon, size_px, ink };
+        if let Some(&entry) = self.entries.get(&key) {
+            return Some((entry, ink.is_some()));
+        }
+        let normalized = tinted_svg(svg_src, ink);
         let options = usvg::Options::default();
         let tree = usvg::Tree::from_str(&normalized, &options).ok()?;
         let tree_size = tree.size();
@@ -185,13 +196,28 @@ impl IconAtlas {
         };
         self.entries.insert(key, entry);
         self.raster_count = self.raster_count.saturating_add(1);
-        Some(entry)
+        Some((entry, ink.is_some()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multicolor_icons_keep_their_own_colors_and_ink_only_current_color() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><circle fill="#33d17a" cx="8" cy="8" r="5.5"/><circle fill="none" stroke="currentColor" stroke-width="1.5" cx="8" cy="8" r="5.5"/></svg>"##;
+        assert!(has_own_colors(svg));
+        assert!(!has_own_colors(WINDOW_CONTROL_ICONS[0].1));
+        let tree = usvg::Tree::from_str(&tinted_svg(svg, Some([46, 46, 50])), &usvg::Options::default()).unwrap();
+        let mut pixmap = tiny_skia::Pixmap::new(16, 16).unwrap();
+        resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        let px = |x: u32, y: u32| pixmap.pixel(x, y).unwrap().demultiply();
+        let center = px(8, 8);
+        assert_eq!([center.red(), center.green(), center.blue()], [0x33, 0xd1, 0x7a]);
+        let ring = px(8, 2);
+        assert!(ring.red() < 80 && ring.green() < 80 && ring.alpha() > 200, "ring takes the ink: {ring:?}");
+    }
 
     #[test]
     fn window_control_svgs_parse_and_rasterize_with_visible_pixels() {
