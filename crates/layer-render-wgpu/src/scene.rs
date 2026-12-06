@@ -78,7 +78,7 @@ const RECORD_BYTES:usize=fold::RECORD_BYTES as usize;
 pub(crate) const IDLE_FRAME_TILES:usize=(crate::frame_pace::IDLE_TAPS/PASS_TAPS) as usize;
 
 use crate::residency::Class;
-thread_local! {static ATTEMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
+thread_local! {#[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))] static ATTEMPT_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
 pub(crate) struct WorkBudget { used: u64, capacity: u64, motion: bool, sourced: Option<Class> }
 impl Drop for WorkBudget {
     fn drop(&mut self) {ATTEMPT_OPEN.with(|open|open.set(false));}

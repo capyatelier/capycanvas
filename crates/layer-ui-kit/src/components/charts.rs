@@ -305,6 +305,7 @@ impl BrushSizeGrid {
         let text = metrics.typography.body;
         let label_width = if presets {
             thread_local! {
+                #[cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
                 static WIDTH: std::cell::Cell<Option<(u64, ctk::style::TypeStyle, f32)>> = const { std::cell::Cell::new(None) };
             }
             let epoch = ctk::style::text_measure::font_epoch();
