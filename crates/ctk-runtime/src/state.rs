@@ -696,14 +696,15 @@ impl DirectScrollState {
             return None;
         }
         let idx = select_scrollable_index(&self.targets, pos, |t| t.viewport_rect, |t| t.max_scroll_y)?;
-        Some(self.targets[idx].viewport_rect.height)
+        let target = &self.targets[idx];
+        Some(target.axis.along([target.viewport_rect.width, target.viewport_rect.height]))
     }
 
     pub(crate) fn apply_axis(
         &mut self,
         scene_seq: u64,
         pos: [f32; 2],
-        delta_y: f32,
+        delta: [f32; 2],
         input_seq: u64,
     ) -> Option<(u64, ScrollAreaKey, ScrollId, f32)> {
         if self.scene_seq == 0 || self.scene_seq != scene_seq {
@@ -716,7 +717,7 @@ impl DirectScrollState {
             |t| t.max_scroll_y,
         )?;
         let target = &mut self.targets[idx];
-        let next = (target.offset_y + delta_y).clamp(0.0, target.max_scroll_y.max(0.0));
+        let next = (target.offset_y + ctk::wheel_delta(target.axis, delta)).clamp(0.0, target.max_scroll_y.max(0.0));
         if (next - target.offset_y).abs() <= 1e-4 {
             return None;
         }
@@ -808,7 +809,7 @@ impl UiOwned {
 
     pub(crate) fn present_frame_sampled(&self, frame: &Frame, scrolls: &ctk_scene::ScrollTree) -> bool {
         let sampled = || frame.direct_scroll_targets.iter().map(|target| {
-            (target.key, scrolls.get(target.scroll_id).map_or(target.offset_y, |node| node.offset.current()[1]))
+            (target.key, scrolls.get(target.scroll_id).map_or(target.offset_y, |node| target.axis.along(node.offset.current())))
         });
         let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
             || (prev.scene_seq == frame.scene_seq && sampled().eq(prev.scroll_offsets.iter().copied()));
@@ -1749,27 +1750,27 @@ mod tests {
                     scroll_id: tx14,
                     viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
                     offset_y: 10.0,
-                    max_scroll_y: 50.0,
+                    max_scroll_y: 50.0, axis: ctk::GestureAxis::Vertical,
                 },
                 DirectScrollTarget {
                     key: ScrollAreaKey(2),
                     scroll_id: tx15,
                     viewport_rect: Rect::new(800.0, 100.0, 260.0, 400.0),
                     offset_y: 0.0,
-                    max_scroll_y: 0.0,
+                    max_scroll_y: 0.0, axis: ctk::GestureAxis::Vertical,
                 },
             ],
         );
-        assert!(scrolls.apply_axis(9, [100.0, 100.0], 20.0, 1).is_none());
-        let first = scrolls.apply_axis(9, [900.0, 200.0], 25.0, 10).unwrap();
+        assert!(scrolls.apply_axis(9, [100.0, 100.0], [0.0, 20.0], 1).is_none());
+        let first = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 25.0], 10).unwrap();
         assert_eq!(first, (9, ScrollAreaKey(1), tx14, 35.0));
         scrolls.sync_offset(9, ScrollAreaKey(1), 15.0, 8, |_, _| panic!("stale input"));
-        let second = scrolls.apply_axis(9, [900.0, 200.0], 5.0, 11).unwrap();
+        let second = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 5.0], 11).unwrap();
         assert_eq!(second, (9, ScrollAreaKey(1), tx14, 40.0));
         scrolls.sync_offset(9, ScrollAreaKey(1), 20.0, 12, |_, offset| assert_eq!(offset, 20.0));
-        let third = scrolls.apply_axis(9, [900.0, 200.0], 40.0, 13).unwrap();
+        let third = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 40.0], 13).unwrap();
         assert_eq!(third, (9, ScrollAreaKey(1), tx14, 50.0));
-        assert!(scrolls.apply_axis(9, [900.0, 200.0], 10.0, 14).is_none());
+        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 10.0], 14).is_none());
     }
 
     #[test]

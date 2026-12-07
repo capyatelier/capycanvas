@@ -467,7 +467,7 @@ impl crate::ScrollView {
         content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
         let DialogScrollArea { pool, key, class, viewport, content_height, scrollbars } = area;
-        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset_y() };
+        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset_y(), axis: contact_gestures::Axis::Vertical };
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
         if let Some(presentation) = scrollbars.presentation(self.key(), self.has_active_drag()) {

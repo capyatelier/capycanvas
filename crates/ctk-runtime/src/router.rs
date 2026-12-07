@@ -1104,14 +1104,14 @@ impl InputRouter {
                 self.note_ui_input(time_ns);
                 let input_seq = self.shared.shell.alloc_input_seq();
                 let delta_logical = motion.ui_delta_logical(self.shared.ui.direct_scrolls.lock().unwrap().page_at(scene_seq, pos));
-                if delta_logical[1].abs() > 1e-4 {
+                {
                     let direct = self
                         .shared
                         .ui
                         .direct_scrolls
                         .lock()
                         .unwrap()
-                        .apply_axis(scene_seq, pos, delta_logical[1], input_seq);
+                        .apply_axis(scene_seq, pos, delta_logical, input_seq);
                     if let Some((scene_seq, key, id, offset_y)) = direct {
                         let _ = self.comp_tx.send(CompMsg::CancelScrollFling(key));
                         let _ = self.comp_tx.send(CompMsg::ScrollTo {
@@ -2606,7 +2606,7 @@ mod tests {
                 scroll_id: scroll,
                 viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),
                 offset_y: 10.0,
-                max_scroll_y: 200.0,
+                max_scroll_y: 200.0, axis: ctk::GestureAxis::Vertical,
             }],
         );
         f.send(RouterInput::Scroll {

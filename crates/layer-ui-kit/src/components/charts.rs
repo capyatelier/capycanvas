@@ -2527,7 +2527,7 @@ mod tests {
             let viewport = plan.rects.scroll_vp;
             let height = plan.scroll_height();
             for (offset, at_end) in [(0., false), (height - viewport.height, true)] {
-                ctx.with_scroll(&pool, ctk::ScrollSpec { key: 1, viewport, content_height: height, offset_y: offset }, |_, _| (), |ctx, scope| {
+                ctx.with_scroll(&pool, ctk::ScrollSpec { key: 1, viewport, content_height: height, offset_y: offset, axis: ctk::GestureAxis::Vertical }, |_, _| (), |ctx, scope| {
                     let cells = plan.saved_cells(scope, None).collect::<Vec<_>>();
                     assert!(cells.len() < library.palettes[0].swatches.len());
                     assert_eq!(cells.iter().any(|(_, cell)| matches!(cell, PaletteCell::Add { .. })), at_end);

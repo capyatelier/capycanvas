@@ -112,7 +112,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, name: None, rename: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
         tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
-        side: None, form: form(calibration), scroll: state.calibration.form.scroll(), pool: &state.allocator,
+        side: None, form: form(calibration), scroll: state.calibration.form.scroll(), strip: None, pool: &state.allocator,
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None,
         scrollbars: frame.scrollbars,
         footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),

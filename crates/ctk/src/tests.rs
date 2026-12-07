@@ -470,7 +470,7 @@ fn owned_hits_push_splice_and_scrolled_queries_route_owners_and_rebase_geometry(
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(200.0, 100.0, 100.0, 80.0),
-        delta_y: -30.0,
+        delta_y: -30.0, axis: contact_gestures::Axis::Vertical,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([220.0, 125.0], &scroll_offsets)
@@ -673,7 +673,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     let scroll_offsets = [ScrollHitOffset {
         scroll_id: rebased_scroll,
         viewport_rect: Rect::new(100.0, 50.0, 160.0, 120.0),
-        delta_y: -15.0,
+        delta_y: -15.0, axis: contact_gestures::Axis::Vertical,
     }];
     let (_, row_owner, row_target, row_rect) = hits
         .hit_test_owned_scrolled([130.0, 90.0], &scroll_offsets)
@@ -2142,7 +2142,7 @@ fn paint_ctx_with_scroll_emits_widgets_and_offsets_hits_automatically() {
         ctx.clip = Some(root_clip);
         ctx.with_scroll(
             &pool,
-            crate::ScrollSpec { key: 1, viewport: Rect::new(0.0, 0.0, 260.0, 100.0), content_height: 300.0, offset_y: 40.0 },
+            crate::ScrollSpec { key: 1, viewport: Rect::new(0.0, 0.0, 260.0, 100.0), content_height: 300.0, offset_y: 40.0, axis: contact_gestures::Axis::Vertical },
             |_, _| 99,
             |ctx, scope| {
             assert_eq!(scope.offset_y, 40.0);
@@ -3587,7 +3587,7 @@ fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ances
 
     let pressed = |components: &Components<Panel>| components.pressed().map(|(_, target)| *target);
     let (yielding, holding) = (GestureOffers::TAP_YIELDING_DRAGS, GestureOffers::TAP | GestureOffers::HOLD);
-    for (button, body, axis, drag_owner) in [(yielding, GestureOffers::DRAG, [1., 0.], BODY), (yielding, GestureOffers::SCROLL, [0., 1.], BODY),
+    for (button, body, axis, drag_owner) in [(yielding, GestureOffers::DRAG, [1., 0.], BODY), (yielding, GestureOffers::scroll(contact_gestures::Axis::Vertical), [0., 1.], BODY),
         (yielding, GestureOffers::NONE, [1., 0.], BUTTON), (holding, GestureOffers::DRAG, [1., 0.], BODY)] {
         let mut components = Components::new();
         components.push(Panel);
@@ -3835,7 +3835,7 @@ fn the_wheel_goes_to_the_innermost_wheel_control_that_takes_it_then_the_innermos
             let scroll_id = ctk_scene::ScrollTree::default().push(ScrollNode { offset: SyncedScrollOffset::default(), content_size: Size::new(100., 100.),
                 viewport_size: Size::new(100., 100.), transform: TransformId::ROOT });
             (*target == 1).then_some(crate::ScrollBinding { built_offset_y: 0., scroll_id, transform_id: TransformId::ROOT,
-                viewport_rect: Rect::new(0., 0., 100., 100.), max_scroll_y: *max })
+                viewport_rect: Rect::new(0., 0., 100., 100.), max_scroll_y: *max, axis: contact_gestures::Axis::Vertical })
         }
         fn takes_wheel(_: &f32, target: &u8) -> bool { *target == 2 }
         fn scroll_view<'a, 'b>(&'a mut self, _: &'a mut f32, target: &u8) -> Option<&'a mut crate::ScrollView> { (*target == 1).then_some(&mut self.view) }
@@ -3891,4 +3891,41 @@ fn a_scheduled_deadline_wakes_the_window_once_fires_its_update_and_a_key_holds_o
     assert_eq!(fired(crate::dispatch_timers(&mut components, &mut shell, 200, &style, |_| ())), vec![2]);
     assert_eq!(fired(crate::dispatch_timers(&mut components, &mut shell, 400, &style, |_| ())), Vec::<u8>::new(), "a deadline fires once");
     assert_eq!(components.next_timer_ns(), Some(500));
+}
+
+#[test]
+fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along_x() {
+    use contact_gestures::Axis;
+    use crate::{PaintCtx, SubtreeBuilder};
+
+    let pool = crate::StableTransformPool::<u32>::new();
+    let mut out: SubtreeBuilder<u32, u8> = SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+    let scope = {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        ctx.with_scroll(&pool, crate::ScrollSpec { key: 1, viewport: Rect::new(0.0, 0.0, 200.0, 40.0), content_height: 500.0, offset_y: 60.0, axis: Axis::Horizontal },
+            |_, _| 99, |ctx, scope| {
+                assert_eq!((scope.offset_y, scope.max_scroll_y), (60.0, 300.0));
+                assert_eq!(ctx.hit(Rect::new(100.0, 5.0, 50.0, 30.0), 7).expect("visible chip").x, 40.0);
+                assert!(ctx.hit(Rect::new(400.0, 5.0, 50.0, 30.0), 8).is_none(), "a chip right of the viewport takes no hit");
+                scope
+            })
+    };
+    let node = *out.scrolls.get(scope.scroll_id).unwrap();
+    assert_eq!((node.offset.current(), node.max_scroll()), ([60.0, 0.0], [300.0, 0.0]));
+    let axis = crate::motion::scroll_axis(&node);
+    let binding = &crate::ScrollBinding { built_offset_y: axis.along(node.offset.current()), scroll_id: scope.scroll_id, transform_id: node.transform,
+        viewport_rect: Rect::new(0.0, 0.0, 200.0, 40.0), max_scroll_y: axis.along(node.max_scroll()), axis };
+    assert_eq!((binding.axis, binding.max_scroll_y, binding.built_offset_y, binding.length()), (Axis::Horizontal, 300.0, 60.0, 200.0));
+    let live = ScrollHitOffset { scroll_id: scope.scroll_id, viewport_rect: binding.viewport_rect, delta_y: 60.0 - 100.0, axis };
+    assert_eq!(live.shift(Rect::new(40.0, 5.0, 50.0, 30.0)), Rect::new(0.0, 5.0, 50.0, 30.0));
+
+    assert_eq!(crate::wheel_delta(Axis::Horizontal, [0.0, 24.0]), 24.0, "a plain wheel scrolls a sideways strip as GTK does");
+    assert_eq!(crate::wheel_delta(Axis::Horizontal, [-12.0, 24.0]), -12.0);
+    assert_eq!(crate::wheel_delta(Axis::Vertical, [-12.0, 24.0]), 24.0);
+    let mut view = ScrollView::new(ScrollAreaKey(5));
+    view.on_binding(*binding);
+    assert_eq!(view.handle_wheel::<()>(crate::wheel_delta(binding.axis, [0.0, 30.0]), binding.max_scroll_y).effects_vec(), vec![Effect::CancelFling(ScrollAreaKey(5)), Effect::ScrollTo(ScrollAreaKey(5), 30.0)]);
+    let _ = view.handle_pointer::<()>(&PointerEvent::touch(1, PointerPhase::Down, [150.0, 20.0], [300.0, 200.0], 1_000_000), Some((binding.scroll_id, binding.transform_id, binding.max_scroll_y)));
+    let moved = view.handle_pointer::<()>(&PointerEvent::touch(1, PointerPhase::Move, [110.0, 26.0], [300.0, 200.0], 9_000_000), None);
+    assert_eq!(moved.effects_vec(), vec![Effect::ScrollTo(ScrollAreaKey(5), 70.0)], "a finger moving left 40 px pans 40 px, ignoring the vertical wobble");
 }

@@ -19,6 +19,11 @@ pub struct ScrollBinding {
     pub transform_id: TransformId,
     pub viewport_rect: Rect,
     pub max_scroll_y: f32,
+    pub axis: contact_gestures::Axis,
+}
+
+impl ScrollBinding {
+    pub fn length(&self) -> f32 { self.axis.along([self.viewport_rect.width, self.viewport_rect.height]) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

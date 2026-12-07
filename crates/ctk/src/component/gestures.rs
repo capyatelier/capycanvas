@@ -26,18 +26,20 @@ impl GestureOffers {
     pub const TRANSFORM: Self = Self(64);
     pub const QUICK_PINCH: Self = Self(128);
     pub const SCRUB: Self = Self(256);
-    pub const SCROLL: Self = Self(Self::VERTICAL.0 | Self::SCROLL_VIEWPORT);
+    pub const fn scroll(axis: Axis) -> Self {
+        Self(Self::SCROLL_VIEWPORT | match axis { Axis::Horizontal => Self::HORIZONTAL.0, Axis::Vertical => Self::VERTICAL.0 })
+    }
     pub const TAP_YIELDING_DRAGS: Self = Self(Self::TAP.0 | Self::NEEDS_COMPETITOR);
     pub const DRAG_OR_SCROLL: Self = Self(Self::DRAG.0 | Self::PREFER_SCROLL);
     fn offered<C: Component>(ctx: &C::EventCtx<'_>, target: &C::Target, event: &PointerEvent, rect: Rect) -> Option<Self> {
         let hold = crate::allows_long_press(event.source) && C::holds_for_context(ctx, target);
-        let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|_| Self::SCROLL);
+        let scroll = C::scroll_area(ctx, target).filter(|b| b.max_scroll_y > 0.0 && crate::allows_drag_scroll(event.source)).map(|b| Self::scroll(b.axis));
         let offers = match (C::gesture_offers(ctx, target, event, rect), scroll) { (Some(declared), Some(scroll)) => Some(declared | scroll), (declared, scroll) => declared.or(scroll) };
         offers.map(|offers| if hold { offers | Self::HOLD_DRAG } else { offers })
     }
     fn competes_with_tap(self) -> bool { self.0 & (Self::DRAG.0 | Self::MULTI_TAP.0) != 0 }
     fn yields_to_scroll(self, intent: Intent) -> bool {
-        intent == Intent::Drag(Axis::Vertical) && self.0 & Self::PREFER_SCROLL != 0
+        matches!(intent, Intent::Drag(_)) && self.0 & Self::PREFER_SCROLL != 0
     }
     fn admits(self, intent: Intent, fingers: usize) -> bool {
         self.0 & match intent {
@@ -140,7 +142,7 @@ impl<C: Component> MountedContacts<C> {
     fn select(&mut self, intent: Intent) -> bool where C::Target: Clone + PartialEq {
         let Some(first) = self.paths.first() else { return false };
         let fingers = self.paths.len();
-        let scroll = intent == Intent::Drag(Axis::Vertical) && first.iter().any(|(_, offers)| offers.0 & GestureOffers::SCROLL_VIEWPORT != 0);
+        let scroll = matches!(intent, Intent::Drag(_)) && first.iter().any(|(_, offers)| offers.0 & GestureOffers::SCROLL_VIEWPORT != 0 && offers.admits(intent, fingers));
         let found = first.iter().find(|((hit,_), offers)| offers.admits(intent, fingers)
             && !(scroll && offers.yields_to_scroll(intent)) && self.paths[1..].iter()
             .all(|path| path.iter().any(|((other,_), offers)| other == hit && offers.admits(intent, fingers))));

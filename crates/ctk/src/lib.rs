@@ -36,7 +36,7 @@ pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy 
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragSettle, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController,
+    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{

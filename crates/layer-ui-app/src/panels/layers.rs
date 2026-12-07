@@ -600,7 +600,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
                     let (icon, st) = (ap.icon.as_deref().unwrap_or(ADD_PAPER_ICON), ctx.interaction_for_action(key, None));
                     paint_add_paper_row(&mut ctx.paint, ctx.theme, row_r, icon, &ap.label, st);
                     ctx.record(ElementKind::Button, row_r, Some(&ap.label));
-                    if ctx.interactive() && in_scroll_hit_range(row_r.y - scope.offset_y, row_r.height, list_vp) {
+                    if ctx.interactive() && in_scroll_hit_range(row_r.translate(0.0, -scope.offset_y), list_vp) {
                         ctx.push_action_hit(row_r, key, UiAction::Effect { action: ap.action.clone() });
                     }
                 }

@@ -43,11 +43,18 @@ impl ControlSlot {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActiveScroll { pub scroll_id: ScrollId, pub viewport: Rect, pub offset_y: f32 }
+pub struct ActiveScroll { pub scroll_id: ScrollId, pub viewport: Rect, pub offset: f32, pub axis: contact_gestures::Axis }
+
+impl ActiveScroll {
+    pub fn shown(&self, rect: Rect) -> Rect {
+        let [dx, dy] = self.axis.vector(-self.offset);
+        rect.translate(dx, dy)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollSpec<K> {
-    pub key: K, pub viewport: Rect, pub content_height: f32, pub offset_y: f32,
+    pub key: K, pub viewport: Rect, pub content_height: f32, pub offset_y: f32, pub axis: contact_gestures::Axis,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -258,7 +265,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn active_scroll(&self) -> Option<ActiveScroll> { self.scroll }
-    pub fn scroll_y(&self) -> f32 { self.scroll.map_or(0.0, |s| s.offset_y) }
+    pub fn scroll_y(&self) -> f32 { self.scroll.map_or(0.0, |s| s.axis.vector(s.offset)[1]) }
     pub fn declares_a11y(&self) -> bool { self.out.declares_a11y() }
 
     pub fn interaction_for(&mut self, target: &T, node: Option<NodeId>) -> Interaction
@@ -622,20 +629,21 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         spec: ScrollSpec<K>,
         viewport_target: impl FnOnce(TransformId, f32) -> T,
     ) -> ScrollGuard {
-        let ScrollSpec { key, viewport, content_height, offset_y } = spec;
-        let extent = ScrollExtent::new(
-            Size::new(viewport.width, viewport.height),
-            Size::new(viewport.width, content_height),
-            [0.0, offset_y.max(0.0)],
-        );
-        let (max_scroll_y, offset_y) = (extent.max_offset[1], extent.offset[1]);
+        let ScrollSpec { key, viewport, content_height, offset_y, axis } = spec;
+        let content = match axis {
+            contact_gestures::Axis::Vertical => Size::new(viewport.width, content_height),
+            contact_gestures::Axis::Horizontal => Size::new(content_height, viewport.height),
+        };
+        let extent = ScrollExtent::new(Size::new(viewport.width, viewport.height), content, axis.vector(offset_y.max(0.0)));
+        let (max_scroll_y, offset_y) = (axis.along(extent.max_offset), axis.along(extent.offset));
+        let offset = axis.vector(offset_y);
         let parent_tx = self.transform;
         let scroll_tx = self.alloc_transform_with_parent(
-            pool, key, Some(parent_tx), [0.0, -offset_y], [1.0, 1.0],
+            pool, key, Some(parent_tx), [-offset[0], -offset[1]], [1.0, 1.0],
         );
         let scroll_clip = self.push_clip(self.clip, viewport, Radii::ZERO, parent_tx);
         let scroll_id = self.out.scrolls.push(ScrollNode {
-            offset: SyncedScrollOffset::new([0.0, offset_y]),
+            offset: SyncedScrollOffset::new(offset),
             content_size: extent.content,
             viewport_size: extent.viewport,
             transform: scroll_tx,
@@ -648,7 +656,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         }
         let prev_tx = std::mem::replace(&mut self.transform, scroll_tx);
         let prev_clip = self.clip.replace(scroll_clip);
-        let prev_scroll = self.scroll.replace(ActiveScroll { scroll_id, viewport, offset_y });
+        let prev_scroll = self.scroll.replace(ActiveScroll { scroll_id, viewport, offset: offset_y, axis });
         let scope = ScrollScope {
             scroll_id, transform: scroll_tx, clip: scroll_clip, offset_y, max_scroll_y,
         };
@@ -699,9 +707,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         if !self.interactive { return None; }
         match self.scroll {
             Some(sc) => {
-                let sy = rect.y - sc.offset_y;
-                in_scroll_hit_range(sy, rect.height, sc.viewport)
-                    .then(|| (Rect::new(rect.x, sy, rect.width, rect.height), Some(sc.scroll_id)))
+                let shown = sc.shown(rect);
+                in_scroll_hit_range(shown, sc.viewport).then_some((shown, Some(sc.scroll_id)))
             }
             None => Some((rect, None)),
         }
@@ -874,7 +881,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, parent: Option<NodeId>, id: NodeId, owner: O, rect: Rect, clip: Rect, node: impl FnOnce() -> Node,
     ) {
         if let Some(scroll) = self.scroll && let Some(scroll_node) = self.out.scrolls.get(scroll.scroll_id) {
-            let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset_y };
+            let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset, axis: scroll.axis };
             self.out.push_a11y_owned_scrolled(parent, id, node, owner, geometry);
         } else {
             self.a11y_owned(parent, id, owner, node);

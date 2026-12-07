@@ -133,7 +133,7 @@ impl Component for CapyComponent {
             let direct_touch = ev.source.is_touch();
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
-                P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::SCROLL } else { G::NONE },
+                P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE },
                 P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => G::TAP | axis(*vertical),
                 P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
                 P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
@@ -662,7 +662,7 @@ pub(crate) fn build_scene_inner(
         for (&key, b) in scroll_bindings.iter() {
             let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.offset_y() });
             if live != b.built_offset_y {
-                assembly.scrolls.scroll_by(b.scroll_id, [0., live - b.built_offset_y], &mut assembly.transforms);
+                assembly.scrolls.scroll_by(b.scroll_id, b.axis.vector(live - b.built_offset_y), &mut assembly.transforms);
                 scroll_damage.push(b.viewport_rect);
             }
             state.motion.rebind_scroll_fling(key, b.scroll_id, b.transform_id, b.max_scroll_y);

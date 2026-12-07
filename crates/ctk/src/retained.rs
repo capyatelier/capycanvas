@@ -72,13 +72,15 @@ pub struct ScrollA11yBounds {
     pub rect: Rect,
     pub clip: Rect,
     pub offset_y: f32,
+    pub axis: contact_gestures::Axis,
 }
 impl ScrollA11yBounds {
     fn translated(mut self, dx: f32, dy: f32) -> Self {
         self.rect = self.rect.translate(dx, dy); self.clip = self.clip.translate(dx, dy); self
     }
     pub fn apply(&self, node: &mut accesskit::Node, offset_y: f32) {
-        let rect = self.rect.translate(0., -offset_y).intersect(self.clip);
+        let [dx, dy] = self.axis.vector(-offset_y);
+        let rect = self.rect.translate(dx, dy).intersect(self.clip);
         if rect.is_empty() { node.clear_bounds(); }
         else { node.set_bounds(crate::a11y::ak_rect(rect)); }
     }

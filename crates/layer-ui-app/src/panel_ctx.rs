@@ -42,7 +42,7 @@ pub mod scroll_keys {
     pub const SIZES: ScrollAreaKey = ScrollAreaKey(7);
     pub const PROOF: ScrollAreaKey = ScrollAreaKey(8);
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, Calibration, PhoneMenu, ShortcutSheet }
+    pub enum OverlayScroll { Dialog, WorkspacePrompt, PresetPrompt, KeymapImport, BrushSettings, BrushSettingsSections, Calibration, PhoneMenu, ShortcutSheet }
     impl OverlayScroll {
         pub fn key(self) -> ScrollAreaKey { ScrollAreaKey(ctk::hash_key(self)) }
     }
@@ -420,7 +420,7 @@ impl<'a> PanelContentContext<'a> {
     ) -> R {
         let scroll = self.scroll_state.expect("scrolling panels own a ScrollView");
         let (key, offset_y, mount, parts) = (scroll.key(), scroll.offset_y(), self.panel_mount, &mut *self.parts);
-        let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y };
+        let spec = ScrollSpec { key: PropertyTarget::Scroll(key), viewport, content_height, offset_y, axis: ctk::GestureAxis::Vertical };
         let guard = self.paint.begin_scroll(self.allocator, spec, |_, max_scroll_y| {
             let part = PanelPart::ScrollArea { key, max_scroll_y };
             parts.register_keyed(mount, part.key(), part)

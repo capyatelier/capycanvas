@@ -390,6 +390,8 @@ BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brus
 BSD-22|brush settings|brush name|tap|renames the brush in place|brush_settings.rs:791/799/805|ownbrush|id:floating-panel+-229,-275|A:BeginRename & O:input:Pencil Copy
 BSD-23|brush settings|Escape|key:Escape|closes the panel or cancels the rename|brush_settings.rs:815|brushfull>tap@label:More>tap@id:menu-duplicate|-|A:CancelRename & X:input:Pencil Copy
 BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brushfull|label:Pen dynamics@3|O:slider:Tilt
+BSD-25|brush settings|section chip row in a narrow window|scroll:0,120|the wheel scrolls the chips sideways|brush_settings.rs:431|brushnarrow|label:Tip|P:ScrollTo
+BSD-26|brush settings|section chip row in a narrow window|fdrag:-160,0|a finger pans the chips sideways|brush_settings.rs:431|brushnarrow|label:Tip|P:ScrollTo
 CED-01|colour editor|palette tile|tap|applies that palette colour|color_editor.rs:674|coloreditor>tap@button:All recent colors and palettes|button:Deep Water*|A:Color { color: RgbColor
 CED-02|colour editor|HDR intensity scale|drag:20,0|sets the intensity|color_editor.rs:692|-:the HDR intensity scale shows only for an HDR colour, which the test document is not|-|-
 CED-03|colour editor|colour space toggle|tap|chooses the colour model|color_editor.rs:700|coloreditor|label:HSB@0|A:ColorEditor

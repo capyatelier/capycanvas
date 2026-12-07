@@ -7,6 +7,8 @@ fn dot(a: Point, b: Point) -> f32 { a[0] * b[0] + a[1] * b[1] }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis { Horizontal, Vertical }
 impl Axis {
+    pub const fn along(self, v: Point) -> f32 { match self { Self::Horizontal => v[0], Self::Vertical => v[1] } }
+    pub const fn vector(self, length: f32) -> Point { match self { Self::Horizontal => [length, 0.0], Self::Vertical => [0.0, length] } }
     pub fn motion(origin: Point, position: Point, slop: f32) -> Option<Self> {
         let [x, y] = delta(position, origin);
         (x.hypot(y) >= slop).then_some(if x.abs() > y.abs() * 1.15 { Self::Horizontal } else { Self::Vertical })

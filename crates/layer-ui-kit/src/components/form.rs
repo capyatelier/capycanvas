@@ -209,6 +209,7 @@ pub enum FormBlock<'a, I> {
     Picks { id: I, entries: Vec<FormEntry<'a>> },
     Ordered { id: I, rows: Vec<FormOrdered<'a, I>>, drag: Option<OrderedDrag> },
     Chips { id: I, entries: Vec<FormEntry<'a>> },
+    Strip { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
     Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str>, layout: SwatchLayout, editor: Option<FormSwatchEditor<'a, I>> },
@@ -226,7 +227,7 @@ impl<I: Hash> FormBlock<'_, I> {
         match self {
             Self::Heading(text) | Self::Title(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
             Self::Row(row) | Self::Flat(row) | Self::Quiet { row, .. } | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
-            Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
+            Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
             Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Break => hash_key((kind, index)),
@@ -252,7 +253,10 @@ pub struct FormBinding<'b, O, I> {
     pub bind: &'b mut FormBind<'b, I>,
     pub thumb: &'b mut SliderThumb<'b, O, I>,
     pub rows: Option<(u64, ListMotion)>,
+    pub strip: Option<&'b mut StripScroll<'b, O>>,
 }
+
+pub type StripScroll<'b, O> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, Rect, f32) -> ctk::ScrollGuard + 'b;
 
 pub type FormBind<'b, I> = dyn FnMut(FormPart<I>, &str) -> (LocalHit, NodeId) + 'b;
 
@@ -590,6 +594,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, width - m.trailing(setting)),
                 FormBlock::Chips { entries, .. } => m.chips(ctx, theme, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
+                FormBlock::Strip { entries, .. } => m.chips(ctx, theme, entries, f32::INFINITY).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
                 FormBlock::Curve { curve, square, readouts, .. } => curve.height(width, *square) + m.gap + m.control + m.gap
                     + if readouts.is_some() { m.control + m.gap } else { 0.0 },
                 FormBlock::List { entries, .. } => m.nav_height(entries.len()),
@@ -883,18 +888,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         });
                     }
                 }
-                FormBlock::Chips { id, entries } => {
-                    for (index, (cell, entry)) in m.chips(ctx, theme, entries, area.width).into_iter().enumerate() {
-                        let cell = cell.translate(area.x, area.y);
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
-                            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-                        Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
-                        if entry.marked {
-                            let dot = m.label.line_height * 0.4;
-                            ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
-                                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(theme.palette.accent).finish();
-                        }
-                    }
+                FormBlock::Chips { id, entries } => paint_chips(ctx, theme, &m, binding, *id, area, m.chips(ctx, theme, entries, area.width)),
+                FormBlock::Strip { id, entries } => {
+                    let cells = m.chips(ctx, theme, entries, f32::INFINITY);
+                    let content = cells.last().map_or(0.0, |(cell, _)| cell.max_x());
+                    let row = Rect::new(area.x, area.y, area.width, cells.first().map_or(0.0, |(cell, _)| cell.height));
+                    let guard = binding.strip.as_mut().map(|begin| begin(ctx, row, content));
+                    ctx.with_clip(row, Radii::ZERO, |ctx| paint_chips(ctx, theme, &m, binding, *id, area, cells));
+                    if let Some(guard) = guard { ctx.end_scroll(guard); }
                 }
                 FormBlock::Tiles { id, entries, size: TileSize::Icon } => {
                     for ((index, entry), cell) in entries.iter().enumerate().zip(m.icon_tiles(area, entries.len())) {
@@ -1748,6 +1749,21 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
 }
 
+fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>,
+    id: I, area: Rect, cells: Vec<(Rect, &FormEntry<'_>)>) {
+    for (index, (cell, entry)) in cells.into_iter().enumerate() {
+        let cell = cell.translate(area.x, area.y);
+        let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, entry.enabled,
+            MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
+        Button::new(m.chip_class(), cell).label(entry.label).state(state.with(Interaction::SELECTED, entry.selected)).paint(ctx, theme);
+        if entry.marked {
+            let dot = m.label.line_height * 0.4;
+            ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
+                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(theme.palette.accent).finish();
+        }
+    }
+}
+
 pub(crate) fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
     let c = &theme.palette;
     ctx.box_shadows(card, Radii::uniform(radius), ShapeKind::Circle, &[
@@ -1950,6 +1966,7 @@ pub struct FormHost<I: Eq + Hash> {
     sliders: SliderGroup<I, NumericControl>,
     scroll: ScrollView,
     layer_scroll: ScrollView,
+    strip_scroll: ScrollView,
     drag: Option<FormDrag<I>>,
     contact: Option<(I, Rect, [f32; 2])>,
     page: (u64, u8),
@@ -1971,7 +1988,7 @@ impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
         Self {
             fields: HashMap::new(), numbers: HashMap::new(), sliders: SliderGroup::default(), scroll: page_scroll("form", 0), drag: None, contact: None,
-            layer_scroll: page_scroll("form-layer", 0), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(), swipe: None,
+            layer_scroll: page_scroll("form-layer", 0), strip_scroll: page_scroll("form-strip", 0), page: (0, 0), direction: std::cmp::Ordering::Equal, images: HashMap::new(), scrubs: HashSet::new(), key_searches: HashSet::new(), key_searched: None, committed: HashMap::new(), press: None, clicks: DoubleClickTracker::new(), swipe: None,
         }
     }
 }
@@ -1994,7 +2011,7 @@ fn events<I: Copy + Eq + Hash>(numbers: &Numbers<I>, item: I, update: Update<Tex
 impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn sync<'a>(&mut self, (page, depth): (u64, u8), values: impl IntoIterator<Item = (I, FormValue<'a>)>, focused: Option<NodeId>, font_size: f32) -> Option<I> {
         if self.page.0 != page {
-            (self.direction, self.scroll, self.layer_scroll) = (depth.cmp(&self.page.1), page_scroll("form", page), page_scroll("form-layer", page));
+            (self.direction, self.scroll, self.layer_scroll, self.strip_scroll) = (depth.cmp(&self.page.1), page_scroll("form", page), page_scroll("form-layer", page), page_scroll("form-strip", page));
             self.swipe = self.swipe.filter(|swipe| swipe.back == Some(true) && swipe.page == self.page.0);
         }
         self.page = (page, depth);
@@ -2060,8 +2077,8 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         self.images.insert(key, texture) != Some(texture)
     }
     pub fn scroll(&self) -> &ScrollView { &self.scroll }
-    pub fn scroll_views(&self) -> [&ScrollView; 2] { [&self.scroll, &self.layer_scroll] }
-    pub fn scroll_views_mut(&mut self) -> [&mut ScrollView; 2] { [&mut self.scroll, &mut self.layer_scroll] }
+    pub fn scroll_views(&self) -> [&ScrollView; 3] { [&self.scroll, &self.layer_scroll, &self.strip_scroll] }
+    pub fn scroll_views_mut(&mut self) -> [&mut ScrollView; 3] { [&mut self.scroll, &mut self.layer_scroll, &mut self.strip_scroll] }
     pub fn page(&self, transform: TransformId) -> ctk::DialogPage { ctk::DialogPage { key: self.page.0, direction: self.direction, transform } }
 
     pub fn press_swipe(&mut self, origin: [f32; 2], travel: f32, sheet: bool, now_ns: u64) {
@@ -2094,6 +2111,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         }
     }
     pub fn layer_scroll(&self) -> &ScrollView { &self.layer_scroll }
+    pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
     pub fn focused_field(&mut self, focused: Option<NodeId>) -> Option<&mut TextField> { focused_in(&mut self.fields, focused).map(|(_, field)| field) }
     pub fn focused(&self, focused: Option<NodeId>) -> Option<&TextField> { self.fields.values().find(|field| field.focused_by(focused)) }
 

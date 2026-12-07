@@ -25,9 +25,10 @@ impl HitShape {
 pub const MIN_SCROLLABLE_EXTENT: f32 = 0.5;
 const SCROLL_HIT_OVERSCAN_PX: f32 = 64.0;
 
-pub fn in_scroll_hit_range(screen_y: f32, height: f32, viewport: Rect) -> bool {
-    screen_y + height >= viewport.y - SCROLL_HIT_OVERSCAN_PX
-        && screen_y <= viewport.max_y() + SCROLL_HIT_OVERSCAN_PX
+pub fn in_scroll_hit_range(shown: Rect, viewport: Rect) -> bool {
+    let reach = SCROLL_HIT_OVERSCAN_PX;
+    shown.max_y() >= viewport.y - reach && shown.y <= viewport.max_y() + reach
+        && shown.max_x() >= viewport.x - reach && shown.x <= viewport.max_x() + reach
 }
 
 pub fn select_scrollable_index<T>(
@@ -49,6 +50,14 @@ pub struct ScrollHitOffset {
     pub scroll_id: ScrollId,
     pub viewport_rect: Rect,
     pub delta_y: f32,
+    pub axis: contact_gestures::Axis,
+}
+
+impl ScrollHitOffset {
+    pub fn shift(&self, rect: Rect) -> Rect {
+        let [dx, dy] = self.axis.vector(self.delta_y);
+        rect.translate(dx, dy)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -79,14 +88,14 @@ impl<T> ScrollBindings<T> {
     }
     pub fn direct_targets(&self, mut offset: impl FnMut(ScrollAreaKey) -> f32) -> Vec<DirectScrollTarget> {
         self.iter().filter(|(_, b)| b.max_scroll_y > MIN_SCROLLABLE_EXTENT).map(|(&key, b)| DirectScrollTarget {
-            key, scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, max_scroll_y: b.max_scroll_y,
+            key, scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, max_scroll_y: b.max_scroll_y, axis: b.axis,
             offset_y: offset(key).clamp(0., b.max_scroll_y),
         }).collect()
     }
     pub fn fill_hit_offsets(&self, mut current: impl FnMut(ScrollAreaKey) -> Option<f32>, out: &mut Vec<ScrollHitOffset>) {
         out.clear();
         out.extend(self.iter().map(|(&key, b)| ScrollHitOffset {
-            scroll_id: b.scroll_id, viewport_rect: b.viewport_rect,
+            scroll_id: b.scroll_id, viewport_rect: b.viewport_rect, axis: b.axis,
             delta_y: b.built_offset_y - current(key).unwrap_or(b.built_offset_y).clamp(0., b.max_scroll_y),
         }));
     }
@@ -346,12 +355,12 @@ impl<T> HitRegistry<T> {
             .rev()
             .find_map(|(((r, &cursor), (&is_vp, &targeting)), t)| {
                 if !targeting.targets(mouse) { return None; }
-                let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, off.delta_y))
-                    .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, 0.0))));
+                let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
+                    .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, None))));
                 let (rect, delta_y) = match offset.flatten() {
                     Some((viewport, _)) if !viewport.contains(point) => return None,
-                    Some((_, delta_y)) => (r.rect.translate(0.0, delta_y), delta_y),
-                    None => (r.rect, 0.0),
+                    Some((_, Some(off))) => (off.shift(r.rect), off.delta_y),
+                    _ => (r.rect, 0.0),
                 };
                 r.contains_at(rect, point)
                     .then(|| map(r.id, t, rect, cursor, delta_y))?
@@ -423,8 +432,9 @@ impl<T, O> OwnedHits<T, O> {
         ScrollBindings(self.inner.scroll_viewports().filter_map(|(scroll_id, viewport_rect, hit)| {
             let key = key(&hit.target)?;
             let node = scrolls.get(scroll_id)?;
-            let binding = ScrollBinding { scroll_id, transform_id: node.transform, viewport_rect,
-                max_scroll_y: node.max_scroll()[1], built_offset_y: node.offset.current()[1] };
+            let axis = crate::motion::scroll_axis(node);
+            let binding = ScrollBinding { scroll_id, transform_id: node.transform, viewport_rect, axis,
+                max_scroll_y: axis.along(node.max_scroll()), built_offset_y: axis.along(node.offset.current()) };
             Some(ScrollViewport { key, binding, target: hit.clone() })
         }).collect())
     }
@@ -562,7 +572,7 @@ impl<T, O> OwnedHits<T, O> {
                 let bounds = region.scroll_id
                     .filter(|_| !self.inner.scroll_viewports[parent_index])
                     .and_then(|id| scrolls.iter().find(|offset| offset.scroll_id == id))
-                    .map_or(region.rect, |offset| region.rect.translate(0., offset.delta_y));
+                    .map_or(region.rect, |offset| offset.shift(region.rect));
                 next = Some((parent_index, bounds));
             }
             Some((&self.inner.targets[index], rect))
@@ -682,7 +692,7 @@ impl<T, O> OwnedHits<T, O> {
         self.iter_entries().find_map(|(rect, scroll, _, target)| {
             if !pred(target) { return None; }
             let rect = match scroll.and_then(|id| scrolls.iter().find(|s| s.scroll_id == id)) {
-                Some(offset) => rect.translate(0.0, offset.delta_y).intersect(offset.viewport_rect),
+                Some(offset) => offset.shift(*rect).intersect(offset.viewport_rect),
                 None => *rect,
             };
             (!rect.is_empty()).then_some(rect)

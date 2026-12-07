@@ -13,6 +13,11 @@ pub struct DirectScrollTarget {
     pub viewport_rect: Rect,
     pub offset_y: f32,
     pub max_scroll_y: f32,
+    pub axis: contact_gestures::Axis,
+}
+
+pub fn scroll_axis(node: &ctk_scene::ScrollNode) -> contact_gestures::Axis {
+    if node.content_size.width > node.viewport_size.width { contact_gestures::Axis::Horizontal } else { contact_gestures::Axis::Vertical }
 }
 
 const SPRING_STEP_S: f32 = 1.0 / 240.0;
@@ -429,12 +434,12 @@ impl CompositorMotionState {
                 if !prev.is_empty() {
                     outcome.dirty_rects.push(prev);
                 }
-                scene
-                    .transforms
-                    .set_translation(fling.transform, [0.0, -fling.offset_y]);
+                let axis = scene.scrolls.get(fling.scroll_id).map_or(contact_gestures::Axis::Vertical, scroll_axis);
+                let [dx, dy] = axis.vector(-fling.offset_y);
+                scene.transforms.set_translation(fling.transform, [dx, dy]);
                 scene.transforms.set_moving(fling.transform, active);
                 if let Some(node) = scene.scrolls.get_mut(fling.scroll_id) {
-                    node.offset.base = [0.0, fling.offset_y];
+                    node.offset.base = axis.vector(fling.offset_y);
                     node.offset.active_delta = [0.0, 0.0];
                     node.offset.pending_delta = [0.0, 0.0];
                 }
@@ -450,9 +455,9 @@ impl CompositorMotionState {
 
         for (&scroll, &offset_y) in &self.scroll_offsets {
             if let Some(node) = scene.scrolls.get_mut(scroll) {
-                let id = node.transform;
-                let y = offset_y.clamp(0.0, node.max_scroll()[1]);
-                node.offset = ctk_scene::SyncedScrollOffset { base: [0.0, y], ..Default::default() };
+                let (id, axis) = (node.transform, scroll_axis(node));
+                let y = offset_y.clamp(0.0, axis.along(node.max_scroll()));
+                node.offset = ctk_scene::SyncedScrollOffset { base: axis.vector(y), ..Default::default() };
                 let prev = self
                     .last_bounds
                     .get(&id)
@@ -461,7 +466,8 @@ impl CompositorMotionState {
                 if !prev.is_empty() {
                     outcome.dirty_rects.push(prev);
                 }
-                scene.transforms.set_translation(id, [0.0, -y]);
+                let [dx, dy] = axis.vector(-y);
+                scene.transforms.set_translation(id, [dx, dy]);
                 scene.transforms.set_moving(id, true);
                 touched_transforms.push(id);
                 outcome.changed = true;

@@ -88,6 +88,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
         "brushfull" => desktop(&[invoke(CommandId::EditBrush)], None),
         "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
+        "brushnarrow" => Scene { viewport: [px(480), px(1400)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
         "calibration" => Scene { viewport: [DESKTOP[0] as f32, px(220)], ..desktop(&[invoke(CommandId::PenPressure)], None) },
         "paper" => {
             let mut scene = desktop(&[], None);

@@ -990,8 +990,8 @@ impl<C: Component> Components<C> {
                         let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle));
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
-                        if let Some(r) = routed && ev.gesture.is_none_or(|g| g == Intent::Drag(Axis::Vertical))
-                            && let Some(b) = C::scroll_area(ctx, &r.target)
+                        if let Some(r) = routed && let Some(b) = C::scroll_area(ctx, &r.target)
+                            && ev.gesture.is_none_or(|g| g == Intent::Drag(b.axis))
                             && let Some(view) = entries[idx].scroll_view(ctx, &r.target) {
                             view.on_binding(b);
                             let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
@@ -1093,7 +1093,7 @@ impl<C: Component> Components<C> {
             } else if let Some(b) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0)
                 && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) {
                 view.on_binding(b);
-                return Some(view.handle_wheel(input.delta[1], b.max_scroll_y));
+                return Some(view.handle_wheel(wheel_delta(b.axis, input.delta), b.max_scroll_y));
             }
         }
         None
@@ -1565,8 +1565,17 @@ pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {
     }
 }
 
+pub fn wheel_delta(axis: Axis, delta: [f32; 2]) -> f32 {
+    match axis {
+        Axis::Vertical => delta[1],
+        Axis::Horizontal if delta[0] != 0.0 => delta[0],
+        Axis::Horizontal => delta[1],
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ScrollDragState {
+    axis: Axis,
     scroll_id: ScrollId,
     transform_id: Option<TransformId>,
     max_scroll_y: f32,
@@ -1680,7 +1689,7 @@ impl ScrollView {
         }
     }
 
-    fn reach(&self) -> f32 { self.bound.map_or(SCROLL_REACH, |b| b.viewport_rect.height).max(1.0) }
+    fn reach(&self) -> f32 { self.bound.map_or(SCROLL_REACH, |b| b.length()).max(1.0) }
 
     pub fn on_binding(&mut self, binding: ScrollBinding) {
         self.bound = Some(binding);
@@ -1726,7 +1735,7 @@ impl ScrollView {
     }
 
     pub fn reveal<Msg>(&mut self, start: f32, size: f32, binding: ScrollBinding) -> Update<Msg> {
-        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.viewport_rect.height);
+        let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.length());
         if delta == 0. { Update::consumed() } else { self.handle_wheel(delta, binding.max_scroll_y) }
     }
 
@@ -1750,11 +1759,13 @@ impl ScrollView {
     ) -> Update<Msg> {
         let mut settle = crate::DragSettle::at(self.offset_y);
         settle.press(device_ns);
+        let axis = self.bound.map_or(Axis::Vertical, |b| b.axis);
         self.drag = Some(ScrollDragState {
+            axis,
             scroll_id,
             transform_id,
             max_scroll_y,
-            origin_y: pos[1],
+            origin_y: axis.along(pos),
             start_raw_y: scroll_settle_spec(max_scroll_y, self.reach()).raw(self.offset_y),
             settle,
             moved: false,
@@ -1768,7 +1779,7 @@ impl ScrollView {
         let reach = self.reach();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
-        let dy_total = drag.origin_y - pos[1];
+        let dy_total = drag.origin_y - drag.axis.along(pos);
         if !drag.moved && dy_total.abs() < event.slop() { return resp; }
         drag.moved = true;
         let max = drag.max_scroll_y;

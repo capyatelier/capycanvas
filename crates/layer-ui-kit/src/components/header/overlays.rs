@@ -6,7 +6,7 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
-use crate::components::form::{Form, FormBinding, FormPart, FormStyle, FormTarget};
+use crate::components::form::{Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll};
 use ctk::{BoxShadow, TypeStyle};
 use ctk_scene::TextAlign;
 use crate::components::progress::Progress;
@@ -406,6 +406,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
     pub scroll: &'a ScrollView,
+    pub strip: Option<(&'a ScrollView, K)>,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
@@ -481,12 +482,13 @@ struct PaneForms<'p, 'a, I, K> {
     style: FormStyle,
     page: Option<DialogPage>,
     rows: Option<ctk::ListMotion>,
+    strip: Option<(&'p ScrollView, &'p K)>,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None, strip: None }
     }
 }
 
@@ -768,6 +770,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let lead = leading.map_or(0.0, |(_, height)| height + gap);
     let height = lead + page.form.height(ctx, theme, content.width, page.style);
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
+    let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");
@@ -784,20 +787,25 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         }
         let [pad_x, pad_y] = if page.rail.is_some() { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
         let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, (pane.width - 2.0 * pad_x).max(0.0), (pane.height - 2.0 * pad_y).max(0.0));
-        side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
+        side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None });
     }
     if let Some((side, head)) = head {
-        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
+        let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content: f32| {
+            let (view, key, target) = strip.expect("strip binding comes with its scroll");
+            ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
+        };
+        let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
+        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
         if let Some((side, height)) = leading {
             let top = Rect::new(rect.x, rect.y, rect.width, height);
-            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
+            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None });
         }
         let rest = Rect::new(rect.x, rect.y + lead, rect.width, (rect.height - lead).max(0.0));
-        page.form.paint(ctx, theme, rest, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form") });
+        page.form.paint(ctx, theme, rest, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None });
     });
     match page.page {
         Some(motion) => motion.paint(ctx, style, content, scrolled),
@@ -832,7 +840,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, r.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
     }
     let mut paint_pane = |ctx: &mut PaintCtx<'_, LocalHit, O>, still: bool| {
         let chrome = PageChrome::of(page, theme);
@@ -847,7 +855,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
             let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
             side.form.paint(ctx, theme, rect, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
             rect.height + pad_y * 2.0
         }).unwrap_or(0.0);
         let header = header + top_bar;
@@ -866,7 +874,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
             let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
             page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
             buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
         }
         let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
@@ -886,7 +894,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
             }
             page.form.paint(ctx, theme, column, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None });
         }));
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
@@ -929,7 +937,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
+        slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()), strip: panel.strip.as_ref().map(|(view, key)| (*view, key)) };
     DialogSurface {
         class: if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating }, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,

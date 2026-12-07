@@ -1059,7 +1059,7 @@ impl<'a> ToolSetMounted<'a> {
                 let rect = geometry.and_then(|(l, _)| if group {
                     (!l.col_widths.is_empty()).then(|| l.group_cell_rect(content, index))
                 } else { Some(list.unwrap().row(content.width, index).translate(content.x, content.y + l.groups_h)) });
-                let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.y - scroll_y, r.height, self.viewport.unwrap()));
+                let paint = visible.contains(&index) && rect.is_some_and(|r| !group || ctk::in_scroll_hit_range(r.translate(0.0, -scroll_y), self.viewport.unwrap()));
                 if !paint && index >= count { continue; }
                 visit(ToolSetPart::Choice(ToolSetChoice { item: &items[index], index, group_rows: group.then_some(self.pres.groups_are_rows),
                     rect, visible: paint, has_node: self.exposes && index < limit, declares: index < count }));

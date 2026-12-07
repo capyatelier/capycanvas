@@ -1813,7 +1813,7 @@ mod tests {
                     scroll_id,
                     viewport_rect: Rect::new(0.0, 0.0, 200.0, 200.0),
                     offset_y: self.scroll_offset,
-                    max_scroll_y: 80.0,
+                    max_scroll_y: 80.0, axis: ctk::GestureAxis::Vertical,
                 }],
                 animating: self.animating,
                 ime_active: self.ime_enabled,

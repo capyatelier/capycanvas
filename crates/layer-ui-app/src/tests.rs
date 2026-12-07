@@ -14443,6 +14443,10 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, &want).filter(|ok| *ok).map(|_| *rect))
     }
+    fn page_body(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
+        let bindings = &host.latest_layout().scroll_bindings;
+        overlay_rect(host, |p| matches!(p, OP::DialogBody(key) if bindings.get(key).is_none_or(|b| b.axis == ctk::GestureAxis::Vertical)))
+    }
     fn settings_item(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
         host.latest_layout().find_header_rect(|p| matches!(p, crate::header::HeaderPart::Item { item: layer_ui::HeaderItem::Settings, .. }))
     }
@@ -14626,7 +14630,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     fn inside(outer: ctk_scene::Rect, r: &ctk_scene::Rect) -> bool { r.x >= outer.x && r.y >= outer.y && r.max_x() <= outer.max_x() && r.max_y() <= outer.max_y() }
     for scene in FORM_SCENES {
         let host = rig.host(Form(scene));
-        let body = overlay_rect(&host, |p| matches!(p, OP::DialogBody(_))).unwrap_or_else(|| panic!("{scene:?} page body"));
+        let body = page_body(&host).unwrap_or_else(|| panic!("{scene:?} page body"));
         let layout = host.latest_layout();
         let centre = [body.x + body.width * 0.5, body.y + body.height * 0.5];
         let surface = layout.hits.iter().any(|(rect, hit)| rect.contains(centre)
@@ -14639,10 +14643,10 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         }
         for kind in kinds {
             let find = move |h: &WorkspaceHost| {
-                let body = overlay_rect(h, |p| matches!(p, OP::DialogBody(_)))?;
+                let body = page_body(h)?;
                 let layout = h.latest_layout();
                 layout.hits.iter().find_map(|(rect, hit)| (inside(body, rect) && layout.parts.with_overlay(*hit, |p| match (p, kind) {
-                    (OP::DialogBody(_), None) => true,
+                    (OP::DialogBody(key), None) => layout.scroll_bindings.get(key).is_none_or(|b| b.axis == ctk::GestureAxis::Vertical),
                     (OP::Form(part), Some(want)) => std::mem::discriminant(&part.target) == std::mem::discriminant(&want),
                     _ => false,
                 }) == Some(true)).then_some(*rect))
