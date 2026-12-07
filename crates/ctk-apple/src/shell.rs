@@ -91,14 +91,14 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let parts = ShellParts { shared: Arc::clone(&shared), comp_tx, ui_tx, router, cmd_rx, vsync: Arc::clone(&vsync), display: Arc::clone(&display) };
         let opened = dispatch2::run_on_main(move |mtm| open_shell(mtm, config, parts))?;
         vsync::spawn(Arc::clone(&vsync), opened.link, exit_notice)?;
-        let [canvas_presented, chrome, menu, tooltip] = opened.feedback;
-        for (feedback, popup) in [(&chrome, false), (&menu, true), (&tooltip, true)] {
+        let [canvas_presented, menu, tooltip] = opened.feedback;
+        for feedback in [&menu, &tooltip] {
             let vsync = Arc::clone(&vsync);
-            feedback.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), popup)));
+            feedback.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), true)));
         }
         let compositor = Box::new(AppleCompositorPlatform {
             layers: opened.layers,
-            feedback: [chrome, menu, tooltip],
+            feedback: [menu, tooltip],
             vsync: Arc::clone(&vsync),
             geometry_gate: Arc::clone(&shared.canvas_geometry),
         });
@@ -146,7 +146,7 @@ struct ShellParts {
 
 struct OpenedShell {
     layers: LayerHandles,
-    feedback: [Arc<PresentationFeedback>; 4],
+    feedback: [Arc<PresentationFeedback>; 3],
     canvas_lease: CanvasLayerLease,
     link: Option<vsync::DetachedLink>,
     scale: f64,
@@ -352,7 +352,7 @@ impl PopupAck for NoPopupAck {
 
 struct AppleCompositorPlatform {
     layers: LayerHandles,
-    feedback: [Arc<PresentationFeedback>; 3],
+    feedback: [Arc<PresentationFeedback>; 2],
     vsync: Arc<Vsync>,
     geometry_gate: Arc<CanvasGeometryGate>,
 }
@@ -367,8 +367,12 @@ impl AppleCompositorPlatform {
 }
 
 impl CompositorPlatform for AppleCompositorPlatform {
-    fn create_main_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        Self::surface(instance, self.layers.chrome())
+    fn composes_chrome(&self) -> bool {
+        true
+    }
+
+    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        Err("The canvas layer composes the chrome".into())
     }
 
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
@@ -385,14 +389,14 @@ impl CompositorPlatform for AppleCompositorPlatform {
         self.vsync.request_frame_callback();
     }
 
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
-        self.feedback[0].tag_latest(seq)
+    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
+        false
     }
 
     fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
 
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
-        self.feedback[match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }].tag_latest(seq)
+        self.feedback[match slot { PopupSlot::Menu => 0, PopupSlot::Tooltip => 1 }].tag_latest(seq)
     }
 
     fn commit_main_only(&self) {}

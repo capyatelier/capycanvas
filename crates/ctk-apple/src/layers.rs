@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 pub(crate) struct LayerTree {
     canvas: Retained<ObservedMetalLayer>,
-    chrome: Retained<ObservedMetalLayer>,
     menu: Retained<ObservedMetalLayer>,
     tooltip: Retained<ObservedMetalLayer>,
 }
@@ -16,7 +15,6 @@ pub(crate) struct LayerTree {
 #[derive(Clone, Copy)]
 pub(crate) struct LayerHandles {
     canvas: usize,
-    chrome: usize,
     menu: usize,
     tooltip: usize,
 }
@@ -24,10 +22,6 @@ pub(crate) struct LayerHandles {
 impl LayerHandles {
     pub(crate) fn canvas(self) -> *mut c_void {
         self.canvas as *mut c_void
-    }
-
-    pub(crate) fn chrome(self) -> *mut c_void {
-        self.chrome as *mut c_void
     }
 
     pub(crate) fn popup(self, slot: PopupSlot) -> *mut c_void {
@@ -69,7 +63,6 @@ impl LayerTree {
         };
         let tree = without_animation_returning(|| Self {
             canvas: make(0.0, false),
-            chrome: make(1.0, false),
             menu: make(2.0, true),
             tooltip: make(3.0, true),
         });
@@ -79,11 +72,11 @@ impl LayerTree {
 
     pub(crate) fn handles(&self) -> LayerHandles {
         let raw = |layer: &Retained<ObservedMetalLayer>| Retained::as_ptr(layer) as usize;
-        LayerHandles { canvas: raw(&self.canvas), chrome: raw(&self.chrome), menu: raw(&self.menu), tooltip: raw(&self.tooltip) }
+        LayerHandles { canvas: raw(&self.canvas), menu: raw(&self.menu), tooltip: raw(&self.tooltip) }
     }
 
-    pub(crate) fn feedback(&self) -> [Arc<PresentationFeedback>; 4] {
-        [&self.canvas, &self.chrome, &self.menu, &self.tooltip].map(|layer| layer.feedback())
+    pub(crate) fn feedback(&self) -> [Arc<PresentationFeedback>; 3] {
+        [&self.canvas, &self.menu, &self.tooltip].map(|layer| layer.feedback())
     }
 
     pub(crate) fn canvas_lease(&self) -> CanvasLayerLease {
@@ -92,10 +85,8 @@ impl LayerTree {
 
     pub(crate) fn resize(&self, size: [f64; 2], scale: f64) {
         without_animation(|| {
-            for layer in [&self.canvas, &self.chrome] {
-                layer.setFrame(rect([0.0, 0.0], size));
-            }
-            for layer in [&self.canvas, &self.chrome, &self.menu, &self.tooltip] {
+            self.canvas.setFrame(rect([0.0, 0.0], size));
+            for layer in [&self.canvas, &self.menu, &self.tooltip] {
                 layer.setContentsScale(scale);
             }
         });
