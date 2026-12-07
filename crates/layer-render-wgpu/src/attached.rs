@@ -141,6 +141,7 @@ impl CanvasRenderer for AttachedRenderer {
     fn resume_retained(&mut self, document: &layer_core::Document) -> bool { self.0.as_mut().is_some_and(|gpu| gpu.resume_retained(document)) }
     fn showing_drawing(&self) -> bool { self.0.as_ref().is_some_and(|gpu| gpu.showing_drawing()) }
     fn showing_navigator(&self) -> bool { self.0.as_ref().is_some_and(|gpu| gpu.showing_navigator()) }
+    fn set_navigator_visible(&mut self, visible: bool) { if let Some(gpu) = &mut self.0 { gpu.set_navigator_visible(visible); } }
     fn follows_contact(&self) -> bool { self.0.as_ref().is_some_and(|gpu| gpu.follows_contact()) }
     fn set_canvas_transition(&mut self, fade: layer_render::CanvasFade) { if let Some(gpu)=&mut self.0 {gpu.set_canvas_transition(fade);} }
     fn request_effect_analysis(&mut self, query: layer_core::ArtworkQuery) -> Result<bool, Self::Error> { self.gpu()?.request_effect_analysis(query) }

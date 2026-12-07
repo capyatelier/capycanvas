@@ -3278,3 +3278,133 @@ fn backdrop_damage_the_ui_has_not_taken_stays_bounded() {
     }
     assert_eq!(bounding_rect(&untaken), [0, 0, 208, 32], "the canvas keeps the bounds of every change the UI has not taken");
 }
+
+#[test]
+fn reopened_standalone_navigator_clears_stale_image_and_publishes_refresh_on_idle_canvas() {
+    let mut harness = QuietWorker::start([128, 128], false);
+    let slot = harness.worker.navigator_handle();
+    let target = NavigatorTarget {
+        extent: [64, 64],
+        placement: layer_render_wgpu::OverviewPlacement {
+            bounds: [0., 0., 64., 64.],
+            clip: None,
+            work_area: [[0., 0.], [64., 0.], [64., 64.], [0., 64.]],
+            outline_linear: [1.; 3],
+            scale: 1.,
+            opacity: 1.,
+        },
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let drive_work = |harness: &mut QuietWorker| {
+        loop {
+            let _ = harness.worker.ready().unwrap();
+            let waiting = harness.worker.next_frame() == FrameDemand::Work;
+            if harness.worker.in_flight.load(Ordering::Acquire) == 0 && harness.worker.can_submit() && waiting {
+                harness.submit_doc(&[], false);
+            }
+            if harness.worker.frames_idle() && !waiting && harness.worker.report.settled.load(Ordering::Acquire) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "worker settled");
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+            while harness.woke_rx.try_recv().is_ok() {}
+        }
+    };
+
+    harness.worker.set_navigator(Some(target)).unwrap();
+    while slot.lock().unwrap().is_none() {
+        drive_work(&mut harness);
+        if slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "initial standalone Navigator published");
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+    }
+    let first = slot.lock().unwrap().clone().unwrap();
+    assert!(harness.worker.showing_navigator());
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.set_navigator(None).unwrap();
+    while slot.lock().unwrap().is_some() || harness.worker.showing_navigator() {
+        assert!(std::time::Instant::now() < deadline, "hiding standalone Navigator clears outward slot");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+
+    let descriptor = harness.document.composition().color.paint_descriptor();
+    let green = layer_core::raster::TileBlob::encode(descriptor, &[0, 255, 0, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize)).unwrap();
+    let key = layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0, 0] };
+    let edited = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData { tiles: [(key, layer_core::raster::RasterTile::backed(green))].into_iter().collect(), watercolor: None });
+    harness.document.apply(layer_core::Edit::SetRaster { target: harness.target, revision: edited.clone() }).unwrap();
+    harness.submit_doc(&[(harness.target, edited)], false);
+    drive_work(&mut harness);
+    assert!(harness.presented_rx.try_recv().is_ok(), "edited main canvas presented");
+    assert!(slot.lock().unwrap().is_none(), "hidden Navigator stays empty across edits");
+    assert!(!harness.worker.showing_navigator());
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.set_navigator(Some(target)).unwrap();
+    while harness.worker.next_frame() != FrameDemand::Work {
+        assert!(std::time::Instant::now() < deadline, "reopening standalone Navigator wakes idle canvas");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    assert!(slot.lock().unwrap().is_none(), "reopening standalone Navigator must not publish stale pre-edit texture");
+    assert!(!harness.worker.showing_navigator());
+
+    drive_work(&mut harness);
+    while slot.lock().unwrap().is_none() {
+        assert!(std::time::Instant::now() < deadline, "standalone Navigator publishes refreshed texture on idle canvas");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    let reopened = slot.lock().unwrap().clone().unwrap();
+    assert!(reopened.revision > first.revision);
+    assert_ne!(reopened.texture, first.texture);
+    assert!(harness.worker.showing_navigator());
+    assert!(harness.presented_rx.try_recv().is_err(), "reopened standalone Navigator must publish without needing a main present");
+
+    harness.worker.set_navigator(None).unwrap();
+    while slot.lock().unwrap().is_some() || harness.worker.showing_navigator() {
+        assert!(std::time::Instant::now() < deadline, "second hide clears standalone Navigator slot");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    let blue = layer_core::raster::TileBlob::encode(descriptor, &[0, 0, 255, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize)).unwrap();
+    let second_edit = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData { tiles: [(key, layer_core::raster::RasterTile::backed(blue))].into_iter().collect(), watercolor: None });
+    harness.document.apply(layer_core::Edit::SetRaster { target: harness.target, revision: second_edit.clone() }).unwrap();
+    harness.submit_doc(&[(harness.target, second_edit)], false);
+    drive_work(&mut harness);
+    assert!(harness.presented_rx.try_recv().is_ok(), "second edited main canvas presented");
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    harness.view.document_to_surface[4] = 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "geometry epoch 2 acquires hold on first present");
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.set_navigator(Some(target)).unwrap();
+    while harness.worker.next_frame() != FrameDemand::Work {
+        assert!(std::time::Instant::now() < deadline, "reopening standalone Navigator under geometry hold schedules work");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    harness.view.document_to_surface[4] = 2.;
+    harness.submit_doc(&[], false);
+    let hold_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while slot.lock().unwrap().is_none() {
+        let _ = harness.worker.ready().unwrap();
+        if harness.worker.in_flight.load(Ordering::Acquire) == 0 && harness.worker.can_submit() && harness.worker.next_frame() == FrameDemand::Work {
+            harness.submit_doc(&[], false);
+        }
+        assert!(std::time::Instant::now() < hold_deadline, "reopened standalone Navigator must publish while main geometry epoch is held");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+        while harness.woke_rx.try_recv().is_ok() {}
+    }
+    let held_reopened = slot.lock().unwrap().clone().unwrap();
+    assert!(held_reopened.revision > reopened.revision, "standalone Navigator revision advances while main present is deferred");
+    assert!(harness.worker.showing_navigator());
+    assert!(harness.presented_rx.try_recv().is_err(), "zero additional main presents while geometry epoch is held");
+    harness.worker.release_canvas_epoch(2, 0);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "releasing geometry epoch finishes the deferred main present");
+    harness.stop();
+}

@@ -96,6 +96,7 @@ impl<'a> PresentedPage<'a> {
     }
     pub fn stand_in_scale(&self)->f32 {self.stand_in.map_or(0.,|image|(1u32<<image.image.plan.level) as f32)}
     pub fn stand_in_perceptual(&self)->bool {self.stand_in.and_then(CommittedImage::whole)==Some(layer_core::BlendSpace::Perceptual)}
+    pub fn next_scale(&self)->f32 {self.detail.map_or(0.,|[_,next]|(1u32<<next.image.plan.level) as f32)}
     pub fn geometry(&self)->&'a wgpu::Buffer {self.geometry}
     #[cfg(test)]
     pub(crate) fn storm_coverage(&self,view:layer_render::ViewState,stand_in_drawn:bool)->crate::test_support::StormCoverage {
@@ -2080,7 +2081,7 @@ impl Cache {
         let level=self.plan.level;let window=self.plan.bounds;
         let data=[count,window.min_x()>>level,window.min_y()>>level,window.max_x().div_ceil(1<<level),window.max_y().div_ceil(1<<level)];
         let mut header=[0u8;32];
-        RegionRecords::write_words(&mut header[..12],&self.projection_scales());
+        RegionRecords::write_words(&mut header[..12],&[1<<level,0,0]);
         RegionRecords::write_words(&mut header[12..32],&data);
         r.uploads.write_mapped(encoder,&self.geometry,0,self.geometry.size(),|mapped| {
             mapped.slice(..32).copy_from_slice(&header);
@@ -3621,12 +3622,15 @@ pub(super) mod query_tests {
 
     #[test]
     fn a_discarded_half_level_reduction_leaves_the_root_changes_it_took_unreduced() {
-        let document=super::super::tests::document_at([4096,2048]);let frame=half_view(&document);
+        let document=super::super::tests::document_at([4096,2048]);
+        let mut frame=half_view(&document);
+        frame.view.document_to_surface=[0.27,0.,0.,0.27,0.,0.];
         let (changed,hole)=([2,2],PixelRect::new(2048,0,2560,512));
         let mut fresh=paged(&document);blue_page(&mut fresh,&document,changed);
         crate::test_support::submit_settled(&mut fresh,frame);
         let expected=shown_at(&fresh,fresh.scale_display.as_ref().unwrap().pixels.next().unwrap(),changed);
         let mut r=paged(&document);
+        crate::test_support::submit_settled(&mut r,frame);
         let (previous,authored)={
             let main=r.scale_display.as_ref().unwrap();
             assert!(main.pixels.committed_next().is_some(),"the view reduces its half level");
@@ -3877,7 +3881,7 @@ pub(super) mod query_tests {
         let shown=PixelRect::new(0,0,512,256);
         for complete in [false,true] {
             let mut cache=Cache::new(&renderer,Request {plan:display_mips::Plan::window(extent,0,shown),evaluation:Evaluation::Display},document.scene().order().len());
-            pollster::block_on(renderer.compilation.prepare_all([&renderer.scene_pipelines.scale.output(cache.precision.format()).reduce_pair])).unwrap();
+            pollster::block_on(renderer.compilation.prepare_all([&renderer.scene_pipelines.scale.output(renderer.display_precision(frame.scene).format()).reduce_pair])).unwrap();
             write_cells(&mut cache,&mut renderer,&mut encoder,&mut commands,if complete {usize::MAX} else {1});
             assert!(cache.picture().is_none() && cache.pixels.committed_root().is_some_and(|root|root.complete()==complete),"complete {complete}: the shown window is no whole picture");
             let plan=display_mips::Plan::window(extent,0,PixelRect::new(1024,512,1536,768));
@@ -4560,6 +4564,48 @@ pub(super) mod query_tests {
             assert!(r.navigator.revision>old_revision,"woken navigator publishes the new revision");
             assert!(!r.navigator.pending(),"woken navigator clears pending state");
             assert!(r.settled() && r.next_frame()==layer_render::FrameDemand::Wait,"navigator finishes settled at Wait");
+
+            let root_bytes=r.navigator.storage_bytes();
+            assert!(root_bytes>0,"settled navigator holds its root");
+            let pre_hide_revision=r.navigator.revision;
+            layer_render::CanvasRenderer::set_navigator_visible(&mut r,false);
+            let _=super::release_pages_by(&r.scale_display.as_ref().unwrap().pages,u64::MAX);
+            r.device.retirement_handle().flush().unwrap();
+            r.scale_display.as_mut().unwrap().overview=None;
+            super::super::tests::paint_mut(&mut doc,right_index).base=Some(layer_core::authored::PaintBase::new(
+                layer_core::color::source::rgba8_source([512,512],|x,y|[((x+80)%251) as u8,((y+140)%239) as u8,220,255]).into()));
+            let reopened=zoomed(&doc,extent,2.);
+            layer_render::CanvasRenderer::set_navigator_visible(&mut r,true);
+            let tight_charge=display.headroom(Class::Navigator).saturating_sub(root_bytes);
+            let tight_guard=display.charge(tight_charge);
+            crate::test_support::submit_ready(&mut r,reopened).unwrap();
+            crate::test_support::complete(&r);
+            assert!(drive(&mut r,reopened)<16,"reopened navigator under memory pressure must park without spinning: {:?}",r.outstanding_terms());
+            assert!(r.navigator.storage_bytes()>=root_bytes,"reopened navigator allocated its root within headroom");
+            assert!(r.navigator.pending(),"reopened navigator stays pending while its cell is refused");
+            assert_eq!(r.navigator.revision,pre_hide_revision,"refused reopened navigator publishes no revision");
+            assert_eq!(r.next_frame(),layer_render::FrameDemand::Wait,"reopened navigator waits once its cell parks: {:?}",r.outstanding_terms());
+            assert!(r.settled(),"reopened navigator settles once its cell parks: {:?}",r.outstanding_terms());
+            while woken.try_recv().is_ok() {}
+            drop(tight_guard);
+            r.device.retirement_handle().flush().unwrap();
+            assert!(woken.recv_timeout(std::time::Duration::from_secs(1)).is_ok(),"releasing room wakes the reopened navigator");
+            assert_eq!(r.next_frame(),layer_render::FrameDemand::Work,"released room schedules reopened navigator work");
+            let wake_deadline=std::time::Instant::now()+std::time::Duration::from_secs(5);
+            let mut wake_turns=0;
+            while !r.settled() || r.next_frame()==layer_render::FrameDemand::Work {
+                if r.next_frame()==layer_render::FrameDemand::Work {
+                    crate::test_support::submit_ready(&mut r,reopened).unwrap();
+                    crate::test_support::complete(&r);
+                    wake_turns+=1;
+                    assert!(wake_turns<16,"woken reopened navigator settles without spinning: {:?}",r.outstanding_terms());
+                } else {
+                    assert!(std::time::Instant::now()<wake_deadline,"woken reopened navigator decode wakes: {:?}",r.outstanding_terms());
+                    let _=woken.recv_timeout(std::time::Duration::from_millis(50));
+                }
+            }
+            assert!(r.navigator.revision>pre_hide_revision,"woken reopened navigator publishes a fresh revision");
+            assert!(!r.navigator.pending() && r.next_frame()==layer_render::FrameDemand::Wait,"reopened navigator finishes settled at Wait");
         }
     }
 

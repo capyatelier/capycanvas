@@ -2386,6 +2386,27 @@ changes, kept the same bake cost.
 | Owner diagonal 479 px | 2.17 → 4.04 |
 | Owner scrub 396 px | 7.49 → 11.24 |
 
+### Lighter Fit output with the packed bake
+
+Measured 2026-12-07 with three quiet trials per row against `55644299e6`. The run
+covers the packed 8 px bake above together with lighter Fit output, which drops:
+- the unused next mip;
+- the hidden Navigator;
+- full-float display windows over plain Paper.
+
+Bake, composite and present GPU time per draw fell by 29, 23 and 17 ms on the wash,
+diagonal and scrub on TCL TAB 11 Gen 2. The control already carries a separate wash
+pacing regression on main, so its rates are lower than the rows above.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U2e/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 2.10 → 2.30 |
+| Owner diagonal 479 px | 0.93 → 1.55 |
+| Owner scrub 396 px | 4.00 → 6.72 |
+| Detail Round 32 px, R5 scene strokes | 25.6 → 37.3 |
+| Detail Round 20 px, ten-second tier stroke | 1.50 → 1.50 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

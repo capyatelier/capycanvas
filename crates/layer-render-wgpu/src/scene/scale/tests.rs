@@ -419,52 +419,55 @@ fn plain_raster_stroke_with_shared_overview(minified:bool) {
 #[test]
 fn an_overview_derived_while_its_view_has_a_hole_shows_the_views_current_pixels() {
     let extent=[4096,2048];let document=document_at(extent);let target=source_at(&document,0);
-    let mut frame=packet(document.scene(),extent);frame.composite_all=false;
-    frame.view=layer_render::ViewState {width_px:1280,height_px:1024,document_to_surface:[0.5,0.,0.,0.5,0.,0.]};
     let blue=(0..PAGE_SIZE*PAGE_SIZE).flat_map(|_|[0.1f32,0.2,0.9,1.]).flat_map(f32::to_le_bytes).collect::<Vec<_>>();
     let changed=[2,2];
-    let paged=|r:&mut WgpuRasterizer| {
-        crate::test_support::submit_settled(r,frame);
-        let mut dab=crate::tests::test_dab([640.,640.],[1.,0.,0.,1.],1.);dab.radii=[8.;2];
-        let batch=DabBatch {stroke_start:true,stroke_end:true,..dab_batch(target,crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds())};
-        crate::test_support::submit_ready(r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame}).unwrap();
-        crate::test_support::submit_settled(r,frame);
-    };
     let overview=|r:&WgpuRasterizer|{let overview=r.scale_display.as_ref().unwrap().overview.as_deref().unwrap();(window_pixels(r,overview.pixels.root().unwrap(),overview.plan),overview.plan)};
-    let mut fresh=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();paged(&mut fresh);
-    crate::test_support::upload_layer_page(&mut fresh,document.scene(),target,changed,&blue);
-    crate::test_support::submit_settled(&mut fresh,frame);
-    let (expected,_)=overview(&fresh);
-    let visible=display_mips::view_bounds(frame.view,extent,0).unwrap();
-    for (visible_hole,discarded) in [(true,false),(false,false),(true,true)] {
-        let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();paged(&mut r);
-        {
-            let main=r.scale_display.as_ref().unwrap();let overview=main.overview.as_deref().expect("a partial view keeps an overview");
-            assert!(main.plan.level==1 && overview.plan.level==3 && main.pixels.committed_next().is_some(),"the view reduces its half level and derives an overview");
-            let hole=if visible_hole {PixelRect::new(2048,0,2560,512)}else {PixelRect::new(visible.max_x(),0,main.plan.bounds.max_x(),512)};
-            assert!(!hole.is_empty() && hole.intersect(visible).is_empty()!=visible_hole,"the hole is {} the view",if visible_hole {"inside"}else {"outside"});
-            let display=r.scene_tiers.display.clone();
-            let refused=display.blocked(crate::residency::Class::Visible,display.limit()+1).expect("a unit larger than the display grant is refused");
-            main.evict_window(hole);main.refuse(hole,&refused,crate::frame_demand::Allowance::Fresh);
-        }
-        crate::test_support::upload_layer_page(&mut r,document.scene(),target,changed,&blue);
-        for _ in 0..6 {
+    for (zoom,[width_px,height_px],expects_next) in [(0.5,[1280,1024],false),(0.27,[691,553],true)] {
+        let mut frame=packet(document.scene(),extent);frame.composite_all=false;
+        frame.view=layer_render::ViewState {width_px,height_px,document_to_surface:[zoom,0.,0.,zoom,0.,0.]};
+        let paged=|r:&mut WgpuRasterizer| {
+            crate::test_support::submit_settled(r,frame);
+            let mut dab=crate::tests::test_dab([640.,640.],[1.,0.,0.,1.],1.);dab.radii=[8.;2];
+            let batch=DabBatch {stroke_start:true,stroke_end:true,..dab_batch(target,crate::layer_tests::preset_style(DefaultBrushPreset::GPen),dab.bounds())};
+            crate::test_support::submit_ready(r,FramePacket {dabs:std::slice::from_ref(&dab),dab_batches:std::slice::from_ref(&batch),..frame}).unwrap();
+            crate::test_support::submit_settled(r,frame);
+        };
+        let mut fresh=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();paged(&mut fresh);
+        crate::test_support::upload_layer_page(&mut fresh,document.scene(),target,changed,&blue);
+        crate::test_support::submit_settled(&mut fresh,frame);
+        let (expected,_)=overview(&fresh);
+        let visible=display_mips::view_bounds(frame.view,extent,0).unwrap();
+        for (visible_hole,discarded) in [(true,false),(false,false),(true,true)] {
+            let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();paged(&mut r);
+            {
+                let main=r.scale_display.as_ref().unwrap();let overview=main.overview.as_deref().expect("a partial view keeps an overview");
+                assert!(main.plan.level==1 && overview.plan.level==3 && main.pixels.committed_next().is_some()==expects_next,
+                    "at zoom {zoom} the view derives an overview (expects_next={expects_next})");
+                let hole=if visible_hole {PixelRect::new(2048,0,2560,512)}else {PixelRect::new(visible.max_x(),0,main.plan.bounds.max_x(),512)};
+                assert!(!hole.is_empty() && hole.intersect(visible).is_empty()!=visible_hole,"the hole is {} the view",if visible_hole {"inside"}else {"outside"});
+                let display=r.scene_tiers.display.clone();
+                let refused=display.blocked(crate::residency::Class::Visible,display.limit()+1).expect("a unit larger than the display grant is refused");
+                main.evict_window(hole);main.refuse(hole,&refused,crate::frame_demand::Allowance::Fresh);
+            }
+            crate::test_support::upload_layer_page(&mut r,document.scene(),target,changed,&blue);
+            for _ in 0..6 {
+                crate::test_support::submit_ready(&mut r,frame).unwrap();crate::test_support::complete(&r);
+                if r.scale_display.as_ref().unwrap().displays(page_rect(changed)) {break;}
+            }
+            let main=r.scale_display.as_ref().unwrap();
+            assert!(main.displays(page_rect(changed)) && !main.coverage_complete(),"the changed cell composes while the hole stays open");
+            if discarded {
+                r.test.discard_frame=true;
+                crate::test_support::submit_ready(&mut r,frame).unwrap();
+                assert!(!r.test.discard_frame,"the frame that derives the change is dropped");
+            }
             crate::test_support::submit_ready(&mut r,frame).unwrap();crate::test_support::complete(&r);
-            if r.scale_display.as_ref().unwrap().displays(page_rect(changed)) {break;}
+            let (shown,plan)=overview(&r);
+            let texel=(((changed[1]*PAGE_SIZE+128)>>plan.level)*plan.size[0]+((changed[0]*PAGE_SIZE+128)>>plan.level)) as usize;
+            assert!(crate::test_support::max_error(&shown[texel..=texel],&expected[texel..=texel])<1e-3,
+                "at zoom {zoom} with the hole {} the view{}, the overview keeps the changed cell's old pixels: {:?} against {:?}",if visible_hole {"inside"}else {"outside"},
+                if discarded {" and a dropped derivation"}else {""},shown[texel],expected[texel]);
         }
-        let main=r.scale_display.as_ref().unwrap();
-        assert!(main.displays(page_rect(changed)) && !main.coverage_complete(),"the changed cell composes while the hole stays open");
-        if discarded {
-            r.test.discard_frame=true;
-            crate::test_support::submit_ready(&mut r,frame).unwrap();
-            assert!(!r.test.discard_frame,"the frame that derives the change is dropped");
-        }
-        crate::test_support::submit_ready(&mut r,frame).unwrap();crate::test_support::complete(&r);
-        let (shown,plan)=overview(&r);
-        let texel=(((changed[1]*PAGE_SIZE+128)>>plan.level)*plan.size[0]+((changed[0]*PAGE_SIZE+128)>>plan.level)) as usize;
-        assert!(crate::test_support::max_error(&shown[texel..=texel],&expected[texel..=texel])<1e-3,
-            "with the hole {} the view{}, the overview keeps the changed cell's old pixels: {:?} against {:?}",if visible_hole {"inside"}else {"outside"},
-            if discarded {" and a dropped derivation"}else {""},shown[texel],expected[texel]);
     }
 }
 
@@ -1108,7 +1111,8 @@ fn view_windows_reuse_overlap_and_preserve_global_sampling() {
             assert!(revision.is_none_or(|previous| previous == current), "camera motion preserves artwork revision");
             revision = Some(current);
             let cache = r.scale_display.as_ref().unwrap();
-            assert_eq!(cache.plan.level, display_mips::view_level(transform, 4).unwrap());
+            let level = display_mips::view_level(transform, 4).unwrap();
+            assert_eq!(cache.plan.level, level);
             assert!(cache.graph.root.is_some());
             if detail == 0 { assert!(cache.plan.bounds.area() < PixelRect::full(extent).area() / 2); }
             if let Some(overview) = &cache.overview { assert!(overview.plan.level > cache.plan.level); }
@@ -1118,12 +1122,18 @@ fn view_windows_reuse_overlap_and_preserve_global_sampling() {
             if i == 1 { assert_eq!(r.metrics.composited_pixels, work); }
             if i == 2 { assert!(r.metrics.composited_pixels - work < cache.plan.size.map(u64::from).into_iter().product()); }
             work = r.metrics.composited_pixels;
+            let [a, b, c, d, _, _] = transform.map(f64::from);
+            let footprint = d.hypot(b).max(c.hypot(a)) / ((a * d - b * c).abs() * f64::from(1u32 << level));
+            let needs_next = footprint > 0.8f64.exp2();
+            assert_eq!(cache.pixels.committed_next().is_some(), needs_next,
+                "detail={detail} view={i} footprint={footprint} committed_next mismatch");
             let actual = surface(&r, &mut presenter, frame.view);
-            let scale = 1. / (1 << cache.plan.level) as f32;
+            let scale = 1. / (1 << level) as f32;
+            let full_scale = if needs_next { scale / 1.8 } else { scale };
             let mut full = packet(doc.scene(), extent);
             full.view.width_px = extent[0];
             full.view.height_px = extent[1];
-            full.view.document_to_surface = [scale, 0., 0., scale, 0., 0.];
+            full.view.document_to_surface = [full_scale, 0., 0., full_scale, 0., 0.];
             submit_published(&mut whole, full);
             let complete = whole.scale_display.as_ref().unwrap();
             assert_eq!(complete.plan.bounds, PixelRect::full(extent));
@@ -1335,7 +1345,7 @@ fn source_retention_reserves_images_that_composition_allocates_later() {
         insert_occurrence(&mut doc, front, 0);
         let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
         let mut frame = packet(doc.scene(), doc.composition().size);
-        frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
+        frame.view.document_to_surface = [0.135, 0., 0., 0.135, 0., 0.];
         if material {
             submit_published(&mut r, frame);
             r.wait_idle().unwrap();
@@ -1945,7 +1955,11 @@ pub(super) fn window_pixels(r: &WgpuRasterizer, image: &Image, plan: display_mip
 
 pub(super) fn assert_presentation_mip(r: &WgpuRasterizer) {
     let cache = r.scale_display.as_ref().unwrap();
-    let (input, actual, plan) = (display_pixels(r), window_pixels(r, cache.pixels.next().unwrap(),
+    let Some(next) = cache.pixels.next() else {
+        assert!(!cache.samples_next, "presentation mip missing when view samples next");
+        return;
+    };
+    let (input, actual, plan) = (display_pixels(r), window_pixels(r, next,
         display_mips::Plan::window(cache.plan.extent, cache.plan.level + 1, cache.plan.bounds)), cache.plan);
     let size = plan.level_size(plan.level + 1);
     let side = 1 << plan.level;

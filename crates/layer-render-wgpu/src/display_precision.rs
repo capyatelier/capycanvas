@@ -4,8 +4,13 @@ pub(crate) enum DisplayPrecision { Half, Full }
 impl DisplayPrecision {
     pub fn for_scene(scene: layer_core::SceneView<'_>, clipping: bool) -> Self {
         let color = scene.composition().color;
+        let bounded = crate::scene::scale::is_bounded(scene);
+        let has_effect = scene.order().iter().any(|&owner| scene.effect(owner).is_some());
         if clipping || color.depth.is_float() || color.space != layer_core::color::RgbSpace::Srgb || scene.order().iter().any(|&owner|
-            scene.effect(owner).is_some()
+            scene.effect(owner).is_some_and(|effect| !bounded || effect.constant_color().is_none())
+                || (scene.visible(owner) && scene.occurrence(owner).is_some_and(|occurrence|
+                    occurrence.blend == layer_core::LayerBlend::HardMix
+                        || (has_effect && !occurrence.passes_through() && occurrence.blend != layer_core::LayerBlend::Normal)))
                 || scene.object_layer(owner).is_some_and(|object|object.image.interpretation.depth.is_float())
                 || scene.paint_source(owner).is_some_and(|paint|paint.base.as_ref().is_some_and(|base|base.image.interpretation.depth.is_float()))) {
             Self::Full

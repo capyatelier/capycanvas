@@ -486,3 +486,60 @@ fn backdrop_blur_cost() {
     }
 }
 
+#[test]
+fn glass_at_fit_filters_repeating_stripes_without_allocating_next_mip() {
+    let extent = [2048, 2048];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Stripes", extent);
+    let stripes = layer_core::color::source::rgba8_source(extent, |x, _| {
+        if (x % 8) >= 2 && (x % 8) < 6 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }
+    });
+    let OccurrenceContent::Paint(paint) = artwork.occurrences.get(layer).unwrap().content else { unreachable!() };
+    artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(stripes.into()));
+    let doc = layer_core::Document::from_artwork(artwork).unwrap();
+
+    let fit = ViewState { width_px: 1024, height_px: 1024, document_to_surface: [0.5, 0., 0., 0.5, 0., 0.] };
+    let blend = ViewState { width_px: 600, height_px: 600, document_to_surface: [0.27, 0., 0., 0.27, 0., 0.] };
+
+    let mut skipped = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut skipped, FramePacket { view: fit, reset_layers: true, ..packet(doc.scene(), extent) });
+    let cache = skipped.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level, 1);
+    assert!(cache.pixels.next().is_none(), "Fit view keeps next-mip skip active");
+
+    let mut with_mip = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut with_mip, FramePacket { view: blend, reset_layers: true, ..packet(doc.scene(), extent) });
+    let mip_cache = with_mip.scale_display.as_ref().unwrap();
+    assert_eq!(mip_cache.plan.level, 1);
+    assert!(mip_cache.pixels.committed_next().is_some(), "reference has real level-2 mip");
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let panel = [region([256., 256., 512., 512.], [16.; 4])];
+    let present_glass = |r: &WgpuRasterizer| {
+        let (tex, surface) = crate::create_target(r.device(), [1024, 1024], format, "fit glass stripe test");
+        let mut presenter = ViewportPresenter::for_surface(r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+        presenter.set_backdrop(r, &panel, Default::default(), false);
+        pollster::block_on(presenter.prepare(r)).unwrap();
+        presenter.present(r, &surface, fit, [0., 0., 0., 1.]).unwrap();
+        crate::layer_tests::page_bytes(r, &tex)
+    };
+    let actual = present_glass(&skipped);
+    let expected = present_glass(&with_mip);
+    assert!(skipped.scale_display.as_ref().unwrap().pixels.next().is_none());
+
+    let (mut max_diff, mut sum, mut count) = (0u8, 0u64, 0u64);
+    for y in 384..640 {
+        for x in 384..640 {
+            let i = ((y * 1024 + x) * 4) as usize;
+            for c in 0..3 {
+                max_diff = max_diff.max(actual[i + c].abs_diff(expected[i + c]));
+            }
+            sum += u64::from(actual[i]);
+            count += 1;
+        }
+    }
+    let mean = sum as f64 / count as f64;
+    assert!(max_diff <= 2, "Fit glass without next mip must match real level-2 mip: max_diff={max_diff}, mean={mean:.1}");
+    assert!((180.0..=196.0).contains(&mean), "glass over 0,1,1,0 stripes must average near sRGB 188 (linear 0.5), got {mean:.1}");
+}
+

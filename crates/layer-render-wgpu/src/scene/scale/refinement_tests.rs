@@ -13,7 +13,7 @@ fn display_level_updates_and_dirty_regions_batch_compute_passes() {
     add_fill(&mut doc, layer_core::color::RgbColor::WHITE);
     let mut r = crate::memory::memory_tests::legacy_scene_renderer(doc.composition().color);
     let mut frame = packet(doc.scene(), doc.composition().size);
-    frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
+    frame.view.document_to_surface = [0.135, 0., 0., 0.135, 0., 0.];
     submit_published(&mut r, frame);
     crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, ..frame }).unwrap();
     let mut cache = r.scale_display.take().unwrap();
@@ -1906,4 +1906,70 @@ fn post_prepare_pivot_rechecks_readiness_live_after_preparation() {
     assert!(cache.pivot_inputs_pending(r.scene.as_ref().unwrap(),&r,frame),"evicting a pivot source misses that turn");
     evict_composite_pages(cache,&[pages::bounds([0,0],1,extent)]);
     assert!(cache.pivot_missing(cache.plan.bounds),"evicting a half reports missing that turn");
+}
+
+#[test]
+fn unused_next_mip_is_skipped_and_reduces_on_blend_band_zoom_and_abandonment() {
+    let doc = document_at([2048; 2]);
+    let target = source_at(&doc, 0);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let mut fit = packet(doc.scene(), doc.composition().size);
+    fit.view = layer_render::ViewState { width_px: 1024, height_px: 1024, document_to_surface: [0.5, 0., 0., 0.5, 0., 0.] };
+    submit_published(&mut r, fit);
+    let cache = r.scale_display.as_ref().unwrap();
+    assert_eq!(cache.plan.level, 1);
+    assert!(!cache.samples_next);
+    assert!(cache.pixels.next().is_none(), "non-blend zoom allocates no unused next mip");
+    assert!(!cache.pixels.unreduced().is_empty(), "dirty root coverage is retained for later zoom");
+    assert_eq!(cache.presentation().unwrap().next_scale(), (1 << cache.plan.level) as f32, "root scale binds when next mip is absent");
+    assert_ne!(r.next_frame(), layer_render::FrameDemand::Work, "unused next mip emits no reduction demand");
+
+    let style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+    let mut red = crate::tests::test_dab([320., 320.], [0.95, 0.05, 0.05, 1.], 1.);
+    red.radii = [180.; 2];
+    let mut blue = crate::tests::test_dab([1520., 1480.], [0.05, 0.15, 0.95, 1.], 1.);
+    blue.radii = [220.; 2];
+    let b0 = DabBatch { first_dab: 0, first_stroke_dab: 1, stroke_start: true, stroke_end: false, ..dab_batch(target, style.clone(), red.bounds()) };
+    let b1 = DabBatch { first_dab: 1, first_stroke_dab: 2, stroke_start: false, stroke_end: true, ..dab_batch(target, style.clone(), blue.bounds()) };
+    crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, dabs: &[red, blue], dab_batches: &[b0, b1], ..fit }).unwrap();
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(cache.pixels.next().is_none());
+    assert!(!cache.pixels.unreduced().is_empty());
+
+    let mut blend = FramePacket { composite_all: false, ..fit };
+    blend.view = layer_render::ViewState { width_px: 600, height_px: 600, document_to_surface: [0.27, 0., 0., 0.27, 0., 0.] };
+    r.test.discard_frame = true;
+    crate::test_support::submit_ready(&mut r, blend).unwrap();
+    assert!(!r.test.discard_frame);
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(cache.samples_next);
+    assert!(cache.pixels.committed_next().is_none(), "abandoned reduction leaves committed next absent");
+    assert!(!cache.pixels.unreduced().is_empty(), "abandoned reduction preserves unreduced dirty area");
+    assert_eq!(cache.presentation().unwrap().next_scale(), (1 << cache.plan.level) as f32, "abandoned reduction keeps root scale");
+
+    crate::test_support::submit_settled(&mut r, blend);
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(cache.pixels.committed_next().is_some(), "zoom into blend band reduces retained dirty area");
+    assert_eq!(cache.presentation().unwrap().next_scale(), (1 << (cache.plan.level + 1)) as f32);
+    assert_presentation_mip(&r);
+
+    let read_blend = |r: &WgpuRasterizer| {
+        let mut presenter = crate::ViewportPresenter::for_surface(r, wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb).unwrap();
+        pollster::block_on(presenter.readback_rgba8(r, blend.view, [0., 0., 0., 1.])).unwrap().bytes.to_vec()
+    };
+    let expected = read_blend(&r);
+
+    let mut edit = crate::tests::test_dab([1024., 1024.], [0.1, 0.9, 0.1, 1.], 1.);
+    edit.radii = [120.; 2];
+    let edit_batch = DabBatch { stroke_start: true, stroke_end: true, ..dab_batch(target, style, edit.bounds()) };
+    r.test.discard_frame = true;
+    crate::test_support::submit_ready(&mut r, FramePacket { composite_all: false, dabs: &[edit], dab_batches: &[edit_batch], ..fit }).unwrap();
+    assert!(!r.test.discard_frame);
+    let cache = r.scale_display.as_ref().unwrap();
+    assert!(cache.pixels.committed_next().is_none(), "abandoned Fit edit retired the level-2 mip");
+    assert_eq!(cache.presentation().unwrap().next_scale(), (1 << cache.plan.level) as f32);
+
+    let actual = read_blend(&r);
+    let max_diff = actual.iter().zip(&expected).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+    assert!(max_diff <= 1, "re-presenting previous blend view after abandoned mip retirement must match pre-abandonment pixels: max_diff={max_diff}");
 }

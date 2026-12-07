@@ -714,9 +714,9 @@ impl Cache {
         })?;
         Ok(contact.inputs.differing(&declared))
     }
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn compose_contact(&mut self,scene:&mut Scene,r:&mut WgpuRasterizer,packet:FramePacket<'_>,encoder:&mut submission::CommandEncoder,
-        composes:Vec<PixelRect>,retained:u64,
+        composes:Vec<PixelRect>,retained:u64,compose_phase:Option<usize>,
     )->Result<(Vec<(PixelRect,PixelRect)>,Vec<PixelRect>),GpuRasterError> {
         let shown=self.shown_writes(&composes);
         let contact=self.gesture.as_mut().expect("live contact");
@@ -785,8 +785,14 @@ impl Cache {
             }
             if !reductions.is_empty() {reads.updates.push((target,reductions.len()));}
             if !reads.ready(scene,r,encoder,start,Class::Visible)? {return Err(GpuRasterError::NotReady);}
+            if !reductions.is_empty() || scene.jobs.len() > start {
+                r.telemetry.phase_begin(8, &r.device, &r.queue, encoder);
+                let result = self.encode_units(scene, r, encoder, std::iter::once(reads));
+                r.telemetry.phase_end(8, encoder);
+                result?;
+            }
             let input=input_plan(self.plan,packet.scene,Some(self.graph.objects()));
-            let mut units=vec![reads];let mut composed=Vec::new();let mut blocked=Vec::new();let mut fresh=Vec::new();
+            let mut units=Vec::new();let mut composed=Vec::new();let mut blocked=Vec::new();let mut fresh=Vec::new();
             for (region,(drawn,lag)) in composes.into_iter().zip(shown) {
                 let start=scene.jobs.len();let mut unit=Unit::default();
                 let cell=[region.min_x()/span,region.min_y()/span];
@@ -823,12 +829,15 @@ impl Cache {
                     Err(error)=>return Err(error),
                 }
             }
-            self.encode_units(scene,r,encoder,units)?;
+            if let Some(phase) = compose_phase { r.telemetry.phase_begin(phase, &r.device, &r.queue, encoder); }
+            let encoded = self.encode_units(scene,r,encoder,units);
+            if let Some(phase) = compose_phase { r.telemetry.phase_end(phase, encoder); }
+            encoded?;
             Ok((composed,blocked,fresh))
         })();
         let contact=self.gesture.as_mut().expect("live contact");
         contact.inputs=inputs;contact.cells=cells;contact.stale=stale;contact.stamp_stale_slots=stamp_stale_slots;contact.baselines=baselines;contact.cell_reads=cell_reads;
-        let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start);return Err(error);}};
+        let (composed,blocked,fresh)=match result {Ok(done)=>done,Err(error)=>{scene.discard_jobs_from(start.min(scene.jobs.len()));return Err(error);}};
         let submission=encoder.submission();
         contact.baselines.extend(fresh.into_iter().map(|(cell,stroked,reads)|(cell,Baseline {submission:submission.clone(),stroked,reads})));
         for (tile,now) in witnessed {match now {Some(now)=>{contact.reduced_from.insert(tile,now);},None=>{contact.reduced_from.remove(&tile);}}}

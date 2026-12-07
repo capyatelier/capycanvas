@@ -29,7 +29,7 @@ struct Selection { rect: vec4<u32>, info: vec4<u32>, values: array<u32> }
 @group(0) @binding(3) var<storage, read> selection: Selection;
 @group(0) @binding(11) var saved_selection: texture_2d<u32>;
 @group(0) @binding(4) var coarse: texture_2d<f32>;
-struct DisplayCache { scale: u32, padding: u32, next_scale: u32, written_pages: u32, window: vec4<u32>, written:array<u32> }
+struct DisplayCache { scale: u32, padding: u32, padding2: u32, written_pages: u32, window: vec4<u32>, written:array<u32> }
 @group(0) @binding(5) var<storage, read> cache: DisplayCache;
 @group(0) @binding(6) var kept: texture_2d<f32>;
 @group(0) @binding(13) var navigator: texture_2d<f32>;
@@ -192,6 +192,30 @@ fn moving_between(p: vec2<f32>, composite: vec4<f32>) -> vec4<f32> {
     let above = sample_float(above_paths, linear_sampler, (p - camera.split.xy) / camera.split.z / camera.split_size.xy, 0.);
     return above + moving * (1. - above.a) + (composite - above) * (1. - moving.a);
 }
+fn root_pair_cell(cell: vec2<f32>, root_size: vec2<f32>, scale: f32) -> vec4<f32> {
+    let start = min(cell * 2., root_size - 1.);
+    let window_end = min(camera.offset_document.zw, vec2<f32>(cache.window.zw) * scale);
+    let doc_start = (start + vec2<f32>(cache.window.xy)) * scale;
+    let footprint = min(vec2(scale * 2.), max(window_end - doc_start, vec2(1.)));
+    let second = max(footprint - vec2(scale), vec2(0.));
+    return level_sample(moved, moved_level, (start + second / footprint + .5) / root_size);
+}
+fn reduced_from_root(p: vec2<f32>, scale: f32) -> vec4<f32> {
+    let extent = camera.offset_document.zw;
+    let next_scale = scale * 2.;
+    let root_size = vec2<f32>(textureDimensions(moved));
+    let next_size = ceil(root_size * .5);
+    let q = vec2(mip_coordinate(p.x, extent.x, next_scale), mip_coordinate(p.y, extent.y, next_scale));
+    let local = clamp(q - vec2<f32>(cache.window.xy) * .5, vec2(0.), next_size - 1.);
+    let lo = floor(local);
+    let hi = min(lo + 1., next_size - 1.);
+    let t = local - lo;
+    let c00 = root_pair_cell(lo, root_size, scale);
+    let c10 = root_pair_cell(vec2(hi.x, lo.y), root_size, scale);
+    let c01 = root_pair_cell(vec2(lo.x, hi.y), root_size, scale);
+    let c11 = root_pair_cell(hi, root_size, scale);
+    return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
+}
 fn grid_artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, stand_in: bool) -> vec4<f32> {
     if !grid_written(p) {
         if stand_in {return restyled(coarse_point(p));}
@@ -201,11 +225,16 @@ fn grid_artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, stand_in: bool) -
     let scale = f32(cache.scale);
     let coarser = clamp(log2(max(length(dx), length(dy)) / scale) * 5. - 4., 0., 1.);
     if coarser == 0. { return detail_point(p); }
-    let next_scale = f32(cache.next_scale);
-    let extent = camera.offset_document.zw;
-    let q = vec2(mip_coordinate(p.x, extent.x, next_scale), mip_coordinate(p.y, extent.y, next_scale));
-    let origin = vec2<f32>(cache.window.xy) * (scale / next_scale);
-    let reduced = level_sample(kept, kept_level, (q - origin + .5) / vec2<f32>(textureDimensions(kept)));
+    let next_scale = camera.levels.w;
+    var reduced: vec4<f32>;
+    if next_scale > scale {
+        let extent = camera.offset_document.zw;
+        let q = vec2(mip_coordinate(p.x, extent.x, next_scale), mip_coordinate(p.y, extent.y, next_scale));
+        let origin = vec2<f32>(cache.window.xy) * (scale / next_scale);
+        reduced = level_sample(kept, kept_level, (q - origin + .5) / vec2<f32>(textureDimensions(kept)));
+    } else {
+        reduced = reduced_from_root(p, scale);
+    }
     if coarser == 1. { return reduced; }
     return mix(detail_point(p), reduced, coarser);
 }

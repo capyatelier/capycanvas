@@ -127,7 +127,7 @@ impl Telemetry {
         index: usize,
         device: &crate::PipelineDevice,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut crate::submission::CommandEncoder,
     ) -> bool {
         if !self.supported || !crate::performance_trace::enabled() {
             return false;
@@ -137,11 +137,13 @@ impl Telemetry {
             gpu.phases = PHASE_NAMES.map(|_| GpuFrameTimer::with_device(device, queue)).into();
         }
         let frame = gpu.frame;
-        gpu.phases[index].begin_encoded(encoder, frame)
+        gpu.phases[index].begin_encoded_submission(encoder, frame)
     }
-    pub fn phase_end(&mut self, index: usize, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(timer) = self.gpu.get_mut().unwrap().phases.get_mut(index) {
-            timer.end_encoded(encoder);
+    pub fn phase_end(&mut self, index: usize, encoder: &mut crate::submission::CommandEncoder) {
+        if let Some(timer) = self.gpu.get_mut().unwrap().phases.get_mut(index)
+            && timer.is_active()
+        {
+            timer.end_encoded(encoder.diagnostics());
         }
     }
     pub fn snapshot(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> RendererTelemetry {
@@ -345,5 +347,23 @@ mod tests {
             assert_eq!(stats.pending, 0);
             assert_eq!(timer.take_into(&mut [GpuFrameSample::default(); 1]), 0);
         }
+    }
+
+    #[test]
+    fn disabled_phase_markers_keep_shared_compute_pass_open() {
+        let (device, queue, mut telemetry) = timed_telemetry();
+        let mut encoder = crate::submission::CommandEncoder::new(&device, &Default::default());
+        assert!(!telemetry.phase_begin(8, &device, &queue, &mut encoder));
+        telemetry.phase_end(8, &mut encoder);
+        assert!(!encoder.has_work());
+        assert_eq!(encoder.pass_count(), 0);
+
+        let _ = encoder.compute_pass();
+        assert_eq!(encoder.pass_count(), 1);
+        assert!(!telemetry.phase_begin(9, &device, &queue, &mut encoder));
+        let _ = encoder.compute_pass();
+        telemetry.phase_end(9, &mut encoder);
+        let _ = encoder.compute_pass();
+        assert_eq!(encoder.pass_count(), 1);
     }
 }

@@ -1464,6 +1464,25 @@ same straight, steady-run and four-sample limits. Contact GPU time per draw fell
 | Detail Round 32 px, R5 scene strokes | 112.1 → 111.8 |
 | Detail Round 20 px, ten-second tier stroke | 3.50 → 3.40 |
 
+### Lighter Fit output
+
+Measured 2026-12-07 on MovinkPad 11 against `55644299e6`, with one paired quiet trial
+per row and the same completed-update count. Fit drops:
+- the unused next mip;
+- the hidden Navigator;
+- full-float display windows over plain Paper.
+
+Watercolor stays on 4 px cells here.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U2e/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 2.30 → 2.30 |
+| Owner diagonal 479 px | 1.24 → 1.40 |
+| Owner scrub 396 px | 6.25 → 6.00 |
+| Detail Round 32 px, R5 scene strokes | 88.5 → 120.7 |
+| Detail Round 20 px, ten-second tier stroke | 1.90 → 2.10 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

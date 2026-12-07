@@ -1169,6 +1169,14 @@ impl ViewportPresenter {
         }
     }
 
+    fn presentation_for_main(&self, renderer: &WgpuRasterizer) -> crate::DrawingPresentation {
+        let mut presentation = renderer.presentation;
+        if self.overviews.is_empty() {
+            presentation.navigator = false;
+        }
+        presentation
+    }
+
     pub fn needs_present(&self, renderer: &WgpuRasterizer, view: ViewState, surround_linear: [f32; 4]) -> bool {
         let page=renderer.presentation_page(Some(view));
         let [composite,coarse,next] = match &page {
@@ -1179,7 +1187,7 @@ impl ViewportPresenter {
         let previous = &self.history;
         !previous.valid()
             || (self.held_alpha != self.transition_alpha(renderer))
-            || self.presented_drawing != Some(renderer.presentation)
+            || self.presented_drawing != Some(self.presentation_for_main(renderer))
             || self.presented_view != Some((view, surround_linear, self.quarter_turns, self.corner_radius))
             || self.presented_selection_overlay != renderer.selection_overlay
             || self.presented_motion != renderer.display_motion().map(|(_, values, moved, revision)| (values, moved, revision))
@@ -1558,6 +1566,7 @@ impl ViewportPresenter {
         data[152] = f32::from(composite.texture().format() == wgpu::TextureFormat::Rgba16Float);
         data[153] = page.as_ref().map_or(0.,|page|page.stand_in_scale());
         data[154] = f32::from(page.as_ref().is_some_and(|page|page.stand_in_perceptual()));
+        data[155] = page.as_ref().map_or(0.,|page|page.next_scale());
         if let Some(reveal)=renderer.fill_reveal.filter(|reveal|reveal.radius>=0. && self.fill_before.as_ref().is_some_and(|(id,_)|*id==reveal.transaction)) {
             data[156..160].copy_from_slice(&[reveal.center[0],reveal.center[1],reveal.radius,1.]);
         }
@@ -1641,7 +1650,7 @@ impl ViewportPresenter {
             let content = !previous.valid() || artwork.is_none()
                 || self.held_alpha != self.transition_alpha(renderer)
                 || self.held_alpha != layer_render::CanvasFade::default() && self.held.is_none()
-                || self.presented_drawing != Some(renderer.presentation)
+                || self.presented_drawing != Some(self.presentation_for_main(renderer))
                 || previous.hdr != self.hdr_options
                 || previous.proof != self.proof_options
                 || previous.screen != self.screen_options
@@ -1944,7 +1953,7 @@ impl ViewportPresenter {
                 renderer.compilation.warm(pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
             }
         }
-        self.presented_drawing = Some(renderer.presentation);
+        self.presented_drawing = Some(if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) });
         self.presented_selection_overlay = renderer.selection_overlay;
         self.presented_variant = Some((source, lit));
         if !overview_only {self.fill_reveal=renderer.fill_reveal;}

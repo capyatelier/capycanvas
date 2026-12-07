@@ -727,7 +727,7 @@ fn fit_views_read_one_level_closer_to_an_area_average() {
             let view = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [zoom, 0., 0., zoom, 1., 1.] };
             submit(&mut r, &doc, view, true, bounded);
             assert_eq!(r.scale_display.as_ref().unwrap().plan.level, level);
-            assert!(presents(&r, wgpu::TextureFormat::Rgba32Float), "zoom {zoom} presents the paper scene's float levels");
+            assert!(presents(&r, wgpu::TextureFormat::Rgba16Float), "zoom {zoom} presents the constant-paper scene's half-float levels");
             let actual = present(&r, &mut crate::test_support::float_presenter(&r), view);
             let mut exact = WgpuRasterizer::new_native_headless(color).unwrap();
             exact.test.reference = true;
@@ -821,7 +821,7 @@ fn painting_at_fit_updates_the_level_it_presents() {
         }
         submit(&mut painted, &doc, fit, false, bounded);
         submit(&mut fresh, &doc, fit, false, bounded);
-        assert!(presents(&painted, wgpu::TextureFormat::Rgba32Float) && presents(&fresh, wgpu::TextureFormat::Rgba32Float), "bounded {bounded}");
+        assert!(presents(&painted, wgpu::TextureFormat::Rgba16Float) && presents(&fresh, wgpu::TextureFormat::Rgba16Float), "bounded {bounded}");
         let painted_pixels = present(&painted, &mut presenter, fit);
         let fresh_pixels = present(&fresh, &mut crate::test_support::float_presenter(&fresh), fit);
         assert!(crate::test_support::max_error(&painted_pixels, &before) > 0.3, "bounded {bounded}: the strokes show");

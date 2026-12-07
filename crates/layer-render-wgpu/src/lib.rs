@@ -4140,6 +4140,11 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn showing_drawing(&self) -> bool { self.presentation.showing }
     fn showing_navigator(&self) -> bool { self.presentation.navigator }
+    fn set_navigator_visible(&mut self, visible: bool) {
+        if self.navigator.set_visible(visible) && !visible {
+            self.presentation.navigator = false;
+        }
+    }
     fn follows_contact(&self) -> bool { self.scale_display.as_ref().is_some_and(|display| display.contact_id().is_some()) }
     fn set_canvas_transition(&mut self, fade: layer_render::CanvasFade) { self.canvas_transition=fade; }
     fn telemetry(&self) -> layer_render::RendererTelemetry {
@@ -4523,7 +4528,7 @@ impl WgpuRasterizer {
         self.fill_preview_shown.as_ref().filter(|(_,receipt)|!receipt.discarded()).map(|(key,_)|*key)
     }
     fn retained_transition_frame(&self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> bool {
-        self.settling.is_none() && self.canvas_transition.drawing.is_some() && self.presentation.showing && self.presentation.navigator && !self.analysis_dirty
+        self.settling.is_none() && self.canvas_transition.drawing.is_some() && self.presentation.showing && (self.presentation.navigator || !self.navigator.is_visible()) && !self.analysis_dirty
             && self.empty_artwork_frame(packet, preview)
             && self.document_damage.is_empty()
     }
@@ -5149,7 +5154,7 @@ impl WgpuRasterizer {
 
         if let Some(started) = started { cpu_phases[0] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.paint");
-        self.telemetry.phase_begin(0, &self.device, &self.queue, encoder.diagnostics());
+        self.telemetry.phase_begin(0, &self.device, &self.queue, &mut encoder);
         // Persistent work is encoded before preview copies so prediction sees
         // this frame's committed ink.
         for (index, batch) in packet.dab_batches.iter().enumerate() {
@@ -5287,7 +5292,7 @@ impl WgpuRasterizer {
                 }
             }
             self.uploads.finish(&encoder);
-            self.telemetry.phase_end(0, encoder.diagnostics());
+            self.telemetry.phase_end(0, &mut encoder);
             self.telemetry.end(encoder.diagnostics());
             self.metrics.command_passes += encoder.pass_count();
             self.wash_work = Some(watercolor::WashWork::new(encoder, begun, timed, self.drawn, painting));
@@ -5307,7 +5312,7 @@ impl WgpuRasterizer {
         {
             self.clear_preview_stamps();
             self.uploads.finish(&encoder);
-            self.telemetry.phase_end(0, encoder.diagnostics());
+            self.telemetry.phase_end(0, &mut encoder);
             self.telemetry.end(encoder.diagnostics());
             self.metrics.command_passes += encoder.pass_count();
             self.hold_background(false,&encoder);
@@ -5321,7 +5326,7 @@ impl WgpuRasterizer {
 
         if let Some(started) = started { cpu_phases[1] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.capture");
-        self.telemetry.phase_end(0, encoder.diagnostics());
+        self.telemetry.phase_end(0, &mut encoder);
         let replay_window = !packet.commit_rasters && packet.dab_batches.iter().any(|batch| batch.kind == DabBatchKind::Persistent);
         let native_commit = match settled_commit {
             Some(frame) => Some(frame),
@@ -5370,7 +5375,7 @@ impl WgpuRasterizer {
             return Ok(());
         }
         trace_phase.next(c"capy.prediction");
-        self.telemetry.phase_begin(1, &self.device, &self.queue, encoder.diagnostics());
+        self.telemetry.phase_begin(1, &self.device, &self.queue, &mut encoder);
 
         self.preview_damage = new_preview_damage;
         self.preview_footprint = new_preview_footprint;
@@ -5505,8 +5510,8 @@ impl WgpuRasterizer {
         self.withdraw_incomplete_preview(&encoder.submission());
         if let Some(started) = started { cpu_phases[3] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.composition");
-        self.telemetry.phase_end(1, encoder.diagnostics());
-        self.telemetry.phase_begin(2, &self.device, &self.queue, encoder.diagnostics());
+        self.telemetry.phase_end(1, &mut encoder);
+        self.telemetry.phase_begin(2, &self.device, &self.queue, &mut encoder);
         self.preview_valid = new_preview_layer.is_some()
             && fill_preview.is_none()
             && packet
@@ -5673,7 +5678,7 @@ impl WgpuRasterizer {
         self.uploads.finish(&encoder);
         if let Some(started) = started { cpu_phases[4] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.publication");
-        self.telemetry.phase_end(2, encoder.diagnostics());
+        self.telemetry.phase_end(2, &mut encoder);
         self.telemetry.end(encoder.diagnostics());
         self.metrics.command_passes += encoder.pass_count();
         let trim=!moving && self.artwork_frame.as_ref().is_some_and(|old| old.view==packet.view);

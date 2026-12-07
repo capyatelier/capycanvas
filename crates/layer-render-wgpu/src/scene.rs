@@ -2712,8 +2712,6 @@ impl Scene {
                     self.used.clear();
                 }
                 self.effects.retain(packet.scene);
-                r.telemetry.phase_begin(8, &r.device, &r.queue, encoder);
-                r.telemetry.phase_end(8, encoder);
                 cache.render(self, r, packet, &mut scale::Encoding { encoder, commands: &mut commands, retained:0, budget })
         })();
         self.object_live = false;

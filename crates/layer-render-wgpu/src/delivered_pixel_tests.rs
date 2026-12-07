@@ -39,10 +39,34 @@ fn sweep(doc: &layer_core::Document) -> layer_core::authored::OccurrenceHandle {
     doc.scene().order().iter().copied().find(|&handle| doc.scene().paint_source(handle).is_some()).unwrap()
 }
 
-fn transform(doc: &layer_core::Document) -> layer_render::TransformPreview {
-    layer_render::TransformPreview { transaction: 1, target: doc.scene().source_target(sweep(doc)).unwrap(), moving: false, selection: None,
+fn transform_target(doc: &layer_core::Document, occurrence: layer_core::authored::OccurrenceHandle) -> layer_render::TransformPreview {
+    layer_render::TransformPreview { transaction: 1, target: doc.scene().source_target(occurrence).unwrap(), moving: false, selection: None,
         transform: layer_core::ImageTransform::affine(layer_core::Affine::around(layer_core::Point { x: 128., y: 128. }, [0.83, 0.91], 0.27,
             layer_core::Point { x: 7.25, y: -3.5 })) }
+}
+
+fn transform(doc: &layer_core::Document) -> layer_render::TransformPreview {
+    transform_target(doc, sweep(doc))
+}
+
+fn rgba16_solid(extent: [u32; 2], gray: u16) -> std::sync::Arc<layer_core::color::source::SourceImage> {
+    use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+    let mut builder = SourceBuilder::new(
+        extent,
+        SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::U16,
+            profile: Default::default(),
+            profile_assumed: false,
+        },
+        layer_core::ProjectLimits::default().asset_bytes as usize,
+    ).unwrap();
+    let pixel: [u8; 8] = [gray, gray, gray, u16::MAX].map(u16::to_ne_bytes).concat().try_into().unwrap();
+    let row: Vec<u8> = (0..extent[0]).flat_map(|_| pixel).collect();
+    for _ in 0..extent[1] {
+        builder.push_row(&row).unwrap();
+    }
+    std::sync::Arc::new(builder.finish().unwrap())
 }
 
 fn settled(doc: &layer_core::Document, view: layer_render::ViewState, preview: Option<&layer_render::TransformPreview>) -> (WgpuRasterizer, crate::test_support::PassCounts) {
@@ -110,7 +134,7 @@ fn a_hidden_effect_changes_only_display_precision_not_presented_pixels() {
 #[test]
 fn half_precision_display_delivers_the_full_precision_codes_within_one_code() {
     let mut failures = Vec::new();
-    for blend in [LayerBlend::Normal, LayerBlend::Multiply, LayerBlend::Screen, LayerBlend::Difference, LayerBlend::HardMix, LayerBlend::ColorDodge] {
+    for blend in [LayerBlend::Normal, LayerBlend::Multiply, LayerBlend::Screen, LayerBlend::Difference, LayerBlend::ColorDodge] {
         let half = document(RgbSpace::Srgb, blend, false, true);
         let full = document(RgbSpace::Srgb, blend, true, true);
         assert_eq!(crate::display_precision::DisplayPrecision::for_scene(half.scene(), false), crate::display_precision::DisplayPrecision::Half);
@@ -120,6 +144,105 @@ fn half_precision_display_delivers_the_full_precision_codes_within_one_code() {
         }
     }
     assert!(failures.is_empty(), "{} patch channels exceed one code or shift on average:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
+fn folded_constant_paper_uses_half_display_for_faint_wash_and_fit_transform_and_excludes_non_normal_blends() {
+    let extent = [SIDE; 2];
+    let make_paper_doc = |textured_underpaint: bool, blend: LayerBlend, wash_visible: bool, hidden_effect: bool| {
+        let mut doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(), extent[0], extent[1],
+            layer_core::DocumentNames { paint: "Wash".into(), paper: "Paper".into() },
+        );
+        let wash = doc.scene().order().iter().copied().find(|&h| doc.scene().paint_source(h).is_some()).unwrap();
+        doc.artwork.occurrences.get_mut(wash).unwrap().blend = blend;
+        doc.artwork.occurrences.get_mut(wash).unwrap().visible = wash_visible;
+        let wash_pixels = layer_core::color::source::rgba8_source(extent, |x, y| {
+            let patch = (y / PATCH) * (SIDE / PATCH) + x / PATCH;
+            let alpha = (1 + (patch % 32)) as u8;
+            [(40 + (x * 13 + y * 5) % 180) as u8, (60 + (x * 7 + y * 11) % 160) as u8, (120 + (x * 3 + y * 17) % 120) as u8, alpha]
+        });
+        let layer_core::authored::OccurrenceContent::Paint(paint) = doc.artwork.occurrences.get(wash).unwrap().content else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(wash_pixels.into()));
+        if textured_underpaint {
+            let (under, _) = crate::test_support::add_paint(&mut doc.artwork, "Underpaint", extent);
+            let under_pixels = layer_core::color::source::rgba8_source(extent, |x, y| {
+                [((x * 19 + y * 23) % 210 + 20) as u8, ((x * 29 + y * 13) % 200 + 25) as u8, ((x * 11 + y * 31) % 190 + 30) as u8, 255]
+            });
+            let layer_core::authored::OccurrenceContent::Paint(under_paint) = doc.artwork.occurrences.get(under).unwrap().content else { unreachable!() };
+            doc.artwork.paint.get_mut(under_paint).unwrap().base = Some(layer_core::authored::PaintBase::new(under_pixels.into()));
+            let paper = doc.bottom_paper().unwrap();
+            let root = doc.composition().result;
+            doc.artwork.stacks.get_mut(root).unwrap().entries = vec![wash, under, paper];
+            doc = layer_core::Document::from_artwork(doc.artwork).unwrap();
+        }
+        if hidden_effect {
+            let effect = crate::artwork_sample_tests::insert_effect(&mut doc,
+                layer_core::EffectInstance::new(crate::tests::fixture("invert").program()), 0);
+            doc.artwork.occurrences.get_mut(effect).unwrap().visible = false;
+        }
+        (doc, wash)
+    };
+    let [_, (fit, patch, _)] = views();
+    let mut failures = Vec::new();
+    for textured in [false, true] {
+        let (half, _) = make_paper_doc(textured, LayerBlend::Normal, true, false);
+        let (full, _) = make_paper_doc(textured, LayerBlend::Normal, true, true);
+        let (without_wash, _) = make_paper_doc(textured, LayerBlend::Normal, false, false);
+        assert_eq!(crate::display_precision::DisplayPrecision::for_scene(half.scene(), false), crate::display_precision::DisplayPrecision::Half);
+        assert_eq!(crate::display_precision::DisplayPrecision::for_scene(full.scene(), false), crate::display_precision::DisplayPrecision::Full);
+        let half_pixels = presented(&half, fit, None);
+        let without_pixels = presented(&without_wash, fit, None);
+        assert_ne!(half_pixels, without_pixels, "Paper wash textured={textured}: Wash must visibly contribute over underpaint and paper");
+        failures.extend(compare(&half_pixels, &presented(&full, fit, None), fit.width_px, patch, &format!("Paper wash textured={textured} Fit")));
+    }
+    let (half_transform, wash) = make_paper_doc(true, LayerBlend::Normal, true, false);
+    let (full_transform, full_wash) = make_paper_doc(true, LayerBlend::Normal, true, true);
+    let static_pixels = presented(&half_transform, fit, None);
+    let half_moved = presented(&half_transform, fit, Some(&transform_target(&half_transform, wash)));
+    let full_moved = presented(&full_transform, fit, Some(&transform_target(&full_transform, full_wash)));
+    assert_ne!(half_moved, static_pixels, "Paper Fit->Transform: transforming Wash must change delivered pixels");
+    failures.extend(compare(&half_moved, &full_moved, fit.width_px, patch, "Paper Fit->Transform"));
+    assert!(failures.is_empty(), "{} patch channels exceed one code or shift on average:\n{}", failures.len(), failures.join("\n"));
+
+    let hard_mix_plain = document(RgbSpace::Srgb, LayerBlend::HardMix, false, true);
+    let (hard_mix_paper, _) = make_paper_doc(true, LayerBlend::HardMix, true, false);
+    assert_eq!(crate::display_precision::DisplayPrecision::for_scene(hard_mix_plain.scene(), false), crate::display_precision::DisplayPrecision::Full);
+    assert_eq!(crate::display_precision::DisplayPrecision::for_scene(hard_mix_paper.scene(), false), crate::display_precision::DisplayPrecision::Full);
+    let (hard_mix_ref, _) = make_paper_doc(true, LayerBlend::HardMix, true, true);
+    assert_eq!(presented(&hard_mix_paper, fit, None), presented(&hard_mix_ref, fit, None));
+
+    let make_cached_dodge_paper = |hidden_effect: bool| {
+        let mut doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(), extent[0], extent[1],
+            layer_core::DocumentNames { paint: "Backdrop".into(), paper: "Paper".into() },
+        );
+        let root = doc.artwork.root;
+        doc.artwork.compositions.get_mut(root).unwrap().color.depth = layer_core::color::SampleDepth::U16;
+        doc.artwork.compositions.get_mut(root).unwrap().blend = layer_core::BlendSpace::Linear;
+        let backdrop = doc.scene().order().iter().copied().find(|&h| doc.scene().paint_source(h).is_some()).unwrap();
+        let layer_core::authored::OccurrenceContent::Paint(paint) = doc.artwork.occurrences.get(backdrop).unwrap().content else { unreachable!() };
+        doc.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::authored::PaintBase::new(rgba16_solid(extent, 85).into()));
+        let object = layer_core::authored::ImageObject::new(layer_core::authored::Image::new(rgba16_solid(extent, 65529)));
+        let (upper, edit) = doc.create_object_layer_edit("Upper", object, None, 0).unwrap();
+        doc.apply(edit).unwrap();
+        doc.artwork.occurrences.get_mut(upper).unwrap().blend = LayerBlend::ColorDodge;
+        if hidden_effect {
+            let effect = crate::artwork_sample_tests::insert_effect(&mut doc,
+                layer_core::EffectInstance::new(crate::tests::fixture("invert").program()), 0);
+            doc.artwork.occurrences.get_mut(effect).unwrap().visible = false;
+        }
+        doc
+    };
+    let dodge_doc = make_cached_dodge_paper(false);
+    let dodge_ref = make_cached_dodge_paper(true);
+    assert_eq!(crate::display_precision::DisplayPrecision::for_scene(dodge_doc.scene(), false), crate::display_precision::DisplayPrecision::Full);
+    let dodge_pixels = presented(&dodge_doc, fit, None);
+    let dodge_ref_pixels = presented(&dodge_ref, fit, None);
+    assert_eq!(dodge_pixels, dodge_ref_pixels);
+    let center = ((fit.height_px / 2) * fit.width_px + (fit.width_px / 2)) as usize * 4;
+    assert!((180..=188).contains(&dodge_pixels[center]),
+        "cached U16 Color Dodge over constant Paper must stay near code 184, got {:?}", &dodge_pixels[center..center + 4]);
 }
 
 #[test]

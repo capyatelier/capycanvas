@@ -31,20 +31,18 @@ impl WgpuRasterizer {
         self.select_liquify_target(None);
         self.retire_scratch(scene.as_deref_mut(), cache.as_mut(), &mut encoder);
         if !navigator { self.navigator.release(); }
-        let kept = cache.as_mut().map_or(Ok(Vec::new()), |cache| cache.keep_warm(self, &mut encoder, view, cap / 4));
-        let parked = kept.is_ok();
+        let mut cells = cache.as_mut().map_or(Vec::new(), |cache| cache.keep_warm(view, cap / 4));
         self.scene_tiers.display.heap().reclaim(self.scene_tiers.display.used());
         self.memory.invalidate_limits();
         self.apply_memory_grants(scene.as_deref_mut(), cache.as_mut(), &mut encoder);
         self.device.source_samples.set_limit(0);
         self.device.source_samples.trim_unused(usize::MAX);
         self.scene = scene;
-        let mut cells = kept.unwrap_or_default();
         while self.warm_bytes() > cap && let (Some(cache), Some(cell)) = (&cache, cells.pop()) { cache.release_warm_cell(cell); }
         self.scale_display = cache;
         self.uploads.finish(&encoder);
         if encoder.has_work() { self.last_submission = encoder.submit(&self.queue); }
-        parked && self.warm_bytes() <= cap && self.keeps_warm()
+        self.warm_bytes() <= cap && self.keeps_warm()
     }
     /// Publishes a parked drawing's live size and whether the budget still holds it.
     pub fn keeps_warm(&self) -> bool {

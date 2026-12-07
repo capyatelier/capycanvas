@@ -3002,7 +3002,12 @@ impl Worker {
                     self.hidden = hidden;
                 }
                 Command::Navigator(target) => {
+                    if target.is_none() {
+                        self.clear_published_navigator();
+                    }
                     self.navigator.target = target;
+                    self.sync_navigator_visibility();
+                    self.report_frame(report);
                     self.present_navigator()?;
                 }
                 Command::Stop => break,
@@ -3134,6 +3139,7 @@ impl Worker {
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
         let renderer_runtime = runtime.clone();
         renderer.set_runtime_clock(Arc::new(move || renderer_runtime.now_ns()));
+        renderer.set_navigator_visible(false);
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;
@@ -3445,6 +3451,19 @@ impl Worker {
         self.apply_chrome(chrome);
         Ok(())
     }
+    fn clear_published_navigator(&mut self) {
+        self.navigator.texture = None;
+        if let Some(presenter) = &mut self.navigator.presenter {
+            presenter.set_target_retention(layer_render_wgpu::TargetRetention::Discarded);
+        }
+        if let Ok(mut slot) = self.navigator.slot.lock() {
+            *slot = None;
+        }
+    }
+    fn sync_navigator_visibility(&mut self) {
+        let visible = self.navigator.target.is_some() || !self.overviews.is_empty();
+        self.renderer.set_navigator_visible(visible);
+    }
     fn apply_chrome(&mut self, chrome: &ChromePresentation) {
         self.surround = chrome.surround;
         self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
@@ -3452,6 +3471,7 @@ impl Worker {
         self.presenter.set_panel_surfaces(&self.renderer, &chrome.panels);
         self.overviews.clone_from(&chrome.overviews);
         self.presenter.set_overviews(&self.renderer, &self.overviews);
+        self.sync_navigator_visibility();
     }
     fn complete_initial_chrome(&mut self) -> Result<bool, String> {
         if !self.chrome.initial_applied() { return Ok(false); }
@@ -3577,6 +3597,7 @@ impl Worker {
                 None,
             )?;
         }
+        self.present_navigator()?;
         self.child.observe_draw_work(draw_start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         Ok(true)
     }

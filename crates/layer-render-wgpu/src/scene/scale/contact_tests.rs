@@ -1985,7 +1985,7 @@ fn stays_whole<'a>(strokes:impl IntoIterator<Item=Stroked<'a>>) {
 
 fn patches_bit_for_bit_for_each_kind_of_page_record(paper:bool) {
     use DefaultBrushPreset::*;
-    let display=if paper {wgpu::TextureFormat::Rgba32Float}else {wgpu::TextureFormat::Rgba16Float};
+    let display=wgpu::TextureFormat::Rgba16Float;
     let [painted,unpainted]=[true,false].map(|painted|over_paper(stroked_over_a_layer([768,512],painted),paper));
     patches_bit_for_bit([
         Stroked::new("a page written in place under a tip",&painted,Pencil,1),
@@ -2367,9 +2367,12 @@ impl<'a> Zoomed<'a> {
         let (shown,settled)=(bits(&r),display_pixels(&r));
         r.scale_display.as_ref().unwrap().evict_window(plan.bounds);
         crate::test_support::submit_settled(&mut r,frame);
-        let error=max_error(&display_pixels(&r),&settled);
-        assert!(bits(&r)==shown || *rounding>0. && error<=*rounding,
-            "{case}: after pen up the display differs from a whole redraw of every cell by {error}; exact routes for one key agree within float rounding of {rounding}");
+        let after=display_pixels(&r);
+        let error=max_error(&after,&settled);
+        let agrees=if float {error<=*rounding} else {differing(&after,&settled,false)==0};
+        let bound=if float {format!("float rounding of {rounding}")} else {"1 half-float ULP".to_string()};
+        assert!(bits(&r)==shown || *rounding>0. && agrees,
+            "{case}: after pen up the display differs from a whole redraw of every cell by {error}; exact routes for one key agree within {bound}");
         let redrawn=Redrawn {case,level,float,restarts,texels};
         println!("{}",redrawn.row());
         redrawn

@@ -298,6 +298,7 @@ pub(crate) struct Cache {
     previous: Option<Box<Cache>>,
     standing: Option<Arc<crate::residency::Lease>>,
     complete: bool,
+    samples_next: bool,
     contact: bool,
     gesture: Option<contact::Contact>,
     stroked: Option<Arc<SignatureFrame>>,
@@ -498,10 +499,13 @@ pub(super) fn waiting_on(scene: &Scene, r: &WgpuRasterizer, declarations: u64, e
 
 fn outgrown(r: &WgpuRasterizer, class: Class) -> crate::residency::Blocked { r.scene_tiers.display.wanting(class, 0) }
 
+pub(crate) fn is_bounded(scene: SceneView<'_>) -> bool {
+    !scene.order().iter().any(|handle| scene.visible(*handle) && scene.effect(*handle).is_some_and(|effect| effect.program.image_boundary()))
+}
 pub(super) fn bounded(scene: SceneView<'_>) -> bool {
     #[cfg(test)]
     crate::test_support::PassCounts { footprint_builds: 1, ..Default::default() }.record();
-    !scene.order().iter().any(|handle| scene.visible(*handle) && scene.effect(*handle).is_some_and(|effect| effect.program.image_boundary()))
+    is_bounded(scene)
 }
 fn effect_radius(scene: SceneView<'_>, level: u32) -> Option<u32> {
     stack::support(scene, level)
@@ -689,7 +693,8 @@ impl Cache {
         let Request {plan,evaluation}=request;
         let required=display_mips::view_bounds(packet.view,plan.extent,2<<plan.level).expect("admitted display view");
         let Some(mut old)=previous else {
-            let cache=Self::new(r,request,packet.scene.order().len());
+            let mut cache=Self::new(r,request,packet.scene.order().len());
+            cache.update_samples_next(packet.view);
             return (cache,true);
         };
         if old.plan!=plan && old.overview.as_ref().is_some_and(|overview|overview.plan==plan) {
@@ -697,11 +702,13 @@ impl Cache {
             old.exit_contact();
             let owed=next.owes_absorption();
             next.retired=next.keep_shown(r,Box::new(old),owed).filter(|old|owed || old.has_direct_cells());
+            next.update_samples_next(packet.view);
             return (next,replaced);
         }
         if old.plan.extent==plan.extent && old.plan.level==plan.level && old.plan.bounds.intersect(required)==required
             && old.layer_count==packet.scene.order().len() {
             old.evaluation=evaluation;old.transform=r.transform_preview.clone();old.release_previous(r);
+            old.update_samples_next(packet.view);
             return (old,false);
         }
         let mut next=Self::new(r,request,packet.scene.order().len());
@@ -734,7 +741,15 @@ impl Cache {
             None=>{},
         }
         next.release_previous(r);
+        next.update_samples_next(packet.view);
         (next,true)
+    }
+
+    fn update_samples_next(&mut self, view: layer_render::ViewState) {
+        self.samples_next = samples_next(view, self.plan.level);
+        if let Some(overview) = &mut self.overview {
+            overview.samples_next = samples_next(view, overview.plan.level);
+        }
     }
 
     fn stand_in_for(&mut self,r:&WgpuRasterizer,mut old:Box<Self>) {
@@ -768,7 +783,7 @@ impl Cache {
             geometry,
             layer_count: layers,
             overview, preparing: Vec::new(), declaring: false, exact_tile: None,
-            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, standing: None, complete: false, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
+            graph: Default::default(), transform: r.transform_preview.clone(), retired: None, previous: None, standing: None, complete: false, samples_next: true, contact: false, gesture: None, stroked: None, presented: pages::Accuracy::Display, asked: None,
             streaming: Default::default(), pivot_waiting: None, pivot_refusal: None, reduction_wait: None, pivot_pending: false, pivot_edit: None, pointer: None, underived: Default::default(), unabsorbed: Default::default(), cohort: Default::default(),
             paired: Vec::new(), pairing: Default::default(), staged: Vec::new(),
         }
@@ -778,7 +793,6 @@ impl Cache {
         let pages=pages::coordinates(plan.bounds,plan.level).count();
         let mut geometry = vec![0u32;8+pages.div_ceil(32).next_multiple_of(4).max(4)];
         geometry[0] = 1 << level;
-        geometry[2] = 1 << (level + 1);
         geometry[4..8].copy_from_slice(&[
             plan.bounds.min_x() >> level, plan.bounds.min_y() >> level,
             plan.bounds.max_x().div_ceil(1 << level), plan.bounds.max_y().div_ceil(1 << level),
@@ -926,19 +940,11 @@ impl Cache {
             || r.memory.retention_grant()<r.scene_tiers.display.floor().saturating_add(previous.window_bytes()) {self.previous=None;}
         else {lease.stamp(Class::Fallback);}
     }
-    fn projection_scales(&self) -> [u32; 3] {
-        [1 << self.plan.level, 0, 1 << self.pixels.committed_next().map_or(self.plan.level, |image| image.image().plan.level)]
-    }
-    fn write_projection_scales(&self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder)->Result<(),GpuRasterError> {
-        let mut bytes=[0;12];
-        RegionRecords::write_words(&mut bytes,&self.projection_scales());
-        r.uploads.write_at(encoder,&self.geometry,0,&bytes)
-    }
     pub(crate) fn pinned_page_bytes(&self) -> u64 { self.pages.lock().unwrap().pinned_bytes() }
-    pub(crate) fn keep_warm(&mut self,r:&mut WgpuRasterizer,encoder:&mut submission::CommandEncoder,view:layer_render::ViewState,mut room:u64)->Result<Vec<[u32;2]>,GpuRasterError> {
+    pub(crate) fn keep_warm(&mut self,view:layer_render::ViewState,mut room:u64)->Vec<[u32;2]> {
         self.streaming=Default::default();
         if self.complete {self.overview=None;self.previous=None;}
-        if !(self.complete && samples_next(view,self.plan.level)) && self.pixels.release_next() {self.write_projection_scales(r,encoder)?;}
+        if !(self.complete && samples_next(view,self.plan.level)) {self.pixels.release_next();}
         let halves=if self.graph.root.is_some() {self.half_keys(&self.wanted_cells(self.plan.bounds,view))} else {Vec::new()};
         let halves=halves.into_iter().take_while(|key|{let fits=key.bytes()<=room;room=room.saturating_sub(key.bytes());fits}).collect::<Vec<_>>();
         let mut cells=halves.iter().map(|key|key.coordinate).collect::<Vec<_>>();
@@ -946,7 +952,7 @@ impl Cache {
         let active=self.graph.parts.as_ref().map(|parts|parts.nodes[1].clone());
         self.pages.lock().unwrap().park(|key|halves.contains(key)
             || key.source.is_some() && Some(&key.expression)==active.as_ref() && key.level==self.plan.level && cells.contains(&key.coordinate));
-        Ok(cells)
+        cells
     }
     pub(crate) fn release_warm_cell(&self,coordinate:[u32;2]) {
         self.pages.lock().unwrap().release_except(|key|key.level!=self.plan.level || key.coordinate!=coordinate);
@@ -954,7 +960,7 @@ impl Cache {
     pub(crate) fn charged_scratch_bytes(&self)->u64 {self.output_charge.bytes()+self.overview.iter().chain(&self.previous).map(|cache|cache.charged_scratch_bytes()).sum::<u64>()}
     fn window_memory(&self)->u64 { self.window_bytes().saturating_sub(self.charged_scratch_bytes()) }
     fn owed_window_bytes(&self)->u64 {
-        if self.pixels.root().is_none() || self.pixels.next().is_some() {return 0;}
+        if !self.samples_next || self.pixels.root().is_none() || self.pixels.next().is_some() {return 0;}
         let plan=display_mips::Plan::window(self.plan.extent,self.plan.level+1,self.plan.bounds);
         plan.size.map(u64::from).into_iter().product::<u64>()*u64::from(self.precision.format().block_copy_size(None).unwrap())
     }
@@ -1083,10 +1089,8 @@ impl Cache {
         let visible=display_mips::view_bounds(packet.view,self.plan.extent,0).unwrap_or(PixelRect::EMPTY);
         let first=overview.is_some() && self.holes(visible);
         let retained=encoding.retained;
-        r.telemetry.phase_begin(9,&r.device,&r.queue,encoding.encoder);
         let result=self.render_caches(overview.as_deref_mut(),first,scene,r,packet,encoding);
         encoding.retained=retained;
-        r.telemetry.phase_end(9,encoding.encoder);
         self.overview=overview;
         self.release_previous(r);
         result
@@ -1140,6 +1144,7 @@ impl Cache {
         let finer=match destination {Destination::Overview(finer,changed)=>Some((finer,changed)),_=>None};
         self.paired.retain(|(region,..)|finer.is_some_and(|(finer,_)|finer.owes_native(r,packet.view,*region)));
         let view=matches!(destination,Destination::View);
+        self.samples_next = !matches!(destination, Destination::Navigator) && samples_next(packet.view, self.plan.level);
         self.ask(pages::Asked {view:packet.view,moving:view && budget.motion});
         let absorbed=match self.retired.take() {
             Some(mut previous)=>{let absorbed=self.absorb(scene,r,encoder,commands,&previous)?;previous.write_back(r,scene,encoder)?;absorbed},
@@ -1194,8 +1199,13 @@ impl Cache {
         let mut written=PixelRect::EMPTY;
         let mut shown=PixelRect::EMPTY;
         let mut composed=Vec::new();
+        let compose_phase = match destination {
+            Destination::View | Destination::Preview => Some(9),
+            Destination::Overview(..) => Some(10),
+            Destination::Navigator => None,
+        };
         if live {
-            let (done,blocked)=self.compose_contact(scene,r,packet,encoder,std::mem::take(&mut composes),*retained)?;
+            let (done,blocked)=self.compose_contact(scene,r,packet,encoder,std::mem::take(&mut composes),*retained,compose_phase)?;
             #[cfg(test)] crate::test_support::PassCounts {destination_units:(done.len()+blocked.len()) as u64,..Default::default()}.record();
             for (region,_) in &done {written=written.union(texels(*region));}
             shown=done.iter().filter(|(_,changed)|!changed.is_empty()).fold(PixelRect::EMPTY,|shown,(_,changed)|shown.union(texels(*changed)));
@@ -1222,56 +1232,63 @@ impl Cache {
             let mut staged=None;
             let mut accepted=Vec::new();
             let (mut producing,mut closed)=(None,None::<crate::residency::Blocked>);
-            for region in composes {
-                if !own.is_empty() && if own.contains(&region) {self.pivot_missing(region)}else {self.keyless_unrefused(region)} {continue;}
-                if let Some(wait)=self.pairing.awaits(region).filter(|_|region.intersect(visible).is_empty() && !own.contains(&region)) {blocks.push((region,wait));continue;}
-                if !budget.fits(class(region),!accepted.is_empty(),object_cache::PASS_TAPS) {break;}
-                let requests=self.region_sources(scene,r,packet,region,tiled);
-                let streaming=self.streaming(region)?;
-                if !streaming && !self.sources_ready(scene,r,&requests) {
-                    if let Some(wait)=&producing {blocks.push((region,Option::clone(wait)));continue;}
-                    if budget.source_pages(class(region))==0 {blocks.push((region,None));continue;}
-                }
-                let node=if settles && self.pivot_missing(region) {content.clone()}else {root.clone()};
-                if !streaming && cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) {
-                    staged=Some(region);
-                    match self.prepare_native(scene,r,packet,encoder,region,input) {
-                        Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
-                        Err(GpuRasterError::SourceWorkingSetExceeded)=>{refusals.push((region,outgrown(r,class(region)),self.cell_allowance(r,region)));continue;},
-                        result=>result?,
+            let timed_sources = matches!(destination, Destination::View | Destination::Preview) && !composes.is_empty();
+            if timed_sources { r.telemetry.phase_begin(8, &r.device, &r.queue, encoder); }
+            let streamed = (|| -> Result<(), GpuRasterError> {
+                for region in composes {
+                    if !own.is_empty() && if own.contains(&region) {self.pivot_missing(region)}else {self.keyless_unrefused(region)} {continue;}
+                    if let Some(wait)=self.pairing.awaits(region).filter(|_|region.intersect(visible).is_empty() && !own.contains(&region)) {blocks.push((region,wait));continue;}
+                    if !budget.fits(class(region),!accepted.is_empty(),object_cache::PASS_TAPS) {break;}
+                    let requests=self.region_sources(scene,r,packet,region,tiled);
+                    let streaming=self.streaming(region)?;
+                    if !streaming && !self.sources_ready(scene,r,&requests) {
+                        if let Some(wait)=&producing {blocks.push((region,Option::clone(wait)));continue;}
+                        if budget.source_pages(class(region))==0 {blocks.push((region,None));continue;}
                     }
-                }
-                let allowance=self.cell_allowance(r,region);
-                let handle=match self.accept_parent(scene,r,packet,region,&requests,*retained,tiled,std::slice::from_ref(&node),target,preview,class(region),if budget.required(class(region)) {class(region)} else {Class::Prefetch},allowance,closed.as_ref(),encoder) {
-                    Ok(Ok(handle))=>handle,
-                    Ok(Err(Some(refusal)))=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
-                    Ok(Err(None))=>{blocks.push((region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady)));continue;},
-                    Err(error@GpuRasterError::NotPublished)=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
-                    Err(error)=>return Err(error),
-                };
-                match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class(region),budget,finer.map(|(finer,_)|finer),None)? {
-                    sources::Streamed::Complete=>{},
-                    sources::Streamed::Waiting(wait)=>{
-                        #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
-                        if class(region).demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-                        blocks.push((region,wait));continue;
-                    },
-                    sources::Streamed::Refused(refusal)=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
-                }
-                r.image_decode_queue(r.device.working_space())?.prioritize(packet.view,region);
-                budget.spend(object_cache::PASS_TAPS);
-                let sources=self.pages.lock().unwrap().take_inputs(&handle)?;
-                if let Some(refusal)=sources.objects_refusal() {
-                    refusals.push((region,refusal.clone(),crate::frame_demand::Allowance::Fresh));
-                    if self.displays(region) {
-                        if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
-                        continue;
+                    let node=if settles && self.pivot_missing(region) {content.clone()}else {root.clone()};
+                    if !streaming && cell_plan::Footprint::captures(&node,packet.scene,self.plan.level,at_rest) {
+                        staged=Some(region);
+                        match self.prepare_native(scene,r,packet,encoder,region,input) {
+                            Err(error@(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished))=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
+                            Err(GpuRasterError::SourceWorkingSetExceeded)=>{refusals.push((region,outgrown(r,class(region)),self.cell_allowance(r,region)));continue;},
+                            result=>result?,
+                        }
                     }
+                    let allowance=self.cell_allowance(r,region);
+                    let handle=match self.accept_parent(scene,r,packet,region,&requests,*retained,tiled,std::slice::from_ref(&node),target,preview,class(region),if budget.required(class(region)) {class(region)} else {Class::Prefetch},allowance,closed.as_ref(),encoder) {
+                        Ok(Ok(handle))=>handle,
+                        Ok(Err(Some(refusal)))=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
+                        Ok(Err(None))=>{blocks.push((region,waiting_on(scene,r,declarations,&GpuRasterError::NotReady)));continue;},
+                        Err(error@GpuRasterError::NotPublished)=>{blocks.push((region,waiting_on(scene,r,declarations,&error)));continue;},
+                        Err(error)=>return Err(error),
+                    };
+                    match self.stream_sources(scene,r,packet,encoder,&handle,&requests,class(region),budget,finer.map(|(finer,_)|finer),None)? {
+                        sources::Streamed::Complete=>{},
+                        sources::Streamed::Waiting(wait)=>{
+                            #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
+                            if class(region).demanded() {producing=Some(wait.clone());}else {self.pages.lock().unwrap().finish_inputs(&handle);}
+                            blocks.push((region,wait));continue;
+                        },
+                        sources::Streamed::Refused(refusal)=>{closed=Some(refusal.clone());refusals.push((region,refusal,allowance));continue;},
+                    }
+                    r.image_decode_queue(r.device.working_space())?.prioritize(packet.view,region);
+                    budget.spend(object_cache::PASS_TAPS);
+                    let sources=self.pages.lock().unwrap().take_inputs(&handle)?;
+                    if let Some(refusal)=sources.objects_refusal() {
+                        refusals.push((region,refusal.clone(),crate::frame_demand::Allowance::Fresh));
+                        if self.displays(region) {
+                            if class(region).demanded() {self.pages.lock().unwrap().hold_inputs(&handle,sources)?;}else {self.pages.lock().unwrap().finish_inputs(&handle);}
+                            continue;
+                        }
+                    }
+                    let evaluated=if sources.objects_fall_back() {Class::Fallback}else {class(region)};
+                    #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
+                    accepted.push((region,handle,sources,evaluated,node));
                 }
-                let evaluated=if sources.objects_fall_back() {Class::Fallback}else {class(region)};
-                #[cfg(test)] crate::test_support::PassCounts {destination_units:1,..Default::default()}.record();
-                accepted.push((region,handle,sources,evaluated,node));
-            }
+                Ok(())
+            })();
+            if timed_sources { r.telemetry.phase_end(8, encoder); }
+            streamed?;
             let mut completed = ReadyUnits::default();
             let mut sleeping=Vec::new();
             let mut accepted=accepted.into_iter();
@@ -1344,28 +1361,34 @@ impl Cache {
             self.preparing.extend((built.deferred || more && completed.len()>before).then(crate::frame_demand::UnitWait::default));
             self.preparing.extend(built.blocks.into_iter().map(|(_,wait)|wait.unwrap_or_default()));
             self.preparing.extend(built.refusals.into_iter().map(|(_,refusal,allowance)|crate::frame_demand::UnitWait::parked(refusal,allowance)));
-            self.encode_ready_units(scene, r, encoder, &mut completed)?;
-            for ReadyUnit {handle,publish,..} in completed.units {
-                self.pages.lock().unwrap().publish_inputs(&handle);
-                if publish {composed.push(handle.region());}
-            }
-            if target==Root::Window {
-                for region in &composed {written=written.union(texels(*region));}
-                shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
-            }
-            let mut held_regions=None;
-            let held=target==Root::Store && {
-                let selection=self.select_cells(r,served,presented,presented==pages::Accuracy::Exact,&selected)?;
-                let complete=!transition || selection.complete(served);
-                if !complete {
-                    let regions=selection.copies.iter().map(|(_,copy,_)|copy.region).collect::<Vec<_>>();
-                    held_regions=Some((selection.held,regions));
+            if let Some(phase) = compose_phase { r.telemetry.phase_begin(phase, &r.device, &r.queue, encoder); }
+            let encoded = (|| -> Result<(bool, Option<_>, PixelRect), GpuRasterError> {
+                self.encode_ready_units(scene, r, encoder, &mut completed)?;
+                for ReadyUnit {handle,publish,..} in completed.units {
+                    self.pages.lock().unwrap().publish_inputs(&handle);
+                    if publish {composed.push(handle.region());}
                 }
-                self.staged=if complete {Vec::new()}else {selection.pins()};
-                copies=if complete {selection.copies}else {Vec::new()};
-                !complete
-            };
-            let copied=self.copy_cells(r,encoder,commands,copies)?;
+                if target==Root::Window {
+                    for region in &composed {written=written.union(texels(*region));}
+                    shown=composed.iter().zip(lags).fold(shown,|shown,(region,(_,lag))|shown.union(texels(lag.map_or(*region,|lag|region.intersect(lag)))));
+                }
+                let mut held_regions=None;
+                let held=target==Root::Store && {
+                    let selection=self.select_cells(r,served,presented,presented==pages::Accuracy::Exact,&selected)?;
+                    let complete=!transition || selection.complete(served);
+                    if !complete {
+                        let regions=selection.copies.iter().map(|(_,copy,_)|copy.region).collect::<Vec<_>>();
+                        held_regions=Some((selection.held,regions));
+                    }
+                    self.staged=if complete {Vec::new()}else {selection.pins()};
+                    copies=if complete {selection.copies}else {Vec::new()};
+                    !complete
+                };
+                let copied=self.copy_cells(r,encoder,commands,copies)?;
+                Ok((held, held_regions, copied))
+            })();
+            if let Some(phase) = compose_phase { r.telemetry.phase_end(phase, encoder); }
+            let (held, held_regions, copied) = encoded?;
             if !copied.is_empty() {
                 let texels=texels(copied);
                 written=written.union(texels);
@@ -1403,14 +1426,18 @@ impl Cache {
             crate::performance_trace::counter(c"Capy main mip regions", composed.len() as u64);
         }
         if !matches!(destination, Destination::Navigator) {
-            r.telemetry.phase_begin(11, &r.device, &r.queue, encoder);
-            if let Some((finer,changed))=finer {
-                let derived=self.derive(scene,r,encoder,commands,finer,changed)?;
-                if !derived.is_empty() {self.commit_window(r,encoder)?;}
-                shown=shown.union(texels(derived));
-            }
-            self.reduce_output(scene,r,encoder,commands)?;
-            r.telemetry.phase_end(11, encoder);
+            let mip_phase = if matches!(destination, Destination::Overview(..)) { 12 } else { 11 };
+            r.telemetry.phase_begin(mip_phase, &r.device, &r.queue, encoder);
+            let reduced = (|| -> Result<(), GpuRasterError> {
+                if let Some((finer,changed))=finer {
+                    let derived=self.derive(scene,r,encoder,commands,finer,changed)?;
+                    if !derived.is_empty() {self.commit_window(r,encoder)?;}
+                    shown=shown.union(texels(derived));
+                }
+                self.reduce_output(scene,r,encoder,commands)
+            })();
+            r.telemetry.phase_end(mip_phase, encoder);
+            reduced?;
         }
         Ok(document(shown.union(texels(absorbed))))
     }
@@ -1631,15 +1658,21 @@ impl Cache {
         Ok(Some(PixelRect::new(x,y,x+width,y+height)))
     }
     fn reduce_output(&mut self,scene:&Scene, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder, commands: &mut RegionRecords) -> Result<(), GpuRasterError> {
+        if !self.samples_next {
+            if !self.pixels.unreduced().is_empty() {
+                self.pixels.release_next();
+            }
+            return Ok(());
+        }
         let region=self.pixels.unreduced();
         if region.is_empty() || self.pixels.committed_root().is_none() { return Ok(()); }
-        if !self.coverage_complete() {return self.write_projection_scales(r,encoder);}
+        if !self.coverage_complete() {return Ok(());}
         if self.pixels.next().is_none() {
             let bytes=self.owed_window_bytes();
-            let Some(allowance)=self.reduction_wait.as_ref().map_or(Some(crate::frame_demand::Allowance::Fresh),|wait|wait.eligible(r)) else {return self.write_projection_scales(r,encoder);};
+            let Some(allowance)=self.reduction_wait.as_ref().map_or(Some(crate::frame_demand::Allowance::Fresh),|wait|wait.eligible(r)) else {return Ok(());};
             let reservation=match self.reserve_window(r,scene,bytes,allowance) {
                 Ok(reservation)=>reservation,
-                Err(refusal)=>{self.reduction_wait=Some(crate::frame_demand::UnitWait::parked(refusal,allowance));return self.write_projection_scales(r,encoder);},
+                Err(refusal)=>{self.reduction_wait=Some(crate::frame_demand::UnitWait::parked(refusal,allowance));return Ok(());},
             };
             self.reduction_wait=None;
             self.pixels.ensure(r,self.plan,self.precision.format(),reservation.charge());
@@ -1664,7 +1697,6 @@ impl Cache {
         pass.dispatch_workgroups(next_size[0].div_ceil(8), next_size[1].div_ceil(8), 1);
         drop(pass);
         self.pixels.commit_next(encoder.submission(), PixelRect::new(next_origin[0], next_origin[1], next_end[0], next_end[1]));
-        self.write_projection_scales(r,encoder)?;
         Ok(())
     }
 }

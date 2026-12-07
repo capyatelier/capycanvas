@@ -76,7 +76,7 @@ impl Cache {
             .or_else(||self.reduction_demand(r)),prepared)
     }
     fn reduction_demand(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
-        (!self.pixels.unreduced().is_empty() && self.pixels.committed_root().is_some() && self.coverage_complete())
+        (self.samples_next && !self.pixels.unreduced().is_empty() && self.pixels.committed_root().is_some() && self.coverage_complete())
             .then(||asleep(self.reduction_wait.as_ref(),r))
     }
 

@@ -210,6 +210,19 @@ impl GpuFrameTimer {
     /// Encode markers in an existing drawing submission. CPU encoding time is
     /// outside this span, and timing adds no start/end queue submissions.
     /// Pair a successful begin with end_encoded and submitted.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+    pub(crate) fn begin_encoded_submission(&mut self, encoder: &mut crate::submission::CommandEncoder, frame: u64) -> bool {
+        if !self.reserve(frame, self.query_count.saturating_sub(1)) {
+            return false;
+        }
+        let encoder = encoder.diagnostics();
+        let (index, _, _) = self.active.unwrap();
+        crate::submission::CacheWrite::shared(self.slots[index].busy.clone()).track_raw(&self.device,encoder);
+        self.marker.as_ref().unwrap().write(encoder, &self.slots[index].query, 0);
+        true
+    }
     pub(crate) fn begin_encoded(&mut self, encoder: &mut wgpu::CommandEncoder, frame: u64) -> bool {
         if !self.reserve(frame, self.query_count.saturating_sub(1)) {
             return false;

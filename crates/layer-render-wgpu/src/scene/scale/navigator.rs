@@ -5,25 +5,46 @@ std::thread_local! {
     static RENDER_GRAPHS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};
 }
 
-#[derive(Default)]
 pub(crate) struct Navigator {
     cache: Option<Cache>,
     refreshed: f32,
     pub revision: u64,
     contact: Option<u64>,
     stale: bool,
+    visible: bool,
+    force_refresh: bool,
+}
+
+impl Default for Navigator {
+    fn default() -> Self {
+        Self { cache: None, refreshed: 0., revision: 0, contact: None, stale: false, visible: true, force_refresh: false }
+    }
 }
 
 impl Navigator {
+    pub(crate) fn is_visible(&self) -> bool { self.visible }
+    pub(crate) fn set_visible(&mut self, visible: bool) -> bool {
+        if self.visible == visible { return false; }
+        self.visible = visible;
+        self.stale = true;
+        if visible {
+            self.force_refresh = true;
+        } else {
+            self.release();
+        }
+        true
+    }
     pub fn pending(&self) -> bool {
-        self.stale || self.cache.as_ref().is_some_and(|cache| !cache.presented_matches_expected()
-            || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire)))
+        self.visible && (self.stale || self.cache.as_ref().is_some_and(|cache| !cache.presented_matches_expected()
+            || cache.submission_valid.as_ref().is_some_and(|valid|!valid.load(std::sync::atomic::Ordering::Acquire))))
     }
     fn held(&self,r:&WgpuRasterizer)->bool {self.view().is_some() && self.cache.as_ref().is_some_and(|cache|cache.held(r))}
     fn behind_contact(&self,display:&Cache)->bool {self.view().is_some() && !self.follows(display) && display.holds_advanced_frame()}
     pub(crate) fn outstanding(&self,r:&WgpuRasterizer)->Option<crate::frame_demand::Outstanding> {
-        if self.held(r) || !self.pending() || r.scale_display.as_ref().is_some_and(|display|self.behind_contact(display)) || self.awaits_producer(r) {return None;}
-        let cache=self.cache.as_ref()?;
+        if !self.visible || self.held(r) || !self.pending() || r.scale_display.as_ref().is_some_and(|display|self.behind_contact(display)) || self.awaits_producer(r) {return None;}
+        let Some(cache)=self.cache.as_ref() else {
+            return r.scale_display.is_some().then_some(crate::frame_demand::Outstanding::Runnable);
+        };
         cache.cells_demand(r,false).or_else(||cache.residual_demand(r,false))
     }
     fn awaits_producer(&self,r:&WgpuRasterizer)->bool {
@@ -41,9 +62,13 @@ impl Navigator {
     }
     pub fn scale(&self) -> f32 { self.cache.as_ref().map_or(1., |c| (1 << c.plan.level) as f32) }
     pub fn storage_bytes(&self) -> u64 { self.cache.as_ref().map_or(0, Cache::window_bytes) }
-    pub(crate) fn release(&mut self) { self.cache = None; }
+    pub(crate) fn release(&mut self) { self.cache = None; self.contact = None; }
 
     pub(in crate::scene) fn prepare(&mut self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,pages:Pages,reset:bool)->Result<(),GpuRasterError> {
+        if !self.visible {
+            self.stale = true;
+            return Ok(());
+        }
         #[cfg(test)] crate::test_support::PassCounts {navigator_checks:1,..Default::default()}.record();
         self.contact=None;self.stale=false;
         let plan=display_mips::Plan::new(packet.document_extent)?;
@@ -74,12 +99,17 @@ impl Navigator {
     pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
     pub(in crate::scene) fn follows(&self,display:&Cache)->bool {self.contact.is_some() && self.contact==display.contact_id()}
     pub(super) fn append_wanted_work(&self,r:&WgpuRasterizer,packet:FramePacket<'_>,scene:&Scene,windows:&mut Vec<pages::Interest>) {
+        if !self.visible { return; }
         if let Some(cache)=&self.cache {cache.append_wanted_work(r,packet,scene,windows);}
     }
 
     pub fn refresh(&mut self, r: &mut WgpuRasterizer, packet: FramePacket<'_>, changed: bool,
         encoder: &mut crate::submission::CommandEncoder, budget: &mut WorkBudget,
     ) -> Result<(), GpuRasterError> {
+        if !self.visible {
+            self.stale = true;
+            return Ok(());
+        }
         crate::performance_trace::counter(c"Capy Navigator age us", ((packet.time_seconds - self.refreshed).max(0.) * 1e6) as u64);
         crate::performance_trace::counter(c"Capy Navigator pending", u64::from(self.pending()));
         crate::performance_trace::counter(c"Capy Navigator bytes", self.storage_bytes());
@@ -87,7 +117,7 @@ impl Navigator {
         let followed=self.cache.as_ref().zip(display.contact_id()).and_then(|(cache,contact)|display.contact_window(contact,cache).map(|source|(source,contact)));
         let follows=followed.is_some();
         let behind=!follows && display.holds_advanced_frame();
-        let deferred=self.held(r) || changed && self.view().is_some() && packet.time_seconds>=self.refreshed && packet.time_seconds-self.refreshed<0.05;
+        let deferred=self.held(r) || (!self.force_refresh && changed && self.view().is_some() && packet.time_seconds>=self.refreshed && packet.time_seconds-self.refreshed<0.05);
         let mut candidate=None;
         let source=if let Some((source,contact))=followed {
             if deferred {
@@ -97,7 +127,7 @@ impl Navigator {
             let (taken,region)=r.scale_display.as_mut().unwrap().take_window_changes(&source,since);
             if region.is_empty() && self.cache.as_ref().is_some_and(|cache|cache.presented_matches_expected()) {
                 if let Some(earlier)=self.cache.as_mut().and_then(|cache|cache.pixels.inherited_mut()) {earlier.taken=taken;}
-                self.contact=Some(contact);self.stale=false;return Ok(());
+                self.contact=Some(contact);self.stale=false;self.force_refresh=false;return Ok(());
             }
             candidate=Some((Some(contact),taken));
             Some((source,Some(contact),region))
@@ -111,7 +141,8 @@ impl Navigator {
             let cache=self.cache.as_mut().unwrap();
             let matches=cache.presented_matches_expected();
             let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
-            if matches && valid || deferred {return Ok(());}
+            if matches && valid { self.force_refresh = false; return Ok(()); }
+            if deferred { return Ok(()); }
             let cache=self.cache.as_ref().unwrap();
             let selected=r.scale_display.as_ref().into_iter().flat_map(|display|std::iter::once(display).chain(display.overview.as_deref()))
                 .filter_map(|window|window.current_window(cache).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level());
@@ -136,6 +167,7 @@ impl Navigator {
             self.contact=contact;
             if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
             self.stale=behind;
+            self.force_refresh = false;
             return Ok(());
         }
         let write = crate::submission::CacheWrite::new();
@@ -176,7 +208,7 @@ impl Navigator {
         if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
         write.track(encoder);
         scene_write.track(encoder);
-        self.refreshed = packet.time_seconds;self.stale=behind;
+        self.refreshed = packet.time_seconds;self.stale=behind;self.force_refresh=false;
         self.revision = self.revision.wrapping_add(1);
         crate::performance_trace::counter(c"Capy Navigator refreshes", self.revision);
         crate::performance_trace::counter(c"Capy Navigator pixels", texels);
@@ -305,7 +337,7 @@ mod tests {
             else {
                 let (expected,expected_format)=if step%2==0 {alternate.clone().unwrap()}else {(original.clone(),original_format)};
                 let format=r.navigator.cache.as_ref().unwrap().texture().format();
-                assert_eq!((format,expected_format),(wgpu::TextureFormat::Rgba32Float,wgpu::TextureFormat::Rgba32Float));
+                assert_eq!((format,expected_format),(wgpu::TextureFormat::Rgba16Float,wgpu::TextureFormat::Rgba16Float));
                 assert_same_picture(&r,&actual,&expected);
             }
         }
@@ -400,6 +432,75 @@ mod tests {
         }
         let published = r.navigator.revision - revision;
         assert!((1..=10).contains(&published), "half a second of painting republished the Navigator {published} times");
+    }
+
+    #[test]
+    fn hidden_navigator_skips_work_and_wakes_then_refreshes_on_first_show() {
+        let doc = document();
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        layer_render::CanvasRenderer::set_navigator_visible(&mut r, false);
+        let mut frame = packet(doc.scene(), doc.composition().size);
+        frame.composite_all = false;
+        frame.view.document_to_surface = [0.25, 0., 0., 0.25, 0., 0.];
+        let before = crate::test_support::PassCounts::snapshot();
+        submit_settled(&mut r, frame);
+        assert_eq!(crate::test_support::PassCounts::snapshot().delta(before).navigator_checks, 0);
+        assert_eq!(r.navigator.revision, 0);
+        assert!(r.navigator.view().is_none());
+        assert!(!r.navigator.pending());
+        assert!(r.navigator.outstanding(&r).is_none());
+        assert_ne!(r.next_frame(), layer_render::FrameDemand::Work);
+
+        let mut dab = crate::tests::test_dab([160., 160.], [0.9, 0.05, 0.1, 1.], 1.);
+        dab.radii = [40.; 2];
+        let batch = DabBatch { stroke_start: true, stroke_end: true, ..crate::test_support::dab_batch(
+            doc.working.target.unwrap(), crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen), dab.bounds()) };
+        frame.time_seconds = 0.5;
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[dab], dab_batches: &[batch], ..frame }).unwrap();
+        assert_eq!(r.navigator.revision, 0);
+        assert!(r.navigator.view().is_none());
+        assert!(!r.navigator.pending());
+        assert!(r.navigator.outstanding(&r).is_none());
+
+        layer_render::CanvasRenderer::set_navigator_visible(&mut r, true);
+        assert!(r.navigator.pending());
+        assert!(r.navigator.outstanding(&r).is_some());
+        assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+        submit_settled(&mut r, frame);
+        assert!(r.navigator.revision > 0);
+        assert!(r.navigator.view().is_some());
+        assert!(layer_render::CanvasRenderer::showing_navigator(&r));
+        assert!(!r.navigator.pending());
+
+        layer_render::CanvasRenderer::set_navigator_visible(&mut r, false);
+        assert!(r.navigator.view().is_none());
+        assert!(!layer_render::CanvasRenderer::showing_navigator(&r));
+        assert!(!r.navigator.pending());
+
+        let before_edit = {
+            layer_render::CanvasRenderer::set_navigator_visible(&mut r, true);
+            submit_settled(&mut r, frame);
+            let snapshot = pixels(&r);
+            layer_render::CanvasRenderer::set_navigator_visible(&mut r, false);
+            snapshot
+        };
+        let mut green = crate::tests::test_dab([320., 220.], [0.05, 0.9, 0.1, 1.], 1.);
+        green.radii = [90.; 2];
+        let green_batch = DabBatch { stroke_id: layer_core::StrokeId(2), stroke_start: true, stroke_end: true, ..crate::test_support::dab_batch(
+            doc.working.target.unwrap(), crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen), green.bounds()) };
+        frame.time_seconds = 1.0;
+        crate::test_support::submit_ready(&mut r, FramePacket { dabs: &[green], dab_batches: &[green_batch], ..frame }).unwrap();
+        submit_settled(&mut r, frame);
+        assert!(r.navigator.view().is_none());
+        assert!(!layer_render::CanvasRenderer::showing_navigator(&r));
+
+        layer_render::CanvasRenderer::set_navigator_visible(&mut r, true);
+        assert!(r.navigator.view().is_none());
+        assert!(!layer_render::CanvasRenderer::showing_navigator(&r));
+        assert_eq!(r.next_frame(), layer_render::FrameDemand::Work);
+        submit_settled(&mut r, frame);
+        assert!(layer_render::CanvasRenderer::showing_navigator(&r));
+        assert_ne!(pixels(&r), before_edit);
     }
 
     #[test]
@@ -732,8 +833,8 @@ mod tests {
             assert!(dropped.refreshes_from(MISHAP_FRAME)[0]>=dropped.cell() && dropped.patched()>=3,"at {zoom} the refresh after a dropped record reduces the cell's {} texels: {:?}",dropped.cell(),dropped.reduced);
             let released=follows_like_a_navigator_that_reduces_the_whole_window("a Navigator released in mid-stroke",zoom,GPen,false,Mishap::Released);
             let refreshes=released.refreshes_from(MISHAP_FRAME);
-            assert!(refreshes[..2]==[released.whole();2] && refreshes[2]*4<released.whole(),
-                "at {zoom} a released Navigator reduces the whole window twice, entering and following the contact, and then part of it: {:?}",released.reduced);
+            assert!(refreshes.len()>=2 && refreshes[0]==released.whole() && refreshes[1..].iter().all(|texels|texels*4<released.whole()),
+                "at {zoom} a released Navigator reduces the whole window once and then part of it: {:?}",released.reduced);
         }
         for (label,mishap) in [("a second stroke on the next frame",Mishap::Restroked),("a publication whose commands were dropped",Mishap::DroppedPublication)] {
             let followed=follows_like_a_navigator_that_reduces_the_whole_window(label,1.,GPen,false,mishap);
@@ -890,8 +991,10 @@ mod tests {
         let mut failures=Vec::new();
         let check=|label:&str,engine:&CanvasEngine<WgpuRasterizer>,failures:&mut Vec<String>| {
             assert!(engine.backend().scale_display.as_ref().unwrap().overview.is_none(),"the view at Fit has no overview");
+            let format=engine.backend().navigator.cache.as_ref().unwrap().texture().format();
+            assert_eq!(format,wgpu::TextureFormat::Rgba16Float);
             let (error,first)=freshness_errors(engine.backend(),engine.document());
-            if error[2]>=2e-5 {failures.push(format!("{label}: Navigator/fresh error={error:?}, first(xy,actual,expected)={first:?}"));}
+            if error[2]>=5e-4 || error[0]>=1e-6 {failures.push(format!("{label}: Navigator/fresh error={error:?}, first(xy,actual,expected)={first:?}"));}
         };
         settle(&mut engine);check("open",&engine,&mut failures);
         let mut sequence=0;
@@ -1508,7 +1611,7 @@ mod tests {
         let extent=doc.composition().size;
         let target=doc.working.target.unwrap();
         let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
-        let fit_next=view_frame(&doc,0.5,1200,600);
+        let fit_next=view_frame(&doc,0.27,1200,600);
         let mut zoomed=view_frame(&doc,2.,512,512);
         zoomed.view.document_to_surface=[2.,0.,0.,2.,-3600.,0.];
         let mut twins=[renderer(&doc),renderer(&doc)];
@@ -1756,7 +1859,7 @@ mod tests {
         let doc=super::super::tests::document_at([1024,512]);
         let target=doc.working.target.unwrap();
         let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
-        let fit=view_frame(&doc,1.,1024,512);
+        let fit=view_frame(&doc,0.54,1024,512);
         let mut twins=[renderer(&doc),renderer(&doc)];
         settle_twins("initial settle",&mut twins,fit,0.);
         let warm=hdr_dab(600.,64.,&style,[0.5,0.5,0.5,1.]);
