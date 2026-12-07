@@ -1175,9 +1175,9 @@ fn launch_frame_requires_its_gpu_completion_and_parent_commit() {
     for gpu_first in [false, true] {
         let mut frame = LaunchFrame::default();
         frame.request(Some(LaunchRequest::new(7, 3)));
-        assert!(frame.submit(Some(4), true).is_none());
-        assert!(frame.submit(Some(3), false).is_none());
-        let completion = frame.submit(Some(3), true).unwrap();
+        assert!(frame.submit(Some(4), true, None).is_none());
+        assert!(frame.submit(Some(3), false, None).is_none());
+        let completion = frame.submit(Some(3), true, None).unwrap();
         assert!(frame.take_presented().is_none());
         if gpu_first { completion.gpu_completed(); } else { completion.parent_committed(); }
         assert!(frame.take_presented().is_none());
@@ -1188,14 +1188,30 @@ fn launch_frame_requires_its_gpu_completion_and_parent_commit() {
 }
 
 #[test]
+fn a_launch_frame_wakes_its_parked_worker_when_its_last_half_completes_in_either_order() {
+    for gpu_first in [false, true] {
+        let (_commands, inbox) = inbox();
+        let mut frame = LaunchFrame::default();
+        frame.request(Some(LaunchRequest::new(7, 3)));
+        let signal = inbox.preparation.clone();
+        let completion = frame.submit(Some(3), true, Some(Arc::new(move || signal.notify()))).unwrap();
+        if gpu_first { completion.gpu_completed(); } else { completion.parent_committed(); }
+        assert!(matches!(inbox.try_recv(), Err(mpsc::TryRecvError::Empty)), "one half alone leaves the worker parked");
+        if gpu_first { completion.parent_committed(); } else { completion.gpu_completed(); }
+        assert!(matches!(inbox.try_recv(), Ok(Command::PreparationReady)), "the last half wakes the parked worker without a poll");
+        assert_eq!(frame.take_presented().map(|receipt| receipt.frame), Some(7));
+    }
+}
+
+#[test]
 fn retired_launch_submission_cannot_complete_its_replacement() {
     let mut frame = LaunchFrame::default();
     let previous = LaunchRequest::new(7, 3);
     frame.request(Some(previous.clone()));
-    frame.submit(Some(3), true).unwrap();
+    frame.submit(Some(3), true, None).unwrap();
     let current = LaunchRequest::new(2, 4);
     frame.request(Some(current.clone()));
-    frame.submit(Some(4), true).unwrap();
+    frame.submit(Some(4), true, None).unwrap();
     previous.completion.gpu_completed();
     previous.completion.parent_committed();
     assert!(!current.matches(&previous));
@@ -1214,7 +1230,7 @@ fn cancelled_launch_ticket_needs_a_new_submission_even_when_its_digest_is_unchan
     let mut frame = LaunchFrame::default();
     let previous = LaunchRequest::new(7, 3);
     frame.request(Some(previous.clone()));
-    frame.submit(Some(3), true).unwrap();
+    frame.submit(Some(3), true, None).unwrap();
     frame.request(None);
     previous.completion.gpu_completed();
     previous.completion.parent_committed();
@@ -1223,7 +1239,7 @@ fn cancelled_launch_ticket_needs_a_new_submission_even_when_its_digest_is_unchan
     assert!(!current.matches(&previous));
     frame.request(Some(current.clone()));
     assert!(frame.take_presented().is_none());
-    frame.submit(Some(3), true).unwrap();
+    frame.submit(Some(3), true, None).unwrap();
     current.completion.gpu_completed();
     assert!(frame.take_presented().is_none());
     current.completion.parent_committed();
@@ -1243,7 +1259,7 @@ fn launch_receipt_waits_for_the_new_view_even_when_its_frame_dependencies_are_co
     assert!(!pending.is_empty());
     assert_eq!(view, 1);
     let mut launch = LaunchFrame::default();
-    assert!(launch.submit(Some(3), true).is_none());
+    assert!(launch.submit(Some(3), true, None).is_none());
     assert_eq!(admit_frame(None, &mut pending, |next| {
         view = *next;
         Ok::<_, ()>(true)
@@ -1251,7 +1267,7 @@ fn launch_receipt_waits_for_the_new_view_even_when_its_frame_dependencies_are_co
     assert!(pending.is_empty());
     assert!(command.ready_after_frames(!pending.is_empty()));
     launch.request(Some(request));
-    let completion = launch.submit(Some(3), true).unwrap();
+    let completion = launch.submit(Some(3), true, None).unwrap();
     completion.gpu_completed();
     completion.parent_committed();
     assert_eq!(view, 2);

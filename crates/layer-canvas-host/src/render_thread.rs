@@ -2349,11 +2349,12 @@ impl LaunchFrame {
         self.requested = request;
         self.submitted = false;
     }
-    fn submit(&mut self, owner: Option<u64>, ready: bool) -> Option<Arc<LaunchCompletion>> {
+    fn submit(&mut self, owner: Option<u64>, ready: bool, presented: Option<Arc<dyn Fn() + Send + Sync>>) -> Option<Arc<LaunchCompletion>> {
         if self.submitted || !ready { return None; }
         let request = self.requested.as_ref()?;
         if owner != Some(request.owner) { return None; }
         self.submitted = true;
+        if let Some(presented) = presented { request.completion.wake_when_ready(presented); }
         Some(request.completion.clone())
     }
     fn waiting(&self) -> bool { self.requested.is_some() && !self.submitted }
@@ -3935,8 +3936,9 @@ impl Worker {
         if let Some(timing) = &timing {
             timing.mark(2);
         }
+        let presented = self.preparation.clone().map(|preparation| Arc::new(move || preparation.notify()) as Arc<dyn Fn() + Send + Sync>);
         let launch_commit = if let Some(completion) = self.launch_frame.submit(self.last_owner,
-            self.renderer.showing_drawing() && !self.renderer.has_pending_submission()) {
+            self.renderer.showing_drawing() && !self.renderer.has_pending_submission(), presented) {
             let done = completion.clone();
             self.renderer.on_gpu_done(move || done.gpu_completed());
             self.child.launch_frame(completion);

@@ -72,17 +72,27 @@ impl std::ops::Deref for NativeSurface {
 pub struct LaunchCompletion {
     gpu: AtomicBool,
     parent: AtomicBool,
+    ready_wake: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl LaunchCompletion {
     pub fn gpu_completed(&self) {
         self.gpu.store(true, Ordering::Release);
+        self.wake_if_ready();
     }
     pub fn parent_committed(&self) {
         self.parent.store(true, Ordering::Release);
+        self.wake_if_ready();
     }
     pub fn ready(&self) -> bool {
         self.gpu.load(Ordering::Acquire) && self.parent.load(Ordering::Acquire)
+    }
+    pub fn wake_when_ready(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.ready_wake.set(wake);
+        self.wake_if_ready();
+    }
+    fn wake_if_ready(&self) {
+        if self.ready() && let Some(wake) = self.ready_wake.get() { wake(); }
     }
 }
 
