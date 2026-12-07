@@ -9,16 +9,16 @@ whether the canvas readout shows. Sketch's arrangement is in
 [default workspaces](default-workspaces.md#arrangements). The canvas extends
 behind the transparent bar.
 
-GTK windows with a short side below 480 logical pixels show the phone bars
+Windows with a short side below 480 logical pixels show the phone bars
 instead. The title bar's arrangement returns when the window grows; title bar
 editing is unavailable while the phone bars show. Capy's menu lists the current
 drawing, the workspace switcher and the app menus beside an icon strip; see the
 [phone layout](../development/phone-layout.md#capys-menu-and-the-main-menu). The
-menu stays inside the Capy bar's span. Its native menu rows keep the same
+menu stays inside the Capy bar's span. Its menu rows keep the same
 padding, indicators and text as Main Menu. Submenus slide within the same bounds
 with a back row; the switcher's ⋮ opens Window → Workspaces there.
 Check marks occupy the leading gutter without moving row text. Sections and
-columns use the native separator line and spacing.
+columns use the menu's separator line and spacing.
 
 Phone tools share one chip with internal divider lines. Size and Strength share
 another, beside Capy's separate chip. Native window buttons keep their normal
@@ -112,10 +112,10 @@ Text items use 8px side padding, so the full menu still fits beside the title
 in a 1200px-wide window.
 Outer title-bar padding and the gap between separate items scale with the tile:
 6px at Small (36px tiles), 8px at Medium (48px) and 10px at Large (60px).
-The bar is 48/64/80px tall, including equal top and bottom padding. GTK's native
+The bar is 48/64/80px tall, including equal top and bottom padding. The ctk
 window-control targets grow equally in both axes and use shared edge geometry
 for their measured bounds and recovery menu; the layout adds the inter-item gap
-once. Windows and Apple retain their system controls and measure their boundaries.
+once. Apple shells that keep the system traffic lights measure their boundaries.
 Hosts use the published `item_gap` for native boundaries and recovery
 controls. Joined tile gaps retain their even 2/2/4px sizing; menu labels and
 workspace choices keep their own compact track spacing. The inline editor's
@@ -139,15 +139,15 @@ button. Only when everything has shrunk does a region move whole items into its
 More menu, last first. Each region then gets an equal share of the bar, and space
 one region does not need goes to the others. Tools
 still open their normal drawers, anchored to the visible overflow control;
-grouped tools keep their decorative markers and secondary-click menus. GTK
-reserves scrollbar width in scrolling overflow lists and dismisses the overflow
+grouped tools keep their decorative markers and secondary-click menus. The
+toolkit reserves scrollbar width in scrolling overflow lists and dismisses the overflow
 popup before opening a tool menu. Overflow lists own input above docked panels
 and their resize handles. Resizing does not change the stored arrangement.
 Workspace choices compact to a menu when needed. Clock and battery items occupy space only in fullscreen,
 even when included in the saved bar. Both have editable placeholders in the
 builder while windowed; battery also has a placeholder on devices without one.
-Fullscreen is a Web-only title-bar component. GTK keeps F11 and View → Full screen,
-but excludes the tile from its bar, overflow menus and palette, including when
+Fullscreen is a Web-only title-bar component. Native shells keep F11 and View → Full screen,
+but exclude the tile from their bar, overflow menus and palette, including when
 loading a saved arrangement containing it. Other default controls stay aligned
 across hosts without replacing each workspace's distinct tools/panels.
 Windows suppresses DWM window transitions while using the fullscreen presenter
@@ -157,7 +157,7 @@ Removing all navigation items exposes a recovery menu; native close is always
 outside customization. While editing, item bodies move the item and empty space
 clears the keyboard selection without setting an insertion point.
 
-Outside editing on GTK, Windows and macOS, shared `TitleBarRole` decides what a
+Outside editing on Linux, Windows and macOS, shared `TitleBarRole` decides what a
 primary drag on the bar does:
 
 | Role | Items | Drag | Double- and middle-click |
@@ -168,10 +168,10 @@ primary drag on the bar does:
 | Tear | Tools that take a bubble | Tear, as above | The tool's own |
 
 Native window buttons keep their actions. Controls keep their clicks, holds and
-context menus. GTK starts the move with `gdk::Toplevel::begin_move`, Windows moves
-the restored `AppWindow` with a captured mouse contact, and macOS calls
-`NSWindow.performDrag(with:)`. On Windows, touch and pen move the window only from
-title-bar areas.
+context menus. Each shell carries out the move for `WindowCommand::StartMove`:
+`ctk-wayland` calls `xdg_toplevel.move`, `ctk-win32` hands the contact to the
+system move, and `ctk-apple` starts a window drag. On Windows, touch and pen move
+the window only from title-bar areas.
 An outside contact on the bar or a toolbar dismisses a tool drawer without
 consuming the target's normal click or drag. Another eligible tool can switch
 the drawer in one click; clicking its current opener toggles it closed. Contacts

@@ -53,7 +53,7 @@ accessibility the same on every client.
   [tonal range](tonal-selection.md), [open and import](open-and-import.md),
   [object layers](image-objects.md), [vector layers](vector-layers.md),
   [copy and paste](clipboard.md), [New drawing](new-drawing.md) and
-  [GTK drawing tabs](gtk-document-tabs.md).
+  [Drawing tabs](document-tabs.md).
 - [Settings](settings.md), [numeric controls](numeric-controls.md),
   [theme colors](theme-colors.md), [panel transparency](panel-transparency.md)
   and [squircle corners](squircle-corners.md).

@@ -59,8 +59,8 @@ document, retaining unchanged unreadable fields. A later save of the same path
 wins, including a whole palette list. Receipts carry no editing state, and other
 windows' values are not propagated into a live session.
 
-GTK always attempts the authoritative switch/claim. On a live conflict it focuses
-the owning GTK window where available. A stale SwitchToWindow menu action uses
+The controller always attempts the authoritative switch/claim. On a live conflict it
+publishes the owning window as `focus_window`, which a host raises where it can. A stale SwitchToWindow menu action uses
 the same path; if the external owner disappeared during the attempt, it retries
 the claim rather than retaining the stale error.
 
@@ -68,7 +68,7 @@ Lock failures fail closed; database export refuses paths inside the lock store.
 
 ## Startup always adopts a workspace
 
-Every host (GTK, Web, Android, Apple and Windows) starts through
+Every host (Linux, Web, Android, Apple and Windows) starts through
 `WorkspaceController`, in up to three stages. An error before the first
 adoption moves startup to a later stage:
 

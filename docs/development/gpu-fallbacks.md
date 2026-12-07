@@ -4,7 +4,7 @@
 
 Capy Canvas should start and paint on every hardware GPU that meets the WebGPU
 downlevel limits. Every host requests the optional rendering features its
-adapter offers through `layer_render_wgpu::rendering_features`; the GTK host's
+adapter offers through `layer_render_wgpu::rendering_features`; the Linux app's
 Wayland mailbox requirement is the remaining optional capability that stops
 startup. This plan gives each missing feature a fallback. Capable GPUs keep their current path; the fallbacks are as cheap as the
 feature allows and approximate only where an exact result costs too much.
@@ -36,8 +36,8 @@ feature allows and approximate only where an exact result costs too much.
 | Float32 blending (`FLOAT32_BLENDABLE`) | Every Mali generation, including the low- and mid-tier reference tablets; Adreno 5xx | Works through the slow `portable_blend` path |
 | Android shared presentation (`SharedDemandRefresh`) | Android 13 and probably 10–12: the platform loader adds `VK_EXT_swapchain_maintenance1` and `VK_EXT_surface_maintenance1` only from Android 14. A Galaxy Tab S7 (Adreno 650, Android 13) has `VK_KHR_shared_presentable_image` but neither maintenance extension. `minSdk` is 29 | FIFO ink presentation; see [Android presentation](#android-presentation) |
 | Read-write Float32 storage (`TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES`) | Unknown; possibly older D3D12 GPUs | `rendering_features` requests it only when both storage formats allow read-write access; otherwise dry media use separate candidates |
-| Wayland mailbox presentation | Unknown | The GTK host chooses another GPU that has it, or refuses to start |
-| Wayland color pass-through | NVIDIA 580 and older, Mesa before 25.1 | When the driver lists only sRGB and the compositor describes Display P3 or PQ, the GTK host keeps its own color description on an sRGB swapchain; otherwise it presents untagged sRGB. HDR needs pass-through |
+| Wayland mailbox presentation | Unknown | The Linux app chooses another GPU that has it, or refuses to start |
+| Wayland color pass-through | NVIDIA 580 and older, Mesa before 25.1 | When the driver lists only sRGB and the compositor describes Display P3 or PQ, the Linux app keeps its own color description on an sRGB swapchain; otherwise it presents untagged sRGB. HDR needs pass-through |
 | Timestamp queries | Many mobile GPUs, Metal, Web | Already optional |
 | Large textures (`max_texture_dimension_2d`) | 8192 on Web and some PowerVR | Already adaptive: the canvas is evaluated in pages, so its size does not depend on this limit |
 
@@ -135,7 +135,7 @@ A device that lacks a hard requirement (a hardware adapter, the downlevel
 limits) should be told which one, in plain words, in shared localized text.
 Today:
 
-- GTK, Windows, Android and Apple explain a software adapter or short limits
+- The Linux, Windows, Android and Apple apps explain a software adapter or short limits
   with the shared localized message from `layer_host::admit_adapter` (Apple
   through its own prefix), followed by the cause; other startup failures still
   show the raw English cause under the localized heading;

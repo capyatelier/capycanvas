@@ -1,10 +1,10 @@
-# GTK drawing tabs
+# Drawing tabs
 
 [Workspace and UI](README.md)
 
 ## User experience
 
-A GTK window owns an ordered set of drawings, one selected drawing, and one
+A window owns an ordered set of drawings, one selected drawing, and one
 canvas. The existing Document Title title-bar component becomes the drawing tab
 strip. Tabs divide its available width equally and expand into unused title-bar
 space. Each shows its name, unsaved marker, full location in a tooltip, and a
@@ -12,21 +12,21 @@ close button. Below 140 logical pixels per tab, replace the strip with a compact
 selector showing the current drawing and a scrollable list of all drawings.
 Shared Rust packs neighboring items toward the window edges and gives the title
 item the remaining interval, including when customization places it in a side
-zone. Native controls and 12px window-drag gutters remain available. Customize Title Bar retains its existing geometry
+zone. The window controls and 12px window-drag gutters remain available. Customize Title Bar retains its existing geometry
 and intercepts inner-tab input. Resizing changes presentation only, never selection or tab order. A selector
 remains reachable through the title-bar overflow and keyboard when the title
 component is hidden by a customized workspace. With one drawing, show the original
-plain title and dimensions at the normal title width, with native window dragging;
+plain title and dimensions at the normal title width, with window dragging;
 tab styling, the close button, and the dropdown appear only for multiple drawings.
 
-Tabs keep GNOME Web's full-height [AdwTabBar shape](https://gitlab.gnome.org/GNOME/libadwaita/-/blob/main/src/stylesheet/widgets/_tab-view.scss)
-without an accent underline. Tabs sit one title-bar tile gap apart in one full-height strip on the title
+Tabs are one full-height strip drawn by the `layer-ui-kit` header component,
+without an accent underline. Tabs sit one title-bar tile gap apart on the title
 bar's translucent canvas surround; the selected tab uses the opaque panel
 grey, with full-tab hover/pressed overlays, separators only between adjacent idle tabs, and 24px
 circular close controls. Keyboard focus outlines the whole tab; high contrast
-adds the native inset border. Titles stay centered across the full tab width.
-The application CSS provider follows Adwaita's high-contrast preference, including
-changes while a window is open, so its media query uses the same mode as the theme.
+adds an inset border. Titles stay centered across the full tab width.
+High contrast follows the operating system setting, including changes while a
+window is open.
 
 New, Open, desktop/command-line file activation, native drawing drops, and
 recovery append and select a tab in the initiating window. External activation
@@ -42,10 +42,10 @@ Ctrl+Tab / Ctrl+Shift+Tab cycle drawings, Ctrl+PageDown / Ctrl+PageUp do the sam
 Ctrl+W closes the current drawing, and Ctrl+Shift+W closes the window.
 The shared, customizable Drawings command defaults to Ctrl+Shift+A and opens the
 selector even when Document Title is removed or chrome is hidden in
-fullscreen/Zen mode. Native editors retain their keys. Ctrl+N continues to open
+fullscreen/Zen mode. Text editors retain their keys. Ctrl+N continues to open
 the New Drawing dialog. The selector supports keyboard focus,
 full names, unsaved indicators, and individual close controls. Tab bodies reorder
-by native press/movement slop without a hold for mouse, touch, and pen. Reordering
+after the toolkit's drag slop without a hold for mouse, touch, and pen. Reordering
 stays inside the window; no tear-off window is implied. Drop validation, order,
 cancellation, and undo/redo of tab order are owned by a small Rust tab model;
 layout undo is separate from drawing undo. Compact list rows have explicit grab
@@ -64,33 +64,20 @@ only when the final tab/window closes.
 
 ## Ownership and switching
 
-The window keeps a CPU-backed Wayland surround below the GPU canvas for its whole
-mapped lifetime. Startup, parking, failed rendering, and renderer replacement
-therefore show the theme background instead of exposing other windows. GTK starts
-opaque and becomes transparent only after that background has been installed;
-synchronized subsurfaces publish its pixels and geometry with GTK's parent commit.
-Nine slices retain GTK's window corners while stretching a tiny immutable
-shared-memory sample (3,844 bytes at scale 1 with libadwaita's default 15px radius),
-independent of window area and tab count. The native window caches its resolved
-GTK frame radius and supplies it to both the surround and GPU canvas, including
-fractional radii. CSS changes invalidate the cache and update both surfaces;
-maximized, fullscreen and tiled states follow the toolkit's square frame.
-Resizing reuses the sample; palette, scale, and corner changes replace it.
-No old drawing image or inactive GPU worker is kept for this.
-This requires the stable Wayland viewporter interface in addition to the existing
-subcompositor/shm support. If background initialization fails, keep GTK opaque
-and report the startup failure. A later update failure uses the same opaque
-fallback; successful updates or canvas restart restore the live drawing view.
+The toolkit draws the window frame itself, so the theme background stays visible
+while a drawing starts, parks, fails to render or has its renderer replaced; no
+other windows show through. The frame's outer corners are rounded at 15px
+(`FLOATING_WINDOW_CORNER_RADIUS`) and square when the window is maximized,
+fullscreen or tiled. On Wayland, the surface's opaque region excludes the rounded
+corners. Compositor effects can apply additional rounding; those effects remain
+compositor-owned. No old drawing image or inactive GPU worker is kept for this.
 
-The GTK frame owns the client-side outline on every Wayland desktop. Desktop
-names do not select a radius. Compositor effects can apply additional rounding;
-those effects remain compositor-owned.
-
-Keep one Workspace/native window and its retained controls. Store the active
-GpuCanvas in its existing slot and inactive GpuCanvas sessions in a tab owner.
-An inactive renderer is stopped; a cleanup worker joins its render thread and
-releases its surface, snapshots, thumbnails and pending image replies. All windows
-reuse the process GPU device and factory recipes for each working space and depth.
+Keep one window and its retained controls. The owner loop holds the active
+editor and renderer in their existing slots and every inactive session in a
+`DrawingTabStore`. An inactive renderer is stopped; a cleanup worker joins its
+render thread and releases its surface, snapshots, thumbnails and pending image
+replies. All windows reuse the process GPU device and factory recipes for each
+working space and depth.
 Reactivation reuses the existing renderer-replacement API, which preserves
 editor history, save checkpoints, exact raster roots, camera, selection, tools,
 color interpretation, and document-owned proof settings. Recovery ownership is
@@ -101,8 +88,8 @@ checkpoint without awaiting recovery writes, inactive spills or render-thread
 cleanup.
 
 Window settings, workspace layout/history/manager ownership, fullscreen, and
-native chrome remain window-owned. Copy that window state to the incoming
-session through a shared Rust method; do not recreate native workspace managers
+window chrome remain window-owned. Copy that window state to the incoming
+session through a shared Rust method; do not recreate workspace managers
 or replay drawing commands. Document tools/camera/history remain per tab.
 Invalidate retained document-dependent UI caches on selection changes.
 

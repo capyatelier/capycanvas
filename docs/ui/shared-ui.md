@@ -52,21 +52,21 @@ crates/layer-ui/src/
 portable data serialization. It compiles for `wasm32-unknown-unknown` without a
 toolkit, OS handles, filesystem, async runtime, or thread requirement. Target
 bindings live in the app that uses them; no separate binding framework/crate is
-needed for the Rust GTK and Wasm clients.
+needed for the ctk clients.
 
 Picker enums can use `variants!` to keep declaration-order `ALL` arrays with
 their definitions, preserving fixed-size arrays and variant attributes.
 Tool action groups declare their command members, localized label and segmented or
 dropdown presentation together. The catalog publishes `tool_action_groups`,
 `tool_action_rows` and `panel_metrics`; resolved tool actions carry their group,
-row and icon-only roles. Hosts retain native controls, while Rust owns which
-actions belong together. Ungrouped checkable actions use compact checkboxes.
+row and icon-only roles. The ctk components draw the controls, while Rust owns
+which actions belong together. Ungrouped checkable actions use compact checkboxes.
 Tool groups declare their engine, label and medium icon together; their getters
 expand to constant matches.
 
 `ui_catalog()` describes built-in panels, tool and layer commands,
-brush categories/presets, and [numeric input kind, limits, mapping, units and precision](numeric-controls.md). The ctk components and GTK
-read the same typed constants and supply widgets and icons, not separate
+brush categories/presets, and [numeric input kind, limits, mapping, units and precision](numeric-controls.md). The ctk components
+read the same typed constants and supply controls and icons, not separate
 command lists or numeric rules. The ribbon allocator
 derives its item count from each toolbar's saved panel configuration.
 `TOOLBAR_CONTROLS` supplies the original defaults. Context menus, pickers and
@@ -79,29 +79,25 @@ Retained layout updates publish transient measured header positions as
 `header_presentation`, beside the authored `workspace_layout` patch. Full native
 snapshots publish the same field beside `state`; measurements never enter
 `state.workspace.layout`. Shared layout uses these positions to keep header
-drawers at their current opener. GTK retains the same measurements in its typed
-layout when applying panel geometry.
-Opt-in native layout updates retain unchanged controls across viewport and density
+drawers at their current opener. The ctk app keeps the same measurements in its
+typed layout when applying panel geometry.
+Layout updates retain unchanged controls across viewport and density
 changes while publishing geometry and panel vectors at the current scale.
 Reusable panel views contain controls and have no panel background or shadow.
-Dock groups, drawers and standalone workspace chrome own their surfaces. GTK
-assigns `dock-panel` only to those containers. Configuration expansion makes
+Dock groups, drawers and standalone workspace chrome own their surfaces; the
+`dock-panel` style applies only to those containers. Configuration expansion makes
 the root transparent; its preview and configuration columns own opaque fills
 with one combined shadow.
 Histogram views receive the panel inset where monitors are composed; the same
 view embedded in Properties adds no second inset.
-`LayerDrawerSizing::pages` sets both page heights from native measurements.
-The native sizing query includes both placements. Android, Apple and Windows
-cache those endpoints and call stateless `drawer_frame` on their UI clocks;
-container, column and bridge geometry advance without a render-owner query
-per frame. Opener, workspace, viewport and content measurements invalidate the cache.
-Windows resolves drawer widths, batched toolbar geometry and page endpoints
-from `LayoutResolveInput::drawer_geometry` before presenting the measured bodies.
-Layout callbacks invalidate measurements; Rendering callbacks restore list anchors
-and advance the open animation after layout.
+`LayerDrawerSizing::pages` sets both page heights from measurements.
+The sizing query includes both placements. The SwiftUI app caches those endpoints
+and calls stateless `drawer_frame` on its UI clock; container, column and bridge
+geometry advance without a render-owner query per frame. Opener, workspace,
+viewport and content measurements invalidate the cache.
 `LayerState::swipe_actions` publishes ordered, localized, enabled actions using
-document validation. Hosts forward those actions and retain native measurement,
-scroll positions, contact capture and animation timing.
+document validation. The ctk layer rows forward those actions and keep scroll
+positions, contact capture and animation timing in the toolkit.
 
 ## Docking
 
@@ -141,8 +137,9 @@ Changing workspaces preserves this bounded cache without copying outgoing
 unkeyed heights into the destination. Neither keys nor measurements are saved
 in artwork or authored workspace JSON.
 
-GTK retains `UiSession::layout_presentation_input` to allocate from already
-published measurements; `layout_resolve_input` also publishes measurement requests.
+The ctk app allocates from already published measurements through
+`UiSession::layout_presentation_input`; `layout_resolve_input` also publishes
+measurement requests.
 
 Hosts send `MeasurePanels { measurements: PanelMeasurementBatch }`. Each batch
 contains the current `PanelMetricContext` and reports that retain the request
@@ -157,7 +154,7 @@ old-content reports cannot replace current geometry. Native premeasurement uses
 `LayoutResolveInput::with_panel_measurements` with the same validation; set the
 current context before resolving the first destination layout.
 Set `PanelMetricContext.layout_grid` to the host's logical allocation step
-(`1` for GTK); `0` preserves continuous geometry. Rust snaps group edges before
+(`1` for ctk); `0` preserves continuous geometry. Rust snaps group edges before
 requesting body measurements, so measure and allocate those same widths.
 
 When a panel gains a control, label, row or other size-dependent presentation,
@@ -192,18 +189,15 @@ Frontends can translate the topology to native containers or use
 `layout.workspace(width, height, top, status_height)` to obtain logical-unit panel,
 HUD and divider rectangles. `resolve` is the inner
 dock allocator. This shares docking rules without prescribing widget types.
-Both frontends dispatch `DragDivider` phases in full-window logical coordinates
+The ctk app dispatches `DragDivider` phases in full-window logical coordinates
 and `NudgeDivider` directions for keyboard resizing. Rust owns drag lifecycle,
 the 12px nudge step, inset conversion, direction, handle thickness, ratios and limits.
 Allocation and resizing use the same measured header origin and full-window
 width for responsive sizing. An accepted workspace edit finishes any active
 resize as its own history entry before recording the edit; late resize events
-are inert. GTK retires detached resize sources before admitting another contact.
-Resize gestures preserve the pointer-to-divider grab offset in stable window
-coordinates, never accumulating offsets from a moving handle. GTK uses the
-[surface-relative event position](https://docs.gtk.org/gdk4/method.Event.get_position.html).
-Native hosts retain scroll position, focus, hover, and other
-ephemeral widget state. Canvas input uses physical viewport pixels separately
+are inert. Resize gestures preserve the pointer-to-divider grab offset in stable window
+coordinates, never accumulating offsets from a moving handle. The toolkit retains scroll position, focus, hover, and other
+ephemeral component state. Canvas input uses physical viewport pixels separately
 from these logical layout units.
 
 `UiSession::blank` opens on the startup sheet ([New drawing](new-drawing.md)). `set_viewport(logical, physical)`
@@ -231,7 +225,7 @@ at the trailing edge (right horizontally, bottom vertically), with the same
 Tabbed ribbons have no additional grip. Color and opacity
 tiles open popovers rather than embedding wide controls in the ribbon.
 
-Both hosts render one `DropHint` from shared hit testing, supplying measured tab
+The ctk app renders one `DropHint` from shared hit testing, supplying measured tab
 rectangles. Headers prioritize tab insertion slots. The upper 20% of a body with
 visible tabs extends the tab-strip target, the lower 20% splits below, and 18px
 side strips split left/right; the rest of the body adds the incoming tabs to the
@@ -246,19 +240,19 @@ icon/name visibility to each host; individual tabs have no style override.
 Whole-group moves preserve style, merges use the destination's style, and a
 new group split off from an existing group starts with the default.
 Field, choice-well, boxed-list and corner-fit values come from `FIELD_METRICS`,
-`SEGMENTED_METRICS`, `BOXED_LIST_METRICS` and `CORNER_FIT` in `layer-ui`: GTK's
-stylesheet injects them as CSS variables and the kit's `CapyMetrics` carries them,
-and the kit boundary scan rejects component colour, radius or input-fill literals.
+`SEGMENTED_METRICS`, `BOXED_LIST_METRICS` and `CORNER_FIT` in `layer-ui`: the
+kit's `CapyMetrics` carries them, and the kit boundary scan rejects component
+colour, radius or input-fill literals.
 UI text uses the Rust `UI_TEXT_PT` base size (11 pt), including panel text,
-tabs, headings, menus and zoom/rotation status labels. GTK and web settings
+tabs, headings, menus and zoom/rotation status labels. Settings
 row descriptions follow Adwaita's smaller subtitle role (5/6 of the base size,
-about 9.17 pt); Android settings retain their native 16 sp/14 sp hierarchy.
+about 9.17 pt).
 Text-bearing inputs/buttons and inline +/− symbols use font-relative sizes.
 There is no font-size setting. Checkboxes stay 16px, sliders retain
 their dimensions, and toolbar icons remain 16px in 36px tiles; brush-size sample
-cells keep their preview space. Both hosts keep resize handles transparent during hover/drag.
-Native divider widgets are reconciled by split identity, not only panel identity,
-and drag start uses the gesture's widget coordinates mapped into the dock surface.
+cells keep their preview space. Resize handles stay transparent during hover/drag.
+Divider components are keyed by split identity, not only panel identity,
+and drag start maps the gesture's coordinates into the dock surface.
 Horizontal splits preserve the source and destination widths, growing the dock
 into available canvas space; vertical splits share the existing height equally.
 Moves carry the logical viewport just like resize actions, so preview validation
@@ -271,7 +265,7 @@ are no panel move menus.
 
 ## Window chrome and Zen mode
 
-GTK's phone presentation uses the same shared threshold in either orientation:
+The phone presentation uses one shared threshold in either orientation:
 the window's short side is below 480 logical pixels. It keeps the canvas at the
 full window size and publishes the space between the bars for Fit Canvas.
 Crossing the threshold or rotating closes drawers and menus and cancels chrome
@@ -285,31 +279,26 @@ workspace's saved Zen setting. Swap Sides persists for the installation.
 changes the saved arrangement or its equality. Tool bubbles stay hidden in the
 phone presentation. Shared `PhoneMenuNavigation` owns the in-place menu pages
 and the Window → Workspaces route; `PhoneMenuGeometry` publishes its two columns
-and separator. GTK presents the existing native menu rows.
+and separator.
 Slider track and handle proportions scale together, and shared preview placement
 keeps the readout beside the handle inside the window.
 
-GTK dialog bodies choose their pane layout before measuring height at the
+Dialog bodies choose their pane layout before measuring height at the
 available width. Changes to text or controls also re-evaluate that layout when
 the window width stays the same.
 
-GTK uses an `AdwHeaderBar` with native window controls and drag region; the dock
-widget allocates the full-window GPU picture, transparent header, HUD and panels.
-On Wayland, an app-owned Vulkan subsurface presents the full viewport below
-transparent GTK chrome. The viewport shader rounds the outer corners; no crop
-or theme-colored strips hide any canvas area. GTK's window content always spans
-the whole surface, with a transparent node where nothing is drawn. With
-color management on, GTK 4.22's GPU renderers convert each damaged rectangle
-separately and skip any that lie outside the root node, so a panel that moved
-away over bare canvas stayed on screen. No custom chrome
-compositor or full-window drag gesture is required. The optional
+The ctk header draws the window controls and drag region (`ctk::window_chrome`),
+and the shell starts the system window move; on Wayland, `ctk-wayland` calls
+`xdg_toplevel.move`. The toolkit allocates the full-window canvas, transparent
+header, HUD and panels in one surface. The window frame rounds the outer corners;
+no crop or theme-colored strips hide any canvas area. The optional
 [panel transparency](panel-transparency.md) blurs behind panels inside the
 canvas renderer rather than in a compositor.
 
 The title bar's contents are a workspace arrangement; see [title bar](window-bar.md).
 Header controls are [squircle](squircle-corners.md) tiles; only the native close
-control is circular, using libadwaita's 16px icon plus 4px padding within the
-larger native click target. Workspace gaps are 6px at the window sides and
+control is circular, using a 16px icon plus 4px padding within the
+larger click target. Workspace gaps are 6px at the window sides and
 bottom, between panels and between header controls. Panel visibility and reset
 live in the Window menu.
 
@@ -326,21 +315,20 @@ Theme and transparency changes refresh cached tab fills in docks and drawers.
 Primary contact selects the tab immediately, before release or drag pickup.
 Tab labels and unused header space use the regular pointer; grips retain their
 drag cursor. Selecting the current tab leaves its configuration state unchanged.
-Keyboard focus retains its native indication. Panels have soft
+Keyboard focus shows the toolkit's focus ring. Panels have soft
 shadows rather than persistent outlines.
 The header and HUD containers are transparent. Their controls sit on chips
 filled with the canvas surround color, translucent or opaque according to
 [panel transparency](panel-transparency.md), so they disappear over the
-surround but stay readable over artwork. Web hides keyboard focus rings on the
-pen-first workspace chrome, and GTK hides them in Preferences; where they show
-(native GTK controls, the Web workspace manager and title-bar editor, drawing
-tabs) they use the accent.
+surround but stay readable over artwork. Keyboard focus rings are hidden on the
+pen-first workspace chrome; where they show (controls, the workspace manager and
+title-bar editor, drawing tabs) they use the accent.
 
 Appearance defaults to System. `Settings.theme = None` (`null` in JSON) follows
 the host; Light/Dark are explicit overrides. `SystemThemeChanged` updates the
-shared resolved `UiState.theme`, used for widgets, previews and GPU surround.
-GTK observes the default `AdwStyleManager` and applies overrides to the display
-manager; web observes `prefers-color-scheme`. OS changes never overwrite a user
+shared resolved `UiState.theme`, used for controls, previews and GPU surround.
+Each shell reports the operating system's appearance (the desktop portal on
+Linux, `prefers-color-scheme` on the web). OS changes never overwrite a user
 override. Returning to System uses the latest OS value.
 
 `ZenMode` toggles shared `UiState.workspace.zen_mode`. Zen has a single
@@ -376,8 +364,8 @@ and `InputReply`’s `chrome_hidden` and `keep_zen_button` flags). Hosts send
 `UiInput::Chrome`: `Refresh` and `Motion` update native facts; `Contact` carries
 the position for drawer dismissal. `ChromeFacts` reports native grabs, panel drags
 and popups. Rust finalizes both visibility flags
-after handling every input. Hosts apply visibility and input ownership; Android
-publishes flag changes even without a document revision.
+after handling every input. Hosts apply visibility and input ownership; flag
+changes publish even without a document revision.
 
 The standalone Capy button uses the title bar’s current Small, Medium or Large
 size even when Capy was removed from the title bar. Its button dimensions and
@@ -391,10 +379,10 @@ customized placement, document-tab expansion and native-control insets. Absent
 or overflowed Capy uses the leading inset and 6/8/10px padding. Hosts retain the
 measurement owner and one interactive control through normal and Zen mode,
 preserving hover, press, focus and glass identity. `HeaderGeometry::capy_item`
-identifies its normal slot; absent, overflowed or editable slots have none. Windows excludes the Zen rectangle from native
-caption dragging so mouse, touch and pen contacts reach the button.
-Android and Apple keep their measurement owners alive while removing hidden
-controls and their input and glass registrations. Native geometry queries resolve
+identifies its normal slot; absent, overflowed or editable slots have none. The Zen rectangle is excluded from
+window dragging so mouse, touch and pen contacts reach the button.
+Hidden controls keep their measurement owners while their input and glass
+registrations are removed. Native geometry queries resolve
 the model, editing state and document count supplied with their measurements;
 drag pickup rejects a measured model that differs from the current shared model.
 Normal-header holds begin before Contact and retire after native activation;
@@ -595,11 +583,9 @@ Space with arrow keys pans in keyboard-sized steps; Page Up/Down while panning
 moves almost one visible page. Ordinary arrow keys retain their editing behavior.
 A focused button, switch, check box or list row takes Enter, and takes Space only
 when the painter reached it with the keyboard; after a click, Space still pans.
-`control_takes_key` decides this for every host. Hosts report whether the focus
-came from the keyboard: Web from the last input before `focusin`, GTK from the
-last input before the focus widget changed, and Windows from `FocusState`. A
-pointer press makes the focused control count as pointer-focused again. Android
-and Apple controls do not take focus from a tap or click.
+`FocusManager::control_takes_key` in `ctk` decides this for every host from the
+toolkit's focus modality: traversal and key presses set keyboard focus, and a
+pointer press makes the focused control count as pointer-focused again.
 
 Zoom Tool Settings expose Click (In/Out), Drag (Smooth/Area/Click only),
 Direction (Left/right or Up/down), and Center clicked point. Defaults are In,
@@ -635,10 +621,8 @@ width and 4/5/6 for rotate left/reset/right. Ctrl+; zooms in, with Ctrl+=, Ctrl+
 and keypad Ctrl++ as alternatives. Linux window managers can own Alt+Space; Ctrl+Alt+Space and Alt-click
 remain alternatives. OS-owned shortcuts cannot be captured by the app.
 
-GTK forwards native touchpad pinch scale, rotation and translation into the
-shared camera. Web handles Ctrl-wheel pinch and browser gesture events where
-available. Android keeps multi-contact touchpad input as touch so it shares
-finger pan/pinch/rotation; synthesized wheel input retains normal wheel behavior.
+Wayland touchpad pinch scale, rotation and translation, and the web's Ctrl-wheel
+pinch and browser gesture events where available, feed the shared camera.
 Selecting Zoom or Rotate View also allows one-finger navigation; adding a second
 finger rebases to the shared two-finger gesture. Hosts expose navigation cursor
 identities from `InputReply.navigation_cursor`.
@@ -696,21 +680,15 @@ slopes. Pan and pinch retain their midpoint anchor. Gesture starts rebase to the
 current displayed angle, finger changes discard residual movement, and release
 adds no motion. The transient snapping state never enters artwork or recovery.
 
-Hosts read numeric specifications from `UiCatalog` and menu sections and buttons
-from the Web `zoom_menu` export or native `zoom_menu` query. Its `rotation_section`
+The ctk readout reads numeric specifications from `UiCatalog` and menu sections
+and buttons from `UiSession::zoom_menu`. Its `rotation_section`
 marks where the rotation slider belongs, after the zoom items. Opening the menu or
-choosing an item preserves canvas keyboard focus; typing borrows it:
-- GTK's readout button cannot take focus, and closing its popover returns
-  focus to the canvas.
-- Web's `#view-info` button is out of the tab order and its menu cancels the
-  presses that would move focus. Escape closes it and returns focus.
-- Android opens a windowless dropdown that becomes focusable only while the
-  field is being typed in.
+choosing an item preserves canvas keyboard focus; typing borrows it. The readout
+button is out of the tab order, and Escape or closing the menu returns focus to
+the canvas.
 
-The camera works in physical pixels. Web uses the fractional
-`devicePixelRatio` and Android physical pixels, so 100% is 1:1 there. GTK
-renders at the widget's integer `scale_factor()`, so under fractional Wayland
-scaling the compositor rescales the canvas and 100% is not exactly 1:1.
+The camera works in physical pixels. Each shell renders at the display scale its
+platform reports, fractional where the platform provides one, so 100% is 1:1.
 
 ### Layer relationships
 
@@ -845,9 +823,8 @@ documents leave out the modes defined only on [0, 1] (see
 [blend modes](../internals/rendering.md#blend-modes)), except the layer's current
 mode. Only groups offer **Pass Through**, first in the group with Normal, as in
 Photoshop; another layer refuses it with a reason. Choosing the current mode adds
-no undo step. GTK fills a `MenuButton` popover when it opens, Web reads the
-`layer_blend_menu` export, Android, macOS and iPadOS the `layer_blend_menu`
-query and Windows the layer menu query with `blend`.
+no undo step. The ctk layer rows read `UiSession::layer_blend_menu` when the
+menu opens.
 `UiCatalog.layer_blends` stays a flat list in code order, so a host that shows a
 plain list sends its index as the code; Pass Through has the last code, and the
 Properties panel's list leaves it out for layers other than groups.
@@ -869,15 +846,15 @@ Six pages cover Appearance/Zen, Color, Touch, Pen & Mouse, Keyboard
 Shortcuts and About. `Platform` selects native-window commands, predicted-sample
 controls and renderer information. Core validation checks field availability,
 dependencies, value ranges, shortcut collisions and persisted versions.
-GTK uses libadwaita 1.9's `AdwViewSwitcherSidebar`/`AdwNavigationSplitView`, in
-an in-window page for the shared phone layout and `AdwDialog` otherwise.
+Preferences open as an in-window page in the shared phone layout and as a
+floating dialog otherwise.
 Printable keys outside editable controls start preferences search through the
 shared input router; the view's transient `search_focus` revision asks each host
 to reveal and focus its search field. Native text editing and shortcut recording
-keep ownership of their input. GTK's floating dialog targets
-1000 × 744 logical pixels and shrink to fit smaller windows. They have no footer
-or Done button: × or Escape closes them, following libadwaita, without custom
-outside-click dismissal. GTK's phone page fills the safe area with its dialog
+keep ownership of their input. The floating dialog targets
+1000 × 744 logical pixels and shrinks to fit smaller windows. It has no footer
+or Done button: × or Escape closes it, without custom
+outside-click dismissal. The phone page fills the safe area with its dialog
 surface and close in the header. Settings has no primary action. Pane allocation
 uses measured minimum widths to choose sidebar or list/page navigation. Errors
 appear below the header only while present.
@@ -895,45 +872,35 @@ translated label. `action_tooltip_localized` formats the label and shortcut as a
 message, or returns the label
 when unbound. Command and toolbar views carry their complete tooltip; other
 action buttons request it on hover, so remapping does not leave stale hints.
-GTK/Web/Android/Windows display these strings without joining keys themselves.
+The ctk components display these strings without joining keys themselves.
 
 All application context-menu families—workspace, groups/panels, ribbons/tiles,
 Zen and layer/mask menus—pass through the same recursive shortcut annotation.
 Toolbar configuration options use it too. The core owns their labels, selected
 and enabled state, actions, sections and hints. Preference-reset hints retain
 the default value alongside any assigned shortcut. Entries without bindings do
-not invent defaults. GTK retains its native check indicator when a hint is
-present. Web and Android render the same menu models. Native text editing is
+not invent defaults. Every host renders the same menu models. Native text editing is
 separate from canvas commands: Cut/Copy/Paste/Select All copy and conventional
 hints come from `text_edit_menu`, while the host text editor owns execution and
 selection. OS-provided text-selection menus remain platform-owned. There is no translation
 infrastructure yet.
 
-Android tooltips use Material's [TooltipBox](https://developer.android.com/develop/ui/compose/components/tooltip)
-with explicit hover activation. They do not consume touch holds reserved for
-dragging or context menus. Their layout wrapper preserves parent sizing and
-grid weights. The bubble follows Adwaita styling: white editor-sized text on a
-dark background, a subtle border and compact rounded padding. It centers 4dp
-below its tile, flips above when needed and slides horizontally to stay visible.
-No shortcut lookup runs on the stroke-input path.
+The toolkit draws one tooltip for mouse and pen hover, with compact styling,
+editor text size and 4px below-center placement (`TOOLTIP_ANCHOR_GAP`; it flips
+and slides at screen edges). It waits 500ms (`TOOLTIP_DELAY_NS`), dismisses on
+contact/exit/cancellation, and preserves shared shortcut text. Tooltips never
+consume touch holds reserved for dragging or context menus, and never request
+model refreshes. No shortcut lookup runs on the stroke-input path.
 
-GTK keeps native mouse tooltips and picks the pen's hovered widget for its
-Adwaita-styled fallback; GTK 4.22's native timeout queries the seat mouse instead.
-Web uses one inert tooltip for mouse/pen hover, with the same compact styling,
-editor text size and 4px below-center placement (flip/slide at screen edges).
-Both wait 500ms, dismiss on contact/exit/cancellation, and preserve shared shortcut
-text. Tooltip
-controllers never consume touch holds or request model refreshes.
-Web `--tooltips` checks them.
-
-Applied settings emit a durable `HostRequest::SaveSettings`; GTK writes atomically
-on GIO's I/O pool and web uses localStorage. Completion/error returns through
+Applied settings emit a durable `HostRequest::SaveSettings`; the owner loop writes it
+through `layer_host::SettingsStore` on a worker, to a file on native hosts and to
+localStorage on the web. Completion/error returns through
 `CompleteRequest`. `RestoreSettings` validates without emitting another save.
 New Window uses the same request/acknowledgement boundary. Documents carry only
 an opaque host URI and name (`DocumentLocation`); native handles, browser Files
 and permissions stay in the host. The host relays applied settings to other open
-windows using the same validated restore action; GTK serializes file writes so
-an older pending snapshot cannot overwrite a newer one.
+windows using the same validated restore action; the owner loop serializes
+writes so an older pending snapshot cannot overwrite a newer one.
 
 `cursor_input` accepts the latest optional pen/hover
 record independently of the paint queue; `canvas_cursor` returns vector paths
@@ -967,16 +934,11 @@ points. Tool/document/manual-color changes invalidate late replies. The renderer
 copies one existing texture pixel to a reusable four-byte staging buffer, with
 no shader, composition rebuild, GPU wait or full-image readback. The UI converts
 straight linear RGB to the active paint-color slot; transparent samples leave it
-unchanged. Ordinary drawing does not request samples. GTK forwards the query to
-its GPU worker; web and Android use the same renderer interface.
+unchanged. Ordinary drawing does not request samples. The owner loop forwards the
+query to the canvas renderer.
 
 ## Primary references
 
-- [Android UI-layer guidance](https://developer.android.com/topic/architecture/ui-layer)
-  and [UI events](https://developer.android.com/topic/architecture/views/ui-layer/events-views)
-  describe shared state holders and durable presentation state.
-- [GTK actions](https://developer.gnome.org/documentation/tutorials/actions.html)
-  provide the native command mapping.
 - [Pointer Events](https://www.w3.org/TR/pointerevents3/) specifies browser
   pointer identity, pressure, history, capture, and cancellation.
 - [wasm-bindgen](https://wasm-bindgen.github.io/wasm-bindgen/) provides the web
