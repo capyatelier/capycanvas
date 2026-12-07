@@ -332,6 +332,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.resolve_settle(hash_key(("settle", key)), target, held, spring, self.now_ns)
     }
 
+    pub fn shift_settle(&mut self, key: impl Hash, by: f32, spring: crate::SpringParams) -> f32 {
+        let Some(transitions) = self.transitions else { return 0.0 };
+        self.out.mark_used_interaction();
+        transitions.resolve_shift(hash_key(("settle", key)), by, spring, self.now_ns)
+    }
+
     pub fn restart_value(&mut self, key: impl Hash, from: f32, target: f32, transition: Option<Transition>) -> f32 {
         self.resolve_value(key, Some(from), target, transition)
     }

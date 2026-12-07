@@ -5,7 +5,7 @@ use std::ops::Range;
 use ctk_scene::{ClipId, Radii, Rect, TransformId};
 
 use super::Size;
-use crate::anim::Transition;
+use crate::anim::{AnimProp, Transition};
 use crate::paint::PaintCtx;
 use crate::style::ListMotion;
 use crate::tree::{StableTransformPool, hash_key};
@@ -105,13 +105,9 @@ impl ListRows {
                 restart.map_or(current, |(from, transition)| ctx.restart_value((key, part), from, rest, transition))
             };
             let entering = matches!(moved, Some(None));
-            let reveal = settle("reveal", 1.0, entering.then_some((0.0, Some(motion.shift))));
+            let reveal = settle("reveal", 1.0, entering.then_some((0.0, Some(Transition::spring(AnimProp::Scale, motion.shift.curve())))));
             let opacity = settle("opacity", 1.0, entering.then_some((0.0, Some(motion.fade))));
-            let current = ctx.transition_value((key, "offset"), 0.0, None);
-            let offset = match moved {
-                Some(Some(delta)) if delta != 0.0 => ctx.restart_value((key, "offset"), current + delta, 0.0, Some(motion.shift)),
-                _ => current,
-            };
+            let offset = ctx.shift_settle((key, "offset"), moved.flatten().unwrap_or(0.0), motion.shift);
             RowMotion { row, offset, reveal, opacity }
         }).collect();
         ListRows { list, start: visible.start, rows }

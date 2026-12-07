@@ -183,6 +183,17 @@ impl DragSettle {
         };
     }
 
+    pub fn retarget(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
+        if self.target() == target && !self.is_held() { return; }
+        let (from, velocity) = (self.sample(now_ns), if self.is_held() { self.velocity(now_ns) } else { self.motion_velocity(now_ns) });
+        self.spring_to(spec, from, target, if (target - from) * velocity > 0.0 { velocity } else { 0.0 }, now_ns, reduced);
+    }
+
+    pub fn shift(&mut self, spec: &SettleSpec, by: f32, now_ns: u64, reduced: bool) {
+        let (from, target, velocity) = (self.sample(now_ns) + by, self.target(), self.motion_velocity(now_ns));
+        self.spring_to(spec, from, target, velocity, now_ns, reduced);
+    }
+
     pub fn snap(&mut self, offset: f32) { self.phase = Phase::Rest(offset); }
 
     pub fn reduced(mut self) -> Self {

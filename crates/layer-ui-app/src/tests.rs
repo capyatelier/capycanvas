@@ -11000,9 +11000,9 @@ impl LayerListChange {
         host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 2), Self::START);
         let start = host.build_scene(viewport, 1., Some(true), Self::START);
         let start_hits = labels.keys().map(|&id| (id, host.target_rect(TargetQuery::LayerRow(id)))).collect();
-        let standard = layer_ui_kit::CAPY_METRICS.motion.standard.as_nanos() as u64;
-        let mid = host.build_scene(viewport, 1., Some(true), Self::START + standard / 2);
-        let end = host.build_scene(viewport, 1., Some(true), Self::START + standard);
+        let settle = (layer_ui_kit::CAPY_METRICS.motion.navigation.curve().spring_settle_seconds().unwrap() * 1e9) as u64;
+        let mid = host.build_scene(viewport, 1., Some(true), Self::START + settle / 6);
+        let end = host.build_scene(viewport, 1., Some(true), Self::START + settle * 2);
         Self { host, list, labels, scenes: [before, start, mid, end], start_hits }
     }
 
@@ -11019,7 +11019,7 @@ impl LayerListChange {
 
     fn hits_are_final_from_the_first_frame(&self) {
         for (id, hit) in &self.start_hits { assert_eq!(self.host.target_rect(TargetQuery::LayerRow(*id)), *hit, "layer {id} hit region"); }
-        assert!(!self.scenes[3].animating, "the list settles within the standard token");
+        assert!(!self.scenes[3].animating, "the list settles within the reorder spring");
     }
 }
 
@@ -14344,6 +14344,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("INP-R4 a panel tab drag past slop moves the tab and selects nothing", "workspace_tab_drag.rs:186", Workspace,
             Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([90.0, 160.0]),
             Box::new(|s| !s.acted("SelectPanelTab"))),
+        ("SPR-4 a panel tab dragged along its strip slides its neighbours on the reorder spring and settles", "workspace_tab_drag.rs:72", Workspace,
+            Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| !s.acted("SelectPanelTab") && s.settled)),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
             vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request())),
         ("6.1 list row mouse drag never scrolls the list", "input.rs:269", Workspace, Box::new(query(TargetQuery::BrushesList)),
@@ -14379,6 +14381,8 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse, Pen, Finger], Drag([60.0, 0.0]), Box::new(|s| s.acted("Slider") && !s.scrolled && !s.moved_panel())),
         ("6.1 layer row mouse vertical drag reorders, never scrolls", "session.rs:7138", Workspace, Box::new(layer_row),
             vec![Mouse], Drag([0.0, 120.0]), Box::new(|s| !s.scrolled && s.reordered())),
+        ("SPR-5 layer row mouse drag reorders and the list settles on the reorder spring", "palette_grid.rs:236", Workspace, Box::new(layer_row),
+            vec![Mouse], Drag([0.0, 120.0]), Box::new(|s| s.reordered() && s.settled)),
         ("6.1 layer row finger and pen vertical drag scrolls, never reorders", "layers.rs:660", Workspace, Box::new(layer_row),
             vec![Finger, Pen], Drag([0.0, -120.0]), Box::new(|s| s.scrolled && !s.reordered())),
         ("6.1 layer row mouse horizontal drag reveals no swipe actions", "swipe_row.rs:100", Workspace, Box::new(layer_row),

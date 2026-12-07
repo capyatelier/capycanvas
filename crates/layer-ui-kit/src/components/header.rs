@@ -110,14 +110,8 @@ impl HeaderModel<'_> {
 }
 
 pub const HEADER_MULTI_TAB_BASE_WIDTH: f32 = 180.0;
-pub const TAB_SLIDE_DURATION_NS: u64 = 120_000_000;
 pub const HEADER_OVERFLOW_ICON: &str = "view-more-symbolic";
 const HEADER_WORKSPACE_OPTIONS_WIDTH: f32 = 20.0;
-
-pub fn ease_out_cubic(t: f32) -> f32 {
-    let clamped = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - clamped).powi(3)
-}
 
 pub fn header_menu_item_width(label: &str, m: &CapyMetrics) -> f32 {
     let w = measure_text_style(label, m.typography.label, None, Some(1))[0];
@@ -426,9 +420,8 @@ pub struct DocumentTabDragState {
     order: Vec<String>,
     drag: Option<DocumentTabDrag>,
     dragged_x: f32,
-    anim_from: Vec<f32>,
     target_offsets: Vec<f32>,
-    anim_start_ns: u64,
+    slides: ctk::widget::tab_bar::TabSlideTracker<usize>,
     before_id: Option<String>,
     attached: bool,
     in_place: bool,
@@ -436,7 +429,7 @@ pub struct DocumentTabDragState {
 }
 
 impl DocumentTabDragState {
-    pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect, now_ns: u64) -> Option<Self> {
+    pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect) -> Option<Self> {
         let source_index = order.iter().position(|t| t == &id)?;
         let len = order.len();
         let slot_w = if len == 0 { 0.0 } else { strip_rect.width / len as f32 };
@@ -449,9 +442,8 @@ impl DocumentTabDragState {
             order,
             drag: None,
             dragged_x: strip_rect.x + source_index as f32 * slot_w,
-            anim_from: vec![0.0; len],
             target_offsets: vec![0.0; len],
-            anim_start_ns: now_ns,
+            slides: Default::default(),
             before_id: initial_before,
             attached: true,
             in_place: true,
@@ -459,8 +451,8 @@ impl DocumentTabDragState {
         })
     }
 
-    pub fn begin_for_tabs(id: &str, tabs: &[layer_ui::DocumentTab], origin: [f32; 2], strip_rect: Rect, now_ns: u64) -> Option<Self> {
-        Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect, now_ns)
+    pub fn begin_for_tabs(id: &str, tabs: &[layer_ui::DocumentTab], origin: [f32; 2], strip_rect: Rect) -> Option<Self> {
+        Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect)
     }
 
     fn same_order(&self, current_tabs: &[layer_ui::DocumentTab]) -> bool {
@@ -472,14 +464,7 @@ impl DocumentTabDragState {
     }
 
     pub fn interpolated_offsets(&self, now_ns: u64) -> Vec<f32> {
-        let elapsed = now_ns.saturating_sub(self.anim_start_ns);
-        let t = (elapsed as f32 / TAB_SLIDE_DURATION_NS as f32).clamp(0.0, 1.0);
-        let e = ease_out_cubic(t);
-        self.anim_from
-            .iter()
-            .zip(&self.target_offsets)
-            .map(|(&from, &to)| from + (to - from) * e)
-            .collect()
+        (0..self.target_offsets.len()).map(|index| self.slides.sample(&index, 0.0, now_ns)).collect()
     }
 
     pub fn visual_snapshot_at(&self, now_ns: u64) -> (usize, f32, Vec<f32>) {
@@ -487,8 +472,7 @@ impl DocumentTabDragState {
     }
 
     pub fn slide_active_at(&self, now_ns: u64) -> bool {
-        self.dragging && self.anim_from != self.target_offsets
-            && now_ns.saturating_sub(self.anim_start_ns) < TAB_SLIDE_DURATION_NS
+        self.dragging && self.slides.is_active(now_ns)
     }
 
     pub fn pointer_move(&mut self, event: &ctk::PointerEvent) -> DocumentTabDragStep {
@@ -537,9 +521,8 @@ impl DocumentTabDragState {
                 .before
                 .and_then(|uid| self.order.get(uid.saturating_sub(1) as usize).cloned());
             if self.target_offsets != slide.offsets {
-                self.anim_from = self.interpolated_offsets(now_ns);
+                for (index, offset) in slide.offsets.iter().enumerate() { self.slides.set_target(index, *offset, now_ns, false); }
                 self.target_offsets = slide.offsets;
-                self.anim_start_ns = now_ns;
             }
         }
         DocumentTabDragStep::Updated

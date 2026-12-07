@@ -1243,14 +1243,14 @@ mod tests {
         let x0 = label_x(&b0);
         let bm = host.build_scene(vp, 1.0, Some(true), 71_000_000);
         let xmid = label_x(&bm);
-        let be = host.build_scene(vp, 1.0, Some(true), 150_000_000);
+        let be = host.build_scene(vp, 1.0, Some(true), 400_000_000);
         let xend = label_x(&be);
         assert!(xend < xmid && xmid < x0, "neighbor must slide over elapsed time: {x0}, {xmid}, {xend}");
-        let settled = host.build_scene(vp, 1.0, Some(true), 300_000_000);
+        let settled = host.build_scene(vp, 1.0, Some(true), 600_000_000);
         assert_eq!(label_x(&settled), xend);
         assert!(!host.has_active_transitions() && !settled.animating);
         assert_eq!(host.target_rect(TargetQuery::Tab(p1)), Some(r1), "reorder decisions keep frozen native slots");
-        let cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, end, vp, 310_000_000);
+        let cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, end, vp, 610_000_000);
         for a in cancel.into_ui_actions() { session.dispatch(a).unwrap(); }
     }
 

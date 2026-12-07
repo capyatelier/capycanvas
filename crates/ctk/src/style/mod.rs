@@ -163,7 +163,7 @@ impl IconNames {
 pub struct MotionTokens {
     pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve,
-    pub floating_sheet_open: SpringParams, pub floating_sheet_close: SpringParams, pub menu_switch: SpringParams,
+    pub floating_sheet_open: SpringParams, pub floating_sheet_close: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
 }
 
@@ -172,7 +172,7 @@ impl MotionTokens {
         fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
         floating_sheet_open: SpringParams::new(1.0, 1.0, 500.0), floating_sheet_close: SpringParams::new(1.0, 1.0, 800.0),
-        menu_switch: SpringParams::new(1.0, 1.0, 2000.0),
+        menu_switch: SpringParams::new(1.0, 1.0, 2000.0), navigation: SpringParams::new(1.0, 1.0, 1000.0),
         enter_scale: 0.96, enter_offset: 4.0,
     };
 
@@ -189,7 +189,7 @@ impl MotionTokens {
 
     pub const fn list(self) -> ListMotion {
         ListMotion {
-            shift: Transition::new(AnimProp::Translation, self.fast_out_slow_in, self.standard),
+            shift: self.navigation,
             fade: Transition::new(AnimProp::Opacity, self.ease_out, self.fast),
         }
     }
@@ -219,7 +219,7 @@ impl MotionTokens {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ListMotion { pub shift: Transition, pub fade: Transition }
+pub struct ListMotion { pub shift: SpringParams, pub fade: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition, pub to: SurfaceFrame, pub exit: Transition }

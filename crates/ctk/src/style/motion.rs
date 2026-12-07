@@ -181,6 +181,7 @@ pub(crate) trait TransitionResolver {
     ) -> Color;
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
     fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32;
+    fn resolve_shift(&self, key: u64, by: f32, spring: crate::SpringParams, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
@@ -374,10 +375,18 @@ impl<O: Clone> ControlTransitions<O> {
         if held {
             if !settle.is_held() { settle.press(now_ns); }
             settle.drag(&spec, target, now_ns, reduced);
-        } else if settle.target() != target || settle.is_held() {
-            let (from, velocity) = (settle.sample(now_ns), if settle.is_held() { settle.velocity(now_ns) } else { settle.motion_velocity(now_ns) });
-            settle.spring_to(&spec, from, target, if (target - from) * velocity > 0.0 { velocity } else { 0.0 }, now_ns, reduced);
+        } else {
+            settle.retarget(&spec, target, now_ns, reduced);
         }
+        if settle.settling(now_ns) { self.active_owners.insert(key, owner.clone()); }
+        settle.sample(now_ns)
+    }
+
+    pub fn resolve_shift_for(&mut self, owner: &O, key: u64, by: f32, spring: crate::SpringParams, now_ns: u64) -> f32 {
+        self.key_owners.insert(key, owner.clone());
+        let reduced = self.reduced_motion;
+        let settle = self.settles.entry(key).or_default();
+        if by != 0.0 { settle.shift(&crate::settle::free_spec(spring), by, now_ns, reduced); }
         if settle.settling(now_ns) { self.active_owners.insert(key, owner.clone()); }
         settle.sample(now_ns)
     }
@@ -476,6 +485,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
         this.resolve_settle_for(&owner, crate::tree::hash_key((&owner, key)), target, held, spring, now_ns)
+    }
+
+    fn resolve_shift(&self, key: u64, by: f32, spring: crate::SpringParams, now_ns: u64) -> f32 {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return 0.0 };
+        this.resolve_shift_for(&owner, crate::tree::hash_key((&owner, key)), by, spring, now_ns)
     }
 
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {

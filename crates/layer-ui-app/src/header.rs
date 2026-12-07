@@ -292,7 +292,7 @@ impl HeaderComponent {
                         HeaderPress::MiddleClose(id.clone()),
                     HeaderPart::DrawingTab { id } => {
                         let tabs = &state.snapshot.as_deref()?.document.tabs;
-                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip, event.now_ns)?;
+                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip)?;
                         HeaderPress::Tab(Box::new(drag), event.take_press_grant())
                     }
                     HeaderPart::ZenButton => HeaderPress::Zen(event.pos, event.take_press_grant()),
@@ -388,7 +388,6 @@ mod tests {
     use layer_ui::{
         DocumentTab, HeaderZone, Platform, UiSession, ZenIcon,
     };
-    use layer_ui_kit::components::header::TAB_SLIDE_DURATION_NS;
 
     use crate::tests::{DummyRenderer, snapshot_of, test_session_for_viewport};
 
@@ -817,7 +816,7 @@ mod tests {
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, drag_to, [1400.0, 800.0], 6_000));
         let moving = host.build_scene([1400.0, 800.0], 1.0, Some(true), 6_000);
         assert!(moving.animating);
-        let mid_ns = 6_000 + TAB_SLIDE_DURATION_NS / 2;
+        let mid_ns = 6_000 + 60_000_000;
         let _ = host.build_scene([1400.0, 800.0], 1.0, Some(true), mid_ns);
         let mid = host.build_accessibility_tree();
         let tab2_now = mid.nodes.iter().find(|(_, n)| n.author_id() == Some("drawing-tab-tab-2")).unwrap().1.bounds().unwrap();
@@ -1291,13 +1290,13 @@ mod tests {
         assert!(!header_tool_state(&snap, undo_id, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, WindowChromeState::default(), None).1);
 
         let mut drag = DocumentTabDragState::begin(
-            "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0), 1_000,
+            "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0),
         ).unwrap();
         let _ = drag.pointer_move(&ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [230.0, 18.0], [300.0, 36.0], 2_000));
-        let mid = drag.interpolated_offsets(2_000 + TAB_SLIDE_DURATION_NS / 2);
-        let end = drag.interpolated_offsets(2_000 + TAB_SLIDE_DURATION_NS);
-        assert!(mid[1] < -100.0 && mid[1] > -150.0);
-        assert!((end[1] + 150.0).abs() < 0.01);
+        let mid = drag.interpolated_offsets(2_000 + 40_000_000);
+        assert!(mid[1] < -10.0 && mid[1] > -150.0, "the neighbour springs toward its new slot: {mid:?}");
+        let end = (0..).map(|frame| 2_000 + frame * 8_333_333).find(|now| !drag.slide_active_at(*now)).unwrap();
+        assert!(end < 2_000 + 400_000_000 && (drag.interpolated_offsets(end)[1] + 150.0).abs() < 0.01, "and settles there");
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
