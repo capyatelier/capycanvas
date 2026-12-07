@@ -74,3 +74,25 @@ function Write-PackagedPayload([string]$Source,[string]$Payload,$Manifest,$Packa
     [IO.File]::WriteAllText((Join-Path $Payload 'package-manifest.json'),($Manifest|ConvertTo-Json -Depth 10)+[char]10,$utf8)
     foreach($file in Get-ChildItem -LiteralPath $Payload -File -Recurse){$file.LastWriteTimeUtc=[DateTime]::new(2000,1,1,0,0,0,[DateTimeKind]::Utc)}
 }
+
+function Wait-Until([scriptblock]$Condition,[string]$Message,[int]$Seconds=30) {
+    $deadline=[DateTime]::UtcNow.AddSeconds($Seconds)
+    while(!(& $Condition)){
+        if([DateTime]::UtcNow -ge $deadline){throw $Message}
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+. (Join-Path $PSScriptRoot '../../../tools/windows-vm/CapyEnvironment.ps1')
+function Enter-CapyEnvironment {
+    $script:CapyEnvironment=@{}
+    foreach($name in @('CAPY_STORAGE_DIR','CAPY_TRACE_UI','CAPY_SMOKE_TEST','CAPY_TEST_DISPLAY','CAPY_TEST_PRIMARY')){
+        $script:CapyEnvironment[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
+        Remove-Item -LiteralPath ('Env:'+$name) -ErrorAction SilentlyContinue
+    }
+}
+
+function Exit-CapyEnvironment {
+    if(!$script:CapyEnvironment){return}
+    foreach($entry in $script:CapyEnvironment.GetEnumerator()){Restore-CapyEnvironmentValue $entry.Key $entry.Value}
+}

@@ -1,7 +1,6 @@
 param([Parameter(Mandatory)][string]$ResultFile)
 $ErrorActionPreference='Stop'
-. (Join-Path $PSScriptRoot 'CapyUia.ps1')
-$CapyWaitSeconds=45
+. (Join-Path $PSScriptRoot 'PortablePackage.ps1')
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 $result=Get-Content -LiteralPath (Resolve-Path -LiteralPath $ResultFile).Path -Raw|ConvertFrom-Json
 if(!$result.test_identity){throw 'Install only an installer built with -TestIdentity.'}
@@ -39,7 +38,7 @@ try {
     $review=Start-Process -FilePath (Join-Path $target 'CapyCanvas.exe') -ArgumentList ('"'+$drawing+'"') -WorkingDirectory $run -WindowStyle Hidden -PassThru
     $null=$review.Handle
     Write-Output "Owned installer review $($review.Id): $run"
-    Wait-Until {(Get-CimInstance Win32_Process -Filter "ProcessId=$($review.Id)").CommandLine} 'The drawing did not start the installed app'
+    Wait-Until {(Get-CimInstance Win32_Process -Filter "ProcessId=$($review.Id)").CommandLine} 'The drawing did not start the installed app' 45
     if((Get-CimInstance Win32_Process -Filter "ProcessId=$($review.Id)").CommandLine -ne ('"'+$target+'\CapyCanvas.exe" "'+$drawing+'"')){throw 'The drawing did not open with the installed app.'}
     if((Install) -eq 0){throw 'Setup replaced the app while it was running.'}
     Assert-Installed

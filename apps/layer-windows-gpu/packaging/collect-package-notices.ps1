@@ -26,7 +26,7 @@ Push-Location $repo
 try {
     # metadata on the whole workspace also fetches unrelated GTK dependencies.
     # tree selects exactly this target, including build/proc-macro dependencies.
-    $tree=& cargo tree --locked --offline -p layer-windows-link --target $buildArchitecture.target -e normal,build --prefix none --format '{p}|{l}'
+    $tree=& cargo tree --locked --offline -p layer-windows-gpu --target $buildArchitecture.target -e normal,build --prefix none --format '{p}|{l}'
     if($LASTEXITCODE -ne 0){throw 'Resolve/build the locked Windows dependencies before collecting notices.'}
     $local=& cargo metadata --locked --offline --no-deps --format-version 1|ConvertFrom-Json
     if($LASTEXITCODE -ne 0){throw 'Cannot read workspace package identities.'}
@@ -73,9 +73,13 @@ foreach($line in $tree){
                 Copy-Notice $notice "Cargo/$key/LICENSE-MIT"
             }
             {$_ -in @('atomig-macro-0.4.0','simd_helpers-0.1.0')} {
-                Copy-Notice (Join-Path $repo "apps/layer-windows/packaging/notices/$key-MIT.txt") "Cargo/$key/LICENSE-MIT"
+                Copy-Notice (Join-Path $repo "apps/layer-windows-gpu/packaging/notices/$key-MIT.txt") "Cargo/$key/LICENSE-MIT"
             }
-            {$_ -in @('profiling-1.0.18','profiling-procmacros-1.0.18')} {Copy-Notice (Join-Path $repo 'apps/layer-windows/packaging/notices/profiling-1.0.18-MIT.txt') "Cargo/$key/LICENSE-MIT"}
+            {$_ -match '^accesskit(_\w+)?-'} {
+                Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/accesskit-MIT.txt') "Cargo/$key/LICENSE-MIT"
+                Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/accesskit-LICENSE.chromium') "Cargo/$key/LICENSE.chromium"
+            }
+            {$_ -in @('profiling-1.0.18','profiling-procmacros-1.0.18')} {Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/profiling-1.0.18-MIT.txt') "Cargo/$key/LICENSE-MIT"}
             'spirv-0.4.0+sdk-1.4.341.0' {
                 Copy-Notice (Join-Path $repo 'LICENSE-APACHE') "Cargo/$key/LICENSE-APACHE"
             }
@@ -94,17 +98,10 @@ foreach($line in $tree){
     }
     $dependencies[$key]=[ordered]@{name=$name;version=$version;license=$license;source=$(if($localSource){"vendor/"+$source.Substring($vendorRoot.Length).Replace([IO.Path]::DirectorySeparatorChar,'/')}else{"https://crates.io/crates/$name/$version"})}
 }
-[xml]$config=Get-Content (Join-Path $repo 'apps/layer-windows/packages.config') -Raw
+[xml]$config=Get-Content (Join-Path $PSScriptRoot 'packages.config') -Raw
 foreach($package in $config.packages.package){
     $key="$($package.id).$($package.version)";$source=Join-Path $PackagesDirectory $key
     $notices=@(Get-ChildItem -LiteralPath $source -File|Where-Object Name -Match '(license|notice)')
-    if(!$notices.Count -and $package.id -eq 'Microsoft.Windows.SDK.BuildTools'){
-        [xml]$project=Get-Content (Join-Path $repo 'apps/layer-windows/CapyCanvas.vcxproj') -Raw
-        $sdkVersion=@($project.Project.PropertyGroup.WindowsTargetPlatformVersion|Where-Object {$_})[0]
-        $sdkRoot=if($env:WindowsSdkDir){$env:WindowsSdkDir}else{Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10'}
-        Copy-Notice (Join-Path $sdkRoot "Licenses/$sdkVersion/sdk_license.rtf") "NuGet/$key/sdk_license.rtf"
-        continue
-    }
     if(!$notices.Count){throw "No NuGet notices for $key"}
     foreach($notice in $notices){Copy-Notice $notice.FullName "NuGet/$key/$($notice.Name)"}
 }
@@ -113,7 +110,7 @@ if($LASTEXITCODE -ne 0){throw 'Cannot locate the Rust toolchain notices'}
 Copy-Notice (Join-Path $rustRoot 'share/doc/rust/COPYRIGHT-library.html') 'Rust/COPYRIGHT-library.html'
 Copy-Notice (Join-Path $VisualStudio 'Licenses/1033/Redist.txt') 'VisualCpp/Redist.txt'
 Copy-Notice (Join-Path $VisualStudio 'Licenses/1033/ThirdPartyNotices.txt') 'VisualCpp/ThirdPartyNotices.txt'
-Copy-Notice (Join-Path $repo 'apps/layer-windows/packaging/notices/README.md') 'SUPPLEMENTAL-NOTICES.md'
+Copy-Notice (Join-Path $repo 'apps/layer-windows-gpu/packaging/notices/README.md') 'SUPPLEMENTAL-NOTICES.md'
 $ordered=@($dependencies.Keys|Sort-Object|ForEach-Object {$dependencies[$_]})
 [IO.File]::WriteAllText((Join-Path $Destination 'Cargo-dependencies.json'),($ordered|ConvertTo-Json -Depth 5),$utf8)
 Write-Output "Collected notices for $($dependencies.Count) Cargo packages, the pinned NuGet packages and native runtimes."

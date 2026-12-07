@@ -29,7 +29,7 @@ if((Failed-Source) -ceq $before){throw 'Recovery signature missed changed head s
 if((Failed-Source) -cne $before){throw 'Restored head slot changed the source signature'}
 [IO.File]::WriteAllBytes($resource,[byte[]]@(1,2,4))
 if((Failed-Source) -ceq $before){throw 'Recovery signature missed changed artwork bytes'}
-$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $scripts 'collect-package-notices.ps1'),[ref]$tokens,[ref]$errors)
+$ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../../layer-windows-gpu/packaging/collect-package-notices.ps1'),[ref]$tokens,[ref]$errors)
 if($errors.Count){throw 'Notice collector parse failed'}
 $assignment=$ast.Find({param($node)$node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -eq '$dependencies[$key]'},$true)
 $vendorRoot=[IO.Directory]::CreateDirectory((Join-Path $Output 'vendor')).FullName+[IO.Path]::DirectorySeparatorChar

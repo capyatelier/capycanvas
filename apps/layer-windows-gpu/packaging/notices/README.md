@@ -9,6 +9,11 @@ entries supplement the exact locally resolved Windows dependency tree.
 - profiling and profiling-procmacros 1.0.18: the included MIT option is copied verbatim from
   [its crate source commit](https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT).
   SHA-256: c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333.
+- accesskit 0.25.2, accesskit_consumer 0.39.2 and accesskit_windows 0.35.2: the MIT option and
+  the BSD notice of their Chromium-derived files, copied verbatim from
+  [the crates' source commit](https://github.com/AccessKit/accesskit/tree/f3026222559c7f5f46d8f25cb7404de68eb149f0).
+  SHA-256: 23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3 (LICENSE-MIT),
+  845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308 (LICENSE.chromium).
 
 The Apache entry uses the repository's unmodified Apache-2.0 license text.
 The collector also includes Rust's installed standard-library copyright report,

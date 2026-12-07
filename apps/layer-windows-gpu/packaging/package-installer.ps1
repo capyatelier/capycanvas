@@ -8,7 +8,7 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 . (Join-Path $PSScriptRoot 'PortablePackage.ps1')
-$packager=Get-PackagingSource $repo @('apps/layer-windows/scripts/package-installer.ps1','apps/layer-windows/scripts/installer.nsi','apps/layer-windows/scripts/PortablePackage.ps1','apps/layer-windows/scripts/package-logos.ps1','assets/icons/layer-zen-looking-up-symbolic.svg') -AllowDirty:$AllowDirty
+$packager=Get-PackagingSource $repo @('apps/layer-windows-gpu/packaging/package-installer.ps1','apps/layer-windows-gpu/packaging/installer.nsi','apps/layer-windows-gpu/packaging/PortablePackage.ps1','apps/layer-windows-gpu/packaging/package-logos.ps1','assets/icons/layer-zen-looking-up-symbolic.svg') -AllowDirty:$AllowDirty
 $identity=if($TestIdentity){@{name='Capy Canvas Installer Test';key='CapyCanvasInstallerTest';progid='CapyAtelier.CapyCanvas.InstallerTest.capy'}}else{@{name='Capy Canvas';key='CapyCanvas';progid='CapyAtelier.CapyCanvas.capy'}}
 $portable=Read-PortablePackage $PortableResultFile
 $manifest=$portable.manifest

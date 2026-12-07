@@ -27,15 +27,26 @@ try {
     $dirty=Source-IsDirty
     if($dirty -and !$AllowDirty){throw 'Commit or preserve source changes first. -AllowDirty creates an explicitly marked development package.'}
     $run=Join-Path $OutputRoot ([Guid]::NewGuid().ToString('N'))
-    $build=Join-Path $run 'build'
     $payload=Join-Path $run 'CapyCanvas'
-    [IO.Directory]::CreateDirectory($build)|Out-Null
     [IO.Directory]::CreateDirectory($payload)|Out-Null
-    # Fresh directories cannot contain old diagnostics, profiles or staged assets.
-    & (Join-Path $PSScriptRoot 'build.ps1') -Architecture $Architecture -Configuration Release -ReleaseIdentity -OutputDirectory $build -SkipRestore:$SkipRestore *> (Join-Path $run 'build.log')
+    $installation=Enter-WindowsDeveloperShell $buildArchitecture
+    $packages=Join-Path $repo 'artifacts/windows/packages'
+    if(!$SkipRestore){
+        $nuget=Get-Command nuget -ErrorAction SilentlyContinue
+        $nugetPath=if($nuget){$nuget.Source}else{Join-Path $env:USERPROFILE '.local/tools/nuget/nuget.exe'}
+        if(!(Test-Path -LiteralPath $nugetPath)){throw 'nuget.exe is required; install the official CLI under ~/.local/tools/nuget or on PATH.'}
+        & $nugetPath restore (Join-Path $PSScriptRoot 'packages.config') -PackagesDirectory $packages -NonInteractive *> (Join-Path $run 'restore.log')
+        if($LASTEXITCODE -ne 0){throw "NuGet restore failed; inspect $run/restore.log"}
+    }
+    & cargo build --locked --release --target $buildArchitecture.target -p layer-windows-gpu -p layer-windows-common --bins --features layer-windows-gpu/release-identity *> (Join-Path $run 'build.log')
     if($LASTEXITCODE -ne 0){throw "Package build failed; inspect $run/build.log"}
-    $vswhere=Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
-    $installation=(& $vswhere -latest -products '*' -requires $buildArchitecture.component -property installationPath).Trim()
+    $metadata=& cargo metadata --locked --no-deps --format-version 1|ConvertFrom-Json
+    $rust=Join-Path $metadata.target_directory "$($buildArchitecture.target)/release"
+    Copy-Item -LiteralPath (Join-Path $rust 'layer-windows-gpu.exe') -Destination (Join-Path $payload 'CapyCanvas.exe')
+    Copy-Item -LiteralPath (Join-Path $rust 'capy-photo-reader.exe') -Destination $payload
+    [xml]$config=Get-Content (Join-Path $PSScriptRoot 'packages.config') -Raw
+    $dxc=@($config.packages.package|Where-Object id -eq 'Microsoft.Direct3D.DXC')[0]
+    Copy-Item -LiteralPath (Join-Path $packages "$($dxc.id).$($dxc.version)/build/native/bin/$Architecture/dxcompiler.dll") -Destination $payload
     $redistRoot=$env:VCToolsRedistDir
     if(!$redistRoot){throw 'The selected build toolchain did not identify its redistributable runtime.'}
     $crt=@(Get-ChildItem -LiteralPath (Join-Path $redistRoot $Architecture) -Directory|Where-Object Name -Match '^Microsoft\.VC\d+\.CRT$')
@@ -46,32 +57,20 @@ try {
         if($file.Length -lt 1024){throw "Invalid redistributable binary: $($file.Name)"}
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $payload $file.Name)
     }
-    # Include localized resources and workload manifests, excluding compiler products.
-    foreach($file in Get-ChildItem -LiteralPath $build -File -Recurse){
-        if($file.Extension -in @('.pdb','.ilk','.lib','.exp','.obj','.pch')){continue}
-        $relative=$file.FullName.Substring($build.Length+1)
-        if($relative -match '(^|[\\/])(ui-state|camera-state|windows-)|\.(log|sqlite3|dmp)$'){throw "Private diagnostic in clean build output: $relative"}
-        $target=Join-Path $payload $relative
-        [IO.Directory]::CreateDirectory((Split-Path -Parent $target))|Out-Null
-        Copy-Item -LiteralPath $file.FullName -Destination $target
-    }
-    foreach($name in @('CapyCanvas.exe','layer_windows.dll','capy-photo-reader.exe','dxcompiler.dll','CapyCanvas.pri','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll')){
-        if(!(Test-Path -LiteralPath (Join-Path $payload $name) -PathType Leaf)){throw "Incomplete runtime payload: $name"}
-    }
     $signed=[bool]$SignArguments
     Assert-WindowsDistributionRuntime $payload $Architecture
     if($signed){
-        & signtool sign @SignArguments (Join-Path $payload 'CapyCanvas.exe') (Join-Path $payload 'layer_windows.dll') (Join-Path $payload 'capy-photo-reader.exe')
+        & signtool sign @SignArguments (Join-Path $payload 'CapyCanvas.exe') (Join-Path $payload 'capy-photo-reader.exe')
         if($LASTEXITCODE -ne 0){throw 'Signing the application executables failed.'}
     }
-    & (Join-Path $PSScriptRoot 'collect-package-notices.ps1') -Architecture $Architecture -Destination (Join-Path $payload 'Notices') -PackagesDirectory (Join-Path $repo 'artifacts/windows/packages') -VisualStudio $installation
+    & (Join-Path $PSScriptRoot 'collect-package-notices.ps1') -Architecture $Architecture -Destination (Join-Path $payload 'Notices') -PackagesDirectory $packages -VisualStudio $installation.installationPath
     $utf8=[Text.UTF8Encoding]::new($false);$lf=[string][char]10
     $readme=@'
 Capy Canvas for Windows
 
 Extract the entire ZIP to a folder, then run CapyCanvas.exe.
 Keep the files and subfolders together. Windows 11 ARCHITECTURE is required.
-The Windows App SDK and Visual C++ runtimes are included beside the app.
+The Visual C++ runtime and shader compiler are included beside the app.
 Preferences and app data are kept in AppData\Roaming\CapyAtelier\CapyCanvas
 and AppData\Local\CapyAtelier\CapyCanvas; deleting the app folder keeps them.
 
@@ -87,8 +86,7 @@ all file sizes and SHA-256 hashes.
         $file=Get-Item -LiteralPath (Join-Path $payload $path)
         [ordered]@{path=$path;bytes=$file.Length;sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
     })
-    [xml]$config=Get-Content (Join-Path $repo 'apps/layer-windows/packages.config') -Raw
-    $nuget=@($config.packages.package|ForEach-Object {[ordered]@{name=$_.id;version=$_.version}})
+        $nuget=@($config.packages.package|ForEach-Object {[ordered]@{name=$_.id;version=$_.version}})
     if((& git rev-parse HEAD).Trim() -ne $commit -or (!$dirty -and (Source-IsDirty))){throw 'Package sources changed during the build; retry from a stable checkout.'}
     $manifest=[ordered]@{
         schema=1;application='Capy Canvas';version=$version;source_commit=$commit;development=$dirty;signed=$signed;release_identity=$true;architecture=$Architecture;minimum_windows='11';

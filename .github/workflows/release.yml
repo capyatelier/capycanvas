@@ -227,18 +227,18 @@ jobs:
             $sign.SignArguments = '/fd', 'SHA256', '/tr', 'http://timestamp.acs.microsoft.com', '/td', 'SHA256',
               '/dlib', "$env:RUNNER_TEMP/Microsoft.ArtifactSigning.Client/bin/x64/Azure.CodeSigning.Dlib.dll", '/dmdf', $metadata
           }
-          ./apps/layer-windows/scripts/package.ps1 -Architecture ${{ matrix.architecture }} @sign
+          ./apps/layer-windows-gpu/packaging/package.ps1 -Architecture ${{ matrix.architecture }} @sign
           $portable = (Get-ChildItem artifacts/windows/distribution -Recurse -Filter result.json).FullName
-          ./apps/layer-windows/scripts/package-msix.ps1 -PortableResultFile $portable
+          ./apps/layer-windows-gpu/packaging/package-msix.ps1 -PortableResultFile $portable
           $msix = (Get-ChildItem artifacts/windows/msix -Recurse -Filter result.json).FullName
-          ./apps/layer-windows/scripts/test-msix.ps1 -ResultFile $msix
+          ./apps/layer-windows-gpu/packaging/test-msix.ps1 -ResultFile $msix
           if ('${{ matrix.architecture }}' -eq 'x64') {
             $unpacked = (Get-Content (Get-Item artifacts/windows/msix-review/*/result.json).FullName -Raw | ConvertFrom-Json).unpacked
-            ./apps/layer-windows/scripts/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe)
+            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Join-Path $unpacked CapyCanvas.exe)
             Expand-Archive (Get-Content $portable -Raw | ConvertFrom-Json).archive artifacts/windows/portable-review
-            ./apps/layer-windows/scripts/test-launch.ps1 -Executable (Get-ChildItem artifacts/windows/portable-review -Recurse -Filter CapyCanvas.exe).FullName
+            ./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable (Get-ChildItem artifacts/windows/portable-review -Recurse -Filter CapyCanvas.exe).FullName
           }
-          ./apps/layer-windows/scripts/package-installer.ps1 -PortableResultFile $portable @sign
+          ./apps/layer-windows-gpu/packaging/package-installer.ps1 -PortableResultFile $portable @sign
           $setup = (Get-ChildItem artifacts/windows/installer -Recurse -Filter result.json).FullName
           New-Item -ItemType Directory dist | Out-Null
           foreach ($result in @($portable, $msix)) { Copy-Item (Get-Content $result -Raw | ConvertFrom-Json).archive dist }

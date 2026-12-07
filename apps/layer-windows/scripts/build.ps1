@@ -43,8 +43,8 @@ try {
     $profileDirectory = if ($RustProfile -eq 'dev') { 'debug' } else { $RustProfile }
     $rustDirectory = Join-Path $metadata.target_directory "$($build.target)/$profileDirectory"
     if (!$SkipRust) {
-        $cargoArgs = @('build','--locked','--profile',$RustProfile,'--target',$build.target,'-p','layer-windows-link')
-        $features = @(if ($SoftwareAdapterTests) { 'software-adapter-tests' }) + @(if ($ReleaseIdentity) { 'release-identity' })
+        $cargoArgs = @('build','--locked','--profile',$RustProfile,'--target',$build.target,'-p','layer-windows-link','-p','layer-windows-common')
+        $features = @(if ($SoftwareAdapterTests) { 'layer-windows-link/software-adapter-tests' }) + @(if ($ReleaseIdentity) { 'layer-windows-link/release-identity' })
         if ($features) { $cargoArgs += '--features', ($features -join ',') }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw 'Rust build failed.' }

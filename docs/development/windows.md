@@ -256,40 +256,37 @@ Build a Windows 11 ZIP for the PC's native architecture from a committed
 checkout, then check it on an unlocked desktop:
 
 ```powershell
-./apps/layer-windows/scripts/package.ps1
-./apps/layer-windows/scripts/exercise-package.ps1 -Archive <path-to-zip>
+./apps/layer-windows-gpu/packaging/package.ps1
+./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable <extracted>\CapyCanvas\CapyCanvas.exe
 ```
+
+Releases ship the GPU UI client, `layer-windows-gpu`, as `CapyCanvas.exe`.
 
 Pass `-Architecture arm64` or `-Architecture x64` to `package.ps1` to choose
 explicitly. ZIP, installer and MSIX names include `windows-arm64` or
 `windows-x64`. The converters take their architecture from the portable manifest;
 an ARM64 installer refuses to install on a different PC architecture.
 
-The packager runs a Release build with the release identity into a fresh
-directory, collects the
-self-contained Windows App SDK, the app-local Visual C++ runtime and all notices,
+The packager runs a cargo release build with the release identity, adds
+`capy-photo-reader.exe`, the pinned DXC `dxcompiler.dll`, the app-local Visual C++
+runtime and all notices,
 and records every payload file's size and SHA-256 in `package-manifest.json`. The packager
 selects the target's runtime and DXC binaries and dependency notices, and rejects
 EXE/DLL files whose PE architecture does not match the manifest. MSIX conversion
 preserves that architecture in `ProcessorArchitecture`.
-An x64 SDK payload can also contain an ARM64X `_ec.dll` companion for x64
-emulation on Arm. Validation requires its matching x64 DLL and ARM64X relocation
-metadata; plain ARM64 binaries and unpaired companions remain errors.
 CRT collection selects compatible binaries from the redistributable directory,
 which can also contain ARM64EC companions that native ARM64 cannot load.
 Portable packaging and both converters reject the development-only WARP runtime.
 It assembles the archive twice and requires identical hashes. Output stays under
 ignored `artifacts/windows/distribution`. `-SkipRestore` reuses restored packages;
 uncommitted changes need `-AllowDirty`, which marks the package as a development
-build. `-SignArguments` passes its values to `signtool sign` for `CapyCanvas.exe`,
-`layer_windows.dll` and `capy-photo-reader.exe` before the payload is inventoried, for example
+build. `-SignArguments` passes its values to `signtool sign` for `CapyCanvas.exe`
+and `capy-photo-reader.exe` before the payload is inventoried, for example
 `-SignArguments /sha1,<thumbprint>,/fd,SHA256,/tr,<timestamp URL>,/td,SHA256`
-from a Visual Studio developer shell. The exercise extracts to a path with spaces and launches with an unrelated
-working directory and an isolated profile.
+from a Visual Studio developer shell. The launch test uses an isolated profile
+and waits for the window and the workspace store before closing the app.
 
-Deployment follows Microsoft's
-[self-contained Windows App SDK guidance](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps)
-and [Visual C++ redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files).
+Deployment follows Microsoft's [Visual C++ redistribution guidance](https://learn.microsoft.com/en-us/cpp/windows/redistributing-visual-cpp-files).
 
 ### Installer
 
@@ -298,11 +295,11 @@ then install it, start the installed app with a `.capy` drawing, and uninstall i
 on a private desktop:
 
 ```powershell
-./apps/layer-windows/scripts/package-installer.ps1 -PortableResultFile <portable-result.json> -TestIdentity
-./tools/windows-vm/test-desktop.ps1 -Script ./apps/layer-windows/scripts/test-installer.ps1 -Parameters @{ResultFile='<installer-result.json>'}
+./apps/layer-windows-gpu/packaging/package-installer.ps1 -PortableResultFile <portable-result.json> -TestIdentity
+./tools/windows-vm/test-desktop.ps1 -Script ./apps/layer-windows-gpu/packaging/test-installer.ps1 -Parameters @{ResultFile='<installer-result.json>'}
 ```
 
-[`installer.nsi`](../../apps/layer-windows/scripts/installer.nsi) installs into
+[`installer.nsi`](../../apps/layer-windows-gpu/packaging/installer.nsi) installs into
 `%LOCALAPPDATA%\Programs\Capy Canvas` without administrator rights, adds a Start
 menu shortcut and an Apps entry, and opens `.capy` drawings with the app. Setup
 replaces an earlier version in place and asks the painter to close a running app
@@ -331,9 +328,9 @@ Convert a portable build into an unsigned MSIX, using the portable `result.json`
 from an STA PowerShell session (Windows PowerShell 5.1 or PowerShell 7):
 
 ```powershell
-./apps/layer-windows/scripts/package-msix.ps1 -PortableResultFile <portable-result.json>
-./apps/layer-windows/scripts/test-msix.ps1 -ResultFile <msix-result.json>
-./apps/layer-windows/scripts/test-launch.ps1 -Executable '<unpacked>\CapyCanvas.exe'
+./apps/layer-windows-gpu/packaging/package-msix.ps1 -PortableResultFile <portable-result.json>
+./apps/layer-windows-gpu/packaging/test-msix.ps1 -ResultFile <msix-result.json>
+./apps/layer-windows-gpu/packaging/test-launch.ps1 -Executable '<unpacked>\CapyCanvas.exe'
 ```
 
 `test-launch.ps1` starts an app with a private profile, waits until its drawing
