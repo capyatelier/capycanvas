@@ -124,3 +124,12 @@ fn smoothing_controls_keep_per_brush_choices_and_restore_defaults() {
         assert!(reopened.state.tool_settings.iter().any(|field| field.id == "smoothing_strength"));
     }
 }
+
+#[test]
+fn a_new_session_uses_the_browser_stroke_prediction_only_off_the_web() {
+    for platform in Platform::ALL {
+        let s = session(platform);
+        let config = s.state().settings.feedback_config_for(platform, true);
+        assert_eq!(config.use_platform_prediction, platform != Platform::Web, "{platform:?}");
+    }
+}

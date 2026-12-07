@@ -261,6 +261,9 @@ impl EraserEnd {
 }
 impl Settings {
     pub const MAX_FILE_BYTES: usize = 1024 * 1024;
+    pub fn defaults_for(platform: Platform) -> Self {
+        Self { platform_prediction: platform != Platform::Web, ..Self::default() }
+    }
     pub fn language_preference(saved: &str) -> crate::LanguagePreference {
         if saved.len() > Self::MAX_FILE_BYTES { return Default::default(); }
         let value = serde_json::from_str::<serde_json::Value>(saved).ok();
@@ -285,11 +288,18 @@ impl Settings {
         Self::restore_localized(saved, &Localizer::shared(UiLanguage::English))
     }
     pub fn restore_localized(saved: &str, localization: &Localizer) -> Self {
-        if saved.len() > Self::MAX_FILE_BYTES { return Self::default(); }
+        Self::restore_for(Platform::Gtk, saved, localization)
+    }
+    pub fn restore_for(platform: Platform, saved: &str, localization: &Localizer) -> Self {
+        let defaults = Self::defaults_for(platform);
+        if saved.len() > Self::MAX_FILE_BYTES { return defaults; }
         let mut value = serde_json::from_str(saved).unwrap_or_default();
         crate::cursor::LegacyCursor::adopt(&mut value);
+        if let serde_json::Value::Object(fields) = &mut value {
+            fields.entry("platform_prediction").or_insert(defaults.platform_prediction.into());
+        }
         let mut restored = crate::saved_state::restore_fields(
-            value, Self::default,
+            value, || defaults,
             |settings| settings.validate_localized(localization).is_ok(),
         );
         restored.version = 1;
@@ -1136,7 +1146,7 @@ impl Settings {
     }
     pub(crate) fn localized_pages(&self, platform: Platform, localizer: &Localizer) -> Vec<PreferencePage> {
         let mut pages = self.raw_pages(platform, localizer);
-        let defaults = Self::default().raw_pages(platform, localizer);
+        let defaults = Self::defaults_for(platform).raw_pages(platform, localizer);
         let rows = |pages: Vec<PreferencePage>| {
             pages
                 .into_iter()
@@ -1670,7 +1680,7 @@ impl Settings {
         id: PreferenceId,
         platform: Platform,
     ) -> Result<PreferenceValue, String> {
-        Self::default()
+        Self::defaults_for(platform)
             .raw_pages(platform, &Localizer::shared(UiLanguage::English))
             .into_iter()
             .flat_map(|p| p.groups)
@@ -2813,7 +2823,7 @@ mod copy_tests {
     #[test]
     fn reset_metadata_and_empty_commits_share_schema_defaults() {
         for platform in Platform::ALL {
-            let mut settings = Settings::default();
+            let mut settings = Settings::defaults_for(platform);
             for row in settings
                 .pages(platform)
                 .into_iter()
@@ -2842,7 +2852,7 @@ mod copy_tests {
                 let mut state = PreferencesState::default();
                 state.edit(&mut settings, PreferenceAction::Reset { id: row.id }, platform, &Localizer::shared(UiLanguage::English));
                 assert!(state.error.is_none());
-                assert_eq!(settings, Settings::default(), "{platform:?} {:?}", row.id);
+                assert_eq!(settings, Settings::defaults_for(platform), "{platform:?} {:?}", row.id);
             }
             for (id, value) in [
                 (
@@ -2876,7 +2886,7 @@ mod copy_tests {
                 state.edit(&mut settings, PreferenceAction::Reset { id }, platform, &Localizer::shared(UiLanguage::English));
                 assert!(state.error.is_none());
             }
-            assert_eq!(settings, Settings::default());
+            assert_eq!(settings, Settings::defaults_for(platform));
             state.edit(
                 &mut settings,
                 PreferenceAction::Reset {
@@ -3042,6 +3052,40 @@ mod restore_tests {
         assert_eq!(settings.version, Settings::default().version);
         assert_eq!(localization.language(), UiLanguage::Japanese);
         assert_eq!(settings, Settings::restore(saved));
+    }
+
+    #[test]
+    fn only_the_browser_starts_without_its_own_stroke_prediction() {
+        for platform in Platform::ALL {
+            let expected = Settings { platform_prediction: platform != Platform::Web, ..Default::default() };
+            assert_eq!(Settings::defaults_for(platform), expected, "{platform:?}");
+            for saved in ["", "{}", r#"{"theme":"dark"}"#] {
+                let restored = Settings::restore_for(platform, saved, &Localizer::shared(UiLanguage::English));
+                assert_eq!(restored.platform_prediction, expected.platform_prediction, "{platform:?} {saved:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_saved_stroke_prediction_choice_survives_on_every_platform() {
+        let english = Localizer::shared(UiLanguage::English);
+        for platform in Platform::ALL {
+            for chosen in [false, true] {
+                let saved = serde_json::json!({ "platform_prediction": chosen }).to_string();
+                assert_eq!(Settings::restore_for(platform, &saved, &english).platform_prediction, chosen, "{platform:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn resetting_stroke_prediction_returns_the_platform_default() {
+        let english = Localizer::shared(UiLanguage::English);
+        for platform in Platform::ALL {
+            let mut settings = Settings { platform_prediction: platform == Platform::Web, ..Default::default() };
+            let mut state = PreferencesState::default();
+            state.edit(&mut settings, PreferenceAction::Reset { id: PreferenceId::PlatformPrediction }, platform, &english);
+            assert_eq!(settings.platform_prediction, platform != Platform::Web, "{platform:?}");
+        }
     }
 
     #[test]

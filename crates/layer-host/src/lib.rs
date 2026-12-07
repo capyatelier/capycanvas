@@ -347,7 +347,7 @@ impl NativeHost {
         Self::launch_on_screen(platform, saved, localization, None)
     }
     pub fn launch_on_screen(platform: layer_ui::Platform, saved: &str, localization: std::sync::Arc<layer_ui::Localizer>, screen: Option<layer_ui::ScreenInfo>) -> Result<Self, String> {
-        let settings = layer_ui::Settings::restore_localized(saved, &localization);
+        let settings = layer_ui::Settings::restore_for(platform, saved, &localization);
         let paper = papers::PreparedPaper { texture: settings.new_document.paper(), identity: None, warning: None };
         Self::launch_prepared(platform, settings, localization, paper, screen)
     }

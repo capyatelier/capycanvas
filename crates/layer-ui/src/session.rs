@@ -758,7 +758,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tabs: Vec::new(),
                 document_file: DocumentFileState::localized(&localization),
                 commands: Vec::new(),
-                settings: Settings::default(),
+                settings: Settings::defaults_for(platform),
                 theme: Theme::Light,
                 palette: Settings::default().palette(Theme::Light, platform, None),
                 command_search: None,
@@ -4697,7 +4697,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (SETTINGS | COMMANDS, true)
             }
             UiAction::RestoreSavedSettings { saved } => {
-                self.apply_settings(Settings::restore_localized(&saved, self.localization()))?;
+                self.apply_settings(Settings::restore_for(self.state.platform, &saved, self.localization()))?;
                 (SETTINGS | COMMANDS, true)
             }
             UiAction::PrepareExport { id, owner, recipe, location } => {
@@ -19385,7 +19385,7 @@ mod tests {
             for id in [PreferenceId::Website, PreferenceId::SourceCode] {
                 edit_preference(&mut s, id, PreferenceValue::Choice(0));
                 assert!(s.preferences().unwrap().error.is_some());
-                assert_eq!(s.state.settings, Settings::default());
+                assert_eq!(s.state.settings, Settings::defaults_for(platform));
             }
             preference(
                 &mut s,

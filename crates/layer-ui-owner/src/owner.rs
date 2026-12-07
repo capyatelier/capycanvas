@@ -3004,7 +3004,7 @@ impl OwnerRuntime {
         session.mark_startup_drawing();
         let _ = session.set_device_class(device_class(init.form_factor));
         if let Some(saved) = saved_settings {
-            let restored = layer_ui::Settings::restore_localized(&saved, &localization);
+            let restored = layer_ui::Settings::restore_for(platform, &saved, &localization);
             let _ = session.dispatch(UiAction::RestoreSettings {
                 settings: Box::new(restored),
             });
