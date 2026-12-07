@@ -120,6 +120,8 @@ def gpus():
     found = []
     for row in rows:
         bus, uuid, name, utilization, memory = (field.strip() for field in row.split(","))
+        if uuid not in order:
+            continue
         bus = short_bus(bus)
         display = Path(f"/sys/bus/pci/devices/0000:{bus}/boot_vga").read_text().strip() == "1"
         found.append(Gpu(bus, name, int(utilization), int(memory), order.index(uuid), display))

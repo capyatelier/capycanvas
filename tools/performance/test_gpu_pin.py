@@ -74,6 +74,14 @@ class Picker(unittest.TestCase):
         self.assertEqual(self.gpus[1].holders(), 2)
         self.assertIsNone(gpu_pin.try_lock(self.gpus[1], "bench"))
 
+    def test_a_gpu_that_vulkan_does_not_list_is_left_out(self):
+        rows = "00000000:21:00.0, GPU-a, A, 0, 5\n00000000:C1:00.0, GPU-b, A, 0, 5\n"
+        listed = gpu_pin.subprocess.CompletedProcess([], 0, stdout=rows)
+        with patch.object(gpu_pin.subprocess, "run", return_value=listed), \
+                patch.object(gpu_pin, "vulkan_uuids", return_value=["GPU-b"]), \
+                patch.object(gpu_pin.Path, "read_text", return_value="0\n"):
+            self.assertEqual([(gpu.bus, gpu.index) for gpu in gpu_pin.gpus()], [("c1:00.0", 0)])
+
     def test_a_named_gpu_is_found_by_index_or_address(self):
         self.assertEqual(gpu_pin.named("2", self.gpus).bus, "c1:00.0")
         self.assertEqual(gpu_pin.named("f1:00", self.gpus).index, 0)
