@@ -428,7 +428,7 @@ pub struct MenuStyle {
     pub surface_fill: Color, pub surface_border: Border, pub surface_shadows: [Option<(Shadow, f32)>; 2], pub surface_radius: f32, pub surface_shape: ShapeKind,
     pub pad_x: f32, pub pad_y: f32, pub row_height: f32, pub separator_height: f32, pub separator_color: Color,
     pub anchor_align: crate::PlacementAlign, pub anchor_gap: f32, pub has_pointer: bool, pub background_clip: ctk_scene::BackgroundClip,
-    pub label_list: bool, pub item_pad_x: f32, pub shortcut_gap: f32, pub arrow_outset: f32,
+    pub label_list: bool, pub item_pad_x: f32, pub shortcut_gap: f32, pub arrow_outset: f32, pub gutter_gap: f32,
     pub min_width: f32, pub max_width: f32, pub item_radius: f32, pub item_fill: Color,
     pub text_color: Color, pub shortcut_color: Color, pub icon_color: Color, pub submenu_color: Color, pub check_color: Color,
     pub text: TypeStyle, pub shortcut_text: TypeStyle, pub icon_size: f32, pub radio_diameter: f32, pub radio_ring_diameter: f32, pub radio_ring: Border, pub radio_as_check: bool, pub item_focus_ring: bool,
@@ -438,7 +438,7 @@ pub struct MenuStyle {
 
 impl MenuStyle {
     pub(crate) fn label_offset(self, gutter_slots: u8) -> f32 {
-        self.item_pad_x + f32::from(gutter_slots) * (self.icon_size + 6.)
+        self.item_pad_x + f32::from(gutter_slots) * (self.icon_size + self.gutter_gap)
     }
 }
 

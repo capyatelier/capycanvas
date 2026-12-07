@@ -553,6 +553,9 @@ pub struct FormMetrics {
     pub panel_rail_pad: [f32; 2],
     pub panel_header_pad: [f32; 4],
     pub toggle_fade: [f32; 2],
+    pub phone_gutter_gap: f32,
+    pub scale_pad: f32,
+    pub scale_knob_margin: f32,
     pub phone_switcher_pad: f32,
     pub pill_height: f32,
     pub copy_margin: f32,
@@ -677,6 +680,9 @@ impl FormMetrics {
         panel_rail_pad: [6.0, 10.0],
         panel_header_pad: [10.0, 10.0, 8.0, 14.0],
         toggle_fade: [0.35, 0.7],
+        phone_gutter_gap: 2.0,
+        scale_pad: 8.0,
+        scale_knob_margin: -6.0,
         phone_switcher_pad: 12.0,
         pill_height: 28.0,
         copy_margin: -6.0,
@@ -803,6 +809,7 @@ pub struct CapyMetrics {
     pub header_clock_width: f32,
     pub header_battery_width: f32,
     pub header_title_pad: f32,
+    pub header_tab_select_pad: f32,
     pub header_menu_item_pad: f32,
     pub header_chrome_pad: f32,
     pub header_tool_pad: f32,
@@ -916,6 +923,7 @@ impl CapyMetrics {
             header_clock_width: 56.0,
             header_battery_width: 44.0,
             header_title_pad: 16.0,
+            header_tab_select_pad: 4.0,
             header_menu_item_pad: 16.0,
             header_chrome_pad: 6.0,
             header_tool_pad: 4.0,
@@ -1933,6 +1941,7 @@ impl MenuCatalog for CapyTheme {
         s.item_radius = 9.0;
         s.item_pad_x = 12.;
         s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
+        if class == CapyMenu::Phone { s.gutter_gap = self.metrics.form.phone_gutter_gap; }
         s.shortcut_gap = 12.;
         s.text = m.typography.body;
         s.shortcut_text = m.typography.body;

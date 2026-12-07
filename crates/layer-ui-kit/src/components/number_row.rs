@@ -166,8 +166,13 @@ pub fn paint_inline_slider<T, O>(
 ) -> NumberRowLayout {
     let InlineSlider { rect, numeric, value, state, scale } = slider;
     let (fill, readout) = resolve_slider_fill_and_text(numeric, value);
-    let layout = NumberRowLayout::for_control(ctx, theme, ToolNumberStyle::Inline, rect, numeric, ("", Some(&readout)), state);
-    let thumb_transform = thumb(ctx, layout.track_rect.unwrap_or(layout.hit_rect), fill);
+    let mut layout = NumberRowLayout::for_control(ctx, theme, ToolNumberStyle::Inline, rect, numeric, ("", Some(&readout)), state);
+    if scale {
+        let pad = theme.metrics.form.scale_pad;
+        layout.track_rect = layout.track_rect.map(|track| Rect::new(track.x + pad, track.y, (track.width - 2.0 * pad).max(0.0), track.height));
+    }
+    let travel = if scale { layout.scale_travel(theme) } else { layout.track_rect };
+    let thumb_transform = thumb(ctx, travel.unwrap_or(layout.hit_rect), fill);
     let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
     NumberRow { layout, label: "", readout: &readout, mode, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
@@ -318,6 +323,13 @@ impl PenDynamicsPopover {
 }
 
 impl NumberRowLayout {
+    pub(crate) fn scale_knob(&self, theme: &CapyTheme) -> f32 { theme.metrics.icon.md + 2.0 * theme.metrics.border.standard }
+
+    pub(crate) fn scale_travel(&self, theme: &CapyTheme) -> Option<Rect> {
+        let inset = (self.scale_knob(theme) + 2.0 * theme.metrics.form.scale_knob_margin) * 0.5;
+        self.track_rect.map(|track| Rect::new(track.x + inset, track.y, (track.width - 2.0 * inset).max(0.0), track.height))
+    }
+
     fn inline<T, O>(ctx: &PaintCtx<'_, T, O>, rect: Rect, theme: &CapyTheme, numeric: &NumericControl) -> Self {
         let (font, gap) = (theme.metrics.typography.body, theme.metrics.spacing.md.min(rect.width));
         let style = TextStyle::new(font.size).with_weight(font.weight).with_tabular_nums(true);
@@ -501,14 +513,15 @@ impl NumberRow<'_> {
                     let slider = theme.slider_style(self.slider, ctx.tone, self.row_state);
                     let focus = slider.focus_ring.map(|ring| FocusRing { offset: -m.border.standard, ..ring });
                     ctx.declare(track).radii(radii).fill(slider.track_fill).finish();
-                    let knob = m.icon.md + 2.0 * m.border.standard;
+                    let knob = layout.scale_knob(theme);
+                    let travel = layout.scale_travel(theme).unwrap_or(track);
                     let shade = Color::rgba(0.0, 0.0, 6.0 / 255.0, 1.0);
                     ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb_transform, |ctx| {
-                        ctx.declare(Rect::new(track.x - track.width, track.y, track.width, track.height))
+                        ctx.declare(Rect::new(travel.x - track.width, track.y, track.width, track.height))
                             .radii(radii).fill(if disabled { c.secondary_text.with_alpha(0.42) } else { c.accent }).finish();
                     }));
                     ctx.with_transform(thumb_transform, |ctx| {
-                        ctx.declare(Rect::new(track.x - knob * 0.5, track.y + (track.height - knob) * 0.5, knob, knob))
+                        ctx.declare(Rect::new(travel.x - knob * 0.5, track.y + (track.height - knob) * 0.5, knob, knob))
                             .shape(ctk_scene::ShapeKind::Circle).radius(knob * 0.5).fill(c.thumb)
                             .border(Border::new(shade.with_alpha(0.10), m.border.standard))
                             .shadow(ctk::Shadow { color: shade.with_alpha(0.20), offset: [0.0, 2.0], blur_radius: 4.0 })

@@ -660,12 +660,12 @@ pub fn paint_document_tabs<T, O>(
         let fill = tab_style.tab_fill;
         ctx.declare(draw_rect).radius(pill_r).fill(fill).focus_ring(tab_style.focus_ring).finish();
         let close_r = document_tab_close_rect(draw_rect);
-        let spacer = close_r.map_or(m.spacing.xl, |cr| draw_rect.max_x() - cr.x + m.spacing.xs);
-        let text_w = (draw_rect.width - spacer * 2.0).max(16.0);
+        let select_right = close_r.map_or(draw_rect.max_x(), |cr| cr.x);
+        let text_w = (select_right - draw_rect.x - 2.0 * m.header_tab_select_pad).max(16.0);
         let th = m.typography.body.line_height;
         let title = if tab.modified { format!("• {}", tab.title) } else { tab.title.to_owned() };
         ctx.declare(Rect::new(
-            draw_rect.x + (draw_rect.width - text_w) * 0.5,
+            draw_rect.x + m.header_tab_select_pad,
             draw_rect.y + (draw_rect.height - th) * 0.5,
             text_w,
             th,

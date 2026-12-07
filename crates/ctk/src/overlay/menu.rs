@@ -143,7 +143,7 @@ pub(super) fn paint_menu_item<C: Copy, A, T, O, Th: MenuCatalog<Class = C>>(
         }
     }
     if let Some(icon) = item.icon {
-        let dx = if item.indicator_gutter { style.icon_size + 6. } else { 0. };
+        let dx = if item.indicator_gutter { style.icon_size + style.gutter_gap } else { 0. };
         ctx.declare(first_r.translate(dx, 0.)).icon_id(icon, icon_tint, None).finish();
     }
     let label_x = item_rect.x + style.label_offset(slots);
