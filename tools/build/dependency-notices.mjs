@@ -7,6 +7,14 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const digest = data => createHash("sha256").update(data);
 const escape = text => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
+const sourceNotices = [
+  ["cesu8", "1.1.0", "MIT", "// Copyright", ["src/lib.rs"]],
+  ["accesskit", "0.25.2", "BSD-3-Clause", "// Derived from", ["src/lib.rs"]],
+  ["accesskit_consumer", "0.39.2", "BSD-3-Clause", "// Derived from", ["src/node.rs", "src/iterators.rs"]],
+  ["accesskit_android", "0.9.1", "BSD-3-Clause", "// Derived from", ["src/node.rs", "src/adapter.rs", "src/event.rs"]],
+  ["accesskit_android", "0.9.1", "MIT", "// Derived from", ["src/inject.rs"]],
+];
+
 export function dependencyNotices(licenses) {
   return licenses.map((license) => {
     // Workspace licensing is included separately with the branding exception.
@@ -14,13 +22,16 @@ export function dependencyNotices(licenses) {
     let crates = license.used_by.map((used) => used.crate).filter((crate) => crate.source
       || (crate.manifest_path && resolve(crate.manifest_path).startsWith(join(root, "vendor") + sep)));
     let original = "";
-    // cesu8 keeps its additional author attribution in the source header. Its
-    // full COPYRIGHT-RUST.txt (selected in about.toml) supplies the license terms.
-    for (const crate of crates.filter(crate => crate.name === "cesu8")) {
-      if (crate.version !== "1.1.0" || !crate.manifest_path)
-        throw new Error("Revalidate the original cesu8 source notice for this release");
-      const notice = readFileSync(join(dirname(crate.manifest_path), "src/lib.rs"), "utf8").split("\n\n", 1)[0];
-      original += `<section><h2>cesu8 ${escape(crate.version)} copyright</h2><pre>${escape(notice)}</pre></section>`;
+    for (const [name, version, id, prefix, files] of sourceNotices) {
+      if (license.id !== id) continue;
+      for (const crate of crates.filter(crate => crate.name === name)) {
+        if (crate.version !== version || !crate.manifest_path)
+          throw new Error(`Revalidate the original ${name} source notice for this release`);
+        const notices = new Set(files.map(file => readFileSync(join(dirname(crate.manifest_path), file), "utf8")
+          .split("\n\n").find(block => block.startsWith(prefix))));
+        if (notices.has(undefined)) throw new Error(`Original ${name} source notice moved`);
+        original += `<section><h2>${escape(name)} ${escape(version)} copyright</h2><pre>${escape([...notices].join("\n\n"))}</pre></section>`;
+      }
     }
     // This published archive has neither notices nor repository metadata, so
     // cargo-about cannot fetch its git clarification. Preserve the exact upstream
