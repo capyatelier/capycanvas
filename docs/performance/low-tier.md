@@ -298,57 +298,6 @@ their spread; smaller and uneven costs remain in the
 These Photo/PaintBase fixtures save **0 B** in commit 1; its storage saving is
 limited to image objects. First-touch primers do not prove encoded-cold state.
 
-## Android UI motion
-
-TCL TAB 11 Gen 2, 4248 × 2832 photo at Fit, factory density 320/font scale 1,
-60 Hz. Baseline: 2026-10-28, `176c68cd6`, light theme. Final: 2026-10-29,
-release Rust/unminified benchmark APK `f280cd8a…`, tests `ea5880d6…`, dark theme;
-production includes `bce7a641b` and `ae37124aa`. Thermal status is 0 where
-recorded. Rates span all retained contacts; p99 is the worst contact.
-Baseline and final differ in theme and numeric fixtures; their columns are
-observations, not matched effects. Baseline has no delivered-value timeline.
-
-| UI motion | Baseline presents/s | Final presents/s | Final worst gap p99, ms | Final delivered scalar changes/s |
-| --- | --- | --- | --- | --- |
-| Layer reorder | 39.324–46.064¹ | 47.913–53.370 | 33.566 | — |
-| Attached filter reorder | 37.909–39.497¹ | 41.178–50.481 | 83.301 | — |
-| Panel color wheel, mouse/touch | 46.570–47.742 | 44.456–45.493 | 49.986 | — |
-| Edit Color wheel, mouse/touch | 42.774–57.953 | 46.184–57.953 | 50.246 | — |
-| Brush size slider | 38.358–42.873 | 36.296–39.664 | 149.955 | 27.519–31.021 |
-| Brush size value scrub | 46.293–50.222 | 50.828–55.006 | 49.968 | 44.195–48.366 |
-| Brush opacity slider | 51.372–52.255 | 54.948–56.304 | 83.304 | 43.195–45.364 |
-| Brush opacity value scrub | 34.695–44.843 | 59.329–59.677 | 33.252 | 53.536–56.371 |
-| Brush flow slider | 49.960–52.124 | 56.380–57.420 | 49.978 | 41.028–42.361 |
-| Brush flow value scrub | 34.348–41.928 | 57.428–57.941 | 33.365 | 49.532–51.368 |
-| Layer opacity slider | 52.910–57.074 | 55.872–57.941 | 33.336 | 37.692–39.360 |
-| Layer opacity value scrub | 54.629–56.217 | 56.044–58.115 | 33.373 | 40.360–42.528 |
-| Layer-row opacity popup | 30.446–31.309 | 29.144–34.448 | 83.302 | 25.350–27.017 |
-| Layers scroll | 59.502–59.850 | 59.331–59.677 | 16.889 | — |
-| Five tool bubbles, drag | 59.850–60.026 | 59.678–60.022 | 16.906 | — |
-| Bubble palette opening | — | unmeasured (fixture failed) | — | — |
-| HDR bubble drag | — | unmeasured (fixture failed) | — | — |
-| HDR bubble intensity | — | unmeasured (fixture failed) | — | — |
-
-¹ Historical one-second primer; diagnostic. Failed bubble variants reproduce
-on matched control. Physical pen-to-ink latency is unmeasured. Numeric delivery
-must be compared with input-implied/display-eligible demand; presentations and
-draw observations alone do not establish fresh pixels or accepted-input latency.
-
-Shipped changes, matched comparisons:
-
-- `d3bc1303b`, retained panel body: unchanged `PanelControls` compositions 290 → 0; diagnostic mean measure/layout cost 8.206 → 6.312 ms (−23.1%). Column-gap cadence 42.127 → 44.680 presents/s is within run spread (light, short-primer diagnostic); target remains missed.
-- `bce7a641b`, retained thumbnail projection: layer reorder 44.779 → 50.431 presents/s; attached filter reorder 38.049 → 45.246. Worst p99 49.983 → 49.983 ms and 83.322 → 83.311 ms; both miss target.
-- `ae37124aa`, layout-only measurement identities/per-panel reads: rebased wheel mean mouse 37.642 → 44.846 presents/s, touch 43.088 → 45.406; size slider 36.522 → 36.765, delivered values 27.491 → 27.101/s, within the accepted pooled gate's control spread. No reorder gain is claimed.
-- Properties sliders that apply at press, ABBA against `d6771611e` (2026-11-07): Size slider 36.94 → 47.99 presents/s, worst p99 183.27 → 50.03 ms; Opacity 52.41 → 59.62, 183.08 → 33.33 ms; Flow 56.81 → 58.84, 83.30 → 33.32 ms; layer opacity slider 58.66 → 58.26 within spread, p99 33.34 → 49.96 ms from one candidate contact (the other leg 33.2–33.4 ms). Value scrubs are unchanged. Size still misses 60 Hz.
-
-Rejected: full-pane intermediate removal and content-only clipping were not
-accepted as wheel/reorder improvements; publication/coalescing trials were not
-shipped. Trial tables, canvas guards, appearance checks, baseline rows
-outside the final sweep and fixture failures remain in the
-[measurement details](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md),
-[final evidence](../../artifacts/android-ui-motion/final-report/affected-rows-final.local.json)
-and [matched integration](../../artifacts/android-ui-motion/round5/rebased-integration-summary.json).
-
 ## Navigation presentation
 
 Measured 2026-10-24–25 on the reference TCL TAB 11 Gen 2, comparing
@@ -494,14 +443,14 @@ current-source results.
 Shared codec diagnostic, 2026-10-04, desktop release builds: the committed
 `b3f6f8e51` writer versus the manifest-compression follow-up on the same authored
 input. A 2,048-fill metadata fixture shrinks from 2,951,109 to 461,626 bytes;
-a real GTK recovery file shrinks from 5,417 to 3,570 bytes. Independent ZIP
+a real recovery file from the deleted GTK app shrinks from 5,417 to 3,570 bytes. Independent ZIP
 reads preserve every decoded manifest byte, portable resource identity and
 encoded resource range. Pixels and channels are not recompressed.
 
 Seven metadata-only repetitions reduce preparation allocations from 913,050 to
 646,741 and phase net heap growth from 82,273,847 to 45,559,412 bytes. Median
 prepare/write/open times are 91.04/0.75/92.94 → 77.20/40.33/103.72 ms: compression
-trades worker time for smaller files. The small GTK file uses
+trades worker time for smaller files. The small recovery file uses
 0.063/0.011/0.185 → 0.052/0.074/0.221 ms. These sequential codec diagnostics
 include allocator instrumentation where enabled, exclude fsync and do not
 qualify frame timing, total process memory or tablet latency. Full samples and
@@ -604,33 +553,33 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Navigation with proof or tone guide shown | 60 | | |
 | Gradient drag | 60 | | |
 | Figure or ruler drag | 60 | | |
-| Layer opacity scrub | 60 | **Not met.** Header slider, value scrub and row-popup results are recorded separately. | [Android UI motion](#android-ui-motion), 2026-10-29 |
-| Layer reorder drag | 60 | **Not met.** Matched comparisons and final cadence are recorded separately. | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| Layer opacity scrub | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Header slider, value scrub and row-popup results are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
+| Layer reorder drag | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
 | Layer row swipe | 60 | Android older native swipe diagnostics: left 56.217–57.428, right 56.401–58.120 actual presents/s; p99 up to 33.391 ms; short-primer limits apply | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
 | Workspace-manager row swipe and reorder | 60 | Unmeasured on reference hardware; functional input checks do not qualify moving-frame timing | [Workspace manager](../ui/default-workspaces.md#workspace-manager) |
 | Layer thumbnail selection animation | 60 | Android instantaneous layer/mask selection: 14 observed state changes per contact; next-present observations only, no fresh-selection latency or sustained FPS | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Attached filter drag inside a clipping run | 60 | **Not met.** Matched comparisons and final cadence are recorded separately. | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| Attached filter drag inside a clipping run | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Not met.** Matched comparisons and final cadence are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
 | Navigation with 8 visible paint layers | 60 | | |
 | Drawing with 8 visible paint layers, G-Pen 1024 px | 60 | **Not met.** Navigator open, Fit: 50.12 fresh updates/s (48.65–51.65), completion gap p99 29.30–32.87 ms | Retained-Navigator painting below; seven photo layers and one drawing layer |
 | Panel, tab, column or toolbar drag and docking | 60 | Android full-primer tab/panel contacts record 58.814–60.023 actual presents/s and 51.993–59.284 fresh bounds/s; column feedback is discrete. Other hosts retain their existing measurements | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| GTK Tool Set hover and press animation | 60 | Unmeasured on reference hardware; the short desktop GTK diagnostic does not qualify this tier | [GTK tool caption hover](top-tier.md#gtk-tool-caption-hover), 2026-10-26 |
-| Panel or column resize | 60 | **Pre-existing gap; unqualified.** Android full-primer matrix: 35.289–59.334 actual presents/s and 34.146–54.651 fresh bounds/s; [resize baseline](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md#android-ui-motion-baseline). Web: original 8.43–8.63 bounds updates/s; SVG 21.40–23.42 geometry updates/s alongside 21.11–23.14 total Chrome presents/s GTK compact Tool Set and expanding divider revisions remain unmeasured on this tier. Windows chrome rail scrolling and edge arbitration are unmeasured on reference hardware (2026-10-28). | [Native column bridges](#native-column-bridges); [Web SVG column bridges](#web-svg-column-bridges); [GTK Tool Set density](top-tier.md#gtk-tool-set-density), [GTK toolbar dividers](top-tier.md#gtk-toolbar-divider-resize), 2026-10-26 |
-| Pen pressure utility and curve drag | 60 | Unmeasured on reference hardware | [Pen pressure measurement protocol](../ui/pen-pressure.md#validation); GTK desktop measurements do not qualify this tier |
-| Android tool bubble drag through four neighbours | 60 | **Met.** | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| Tool Set hover and press animation | 60 | Unmeasured on reference hardware; the short desktop diagnostic of the deleted GTK app does not qualify this tier | Deleted GTK app, tool caption hover, 2026-10-26 |
+| Panel or column resize | 60 | **Pre-existing gap; unqualified.** Android full-primer matrix: 35.289–59.334 actual presents/s and 34.146–54.651 fresh bounds/s; [resize baseline](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md#android-ui-motion-baseline). Web: original 8.43–8.63 bounds updates/s; SVG 21.40–23.42 geometry updates/s alongside 21.11–23.14 total Chrome presents/s Deleted GTK app compact Tool Set and expanding divider revisions remain unmeasured on this tier. Windows chrome rail scrolling and edge arbitration are unmeasured on reference hardware (2026-10-28). | Deleted Android, web and GTK apps: native column bridges; Web SVG column bridges; GTK Tool Set density, GTK toolbar dividers, 2026-10-26 |
+| Pen pressure utility and curve drag | 60 | Unmeasured on reference hardware | [Pen pressure measurement protocol](../ui/pen-pressure.md#validation); deleted GTK app desktop measurements do not qualify this tier |
+| Android tool bubble drag through four neighbours | 60 | Unmeasured on the ctk app; the deleted Android app measured: **Met.** | Deleted Android app, UI motion, 2026-10-29 |
 | Web tool bubble drag through four neighbours | 60 | Unmeasured after the bubble release fixes; desktop browser journeys do not qualify the TCL reference tablet | [Web checks](../development/web.md#tests), 2026-10-24 |
 | Windows tool bubble drag through four neighbours | 60 | Unmeasured on reference hardware; Surface Pro / Adreno X1-85 functional checks do not qualify timing (PresentMon ETW access denied) | Windows tool bubbles |
 | Windows HDR color bubble drag and intensity scrub | 60 | Unmeasured on reference hardware; native input and pixel checks do not qualify presentation timing (PresentMon ETW access denied) | Windows tool bubbles |
-| HDR color bubble drag and intensity scrub | 60 | Unqualified: HDR drag and intensity fixtures fail on matched control and candidate. | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| HDR color bubble drag and intensity scrub | 60 | Unmeasured on the ctk app; the deleted Android app measured: Unqualified: HDR drag and intensity fixtures fail on matched control and candidate. | Deleted Android app, UI motion, 2026-10-29 |
 | Drawer open and close | 60 | **Unqualified.** Note 10 glass fixes, 12 MP at Fit plus Paint, inherited font scale 1.1: shadow 11/12 → 12/12 observed cadence passes; tint 24/24 → 24/24 across two matched three-warm-cycle blocks, worst present-gap p99 16.930 → 17.000 ms. Selection preservation: 12/12 → 12/12, worst row p99 16.812 → 16.741 ms. Complete local SF joins; global trace-parser errors and short transitions keep these diagnostic. Earlier native header diagnostics cover 34 windows, worst gap p99 166.522 ms. | [Face glass comparison](../../artifacts/phone-device-fixes/face-glass-stable-paint-perf.local.md), APKs `3c72bb8b` → `b714307e` → `33aecc8d`, 2026-11-13; [selection comparison](../../artifacts/phone-device-fixes/face-glass-selection-one-paint-physical.local.md); [native header evidence](../../artifacts/android-ui-motion/final-report/affected-rows-final.local.json) |
 | Zen fade, expanded configuration and dialog page transitions | 60 | Android Zen and New Drawing open/Cancel have fresh diagnostic observations; expanded configuration and general page traversal remain unmeasured. Windows live-theme header replacement remains unmeasured | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28; [shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode) |
 | Grouped tool menus, drawer switching and tile drag | 60 | Android native grouped menus and tile/drop hints have fresh diagnostic observations; general sibling switching remains unmeasured | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
 | Grouped Drawing drawer scrolling | 60 | Android actual presents 57.946–59.502/s, p99 16.985–33.315 ms; older short primer, diagnostic | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| Colour wheel or picker drag | 60 | Panel wheel target missed; Edit Color cadence and freshness limits are recorded separately. | [Android UI motion](#android-ui-motion), 2026-10-29 |
-| Slider and value scrub: size, opacity, flow | 60 | Numeric controls remain subject to demand and delivered-value gates; results are recorded per control. | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| Colour wheel or picker drag | 60 | Unmeasured on the ctk app; the deleted Android app measured: Panel wheel target missed; Edit Color cadence and freshness limits are recorded separately. | Deleted Android app, UI motion, 2026-10-29 |
+| Slider and value scrub: size, opacity, flow | 60 | Unmeasured on the ctk app; the deleted Android app measured: Numeric controls remain subject to demand and delivered-value gates; results are recorded per control. | Deleted Android app, UI motion, 2026-10-29 |
 | Toolbar Size/Strength: Show value and Expand to fit | 60 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 60 | Android actual photo-transform bar movement 5.692–7.210 presents/s; short show/hide observations remain diagnostic; canonical native batch passed | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
 | Tool Options or panel content change | 60 | Android native Select/Drawing Brush content changes: 66 diagnostic windows, observation durations 74.920–147.237 ms; completed canonical successful batch | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
-| List scrolling: layers, brushes, filters | 60 | Layers cadence is recorded; other list results remain diagnostic. | [Android UI motion](#android-ui-motion), 2026-10-29 |
+| List scrolling: layers, brushes, filters | 60 | Unmeasured on the ctk app; the deleted Android app measured: Layers cadence is recorded; other list results remain diagnostic. | Deleted Android app, UI motion, 2026-10-29 |
 | Workspace choices: horizontal scroll | 60 | Current factory display chooses compact vertical native menus: choices 59.849–60.023 actual presents/s; horizontal strip remains unmeasured by this matrix; short primer limits qualification | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
 | Workspace visibility checklist: vertical scroll | 60 | Factory compact native submenu: 60.021–60.023 actual presents/s, p99 up to 16.995 ms; short-primer diagnostic | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
 | Menu open and close | 60 | Android menu/submenu native transitions have fresh diagnostic observations; no sustained-FPS claim | [Android baseline evidence](../../artifacts/android-ui-motion/final-report/low-tier-ui-details.local.md), 2026-10-28 |
@@ -894,27 +843,6 @@ thermal status 0 before and after each theme. The rates exceed the 57 fps floor,
 but the second light run exceeds the 33.3 ms interval limit. These partial-swipe
 measurements do not qualify the full gesture. Raw arrays, thermal readings and
 captures are in `artifacts/layer-swipe-fixed/`.
-
-## Drawer timestamp diagnostic
-
-Measured 2026-10-24 on TCL TAB 11 Gen 2 with the 4248 × 2832 reference photo,
-Fit zoom, default Low glass and thermal status 0 before and after. The benchmark
-APK is `69fa6b0bd33458cd07e415832dcb8cafb2562b7b34ba0a4c5cde1228edb9d490`,
-based on `98f562dd0` plus the interaction adapters. The source and test hashes
-are retained in `artifacts/gtk-interaction-fixes/android-benchmark-diagnostic-artifact-manifest.json`.
-
-After the existing warm-up, one five-second light-theme Layers/Properties run
-records 33 native footer transitions, 261 FrameMetrics and 159 draw-geometry
-samples. Only 105 frame timestamps match draw geometry exactly (40.2%, below
-the harness's unchanged 95% requirement). Intended-vsync matching does not
-recover the missing correspondence. The raw recording is written before the
-assertion so this failure preserves its evidence.
-
-No moving presentation rate is qualified from this run. The remaining repeats
-and dark theme are not measured after the instrumentation failure. Zen fades,
-expanded configuration and dialog page transitions also remain unqualified.
-Raw samples and the diagnostic summary are under
-`artifacts/gtk-interaction-fixes/`; newer source requires a new measurement.
 
 ## Touch navigation
 
@@ -1492,96 +1420,6 @@ Desktop native preparation was 3.010–4.329 ms, a supporting diagnostic rather
 than tier hardware. [Raw records and exact binary/source hashes](../../artifacts/localization-expansion/preparation/current155/focused-summary.local.json)
 and the [unchanged build/deployment guard](../../artifacts/localization-expansion/preparation/current155/final-focused-sourceguard.local.json)
 identify this minimal candidate; earlier broad measurements are excluded.
-
-## Matched Web language checkpoint
-
-Measured on 2026-10-03 on the TCL reference tablet, Chrome 154, release Wasm,
-with a 4248 × 2832 photo, one empty paint layer above it and Paper, G-Pen
-1024 px, Fit 15.9703%, Navigator open and default glass. The viewport is
-1920 × 996 physical pixels, 1129 × 586 CSS pixels. Three fresh app modules per
-build each perform one cold and two cached German switches after restoring
-English. Camera, workspace, brush, settings, color, layers and contained pen
-trajectory match. Thermal status was zero before and after the measured sequence.
-
-| Interval | Baseline | Measured `6318d9c7` checkpoint |
-| --- | ---: | ---: |
-| Preparation-only call maximum across three cold switches | 3.100 ms | 4.095 ms |
-| Cold preparation, sum of calls | 28.34–30.12 ms | 30.91–31.64 ms |
-| Cold final call including shared publication | 10.66–12.90 ms | 9.75–11.04 ms |
-| Cold host publication | 189.18–202.37 ms | 159.45–184.72 ms |
-| Cold total publication | 201.74–215.28 ms | 169.19–195.49 ms |
-| Cached total publication | 182.88–230.68 ms | 144.35–194.36 ms |
-| Cold first associated GPU completion after resumed pen input | 320.08–346.99 ms | 421.57–557.21 ms |
-| Cached first associated GPU completion after resumed pen input | 191.77–380.96 ms | 216.88–366.50 ms |
-
-Cached switches have no preparation-only calls. The final preparation call
-publishes shared state and is excluded from parsing maxima. The measured cold
-maxima are 2.710, 2.950 and 4.095 ms; these elapsed intervals do not establish
-the CPU budget. Publication is faster in this sequence, while cold resumed GPU
-association is slower. No general responsiveness improvement is established.
-Five-second CDP pen motions after publication reach 16.35–17.66 completed
-updates/s cold and 18.95–21.32/s cached. GPU callbacks pair with input at the
-JavaScript boundary; they do not measure consumed ink, physical latency or
-canvas scanout and do not qualify the tier target.
-
-A separate instrumented checkpoint trace attributes 52.1 ms to style updates
-and 26.4 ms to layout within a 213.5 ms cold host publication, with no GC or
-compilation span in that window. A copy-only experiment removing repeated tab
-and proof refresh did not improve cached timings consistently, so production
-preparation scheduling remains unchanged. Trace timings are diagnostic and
-are not pooled with the matched runs.
-
-Baseline is `0f6b5b708`; measured checkpoint Wasm SHA-256 is
-`6318d9c79e92af194d3f4cef331275dbbdaf237c23399f9c8b0f1c408e4d8933`.
-Both binaries' embedded producers identify rustc 1.96.0 and wasm-bindgen
-0.2.128. [Repeated raw records and summary](../../artifacts/localization-resolution/performance/final-matched-summary.local.json),
-[matched fixture checks](../../artifacts/localization-resolution/performance/final-matched-state-check.local.json),
-[deployment and source guard](../../artifacts/localization-resolution/performance/final-deployment.local.json)
-and [separate attribution](../../artifacts/localization-resolution/performance/attribution-summary.local.json)
-retain exact scope, hashes and mixed results. [Runtime byte equivalence](../../artifacts/localization-resolution/performance/final-stack-runtime-equivalence.local.json)
-identifies the same measured production bytes after the shared-host catalog
-allocation correction. Earlier single-language samples and intermediate
-candidates remain separate checkpoints.
-
-The subsequent lifecycle build, Wasm SHA-256
-`2282c166274739cb0715960de5a56b88543d6b83e8d00d4cd58875c9bca1102e`,
-is **unmeasured on reference hardware**. Its [deployment and source guard](../../artifacts/localization-resolution/performance/final-lifecycle-deployment.local.json)
-verify the exact release runtime; only Wasm differs from the measured
-checkpoint. These retained timings do not establish current-binary performance
-or qualify any tier target.
-
-The rebased release, Wasm SHA-256
-`313264f2fed8eef1285f2d010a820ba6286c18566ccf46eb5c4ab68c4b5d941c`,
-also remains unmeasured on reference hardware. Its [runtime and source checks](../../artifacts/localization-resolution/web/acceptance-tool-variations-final.local.json)
-qualify the recorded functional journeys only.
-
-## Web workspace diagnostic
-
-Measured 2026-10-19 on the reference TCL in Chrome 154.0.8037.126, thermal 0,
-1129 × 586 CSS pixels at DPR 1.7, default low glass. The frozen baseline is
-`a46600c8d`, Wasm SHA-256 `4dfb5f6e7fe90fb70f4f98d2596fddf841943eb398227e4c9025a5e81c942ade`.
-The 4248 × 2832 tier photo has one empty paint layer above it at Fit zoom.
-These CDP mouse diagnostics use a custom workspace and three warmed five-second
-contacts per row, sampled through animation callbacks.
-
-| Motion | Changing geometry or placement updates/s | Gap p99 across contacts |
-| --- | ---: | ---: |
-| Left column resize | 8.43–8.63 | 150.0–183.3 ms |
-| Right column resize | 8.77–8.83 | 166.5–183.3 ms |
-| Navigator column resize | 8.55–8.83 | 166.7–183.3 ms |
-| Floating group drag | 18.45–19.41 | 116.6 ms |
-| Floating Navigator drag | 21.49–22.36 | 66.8–83.2 ms |
-
-These geometry rates miss the 57 Hz display-paced floor. Raw SurfaceFlinger
-actual-present records exist, but their clock alignment does not establish
-moving-frame cadence. Floating Navigator contacts also fail the retained-model
-probe's zero-`layout()` expectation with one call. The camera-motion probe has
-no accepted samples because its instrumentation throws while serializing a
-BigInt. No presented FPS or tier qualification follows from these diagnostics.
-The current Navigator-minimum candidate, Wasm `938121939f4575295d040c7d52c2b81b082fa2c74683e7fa8566a7945c0dd4d2`,
-has no matched low-tier performance measurement. [Raw baseline records and
-bounded summary](../../artifacts/navigator-layout-fix/tcl/baseline-sf-performance/summary.json)
-retain the scope and failures.
 
 ## Current drag comparison
 
@@ -3364,54 +3202,6 @@ baseline p99 33.35–33.55 ms; the comparison does not establish no regression.
 Evidence: `artifacts/navigation-controls/zoom-audit-20261009/comparison.json`;
 current build provenance: `artifacts/navigation-controls/zoom-audit-20261009/post-rebase-source-provenance.json`.
 
-## XP-Pen Web stabilization comparison
-
-Measured 2026-10-13 UTC on XP-Pen Magic Note Pad (MNP1095), Chrome WebGPU,
-with a 4248 × 2832 photo, an empty paint layer, Fit and the default Navigator.
-Both builds use `dev-perf`, which enables release optimization. The baseline is
-`9e6a17e4357bac0154bf3a96f87c5b1953b01ec2`, Wasm SHA-256
-`cb9a433d8dd854878f55b5a5d2f049df1743e421b89b0616438f7ea41411aba1`.
-The Curve fit build is identified by Wasm SHA-256
-`26b0084b6f3f4e546d94f03c8645cb498a49b2e63005367a3165aea7a1aa2573`.
-
-Each condition has three warmed five-second CDP pen contacts at nominal 200 Hz,
-with varying pressure and an 8 ms prediction horizon. Platform prediction is off.
-Values are medians across contacts. Each paired cell lists stroke preview
-**on / off**. Speed adjustment is off except at strength 100.
-
-| G-Pen diameter | Stabilization | Moving frame calls/s | GPU completion proxy/s | Frame CPU p99, ms |
-| --- | --- | --- | --- | --- |
-| 18 px | Baseline | 53.99 / 59.25 | 48.22 / 56.53 | 8.60 / 7.50 |
-| 18 px | 0 | 59.07 / 59.56 | 54.92 / 56.39 | 8.20 / 7.50 |
-| 18 px | 6 | 58.33 / 58.81 | 55.56 / 55.64 | 8.10 / 7.10 |
-| 18 px | 50 | 57.73 / 58.69 | 52.13 / 55.33 | 9.60 / 7.80 |
-| 18 px | 100 | 58.24 / 58.25 | 50.12 / 55.08 | 9.80 / 7.40 |
-| 1024 px | Baseline | 32.28 / 37.79 | 25.63 / 28.24 | 25.10 / 18.70 |
-| 1024 px | 0 | 38.83 / 40.45 | 26.87 / 29.21 | 18.50 / 15.30 |
-| 1024 px | 6 | 36.60 / 38.08 | 23.99 / 28.60 | 17.40 / 16.70 |
-| 1024 px | 100 | 34.62 / 38.12 | 28.36 / 27.26 | 20.90 / 16.40 |
-
-All 42 candidate contacts advance the committed paint revision, with no browser
-or measurement-hook errors and no new effect pipelines during drawing. HAL
-thermal status stays at zero; candidate CPU/GPU temperature rises from about
-37 °C to 45 °C. The 1024 px baseline loses its private USB port mappings after
-four contacts; its final two contacts run after reconnecting and reloading.
-Runs vary the trajectory phase and do not replay identical raw positions.
-
-The default strength remains close to disabled smoothing in these comparisons.
-Strong smoothing redraws a longer preview and generates more contacts. Caching
-slope lengths and restricting derivative-bound scans removes repeated work
-without changing the bounds or geometry tolerance. The earlier strength-100
-preview profile's frame CPU p99 is 36.2 ms; the optimized repeated comparison
-has a median of 9.8 ms at 18 px.
-
-Frame calls include frames waiting for GPU work. Completion callbacks measure
-asynchronous queue progress and include browser scheduling delay; they are not
-physical presentation or photon latency. These supplemental XP-Pen measurements
-**do not qualify the TCL 60 fps target**. Raw results and build provenance remain
-in `artifacts/curve-fit-production/xppen-candidate-optimized-summary.json` and its
-referenced reports.
-
 ## Vector face search
 
 M7d on `0a2497514` plus the milestone changes, 2026-11-02. The release
@@ -3590,85 +3380,6 @@ session and was not measured.
 
 The [architecture](../architecture.md) defines the worker and queue bounds.
 Warm canvas motion keeps its existing preparation and GPU paths.
-
-## Native column bridges
-
-The low-tier resize gap predates this port. These recorded checkpoints improve
-on the original rates; **the 60 Hz target remains unqualified**. Presented
-window frames and fresh native bounds are separate measurements.
-
-| Light gap resize checkpoint | Actual window presents/s | Fresh bounds updates/s |
-| --- | --- | --- |
-| Original `ab6a16b7`, APK `fb5519cc` | 22.91 / 27.79 / 30.86 | 21.81 / 26.07 / 29.22 |
-| Shared paths and mask shadow, APK `1e7504b2` | 46.57 / 49.16 / 49.88 | 33.07 / 34.22 / 32.98 |
-| Matched FIFO control, APK `d8c080e3` | 48.64 / 50.74 / 49.64 | 36.13 / 34.82 / 35.36 |
-| Retained presentation, APK `ccee00b5` | 53.64 / 57.79 / 58.47 | 41.71 / 42.97 / 41.74 |
-
-Captured on the reference TCL at factory density 320, font scale 1, 60 Hz and
-thermal status 0, using the 4248 × 2832 photo plus an empty paint layer at Fit,
-Low transparency, one primer and three six-second moving contacts. The original
-benchmark is unminified and app-traced; later builds use release Rust and R8
-without app tracing. The original-to-port rows are descriptive checkpoints,
-not an isolated comparison. The FIFO/retained pair has identical DEX, resources,
-manifest and ART profile, with only its source-built native library changed.
-SurfaceFlinger window latches join actual display presentation times; they do
-not identify a fresh geometry revision on every presented buffer.
-
-The merged native path retains authored allocation bounds, original control
-clips and a quarter-size GPU shadow mask. Strict ten-keyframe bridge-face and
-selected-source checks pass in both themes. Sampled shadow edges differ by at
-most one RGB level from the full-size shadow. Retained presentation cuts
-successful acquisition from 1,488 / 2,135 / 2,010 ms to 28 / 36 / 29 ms per
-contact in the clean matched pair. Its first contact remains below the nominal
-rate floor; native bounds updates remain below window cadence.
-
-The navigation comparison completes eighteen paired cases with camera, palette,
-settings, Navigator and glass parity, preserving every previously passing row.
-Photo/Navigator-open pan and rotation retain approximately 60.02 presented fps
-in both builds. Existing pinch stalls also occur in the control. Navigation,
-ink, overlap and surface-lifecycle functional checks pass. These checks protect
-the retained-presentation change; they do not qualify panel motion.
-
-Recorded builds and raw measurements are under
-`artifacts/column-bridge-android/baseline/`, `candidate-fill-only-shadow/` and
-`candidate-workspace-shared-readonly/`. The current implementation excludes the
-unproductive command-validation cache. Further cold-contact investigation is
-deferred.
-
-## Web SVG column bridges
-
-The Web resize gap also predates this port. **These rates are unqualified**;
-the original presented rate is unavailable, and Chrome content presents do not
-prove fresh SVG geometry on every displayed frame.
-
-| Recorded checkpoint | Chrome content presents/s | Fresh geometry updates/s |
-| --- | --- | --- |
-| Original left-column resize, `a46600c8d` | Unknown | 8.46 / 8.43 / 8.63 |
-| Shared SVG, Wasm `b2746aed` | 21.11 / 21.62 / 23.14 | 21.40 / 22.03 / 23.42 |
-
-Both use the 4248 × 2832 photo plus an empty paint layer at Fit with Low glass.
-The older baseline uses dark theme, Chrome 154, density 272/DPR 1.7, CDP mouse
-and three warmed five-second contacts. Its clock-anchor uncertainty prevents
-an accepted presented-FPS measurement. The SVG checkpoint uses light theme,
-Chrome 155, factory density 320/DPR 2, OS pen and three six-second contacts,
-with thermal status 0. These different protocols establish the pre-existing
-gap and recorded port rates, not a matched causal speedup.
-
-The SVG checkpoint predates the completed-pose cache experiment; the current
-implementation retains worker coalescing and stale-result guards without that
-cache, additional compositing hints, header-band filters or one-pass canvas
-experiments. Strict 80-position bridge checks pass. The unchanged Layers
-sharpness assertion fails identically at DPR 1 on pristine `ab6a16b7` and the
-cleaned port: 58 changed channels out of 168,000, maximum difference 29. The
-remaining rendering, Navigator and docking assertions pass in a separately
-reported continuation; this is not a full-suite pass.
-
-Baseline evidence is in
-`artifacts/navigator-layout-fix/tcl/baseline-sf-performance/`; the SVG checkpoint
-is in `artifacts/column-bridge-web-shipping-final/`. Cleanup verification is in
-`artifacts/column-bridge-web-rollback-final/`, with pristine comparison evidence
-in `artifacts/column-bridge-web-pristine-baseline/`. Drag-rate root-cause work is
-deferred.
 
 ## Dry cap preview and rest
 

@@ -22,17 +22,6 @@ otherwise.
 | Cold launch with an empty shader cache → ready | 10 s | **Not met.** Android median 35.29 s to selected-brush readiness ([idle preparation](#idle-brush-preparation), 2026-10-08) | MP11 native readiness 4.401 → 3.886 s; full reveal unmeasured (2026-11-09, qualification below) | |
 | Open the tier photo → first frame | 3 / 4 / 6 s | | | |
 
-## Windows UI VM diagnostic
-
-Measured 2026-10-28 on RTX PRO 6000 Windows GPU VM, 2560 × 1600 at 120 Hz/125%, accepted runtime `30d276f68`. **VM diagnostic; does not qualify a tier.** Medians in milliseconds; screen-copy cadence 33–41 ms. Layout counts use separate Rendering geometry observations.
-
-| Destination / theme | First change ms | Settled ms | Destination layouts |
-| --- | ---: | ---: | ---: |
-| Photo / dark | 304.8 | 346.4 | 1 |
-| Photo / light | 276.4 | 327.1 | 1 |
-| Sketch / dark | 162.2 | 236.5 | 1 |
-| Sketch / light | 158.3 | 224.2 | 1 |
-
 ## Demand-driven startup
 
 MP11 launch medians compare `2c027283a` with the launch-cover milestone at factory
@@ -50,11 +39,11 @@ reference-tier startup and first-use rows remain unqualified for this policy.
 The historical measurements below predate removal of the app's opaque driver
 pipeline-cache persistence. Cold and repeated-process startup need fresh
 reference-tier measurements; driver-owned caches remain outside app control.
-On 2026-10-25, GTK at `0e35d2beb` stalled before canvas readiness when a cold
+On 2026-10-25, the deleted GTK app at `0e35d2beb` stalled before canvas readiness when a cold
 backdrop deferred its display recipes. Admitting those recipes before submission
 restores startup: on an RTX PRO 6000 Blackwell, first canvas feedback is
 647.433–667.577 ms and selected-brush readiness is 662.806–684.153 ms across
-one Light and one Dark launch. These optimized private-GTK runs use a
+one Light and one Dark launch. These optimized runs of the deleted GTK app use a
 1600 × 1000, 120 Hz private display and existing driver caches. The longest
 event-loop slices are 94.505–101.411 ms. Both runs commit two early strokes;
 close/restart and compositor pixels pass separately. Logs and source/binary
@@ -113,7 +102,7 @@ preparation otherwise covers. UI-thread frame gaps and render-owner latency
 during preparation match the previous build; two compiler threads on these
 eight-core tablets doubled long frames on the Huion and were rejected. Pencil
 painting at 16 and 256 px matches matched controls on the three tier tablets.
-On Linux with an RTX PRO 6000 and the driver cache disabled, GTK readiness after
+On Linux with an RTX PRO 6000 and the driver cache disabled, the deleted GTK app's readiness after
 selecting Pencil fell from 10.8–11.6 s to 0.88–1.15 s.
 
 ## Brush shader preparation
@@ -286,12 +275,12 @@ comparisons. The action reuses the existing capture and export workers.
 
 | Host and workload | Ordinary export | Export Again |
 | --- | ---: | ---: |
-| GTK release, NVIDIA RTX PRO 6000 Blackwell Max-Q, 64×48 → 32×24 U16 PNG, both themes at 640 | 294–395 ms | 357–362 ms |
+| Deleted GTK app release, NVIDIA RTX PRO 6000 Blackwell Max-Q, 64×48 → 32×24 U16 PNG, both themes at 640 | 294–395 ms | 357–362 ms |
 | Chrome 154 / hardware Vulkan on the same GPU, 160×120 PNG, both themes at 640/1100 | 98–128 ms | 125–315 ms |
 | Huion KP1202, Android debug, 128×128 PNG, both themes at 533 dp | 567–609 ms | 433–488 ms |
 
-Build SHA-256 prefixes are GTK test executable `f87c415678794486` with local
-GTK library `48d36af98003c10a`, Web Wasm `d80f8321457a4245` with file transport
+Build SHA-256 prefixes are the deleted GTK app's test executable `f87c415678794486` with local
+library `48d36af98003c10a`, Web Wasm `d80f8321457a4245` with file transport
 `5c0aba2e7a8d86e5`, and Android APK `c234ae856a267f34`.
 Browser destination handles and Android picker results are
 controlled fixtures; real encoding, browser output workers and Android provider
@@ -514,8 +503,7 @@ warm-up, strokes, finalization and undo is 2,198 MiB on TCL and 1,358 MiB on Mid
 The release benchmark APK SHA-256 is
 `e145c6cf350d3e8f1e4fbffd0c8d47aa72c42e0de489c73a4174ef45fb30a18a`.
 Raw records are in `artifacts/latency-investigation/heal-staged-5-{low,mid}`;
-`heal-staged-5-summary.json` includes every run and outlier. GTK native pen/touch,
-Web Healing, and Android mouse/touch/pen journeys also check output and undo.
+`heal-staged-5-summary.json` includes every run and outlier. Journeys of the deleted GTK, web and Android apps also checked output and undo.
 Apple/Windows journeys and physical stylus-to-scanout latency are unverified.
 
 The preceding monolithic Mid diagnostic queued the next contact for 1,001 ms
