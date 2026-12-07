@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 10;
+const FAILING_ROWS: usize = 7;
 const UNREACHED_ROWS: usize = 149;
 const EXCLUDED_ROWS: usize = 59;
 
@@ -159,6 +159,11 @@ impl LiveRig {
     }
 
     fn apply(&mut self, out: crate::UiEventOutcome) {
+        self.apply_unsettled(out);
+        self.settle();
+    }
+
+    fn apply_unsettled(&mut self, out: crate::UiEventOutcome) {
         self.actions.extend(out.ui_actions().map(|a| format!("{a:?}").chars().take(2000).collect::<String>()));
         for op in &out.ops {
             let text = format!("{op:?}");
@@ -171,7 +176,6 @@ impl LiveRig {
         for action in out.into_ui_actions() { let _ = self.session.dispatch(action); }
         self.answer_requests();
         self.publish();
-        self.settle();
     }
 
     fn answer_requests(&mut self) {
@@ -234,7 +238,7 @@ impl LiveRig {
             "tap" => { let out = self.click(at); self.apply(out); }
             "dtap" => {
                 let first = self.click(at);
-                self.apply(first);
+                self.apply_unsettled(first);
                 let second = self.click(at);
                 self.apply(second);
             }

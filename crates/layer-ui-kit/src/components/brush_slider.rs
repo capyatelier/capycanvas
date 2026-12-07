@@ -171,6 +171,7 @@ struct BrushSliderContact<K> {
 pub struct BrushSliderState<K> {
     contact: Option<BrushSliderContact<K>>,
     preview_tile: Option<u32>,
+    taps: ctk::DoubleClickTracker<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,10 +182,14 @@ pub enum BrushSliderEvent {
 }
 
 impl<K: Copy> BrushSliderState<K> {
-    pub const fn new() -> Self { Self { contact: None, preview_tile: None } }
+    pub const fn new() -> Self { Self { contact: None, preview_tile: None, taps: ctk::DoubleClickTracker::new() } }
     pub fn target(&self) -> Option<(BrushSliderTile, K)> { self.contact.as_ref().map(|c| (c.tile, c.target)) }
     pub fn preview_tile(&self) -> Option<u32> { self.preview_tile }
     pub fn is_dragging(&self) -> bool { self.contact.is_some() }
+    pub fn is_double_tap(&mut self, pos: [f32; 2], now_ns: u64, policy: ctk::DoubleClickPolicy) -> bool {
+        if !self.contact.as_ref().is_some_and(|c| !c.moved) { self.taps.clear(); return false; }
+        self.taps.record_with((), pos, now_ns, policy)
+    }
     pub fn shows_preview(&self) -> bool { self.preview_tile.is_some() }
     pub fn open_preview(&mut self, tile_id: u32) { self.preview_tile = Some(tile_id); }
     pub fn dismiss_preview(&mut self) -> bool {

@@ -222,6 +222,7 @@ impl PhoneComponent {
     }
 
     fn slide(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent) -> Option<Update<AppIntent>> {
+        let mut reset = None;
         let (tile, context, change, mut out) = if event.phase == PointerPhase::Down {
             let Some(PhonePart::Slider(index)) = hit.and_then(|h| ctx.parts().phone(h)) else { return None };
             let snap = ctx.state().snapshot.clone()?;
@@ -238,7 +239,13 @@ impl PhoneComponent {
             let (tile, context) = self.slider.target()?;
             let change = match event.phase {
                 PointerPhase::Move => self.slider.move_pointer(event.pos, event.viewport),
-                PointerPhase::Up => self.slider.release(event.pos, event.viewport),
+                PointerPhase::Up => {
+                    let policy = ctx.state().window_chrome.chrome().double_click.for_source(event.source);
+                    if self.slider.is_double_tap(event.pos, event.now_ns, policy) {
+                        reset = ctx.state().snapshot.as_deref().and_then(|snap| tile.binding.bound_setting(&snap.brush.tool_settings)).map(|field| field.id);
+                    }
+                    self.slider.release(event.pos, event.viewport)
+                }
                 _ => self.slider.cancel(),
             };
             let out = if event.phase == PointerPhase::Move { Update::consumed() } else { Update::consumed().with_release().with_rebuild() };
@@ -250,6 +257,7 @@ impl PhoneComponent {
                 self.scrub = (!commit).then_some((index, value));
                 out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(value)) }));
                 if commit { out.push_intent(brush_contact(tile.control(), ContactPhase::Up)); }
+                if let Some(id) = reset { out.push_intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })); }
                 out = out.with_rebuild();
             }
             BrushSliderEvent::Cancelled { origin_value } => {

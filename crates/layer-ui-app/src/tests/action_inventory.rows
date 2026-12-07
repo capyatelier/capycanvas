@@ -105,7 +105,7 @@ COL-04|colour|Edit Color button|tap|opens the colour editor|tool_panels.rs:1495|
 COL-05|colour|swap foreground and background button|tap|swaps the two colours|tool_panels.rs:1553|workspace|label:Swap foreground and background|A:Color
 COL-06|colour|transparent paint button|tap|selects transparent paint|tool_panels.rs:1501|workspace|label:Transparent paint|A:Color
 COL-07|colour|colour shape buttons (HSV square, HLS triangle)|tap|switches the colour picker shape|tool_panels.rs:1524|workspace|label:Use HSV square|A:Color
-COL-08|colour|colour readout|tap|switches the colour readout model|tool_panels.rs:1537|workspace|id:color-readout|A:ToggleReadout
+COL-08|colour|colour readout|tap|switches the colour readout model|tool_panels.rs:1537|workspace|id:color-readout+-35,-35|A:ToggleReadout
 COL-09|colour|colour wheel|tap|picks a colour from the wheel|hdr_color_scale.rs:200|workspace|label:Color wheel|A:Color
 COL-10|colour|HDR intensity scale|drag:20,0|sets the HDR intensity|tool_panels.rs:1487;hdr_color_scale.rs:217/220|-:the HDR intensity scale shows only for an HDR colour, which the test document is not|-|-
 COL-11|colour|screen view chip|tap|shows screen details|screen_view.rs:91|-:the screen details chip shows only on a wide-gamut or HDR display|-|-
