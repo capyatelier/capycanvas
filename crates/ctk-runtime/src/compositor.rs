@@ -1,7 +1,7 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::next_latch_slot;
 use crate::platform::{
-    BackdropSource, CompositorPlatform, GpuBackendFactory, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
+    BackdropSource, CompositorPlatform, GpuBackendFactory, GpuContext, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
     PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
@@ -13,7 +13,7 @@ use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
 use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
@@ -978,6 +978,7 @@ struct CompositorLoop<App: CtkApp> {
     resumed: bool,
     shared: Arc<SharedState<App::Snapshot>>,
     ui_tx: UiSender<App::Snapshot, App::Query>,
+    backlog: VecDeque<CompMsg>,
     rx: mpsc::Receiver<CompMsg>,
     thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
     queue: wgpu::Queue,
@@ -985,6 +986,71 @@ struct CompositorLoop<App: CtkApp> {
     _adapter: wgpu::Adapter,
     _instance: wgpu::Instance,
     platform: Box<dyn CompositorPlatform>,
+}
+
+struct CompositorStart<App: CtkApp> {
+    prewarm: Option<JobLane>,
+    pipelines: PipelineHost,
+    platform: Box<dyn CompositorPlatform>,
+    gpu_factory: Arc<dyn GpuBackendFactory>,
+    thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
+    shared: Arc<SharedState<App::Snapshot>>,
+    ui_tx: UiSender<App::Snapshot, App::Query>,
+    rx: mpsc::Receiver<CompMsg>,
+}
+
+fn fail_startup<S: MaybeSend + MaybeSync + 'static>(shared: &SharedState<S>, err: String) {
+    ctk_loop::report_error(format_args!("ctk-comp error: {err}"));
+    shared.telemetry.ui_presents.fail_startup(err);
+}
+
+struct AwaitingCanvasGpu<App: CtkApp> {
+    start: Option<CompositorStart<App>>,
+    backlog: VecDeque<CompMsg>,
+    wake: Arc<dyn ctk_render::PresentChrome>,
+    body: Option<CompositorLoop<App>>,
+}
+
+impl<App: CtkApp> LoopBody for AwaitingCanvasGpu<App> {
+    fn handle(&mut self) -> Handled {
+        if let Some(body) = &mut self.body {
+            return body.handle();
+        }
+        let Some(start) = self.start.as_mut() else { return Handled::Stop };
+        loop {
+            match start.rx.try_recv() {
+                Ok(CompMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return Handled::Stop,
+                Ok(msg) => self.backlog.push_back(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        let gpu = match start.shared.composed_chrome.canvas_gpu(&self.wake) {
+            Ok(Some(gpu)) => gpu,
+            Ok(None) => return Handled::Idle,
+            Err(err) => {
+                fail_startup(&start.shared, err);
+                return Handled::Stop;
+            }
+        };
+        let start = self.start.take().expect("the compositor start is held until the canvas GPU opens");
+        let shared = Arc::clone(&start.shared);
+        let canvas_gpu = GpuContext { adapter: gpu.adapter, device: gpu.device, queue: gpu.queue };
+        match CompositorLoop::new(start, Some(canvas_gpu), std::mem::take(&mut self.backlog)) {
+            Ok(mut body) => {
+                let handled = body.handle();
+                self.body = Some(body);
+                if handled == Handled::Idle { Handled::Changed } else { handled }
+            }
+            Err(err) => {
+                fail_startup(&shared, err);
+                Handled::Stop
+            }
+        }
+    }
+
+    fn render(&mut self) -> Option<u64> {
+        self.body.as_mut().and_then(LoopBody::render)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1000,35 +1066,35 @@ pub(crate) fn start_compositor_loop<App: CtkApp>(
     rx: mpsc::Receiver<CompMsg>,
 ) -> Result<Box<dyn ShellJoin>, String> {
     let pipelines = PipelineHost::new(pipeline_compiler, prewarm.clone(), Some(slot.waker.clone()));
-    let startup = Arc::clone(&shared);
-    slot.start(Box::new(move || match CompositorLoop::<App>::new(prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx) {
-        Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
-        Err(err) => {
-            ctk_loop::report_error(format_args!("ctk-comp error: {err}"));
-            startup.telemetry.ui_presents.fail_startup(err);
-            None
+    let waker = slot.waker.clone();
+    slot.start(Box::new(move || {
+        let start = CompositorStart { prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx };
+        if start.platform.composes_chrome() {
+            return Some(Box::new(AwaitingCanvasGpu { start: Some(start), backlog: VecDeque::new(), wake: Arc::new(move || waker.wake()), body: None }) as Box<dyn LoopBody>);
+        }
+        let shared = Arc::clone(&start.shared);
+        match CompositorLoop::<App>::new(start, None, VecDeque::new()) {
+            Ok(body) => Some(Box::new(body) as Box<dyn LoopBody>),
+            Err(err) => {
+                fail_startup(&shared, err);
+                None
+            }
         }
     }))
 }
 
 impl<App: CtkApp> CompositorLoop<App> {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        prewarm: Option<JobLane>,
-        pipelines: PipelineHost,
-        platform: Box<dyn CompositorPlatform>,
-        gpu_factory: Arc<dyn GpuBackendFactory>,
-        thread_cpu_ms: Arc<dyn Fn() -> f64 + Send + Sync>,
-        shared: Arc<SharedState<App::Snapshot>>,
-        ui_tx: UiSender<App::Snapshot, App::Query>,
-        rx: mpsc::Receiver<CompMsg>,
+        CompositorStart { prewarm, pipelines, platform, gpu_factory, thread_cpu_ms, shared, ui_tx, rx }: CompositorStart<App>,
+        canvas_gpu: Option<GpuContext>,
+        backlog: VecDeque<CompMsg>,
     ) -> Result<Self, String> {
         let instance = gpu_factory.create_instance();
         let (gpu, main_target, format, alpha_mode, present_mode, output) =
             if platform.composes_chrome() {
                 shared.composed_chrome.compose();
                 (
-                    gpu_factory.create_headless(&instance)?,
+                    canvas_gpu.ok_or("The canvas GPU is not open")?,
                     CompositorTarget::Composed { chrome: Arc::clone(&shared.composed_chrome), texture: None },
                     ctk_render::CHROME_FORMAT,
                     wgpu::CompositeAlphaMode::PreMultiplied,
@@ -1136,6 +1202,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             resumed: false,
             shared,
             ui_tx,
+            backlog,
             rx,
             thread_cpu_ms,
             queue,
@@ -1343,7 +1410,7 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
             handled = Handled::Changed;
         }
         loop {
-            match self.rx.try_recv() {
+            match self.backlog.pop_front().map_or_else(|| self.rx.try_recv(), Ok) {
                 Ok(CompMsg::Lifecycle(state)) => {
                     self.resumed |= state.presents() && !self.presents;
                     self.presents = state.presents();
@@ -2280,6 +2347,95 @@ mod tests {
             let _ = done.send(presented);
         });
         assert_eq!(finished.recv_timeout(std::time::Duration::from_secs(5)), Ok(true));
+    }
+
+    struct ComposingPlatform;
+
+    impl CompositorPlatform for ComposingPlatform {
+        fn composes_chrome(&self) -> bool {
+            true
+        }
+        fn create_main_surface(&self, _: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn create_popup_surface(&self, _: &wgpu::Instance, _: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
+            unreachable!()
+        }
+        fn ack_main_configure(&self, _: u32, _: [u32; 2]) {}
+        fn request_main_frame_callback(&self) {}
+        fn request_main_presentation_feedback(&self, _: u64) -> bool {
+            false
+        }
+        fn set_popup_viewport(&self, _: PopupSlot, _: (f64, f64, f64, f64), _: (i32, i32)) {}
+        fn request_popup_presentation_feedback(&self, _: PopupSlot, _: u64) -> bool {
+            false
+        }
+        fn commit_main_only(&self) {}
+        fn flush(&self) {}
+    }
+
+    struct NoGpuFactory;
+
+    impl GpuBackendFactory for NoGpuFactory {
+        fn create_instance(&self) -> wgpu::Instance {
+            unreachable!("a composing compositor opens nothing before the canvas GPU exists")
+        }
+        fn create_headless(&self, _: &wgpu::Instance) -> Result<crate::platform::GpuContext, String> {
+            unreachable!("a composing compositor requests no adapter of its own")
+        }
+        fn create_for_surface(&self, _: &wgpu::Instance, _: &wgpu::Surface<'static>) -> Result<crate::platform::GpuContext, String> {
+            unreachable!("a composing compositor requests no adapter of its own")
+        }
+    }
+
+    struct WaitingForCanvasGpu {
+        compositor: AwaitingCanvasGpu<crate::ui::tests::ToyApp>,
+        shared: Arc<SharedState<u32>>,
+        messages: mpsc::Sender<CompMsg>,
+        wakes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn waiting_for_canvas_gpu() -> WaitingForCanvasGpu {
+        let shared = Arc::new(SharedState::default());
+        let (_slot, ui_tx, _ui_rx) = crate::ui::tests::test_ui_channel();
+        let (messages, rx) = mpsc::channel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake = { let wakes = wakes.clone(); Arc::new(move || { wakes.fetch_add(1, Ordering::AcqRel); }) };
+        let start = CompositorStart {
+            prewarm: None,
+            pipelines: PipelineHost::default(),
+            platform: Box::new(ComposingPlatform),
+            gpu_factory: Arc::new(NoGpuFactory),
+            thread_cpu_ms: Arc::new(|| 0.0),
+            shared: shared.clone(),
+            ui_tx,
+            rx,
+        };
+        let compositor = AwaitingCanvasGpu { start: Some(start), backlog: VecDeque::new(), wake, body: None };
+        WaitingForCanvasGpu { compositor, shared, messages, wakes }
+    }
+
+    #[test]
+    fn a_composing_compositor_idles_until_the_canvas_reports_its_gpu_and_never_requests_one() {
+        let mut waiting = waiting_for_canvas_gpu();
+        assert_eq!(waiting.compositor.handle(), Handled::Idle);
+        waiting.messages.send(CompMsg::Lifecycle(crate::lifecycle::Lifecycle::Active)).unwrap();
+        assert_eq!(waiting.compositor.handle(), Handled::Idle);
+        assert_eq!(waiting.compositor.backlog.len(), 1, "messages that arrive before the GPU wait for the loop");
+        assert_eq!(waiting.wakes.load(Ordering::Acquire), 0);
+        waiting.shared.composed_chrome.open_canvas_gpu(Err("The window surface could not be created".into()));
+        assert_eq!(waiting.wakes.load(Ordering::Acquire), 1, "the canvas's report wakes the compositor's loop");
+        assert_eq!(waiting.compositor.handle(), Handled::Stop);
+        assert_eq!(waiting.shared.telemetry.ui_presents.startup_failure().as_deref(), Some("The window surface could not be created"));
+    }
+
+    #[test]
+    fn a_composing_compositor_stops_on_shutdown_while_it_waits_for_the_canvas_gpu() {
+        let mut waiting = waiting_for_canvas_gpu();
+        assert_eq!(waiting.compositor.handle(), Handled::Idle);
+        waiting.messages.send(CompMsg::Shutdown).unwrap();
+        assert_eq!(waiting.compositor.handle(), Handled::Stop);
+        assert_eq!(waiting.shared.telemetry.ui_presents.startup_failure(), None);
     }
 
     fn sample_meta(newest_input_ns: u64, frame_end_ns: u64) -> PendingFrameMeta {

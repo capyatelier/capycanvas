@@ -110,6 +110,7 @@ pub(crate) fn new(
         color,
         localization,
         transition,
+        None,
     )?;
     let _ = wake.status.set(worker.chrome_status().clone());
     Ok(worker)

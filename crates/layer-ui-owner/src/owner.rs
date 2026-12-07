@@ -1178,9 +1178,9 @@ impl WorkerSpawnEnv<'_> {
             color,
             self.localization.clone(),
             transition,
+            Some(Arc::new(ComposedUi(Arc::clone(self.chrome)))),
         )?;
         renderer.clock.set_dedicated_owner(true);
-        renderer.compose_chrome(Arc::new(ComposedUi(Arc::clone(self.chrome))));
         renderer.set_latency_trace(self.latency_trace.clone());
         let _ = self
             .comp_tx
@@ -3023,6 +3023,7 @@ impl OwnerRuntime {
             startup_doc.composition().color,
             localization.clone(),
             None,
+            Some(Arc::new(ComposedUi(Arc::clone(&shared.composed_chrome)))),
         )?;
         Self::with_renderer(init, shared, owner_tx, wake, signals, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
     }
@@ -3044,7 +3045,6 @@ impl OwnerRuntime {
             .wants_launch_probe()
             .then(|| Arc::new(LatencyTrace::new()));
         renderer.clock.set_dedicated_owner(true);
-        renderer.compose_chrome(Arc::new(ComposedUi(Arc::clone(&shared.composed_chrome))));
         renderer.set_latency_trace(latency_trace.clone());
         let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
             PublishedBackdropSource(renderer.backdrop_handle()),

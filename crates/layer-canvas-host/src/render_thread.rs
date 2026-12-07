@@ -923,7 +923,6 @@ enum Command {
     Frame(Box<Frame>, Option<Presentation>),
     Wake,
     CanvasFrameOffered,
-    ComposeChrome(Arc<dyn ComposedLayer>),
     PreparationReady,
     Present(Option<Presentation>),
     ReleaseChrome(u64),
@@ -1230,11 +1229,6 @@ impl RenderWorker {
         self.clock.release_presentations();
     }
     pub fn wake_canvas_pair(&self) { let _ = self.send(Command::CanvasFrameOffered); }
-    pub fn compose_chrome(&self, chrome: Arc<dyn ComposedLayer>) {
-        let (commands, report) = (self.commands.clone(), self.report.clone());
-        chrome.present_with(Arc::new(move || if commands.send(Command::CanvasFrameOffered).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
-        let _ = self.send(Command::ComposeChrome(chrome));
-    }
     pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
         let _ = self.send(Command::ReleaseCanvasEpoch { geometry, chrome });
     }
@@ -1301,6 +1295,7 @@ impl RenderWorker {
         color: layer_core::color::DocumentColor,
         localization: Arc<layer_ui::Localizer>,
         transition: Option<CanvasTransition>,
+        chrome: Option<Arc<dyn ComposedLayer>>,
     ) -> Result<Self, String> {
         let parent: Box<dyn CanvasParent> = Box::new(parent);
         let slot = loop_host.register(stage, "canvas-gpu")?;
@@ -1311,6 +1306,10 @@ impl RenderWorker {
         renderer.clock.set_wake(Arc::new(move || wake_canvas(&clock_wake, &clock_status)));
         renderer.parent = lease;
         renderer.transition = transition.clone();
+        if let Some(chrome) = &chrome {
+            let (commands, report) = (renderer.commands.clone(), renderer.report.clone());
+            chrome.present_with(Arc::new(move || if commands.send(Command::CanvasFrameOffered).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
+        }
         #[cfg(any(test, feature = "test-support"))]
         { renderer.startup_pause = NEXT_STARTUP_PAUSE.lock().unwrap().take(); }
         #[cfg(any(test, feature = "test-support"))]
@@ -1348,7 +1347,14 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await?;
+                let opening = Worker::new(WorkerHost { platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await;
+                if let Some(chrome) = &chrome {
+                    match &opening {
+                        Ok(worker) => chrome.canvas_gpu_opened(worker.renderer.adapter(), worker.renderer.device(), worker.renderer.queue()),
+                        Err(error) => chrome.canvas_gpu_failed(error),
+                    }
+                }
+                let mut worker = opening?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
                 worker.bind_preparation(preparation);
@@ -2384,6 +2390,7 @@ struct WorkerHost {
     platform: CanvasPlatform,
     parent: Box<dyn CanvasParent>,
     transition: Option<CanvasTransition>,
+    chrome: Option<Arc<dyn ComposedLayer>>,
     runtime: Arc<dyn RuntimeClock>,
 }
 
@@ -3069,10 +3076,6 @@ impl Worker {
                 }
                 Command::Wake => (),
                 Command::CanvasFrameOffered => self.pending_present = true,
-                Command::ComposeChrome(chrome) => {
-                    self.chrome_layer = Some(chrome);
-                    self.pending_present = self.last_view.is_some();
-                }
                 Command::PreparationReady => {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     self.check_backing_publications();
@@ -3174,7 +3177,7 @@ impl Worker {
         Ok(())
     }
     async fn new(
-        WorkerHost { platform, parent, transition, runtime }: WorkerHost,
+        WorkerHost { platform, parent, transition, chrome, runtime }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
@@ -3313,7 +3316,7 @@ impl Worker {
             surround: [0.; 4],
             geometry: None,
             geometry_changed: false,
-            chrome_layer: None,
+            chrome_layer: chrome,
             chrome_overlay: None,
             shown_chrome: 0,
             wake,
@@ -4285,7 +4288,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(pollster::block_on(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization))?))
+            Ok(Self(pollster::block_on(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, chrome: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization))?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

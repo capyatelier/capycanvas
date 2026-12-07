@@ -3562,6 +3562,38 @@ fn filled_texture(device: &wgpu::Device, queue: &wgpu::Queue, extent: [u32; 2], 
     texture
 }
 
+fn counting_wake() -> (Arc<dyn crate::PresentChrome>, Arc<std::sync::atomic::AtomicUsize>) {
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake = { let wakes = wakes.clone(); Arc::new(move || { wakes.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) };
+    (wake, wakes)
+}
+
+#[test]
+fn a_canvas_that_cannot_open_its_gpu_wakes_the_waiting_compositor_once_with_the_reason() {
+    let chrome = crate::ComposedChrome::default();
+    let (wake, wakes) = counting_wake();
+    assert!(matches!(chrome.canvas_gpu(&wake), Ok(None)));
+    assert!(matches!(chrome.canvas_gpu(&wake), Ok(None)));
+    chrome.open_canvas_gpu(Err("The window surface could not be created".into()));
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 1, "one wake however often the compositor asked");
+    assert_eq!(chrome.canvas_gpu(&wake).err().as_deref(), Some("The window surface could not be created"));
+    chrome.open_canvas_gpu(Err("a later failure".into()));
+    assert_eq!(chrome.canvas_gpu(&wake).err().as_deref(), Some("The window surface could not be created"), "the first outcome stands");
+}
+
+#[test]
+fn the_gpu_the_canvas_opens_is_the_device_the_waiting_compositor_takes() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("hardware GPU adapter required");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    let chrome = crate::ComposedChrome::default();
+    let (wake, wakes) = counting_wake();
+    assert!(matches!(chrome.canvas_gpu(&wake), Ok(None)));
+    chrome.open_canvas_gpu(Ok(crate::CanvasGpu { adapter, device: device.clone(), queue }));
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 1);
+    assert!(chrome.canvas_gpu(&wake).unwrap().is_some_and(|gpu| gpu.device == device));
+}
+
 #[test]
 fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     let (device, queue) = headless_device();

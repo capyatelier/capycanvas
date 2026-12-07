@@ -9,7 +9,7 @@ pub mod shaders;
 pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition, rotate_to_buffer};
 pub mod text;
 
-pub use composed::{CHROME_FORMAT, CHROME_USAGE, ChromeFrame, ChromeOverlay, ComposedChrome, PresentChrome, chrome_coverage, glass_damage};
+pub use composed::{CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeFrame, ChromeOverlay, ComposedChrome, PresentChrome, chrome_coverage, glass_damage};
 pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer};
 pub use icons::IconSet;
 pub use pipeline_host::{CompiledPipeline, DevicePipelineCompiler, PendingPipeline, PipelineCompiler, PipelineHost};

@@ -69,12 +69,32 @@ impl<F: Fn() + ctk_loop::MaybeSend + ctk_loop::MaybeSync> PresentChrome for F {}
 
 type Present = Arc<dyn PresentChrome>;
 
+#[derive(Clone)]
+pub struct CanvasGpu {
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+enum CanvasGpuOpening {
+    Waiting(Vec<Present>),
+    Opened(CanvasGpu),
+    Failed(String),
+}
+
+impl Default for CanvasGpuOpening {
+    fn default() -> Self {
+        Self::Waiting(Vec::new())
+    }
+}
+
 #[derive(Default)]
 pub struct ComposedChrome {
     composing: AtomicBool,
     frame: Mutex<Option<ChromeFrame>>,
     damage: Mutex<Vec<PixelRect>>,
     present: Mutex<Option<Present>>,
+    canvas_gpu: Mutex<CanvasGpuOpening>,
 }
 
 const UNTAKEN_DAMAGE_RECTS: usize = 8;
@@ -86,6 +106,35 @@ impl ComposedChrome {
 
     pub fn composes(&self) -> bool {
         self.composing.load(Ordering::Acquire)
+    }
+
+    pub fn open_canvas_gpu(&self, opened: Result<CanvasGpu, String>) {
+        let waiting = {
+            let mut opening = self.canvas_gpu.lock().unwrap();
+            let CanvasGpuOpening::Waiting(waiting) = &mut *opening else { return };
+            let waiting = std::mem::take(waiting);
+            *opening = match opened {
+                Ok(gpu) => CanvasGpuOpening::Opened(gpu),
+                Err(error) => CanvasGpuOpening::Failed(error),
+            };
+            waiting
+        };
+        for wake in waiting {
+            wake();
+        }
+    }
+
+    pub fn canvas_gpu(&self, wake: &Present) -> Result<Option<CanvasGpu>, String> {
+        match &mut *self.canvas_gpu.lock().unwrap() {
+            CanvasGpuOpening::Opened(gpu) => Ok(Some(gpu.clone())),
+            CanvasGpuOpening::Failed(error) => Err(error.clone()),
+            CanvasGpuOpening::Waiting(waiting) => {
+                if !waiting.iter().any(|queued| Arc::ptr_eq(queued, wake)) {
+                    waiting.push(wake.clone());
+                }
+                Ok(None)
+            }
+        }
     }
 
     pub fn publish(&self, texture: &wgpu::Texture, geometry: u64, damage: &[PixelRect], coverage: Vec<PixelRect>) {

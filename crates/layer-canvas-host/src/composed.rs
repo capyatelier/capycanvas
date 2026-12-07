@@ -26,6 +26,8 @@ pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn take_damage(&self) -> Vec<[u32; 4]>;
     fn present_with(&self, present: Arc<dyn PresentLayer>);
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> Box<dyn ComposedOverlay>;
+    fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue);
+    fn canvas_gpu_failed(&self, error: &str);
 }
 
 pub trait ComposedOverlay: MaybeSend {

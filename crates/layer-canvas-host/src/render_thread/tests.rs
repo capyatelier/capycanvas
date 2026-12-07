@@ -2180,7 +2180,7 @@ fn inp_r6_a_switch_hands_the_parked_canvas_surface_to_the_incoming_worker() {
     let start = |transition| {
         let platform = CanvasPlatform::test();
         let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
-            platform, parent.clone(), None, wake.clone(), Default::default(), localization.clone(), transition).unwrap();
+            platform, parent.clone(), None, wake.clone(), Default::default(), localization.clone(), transition, None).unwrap();
         while !worker.ready().unwrap() { woken.recv_timeout(wait).unwrap(); }
         worker
     };
@@ -2192,6 +2192,57 @@ fn inp_r6_a_switch_hands_the_parked_canvas_surface_to_the_incoming_worker() {
     let mut incoming = start(Some(transition));
     assert_eq!(opened.load(Ordering::Acquire), 1, "the incoming worker reuses the parked canvas surface instead of opening a second one on its window");
     drop(incoming.stop());
+}
+
+struct GpuReportingLayer {
+    opened: mpsc::Sender<wgpu::Device>,
+    failed: mpsc::Sender<String>,
+}
+
+impl ComposedLayer for GpuReportingLayer {
+    fn composes(&self) -> bool { false }
+    fn latest(&self) -> Option<ComposedFrame> { None }
+    fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+    fn present_with(&self, _: Arc<dyn PresentLayer>) {}
+    fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
+    fn canvas_gpu_opened(&self, _: &wgpu::Adapter, device: &wgpu::Device, _: &wgpu::Queue) { let _ = self.opened.send(device.clone()); }
+    fn canvas_gpu_failed(&self, error: &str) { let _ = self.failed.send(error.to_owned()); }
+}
+
+fn start_reporting_worker(parent: impl CanvasParent + 'static) -> (RenderWorker, mpsc::Receiver<wgpu::Device>, mpsc::Receiver<String>) {
+    let (opened, opened_rx) = mpsc::channel();
+    let (failed, failed_rx) = mpsc::channel();
+    let platform = CanvasPlatform::test();
+    let worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, parent, None, Arc::new(NoopWake), Default::default(),
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English), None, Some(Arc::new(GpuReportingLayer { opened, failed }))).unwrap();
+    (worker, opened_rx, failed_rx)
+}
+
+#[test]
+fn a_canvas_surface_that_cannot_be_created_reports_its_own_message_to_the_compositor() {
+    struct FailingParent;
+    impl CanvasParent for FailingParent {
+        fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Err("The window surface could not be created".into())
+        }
+    }
+    let (_worker, opened, failed) = start_reporting_worker(FailingParent);
+    assert_eq!(failed.recv_timeout(Duration::from_secs(30)).as_deref(), Ok("The window surface could not be created"));
+    assert!(opened.try_recv().is_err());
+}
+
+#[test]
+fn a_canvas_that_opens_its_gpu_hands_the_compositor_that_device() {
+    let (presented, _) = mpsc::channel();
+    let (mut worker, opened, failed) = start_reporting_worker(QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()));
+    let device = opened.recv_timeout(Duration::from_secs(30)).expect("the canvas reports the device it opened");
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let process_gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    assert!(process_gpu.factory.device() == &device, "the compositor draws on the process GPU the canvas opened");
+    assert!(failed.try_recv().is_err());
+    drop(worker.stop());
 }
 
 struct QuietWorker {
@@ -2266,8 +2317,8 @@ impl QuietWorker {
             color,
             localization,
             None,
+            chrome,
         ).unwrap();
-        if let Some(chrome) = chrome { worker.compose_chrome(chrome); }
         worker.geometry = Some(Geometry { epoch, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
         let view = ViewState { width_px: viewport[0], height_px: viewport[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2546,7 +2597,7 @@ fn a_stopped_worker_reports_its_undrawn_frames_so_the_ui_stops_yielding_to_them(
     let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
         platform, QuietParent(mpsc::channel().0, Arc::default(), Arc::default(), true, Arc::default()), None, Arc::new(Recorded(reports.clone())),
-        document.composition().color, layer_ui::Localizer::shared(layer_ui::UiLanguage::English), None).unwrap();
+        document.composition().color, layer_ui::Localizer::shared(layer_ui::UiLanguage::English), None, None).unwrap();
     worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     let view = ViewState { width_px: 64, height_px: 64, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     worker.submit(FramePacket {
@@ -3033,7 +3084,7 @@ fn bound_worker(color: layer_core::color::DocumentColor) -> (Worker, Arc<Prepara
 fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> (Worker, Arc<PreparationSignal>) {
     let (presented, _) = mpsc::channel();
     let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default());
-    let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, runtime };
+    let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, chrome: None, runtime };
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), (Arc::default(), Arc::default()), color, &localization)).unwrap();
     let preparation = Arc::new(PreparationSignal::new(test_waker()));
@@ -3178,6 +3229,8 @@ impl ComposedLayer for PublishedLayer {
     fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
     fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
     fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
+    fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+    fn canvas_gpu_failed(&self, _: &str) {}
 }
 
 #[test]
@@ -3222,10 +3275,9 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
     });
     let (presented, presented_rx) = mpsc::channel();
     let platform = CanvasPlatform::test();
-    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
-        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()), None, Arc::new(Idle), Default::default(), localization, None).unwrap();
     let chrome = Arc::new(PublishedLayer::default());
-    worker.compose_chrome(chrome.clone());
+    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
     chrome.publish(&texture, 0);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the launch cover presents before the canvas has a document");
     drop(worker.stop());

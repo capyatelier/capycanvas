@@ -402,6 +402,14 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
         -> Box<dyn layer_canvas_host::composed::ComposedOverlay> {
         Box::new(UiOverlay(ctk_render::ChromeOverlay::new(device, format, chrome_space(color), quarter_turns)))
     }
+
+    fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.0.open_canvas_gpu(Ok(ctk_render::CanvasGpu { adapter: adapter.clone(), device: device.clone(), queue: queue.clone() }));
+    }
+
+    fn canvas_gpu_failed(&self, error: &str) {
+        self.0.open_canvas_gpu(Err(error.to_owned()));
+    }
 }
 
 struct UiOverlay(ctk_render::ChromeOverlay);

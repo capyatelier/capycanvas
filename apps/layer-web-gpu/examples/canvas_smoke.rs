@@ -97,7 +97,7 @@ pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Re
     install_raster_workers(&gpu.factory, FrameLoopHost.worker_lane("capy-raster-encode").map_err(js)?, FrameLoopHost.worker_lane("capy-raster-decode").map_err(js)?);
     let document = layer_ui::new_drawing(EXTENT, EXTENT, &localizer).map_err(js)?;
     let mut worker = RenderWorker::new_with_host(&FrameLoopHost, ctk_runtime::platform::CONTENT_STAGE, platform, WebCanvasParent::new(canvas), None, Arc::new(Wake),
-        document.composition().color, localizer, None).map_err(js)?;
+        document.composition().color, localizer, None, None).map_err(js)?;
     worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     let mut session = layer_ui::UiSession::new(worker, document, [EXTENT; 2], layer_ui::Platform::Web).map_err(js)?;
     session.renderer_mut().finish_startup_catalog().map_err(js)?;

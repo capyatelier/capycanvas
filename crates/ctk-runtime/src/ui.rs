@@ -1255,7 +1255,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ctk::MouseButton;
     use ctk_scene::{Rect, TransformId};
@@ -1505,7 +1505,7 @@ mod tests {
         assert_eq!(a11y.updates[2].nodes.len(), 3);
     }
 
-    fn test_ui_channel<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
+    pub(crate) fn test_ui_channel<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static>() -> (LoopSlot, UiSender<S, Q>, mpsc::Receiver<UiMsg<S, Q>>) {
         use crate::platform::LoopHost;
         let slot = crate::platform::ThreadLoopHost::default().register(crate::platform::UI_STAGE, "ctk-ui").unwrap();
         let (tx, rx) = ctk_loop::channel(slot.waker.clone());
@@ -1564,7 +1564,7 @@ mod tests {
         fn stop(&self) {}
     }
 
-    enum ToyQuery {
+    pub(crate) enum ToyQuery {
         Ping,
         Inline,
         SetCursor(CursorIcon),
@@ -1574,7 +1574,7 @@ mod tests {
         ReplaceMenu(u64),
     }
 
-    struct ToyApp {
+    pub(crate) struct ToyApp {
         inputs: Arc<std::sync::Mutex<Vec<&'static str>>>,
         events: Arc<std::sync::Mutex<Vec<&'static str>>>,
         timer_ticks: Arc<std::sync::Mutex<Vec<u64>>>,
@@ -1593,7 +1593,7 @@ mod tests {
     }
 
     impl ToyApp {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inputs: Default::default(),
                 events: Default::default(),
