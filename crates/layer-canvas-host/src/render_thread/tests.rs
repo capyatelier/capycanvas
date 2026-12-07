@@ -1940,6 +1940,7 @@ struct QuietWorker {
     woke_rx: mpsc::Receiver<()>,
     pause_before_sleep: Arc<AtomicUsize>,
     present_ms: Arc<AtomicU64>,
+    canvas_frames: Arc<std::sync::Mutex<Vec<isize>>>,
 }
 
 impl QuietWorker {
@@ -2013,13 +2014,15 @@ impl QuietWorker {
                 }))
             }
         }
-        struct SignalWake(mpsc::Sender<()>);
+        struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
             fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
             fn brush_stamp(&self, _: u64) {}
             fn request_parent_commit(&self) {}
             fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+            fn canvas_frame_queued(&self) { self.1.lock().unwrap().push(1); }
+            fn canvas_frames_submitted(&self, frames: usize) { self.1.lock().unwrap().push(-(frames as isize)); }
         }
 
         let mut document = layer_core::Document::new(
@@ -2044,13 +2047,14 @@ impl QuietWorker {
         let (woke_tx, woke_rx) = mpsc::channel();
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let present_ms = Arc::new(AtomicU64::new(0));
+        let canvas_frames = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut worker = RenderWorker::new_with_host(
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
             QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0),
             None,
-            Arc::new(SignalWake(woke_tx)),
+            Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
             color,
             localization,
             None,
@@ -2097,6 +2101,7 @@ impl QuietWorker {
             woke_rx,
             pause_before_sleep,
             present_ms,
+            canvas_frames,
         };
         harness.submit_doc(&[], true);
         let chrome_status = harness.worker.chrome_status().clone();
@@ -2227,6 +2232,30 @@ fn a_launch_frame_requested_just_before_a_still_frame_is_presented() {
     let launch = harness.presented_rx.recv_timeout(Duration::from_secs(3));
     harness.stop();
     assert!(held.is_ok() && launch.is_ok(), "a still frame queued behind the launch request must not drop the launch frame's present");
+}
+
+#[test]
+fn every_queued_canvas_frame_is_reported_submitted_once_the_worker_has_drawn_it() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    harness.canvas_frames.lock().unwrap().clear();
+    for offset in 1..=3 {
+        harness.view.document_to_surface[4] = offset as f32;
+        harness.submit_doc(&[], false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !harness.worker.frames_drawn() && std::time::Instant::now() < deadline {
+            let _ = harness.worker.ready();
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
+        }
+    }
+    let reports = harness.canvas_frames.lock().unwrap().clone();
+    harness.stop();
+    let mut queued = 0;
+    for report in &reports {
+        queued += report;
+        assert!(queued >= 0, "a frame is reported submitted only after it was queued: {reports:?}");
+    }
+    assert_eq!(reports.iter().filter(|&&report| report == 1).count(), 3, "each frame sent to the worker is reported queued: {reports:?}");
+    assert_eq!(queued, 0, "every drawn frame is reported submitted, so the UI stops yielding: {reports:?}");
 }
 
 #[test]

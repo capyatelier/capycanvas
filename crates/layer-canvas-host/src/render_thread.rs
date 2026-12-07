@@ -45,6 +45,8 @@ pub trait WakeHost: Send + Sync + 'static {
     fn brush_stamp(&self, owner: u64);
     fn request_parent_commit(&self);
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>);
+    fn canvas_frame_queued(&self) {}
+    fn canvas_frames_submitted(&self, _frames: usize) {}
 }
 
 #[derive(Clone)]
@@ -1354,7 +1356,7 @@ impl RenderWorker {
         let (mut worker, commands, chrome, replies) = Self::channels(CanvasPlatform::test(), color, wake, waker);
         worker.initialized = true;
         let detached = DetachedWorker {
-            commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(),
+            commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false,
         };
         (worker, detached)
@@ -2204,6 +2206,7 @@ impl CanvasRenderer for RenderWorker {
             queued_ns: (self.platform.monotonic_ns)(),
         };
         self.in_flight.fetch_add(1, Ordering::Release);
+        self.wake.canvas_frame_queued();
         self.clock.frame_submitted();
         self.first_frame_sent = true;
         self.settling_view = None;
@@ -2224,6 +2227,7 @@ impl CanvasRenderer for RenderWorker {
         });
         if let Err(e) = self.send(Command::Frame(Box::new(frame), presentation)) {
             self.in_flight.fetch_sub(1, Ordering::Release);
+            self.wake.canvas_frames_submitted(1);
             return Err(e);
         }
         self.canvas_transition_dirty = false;
@@ -2238,6 +2242,7 @@ pub struct DetachedWorker {
     replies: mpsc::Sender<Reply>,
     report: Arc<FrameReport>,
     in_flight: Arc<AtomicUsize>,
+    wake: Arc<dyn WakeHost>,
     startup_generation: u64,
     launch_requests: Vec<Option<u64>>,
     hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
@@ -2251,7 +2256,10 @@ impl DetachedWorker {
             match command {
                 Command::Startup(generation, _) => self.startup_generation = generation,
                 Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
-                Command::Frame(..) => { self.in_flight.fetch_sub(1, Ordering::AcqRel); }
+                Command::Frame(..) => {
+                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    self.wake.canvas_frames_submitted(1);
+                }
                 Command::HdrView(rendition, preview_sdr) => self.hdr_views.push((rendition, preview_sdr)),
                 Command::Hidden(hidden) => self.hidden = hidden,
                 _ => {}
@@ -3331,6 +3339,7 @@ impl Worker {
         demand
     }
     fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {
+        self.wake.canvas_frames_submitted(admitted);
         let frames_in_flight = self.clock.frame_slots(self.platform.frames_in_flight);
         if self.platform.release_after_gpu {
             if admitted > 1 {

@@ -894,6 +894,7 @@ struct CompositorLoop<App: CtkApp> {
     driver: CompositorDriver,
     prewarm: Option<JobLane>,
     awaiting_pipelines: bool,
+    content_yield: ContentYield,
     main_target: CompositorTarget,
     output: SurfaceOutput,
     frame_scene: Option<SceneTransaction>,
@@ -1039,6 +1040,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             driver,
             prewarm,
             awaiting_pipelines: false,
+            content_yield: ContentYield::default(),
             main_target,
             output,
             frame_scene: None,
@@ -1309,6 +1311,24 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     }
 }
 
+const FALLBACK_UI_PERIOD_NS: u64 = 16_666_667;
+
+#[derive(Default)]
+struct ContentYield {
+    since_ns: Option<u64>,
+}
+
+impl ContentYield {
+    fn until(&mut self, content_due: bool, now_ns: u64, period_ns: u64) -> Option<u64> {
+        if !content_due {
+            self.since_ns = None;
+            return None;
+        }
+        let until_ns = self.since_ns.get_or_insert(now_ns).saturating_add(period_ns);
+        (now_ns < until_ns).then_some(until_ns)
+    }
+}
+
 impl<App: CtkApp> CompositorLoop<App> {
     fn render_frame(&mut self) -> Option<u64> {
         if self.presents && composition_awaits_pipelines(&mut self.driver.renderer, &mut self.driver.composition, &self.device, self.prewarm.as_ref()) {
@@ -1394,6 +1414,13 @@ impl<App: CtkApp> CompositorLoop<App> {
         } else {
             false
         };
+
+        let yields_to_content = slot_open && paired.is_none() && !canvas_requires_commit && self.configure.pending.is_none();
+        let content_due = yields_to_content && self.shared.canvas_geometry.content_frame_due();
+        let period_ns = self.shared.compositor.ui_clock.refresh().unwrap_or(FALLBACK_UI_PERIOD_NS);
+        if let Some(until_ns) = self.content_yield.until(content_due, now_ns, period_ns) {
+            return Some(until_ns);
+        }
 
         if slot_open && paired.is_none() && let (Some(frame), Some(cfg)) = (render_frame, ready_configure) {
             self.shared.canvas_geometry.offer_frame(CanvasPair {
@@ -1682,7 +1709,7 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         let presented = self.main_target.past_presentations();
         if !presented.is_empty() {
-            self.shared.record_presented(self.shared.compositor.ui_clock.refresh().unwrap_or(16_666_667), presented, []);
+            self.shared.record_presented(self.shared.compositor.ui_clock.refresh().unwrap_or(FALLBACK_UI_PERIOD_NS), presented, []);
         }
         if submitted_slot_ns != 0 {
             self.last_submitted_present_ns = submitted_slot_ns;
@@ -1958,6 +1985,19 @@ mod tests {
 
     use super::*;
     use crate::pacing::{INITIAL_LATCH_LEAD_NS, PresentationClock, TestPresentationClock, UiLatchPacer};
+
+    #[test]
+    fn a_ui_frame_yields_to_a_due_canvas_frame_for_at_most_one_refresh() {
+        let period = 8_333_333;
+        let mut content = ContentYield::default();
+        assert_eq!(content.until(false, 1_000, period), None, "nothing due: the UI frame goes now");
+        assert_eq!(content.until(true, 2_000, period), Some(2_000 + period), "a queued stroke frame goes to the GPU first");
+        assert_eq!(content.until(true, 2_000 + period / 2, period), Some(2_000 + period), "the yield keeps its first deadline");
+        assert_eq!(content.until(true, 2_000 + period, period), None, "a canvas frame that never submits holds the UI one refresh at most");
+        assert_eq!(content.until(true, 2_000 + 3 * period, period), None);
+        assert_eq!(content.until(false, 2_000 + 3 * period, period), None);
+        assert_eq!(content.until(true, 2_000 + 4 * period, period), Some(2_000 + 5 * period), "the next stroke frame starts a new yield");
+    }
 
     #[test]
     fn late_latch_targets_about_two_ms_before_next_presentation_and_skips_submitted_slot() {

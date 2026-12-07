@@ -12,7 +12,7 @@ use ctk::{
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +221,7 @@ pub struct CanvasGeometryGate {
     offer_sink: Mutex<Option<CanvasOfferSink>>,
     compositor: Mutex<Option<Arc<dyn LoopWaker>>>,
     signals: AtomicU8,
+    content_frames: AtomicUsize,
 }
 
 const CANVAS_READY: u8 = 1;
@@ -288,6 +289,21 @@ impl CanvasGeometryGate {
 
     pub fn request_parent_commit(&self) {
         self.signal(PARENT_COMMIT);
+    }
+
+    pub fn content_frame_queued(&self) {
+        self.content_frames.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn content_frames_submitted(&self, submitted: usize) {
+        let before = self.content_frames.try_update(Ordering::AcqRel, Ordering::Acquire, |queued| Some(queued.saturating_sub(submitted)));
+        if before.is_ok_and(|queued| queued != 0 && queued <= submitted) {
+            self.signal(CANVAS_READY);
+        }
+    }
+
+    pub(crate) fn content_frame_due(&self) -> bool {
+        self.content_frames.load(Ordering::Acquire) != 0
     }
 
     fn signal(&self, signal: u8) {
@@ -1542,6 +1558,24 @@ mod tests {
         gate.register_owner(0);
         assert!(gate.commit_parent_only(|| {}));
         assert!(gate.commit_frame(third, || {}));
+    }
+
+    #[test]
+    fn content_frames_stay_due_until_the_last_queued_one_is_submitted_and_then_wake_the_ui() {
+        let gate = CanvasGeometryGate::default();
+        assert!(!gate.content_frame_due());
+        gate.content_frame_queued();
+        gate.content_frame_queued();
+        assert!(gate.content_frame_due());
+        gate.content_frames_submitted(1);
+        assert!(gate.content_frame_due(), "a second queued stroke frame keeps the UI yielding");
+        assert_eq!(gate.take_signals(), None);
+        gate.content_frames_submitted(1);
+        assert!(!gate.content_frame_due());
+        assert_eq!(gate.take_signals(), Some(false), "the last submission wakes the UI frame that yielded");
+        gate.content_frames_submitted(1);
+        assert!(!gate.content_frame_due());
+        assert_eq!(gate.take_signals(), None, "a report without a queued frame neither underflows nor wakes");
     }
 
     #[test]

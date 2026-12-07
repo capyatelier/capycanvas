@@ -369,6 +369,14 @@ impl WakeHost for OwnerWakeHost {
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
         self.signals.push(OwnerSignal::Local(work));
     }
+
+    fn canvas_frame_queued(&self) {
+        self.geometry_gate.content_frame_queued();
+    }
+
+    fn canvas_frames_submitted(&self, frames: usize) {
+        self.geometry_gate.content_frames_submitted(frames);
+    }
 }
 
 pub struct OwnerInit {
