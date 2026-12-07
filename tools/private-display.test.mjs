@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chromeEnvironment, mutterCommand} from './private-display.mjs';
+import {chromeEnvironment, hideOtherGpus, mutterCommand} from './private-display.mjs';
 
 const session = {
   HOME: '/home/painter', DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0', XDG_RUNTIME_DIR: '/run/user/1000', XAUTHORITY: '/run/user/1000/xauth',
@@ -35,4 +35,9 @@ test('the launcher refuses to use the session display', () => {
 test('the private compositor is headless Mutter on a unique Wayland socket without X11', () => {
   assert.deepEqual(mutterCommand('capy-web-1'),
     ['mutter', '--headless', '--wayland', '--no-x11', '--virtual-monitor=1440x900@60', '--wayland-display=capy-web-1']);
+});
+
+test('Chrome sees only the GPU the private compositor runs on', () => {
+  const nodes = ['null', 'nvidia0', 'nvidia1', 'nvidia2', 'nvidiactl', 'nvidia-uvm', 'dri'];
+  assert.deepEqual(hideOtherGpus(nodes, '1'), ['--ro-bind', '/dev/null', '/dev/nvidia0', '--ro-bind', '/dev/null', '/dev/nvidia2']);
 });

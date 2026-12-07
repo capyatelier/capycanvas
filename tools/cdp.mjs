@@ -186,14 +186,15 @@ export async function launchChrome(args, {executable = process.env.CHROME || 'go
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'capy-chrome-'));
   const profile = kept ?? join(directory, 'profile');
   const headless = args.some(arg => arg.startsWith('--headless'));
-  let environment, closeDisplay, chrome;
+  let environment, closeDisplay, launcher = [], chrome;
   try {
     if (process.platform === 'linux') {
       if (headless) environment = chromeEnvironment({directory});
-      else ({environment, close: closeDisplay} = await startPrivateDisplay(directory));
+      else ({environment, close: closeDisplay, launcher} = await startPrivateDisplay(directory));
       await mkdir(environment.HOME, {recursive: true});
     }
-    chrome = spawn(executable, ['--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
+    const [program, ...prefix] = [...launcher, executable];
+    chrome = spawn(program, [...prefix, '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
       '--no-default-browser-check', '--password-store=basic', '--disable-crash-reporter',
       ...(closeDisplay ? ['--ozone-platform=wayland'] : []), ...args, 'about:blank'],
       {stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], env: environment});

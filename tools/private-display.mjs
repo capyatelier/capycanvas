@@ -1,7 +1,7 @@
 import {spawn} from 'node:child_process';
 import {randomBytes} from 'node:crypto';
-import {existsSync, openSync, closeSync} from 'node:fs';
-import {mkdir} from 'node:fs/promises';
+import {closeSync, existsSync, openSync, readdirSync, readFileSync} from 'node:fs';
+import {mkdir, readFile} from 'node:fs/promises';
 import {once} from 'node:events';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -11,6 +11,11 @@ const monitor = '1440x900@60';
 const sessionSocket = environment => environment.WAYLAND_DISPLAY && resolve(environment.XDG_RUNTIME_DIR ?? '/', environment.WAYLAND_DISPLAY);
 
 export const mutterCommand = name => ['mutter', '--headless', '--wayland', '--no-x11', `--virtual-monitor=${monitor}`, `--wayland-display=${name}`];
+
+export function hideOtherGpus(nodes, selectedMinor) {
+  const hidden = nodes.filter(node => /^nvidia\d+$/.test(node) && node !== `nvidia${selectedMinor}`);
+  return hidden.flatMap(node => ['--ro-bind', '/dev/null', `/dev/${node}`]);
+}
 
 export function chromeEnvironment({session = process.env, directory, name}) {
   const home = join(directory, 'home');
@@ -48,8 +53,11 @@ export async function startPrivateDisplay(directory, {session = process.env, tim
   for (const deadline = Date.now() + timeout; !existsSync(socket); await new Promise(resolve => setTimeout(resolve, 100))) {
     if (compositor.exitCode !== null || compositor.signalCode !== null || Date.now() > deadline) {
       await close();
-      throw Error(`The private display did not start; see ${join(directory, 'mutter.log')}`);
+      throw Error(`The private display did not start: ${(await readFile(join(directory, 'mutter.log'), 'utf8')).slice(-1000)}`);
     }
   }
-  return {environment, close};
+  const bus = readFileSync(join(directory, 'gpu'), 'utf8').trim();
+  const minor = readFileSync(`/proc/driver/nvidia/gpus/0000:${bus}/information`, 'utf8').match(/Device Minor:\s*(\d+)/)?.[1];
+  const launcher = ['bwrap', '--die-with-parent', '--dev-bind', '/', '/', ...hideOtherGpus(readdirSync('/dev'), minor), '--'];
+  return {environment, close, launcher};
 }
