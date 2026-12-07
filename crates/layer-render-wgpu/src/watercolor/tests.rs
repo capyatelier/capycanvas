@@ -358,6 +358,38 @@ fn dabs_within_a_cell_on_a_straight_steady_run_join_one_swept_dab_with_the_same_
 }
 
 #[test]
+fn a_broad_brush_joins_dabs_up_to_a_quarter_of_its_half_width_within_four_sample_periods() {
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
+    let mut style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    style.diameter = 512.;
+    let mut dab = crate::tests::test_dab([1024.; 2], [0.5; 4], brush.flow);
+    dab.radii = [256.; 2];
+    dab.contact[0] = 1.0;
+    dab.previous_contact = [0.; 4];
+    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+    let (mut joined, mut separate) = (Vec::new(), Vec::new());
+    for step in 0..=64 {
+        if step > 0 {
+            dab.motion = [15., 0.];
+            dab.center.x += 15.;
+            dab.previous_contact[0] = 1. / 960.;
+        }
+        let gpu = record.advance(&dab, &style).unwrap().0;
+        separate.push(gpu);
+        record.admit(gpu, &mut joined);
+    }
+    record.release(&mut joined);
+    assert!(joined.len() * 3 <= separate.len() + 3, "{} of {} dabs", joined.len(), separate.len());
+    for dab in &joined[1..] {
+        assert!(dab.sweep[0] <= 0.25 * dab.rb + 15. / super::CELL_PIXELS as f32, "{dab:?}");
+        assert!(dab.exposure <= 4.0 + 1e-4, "{dab:?}");
+    }
+    let sum = |dabs: &[super::Dab], f: fn(&super::Dab) -> f32| dabs.iter().map(f).sum::<f32>();
+    assert!((sum(&joined, |d| d.sweep[0]) - sum(&separate, |d| d.sweep[0])).abs() < 1e-3);
+    assert!((sum(&joined, |d| d.exposure) - sum(&separate, |d| d.exposure)).abs() < 1e-4);
+}
+
+#[test]
 fn first_contact_takes_the_pen_lean_and_keeps_its_heading_at_rest() {
     let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash);
     let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);

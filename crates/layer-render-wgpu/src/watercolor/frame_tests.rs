@@ -4261,6 +4261,7 @@ fn backlogged_512_pixel_wash() -> (WgpuRasterizer, Document, RasterRevision) {
     let contacts: Vec<_> = (0..900).map(|i| {
         let mut dab = blue([48. + 1.85 * i as f32, 384.], 256.);
         dab.motion = [if i == 0 { 0. } else { 1.85 }, 0.];
+        dab.contact[0] = if i % 2 == 0 { 1. } else { 0.97 };
         dab
     }).collect();
     let batch = DabBatch {

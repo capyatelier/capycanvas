@@ -1447,6 +1447,23 @@ stroke still needs per-frame batching.
 | Owner diagonal 479 px | 1.09 → 1.09 | — |
 | Owner scrub 396 px | 2.25 → 2.00 | — |
 
+### Broad Watercolor dabs joined over a quarter width
+
+Measured 2026-12-06 with three quiet trials per row against `b87d2249ee`, counting
+updates that add GPU dabs of the current stroke while the pen is down. A broad
+brush now joins dabs over up to a quarter of its narrowest half-width, within the
+same straight, steady-run and four-sample limits. Contact GPU time per draw fell
+55% for the Round Wash and 63% for the owner diagonal on TCL TAB 11 Gen 2.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/M2/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 1.60 → 2.90 |
+| Owner diagonal 479 px | 1.09 → 2.95 |
+| Owner scrub 396 px | 2.00 → 20.0 |
+| Detail Round 32 px, R5 scene strokes | 112.1 → 111.8 |
+| Detail Round 20 px, ten-second tier stroke | 3.50 → 3.40 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One

@@ -394,12 +394,13 @@ impl StrokeRecord {
 const SPAN_EXPOSURE: f32 = 4.0;
 const SPAN_CHORD: f32 = 0.9;
 const SPAN_POSE: f32 = 0.985;
+const SPAN_BROAD: f32 = 0.25;
 
 #[derive(Clone, Copy, Debug)]
 struct Span { dab: Dab, arc: f32, narrowest: f32, step: f32 }
 
 impl Span {
-    fn limit(narrowest: f32) -> f32 { (0.5 * narrowest).min(1.0) }
+    fn limit(narrowest: f32) -> f32 { (0.5 * narrowest).min(1.0).max(SPAN_BROAD * narrowest) }
 
     fn open(dab: Dab) -> Option<Self> {
         let step = dab.sweep[0].hypot(dab.sweep[1]);
