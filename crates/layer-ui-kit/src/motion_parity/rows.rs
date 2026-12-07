@@ -96,8 +96,6 @@ pub(super) fn all() -> Vec<Row> {
             want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::bottom_sheet via Presented::BottomSheet (layer-ui dialog_presentation_in: Alert -> CanvasPanel at <= 450 wide or <= 360 tall)", bottom_sheet) },
         Row { id: "dialog.bottom.drag", gtk: "adw-bottom-sheet.c:1250-1254,1350-1380 (swipe tracker, touch only without a drag handle, stops 0 and 1, overshoot past open)",
             trigger: "finger drag down on a bottom sheet", want: BOTTOM_SHEET, ctk: C::Ctk("ctk SwipeTrack on MotionTokens.bottom_sheet, overshooting (kit FormHost, app dialog_swipe_claim)", sheet_drag) },
-        Row { id: "dialog.bottom.corners", gtk: "_bottom-sheet.scss:10,30 (border-radius 100ms ease-out, box-shadow 250ms ease)", trigger: "bottom sheet reaches the top edge",
-            want: want(timed(100.0, CSS_EASE_OUT), T::Size), ctk: C::Missing("ctk sheets keep their corners") },
         Row { id: "nav.push", gtk: "adw-navigation-view.c:22,2152 (pages slide over the previous page, which dims)", trigger: "open a subpage in Preferences, Export, Shortcuts or the workspace manager",
             want: NAVIGATION, ctk: C::Ctk("ctk PageStack StackTransition::Over (remembered page beneath, dimmed)", swipe_back) },
         Row { id: "nav.pop", gtk: "adw-navigation-view.c:22,2152", trigger: "Back on a dialog subpage", want: NAVIGATION, ctk: C::Ctk("ctk PageStack StackTransition::Over (leaving page replayed on top)", swipe_back) },

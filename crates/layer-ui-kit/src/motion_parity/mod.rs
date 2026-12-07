@@ -44,7 +44,6 @@ pub(super) struct Have { pub curve: Ctk, pub travel: Travel, pub pivot: Pivot, p
 
 pub(super) enum Counterpart {
     Ctk(&'static str, fn() -> Have),
-    Missing(&'static str),
     CtkOnly(&'static str),
     Deliberate(&'static str, fn() -> Have),
 }
@@ -134,7 +133,7 @@ const MOTION_MARKERS: [&str; 22] = [
     "Revealer::new", "Revealer::builder", "Stack::builder",
 ];
 const SITE_EXCLUSIONS: [&str; 7] = ["x:poll", "x:layout-wait", "x:frame-schedule", "x:capture", "x:no-motion", "x:input-driven", "x:shared-policy"];
-const STYLE_EXCLUSIONS: [&str; 2] = ["x:widget-unused", "x:no-motion"];
+const STYLE_EXCLUSIONS: [&str; 3] = ["x:widget-unused", "x:no-motion", "x:bottom-bar-only"];
 
 fn motion_sites() -> Vec<String> {
     let mut sites = Vec::new();
@@ -162,7 +161,7 @@ fn known(disposition: &str, ids: &[&str], exclusions: &[&str]) -> bool {
     exclusions.contains(&disposition) || disposition.strip_prefix("rows:").is_some_and(|prefix| ids.iter().any(|id| id.starts_with(prefix)))
 }
 
-const PINNED_FAILING: usize = 1;
+const PINNED_FAILING: usize = 0;
 const PINNED_DELIBERATE: usize = 6;
 
 #[test]
@@ -173,7 +172,6 @@ fn every_gtk_animation_row_matches_ctk_motion_or_is_pinned() {
     for row in &rows {
         match &row.ctk {
             Counterpart::Ctk(site, have) => if let Some(why) = mismatch(&row.want, &have()) { failing.push(format!("{} on {} ({}; ctk {site}): {why}", row.id, row.trigger, row.gtk)); },
-            Counterpart::Missing(reason) => failing.push(format!("{} on {} ({}): ctk does not animate: {reason}", row.id, row.trigger, row.gtk)),
             Counterpart::Deliberate(reason, have) => if let Some(why) = mismatch(&row.want, &have()) { deliberate.push(format!("{} ({}): {why} [{reason}]", row.id, row.gtk)); },
             Counterpart::CtkOnly(reason) => assert!(!reason.is_empty(), "{} needs a ctk-only justification", row.id),
         }

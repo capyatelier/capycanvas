@@ -4,8 +4,8 @@ style.css	172e5527cd2b10f8	rows:app.zen_fade
 style.css	09c620dbfc87e504	rows:app.document_tab
 style.css	679fc9542ebe0325	rows:app.picker_none
 libadwaita-1.9.4/src/stylesheet/widgets/_checks.scss:22	transition: $button_transition	rows:button.background
-libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:10	transition: border-radius 100ms ease-out, box-shadow 250ms ease	rows:dialog.bottom.corners
-libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:30	transition: border-radius 100ms ease-out	rows:dialog.bottom.corners
+libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:10	transition: border-radius 100ms ease-out, box-shadow 250ms ease	AdwDialog bottom sheets never change radius or shadow: adw-bottom-sheet.c sets bottom-bar only through set_bottom_bar, which adw-dialog.c never calls, and _bottom-sheet.scss:105-139 changes radius and shadow only under .bottom-bar	x:bottom-bar-only
+libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:30	transition: border-radius 100ms ease-out	AdwDialog bottom sheets never change radius or shadow: adw-bottom-sheet.c sets bottom-bar only through set_bottom_bar, which adw-dialog.c never calls, and _bottom-sheet.scss:105-139 changes radius and shadow only under .bottom-bar	x:bottom-bar-only
 libadwaita-1.9.4/src/stylesheet/widgets/_bottom-sheet.scss:40	focus-ring($transition: $button_transition)	rows:focus.ring
 libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:26	focus-ring($transition: $button_transition)	rows:focus.ring
 libadwaita-1.9.4/src/stylesheet/widgets/_buttons.scss:116	focus-ring($outer: true, $transition: $button_transition)	rows:focus.ring
