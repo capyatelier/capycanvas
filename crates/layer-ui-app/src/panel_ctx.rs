@@ -111,7 +111,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme: &f.theme, drawers: f.drawers,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, panel_clip: body, viewport: f.viewport, scrollbar: f.scrollbars,
+            output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(),
         };
         let card = pctx.layer_card().map(|card| {
@@ -189,7 +189,7 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
-    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbar: Option<ctk::widget::ScrollbarPresentation>,
+    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
 }
 
@@ -423,7 +423,7 @@ impl<'a> PanelContentContext<'a> {
         });
         let scope = guard.scope;
         let res = f(self, scope);
-        if let Some(presentation) = self.scrollbar && scope.max_scroll_y > 0.5 {
+        if let Some(presentation) = self.scrollbars.presentation(key, self.scroll_state.is_some_and(ScrollView::has_active_drag)) && scope.max_scroll_y > 0.5 {
             let state = self.interaction_for_part(&PanelPartKey::Scrollbar(key), None);
             if let Some(track) = self.paint.end_scroll_with_bar(guard, viewport, CapyClass, state, presentation, self.theme) {
                 let hit = self.register_part(PanelPart::Scrollbar { key, track });

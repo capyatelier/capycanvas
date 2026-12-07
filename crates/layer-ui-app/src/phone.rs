@@ -324,7 +324,7 @@ impl PhoneMenuComponent {
         self.nav.show_page(ctk::hash_key(route.name()));
         let content = PhoneMenuContent {
             view, frame: &frame, route: &route, parent: parent.as_ref(), reveal: self.nav.reveal(), close_width: view.close_width,
-            viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), shows_scrollbar: f.scrollbars.is_some(), pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
+            viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), scrollbars: f.scrollbars, pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);
         let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);

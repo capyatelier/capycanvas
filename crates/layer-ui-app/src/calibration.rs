@@ -114,7 +114,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
         side: None, form: form(calibration), scroll: state.calibration.form.scroll(), pool: &state.allocator,
         scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None,
-        shows_scrollbar: frame.scrollbars.is_some(),
+        scrollbars: frame.scrollbars,
         footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
             button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
             button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },

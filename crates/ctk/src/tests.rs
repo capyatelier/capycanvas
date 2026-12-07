@@ -3612,10 +3612,12 @@ fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_
 fn l15_a_touch_primary_shell_hides_scrollbars_until_a_mouse_is_seen() {
     use crate::{MouseButton, PointerSource, PrimaryInput, WindowShell};
     let touch: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Touch);
-    assert_eq!((touch.mouse_input(), touch.scrollbars()), (Some(false), None), "a touch-first window starts without scrollbars");
+    let key = crate::ScrollAreaKey(1);
+    assert_eq!((touch.mouse_input(), touch.scrollbars().presentation(key, false)), (Some(false), None), "a touch-first window starts without scrollbars");
+    assert!(touch.scrollbars().presentation(key, true).is_some(), "a touch scroll reveals its scroller");
     let mut touch = touch;
     touch.observe_input_device(PointerSource::Mouse { button: MouseButton::Primary });
-    assert!(touch.scrollbars().is_some(), "a mouse brings scrollbars back");
+    assert!(touch.scrollbars().presentation(key, false).is_some(), "a mouse brings scrollbars back");
     let unknown: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
     assert_eq!(unknown.mouse_input(), None, "a window without a declared primary input has observed none");
 }

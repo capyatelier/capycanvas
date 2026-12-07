@@ -206,20 +206,6 @@ impl HostState {
             cached_theme: RefCell::new(None),
         }
     }
-    pub(crate) fn observe_input_device(&mut self, source: PointerSource) -> bool {
-        let prior = self.shell.observe_input_device(source);
-        self.follow_input_device(prior)
-    }
-    pub(crate) fn observe_wheel(&mut self) -> bool {
-        let prior = self.shell.observe_wheel();
-        self.follow_input_device(prior)
-    }
-    fn follow_input_device(&mut self, prior: Option<bool>) -> bool {
-        let mouse = self.shell.mouse_input() == Some(true);
-        if prior == Some(mouse) { return false; }
-        self.panels.show_scroll_indicators(mouse);
-        !mouse || prior.is_some()
-    }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
         self.layout.theme.unwrap_or_else(|| self.resolved_theme(dark))
     }
@@ -296,7 +282,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool,
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
-    pub(crate) want_inventory: bool, pub(crate) scrollbars: Option<ctk::widget::ScrollbarPresentation>,
+    pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,
 }
@@ -884,7 +870,7 @@ impl WorkspaceHost {
             return self.open_text_edit_menu(node, Rect::new(event.pos[0], event.pos[1], 1.0, 1.0), now_ns);
         }
         let ctx_layout = layout.clone();
-        let scrollbar_changed = self.state.observe_input_device(event.source);
+        let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion { .. })),
@@ -898,7 +884,7 @@ impl WorkspaceHost {
         modifiers: KeyModifiers, now_ns: u64,
     ) -> UiEventOutcome {
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
-        let scrollbar_changed = source.is_some_and(|s| self.state.observe_input_device(s));
+        let scrollbar_changed = source.is_some_and(|s| self.state.shell.observe_input_device(s));
         let drag = self.has_active_drag();
         if let Some(pt) = pos.filter(|_| source.is_none_or(ctk::allows_hover)) && !drag {
             let mut hover_menu_out = WindowOutcome::default();
@@ -1155,7 +1141,7 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn scroll_event_for_scene(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
-        let revealed = self.state.observe_wheel();
+        let revealed = self.state.shell.observe_wheel();
         let mut out = self.route_scroll(pos, delta, modifiers, now_ns, scene_seq, captured);
         out.needs_rebuild |= revealed;
         out
@@ -1234,7 +1220,7 @@ impl WorkspaceHost {
         let had_capture = self.components.has_capture();
         let geometry_seq = if down || scene_seq != 0 { scene_seq } else { self.inputs.presented_seq() };
         let Some(layout) = self.input_layout_at(geometry_seq, captured) else { return UiEventOutcome::default() };
-        let scrollbar_changed = self.state.observe_input_device(event.source);
+        let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let origin = if down {
             self.pending_layer_context = None;
             self.sync_popup_viewport(layout.viewport);
@@ -1305,7 +1291,7 @@ impl WorkspaceHost {
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
-        win.needs_rebuild |= self.state.panels.update_scroll_hover(self.components.hovered().map(|(_, hit)| hit.mount));
+        win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings);
         self.reconcile_closed_menu(&mut win);
         if !self.components.has_capture() { self.inputs.release(); }
         let mut out = UiEventOutcome::default();

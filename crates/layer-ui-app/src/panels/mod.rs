@@ -581,7 +581,7 @@ impl PanelBody {
     }
 }
 
-struct PanelInstance { slot: PanelSlot, panel: Panel, is_primary: bool, show_indicator: bool, body: PanelBody, order: u64 }
+struct PanelInstance { slot: PanelSlot, panel: Panel, is_primary: bool, body: PanelBody, order: u64 }
 
 fn instance_scroll_key(panel: Panel, mount: MountId, primary: bool) -> ScrollAreaKey {
     if primary { scroll_keys::for_panel(panel) } else { ScrollAreaKey(hash_key((mount, panel))) }
@@ -597,7 +597,6 @@ struct BubbleScrollAnchor {
 #[derive(Default)]
 pub(crate) struct PanelRegistry {
     instances: HashMap<MountId, PanelInstance>,
-    hovered_mount: Option<MountId>,
     rename_owner: Option<MountId>,
     pending_rename_mount: Option<MountId>,
     palette_name_owner: Option<MountId>,
@@ -607,15 +606,6 @@ pub(crate) struct PanelRegistry {
 }
 
 impl PanelRegistry {
-    pub(crate) fn show_scroll_indicators(&mut self, mouse: bool) {
-        for panel in self.instances.values_mut().filter(|p| p.body.scroll().is_some()) { panel.show_indicator = mouse; }
-    }
-
-    pub(crate) fn update_scroll_hover(&mut self, mount: Option<MountId>) -> bool {
-        if mount == self.hovered_mount { return false; }
-        std::mem::replace(&mut self.hovered_mount, mount).and_then(|old| self.instances.get_mut(&old))
-            .is_some_and(|panel| std::mem::take(&mut panel.show_indicator))
-    }
     pub fn new() -> Self { Self::default() }
     pub(crate) fn tearing_choice_mounts(&self) -> impl Iterator<Item = ComponentKey> + '_ {
         self.instances.values().filter_map(|instance| {
@@ -693,7 +683,7 @@ impl PanelRegistry {
 
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
-        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>, mouse_scrollbars: bool,
+        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
     ) {
         let rename_requested = snapshot.is_some_and(|s| s.document.layer_tools.rename_layer.is_some());
         let had_layers = rename_requested && self.instances.values().any(|i| i.panel == Panel::Layers);
@@ -744,9 +734,8 @@ impl PanelRegistry {
                 if let PanelBody::Layers(layers) = &mut body { layers.revealed = Some((anchor.target.1, anchor.target.2)); }
             }
             new_mounts.push(mount);
-            let show_indicator = mouse_scrollbars && body.scroll().is_some();
             self.mounted += 1;
-            self.instances.insert(mount, PanelInstance { slot, panel, is_primary, show_indicator, body, order: self.mounted });
+            self.instances.insert(mount, PanelInstance { slot, panel, is_primary, body, order: self.mounted });
             created.push(mount);
         }
         let orphaned: Vec<_> = self.instances.values().map(|i| i.panel).filter(|&panel| self.primary_mount(panel).is_none()).collect();
@@ -818,9 +807,6 @@ impl PanelRegistry {
     pub fn paint_panel<'a>(&'a self, mount: MountId, ctx: &mut PanelContentContext<'a>, body: Rect) {
         let Some(inst) = self.instances.get(&mount) else { return };
         ctx.scroll_state = inst.body.scroll();
-        if let Some(presentation) = &mut ctx.scrollbar && inst.show_indicator {
-            *presentation = ctk::widget::ScrollbarPresentation::Always;
-        }
         ctx.slider_overrides = inst.body.sliders();
         if let PanelBody::Proof(p) = &inst.body && let Some(s) = p.optimistic_sdr() {
             ctx.optimistic_sdr = Some(s);

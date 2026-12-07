@@ -35,7 +35,7 @@ fn submit(view: &WorkspaceView, fields: &FormHost<D>) -> Option<UiAction> {
 }
 
 pub(super) fn prompt<'a>(
-    view: &'a WorkspaceView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+    view: &'a WorkspaceView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
     let prompt = view.prompt.as_ref().filter(|_| !inline_rename(view))?;
     let intent = prompt.dialog_intent();
@@ -52,7 +52,7 @@ pub(super) fn prompt<'a>(
     Some(PageDialog {
         name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
-        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })

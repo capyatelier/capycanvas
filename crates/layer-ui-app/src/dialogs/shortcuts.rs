@@ -197,7 +197,7 @@ pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Op
 }
 
 pub(super) fn sheet<'a>(
-    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
     let (intent, form, height) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker, fields), PageHeight::Natural) }
         else if let Some(editor) = editor(view) { (editor.dialog, editor_form(view, editor), PageHeight::Content) }
@@ -216,7 +216,7 @@ pub(super) fn sheet<'a>(
         name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
         start: None, end: Some(close), footer: Default::default(), height, side: None,
         form, style: FormStyle::Preferences,
-        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("shortcut-sheet", title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })
@@ -280,7 +280,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
 }
 
 pub(super) fn import_prompt<'a>(
-    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+    view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
     let preview = view.keymap.import.as_ref().filter(|_| shown(view))?;
     let intent = view.keymap.import_dialog;
@@ -297,7 +297,7 @@ pub(super) fn import_prompt<'a>(
         name: &preview.heading, title: &preview.heading, intent, natural: [0.0; 2], presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None,
         form: Form { blocks: vec![FormBlock::Note(&preview.body)] }, style: FormStyle::Compact,
-        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
+        scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("keymap-import", &preview.title)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })
@@ -689,7 +689,8 @@ mod tests {
             cancel_label: "Cancel".into(), import_label: "Import".into(), added: Vec::new(), changed: Vec::new(), removed: Vec::new(), unavailable: Vec::new() });
         let (fields, pool) = (FormHost::default(), ctk::StableTransformPool::default());
         assert!(!page_form(&view, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Note(text) if *text == "Adds 2 shortcuts")));
-        let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating, &pool, false).expect("an alert layer");
+        let scrollbars = ctk::ScrollbarReveal::default();
+        let prompt = import_prompt(&view, &fields, layer_ui::DialogPresentation::Floating, &pool, &scrollbars).expect("an alert layer");
         assert_eq!((prompt.title, prompt.end.map(|end| end.label)), ("Import keymap?", Some("Import")));
         assert_eq!(activate(&view, D::PromptHeader(DialogHeaderAction::Primary), FormTarget::Activate).map(|a| matches!(a,
             Activation::Action(UiAction::Preferences { action: PreferenceAction::ConfirmKeymapImport }))), Some(true));

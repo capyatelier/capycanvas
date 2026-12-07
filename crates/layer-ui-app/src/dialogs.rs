@@ -636,7 +636,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn page(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
     ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
@@ -766,23 +766,23 @@ impl<'a> OpenDialog<'a> {
         Some(PageDialog {
             name, title, intent, natural, height, presentation, start, end, footer, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
-            shows_scrollbar,
+            scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
         })
     }
 
     pub(crate) fn pages(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
     ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
         let prompt = match self {
-            Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, shows_scrollbar),
-            Self::Export(export) => export_preset_prompt(export, fields, presentation, pool, shows_scrollbar),
-            Self::Preferences(view) => shortcuts::sheet(view, fields, presentation, pool, shows_scrollbar)
-                .or_else(|| shortcuts::import_prompt(view, fields, presentation, pool, shows_scrollbar)),
+            Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, scrollbars),
+            Self::Export(export) => export_preset_prompt(export, fields, presentation, pool, scrollbars),
+            Self::Preferences(view) => shortcuts::sheet(view, fields, presentation, pool, scrollbars)
+                .or_else(|| shortcuts::import_prompt(view, fields, presentation, pool, scrollbars)),
             _ => None,
         };
-        self.page(fields, labels, presentation, pool, shows_scrollbar).into_iter().chain(prompt).collect()
+        self.page(fields, labels, presentation, pool, scrollbars).into_iter().chain(prompt).collect()
     }
 
     pub(crate) fn slider(&self, item: DialogItem) -> Option<(&'a NumericControl, f32)> {
@@ -1085,7 +1085,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
 }
 
 fn export_preset_prompt<'a>(
-    export: &'a ExportDialogPublished, fields: &'a FormHost<DialogItem>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
+    export: &'a ExportDialogPublished, fields: &'a FormHost<DialogItem>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
 ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
     let (view, copy) = (&export.view, &export.view.copy);
     if view.page != ExportDialogPage::SavePreset { return None; }
@@ -1101,7 +1101,7 @@ fn export_preset_prompt<'a>(
         end: Some(button(DialogHeaderAction::Primary, &copy.common.save, view.name_valid, CapyButton::Accent)),
         footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::PresetPrompt.key()), slider_key: PropertyTarget::FormSlider,
-        shows_scrollbar, page: ctk::DialogPage { key: ctk::hash_key(("export-preset", export.id)), direction: std::cmp::Ordering::Equal,
+        scrollbars, page: ctk::DialogPage { key: ctk::hash_key(("export-preset", export.id)), direction: std::cmp::Ordering::Equal,
             transform: pool.id_for(PropertyTarget::DialogPage(layer)) },
     })
 }

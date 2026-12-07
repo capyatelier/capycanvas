@@ -13,7 +13,6 @@ use crate::paint::{ButtonParent, MountedButton, MountedFocus, PaintCtx};
 use crate::paint::ScrollSpec;
 use crate::style::{Border, ButtonCatalog, DialogCatalog, DialogStyle, ScrollbarCatalog, TextInputCatalog, TypeStyle};
 use crate::tree::StableTransformPool;
-use crate::widget::ScrollbarPresentation;
 use crate::text_edit::{
     KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB, KEYSYM_UP, ImeEvent, KeyPress,
     activation_key,
@@ -388,7 +387,7 @@ pub struct DialogScrollArea<'a, K, C> {
     pub class: C,
     pub viewport: Rect,
     pub content_height: f32,
-    pub shows_scrollbar: bool,
+    pub scrollbars: &'a crate::ScrollbarReveal,
 }
 
 impl crate::ScrollView {
@@ -396,12 +395,12 @@ impl crate::ScrollView {
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, target: T,
         content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
-        let DialogScrollArea { pool, key, class, viewport, content_height, shows_scrollbar } = area;
+        let DialogScrollArea { pool, key, class, viewport, content_height, scrollbars } = area;
         let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset_y() };
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
-        if shows_scrollbar {
-            ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, ScrollbarPresentation::Always, theme);
+        if let Some(presentation) = scrollbars.presentation(self.key(), self.has_active_drag()) {
+            ctx.end_scroll_with_bar(guard, viewport, class, Interaction::NONE, presentation, theme);
         } else {
             ctx.end_scroll(guard);
         }

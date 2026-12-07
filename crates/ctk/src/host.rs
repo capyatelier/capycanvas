@@ -37,6 +37,19 @@ pub struct EventOutcome<Op> {
 
 pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScrollbarReveal { mouse: Option<bool>, hovered: Option<crate::ScrollAreaKey>, left: Vec<crate::ScrollAreaKey> }
+
+impl ScrollbarReveal {
+    pub fn presentation(&self, key: crate::ScrollAreaKey, scrolling: bool) -> Option<ScrollbarPresentation> {
+        match self.mouse {
+            Some(false) => scrolling.then_some(ScrollbarPresentation::Always),
+            Some(true) if !self.left.contains(&key) => Some(ScrollbarPresentation::Always),
+            _ => Some(ScrollbarPresentation::Overlay),
+        }
+    }
+}
+
 impl<Op> Default for EventOutcome<Op> {
     fn default() -> Self {
         Self {
@@ -147,7 +160,7 @@ pub struct WindowShell<PK, PM, G, T, O> {
     canvas_cursor_hint: CursorIcon,
     hovered_cursor: Option<CursorIcon>,
     cursor_device: Option<CursorDevice>,
-    mouse_input: Option<bool>,
+    scrollbars: ScrollbarReveal,
     resting_cursors: Vec<(CursorDevice, Option<CursorIcon>)>,
     capture_cursor: Option<CaptureCursor>,
     hover_sample: Option<HoverSample>,
@@ -170,7 +183,7 @@ pub enum PrimaryInput { Mouse, Touch }
 
 impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     pub fn with_primary_input(mut self, input: PrimaryInput) -> Self {
-        self.mouse_input = Some(input == PrimaryInput::Mouse);
+        self.scrollbars.mouse = Some(input == PrimaryInput::Mouse);
         self
     }
 
@@ -191,7 +204,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
             canvas_cursor_hint: CursorIcon::Default,
             hovered_cursor: None,
             cursor_device: None,
-            mouse_input: None,
+            scrollbars: ScrollbarReveal::default(),
             resting_cursors: Vec::new(),
             capture_cursor: None,
             hover_sample: None,
@@ -231,17 +244,28 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         }
     }
 
-    pub fn scrollbars(&self) -> Option<ScrollbarPresentation> {
-        (self.mouse_input != Some(false)).then_some(ScrollbarPresentation::Overlay)
+    pub fn scrollbars(&self) -> &ScrollbarReveal { &self.scrollbars }
+
+    pub fn mouse_input(&self) -> Option<bool> { self.scrollbars.mouse }
+
+    pub fn observe_input_device(&mut self, source: PointerSource) -> bool { self.observe_mouse(matches!(source, PointerSource::Mouse { .. })) }
+
+    pub fn observe_wheel(&mut self) -> bool { self.observe_mouse(true) }
+
+    fn observe_mouse(&mut self, mouse: bool) -> bool {
+        let prior = self.scrollbars.mouse.replace(mouse);
+        if prior == Some(mouse) { return false; }
+        if mouse { self.scrollbars.left.clear(); }
+        !mouse || prior.is_some()
     }
 
-    pub fn mouse_input(&self) -> Option<bool> { self.mouse_input }
-
-    pub fn observe_input_device(&mut self, source: PointerSource) -> Option<bool> {
-        self.mouse_input.replace(matches!(source, PointerSource::Mouse { .. }))
+    pub fn sync_scroll_hover<A: Clone>(&mut self, areas: &crate::hit::ScrollBindings<A>) -> bool {
+        let hovered = self.hover_sample.and_then(|sample| areas.hit_test(sample.pos)).map(|(_, key, _)| key);
+        let reveal = &mut self.scrollbars;
+        let left = std::mem::replace(&mut reveal.hovered, hovered).filter(|key| Some(*key) != hovered && !reveal.left.contains(key));
+        reveal.left.extend(left);
+        left.is_some() && reveal.mouse == Some(true)
     }
-
-    pub fn observe_wheel(&mut self) -> Option<bool> { self.mouse_input.replace(true) }
 
     pub fn retained_hover(&self) -> Option<([f32; 2], Option<PointerSource>, KeyModifiers)> {
         self.hover_sample.map(|sample| (sample.pos, sample.source, sample.modifiers))

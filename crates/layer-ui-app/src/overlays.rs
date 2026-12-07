@@ -145,7 +145,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let recovery = inputs.read(|ctx| ctx.state().workspace_close_recovery_open);
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
-    let scrollbar = inputs.read(|ctx| ctx.frame().scrollbars.is_some());
+    let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .and_then(|search| Some((search, inputs.current_frame().state().command_search.field())).filter(|(_, field)| field.is_open()));
     let ctx = inputs.current_frame();
@@ -154,7 +154,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, scrollbar)).collect();
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply), editor, &state.allocator, &scrollbars)).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));

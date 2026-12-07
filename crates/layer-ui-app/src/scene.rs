@@ -582,7 +582,7 @@ pub(crate) fn build_scene_inner(
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
     state.panels.sync_mounts(
-        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, state.shell.mouse_input() == Some(true),
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount,
     );
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     if state.popups.is_opener_stale(components.mounts()) {

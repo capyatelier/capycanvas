@@ -12681,7 +12681,9 @@ fn dialog_scrollbars_follow_the_last_input_device() {
         })
     };
     let at = [450., 210.];
-    assert!(thumb(&mut host, 0), "a desktop dialog starts with its scrollbar");
+    assert!(!thumb(&mut host, 0), "before any input a dialog scroller stays hidden like a panel's");
+    host.pointer_hover(Some(at), 0);
+    assert!(thumb(&mut host, 0), "the first mouse reveals it at the next frame");
     assert!(host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 1).needs_rebuild);
     assert!(!thumb(&mut host, 2), "a pen hides the dialog scrollbar");
     assert!(host.pointer_hover(Some(at), 3).needs_rebuild);

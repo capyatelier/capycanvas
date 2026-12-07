@@ -265,7 +265,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         side: view.available.then(|| PanelRail { width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH, form: rail(view, form.field(item(BrushItem::Search)), &search) }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         scroll: form.scroll(), pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
-        shows_scrollbar: frame.scrollbars.is_some(),
+        scrollbars: frame.scrollbars,
         pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
         id: FloatingPanelId::BrushSettings,
         motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())), sheet: view.narrow || view.phone },

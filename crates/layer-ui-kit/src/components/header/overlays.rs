@@ -319,7 +319,7 @@ pub struct PageDialog<'a, I, K> {
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
-    pub shows_scrollbar: bool,
+    pub scrollbars: &'a ctk::ScrollbarReveal,
     pub page: DialogPage,
 }
 
@@ -340,7 +340,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
-    pub shows_scrollbar: bool,
+    pub scrollbars: &'a ctk::ScrollbarReveal,
     pub pad: Option<FloatingPad>,
     pub motion: DialogMotion,
     pub page: DialogPage,
@@ -406,7 +406,7 @@ struct PaneForms<'p, 'a, I, K> {
     pool: &'p StableTransformPool<K>,
     scroll_key: &'p K,
     slider_key: fn(u64) -> K,
-    shows_scrollbar: bool,
+    scrollbars: &'p ctk::ScrollbarReveal,
     parent: NodeId,
     stacked: bool,
     style: FormStyle,
@@ -417,7 +417,7 @@ struct PaneForms<'p, 'a, I, K> {
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, shows_scrollbar: page.shows_scrollbar, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, page: Some(page.page), rows: None }
     }
 }
 
@@ -703,7 +703,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
-        shows_scrollbar: page.shows_scrollbar };
+        scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
         if let Some((side, height)) = leading {
             let top = Rect::new(rect.x, rect.y, rect.width, height);
@@ -782,7 +782,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let column = Rect::new(heading.x, heading.max_y(), width, body.height);
     let height = page.form.height(ctx, theme, width, page.style) + top + chrome.title + bottom;
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: body, content_height: height,
-        shows_scrollbar: page.shows_scrollbar };
+        scrollbars: page.scrollbars };
     page.page.paint(ctx, style, body, |ctx| page.scroll.paint(ctx, theme, area, target, |ctx, _| {
         if chrome.title > 0.0 {
             let title = page_title_style(theme);
@@ -821,7 +821,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let dialog = panel.id.node();
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
-        slider_key: panel.slider_key, shows_scrollbar: panel.shows_scrollbar, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
+        slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
     DialogSurface {
         class: CapyDialog::Floating, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,

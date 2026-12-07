@@ -151,7 +151,7 @@ pub struct PhoneMenuContent<'a, K> {
     pub viewport: [f32; 2],
     pub capy_hit: Rect,
     pub scroll: &'a ScrollView,
-    pub shows_scrollbar: bool,
+    pub scrollbars: &'a ctk::ScrollbarReveal,
     pub pool: &'a StableTransformPool<K>,
     pub scroll_key: K,
 }
@@ -204,7 +204,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
             place_page(content.view, parent, [list.x, list.y + style.pad_y], Some(list.width), &style).0
         });
         let area = DialogScrollArea { pool: content.pool, key: content.scroll_key.clone(), class: crate::CapyClass, viewport: list,
-            content_height: menu.size.height + 2. * style.pad_y, shows_scrollbar: content.shows_scrollbar };
+            content_height: menu.size.height + 2. * style.pad_y, scrollbars: content.scrollbars };
         PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
             |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Phone, &style, [0., 0.], |_| Interaction::NONE) },
             |out, offset| content.scroll.paint(out, theme, area, page_hit, |out, _| {
