@@ -318,7 +318,7 @@ impl Metrics {
     fn chip_class(&self) -> CapyButton { if self.boxed { CapyButton::Raised } else if self.panel { CapyButton::Chip } else { CapyButton::PanelAction } }
     fn chips<'e>(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entries: &'e [FormEntry<'_>], width: f32) -> Vec<(Rect, &'e FormEntry<'e>)> {
         let (mut x, mut y) = (0.0_f32, 0.0_f32);
-        let height = if self.boxed { self.f.field_height } else if self.panel { self.f.chip_height } else { self.control };
+        let height = if self.boxed { self.f.field_height } else if self.panel { self.f.chip_height } else { self.f.pill_height };
         entries.iter().map(|entry| {
             let dot = if entry.marked { self.label.line_height * 0.4 + self.gap } else { 0.0 };
             let w = (theme.button_natural_width(self.chip_class(), ctx.tone, |text| ctx.measure_text(entry.label, text, None).width.ceil()) + dot).min(width);
@@ -454,7 +454,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
             FormControl::Field { unit, steps, .. } => 160.0 + if unit.is_empty() { 0.0 } else { text(unit) + m.gap }
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
-            FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.f.copy_button + m.gap } else { 0.0 },
+            FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.f.copy_button + m.f.copy_margin + m.gap } else { 0.0 },
             FormControl::Value(value) | FormControl::Link(value) => text(value),
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
@@ -1281,7 +1281,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
             }
             FormControl::Fields(fields, icon) => {
-                let reserved = if icon.is_some() { m.f.copy_button + m.gap } else { 0.0 };
+                let reserved = if icon.is_some() { m.f.copy_button + m.f.copy_margin + m.gap } else { 0.0 };
                 let width = (control.width - reserved - m.gap * (fields.len() as f32 - 1.0)) / fields.len().max(1) as f32;
                 for (index, entry) in fields.iter().enumerate() {
                     let input = Rect::new(control.x + index as f32 * (width + m.gap), control.y, width, control.height);
@@ -1290,7 +1290,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     paint_field(ctx, theme, binding, entry, FieldSlot { placeholder: name, rect: input, enabled: row.enabled, class: m.input(), frame: None });
                 }
                 if let Some(icon) = icon {
-                    let button = Rect::new(control.max_x() - m.f.copy_button, control.y + (control.height - m.f.copy_button) * 0.5, m.f.copy_button, m.f.copy_button);
+                    let button = Rect::new(control.max_x() - m.f.copy_button - m.f.copy_margin, control.y + (control.height - m.f.copy_button) * 0.5, m.f.copy_button, m.f.copy_button);
                     let state = bind_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button,
                         |r| labeled_node(Role::Button, "", icon.label, Some(r)));
                     Button::new(CapyButton::Standard, button).icon(icon.icon).state(state).paint(ctx, theme);

@@ -55,7 +55,7 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     let arrow = Rect::new(row.max_x() - style.item_pad_x - style.icon_size, row.y + (row.height - style.icon_size) * 0.5, style.icon_size, style.icon_size);
     out.declare(arrow).icon(style.submenu_icon, style.submenu_color, None).finish();
     let choices: Vec<_> = switcher.choices.iter().enumerate().map(|(index, choice)| layer_ui::WorkspaceChoice { id: index.to_string(), name: choice.label.clone() }).collect();
-    let width = header_workspace_switcher_width(choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)), true, m).min(row.width);
+    let width = header_workspace_switcher_width(choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)), true, m).min(row.width - 2.0 * m.form.phone_switcher_pad);
     let height = (m.control_height + 2. * m.spacing.pad_compact).min(row.height);
     let well = Rect::new(row.x + (row.width - width) * 0.5, row.y + (row.height - height) * 0.5, width, height);
     header_pill(out, theme, CapySurface::HeaderWorkspaces, well, Radii::uniform(height * 0.5), glass);

@@ -121,7 +121,7 @@ fn dialog_areas() -> Vec<Row> {
         row!("edit.number.fill", ".picker-dialog entry.number-entry background alpha(currentColor,.10)", |d| c(d.fg(0.10)), |d| c(d.theme.picker_field_fill())),
         row!("edit.hex.height", ".picker-dialog button.number-value.edit-color-hex min-height 40px", |_d| n(40.0), |d| n(d.theme.metrics.form.readout_height[1])),
         absent!("edit.pick.size", "button.edit-color-pick min 48x48 radius var(--control-radius)", |_d| n(48.0), "the ctk colour editor has no eyedropper button yet; the eyedropper flow is owned by PARITY-4"),
-        src!("edit.copy.size", "button.edit-color-copy min 28x28", |_d| n(28.0), "components/form.rs", "let button = Rect::new(control.max_x() - m.f.copy_button,", |d| n(d.theme.metrics.form.copy_button)),
+        src!("edit.copy.size", "button.edit-color-copy min 28x28", |_d| n(28.0), "components/form.rs", "let button = Rect::new(control.max_x() - m.f.copy_button - m.f.copy_margin,", |d| n(d.theme.metrics.form.copy_button)),
         src!("edit.more.size", "button.edit-color-more min 34x34", |_d| n(34.0), "components/form.rs", "} else { m.f.field_height };", |d| n(d.theme.metrics.form.field_height)),
         row!("edit.badge.fill", ".edit-color-badge background alpha(currentColor,.08) padding 0 5 radius calc(8px*fit)", |d| c(d.fg(0.08)), |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * d.theme.metrics.form.badge[1]))),
         absent!("edit.strip.shadow", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25) padding 8px 12px radius var(--surface-radius)", |_d| n(12.0), "kit has no edit-colour strip"),
