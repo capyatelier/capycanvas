@@ -2071,14 +2071,14 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     fn pointer(&mut self, pressed: Option<(FormPart<I>, Rect)>, event: &PointerEvent, focused: Option<NodeId>) -> Update<FormEvent<I>> {
         let contact = |(item, rect, start), secondary, double| FormEvent::Contact { item, phase: event.phase, point: event.pos, start, rect, secondary, double };
-        if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Surface) {
+        if let Some((part, rect)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && matches!(part.target, FormTarget::Surface | FormTarget::Label)) {
+            if part.target == FormTarget::Label {
+                return if self.clicks.record(part.item, event.pos, event.now_ns) { Update::intent(FormEvent::Reset(part.item)) } else { Update::consumed() };
+            }
             self.contact = Some((part.item, rect, event.pos));
             let secondary = matches!(event.source, PointerSource::Mouse { button: MouseButton::Secondary });
             let double = !secondary && self.clicks.record(part.item, event.pos, event.now_ns);
             return Update::intent(contact((part.item, rect, event.pos), secondary, double)).with_capture();
-        }
-        if let Some((part, _)) = pressed.filter(|(part, _)| event.phase == PointerPhase::Down && part.target == FormTarget::Label) {
-            return if self.clicks.record(part.item, event.pos, event.now_ns) { Update::intent(FormEvent::Reset(part.item)) } else { Update::consumed() };
         }
         if let Some(update) = self.scrub(pressed, event, focused) { return update; }
         if let Some(held) = self.contact {
