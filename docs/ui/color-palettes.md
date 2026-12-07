@@ -7,7 +7,7 @@ the same component below the wheel in its color drawer. Customized layouts can
 show Palettes through the Window menu (GTK, Android, Windows and Apple also
 through the color swatch menu's Palettes action). GTK
 ([`color_library.rs`](../../apps/layer-linux/src/color_library.rs)),
-Web ([`palettes.js`](../../apps/layer-web/palettes.js)),
+Web (`palettes.js`),
 Apple ([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
 and Windows ([`PalettesView.cpp`](../../apps/layer-windows/PalettesView.cpp))
 render the shared [`PalettePanelView`](../../crates/layer-ui/src/color/palette_view.rs),

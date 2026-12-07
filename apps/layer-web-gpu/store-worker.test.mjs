@@ -3,8 +3,8 @@ import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {launchChrome} from '../../tools/cdp.mjs';
 
-const modules=new Map(await Promise.all(['store-worker-client.js','store-worker.js','store-sources.js','legacy-restart-store.js','../layer-web/file-handles.js']
-  .map(async path=>['/'+path.split('/').pop(),await readFile(new URL(path,import.meta.url))])));
+const modules=new Map(await Promise.all(['store-worker-client.js','store-worker.js','store-sources.js','legacy-restart-store.js','file-handles.js']
+  .map(async path=>['/'+path,await readFile(new URL(path,import.meta.url))])));
 const requests=[];
 const server=createServer((request,response)=>{
   requests.push(request.url);const source=modules.get(request.url);

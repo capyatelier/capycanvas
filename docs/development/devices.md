@@ -91,14 +91,14 @@ apps alone, and requires no reservation because it only reads shared files.
   port, open your own tab, and never drive a tab you did not open:
 
   ```bash
-  LAYER_WEB_PORT=$CAPY_WEB_PORT ./apps/layer-web/run.sh
+  LAYER_WEB_GPU_PORT=$CAPY_WEB_PORT ./apps/layer-web-gpu/run.sh
   tools/devices/devices.py run movinkpad11 -- sh -c 'adb reverse tcp:$CAPY_WEB_PORT tcp:$CAPY_WEB_PORT &&
     adb forward tcp:$CAPY_CDP_PORT localabstract:chrome_devtools_remote &&
     adb shell am start -a android.intent.action.VIEW -d http://127.0.0.1:$CAPY_WEB_PORT/ -p com.android.chrome'
   ```
 
   `curl --max-time 5 http://127.0.0.1:$CAPY_CDP_PORT/json/list` lists the tabs.
-  The [Web guide](web.md) runs the device journeys from there.
+  Drive only that tab through the forwarded debugging port.
 
 ## Windows
 

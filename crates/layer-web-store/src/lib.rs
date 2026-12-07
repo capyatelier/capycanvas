@@ -6,7 +6,7 @@ use std::{cell::RefCell,collections::BTreeMap,path::Path,sync::{Arc,Weak,atomic:
 use wasm_bindgen_futures::{JsFuture,spawn_local};
 
 struct TransferBuffers {owner:layer_core::MemoryOwner,bytes:std::sync::Mutex<(u64,u64)>}
-pub struct BufferUse {buffers:Arc<TransferBuffers>,bytes:u64}
+struct BufferUse {buffers:Arc<TransferBuffers>,bytes:u64}
 impl TransferBuffers {
     fn update(&self,change:impl FnOnce(u64)->u64) {
         let mut bytes=self.bytes.lock().unwrap();bytes.0=change(bytes.0);
@@ -16,7 +16,7 @@ impl TransferBuffers {
     }
 }
 impl BufferUse {
-    pub fn new(bytes:u64)->Option<Self> {
+    fn new(bytes:u64)->Option<Self> {
         if bytes==0 {return None;}
         static BUFFERS:std::sync::OnceLock<Arc<TransferBuffers>>=std::sync::OnceLock::new();
         let buffers=BUFFERS.get_or_init(||Arc::new(TransferBuffers {owner:layer_core::MemoryBudget::process().register_owner(layer_core::MemoryOwnerKind::Staging,layer_core::MemoryClass::Visible,None),bytes:Default::default()})).clone();
@@ -28,27 +28,23 @@ impl Drop for BufferUse {fn drop(&mut self) {self.buffers.update(|current|curren
 thread_local! {
     static TRANSPORT:RefCell<Option<js_sys::Function>>=const {RefCell::new(None)};
     static WAKE:RefCell<Option<js_sys::Function>>=const {RefCell::new(None)};
-    static NORMALIZE:RefCell<Option<js_sys::Function>>=const {RefCell::new(None)};
     static LEASES:RefCell<BTreeMap<String,Weak<Lease>>>=const {RefCell::new(BTreeMap::new())};
 }
 
 #[wasm_bindgen]
-pub fn configure_store_transport(transport:js_sys::Function,wake:js_sys::Function,normalize:Option<js_sys::Function>) {
+pub fn configure_store_transport(transport:js_sys::Function,wake:js_sys::Function) {
     WAKE.with_borrow_mut(|slot|*slot=Some(wake));
-    NORMALIZE.with_borrow_mut(|slot|*slot=normalize);
     TRANSPORT.with_borrow_mut(|slot|*slot=Some(transport));
     configure_reads();
 }
 pub fn configured()->bool {TRANSPORT.with_borrow(Option::is_some)}
-pub fn transport_function()->Result<js_sys::Function,String> {TRANSPORT.with_borrow(Clone::clone).ok_or_else(||"Drawing storage unavailable".into())}
-pub fn normalizer()->Option<js_sys::Function> {NORMALIZE.with_borrow(Clone::clone)}
 fn js(value:&str)->JsValue {JsValue::from_str(value)}
-pub fn configure_reads() {ReadCache::process().set_scheduler(Arc::new(|cache|spawn_local(async move {cache.drive();})));}
-pub fn error(value:JsValue)->String {
+fn configure_reads() {ReadCache::process().set_scheduler(Arc::new(|cache|spawn_local(async move {cache.drive();})));}
+fn error(value:JsValue)->String {
     if js_sys::Reflect::get(&value,&js("name")).ok().and_then(|name|name.as_string()).as_deref()==Some("QuotaExceededError") {return layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into();}
     value.as_string().or_else(||js_sys::Reflect::get(&value,&js("message")).ok().and_then(|message|message.as_string())).unwrap_or_else(||format!("{value:?}"))
 }
-pub fn begin_call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<js_sys::Promise,String> {
+fn begin_call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<js_sys::Promise,String> {
     let request=js_sys::Object::new();let buffers=js_sys::Array::new();
     if let Some(bytes)=bytes {buffers.push(&js_sys::Uint8Array::from(bytes));}
     js_sys::Reflect::set(&request,&js("operation"),&js(operation)).map_err(error)?;

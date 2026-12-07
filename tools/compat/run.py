@@ -210,10 +210,9 @@ class Runner:
             self.record("FAIL", "web.browser", "Chrome or Chromium was not found")
             return
         output = self.output_root("web")
-        if not self.check("web.build", ["bash", "apps/layer-web/build.sh", str(output / "pkg"), "dev"], self.root):
+        if not self.check("web.build", ["bash", "apps/layer-web-gpu/build.sh", str(output), "dev"], self.root):
             return
         shutil.copy2(self.root / "tools/compat/web/index.html", output / "index.html")
-        shutil.copy2(self.root / "apps/layer-web-gpu/workspace-store.js", output / "workspace-store.js")
         contract = output / "contract.json"
         if not self.check("web.contract-fixture", cargo("layer-workspace", "browser_transactions_match_sqlite_contract"),
                           self.root, dict(CAPY_STORE_CONTRACT_FIXTURE=str(contract))):

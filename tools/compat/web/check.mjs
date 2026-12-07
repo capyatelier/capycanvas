@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {launchChrome} from '../../cdp.mjs';
-import {checkWorkspaceStore} from '../../../apps/layer-web/workspace-store.test.mjs';
+import {checkWorkspaceStore} from '../../../apps/layer-web-gpu/workspace-store.test.mjs';
 
 const chrome = await launchChrome(['--headless=new', '--disable-gpu', '--disable-software-rasterizer']);
 try {
@@ -20,7 +20,7 @@ try {
   await checkWorkspaceStore(chrome);
   const released = await readFile(new URL('../../../crates/layer-workspace/tests/compat/1.0.15/browser.json', import.meta.url), 'utf8');
   const upgraded = await chrome.evaluate(`(async()=>{
-    const glue=await import('./pkg/layer_web.js');
+    const glue=await import('./pkg/layer_web_gpu.js');
     const {createWorkspaceStore}=await import('./workspace-store.js');
     const name='capycanvas.compat-upgrade.'+crypto.randomUUID();
     const database=await new Promise((resolve,reject)=>{

@@ -98,7 +98,6 @@ fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
         "layer-linux",
         "layer-windows",
         "layer-apple",
-        "layer-web",
     ];
     for host in old_hosts {
         assert!(

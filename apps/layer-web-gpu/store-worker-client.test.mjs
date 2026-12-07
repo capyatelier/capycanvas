@@ -5,7 +5,7 @@ import {runInNewContext} from 'node:vm';
 import {createSourceRegistry} from './store-sources.js';
 import {createStoreWorker,createPortTransport} from './store-worker-client.js';
 import {createLegacyRestartReader} from './legacy-restart-store.js';
-import {createFileHandleStore} from '../layer-web/file-handles.js';
+import {createFileHandleStore} from './file-handles.js';
 
 const request=(operation,metadata={},buffers=[])=>({operation,metadata,buffers});
 const deferred=()=>Promise.withResolvers();

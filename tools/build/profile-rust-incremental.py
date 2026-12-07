@@ -26,9 +26,9 @@ BEFORE = "if magnitude <= 0.04045 {"
 AFTER = "if magnitude <= 0.04046 {"
 PLATFORMS = {
     "gtk": ("layer-linux", None),
-    "web": ("layer-web-link", "wasm32-unknown-unknown"),
-    "android-arm64": ("layer-android-link", "aarch64-linux-android"),
-    "android-x86_64": ("layer-android-link", "x86_64-linux-android"),
+    "web": ("layer-web-gpu", "wasm32-unknown-unknown"),
+    "android-arm64": ("layer-android-gpu", "aarch64-linux-android"),
+    "android-x86_64": ("layer-android-gpu", "x86_64-linux-android"),
 }
 
 
@@ -148,7 +148,7 @@ def benchmark(args):
                             str(output / "web-pkg"),
                             str(ROOT / "target/wasm32-unknown-unknown" /
                                 ("debug" if args.profile in ("dev", "test") else args.profile) /
-                                "layer_web.wasm")],
+                                "layer_web_gpu.wasm")],
                             env, output / f"{label}-bindgen.log")
                     results.append(row)
                     (output / "results.json").write_text(json.dumps(results, indent=2) + "\n")

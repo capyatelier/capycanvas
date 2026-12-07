@@ -4,9 +4,7 @@ __pycache__/
 *.pyc
 /dist/
 /artifacts/
-/apps/layer-web/pkg/
 /apps/layer-web-gpu/site/
-/apps/layer-web/launch.css
 
 # Android SDK paths, build products and signing material.
 .gradle/
@@ -42,17 +40,6 @@ Thumbs.db
 *.log
 *.profraw
 *.profdata
-/apps/layer-web/icons.svg
-/apps/layer-web/icons
-/apps/layer-web/brush-previews
-/apps/layer-web/filter-previews
-/apps/layer-web/fixtures
-/apps/layer-web/gpu.js
-/apps/layer-web/workspace-store.js
-/apps/layer-web/store-worker.js
-/apps/layer-web/store-worker-client.js
-/apps/layer-web/store-sources.js
-/apps/layer-web/legacy-restart-store.js
 
 # Apple generated resources, Xcode user state and build products.
 /apps/layer-apple/Generated/

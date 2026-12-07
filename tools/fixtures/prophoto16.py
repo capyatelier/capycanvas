@@ -33,7 +33,7 @@ def generate(profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('profile', type=Path, help='prophoto.icc from cargo run --locked -p layer-color --example proof_profiles -- OUTPUT_DIRECTORY')
-    parser.add_argument('output', type=Path, help='generated PNG path on scratch storage or in ignored apps/layer-web/pkg')
+    parser.add_argument('output', type=Path, help='generated PNG path on scratch storage')
     args = parser.parse_args()
     encoded = generate(args.profile.read_bytes())
     args.output.parent.mkdir(parents=True, exist_ok=True)

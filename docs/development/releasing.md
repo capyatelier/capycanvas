@@ -326,21 +326,10 @@ Wasm sizes and SHA-256 hashes with that manifest. The editor rebuilds the source
 and prepares it for its domain, so its bytes can differ from the downloadable
 Web ZIP. Check the live content before reporting the update complete.
 
-Run the [Web journeys](web.md#tests) against the public origin separately from
-the ZIP. The deployment does not run browser journeys. On a private Wayland
-display with a hardware GPU, the harness creates its own temporary browser
-profile:
-
-```bash
-LAYER_WEB_URL=https://editor.capycanvas.art/ node apps/layer-web/test.mjs --pen
-LAYER_WEB_URL=https://editor.capycanvas.art/ node apps/layer-web/test.mjs --editor
-```
-
-Use the additional journeys required by the changes and record each result.
-Do not add `--package` or use the workspace-motion wrapper for this check; both
-start a local server and override the public target. Headless screenshots may
-omit WebGPU pixels. File-picker mocks verify application handling, not native
-save dialogs. A release asset alone does not update either site.
+The deployment does not run browser checks. Open the public editor in Chromium
+with a hardware GPU and a fresh profile, check that it starts, draws and reopens
+offline, and record the result. A release asset alone does not update either
+site.
 
 If the editor's source commit is already built, `deploy.yml` makes no new
 commit and redeploys the committed package, so rerunning it retries a failed

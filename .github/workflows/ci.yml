@@ -45,7 +45,7 @@ jobs:
             dry_material::tests::every_kernel_entry_resolves_its_overrides \
             dry_material::tests::specialized_modules_omit_unreachable_features \
             destination_material::tests::transport_kernels_declare_the_workgroup_they_are_dispatched_with
-      - run: cargo check --locked -p layer-web --target wasm32-unknown-unknown
+      - run: cargo check --locked -p layer-web-gpu --target wasm32-unknown-unknown
       - run: python3 apps/layer-apple/scripts/project.py && git diff --exit-code
       - run: python3 -m unittest discover -s tools/git -p 'test_*.py'
   dependencies:

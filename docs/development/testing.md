@@ -31,7 +31,7 @@ crates that a given machine may not be able to run.
 | Pen prediction or stroke placement | `cargo test --locked -p layer-engine --features prediction-bench`, then `cargo build --locked -p layer-engine --release --features prediction-bench --examples` and `python3 tools/prediction/replay-bank.py --output artifacts/strokes/bank --analyze --check`. |
 | GTK | `cargo test --locked -p layer-linux` (includes the confined `photo_reader` integration test) for the model tests, then each affected journey on the private display: `bash tools/performance/workspace-motion.sh gtk --native-test=<name>`, adding `--tablet` for pen journeys ([Linux](linux.md#tests)). |
 | GPU UI (ctk) | `cargo test --locked --release -p layer-ui-driver --test headless_journeys`. On NVIDIA a run can print its summary and then hang or crash at exit: the driver's EGL exit handler waits on, or races, the driver's own background shader compile (stacks in `artifacts/gpu-ui/journey-flakes/exit-hang-stacks-*.txt`); count such a run as passed. |
-| Web | `bash apps/layer-web/build.sh`, the [pure tests](web.md#tests), then the affected journeys with `bash tools/performance/workspace-motion.sh web --<journey>` (headed, hardware WebGPU) or `node apps/layer-web/test.mjs --headless --<journey>` against `run.sh`. Packaging changes: `node --test apps/layer-web-gpu/package.test.mjs` and `node apps/layer-web-gpu/smoke/package-smoke.mjs` ([packaging](web-packaging.md#preview-and-test)). |
+| Web | The [unit tests](web.md#tests), the ctk smokes in [Web](web.md#build-and-run) affected by the change (headed, hardware WebGPU), and `python3 tools/compat/run.py web` for workspace storage. Packaging changes: `node --test apps/layer-web-gpu/package.test.mjs` and `node apps/layer-web-gpu/smoke/package-smoke.mjs` ([packaging](web-packaging.md#preview-and-test)). |
 | Android | Without a device: `./gradlew :gpu:assembleDebug :gpu-test:assembleDebug -PcapyAbi=arm64-v8a` in `apps/layer-android` and `cargo ndk -t arm64-v8a clippy --locked -p ctk-android -p layer-android-gpu`. On a reserved tablet, through `tools/devices/devices.py run`: `./gradlew :gpu-test:connectedDebugAndroidTest "-PcapyApplicationId=$CAPY_APPLICATION_ID"`. Read `OK` or `FAILURES!!!`, not the exit status ([Android](android.md#device-tests)). |
 | Android distribution | `python3 -m unittest discover -s tools/build -p 'test_android_*.py'`, then the [APK release checks](releasing.md#android-apk) on devices with and without Google services. A local build does not verify the APK that Play processes. |
 | Apple | Anywhere: `cargo test --locked -p layer-apple --lib -- --test-threads=1` and `python3 apps/layer-apple/tests/test_icon_assets.py`. On a Mac: the Swift fixtures, the command audit, and the XCTest journeys in the [Apple guide](apple.md#tests). The iOS simulator renders the canvas through the Float32 texel fallback; hardware filtering, Pencil and timing need a physical iPad. |
@@ -308,8 +308,7 @@ runtime English fallback can hide them.
 
 Live language changes run `cargo test --locked -p layer-ui language_` and the
 full changed-crate suites, then the host journeys in both themes:
-`workspace-motion.sh gtk --native-test=native_live_language_switching`,
-`workspace-motion.sh web --language-switching` and
+`workspace-motion.sh gtk --native-test=native_live_language_switching` and
 Windows `scripts/exercise-localization.ps1`. Run the affected dialog and
 composition suites too. Synthetic composition and InputConnection coverage do
 not establish genuine CJK IME behavior.
@@ -355,10 +354,8 @@ changing a decoder, a vendored codec patch or a reader of outside files.
   viewport outward to that grid, since a fractional crop origin adds edge
   coverage absent from the displayed frame. Compare suspected flashes or seams
   with a real compositor recording.
-- **Parity.** Web is compared with GTK, and each native port with Web, at the
-  same document, workspace, theme, viewport and scale. For GTK and Web, run
-  `cargo test --locked --release -p layer-linux native_web_parity_reference -- --ignored --test-threads=1`,
-  then `node apps/layer-web/test.mjs --parity` in a headed browser. The
+- **Parity.** Each host is compared with GTK at the same document, workspace,
+  theme, viewport and scale. The
   [visual tools](../../tools/visual/README.md) capture the other hosts; never
   rescale or crop a capture to hide a difference.
 
@@ -379,7 +376,7 @@ changing a decoder, a vendored codec patch or a reader of outside files.
 | Blender controls | Shared `blender_profiles_` and `blender_hidden_pickup_`; GTK `native_blender_control_profiles`; Web `--blender-controls`. |
 | Tool bubbles | Shared `serialized_bubble_hit_geometry_preserves_native_contact_regions` and `restoring_workspace_cancels_bubble_contacts_before_reusing_their_ids`; host `outside_bubble_contact_publishes_retained_model_without_painting`; GTK `native_tool_bubbles`; Web `--tool-bubbles`; Windows `tool-bubbles` and `tool-bubbles:RapidOnly`. Include painting through gaps and waiting for the fade return before editing an arc. |
 | Layer thumbnails | GTK `native_layer_thumbnail_squircles` at scales 1 and 2; Web `--layer-hold`; Windows `layers:Relationships`. |
-| Icons | `node apps/layer-web/test.mjs --icons`; `workspace-motion.sh gtk --icons` at scale 1 and with `LAYER_MOTION_SCALE=2`; `python3 apps/layer-apple/tests/test_icon_assets.py`. |
+| Icons | `workspace-motion.sh gtk --icons` at scale 1 and with `LAYER_MOTION_SCALE=2`; `python3 apps/layer-apple/tests/test_icon_assets.py`. |
 | Live paint pairs | GTK `native_color_pair_updates`; Web `--color-panel`; Windows `compact-color:pair-dark` and `compact-color:pair-light`, which cover opaque paints only. Static icon captures do not exercise these updates. |
 | Brush slider previews | Shared `slider_stamp` and `taper_arc`; renderer `brush_stamp`; host `a_brush_stamp_`; GTK `native_toolbar_strength_preview_input`; Web `--toolbar-components`; Windows `toolbar_stamp_returns_alpha_bytes_and_rejects_stale_context`. |
 | Pen response calibration | Pressure and tilt calibration, held-contact admission, engine and localization catalog tests; GTK `native_pressure_calibration` and `native_tilt_calibration` with `--tablet`; the [tonal journeys](#tonal-journeys) when changing `CurveEditor`. The [tilt guide](../ui/pen-tilt.md) covers device profiles and rotation. |

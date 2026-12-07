@@ -20,14 +20,15 @@ for (const [platform, profile, explicit, expected] of [
     const bin = mkdtempSync(join(tmpdir(), "capy-profile-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const log = join(bin, "commands.jsonl");
-    for (const tool of ["bash", "cargo", "wasm-bindgen", "python3", "mkdir", "cp"]) {
+    for (const tool of ["bash", "cargo", "wasm-bindgen", "python3", "cp", "awk", ...(platform === "linux" ? ["mkdir"] : [])]) {
       writeFileSync(join(bin, tool), `#!${process.execPath}
 require("node:fs").appendFileSync(process.env.COMMAND_LOG,
   JSON.stringify([${JSON.stringify(tool)}, ...process.argv.slice(2)]) + "\\n");
 `, { mode: 0o755 });
     }
-    const script = `apps/layer-${platform}/${platform === "linux" ? "run" : "build"}.sh`;
-    const args = platform === "linux" ? ["a file.capyc"] : explicit ? ["custom pkg", explicit] : [];
+    const script = platform === "linux" ? "apps/layer-linux/run.sh" : "apps/layer-web-gpu/build.sh";
+    const site = join(bin, "custom site");
+    const args = platform === "linux" ? ["a file.capyc"] : explicit ? [site, explicit] : [site];
     const result = spawnSync("/bin/bash", [join(root, script), ...args], {
       cwd: bin,
       env: { ...process.env, PATH: `${bin}:/usr/bin:/bin`, CAPY_RUST_PROFILE: profile,
@@ -46,11 +47,11 @@ require("node:fs").appendFileSync(process.env.COMMAND_LOG,
     }
     assert.deepEqual(commands[0], platform === "linux"
       ? ["cargo", "run", "--locked", "--profile", expected, "-p", "layer-linux", "--", ...args]
-      : ["cargo", "build", "--locked", "--profile", expected, "-p", "layer-web-link", "--target", "wasm32-unknown-unknown"]);
+      : ["cargo", "build", "--locked", "--profile", expected, "-p", "layer-web-gpu", "--target", "wasm32-unknown-unknown"]);
     if (platform === "web") {
-      assert.deepEqual(commands[1], ["wasm-bindgen", "--target", "web", "--out-dir",
-        explicit ? "custom pkg" : "apps/layer-web/pkg",
-        `custom target/wasm32-unknown-unknown/${expected === "dev" ? "debug" : expected}/layer_web.wasm`]);
+      assert.deepEqual(commands[1], ["wasm-bindgen", "--target", "web", "--no-typescript", "--out-dir",
+        `${site}/pkg`,
+        `custom target/wasm32-unknown-unknown/${expected === "dev" ? "debug" : expected}/layer_web_gpu.wasm`]);
     }
   });
 }

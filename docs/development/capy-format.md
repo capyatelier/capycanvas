@@ -515,7 +515,7 @@ only bounded manifest JSON may use DEFLATE. ZIP64 and integer-safe offsets cross
 every bridge.
 
 The web path in
-[`artwork_transfer.rs`](../../apps/layer-web/src/artwork_transfer.rs) uses shared
+`artwork_transfer.rs` uses shared
 [`PreparedTransfer`](../../crates/layer-core/src/package/transfer.rs) metadata and
 bounded transferable payloads between independent Wasm heaps. Worker package
 writes stream into private browser storage before picker/download publication.

@@ -38,9 +38,8 @@ case "$motion_platform" in
             cargo test --locked --release -p layer-linux-gpu --no-run
         fi
         ;;
-    web) bash apps/layer-web/build.sh ;;
     command) ;;
-    *) echo 'Usage: workspace-motion.sh [gtk|gpu-wayland|web] [test flag] | command COMMAND...' >&2; exit 2 ;;
+    *) echo 'Usage: workspace-motion.sh [gtk|gpu-wayland] [test flag] | command COMMAND...' >&2; exit 2 ;;
 esac
 motion_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/capy-workspace-motion.XXXXXX")
 export XDG_RUNTIME_DIR="$motion_run_dir/runtime"
@@ -93,8 +92,7 @@ if [[ -n ${LAYER_NATIVE_CAPTURE_DIR:-} ]]; then
     wireplumber --profile=video-only >"$motion_run_dir/wireplumber.log" 2>&1 &
     motion_capture_policy_pid=$!
 fi
-motion_server_pid=
-trap 'kill ${motion_server_pid:+"$motion_server_pid"} ${motion_capture_policy_pid:+"$motion_capture_policy_pid"} "$motion_pipewire_pid" "$motion_compositor_pid" 2>/dev/null || true' EXIT
+trap 'kill ${motion_capture_policy_pid:+"$motion_capture_policy_pid"} "$motion_pipewire_pid" "$motion_compositor_pid" 2>/dev/null || true' EXIT
 for ((attempt=0; attempt<100; attempt++)); do
     [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break
     kill -0 "$motion_compositor_pid" 2>/dev/null || { cat "$motion_run_dir/mutter.log"; exit 1; }
@@ -108,18 +106,6 @@ if [[ ${LAYER_MOTION_SCALE:-1} != 1 ]]; then
 fi
 if [[ "$motion_platform" == command ]]; then
     "$@" 2>&1 | tee "$motion_run_dir/test.log"
-elif [[ "$motion_platform" == gtk || "$motion_platform" == gpu-wayland ]]; then
-    G_DEBUG=fatal-criticals gjs apps/layer-linux/bench/native-input.js "$@" 2>&1 | tee "$motion_run_dir/test.log"
 else
-    motion_port=${LAYER_WEB_PORT:-4179}
-    python3 -m http.server "$motion_port" --bind 127.0.0.1 --directory apps/layer-web >"$motion_run_dir/server.log" 2>&1 &
-    motion_server_pid=$!
-    export LAYER_WEB_URL="http://127.0.0.1:$motion_port"
-    sleep .2
-    kill -0 "$motion_server_pid"
-    if [[ "$*" == --workspace-motion || "$*" == --workspace-resize || "$*" == --color-panel || "$*" == --numeric-controls || "$*" == --workspace-windows ]]; then
-        gjs apps/layer-linux/bench/native-input.js "--web-${1#--}" 2>&1 | tee "$motion_run_dir/test.log"
-    else
-        node apps/layer-web/test.mjs "$@" 2>&1 | tee "$motion_run_dir/test.log"
-    fi
+    G_DEBUG=fatal-criticals gjs apps/layer-linux/bench/native-input.js "$@" 2>&1 | tee "$motion_run_dir/test.log"
 fi

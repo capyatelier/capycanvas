@@ -36,7 +36,7 @@ repeated edit/run builds.
 
 | Command | Profile |
 | --- | --- |
-| `apps/layer-linux/run.sh`, `apps/layer-web/run.sh` and `build.sh`, Android debug APKs | `dev-perf`: release optimization, incremental, line tables |
+| `apps/layer-linux/run.sh`, `apps/layer-web-gpu/run.sh` and `build.sh`, Android debug APKs | `dev-perf`: release optimization, incremental, line tables |
 | `cargo test` for shared crates | `test` (unoptimized) |
 | GTK native tests, `tools/performance/workspace-motion.sh`, `gtk-raster.sh` | `release` |
 | Apple and Windows Debug builds | `dev` |
@@ -100,15 +100,14 @@ generated code; qualify frame performance before changing the launcher default.
 
 | Variable | Used by | Default |
 | --- | --- | --- |
-| `LAYER_WEB_PORT` | `apps/layer-web/run.sh` dev server | 4173 |
-| `LAYER_WEB_URL` | `apps/layer-web/test.mjs` target | `http://127.0.0.1:4173/` |
-| `CHROME` | `apps/layer-web/test.mjs` | `google-chrome` |
+| `LAYER_WEB_GPU_PORT` | `apps/layer-web-gpu/run.sh` dev server | 4174 |
+| `CHROME` | `tools/cdp.mjs` browser tests and smokes | `google-chrome` |
 | `CAPY_CHROME` | `tools/visual/` captures | macOS Chrome path |
 | `CAPY_ANDROID_SERIAL` | Android scripts and docs | `emulator-5554` in `run.sh` |
 | `CAPY_RUST_PROFILE` | GTK and Web scripts | `dev-perf` |
 | `CAPY_STORAGE_DIR` | Native clients: one private folder for all stored files; a relative name is inside the app's temporary folder | Platform folders |
 
-The package preview uses port 4174 and `workspace-motion.sh web` uses 4179.
+The package preview uses port 4173.
 When another session may be serving on the same machine, pick a port nobody
 else uses. `tools/devices/devices.py run` exports a per-worktree `CAPY_WEB_PORT`
 and `CAPY_CDP_PORT` for this; use them for dev servers and forwarded tablet
