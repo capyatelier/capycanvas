@@ -6,10 +6,11 @@ The web client needs only static hosting: no Node or Rust server and no bundler.
 The package adds installation metadata and an offline service worker, and works
 unchanged at a domain root or a subpath such as `/capycanvas/`. The
 [release workflow](releasing.md) attaches the package to each release as a ZIP.
-`editor.capycanvas.art` runs the latest `main` instead: the **Deploy editor**
-workflow in [capycanvas-release](https://github.com/capyatelier/capycanvas-release)
-builds a chosen commit, `main` by default, with that repository's license and
-package checks, and that repository's `release/cloudflare/deploy.mjs` publishes it.
+`editor.capycanvas.art` runs the latest release and `beta.capycanvas.art` runs
+`main`: the **Deploy editor** and **Deploy beta** workflows in
+[capycanvas-release](https://github.com/capyatelier/capycanvas-release) build a
+release tag or any ref, `main` by default, with that repository's license and
+package checks, and its `release/cloudflare/deploy.mjs` publishes them.
 
 ## Build
 
