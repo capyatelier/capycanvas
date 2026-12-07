@@ -206,8 +206,7 @@ their sandboxes receive the restored mount.
 
 `apps/layer-linux` is the GTK4 and libadwaita client. It is not a supported host:
 it exists so the [parity audits](../ui/toolkit.md#parity-audits) can compare the
-ctk app with it, and it is deleted once they pass. Don't add features to it. The
-Arch recipe in [`packaging/arch`](../../packaging/arch/README.md) still builds it.
+ctk app with it, and it is deleted once they pass. Don't add features to it.
 
 Building it needs the GTK 4.22+, libadwaita 1.9 and Wayland development
 packages. The launcher builds its own
@@ -240,7 +239,7 @@ comparisons) and accepts `--window-size=412x891`. Add `--tablet` for pen
 journeys. Its native journeys are in
 [`apps/layer-linux/src`](../../apps/layer-linux/src), its tablet proxy tests run
 with `python3 -m unittest discover -s apps/layer-linux/bench -p 'test_*.py'`, and
-`node apps/layer-linux/package.mjs` stages it for the Arch recipe with the
+`node apps/layer-linux/package.mjs` stages it with the
 [patched GTK runtime](../../tools/build/gtk-runtime/README.md).
 `GTK_A11Y=test` starts its accessibility test backend for journeys that assert
 accessible names. Journeys that need other settings are named in their

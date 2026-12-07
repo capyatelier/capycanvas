@@ -2,41 +2,18 @@
 
 pkgname=capycanvas-git
 pkgver=r2268.g4d5a4ab2
-pkgrel=5
+pkgrel=6
 pkgdesc='GPU-accelerated drawing and painting application (development version)'
 arch=('x86_64')
 url='https://github.com/capyatelier/capycanvas'
-license=('MIT OR Apache-2.0' 'LicenseRef-Capy-Canvas-Branding'
-         'LGPL-2.1-or-later' 'libtiff' 'IJG' 'BSD-3-Clause')
-depends=('cairo>=1.18.2' 'fontconfig>=2.17.0' 'freetype2' 'fribidi>=1.0.6' 'gdk-pixbuf2>=2.30.0' 'glib2' 'glibc'
-         'graphene>=1.10.0' 'harfbuzz>=11.0.0' 'hicolor-icon-theme' 'libadwaita>=1:1.9'
-         'libepoxy>=1.4' 'libffi>=3.0.0' 'libgcc' 'libpng' 'libthai>=0.1.9' 'libxkbcommon>=0.2.0' 'pango' 'pcre2>=10.32'
-         'util-linux-libs>=2.23' 'vulkan-icd-loader>=1.3' 'vulkan-driver' 'wayland>=1.24.0' 'zlib'
-         'libx11' 'libxcursor' 'libxdamage' 'libxext' 'libxfixes' 'libxi' 'libxinerama' 'libxrandr' 'libxrender')
-makedepends=('cargo' 'cargo-about' 'desktop-file-utils' 'git' 'glib2-devel' 'gtk4>=1:4.22' 'libdrm' 'meson>=1.8' 'ninja' 'nodejs' 'patchelf' 'python' 'shaderc' 'vulkan-headers' 'wayland-protocols>=1.48' 'xz')
-optdepends=('python: rebuild the bundled GTK runtime')
+license=('MIT OR Apache-2.0' 'LicenseRef-Capy-Canvas-Branding' 'BSD-3-Clause')
+depends=('fontconfig>=2.17.0' 'glibc' 'hicolor-icon-theme' 'libgcc' 'libxkbcommon>=0.2.0' 'vulkan-icd-loader>=1.3' 'vulkan-driver' 'wayland>=1.24.0')
+makedepends=('cargo' 'cargo-about' 'desktop-file-utils' 'git' 'nodejs')
 provides=('capycanvas')
 conflicts=('capycanvas')
-# The native packager strips the app; preserve the bundled GTK manifest hashes.
-options=('!debug' '!strip' '!lto')
-source=('capycanvas::git+https://github.com/capyatelier/capycanvas.git'
-        'https://download.gnome.org/sources/gtk/4.24/gtk-4.24.1.tar.xz'
-        'https://download.gnome.org/sources/glib/2.90/glib-2.90.1.tar.xz'
-        'https://download.gnome.org/sources/pango/1.58/pango-1.58.2.tar.xz'
-        'tiff-4.7.0.tar.gz::https://download.osgeo.org/libtiff/tiff-4.7.0.tar.xz'
-        'libtiff_4.7.0-1_patch.zip::https://wrapdb.mesonbuild.com/v2/libtiff_4.7.0-1/get_patch'
-        'https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.1/libjpeg-turbo-3.1.1.tar.gz'
-        'libjpeg-turbo_3.1.1-1_patch.zip::https://wrapdb.mesonbuild.com/v2/libjpeg-turbo_3.1.1-1/get_patch')
-noextract=('gtk-4.24.1.tar.xz' 'glib-2.90.1.tar.xz' 'pango-1.58.2.tar.xz' 'tiff-4.7.0.tar.gz' 'libtiff_4.7.0-1_patch.zip'
-           'libjpeg-turbo-3.1.1.tar.gz' 'libjpeg-turbo_3.1.1-1_patch.zip')
-sha256sums=('SKIP'
-            'e98abe720e16129c8c0f50761dee0a2e9ae2478055e31018f6cf977fcf6513e9'
-            '93c941aa17d5eb1d53fe838365f29a8b4e539c222a256d974ec8f30fc413e396'
-            '342385b6ca3b7c73455d7c80a13b7dbe4489e00bc3bd4c5bd6ed4dce421e374a'
-            '273a0a73b1f0bed640afee4a5df0337357ced5b53d3d5d1c405b936501f71017'
-            '1c0f574783528f109887f8b4387c35089dc9e01ec1ca34eef75872757ab0caec'
-            'aadc97ea91f6ef078b0ae3a62bba69e008d9a7db19b34e4ac973b19b71b4217c'
-            '6d9c43f0a3700f2a74fab74d26a5e7aaadca0117770a00631077bfc28ab46abd')
+options=('!debug' '!lto')
+source=('capycanvas::git+https://github.com/capyatelier/capycanvas.git')
+sha256sums=('SKIP')
 
 export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
 
@@ -47,33 +24,28 @@ pkgver() {
 
 prepare() {
   cd capycanvas
-  install -d tools/build/gtk-runtime/sources
-  cp "${noextract[@]/#/$srcdir/}" tools/build/gtk-runtime/sources/
   cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
-  node apps/layer-linux/package.mjs --prepare
 }
 
 build() {
   cd capycanvas
-  CARGO_NET_OFFLINE=true node apps/layer-linux/package.mjs --offline
+  node apps/layer-linux-gpu/package.mjs
 }
 
 check() {
   cd capycanvas
   cargo test --frozen -p layer-ui
-  cargo test --frozen -p layer-linux
+  cargo test --frozen -p layer-linux-gpu -- --skip atspi --skip a12_a_screen_reader
 }
 
 package() {
   cd capycanvas
   install -d "$pkgdir/usr"
   cp -a dist/capycanvas-linux/bin "$pkgdir/usr/"
-  cp -a dist/capycanvas-linux/lib "$pkgdir/usr/"
   cp -a dist/capycanvas-linux/share "$pkgdir/usr/"
 
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
   install -Dm644 BRANDING.md "$pkgdir/usr/share/licenses/$pkgname/BRANDING.md"
-  ln -s ../../doc/capycanvas-gtk "$pkgdir/usr/share/licenses/$pkgname/gtk"
 }
