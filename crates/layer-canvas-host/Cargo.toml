@@ -18,6 +18,8 @@ layer-host = { path = "../layer-host" }
 layer-ui = { path = "../layer-ui" }
 layer-render-wgpu = { path = "../layer-render-wgpu" }
 wgpu.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 
 [dev-dependencies]

@@ -4515,6 +4515,43 @@ mod tests {
         assert_eq!(owner.notice(), Some(stopped), "the painter is told again");
     }
 
+    fn on_browser_thread(scenario: impl FnOnce() + Send + 'static) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let browser = std::thread::spawn(move || { scenario(); let _ = done.send(()); });
+        match finished.recv_timeout(std::time::Duration::from_secs(60)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("a browser turn waited on work only a later turn can do"),
+            _ => if let Err(panic) = browser.join() { std::panic::resume_unwind(panic) },
+        }
+    }
+
+    #[test]
+    fn t4_a_first_export_waits_for_the_canvas_context_while_a_heartbeat_and_input_run_on_the_browser_thread() {
+        on_browser_thread(|| {
+            let mut owner = super::fixture::OwnerFixture::browser([1200, 800]);
+            owner.turn();
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+            owner.worker.show_drawing();
+            owner.settle(64);
+            owner.worker.hold_contexts();
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ExportDocument });
+            owner.turn();
+            assert!(owner.host_requests_busy() && owner.browser_tasks() == 1, "the export waits for the canvas context as a task");
+            let beat = Arc::new(AtomicBool::new(false));
+            let heard = beat.clone();
+            owner.signal(Box::new(move || heard.store(true, Ordering::Release)));
+            let handled = owner.action_seq();
+            owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+            owner.turn();
+            assert!(beat.load(Ordering::Acquire), "a heartbeat runs while the export waits");
+            assert!(owner.action_seq() > handled, "input runs while the export waits");
+            assert!(owner.session().export_dialog().is_none());
+            assert_eq!(owner.worker.release_contexts(layer_core::EvaluationContext::default()), 1);
+            for _ in 0..4 { owner.turn(); }
+            assert_eq!(owner.browser_tasks(), 0);
+            assert!(owner.session().export_dialog().is_some(), "the context reply alone completes the export source");
+        });
+    }
+
     #[test]
     fn t5_a_canvas_worker_that_fails_while_the_owner_waits_for_it_is_stopped_and_respawned_from_the_failure_wake_alone() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);

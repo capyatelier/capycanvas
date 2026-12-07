@@ -61,10 +61,19 @@ impl HostRequests {
             let context = session.engine().backend().capture_context()?;
             Ok((layer_host::clipboard::ClipTask::new(session, id.request, gpu)?, context))
         });
-        self.submit(id, move || ResultKind::Clip(ClipResult::Copied(capture.and_then(|(mut task, context)| {
-            task.set_evaluation_context(pollster::block_on(context.resolve())?);
-            task.run(layer_core::PortableId::random().to_string(), Default::default())
-        }))));
+        self.submit_async(id, move || async move {
+            let copied = match capture {
+                Ok((mut task, context)) => match context.resolve().await {
+                    Ok(context) => {
+                        task.set_evaluation_context(context);
+                        task.run(layer_core::PortableId::random().to_string(), Default::default())
+                    }
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            ResultKind::Clip(ClipResult::Copied(copied))
+        });
     }
 
     pub(super) fn read_clipboard(&self, id: RequestId) {

@@ -184,6 +184,7 @@ impl Readback {
         let waker = ReadbackWaker::default();
         (ReadbackReply(Some(tx), waker.clone()), Self(rx, waker))
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn wait(self) -> Result<ReadbackImage, String> {
         match self.0.recv_timeout(Duration::from_secs(30)) {
             Ok(image) => image,
@@ -499,6 +500,22 @@ fn input_frame_order(order: &mut u64, dabs: usize, terminal: bool) -> u64 {
     *order
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type ProofPublished = Box<dyn FnOnce(Result<(), String>) + Send>;
+#[cfg(target_arch = "wasm32")]
+type ProofPublished = Box<dyn FnOnce(Result<(), String>)>;
+struct ProofReply(Option<ProofPublished>);
+impl ProofReply {
+    fn send(mut self, result: Result<(), String>) {
+        if let Some(published) = self.0.take() { published(result); }
+    }
+}
+impl Drop for ProofReply {
+    fn drop(&mut self) {
+        if let Some(published) = self.0.take() { published(Err("Proof GPU publication stopped".into())); }
+    }
+}
+
 #[derive(Default)]
 struct ContextSlot {
     value: std::sync::OnceLock<Result<EvaluationContext, String>>,
@@ -518,7 +535,6 @@ impl Drop for ContextRequest {
     fn drop(&mut self) { self.value.complete(Err("GPU worker stopped before capture".into())); }
 }
 impl ContextCapture {
-    fn context(&self) -> Result<EvaluationContext, String> { self.0.value.wait().clone() }
     pub async fn resolve(self) -> Result<EvaluationContext, String> {
         std::future::poll_fn(|context| {
             let mut waker = self.0.waker.lock().unwrap();
@@ -526,13 +542,15 @@ impl ContextCapture {
             else { *waker = Some(context.waker().clone()); std::task::Poll::Pending }
         }).await
     }
-    pub fn install(&self, capture: &mut ArtworkCapture) -> Result<(), String> {
-        let mut context = self.context()?;
-        context.retain_effects(&capture.artwork);
-        let artwork = Arc::make_mut(&mut capture.artwork);
-        artwork.outputs.get_mut(artwork.default_output).ok_or("Captured output unavailable")?.context = context;
-        Ok(())
+    pub async fn install(self, capture: &mut ArtworkCapture) -> Result<(), String> {
+        install_context(self.resolve().await?, capture)
     }
+}
+pub fn install_context(mut context: EvaluationContext, capture: &mut ArtworkCapture) -> Result<(), String> {
+    context.retain_effects(&capture.artwork);
+    let artwork = Arc::make_mut(&mut capture.artwork);
+    artwork.outputs.get_mut(artwork.default_output).ok_or("Captured output unavailable")?.context = context;
+    Ok(())
 }
 impl RenderWorker {
     pub fn take_cancelled_thumbnail(&mut self) -> Option<u64> { self.cancelled_thumbnails.pop_front() }
@@ -842,7 +860,7 @@ enum Command {
     CanvasTransition(layer_render::CanvasFade),
     Hidden(bool),
     LocalTone(Option<Arc<layer_render_wgpu::local_tone::GpuToneGuide>>, mpsc::Sender<Result<(),String>>),
-    Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, mpsc::Sender<Result<(), String>>),
+    Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
     Screen(u64, f32, Option<layer_render_wgpu::ScreenCheck>),
     HdrView(Option<layer_core::color::hdr::SdrRendition>, bool),
     PrepareColor(Box<color::Request>),
@@ -1229,11 +1247,9 @@ impl RenderWorker {
         Ok(())
     }
 
-    pub fn set_proof(&self, lut: Option<Arc<layer_color::ProofLut>>, enabled: bool, gamut: bool)
-        -> Result<mpsc::Receiver<Result<(), String>>, String> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Command::Proof(lut, enabled, gamut, tx)).map_err(error)?;
-        Ok(rx)
+    pub fn set_proof(&self, lut: Option<Arc<layer_color::ProofLut>>, enabled: bool, gamut: bool,
+        published: impl FnOnce(Result<(), String>) + ctk_loop::MaybeSend + 'static) {
+        let _ = self.send(Command::Proof(lut, enabled, gamut, ProofReply(Some(Box::new(published)))));
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn request_document_pixels(&self, request_id: u64) -> Result<Readback, String> {
@@ -1306,7 +1322,7 @@ impl RenderWorker {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization)?;
+                let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
                 let signal = preparation.clone();
@@ -1350,7 +1366,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0,
+            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0, held_contexts: None,
         };
         (worker, detached)
     }
@@ -2244,13 +2260,21 @@ pub struct DetachedWorker {
     hdr_views: Vec<(Option<layer_core::color::hdr::SdrRendition>, bool)>,
     hidden: bool,
     frames: usize,
+    held_contexts: Option<Vec<ContextRequest>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl DetachedWorker {
+    pub fn hold_contexts(&mut self) { self.held_contexts.get_or_insert_with(Vec::new); }
+    pub fn release_contexts(&mut self, context: EvaluationContext) -> usize {
+        let held = self.held_contexts.take().unwrap_or_default();
+        for request in &held { request.value.complete(Ok(context.clone())); }
+        held.len()
+    }
     pub fn handle_commands(&mut self) {
         while let Ok(command) = self.commands.try_recv() {
             match command {
+                Command::CaptureContext(request) => if let Some(held) = &mut self.held_contexts { held.push(request) },
                 Command::Startup(generation, _) => self.startup_generation = generation,
                 Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
                 Command::Frame(..) => {
@@ -2880,7 +2904,7 @@ impl Worker {
                 Command::Proof(lut, enabled, gamut, reply) => {
                     let result = self.presenter.set_proof(&self.renderer, lut, enabled, gamut).map_err(error);
                     if result.is_ok() { self.pending_present = self.last_view.is_some(); }
-                    let _ = reply.send(result);
+                    reply.send(result);
                 }
                 Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty(), wait).await,
                 Command::AdoptColor(id) => {
@@ -3112,7 +3136,7 @@ impl Worker {
         }
         Ok(())
     }
-    fn new(
+    async fn new(
         WorkerHost { platform, parent, transition, runtime }: WorkerHost,
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
@@ -3134,11 +3158,11 @@ impl Worker {
         let instance = platform.create_instance();
         let (gpu, surface, config, view_color, hdr_float_supported, hdr_encoding, sdr_described, ink_shared) =
             if let Some(offscreen_format) = child.offscreen_format() {
-                let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+                let gpu = layer_host::gpu::process_gpu_headless(
                     &instance,
                     localization,
                     layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
-                ))?;
+                ).await?;
                 let config = wgpu::SurfaceConfiguration {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC
@@ -3172,8 +3196,8 @@ impl Worker {
                 };
                 let preferred = |adapter: &wgpu::Adapter| layer_host::gpu::prefers_compositor_adapter(
                     &adapter.get_info(), compositor_gpu.as_deref(), launcher_chose_gpu);
-                let gpu = pollster::block_on(layer_host::gpu::process_gpu(&instance, &surface, localization,
-                    layer_host::gpu::AdapterChoice::Prefer(&preferred), &|caps| platform.surface_refusal(caps)))?;
+                let gpu = layer_host::gpu::process_gpu(&instance, &surface, localization,
+                    layer_host::gpu::AdapterChoice::Prefer(&preferred), &|caps| platform.surface_refusal(caps)).await?;
                 let adapter = gpu.factory.adapter();
                 let caps = surface.get_capabilities(adapter);
                 let mut config = surface
@@ -4040,7 +4064,7 @@ pub mod test_worker {
             color: layer_core::color::DocumentColor,
             localization: &layer_ui::Localizer,
         ) -> Result<Self, String> {
-            Ok(Self(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization)?))
+            Ok(Self(pollster::block_on(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization))?))
         }
         pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
         pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }

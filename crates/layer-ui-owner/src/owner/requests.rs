@@ -208,7 +208,11 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, path: PathBuf, contr
 ) -> ResultKind {
     let ExportOrder { mut source, context, recipe, remember } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
-    let result = match context.map_or(Ok(()), |context| context.install(&mut source.capture)) {
+    let installed = match context {
+        Some(context) => context.install(&mut source.capture).await,
+        None => Ok(()),
+    };
+    let result = match installed {
         Ok(()) => {
             let publish = || if control.is_cancelled() { Err(cancel) } else { Ok(()) };
             layer_host::delivery::deliver(gpu, source.capture, recipe, path, control.clone(), publish).await
@@ -634,7 +638,7 @@ impl HostRequests {
                     Ok(None) => Ok(ExportPresets::default()),
                     Err(error) => Err(error),
                 };
-                ResultKind::ExportSource(context.install(&mut source.capture).and(presets).and_then(|presets| {
+                ResultKind::ExportSource(context.install(&mut source.capture).await.and(presets).and_then(|presets| {
                     presets.validate_profiles(color).map_err(|error| error.preset_message(&localization))?;
                     Ok((source, presets))
                 }))
@@ -952,12 +956,19 @@ impl HostRequests {
             let renderer = session.engine().backend();
             Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
         });
-        self.submit(id, move || ResultKind::Saved(capture.and_then(|(save, context, gpu)| {
-            save.write(job.cancellation_flag(), |capture, cancelled| {
-                context.install(capture)?;
-                Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
-            })
-        })));
+        self.submit_async(id, move || async move {
+            let saved = match capture {
+                Ok((save, context, gpu)) => match context.resolve().await {
+                    Ok(context) => save.write(job.cancellation_flag(), |capture, cancelled| {
+                        layer_canvas_host::render_thread::install_context(context, capture)?;
+                        Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
+                    }),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            ResultKind::Saved(saved)
+        });
     }
 
     pub(super) fn complete(&mut self, tabs: &mut Tabs, active: &mut Session, completion: HostCompletion,

@@ -244,6 +244,16 @@ async fn process_gpu_optional_surface<'a>(
     Ok(gpu)
 }
 
+pub fn resident_process_gpu(surface: Option<&wgpu::Surface<'_>>, localization: &layer_ui::Localizer) -> Result<ProcessGpu, String> {
+    let gpu = with_process_gpu(|cache| cache.lock().map(|cached| cached.clone()).map_err(|e| e.to_string()))?
+        .filter(|gpu| gpu.watch.failure().is_none())
+        .ok_or_else(|| layer_ui::gpu_unsupported(localization, "the GPU device is not open"))?;
+    match surface.and_then(|surface| surface_refusal(gpu.factory.adapter(), surface, &|_| None)) {
+        Some(cause) => Err(layer_ui::gpu_unsupported(localization, &cause)),
+        None => Ok(gpu),
+    }
+}
+
 pub async fn process_gpu<'a>(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>,
     localization: &layer_ui::Localizer, choice: impl Into<AdapterChoice<'a>>, refusal: SurfaceRefusal<'_>) -> Result<ProcessGpu, String> {
     process_gpu_optional_surface(instance, Some(surface), localization, choice.into(), refusal).await

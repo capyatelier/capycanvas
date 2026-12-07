@@ -191,18 +191,8 @@ impl ProofWork {
             self.uploaded = Some((owner, lut.clone(), enabled, gamut));
             self.upload_serial = self.upload_serial.wrapping_add(1).max(1);
             let serial = self.upload_serial;
-            match renderer.set_proof(lut, enabled, gamut) {
-                Ok(rx) => {
-                    let sender = self.sender.clone();
-                    if !self.worker.run(move || {
-                        let result = rx.recv().unwrap_or_else(|_| Err("Proof GPU publication stopped".into()));
-                        sender.send(OwnerMsg::ProofUploaded { owner, serial, result });
-                    }) {
-                        self.error = Some(ColorFeatureError::Diagnostic("Proof upload worker stopped".into()));
-                    }
-                }
-                Err(error) => self.error = Some(error.into()),
-            }
+            let sender = self.sender.clone();
+            renderer.set_proof(lut, enabled, gamut, move |result| sender.send(OwnerMsg::ProofUploaded { owner, serial, result }));
         }
         let mut view = self.draft.view();
         view.busy = self.active.is_some() || self.queued.is_some() || (status.needed && self.error.is_none());

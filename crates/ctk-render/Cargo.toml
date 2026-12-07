@@ -22,5 +22,8 @@ skrifa = "0.49"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 parley = { version = "0.13", default-features = false, features = ["std", "system", "complex-scripts"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4.78"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"

@@ -924,6 +924,7 @@ dependencies = [
  "pollster",
  "resvg",
  "skrifa",
+ "wasm-bindgen-futures",
  "wgpu",
  "zeno",
 ]

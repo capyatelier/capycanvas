@@ -328,7 +328,11 @@ impl OwnerRuntime {
                 });
                 match captured {
                     Ok((capture, context)) => {
-                        let prepare = context.map(|context| Box::new(move |capture: &mut layer_ui::SessionCapture| context.install(capture.artwork_mut())) as layer_host::session_stores::CapturePreparation);
+                        let prepare = context.map(|context| Box::pin(async move {
+                            let context = context.resolve().await?;
+                            Ok(Box::new(move |capture: &mut layer_ui::SessionCapture| layer_canvas_host::render_thread::install_context(context, capture.artwork_mut()))
+                                as layer_host::session_stores::CaptureInstall)
+                        }) as layer_host::session_stores::CapturePreparation);
                         captures.push(Capture { drawing: drawing.clone(), capture, stamp, prepare });
                     }
                     Err(error) => eprintln!("capy-owner recovery: {error}"),

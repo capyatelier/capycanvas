@@ -224,3 +224,122 @@ fn g9_label_widths_are_measured() {
     let found = scan_in(&APP_AND_KIT[1..], |line| count(line, &[".chars().count() as f32 *"]));
     assert_allowed("G9 estimated label widths", found, &ESTIMATED_WIDTH_ALLOW);
 }
+
+const BROWSER_GRAPH: [&str; 22] = [
+    "apps/layer-web-gpu", "crates/contact-gestures", "crates/content-input", "crates/ctk", "crates/ctk-loop", "crates/ctk-render",
+    "crates/ctk-runtime", "crates/ctk-scene", "crates/ctk-web", "crates/display-geometry", "crates/layer-canvas-host", "crates/layer-color",
+    "crates/layer-core", "crates/layer-engine", "crates/layer-host", "crates/layer-render", "crates/layer-render-wgpu", "crates/layer-ui",
+    "crates/layer-ui-app", "crates/layer-ui-kit", "crates/layer-ui-owner", "crates/layer-workspace",
+];
+
+const BLOCKING_WAITS: [&str; 6] = ["block_on(", ".recv()", "recv_timeout(", ".wait()", "wait_timeout(", "Condvar"];
+
+const BROWSER_BLOCKING_ALLOW: [(&str, usize, &str); 10] = [
+    ("crates/ctk-loop/src/lib.rs", 1, "ExitWait::join: the browser host's exit signal is Detached; only thread hosts join"),
+    ("crates/ctk-runtime/src/app.rs", 2, "wait_closed and sync_compositor: native launcher and test helpers; no browser caller"),
+    ("crates/ctk-runtime/src/platform.rs", 1, "ShellExit::join: native shells only; the browser shell is Detached"),
+    ("crates/ctk-runtime/src/state.rs", 3, "PresentCount and WindowClosed condvars: waited only by native test helpers"),
+    ("crates/ctk/src/style/text_measure.rs", 4, "the font loader thread's receive loop and idle condvar; the browser loads fonts without the thread"),
+    ("crates/layer-core/src/raster.rs", 5, "Publication::wait for native workers; browser readers take the outcome or register a waker"),
+    ("crates/layer-host/src/session_stores.rs", 1, "StoreReply::wait_on_worker: native storage workers; browser callers await the reply"),
+    ("crates/layer-render-wgpu/src/compile/web.rs", 4, "Shared::wait returns the queue-change future the driver awaits"),
+    ("crates/layer-ui-owner/src/app.rs", 6, "GpuApp request helpers for native drivers and tests; no browser caller"),
+    ("crates/layer-ui/src/document_sessions.rs", 1, "trim_wait returns the pressure trim to await; it does not block"),
+];
+
+fn browser_cfg(predicate: &str) -> bool {
+    let predicate = predicate.trim();
+    let arguments = |name: &str| predicate.strip_prefix(name).and_then(|rest| rest.strip_prefix('(')).and_then(|rest| rest.strip_suffix(')')).map(split_cfg);
+    if let Some(items) = arguments("all") { return items.iter().all(|item| browser_cfg(item)); }
+    if let Some(items) = arguments("any") { return items.iter().any(|item| browser_cfg(item)); }
+    if let Some(items) = arguments("not") { return !browser_cfg(&items[0]); }
+    match predicate.split_once('=').map(|(key, value)| (key.trim(), value.trim().trim_matches('"'))) {
+        Some(("target_arch", arch)) => arch == "wasm32",
+        Some(("target_family", family)) => family == "wasm",
+        Some(("target_os" | "target_vendor" | "target_env", _)) => false,
+        Some(("feature", feature)) => !matches!(feature, "test-support" | "native"),
+        _ => !matches!(predicate, "test" | "unix" | "windows" | "debug_assertions"),
+    }
+}
+
+fn split_cfg(list: &str) -> Vec<String> {
+    let (mut items, mut depth, mut current) = (Vec::new(), 0, String::new());
+    for character in list.chars() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => { items.push(std::mem::take(&mut current)); continue; }
+            _ => {}
+        }
+        current.push(character);
+    }
+    if !current.trim().is_empty() { items.push(current); }
+    items
+}
+
+fn browser_lines(path: &Path, modules: &mut Vec<PathBuf>) -> Vec<String> {
+    let text = std::fs::read_to_string(path).unwrap();
+    let dir = if path.file_name().is_some_and(|name| name == "lib.rs" || name == "mod.rs" || name == "main.rs") {
+        path.parent().unwrap().to_path_buf()
+    } else {
+        path.with_extension("")
+    };
+    let (mut lines, mut skipping, mut excluded, mut module_path, mut depth, mut header) = (Vec::new(), None, false, None, 0i64, false);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let opened = line.matches('{').count() as i64 - line.matches('}').count() as i64;
+        if let Some(start) = skipping {
+            depth += opened;
+            if depth <= start { skipping = None; }
+            continue;
+        }
+        if let Some(predicate) = trimmed.strip_prefix("#[cfg(").and_then(|rest| rest.strip_suffix(")]")) {
+            excluded |= !browser_cfg(predicate);
+            continue;
+        }
+        if let Some(file) = trimmed.strip_prefix("#[path").and_then(|rest| rest.split('"').nth(1)) {
+            module_path = Some(path.parent().unwrap().join(file));
+            continue;
+        }
+        if trimmed.starts_with("#[") { continue; }
+        let item_excluded = std::mem::take(&mut excluded);
+        let declared = std::mem::take(&mut module_path);
+        if item_excluded {
+            if opened > 0 { skipping = Some(depth); depth += opened; }
+            else if !trimmed.ends_with(';') && !(trimmed.ends_with(',') && !header) { excluded = true; header = true; continue; }
+            header = false;
+            continue;
+        }
+        let module = trimmed.trim_start_matches("pub(crate) ").trim_start_matches("pub(super) ").trim_start_matches("pub ").strip_prefix("mod ");
+        if let Some(name) = module.and_then(|rest| rest.strip_suffix(';')) {
+            let named = [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")];
+            modules.extend(declared.into_iter().chain(named.into_iter().filter(|file| file.exists())).take(1));
+        }
+        depth += opened;
+        lines.push(trimmed.to_owned());
+    }
+    lines
+}
+
+#[test]
+fn g10_no_browser_turn_blocks_on_work_a_later_turn_does() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let mut found = BTreeMap::new();
+    for krate in BROWSER_GRAPH {
+        let source = root.join(krate).join("src");
+        let mut modules = vec![if source.join("lib.rs").exists() { source.join("lib.rs") } else { source.join("main.rs") }];
+        while let Some(file) = modules.pop() {
+            let hits: usize = browser_lines(&file, &mut modules).iter().map(|line| count(line, &BLOCKING_WAITS)).sum();
+            if hits > 0 { found.insert(file.strip_prefix(root).unwrap().to_string_lossy().into_owned(), hits); }
+        }
+        let manifest = std::fs::read_to_string(root.join(krate).join("Cargo.toml")).unwrap();
+        let mut section = String::new();
+        for line in manifest.lines() {
+            if line.starts_with('[') { section = line.to_owned(); }
+            let browser_section = !section.contains("dev-dependencies") && !section.contains("not(target_arch = \"wasm32\")") && section != "[features]";
+            assert!(!(browser_section && line.starts_with("pollster") && !line.contains("optional = true")), "{krate}: pollster is a native-only dependency, found in {section}");
+        }
+    }
+    let allowed: BTreeMap<String, usize> = BROWSER_BLOCKING_ALLOW.iter().map(|(file, count, _)| ((*file).to_owned(), *count)).collect();
+    assert!(found == allowed, "G10 blocking waits compiled for the browser: register the wait's producer and return instead.\nfound:   {found:?}\nallowed: {allowed:?}");
+}

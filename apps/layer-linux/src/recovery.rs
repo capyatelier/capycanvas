@@ -131,7 +131,10 @@ impl Recovery {
                         let snapshot = staged.and_then(|_|captured.take().ok_or_else(|| "Drawing snapshot unavailable".to_string()));
                         match snapshot {
                             Ok((snapshot, context,stamp)) => {
-                                match recovery.coordinator().and_then(|stores|stores.checkpoint_bound(&recovery.binding,snapshot,stamp,true,Some(Box::new(move |snapshot|context.install(snapshot.artwork_mut()))))) {
+                                match recovery.coordinator().and_then(|stores|stores.checkpoint_bound(&recovery.binding,snapshot,stamp,true,Some(Box::pin(async move {
+                                    let context=context.resolve().await?;
+                                    Ok(Box::new(move |snapshot:&mut layer_ui::SessionCapture|crate::render_thread::install_context(context,snapshot.artwork_mut())) as layer_host::session_stores::CaptureInstall)
+                                })))) {
                                     Ok(reply)=>reply.await.map(|_|()),Err(error)=>Err(error),
                                 }
                             }

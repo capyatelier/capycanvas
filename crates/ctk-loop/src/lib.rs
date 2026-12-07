@@ -22,9 +22,9 @@ pub fn report_error(message: impl std::fmt::Display) {
     }
 }
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub trait MaybeSend: Send {}
@@ -99,18 +99,21 @@ pub trait LoopWaker: Send + Sync + 'static {
     fn wait_until(&self, deadline_ns: Option<u64>);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct CondvarWaker {
     clock: Arc<dyn RuntimeClock>,
     signaled: Mutex<bool>,
-    cv: Condvar,
+    cv: std::sync::Condvar,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CondvarWaker {
     pub fn new(clock: Arc<dyn RuntimeClock>) -> Self {
-        Self { clock, signaled: Mutex::new(false), cv: Condvar::new() }
+        Self { clock, signaled: Mutex::new(false), cv: std::sync::Condvar::new() }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LoopWaker for CondvarWaker {
     fn wake(&self) {
         *self.signaled.lock().unwrap() = true;
@@ -127,7 +130,7 @@ impl LoopWaker for CondvarWaker {
                     if now >= deadline {
                         break;
                     }
-                    signaled = self.cv.wait_timeout(signaled, Duration::from_nanos(deadline - now)).unwrap().0;
+                    signaled = self.cv.wait_timeout(signaled, std::time::Duration::from_nanos(deadline - now)).unwrap().0;
                 }
             }
         }
@@ -259,11 +262,16 @@ pub type AsyncJob = Box<dyn FnOnce() -> LocalFuture>;
 pub trait JobRunner: MaybeSend + MaybeSync + 'static {
     fn submit(&self, job: Job) -> bool;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(&self, job: AsyncJob) -> bool {
         self.submit(Box::new(move || block_on(job())))
     }
+
+    #[cfg(target_arch = "wasm32")]
+    fn spawn(&self, job: AsyncJob) -> bool;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
     let waker = Arc::new(CondvarWaker::new(Arc::new(StdMonotonicClock)));
     let task = task_waker(waker.clone());
@@ -542,12 +550,14 @@ impl ThreadLoopHost {
         Self { clock, wakers }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_condvars(clock: Arc<dyn RuntimeClock>) -> Self {
         let waker_clock = clock.clone();
         Self::new(clock, Arc::new(move || Ok(Arc::new(CondvarWaker::new(waker_clock.clone())) as Arc<dyn LoopWaker>)))
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for ThreadLoopHost {
     fn default() -> Self {
         Self::with_condvars(Arc::new(StdMonotonicClock))
@@ -618,6 +628,7 @@ fn spawn_loop(name: &'static str, start: LoopStart, waker: Arc<dyn LoopWaker>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     struct Counter {
         inbox: mpsc::Receiver<u32>,

@@ -7,12 +7,12 @@ use crate::services::PlatformServices;
 pub use ctk::style::text_measure::SharedFonts;
 pub use ctk_render::ChromeWorkingSpace;
 pub use ctk_loop::{
-    CondvarWaker, ExitNotice, Handled, Job, JobLane, JobRunner, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
+    AsyncJob, ExitNotice, Handled, Job, JobLane, JobRunner, LocalFuture, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
     MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, Teardown, ThreadLoopHost, WakerFactory,
     report_error,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use ctk_loop::SteppedLoopHost;
+pub use ctk_loop::{CondvarWaker, SteppedLoopHost};
 use crate::state::{CompSender, PopupSlot, RuntimeCore, ShellCmd, ShellUiSender};
 
 pub const MODEL_STAGE: LoopStage = LoopStage(100);

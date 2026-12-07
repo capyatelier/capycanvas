@@ -354,8 +354,9 @@ async fn document_request(
                 (capture, session.engine().backend().capture_context()?, session.engine().backend().snapshot_gpu().ok(), expectation)
             };
             let destination_changed=DocumentDeliveryMessage::DestinationChanged.message(&w.localization());
+            let context = context.resolve().await?;
             let fingerprint=gio::spawn_blocking(move || {
-                context.install(&mut project)?;
+                crate::render_thread::install_context(context, &mut project)?;
                 let cancelled = std::sync::atomic::AtomicBool::new(false);
                 let preview = preview_gpu.and_then(|gpu| gpu.package_preview(&project, &cancelled));
                 let package = layer_core::package::codec::PreparedPackage::prepare(&project, preview, &cancelled)?;

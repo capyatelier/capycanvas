@@ -25,7 +25,7 @@ fn captured_context_publication_shares_source_roots_and_preserves_authored_outpu
     let context = EvaluationContext {elapsed:17.,phases:Vec::new().into()};
     request.value.complete(Ok(context.clone()));
     drop(request);
-    ContextCapture(value).install(&mut capture).unwrap();
+    pollster::block_on(ContextCapture(value).install(&mut capture)).unwrap();
     assert_eq!(capture.output().context,context);
     assert_eq!(document.output().context.elapsed,0.);
     assert_eq!(capture.artwork.paint,document.artwork.paint);
@@ -39,7 +39,7 @@ fn retired_context_capture_resolves_failure_without_changing_sources() {
     let original = capture.artwork.clone();
     let value = Arc::new(ContextSlot::default());
     drop(ContextRequest {value:value.clone()});
-    assert!(ContextCapture(value).install(&mut capture).is_err());
+    assert!(pollster::block_on(ContextCapture(value).install(&mut capture)).is_err());
     assert!(Arc::ptr_eq(&capture.artwork,&original));
 }
 

@@ -39,7 +39,7 @@ impl HostRequests {
             let gpu = session.engine().backend().snapshot_gpu()?;
             self.colors.insert(id, ColorEdit { workflow: Box::new(workflow), gpu, job: None, adoption: None });
             self.running.insert(id, CaptureControl::default());
-            self.submit(id, move || ResultKind::Color(ColorResult::Context(pollster::block_on(context.resolve()))));
+            self.submit_async(id, move || async move { ResultKind::Color(ColorResult::Context(context.resolve().await)) });
             return Ok(0);
         };
         match session.take_color_change_decision(id.request) {

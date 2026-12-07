@@ -392,11 +392,14 @@ impl GpuBackendFactory for CapyGpuFactory {
 
     fn create_headless(&self, instance: &wgpu::Instance) -> Result<GpuContext, String> {
         let localization = Localizer::shared(UiLanguage::English);
+        #[cfg(not(target_arch = "wasm32"))]
         let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
             instance,
             &localization,
             wgpu::PowerPreference::HighPerformance,
         ))?;
+        #[cfg(target_arch = "wasm32")]
+        let gpu = { let _ = instance; layer_host::gpu::resident_process_gpu(None, &localization)? };
         Ok(GpuContext {
             adapter: gpu.factory.adapter().clone(),
             device: gpu.factory.device().clone(),
@@ -410,6 +413,7 @@ impl GpuBackendFactory for CapyGpuFactory {
         surface: &wgpu::Surface<'static>,
     ) -> Result<GpuContext, String> {
         let localization = Localizer::shared(UiLanguage::English);
+        #[cfg(not(target_arch = "wasm32"))]
         let gpu = pollster::block_on(layer_host::gpu::process_gpu(
             instance,
             surface,
@@ -417,6 +421,8 @@ impl GpuBackendFactory for CapyGpuFactory {
             wgpu::PowerPreference::HighPerformance,
             &|_| None,
         ))?;
+        #[cfg(target_arch = "wasm32")]
+        let gpu = { let _ = instance; layer_host::gpu::resident_process_gpu(Some(surface), &localization)? };
         Ok(GpuContext {
             adapter: gpu.factory.adapter().clone(),
             device: gpu.factory.device().clone(),

@@ -110,8 +110,9 @@ pub(super) async fn run(w: &Rc<Workspace>, id: u32, name: &str, owner: u64, repe
         let session = &gpu.as_ref().ok_or("Canvas unavailable")?.session;
         (session.capture_project_export(id)?, session.engine().backend().capture_context()?)
     };
+    let context = context.resolve().await?;
     snapshot = gio::spawn_blocking(move || {
-        context.install(&mut snapshot.capture)?;
+        crate::render_thread::install_context(context, &mut snapshot.capture)?;
         snapshot.time = snapshot.output().context.elapsed;
         Ok::<_, String>(snapshot)
     }).await.map_err(|_| "Export capture worker failed".to_string())??;

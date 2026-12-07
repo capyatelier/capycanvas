@@ -563,7 +563,7 @@ fn an_edit_observed_during_a_held_batch_is_due_on_the_next_poll() {
     fixture.stores.observe(1, batch_stamp.clone(), 0, true).unwrap();
     let (entered, started) = std::sync::mpsc::channel(); let (resume, proceed) = std::sync::mpsc::channel();
     let reply = fixture.stores.checkpoint_bound(&binding, batch, batch_stamp, false,
-        Some(Box::new(move |_| {entered.send(()).unwrap(); proceed.recv().unwrap(); Ok(())}))).unwrap();
+        Some(Box::pin(async move {entered.send(()).unwrap(); proceed.recv().unwrap(); Ok(Box::new(|_: &mut SessionCapture| Ok(())) as super::CaptureInstall)}))).unwrap();
     let work = fixture.pop(); let worker = std::thread::spawn(move || work.run());
     started.recv().unwrap();
     let (last_capture, last_stamp) = named(&capture, &stamp, "Last edit");
@@ -685,14 +685,14 @@ fn stale_optional_work_skips_preparation_and_storage_but_forced_work_runs() {
     let prepared = Arc::new(AtomicUsize::new(0)); let count = prepared.clone();
     fixture.stores.observe(1, stamp.clone(), 0, true).unwrap();
     let reply = fixture.stores.checkpoint_bound(&binding, capture.clone(), stamp.clone(), false,
-        Some(Box::new(move |_| {count.fetch_add(1, Ordering::SeqCst); Ok(())}))).unwrap();
+        Some(Box::pin(async move {Ok(Box::new(move |_: &mut SessionCapture| {count.fetch_add(1, Ordering::SeqCst); Ok(())}) as super::CaptureInstall)}))).unwrap();
     let (_, latest) = named(&capture, &stamp, "Later");
     fixture.stores.observe(1, latest, 1, true).unwrap(); fixture.run();
     assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Superseded))));
     assert_eq!(prepared.load(Ordering::SeqCst), 0); assert!(!binding.path().exists());
     let count = prepared.clone();
     let reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true,
-        Some(Box::new(move |_| {count.fetch_add(1, Ordering::SeqCst); Ok(())}))).unwrap();
+        Some(Box::pin(async move {Ok(Box::new(move |_: &mut SessionCapture| {count.fetch_add(1, Ordering::SeqCst); Ok(())}) as super::CaptureInstall)}))).unwrap();
     fixture.run(); assert!(matches!(reply.try_take(), Some(Ok(StoreResult::Checkpoint(_)))));
     assert_eq!(prepared.load(Ordering::SeqCst), 1);
 }
@@ -921,7 +921,7 @@ fn panicked_or_dropped_work_completes_replies_wakes_and_releases_busy_state() {
         let fixture = Fixture::new(); let (capture, stamp, retained, _) = capture();
         let binding = fixture.stores.bind(1, None).unwrap();
         let mut reply = fixture.stores.checkpoint_bound(&binding, capture, stamp, true,
-            Some(Box::new(|_| panic!("fixture preparation failure")))).unwrap();
+            Some(Box::pin(async {Ok(Box::new(|_: &mut SessionCapture| -> Result<(), String> { panic!("fixture preparation failure") }) as super::CaptureInstall)}))).unwrap();
         let wake = Arc::new(ReplyWake(AtomicUsize::new(0))); let waker = Waker::from(wake.clone());
         assert!(std::pin::Pin::new(&mut reply).poll(&mut std::task::Context::from_waker(&waker)).is_pending());
         if panic {fixture.run();}else{drop(fixture.pop());}

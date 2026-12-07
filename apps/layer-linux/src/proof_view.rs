@@ -168,29 +168,27 @@ impl ProofView {
         enabled: bool,
         gamut: bool,
     ) -> Result<(), String> {
-        let receiver = w
-            .gpu
+        type Reply = std::sync::Mutex<(Option<Result<(), String>>, Option<std::task::Waker>)>;
+        let reply: Arc<Reply> = Arc::default();
+        let published = reply.clone();
+        w.gpu
             .borrow()
             .as_ref()
             .ok_or("Canvas unavailable")?
             .session
             .engine()
             .backend()
-            .set_proof(lut, enabled, gamut)?;
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            match receiver.try_recv() {
-                Ok(result) => return result,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err("Proof GPU publication stopped".into());
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+            .set_proof(lut, enabled, gamut, move |result| {
+                let waker = { let mut reply = published.lock().unwrap(); reply.0 = Some(result); reply.1.take() };
+                if let Some(waker) = waker { waker.wake(); }
+            });
+        std::future::poll_fn(|context| {
+            let mut reply = reply.lock().unwrap();
+            match reply.0.take() {
+                Some(result) => std::task::Poll::Ready(result),
+                None => { reply.1 = Some(context.waker().clone()); std::task::Poll::Pending }
             }
-            if std::time::Instant::now() >= deadline {
-                return Err("Proof GPU publication timed out".into());
-            }
-            glib::timeout_future(Duration::from_millis(5)).await;
-        }
+        }).await
     }
     async fn prepare_and_publish(&self, w: &Workspace, desired: &Desired) -> Result<(), layer_ui::ColorFeatureError> {
         let cached = self

@@ -51,7 +51,32 @@ impl StorageGate {
     }
 }
 
-struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>> }
+#[derive(Default)]
+struct BrowserJobs { jobs: Mutex<std::collections::VecDeque<ctk_runtime::platform::Job>>, spawned: Mutex<std::collections::VecDeque<ctk_runtime::platform::AsyncJob>> }
+
+struct BrowserLane(Arc<BrowserJobs>);
+
+impl ctk_runtime::platform::JobRunner for BrowserLane {
+    fn submit(&self, job: ctk_runtime::platform::Job) -> bool {
+        self.0.jobs.lock().unwrap().push_back(job);
+        true
+    }
+
+    fn spawn(&self, job: ctk_runtime::platform::AsyncJob) -> bool {
+        self.0.spawned.lock().unwrap().push_back(job);
+        true
+    }
+}
+
+struct Woken(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) { self.0.store(true, Ordering::Release); }
+}
+
+struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woken> }
+
+struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>, browser: Option<Arc<BrowserJobs>> }
 
 impl HeldLanes {
     fn gate(&self, name: &str) -> Arc<StorageGate> {
@@ -63,6 +88,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn clock(&self) -> Arc<dyn ctk_runtime::platform::RuntimeClock> { self.inner.clock() }
     fn register(&self, stage: ctk_runtime::platform::LoopStage, name: &'static str) -> Result<ctk_runtime::platform::LoopSlot, String> { self.inner.register(stage, name) }
     fn job_lane(&self, name: &str) -> Result<ctk_runtime::platform::JobLane, String> {
+        if let Some(browser) = &self.browser { return Ok(Arc::new(BrowserLane(browser.clone()))); }
         Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
     }
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
@@ -115,6 +141,7 @@ pub(super) struct OwnerFixture {
     pub(super) clock: Arc<SyntheticClock>,
     pub(super) ui: mpsc::Receiver<UiMsg>,
     comp: mpsc::Receiver<CompMsg>,
+    tasks: Vec<BrowserTask>,
 }
 
 impl OwnerFixture {
@@ -129,7 +156,11 @@ impl OwnerFixture {
     pub(super) fn launch(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, system: SystemSettings) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(system);
-        Self::start(initial_logical, storage, platform, None)
+        Self::start(initial_logical, storage, platform, None, None)
+    }
+
+    pub(super) fn browser(initial_logical: [u32; 2]) -> Self {
+        Self::start(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, Some(Arc::default()))
     }
 
     pub(super) fn released(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
@@ -137,15 +168,15 @@ impl OwnerFixture {
     }
 
     pub(super) fn released_with(platform: layer_ui::Platform, storage: layer_host::StorageRoots, services: Arc<dyn PlatformServices>) -> Self {
-        Self::start([1200, 800], Some(storage), services, Some(platform))
+        Self::start([1200, 800], Some(storage), services, Some(platform), None)
     }
 
     pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
-        Self::start(initial_logical, storage, platform, None)
+        Self::start(initial_logical, storage, platform, None, None)
     }
 
     fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn PlatformServices>,
-        platform: Option<layer_ui::Platform>) -> Self {
+        platform: Option<layer_ui::Platform>, browser: Option<Arc<BrowserJobs>>) -> Self {
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(clock.clone()));
@@ -167,7 +198,7 @@ impl OwnerFixture {
         let services = FixtureServices(storage, Arc::clone(&gate), platform);
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
-        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default() });
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let init = OwnerInit {
@@ -195,13 +226,35 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp, tasks: Vec::new() }
     }
 
     pub(super) fn deliver(&mut self) {
         self.worker.handle_commands();
         let _ = self.body.handle();
+        self.run_browser_jobs();
     }
+
+    fn run_browser_jobs(&mut self) {
+        let Some(browser) = self.lanes.browser.clone() else { return };
+        loop {
+            let job = browser.jobs.lock().unwrap().pop_front();
+            let Some(job) = job else { break };
+            job();
+        }
+        loop {
+            let spawn = browser.spawned.lock().unwrap().pop_front();
+            let Some(spawn) = spawn else { break };
+            self.tasks.push(BrowserTask { future: spawn(), woken: Arc::new(Woken(std::sync::atomic::AtomicBool::new(true))) });
+        }
+        self.tasks.retain_mut(|task| {
+            if !task.woken.0.swap(false, Ordering::AcqRel) { return true; }
+            let waker = std::task::Waker::from(task.woken.clone());
+            task.future.as_mut().poll(&mut std::task::Context::from_waker(&waker)).is_pending()
+        });
+    }
+
+    pub(super) fn browser_tasks(&self) -> usize { self.tasks.len() }
 
     pub(super) fn turn(&mut self) {
         self.clock.advance_frame();

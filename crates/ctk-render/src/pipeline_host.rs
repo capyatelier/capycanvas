@@ -1,4 +1,4 @@
-use ctk_loop::{JobLane, LocalFuture, LoopWaker, MaybeSend, MaybeSync, block_on, run_detached};
+use ctk_loop::{JobLane, LocalFuture, LoopWaker, MaybeSend, MaybeSync};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -92,7 +92,10 @@ impl PipelineHost {
             Some(lane) => {
                 lane.spawn(Box::new(move || Box::pin(task) as LocalFuture));
             }
-            None => run_detached("ctk-ui-pipelines", move || block_on(task)),
+            #[cfg(not(target_arch = "wasm32"))]
+            None => ctk_loop::run_detached("ctk-ui-pipelines", move || ctk_loop::block_on(task)),
+            #[cfg(target_arch = "wasm32")]
+            None => wasm_bindgen_futures::spawn_local(task),
         }
     }
 }
