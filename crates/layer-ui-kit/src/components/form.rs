@@ -1744,7 +1744,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     }
 }
 
-fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
+pub(crate) fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
     let c = &theme.palette;
     ctx.box_shadows(card, Radii::uniform(radius), ShapeKind::Circle, &[
         BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },

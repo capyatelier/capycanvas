@@ -457,6 +457,7 @@ pub(crate) fn update_snapshot(
     state.last_zen_mode = zen_now;
 
     sync_drawer_transitions(state, &next, now_ns);
+    state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
 
     let search = next.command_search.as_ref().as_ref();
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());
@@ -565,6 +566,7 @@ pub(crate) fn build_scene_inner(
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);
         }
         motion_settled |= settle_drawer_transitions(state, now_ns);
+        motion_settled |= state.expansion.settle(now_ns);
         state.motion.settle_elapsed_tweens(now_ns);
         let keys = scene_component_keys(state, snap, &resolved);
         optimistic_sdr = state.panels.optimistic_sdr();
@@ -597,9 +599,12 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
 
+    let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
+        effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
+    };
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges,
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
@@ -699,7 +704,7 @@ pub(crate) fn build_scene_inner(
     }
     state.layout = Arc::new(crate::host::LayoutTree {
         theme: Some(theme),
-        hits: Arc::new(hits), parts, tabs, bridges, drawers, resolved: resolved_owned,
+        hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
         maximized: chrome.maximized, zen_hidden, scale, viewport,
         scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None,
@@ -750,9 +755,11 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
     let mut keys = vec![ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
+    let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
-    keys.extend(ordered.map(ComponentKey::Group));
+    keys.extend(ordered.filter(|id| Some(*id) != raised).map(ComponentKey::Group));
     keys.extend([ComponentKey::Workspace, ComponentKey::DropHint]);
+    keys.extend(raised.map(ComponentKey::Group));
     let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {
         crate::drawers::find_drawer(t.retiring.as_deref()?, id)
     });

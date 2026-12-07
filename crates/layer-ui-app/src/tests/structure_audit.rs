@@ -10,7 +10,7 @@ use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, ContextTarget};
 
 const MENU_PINS: [usize; 2] = [0, 6];
-const DIALOG_PINS: [usize; 2] = [0, 13];
+const DIALOG_PINS: [usize; 2] = [0, 12];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
 const PANEL_PINS: [usize; 2] = [0, 0];
 
@@ -638,7 +638,7 @@ const DIALOG_ROWS: &[DialogRow] = &[
     DialogRow { sites: &["files/open.rs::run", "files/open.rs::interpret_window", "files/open.rs::show_package"], name: "Open prompts: interpret profile, package", entries: "File > Open, drop a file", ctk: "OpenDialog::ImportPrompt", status: DialogStatus::Unprobed("opened by the owner from DocumentRequest::Open") },
     DialogRow { sites: &["files/source.rs::repair", "files/rasterize.rs::run"], name: "Source profile repair and rasterize", entries: "layer context menu", ctk: "OpenDialog::Source", status: DialogStatus::Unprobed("opened by the owner from DocumentRequest::RepairSourceProfile and RasterizeSource") },
     DialogRow { sites: &["files/color.rs::run", "files/color.rs::adopt"], name: "Change colour space", entries: "Image menu colour space commands", ctk: "OpenDialog::ColorChange", status: DialogStatus::Unprobed("opened by the owner from DocumentRequest::ChangeColor") },
-    DialogRow { sites: &["files/profile/library/manager.rs::add", "files/profile/library/manager.rs::manage_for_window", "files/profile/picker.rs::load"], name: "Profile manager and picker", entries: "Preferences colour page Manage profiles", ctk: "OpenDialog::ProfileManager", status: DialogStatus::Unprobed("opened by the owner from the profile library action") },
+    DialogRow { sites: &["files/profile/library/manager.rs::add", "files/profile/library/manager.rs::manage_for_window", "files/profile/picker.rs::load"], name: "Profile manager and picker", entries: "Preferences colour page Manage profiles", ctk: "OpenDialog::ProfileManager", status: DialogStatus::Executed },
     DialogRow { sites: &["files/place.rs::run", "files.rs::choose_file", "effects.rs::save_recording", "effects.rs::recording_error"], name: "Place, recording and generic file choosers and errors", entries: "File > Place, recording stop", ctk: "host services in layer-ui-owner", status: DialogStatus::Unprobed("platform file chooser and alert, owned by HostServices") },
     DialogRow { sites: &["files.rs::service_requests", "files/clipboard.rs::progress"], name: "Request error alert and progress alert", entries: "any failed file request, copy and paste progress", ctk: "snapshot.progress and host error banner", status: DialogStatus::Unprobed("owner-reported errors and progress") },
     DialogRow { sites: &["recovery.rs::offer"], name: "Recovery offer", entries: "launch after a crash", ctk: "AlertPrompt session recovery", status: DialogStatus::Unprobed("needs a recovered session") },
@@ -689,6 +689,9 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
         session.set_paper_library(Vec::new()).unwrap();
         session.dispatch(UiAction::PaperPicker { action: layer_ui::PaperPickerAction::Open { layer } }).unwrap();
     })));
+    openers.push(("ProfileManager", "SavedProfileAction::Manage".into(), Box::new(|session| {
+        session.dispatch(UiAction::SavedProfile { action: layer_ui::saved_profiles::SavedProfileAction::Manage }).unwrap();
+    })));
     let viewport = [POLICY_DIALOG_VIEWPORT.0, POLICY_DIALOG_VIEWPORT.1];
     for (dialog, entry, open) in &openers {
         audit.rows += 1;
@@ -696,6 +699,7 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
         open(&mut session);
         let snap = apply_host_measurements(&mut session, viewport, 1., 3);
         let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
         host.update_snapshot(snap.clone(), 0);
         host.build_scene(viewport, 1.0, Some(true), 1);
         host.build_scene(viewport, 1.0, Some(true), 600_000_000);
@@ -705,9 +709,13 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
         if items.is_empty() && !matches!(*dialog, "BrushSettings" | "Calibration") { audit.fail(&format!("{dialog} page is presented"), "page_dialog.rs", "ctk mounts no dialog parts after the entry"); continue; }
         if let Some(open) = OpenDialog::of(&snap) {
             let header = dialog_intent(&open).header(open.subpage(false));
+            let tree = host.build_accessibility_tree();
             for action in [header.start, header.end].into_iter().flatten() {
+                let node = crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item: DialogItem::Header(action), target: layer_ui_kit::components::form::FormTarget::Activate }).node();
                 if !items.iter().any(|(item, _)| *item == DialogItem::Header(action)) {
                     audit.fail(&format!("{dialog} header button {action:?}"), "page_dialog_metadata.rs:30", "the shared intent declares it, ctk mounts no such button");
+                } else if !tree.nodes.iter().any(|(id, n)| Some(*id) == node && n.role() == accesskit::Role::Button) {
+                    audit.fail(&format!("{dialog} header button {action:?} accessibility"), "page_dialog_metadata.rs:30", "ctk mounts the button without an accessibility node");
                 }
             }
             if open.escape(false, None).is_none() { audit.fail(&format!("{dialog} Escape"), "page_dialog.rs", "ctk has no Escape action for the dialog"); }

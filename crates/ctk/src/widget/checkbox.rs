@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, TextAlign};
+use ctk_scene::{Radii, Rect, ShapeKind, TextAlign};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -30,9 +30,16 @@ impl<C: Copy> Checkbox<'_, C> {
             .border(style.box_border)
             .focus_ring(style.focus_ring)
             .finish();
-        if self.checked {
-            let sz = style.check_size.min(box_sz);
-            ctx.declare(box_r).icon(style.check_icon, style.check_color, Some(sz)).finish();
+        match (self.checked, style.radio_dot) {
+            (true, Some(d)) => {
+                let dot = Rect::new(box_r.x + (box_sz - d) * 0.5, box_r.y + (box_sz - d) * 0.5, d, d);
+                ctx.declare(dot).shape(ShapeKind::Circle).radius(d * 0.5).fill(style.check_color).finish();
+            }
+            (true, None) => {
+                let sz = style.check_size.min(box_sz);
+                ctx.declare(box_r).icon(style.check_icon, style.check_color, Some(sz)).finish();
+            }
+            (false, _) => {}
         }
         if let Some(label) = self.label {
             let tx = box_r.max_x() + style.gap;

@@ -210,7 +210,7 @@ impl CheckboxCatalog for DefaultTheme {
             box_fill: self.toggle_fill(state), box_border: self.press_border(state),
             box_radius: t.radius.sm, box_size: 16.0,
             check_icon: t.icons.name(IconRole::Check),
-            check_color: c.accent_fg, check_size: t.icon.chevron,
+            check_color: c.accent_fg, check_size: t.icon.chevron, radio_dot: None,
             label_color: self.fg(state.is_disabled()),
             label_text: Self::regular(t.typography.body), gap: t.spacing.md,
             focus_ring: self.focus_ring(state), transition: self.control_transition(),

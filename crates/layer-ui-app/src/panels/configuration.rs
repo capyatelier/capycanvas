@@ -1,0 +1,74 @@
+use ctk::hash_key;
+use ctk_scene::Rect;
+use layer_ui::{CustomizationAction, UiAction};
+use layer_ui_kit::components::panel_configuration::{PanelConfiguration, PresentedExpansion};
+
+use crate::inventory::ElementKind;
+use crate::panel_ctx::PanelContentContext;
+use crate::panels::{PanelButtonOptions, bind_panel_button};
+
+pub(crate) fn paint(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansion, area: Rect) {
+    let config = PanelConfiguration::of(view);
+    let layout = config.measured_layout(ctx.theme, area);
+    config.paint_frame(&mut ctx.paint, ctx.theme, &layout);
+    ctx.record(ElementKind::TextRun, layout.title, Some(config.title));
+    for ((control, (label, on)), rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks) {
+        let key = hash_key(("panel-visible", format!("{:?}", control.control)));
+        let state = ctx.action_state(key, true);
+        PanelConfiguration::paint_check(&mut ctx.paint, ctx.theme, *rect, label, *on, state);
+        ctx.record(ElementKind::Toggle, *rect, Some(label));
+        let action = UiAction::Customize { action: CustomizationAction::SetControlVisible { panel: view.id, control: control.control, visible: !on } };
+        bind_panel_button(ctx, *rect, key, action, label, PanelButtonOptions {
+            role: accesskit::Role::CheckBox, author_id: Some(&format!("panel-visible-{:?}", control.control)), toggled: Some(*on), ..Default::default()
+        });
+    }
+    let items = view.toolbar_options.iter().map(|section| section.iter().filter_map(|item| item.action.as_ref()));
+    for (s, ((actions, options), rows)) in items.zip(&config.sections).zip(&layout.options).enumerate() {
+        for (i, ((action, option), rect)) in actions.zip(options).zip(rows).enumerate() {
+            let key = hash_key(("configure-option", s, i));
+            let state = ctx.action_state(key, option.enabled);
+            PanelConfiguration::paint_option(&mut ctx.paint, ctx.theme, *rect, option, state);
+            ctx.record(if option.selected.is_some() { ElementKind::Toggle } else { ElementKind::Button }, *rect, Some(option.label));
+            let role = if option.selected.is_some() { accesskit::Role::RadioButton } else { accesskit::Role::Button };
+            bind_panel_button(ctx, *rect, key, action.clone(), option.label, PanelButtonOptions {
+                role, enabled: option.enabled, toggled: option.selected, ..Default::default()
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use layer_ui::{CustomizationAction, Panel, Platform, UiAction, WorkspacePreset};
+    use layer_ui_kit::CapyTheme;
+
+    use layer_ui_kit::components::panel_configuration::ExpansionMotion;
+    use crate::tests::{snap_from, test_session_with_preset};
+
+    #[test]
+    fn the_configuration_column_opens_and_closes_over_the_panel_expansion_time_and_snaps_with_reduced_motion() {
+        const FRAME: u64 = 20_000_000;
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let closed = snap_from(&mut session, None, 1);
+        session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel: Panel::Layers } }).unwrap();
+        let open = snap_from(&mut session, Some(&closed), 2);
+        let layout = &open.layout.workspace.layout;
+        let (theme, viewport) = (CapyTheme::light_default(), [1440.0, 900.0]);
+        let docked = layout.expanded_panel(viewport, Panel::Layers, [0.0; 2], 0.0).unwrap().bounds.width;
+        let mut motion = ExpansionMotion::default();
+        let widths = |motion: &ExpansionMotion, start: u64| (0..=12).map(|frame| motion.presented(layout, &theme, viewport, start + frame * FRAME)
+            .map_or(docked, |(expansion, _)| expansion.bounds.width)).collect::<Vec<_>>();
+        motion.sync(open.panel_configuration.as_ref(), layout, 0, false);
+        let opening = widths(&motion, 0);
+        assert_eq!(opening[0], docked);
+        assert!(opening.windows(2).all(|w| w[1] >= w[0]) && opening[12] > docked + 100.0, "opening grows to the configuration column: {opening:?}");
+        assert!(motion.settle(12 * FRAME) && !motion.moving());
+        motion.sync(closed.panel_configuration.as_ref(), layout, 13 * FRAME, false);
+        let closing = widths(&motion, 13 * FRAME);
+        assert_eq!(closing[0], opening[12]);
+        assert!(closing.windows(2).all(|w| w[1] <= w[0]) && closing[12] == docked, "closing shrinks back to the dock: {closing:?}");
+        assert!(motion.settle(26 * FRAME) && motion.presented(layout, &theme, viewport, 26 * FRAME).is_none());
+        motion.sync(open.panel_configuration.as_ref(), layout, 27 * FRAME, true);
+        assert!(!motion.moving() && widths(&motion, 27 * FRAME)[0] == opening[12], "reduced motion opens at once");
+    }
+}

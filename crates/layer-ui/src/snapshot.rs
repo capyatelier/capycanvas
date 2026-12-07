@@ -217,6 +217,7 @@ pub struct UiSnapshot {
     pub palette_prompt: Option<Arc<crate::PalettePromptView>>,
     pub paper_picker: Option<Arc<crate::PaperPickerDialogView>>,
     pub toolbar_manager: Option<Arc<crate::ToolbarManagerView>>,
+    pub panel_configuration: Option<Arc<crate::PanelView>>,
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
@@ -491,7 +492,7 @@ impl UiSnapshot {
             workspace_manager: None,
             drawing_selector_menu: None,
             tool_menus: Arc::from([]),
-            tool_picker: None, color_editor: None, toolbar_manager: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
+            tool_picker: None, color_editor: None, toolbar_manager: None, panel_configuration: None, toolbar_prompt: None, export_dialog: None, document_properties: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
             color_menu_context: None,
             canvas_bar_menus: Arc::from([]),
         }
@@ -707,7 +708,7 @@ impl UiSnapshot {
             workspace_manager: self.workspace_manager.clone(),
             drawing_selector_menu: self.drawing_selector_menu.clone(),
             tool_menus: self.tool_menus.clone(),
-            tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), palette_prompt: self.palette_prompt.clone(), paper_picker: self.paper_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
+            tool_picker: self.tool_picker.clone(), color_editor: self.color_editor.clone(), palette_prompt: self.palette_prompt.clone(), paper_picker: self.paper_picker.clone(), toolbar_manager: self.toolbar_manager.clone(), panel_configuration: self.panel_configuration.clone(), toolbar_prompt: self.toolbar_prompt.clone(),
             export_dialog: self.export_dialog.clone(), document_properties: self.document_properties.clone(),
             brush_settings: self.brush_settings.clone(),
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
@@ -842,6 +843,7 @@ impl UiSnapshot {
         if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::SETTINGS) != 0 {
             next.tool_picker = session.tool_picker().map(Arc::new);
             next.toolbar_manager = session.toolbar_manager().map(Arc::new);
+            next.panel_configuration = session.panel_configuration().map(Arc::new);
             next.toolbar_prompt = session.toolbar_prompt().map(Arc::new);
         }
         if mask & (regions::HOST | regions::DOCUMENT | regions::SETTINGS) != 0 {

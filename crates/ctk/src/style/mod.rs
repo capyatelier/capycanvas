@@ -339,7 +339,7 @@ pub trait ToggleCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CheckboxStyle {
     pub box_fill: Color, pub box_border: Border, pub box_radius: f32, pub box_size: f32,
-    pub check_icon: &'static str, pub check_color: Color, pub check_size: f32,
+    pub check_icon: &'static str, pub check_color: Color, pub check_size: f32, pub radio_dot: Option<f32>,
     pub label_color: Color, pub label_text: TypeStyle, pub gap: f32,
     pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
 }

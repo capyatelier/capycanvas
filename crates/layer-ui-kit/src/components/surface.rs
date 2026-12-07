@@ -2,7 +2,8 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
 use ctk::glass::{SignedGlass, backdrop_radii};
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, TAB_FOOT_RADIUS, TabSlideTracker};
-use ctk::{DockTabBar, DockTabItem, IconButton, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
+use ctk::paint::MountedFocus;
+use ctk::{DockTabBar, DockTabItem, IconButton, Interaction, LocalHit, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
@@ -74,16 +75,15 @@ fn dock_tab_items<T, O>(
 }
 
 fn dock_tab_bar<'a, S, I>(
-    theme: &CapyTheme, rect: Rect, radii: Radii, glass_mode: GlassMode,
-    items: &'a [DockTabItem<S, I>], scroll_offset: f32, dragging: bool,
+    theme: &CapyTheme, frame: &DockTabFrame<'_>, items: &'a [DockTabItem<S, I>], scroll_offset: f32, focus_nodes: &'a [NodeId],
 ) -> DockTabBar<'a, CapyTabBar, S, I> {
     let m = &theme.metrics;
     DockTabBar {
         class: CapyTabBar::Dock,
-        rect, radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
+        rect: dock_tab_strip_rect(frame.rect, m), radii: frame.radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
         grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
-        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(glass_mode),
-        dragging, scroll_offset, items,
+        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(frame.glass),
+        dragging: frame.dragging, scroll_offset, items, focus_nodes,
     }
 }
 
@@ -105,23 +105,32 @@ pub struct DockTabFrame<'a> {
     pub reduced_motion: bool,
 }
 
-pub struct DockTabNodes<F> {
+pub struct DockTabNodes<F, O> {
     pub parent: NodeId,
     pub grip: Option<(NodeId, u32)>,
     pub list: NodeId,
     pub node_for: F,
+    pub owner: O,
 }
 
-pub fn paint_dock_tabs<T: PartialEq + std::hash::Hash, O>(
-    slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
-    nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId>>,
-    hits: (impl FnMut(usize) -> T, T, T),
+pub fn paint_dock_tabs<O: Copy + Eq + std::hash::Hash>(
+    slides: &mut TabSlideTracker<Panel>, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, frame: DockTabFrame<'_>, scroll_offset: f32,
+    nodes: Option<DockTabNodes<impl Fn(Panel) -> NodeId, O>>,
+    hits: (impl FnMut(usize) -> LocalHit, LocalHit, LocalHit),
 ) -> DockTabAllocation {
-    let (tab_hit, drag_hit, grip_hit) = hits;
+    let (mut tab_hit, drag_hit, grip_hit) = hits;
     let items = dock_tab_items(ctx, theme, &frame, slides);
-    let allocation = dock_tab_bar(theme, dock_tab_strip_rect(frame.rect, &theme.metrics), frame.radii, frame.glass, &items,
-        scroll_offset, frame.dragging).paint_with_icons(ctx, theme, tab_hit, drag_hit, grip_hit,
+    let mut tab_hits = Vec::with_capacity(items.len());
+    let focus_nodes: Vec<NodeId> = nodes.as_ref().filter(|_| ctx.interactive).map_or_else(Vec::new, |nodes| frame.panels.iter().map(|panel| (nodes.node_for)(*panel)).collect());
+    let allocation = dock_tab_bar(theme, &frame, &items, scroll_offset, &focus_nodes).paint_with_icons(ctx, theme, |index| { let hit = tab_hit(index); tab_hits.push(hit); hit }, drag_hit, grip_hit,
             |ctx, icon, bounds, tint, state| icon.paint_at(ctx, theme, bounds, tint, state));
+    if let Some(nodes) = &nodes && ctx.interactive {
+        for (index, hit) in tab_hits.iter().enumerate() {
+            if allocation.visible_tab(index).is_some_and(|bounds| !bounds.is_empty()) {
+                MountedFocus::Button.register(ctx, nodes.owner, *hit, focus_nodes[index]);
+            }
+        }
+    }
     if let Some(nodes) = nodes && ctx.declares_a11y() && ctx.interactive {
         if let Some((grip, group)) = nodes.grip {
             declare_group_grip(ctx, nodes.parent, grip, group, allocation.grip, frame.localizer);

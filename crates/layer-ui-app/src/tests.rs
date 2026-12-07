@@ -14985,3 +14985,48 @@ fn panel_scrollbars_are_centred_in_the_panel_margin_clear_of_every_control() {
 }
 
 mod structure_audit;
+
+#[test]
+fn keyboard_focus_reaches_dock_tabs_whose_menu_key_opens_the_panel_menu_and_enter_selects_them() {
+    let viewport = [1440.0_f32, 900.0_f32];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let layout = &snap.layout.workspace.layout;
+    let group = layout.panel_group(Panel::Layers).expect("layers group");
+    let other = layout.group_panels(group).unwrap().iter().copied().find(|p| *p != Panel::Layers && layout.active_panel(*p) != Some(*p));
+    let mut host = WorkspaceHost::new();
+    host.set_reduced_motion(true);
+    host.set_accessibility_active(false);
+    host.update_snapshot(Arc::clone(&snap), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+    let tab = crate::a11y::panel_tab_node_id(group, Panel::Layers);
+    assert!(host.focus_entries().iter().any(|entry| entry.node == tab), "dock tabs are keyboard focus stops");
+    let key = |keysym| KeyPress { keysym, utf8: String::new(), modifiers: KeyModifiers::default() };
+    let first = host.focus_entries()[0].node;
+    let _ = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: first, data: None }, 1_500_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_600_000);
+    let mut time = 2_000_000;
+    for _ in 0..host.focus_entries().len() {
+        if host.focused_a11y_node() == Some(tab) { break; }
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_TAB), time).consumed);
+        let _ = host.build_scene(viewport, 1.0, Some(true), time);
+        time += 1_000;
+    }
+    assert_eq!(host.focused_a11y_node(), Some(tab), "Tab reaches the Layers tab without assistive technology");
+    let frame = host.build_scene(viewport, 1.0, Some(true), time);
+    let rect = host.target_rect(TargetQuery::Tab(Panel::Layers)).expect("layers tab");
+    assert!(find_focus_ring_around(&frame.scene, ctk_scene::Rect::new(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5, 0., 0.)).is_some(), "the focused tab paints a ring");
+    assert!(host.key_event(&key(ctk::text_edit::KEYSYM_MENU), time).consumed);
+    let menu = host.active_menu_popup().expect("the Menu key opens the tab's context menu");
+    assert!(menu.items.iter().any(|item| matches!(item.action, Some(UiAction::Customize { action: layer_ui::CustomizationAction::ShowAllControls { panel: Panel::Layers } }))),
+        "the tab menu offers Configure for its panel");
+    if let Some(other) = other {
+        let _ = host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), time + 1);
+        let _ = host.build_scene(viewport, 1.0, Some(true), time + 2);
+        let other_tab = crate::a11y::panel_tab_node_id(group, other);
+        let _ = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: other_tab, data: None }, time + 3);
+        let out = host.key_event(&key(ctk::text_edit::KEYSYM_RETURN), time + 4);
+        assert!(out.ui_actions().any(|action| *action == UiAction::SelectPanelTab { group, panel: other }), "Enter selects the focused tab");
+    }
+}

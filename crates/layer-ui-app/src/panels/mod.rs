@@ -1,4 +1,4 @@
-pub mod adjustments; pub mod color; pub mod filter_types; pub mod histogram;
+pub mod adjustments; pub mod color; pub(crate) mod configuration; pub mod filter_types; pub mod histogram;
 pub mod layers; pub mod navigator; pub mod palettes; pub mod proof; pub mod properties;
 pub mod sizes; pub mod stats; pub mod tool_set; pub mod tool_settings; pub mod toolbar;
 mod text_input;

@@ -827,6 +827,7 @@ pub(crate) fn paint_mounted_tabs(tabs: &mut MountedDockTabStrip, state: &HostSta
     let nodes = accessible.then_some(DockTabNodes {
         parent, grip: grip_node.then_some((NodeId(a11y::GROUP_GRIP_BASE + u64::from(group)), group)),
         list: NodeId(a11y::PANEL_TABLIST_OFFSET + u64::from(group)), node_for: |panel| a11y::panel_tab_node_id(group, panel),
+        owner: surface.key,
     });
     tabs.paint(out, theme, frame, DockTabInput { group, previous: previous_tabs(state).map(Arc::as_ref), scroll: &state.workspace.tabs }, nodes,
         (|index| surface.register(WorkspacePart::PanelTab { group, panel: frame.panels[index], index, transform_id: surface.tx }), drag, grip));
@@ -849,21 +850,32 @@ impl MountedDockSurface {
         let Some(GroupProjection { group: g, rect, translation, elevated, drag_pres }) = group_projection(ctx, id) else { return };
         let (f, s) = (ctx.frame(), ctx.state());
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
-        let theme = &f.theme;
         let interactive = !f.zen_hidden || g.zen_kept;
         let effect = if g.zen_kept { EffectId::ROOT } else { f.zen_effect };
         let moving = (elevated && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON))
             || matches!(s.workspace.drag.as_ref().map(|d| &d.kind.contact), Some(WorkspaceDragKind::Divider { .. }))
             || s.workspace.size_transitions.contains(DockMotionId::Group(g.id))
+            || (s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id))
             || ((f.zen_hidden || f.zen_fading) && !g.zen_kept);
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
         let glass = GlassState::new(mode, bd);
-        let content = s.workspace.size_transitions.content(g.id).map_or(rect, bounds_to_rect);
+        let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
+        let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
+        let content = s.workspace.size_transitions.content(g.id).filter(|_| configuration.is_none()).map_or(rect, bounds_to_rect);
         let presented = rect.translate(translation[0], translation[1]);
         let radii = f.drawers.iter().filter_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Tile { panel, .. } if panel == g.active => d.source(), _ => None,
         }).fold(concentric_window_radii(presented, Radii(g.corner_radii), f.viewport, f.chrome.outer_corner_radius),
             |r, source| r.squared(source.corners(layer_ui_kit::theme::rect_to_bounds(presented))));
+        let joined = configuration.map(|presented| {
+            let e = presented.0;
+            let (left, flush) = (e.configuration.x < e.preview.x, e.configuration.y == 0.0);
+            let config = bounds_to_rect(e.configuration).translate(e.bounds.x, e.bounds.y);
+            let config_radii = Radii::uniform(f.theme.metrics.radius.surface).squared(if left { [false, true, true, false] } else { [true, false, false, true] });
+            (config, config_radii, presented, if left { [flush, false, false, true] } else { [false, flush, true, false] })
+        });
+        let radii = joined.map_or(radii, |(.., corners)| radii.squared(corners));
+        let theme = &if joined.is_some() { f.theme.with_opaque_panels() } else { f.theme };
         let (gid, active, slot) = (g.id, g.active, PanelSlot::Group(g.id));
         let cls = if elevated { CapySurface::PanelElevated } else { CapySurface::Panel };
         let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gid));
@@ -871,11 +883,15 @@ impl MountedDockSurface {
         let cutouts = f.bridges.group_cutouts(gid);
         compose_surface(out, s, ComponentKey::Group(gid), PropertyTarget::Group(gid), effect, |out, surface| {
             let body = dock_panel_shell(out, theme, cls, (rect, radii), glass, g.tabs_visible, &cutouts);
+            if let Some((config, config_radii, ..)) = joined {
+                dock_panel_shell(out, theme, cls, (config, config_radii), glass, false, &[]);
+            }
             let body = Rect::new(content.x, body.y, content.width, body.height);
-            let body_hit = surface.bind_body(out, rect, radii, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
+            let body_hit = surface.bind_body(out, outer, if joined.is_some() { Radii::ZERO } else { radii }, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
-            out.with_hit_parent(body_hit.map(|(_, region)| region), |out| out.with_clip(rect, radii, |out| out.with_interactive(interactive, |out| {
+            let clip_radii = if joined.is_some() { Radii::ZERO } else { radii };
+            out.with_hit_parent(body_hit.map(|(_, region)| region), |out| out.with_clip(outer, clip_radii, |out| out.with_interactive(interactive, |out| {
                 if g.tabs_visible {
                     let tab_drag = drag_pres.and_then(|d| d.tab.as_ref()).filter(|t| t.group == gid);
                     let grip = surface.grip(gid, active);
@@ -899,7 +915,7 @@ impl MountedDockSurface {
                 }
                 self.panel_output.inventory_panel(f.want_inventory, active, rect);
                 paint_mounted_panel(s, f, out, slot, active, body, group_node_id, snapshot,
-                    Some((layout, g)), &mut self.panel_output);
+                    Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
                 if let Some(grip) = footer_grip {
                     panel_grip(out, theme, grip, g.axis == Axis::Vertical);
                     out.hit_cursor(grip, CursorIcon::Grab, surface.grip(gid, active));
@@ -917,7 +933,7 @@ impl MountedDockSurface {
                 }
                 out.stamp_owner(ComponentKey::Workspace);
             }
-            out.set_base_rect(rect, elevated);
+            out.set_base_rect(outer, elevated);
         });
     }
 }

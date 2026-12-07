@@ -274,7 +274,7 @@ impl MountedDockSurface {
                     placement, geometry, |out, panel, body| {
                         self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
-                            drawer_parent, snapshot, None, &mut self.panel_output);
+                            drawer_parent, snapshot, None, None, &mut self.panel_output);
                     });
             })));
         }));

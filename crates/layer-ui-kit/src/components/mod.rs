@@ -11,6 +11,7 @@ pub mod launch;
 pub mod layer_row;
 pub mod menu;
 pub mod number_row;
+pub mod panel_configuration;
 pub mod panel_layout;
 pub mod progress;
 pub mod surface;

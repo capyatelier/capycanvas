@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use accesskit::NodeId;
 use ctk_scene::{Color, CursorIcon, GlassMode, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
 use crate::DragSettle;
@@ -209,6 +210,7 @@ pub struct DockTabBar<'a, C, S, I = &'static str> {
     pub dragging: bool,
     pub scroll_offset: f32,
     pub items: &'a [DockTabItem<S, I>],
+    pub focus_nodes: &'a [NodeId],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -370,7 +372,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
         ctx.with_clip(self.rect, strip_radii, |ctx| {
             if let Some(ar) = active_paint_r {
                 let active = prepared.iter().find(|entry| self.items[entry.idx].active).unwrap();
-                let state = ctx.interaction_for(&active.hit, None).with(Interaction::SELECTED, true);
+                let state = ctx.interaction_for(&active.hit, self.focus_nodes.get(active.idx).copied()).with(Interaction::SELECTED, true);
                 let active_style = theme.tab_bar_style(self.class, ctx.tone, state);
                 let active_fill = ctx.transition_fill(active_style.tab_fill, active_style.transition);
                 let strip_fill = base.strip_fill;
@@ -500,7 +502,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                         if item.active || entry.draw_r.expand(foot[0].max(foot[1])).intersect(visible).is_empty() {
                             continue;
                         }
-                        let state = ctx.interaction_for(&entry.hit, None)
+                        let state = ctx.interaction_for(&entry.hit, self.focus_nodes.get(entry.idx).copied())
                             .with(Interaction::SELECTED, false);
                         let style = theme.tab_bar_style(self.class, ctx.tone, state);
                         let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
@@ -543,7 +545,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
             }
             if let Some(entry) = active {
                 let item = &self.items[entry.idx];
-                let state = ctx.interaction_for(&entry.hit, None).with(Interaction::SELECTED, true);
+                let state = ctx.interaction_for(&entry.hit, self.focus_nodes.get(entry.idx).copied()).with(Interaction::SELECTED, true);
                 let style = theme.tab_bar_style(self.class, ctx.tone, state);
                 ctx.with_clip(tabs_clip_r, Radii::ZERO, |ctx| {
                     if !entry.dragged && let Some(ring) = style.focus_ring {
@@ -754,6 +756,7 @@ mod tests {
             dragging: false,
             scroll_offset: 0.0,
             items: &items,
+            focus_nodes: &[],
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
         let grip_r = allocation.grip;
@@ -841,7 +844,7 @@ mod tests {
             class: DefaultTabBarClass::Dock, rect: strip, radii: Radii::uniform(18.),
             top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
-            grip_color: None, glass_mode: None, dragging: true, scroll_offset: 0., items: &items,
+            grip_color: None, glass_mode: None, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
         }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98, 99);
         let xf = ctk_scene::TransformTree::new();
         let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
@@ -900,6 +903,7 @@ mod tests {
             dragging: true,
             scroll_offset: 0.0,
             items: &items,
+            focus_nodes: &[],
         }
         .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
         let grip_r = allocation.grip;

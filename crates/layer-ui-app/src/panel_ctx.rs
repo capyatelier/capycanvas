@@ -98,7 +98,7 @@ pub(crate) fn paint_mounted_panel<'a>(
     s: &HostState, f: &BuildFrameCtx<'a>, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
-    output: &mut PanelRenderOutput,
+    configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
 ) {
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
@@ -131,6 +131,10 @@ pub(crate) fn paint_mounted_panel<'a>(
                 pctx.panel_clip = body;
                 paint_layer_card_footer(&mut pctx, &card, &layout);
             }
+        }
+        if let Some((presented, area)) = configuration {
+            pctx.panel_clip = area;
+            crate::panels::configuration::paint(&mut pctx, presented, area);
         }
     }
     if group.is_some() {

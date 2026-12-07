@@ -98,6 +98,7 @@ pub(crate) struct LayoutTree {
     pub(crate) resolved: Option<Arc<ResolvedLayout>>,
     pub(crate) bridges: Arc<layer_ui_kit::components::surface::PanelBridgeLayout>,
     pub(crate) drawers: Arc<[crate::drawers::PresentedDrawer]>,
+    pub(crate) expansion: Option<layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) header_geometry: Option<Arc<HeaderGeometry>>,
     pub(crate) optimistic_layout: Option<Arc<DockLayout>>,
     pub(crate) scroll_bindings: Arc<ScrollBindings>,
@@ -142,6 +143,7 @@ pub(crate) struct HostState {
     pub(crate) workspace: WorkspaceController,
     pub(crate) drawer_transitions: HashMap<DrawerId, crate::drawers::DrawerTransition>,
     pub(crate) drawer_swipe: Option<crate::drawers::DrawerSwipe>,
+    pub(crate) expansion: layer_ui_kit::components::panel_configuration::ExpansionMotion,
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
@@ -174,7 +176,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating() || components.has_active_transitions() || components.iter().any(CapyComponent::has_active_slide)
@@ -189,7 +191,7 @@ impl HostState {
             shell,
             parts_builder: crate::targets::ScenePartBuilder::default(),
             snapshot: None, platform, layout: Arc::default(),
-            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(), drawer_swipe: None,
+            panels: PanelRegistry::new(), workspace: WorkspaceController::new(), drawer_transitions: HashMap::new(), drawer_swipe: None, expansion: Default::default(),
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
@@ -278,6 +280,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) snapshot: Option<&'a UiSnapshot>, pub(crate) effective_layout: Option<&'a DockLayout>,
     pub(crate) resolved: Option<&'a ResolvedLayout>,
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
+    pub(crate) expansion: Option<&'a layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
@@ -352,6 +355,9 @@ impl<'a> CapyEventCtx<'a> {
     }
 
     pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
+        if let Some(crate::workspace::WorkspacePart::PanelTab { group, panel, .. }) = self.parts().workspace(hit) {
+            return Some(ctk::Update::intent(AppIntent::from(UiAction::SelectPanelTab { group, panel })));
+        }
         let rect = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
         let (panel, part) = self.parts().panel(hit)?;
         if panel == Panel::Layers && !crate::panels::layers::row_control_is_live(&part, self.state.snapshot.as_deref()?) {
@@ -1293,7 +1299,7 @@ impl WorkspaceHost {
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
-            contact_tab, ..Default::default()
+            expanded_panel: layout.expansion.as_ref().map(|(expansion, _)| *expansion), contact_tab, ..Default::default()
         };
         Some((event, facts, viewport))
     }

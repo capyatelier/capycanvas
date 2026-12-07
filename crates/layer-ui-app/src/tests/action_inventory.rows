@@ -189,7 +189,7 @@ CUS-03|customise|toolbar dialog Cancel or Confirm|tap|confirms or cancels the ne
 CUS-04|customise|toolbar name field|type:Mine|names the toolbar|workspace_customization.rs:500|newtoolbar|input:Toolbar name|A:Customize
 CUS-05|customise|tool picker name field|type:pen|names the tool picker draft|workspace_customization.rs:561|toolpicker|input:Search tools|A:Customize
 CUS-06|customise|tool picker search field|type:pen|searches the catalogue|workspace_customization.rs:584|newtoolbar|input:Search tools|O:label:Pen* & X:label:Sculpt*
-CUS-07|customise|control visibility check|tap|shows or hides the control|workspace_customization.rs:791|workspace>secondary@id:panel-tab-tool_settings>tap@id:menu-configure-tool-panel|id:tool-setting-size-slider|A:SetControlVisible
+CUS-07|customise|control visibility check|tap|shows or hides the control|workspace_customization.rs:791|workspace>secondary@id:panel-tab-tool_settings>tap@id:menu-configure-tool-panel|id:panel-visible-ToolSettings|A:SetControlVisible
 CUS-08|customise|toolbar item radio check|tap|chooses the toolbar item|workspace_customization.rs:825|workspace>secondary@id:tile-toolbar-34|id:menu-monoline|A:ChooseToolVariant
 CUS-09|customise|picker select check|tap|selects the control for the toolbar|workspace_customization.rs:1216|toolpicker|label:Pen pressure*|A:Customize
 CUS-10|customise|brush size editor in the customise preview|type:50|sets the brush size|workspace_customization.rs:1378/1381|workspace|id:tool-setting-size|A:"size", value: 50

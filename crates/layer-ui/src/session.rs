@@ -984,6 +984,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Some(copy.manager.as_ref().unwrap().2.as_ref().clone())
     }
+    pub fn panel_configuration(&self) -> Option<PanelView> {
+        self.panel_view(self.state.customization.expanded?).ok()
+    }
     pub fn panel_view(&self, panel: Panel) -> Result<PanelView, String> {
         let copy = self.panel_copy.iter().find(|(id, _)| *id == panel).map(|(_, copy)| copy).ok_or("Unknown panel")?;
         customization::panel_view(&self.state, panel, copy)

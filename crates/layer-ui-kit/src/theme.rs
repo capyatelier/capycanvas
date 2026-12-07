@@ -1034,6 +1034,7 @@ pub enum CapyCheckbox {
     Standard,
     Compact,
     Dialog,
+    Radio,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1221,6 +1222,13 @@ impl CapyTheme {
             metrics,
             high_contrast: false,
         }
+    }
+
+    pub const fn with_opaque_panels(mut self) -> Self {
+        self.palette.surface = self.palette.panel_opaque;
+        self.palette.surface_strip = self.palette.tabbar_opaque;
+        self.tokens = Self::build_tokens(self.palette, self.metrics);
+        self
     }
 
     pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
@@ -1656,8 +1664,12 @@ impl CheckboxCatalog for CapyTheme {
             s.check_size = m.icon.sm;
             s.label_text = m.typography.caption;
         }
-        if class == CapyCheckbox::Dialog {
+        if matches!(class, CapyCheckbox::Dialog | CapyCheckbox::Radio) {
             [s.box_size, s.box_radius, s.check_size] = m.form.check_box;
+        }
+        if class == CapyCheckbox::Radio {
+            s.box_radius = s.box_size * 0.5;
+            s.radio_dot = Some(m.menu_radio_dot);
         }
         s
     }
