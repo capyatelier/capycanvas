@@ -926,3 +926,22 @@ fn dlg_swipe_a_finger_swipe_on_a_phone_preferences_page_goes_back_over_the_remem
     let settled = texts(&mut phone);
     assert!(!settled.contains(&subpage) && settled.contains(&listed) && !phone.host.has_active_transitions(), "and leaves the list at rest");
 }
+
+#[test]
+fn opening_a_phone_menu_page_repaints_the_menu_not_only_capys_bridge() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::note10();
+    let actions = phone.tap(center(phone.layout().capy));
+    phone.apply(actions);
+    phone.now += 1_000_000_000;
+    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+    let (page, row) = (menu_rect(&phone, M::Page).unwrap(), menu_rect(&phone, M::Row([1, 0])).unwrap());
+    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+    assert!(matches!(actions.as_slice(), [UiAction::Phone { action: PhoneAction::MenuSelect { .. } }]), "{actions:?}");
+    for action in actions { phone.session.dispatch(action).unwrap(); }
+    phone.publish();
+    phone.now += 16_000_000;
+    let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+    let covered = built.scene.full_redraw || built.scene.dirty_rects.iter().any(|r| r.x <= page.x && r.y <= page.y && r.max_x() >= page.max_x() && r.max_y() >= page.max_y());
+    assert!(covered, "the new page's pixels are repainted: {:?}", built.scene.dirty_rects);
+}

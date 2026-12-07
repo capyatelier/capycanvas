@@ -80,30 +80,13 @@ impl PodDamageTracker {
             return;
         }
         let world_bounds = subtree.base_rect.translate(translation[0], translation[1]);
-        let shadow_bounds = if subtree.content_damage_base.is_empty() {
-            elevation.shadow_bounds(world_bounds, subtree.elevated)
-        } else {
-            subtree.content_damage_base.iter().fold(Rect::ZERO, |u, r| {
-                u.union(elevation.shadow_bounds(
-                    r.translate(translation[0], translation[1]),
-                    subtree.elevated,
-                ))
-            })
-        };
-        let content_damage = if subtree.content_damage_base.is_empty() {
-            if world_bounds.is_empty() {
-                Vec::new()
-            } else {
-                vec![world_bounds.expand(expand_pad)]
-            }
-        } else {
-            subtree
-                .content_damage_base
-                .iter()
-                .filter(|r| !r.is_empty())
-                .map(|r| r.translate(translation[0], translation[1]).expand(expand_pad))
-                .collect()
-        };
+        let inside = |r: &Rect| !world_bounds.is_empty() && r.x >= world_bounds.x && r.y >= world_bounds.y
+            && r.max_x() <= world_bounds.max_x() && r.max_y() <= world_bounds.max_y();
+        let painted: Vec<Rect> = std::iter::once(world_bounds)
+            .chain(subtree.content_damage_base.iter().map(|r| r.translate(translation[0], translation[1])).filter(|r| !inside(r)))
+            .filter(|r| !r.is_empty()).collect();
+        let shadow_bounds = painted.iter().fold(Rect::ZERO, |u, r| u.union(elevation.shadow_bounds(*r, subtree.elevated)));
+        let content_damage = painted.iter().map(|r| r.expand(expand_pad)).collect();
         let id = WidgetId::keyed(WidgetId::from_raw(NonZeroU64::new(1).unwrap()), key);
         self.record(id, subtree.revision, world_bounds, shadow_bounds, content_damage);
     }
@@ -171,6 +154,32 @@ impl PodDamageTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rebuilt_subtree_damages_its_base_area_even_when_it_records_smaller_content_damage() {
+        use crate::interaction::InteractionSnapshot;
+        use crate::retained::SubtreeBuilder;
+        let elevation = crate::style::Tokens::light().elevation;
+        let (base, corner) = (Rect::new(8.0, 450.0, 395.0, 364.0), Rect::new(4.0, 814.0, 42.0, 16.0));
+        let subtree = |revision: u64| {
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([411.0, 869.0], 1.0, false, InteractionSnapshot::empty());
+            let mut ctx = crate::PaintCtx::from_builder(&mut out);
+            ctx.set_base_rect(base, false);
+            ctx.record_damage(corner);
+            out.finish_owned(revision, 1)
+        };
+        let covers = |dirty: &[Rect], want: Rect| dirty.iter().any(|r| r.x <= want.x && r.y <= want.y && r.max_x() >= want.max_x() && r.max_y() >= want.max_y());
+        let mut tracker = PodDamageTracker::new();
+        for revision in [1, 1, 2] {
+            tracker.begin_frame();
+            tracker.record_subtree("menu", &subtree(revision), [0.0; 2], &elevation, 0.0);
+            let (full, dirty) = tracker.finish_frame(7, [411.0, 869.0], false);
+            if revision == 2 {
+                assert!(!full && covers(&dirty, base) && covers(&dirty, corner),
+                    "a new revision repaints the whole base area, not only the recorded corner: {dirty:?}");
+            }
+        }
+    }
 
     #[test]
     fn pod_damage_tracks_selective_invalidation() {
