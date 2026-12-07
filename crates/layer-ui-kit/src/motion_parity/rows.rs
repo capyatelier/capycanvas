@@ -56,7 +56,7 @@ fn sheet_drag() -> super::Have {
 }
 fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Offset(CAPY_METRICS.motion.enter_offset)) }
 fn stack_slide() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::FullSlide) }
-fn page_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Opacity) }
+fn page_fade() -> super::Have { let t = CAPY_METRICS.motion.page(std::cmp::Ordering::Equal).enter; have(tween(t.curve, t.duration), T::Opacity) }
 fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
 fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
 fn tint() -> super::Have { let t = CAPY_METRICS.motion.tint(); have(tween(t.curve, t.duration), T::Color) }

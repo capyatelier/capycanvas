@@ -11829,7 +11829,8 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     let section = view.sections.iter().position(|group| group.section != view.section).expect("another section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 10 * ms);
     assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + fast / 2), area), "the sections cross-fade");
-    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + standard), area));
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + standard), area), "the cross-fade outlasts 150 ms");
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 10 * ms + motion.emphasized.as_nanos() as u64), area));
 
     let view = session.state().brush_settings.clone().unwrap();
     assert!(view.more.as_ref().is_some_and(|more| !more.open), "the section hides more settings");
