@@ -14035,7 +14035,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
@@ -14063,9 +14063,16 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, menu_items: Vec<ctk::PopupItemSpec<UiAction>>, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool }
 
 impl ClaimSeen {
+    fn note_menu(&mut self, host: &WorkspaceHost) {
+        self.menu |= host.active_menu_popup().is_some();
+        if let Some(popup) = host.active_menu_popup() {
+            self.menu_key = format!("{:?}", popup.kind);
+            self.menu_items = popup.items.iter().map(|item| (**item).clone()).collect();
+        }
+    }
     fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
     fn moved_panel(&self) -> bool { self.actions.iter().any(|a| a.contains("DragWorkspace") && a.contains("phase: Move")) }
     fn reordered(&self) -> bool { self.acted("MoveLayer") || self.acted("Layer { action: Drop") || self.acted("LayerDropPreview") }
@@ -14149,8 +14156,7 @@ impl ClaimRig {
                 let due = host.next_timer_ns().unwrap_or(t + 1_000_000_000).max(t + ctk::LONG_PRESS_NS);
                 let out = host.tick_timers(due);
                 record(&mut seen, out, false);
-                seen.menu |= host.active_menu_popup().is_some();
-                if let Some(popup) = host.active_menu_popup() { seen.menu_key = format!("{:?}", popup.kind); }
+                seen.note_menu(&host);
                 let out = send(&mut host, ContactPhase::Up, at, due + 1);
                 record(&mut seen, out, false);
             }
@@ -14177,8 +14183,7 @@ impl ClaimRig {
                 seen.settled = !host.has_active_transitions();
             }
         }
-        seen.menu |= host.active_menu_popup().is_some();
-        if let Some(popup) = host.active_menu_popup() { seen.menu_key = format!("{:?}", popup.kind); }
+        seen.note_menu(&host);
         let end = host.live_scroll_offsets();
         seen.scrolled |= end != start;
         seen.scroll_travel = end.iter().zip(&start).map(|(a, b)| (a - b).abs()).sum();
@@ -14212,14 +14217,8 @@ fn claim_probe_points(host: &WorkspaceHost, r: ctk_scene::Rect) -> Vec<(String, 
     points
 }
 
-#[test]
-fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
-    use ClaimDevice::{Finger, Mouse, Pen};
-    use ClaimGesture::{DoubleTap, Drag, Hold, Secondary, Tap};
-    use ClaimScene::{Bubble, Drawer, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
-    use crate::panels::PanelPart as PP;
-    use crate::overlays::OverlayPart as OP;
-    use layer_ui_kit::components::form::{FormPart, FormTarget};
+fn claim_rig() -> ClaimRig {
+    use ClaimScene::{Bubble, Drawer, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
     let viewport = [1440.0, 720.0];
     let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     let base = apply_host_measurements(&mut session, viewport, 1., 1);
@@ -14262,7 +14261,18 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     scenes.extend(FORM_SCENES.map(form_scene));
     let mut tight = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     scenes.push((Palettes, palettes(&mut tight, viewport), viewport));
-    let rig = ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
+    ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }
+}
+
+#[test]
+fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
+    use ClaimDevice::{Finger, Mouse, Pen};
+    use ClaimGesture::{DoubleTap, Drag, Hold, Secondary, Tap};
+    use ClaimScene::{Bubble, Drawer, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
+    use crate::panels::PanelPart as PP;
+    use crate::overlays::OverlayPart as OP;
+    use layer_ui_kit::components::form::{FormPart, FormTarget};
+    let rig = claim_rig();
     fn panel_rect(host: &WorkspaceHost, want: impl Fn(&PP) -> bool) -> Option<ctk_scene::Rect> {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| layout.parts.panel(*hit).filter(|(_, p)| want(p)).map(|_| *rect))
@@ -14742,3 +14752,5 @@ fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_goes_pressed_then_selected_in_
         }
     }
 }
+
+mod structure_audit;
