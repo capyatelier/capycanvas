@@ -328,10 +328,6 @@ impl WorkerWait {
         self.deadline_ns.set(None);
         self.credits.set(STEP_BUDGET);
     }
-    fn after_ns(&self, delay: Duration) -> u64 {
-        self.clock.now_ns().saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64)
-    }
-    async fn after(&self, delay: Duration) { self.until(Some(self.after_ns(delay))).await }
     async fn until(&self, deadline_ns: Option<u64>) {
         self.deadline_ns.set(deadline_ns);
         let mut yielded = false;
@@ -2392,6 +2388,7 @@ struct Worker {
     renderer: WgpuRasterizer,
     presenter: ViewportPresenter,
     prepared_color: Option<color::Prepared>,
+    color_preparation: Option<color::Preparation>,
     config: wgpu::SurfaceConfiguration,
     presentation: SurfacePresentation,
     presented_view: Option<ViewState>,
@@ -2523,6 +2520,7 @@ impl Worker {
         loop {
             wait.park(std::mem::replace(&mut demand, Demand::Runnable)).await;
             self.advance_captures().await;
+            self.advance_color();
             let reserve = command_streak >= SERVICE_RESERVE;
             let preparation_progress = self.renderer.preparation_progress();
             if !matches!(self.chrome.first, FirstChrome::Granted | FirstChrome::Submitted) {
@@ -2918,7 +2916,7 @@ impl Worker {
                     if result.is_ok() { self.pending_present = self.last_view.is_some(); }
                     reply.send(result);
                 }
-                Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty(), wait).await,
+                Command::PrepareColor(request) => self.prepare_color(*request, !pending_frames.is_empty()),
                 Command::AdoptColor(id) => {
                     self.adopt_color(id, telemetry_enabled)?;
                     startup_input = None;
@@ -3274,6 +3272,7 @@ impl Worker {
             renderer,
             presenter,
             prepared_color: None,
+            color_preparation: None,
             presentation: SurfacePresentation { navigation_mode: config.present_mode, navigation_usage: config.usage, ink_shared },
             config,
             presented_view: None,

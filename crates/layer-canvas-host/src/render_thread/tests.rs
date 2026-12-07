@@ -2970,3 +2970,20 @@ fn a_frame_queued_behind_a_refused_stroke_presents_the_resident_layer_and_later_
     document.apply(layer_core::Edit::SetRaster { target, revision: later }).unwrap();
     assert_ne!(settle(&mut renderer, &document, false), resident, "a later edit draws after the refusal");
 }
+
+#[test]
+fn a_color_candidate_prepares_beside_the_inbox_while_a_capture_is_served() {
+    let mut harness = paired_worker();
+    let project = harness.document.clone();
+    harness.worker.prepare_color(project, EvaluationContext::default(), layer_core::BrushSnapshot::default(), harness.view).unwrap();
+    let capture = harness.worker.request_capture(crate::display_color::ViewColor::Srgb).unwrap();
+    assert!(capture.wait().is_ok(), "a capture queued behind a color preparation is served");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let prepared = loop {
+        if let Some(result) = harness.worker.poll_prepared_color() { break result; }
+        assert!(std::time::Instant::now() < deadline, "the color candidate never finished preparing");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(20));
+    };
+    assert_eq!(prepared, Ok(()), "the stepped candidate prepares without the old two-millisecond polls");
+    harness.stop();
+}

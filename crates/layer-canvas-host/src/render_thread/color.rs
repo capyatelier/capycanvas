@@ -29,7 +29,7 @@ pub(super) struct Pending {
 }
 pub(super) struct Prepared {
     id: u64,
-    renderer: WgpuRasterizer,
+    renderer: Box<WgpuRasterizer>,
     presenter: ViewportPresenter,
 }
 
@@ -144,15 +144,46 @@ impl RenderWorker {
     }
 }
 
+pub(super) struct Preparation {
+    request: Request,
+    deadline: Instant,
+    renderer: Box<WgpuRasterizer>,
+    presenter: Option<ViewportPresenter>,
+    stage: Stage,
+}
+
+#[derive(Clone)]
+enum Stage { Startup, Submit, Gpu(Arc<AtomicBool>), Chrome }
+
 impl Worker {
-    pub(super) async fn prepare_color(&mut self, request: Request, startup_busy: bool, wait: &WorkerWait) {
+    pub(super) fn prepare_color(&mut self, request: Request, startup_busy: bool) {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = COLOR_PROVIDER_HOOK.lock().unwrap().clone() { hook(); }
-        let result = if startup_busy || self.prepared_color.is_some() {
-            Err("The canvas renderer is still preparing another operation".into())
-        } else {
-            self.color_candidate(&request, wait).await
-        };
+        if startup_busy || self.prepared_color.is_some() || self.color_preparation.is_some() {
+            return self.finish_color(request, Err("The canvas renderer is still preparing another operation".into()));
+        }
+        match self.begin_color(&request) {
+            Ok(renderer) => self.color_preparation = Some(Preparation {
+                request, deadline: Instant::now() + Duration::from_secs(60), renderer, presenter: None, stage: Stage::Startup,
+            }),
+            Err(failure) => self.finish_color(request, Err(failure)),
+        }
+    }
+
+    pub(super) fn advance_color(&mut self) {
+        let Some(mut preparation) = self.color_preparation.take() else { return };
+        match self.step_color(&mut preparation) {
+            Ok(false) => self.color_preparation = Some(preparation),
+            Ok(true) => {
+                let Preparation { request, renderer, presenter, .. } = preparation;
+                let prepared = Prepared { id: request.id, renderer, presenter: presenter.expect("a prepared candidate has its presenter") };
+                self.finish_color(request, Ok(prepared));
+            }
+            Err(failure) => self.finish_color(preparation.request, Err(failure)),
+        }
+    }
+
+    fn finish_color(&mut self, request: Request, result: Result<Prepared, String>) {
         let result = result.map(|candidate| {
             self.prepared_color = Some(candidate);
         });
@@ -162,92 +193,85 @@ impl Worker {
         self.wake.wake_canvas();
     }
 
-    async fn color_candidate(&self, request: &Request, wait: &WorkerWait) -> Result<Prepared, String> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let check = || {
-            if request.cancelled.load(Ordering::Acquire) {
-                Err("Color preparation cancelled".to_string())
-            } else if Instant::now() >= deadline {
-                Err("Color renderer preparation timed out".to_string())
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
+    fn begin_color(&self, request: &Request) -> Result<Box<WgpuRasterizer>, String> {
         request.project.validate(Default::default())?;
-        let mut renderer = self.renderer.color_candidate_staged(
-            request.project.composition().color,
-        )
-        .map_err(error)?;
+        let mut renderer = Box::new(self.renderer.color_candidate_staged(request.project.composition().color).map_err(error)?);
         renderer.configure_ui_previews(self.view_color.space()).map_err(error)?;
-        renderer
-            .resize_surface(request.view.width_px, request.view.height_px)
-            .map_err(error)?;
-        renderer
-            .prepare_startup(&request.project, &request.brush, false)
-            .map_err(error)?;
+        renderer.resize_surface(request.view.width_px, request.view.height_px).map_err(error)?;
+        renderer.prepare_startup(&request.project, &request.brush, false).map_err(error)?;
         renderer.finish_startup_catalog();
-        while !renderer.poll_startup().map_err(error)?.brush_ready {
-            check()?;
-            wait.after(Duration::from_millis(2)).await;
+        if let Some(preparation) = self.preparation.clone() {
+            renderer.set_preparation_wake(Arc::new(move || preparation.notify()));
         }
-        check()?;
-        let document = &request.project;
-        renderer.seed_evaluation_context(request.context.clone());
-        let scene = document.scene();
-        let restored: Vec<_> = scene.targets().filter_map(|t| scene.raster(t).map(|r| (t,r.clone()))).collect();
-        let packet = FramePacket {
-            commit_rasters: true,
-            time_seconds: request.context.elapsed,
-            view: request.view,
-            document_extent: document.composition().size,
-            scene,
-            inspect_mask: None,
-            selection_overlays: Some(&document.working.selection_overlays),
-            dabs: &[],
-            dab_batches: &[],
-            restore_rasters: &restored,
-            stamp_publication: None,
-            reset_layers: true,
-            composite_all: true,
-            blend_space: document.composition().blend,
-        };
+        Ok(renderer)
+    }
+
+    fn step_color(&self, preparation: &mut Preparation) -> Result<bool, String> {
         loop {
-            match renderer.submit_when_ready(packet, None) {
-                std::task::Poll::Ready(result) => { result.map_err(error)?; break; }
-                std::task::Poll::Pending => {},
+            if preparation.request.cancelled.load(Ordering::Acquire) {
+                return Err("Color preparation cancelled".into());
             }
-            check()?;
-            wait.after(Duration::from_millis(2)).await;
-        }
-        let (completed,finished)=mpsc::channel();
-        renderer.on_gpu_done(move || {let _=completed.send(());});
-        loop {
-            match finished.try_recv() {
-                Ok(())=>break,
-                Err(mpsc::TryRecvError::Disconnected)=>return Err("The operation stopped".into()),
-                Err(mpsc::TryRecvError::Empty)=>{},
+            if Instant::now() >= preparation.deadline {
+                return Err("Color renderer preparation timed out".into());
             }
-            check()?;
-            wait.after(Duration::from_millis(2)).await;
+            match preparation.stage.clone() {
+                Stage::Startup => {
+                    if !preparation.renderer.poll_startup().map_err(error)?.brush_ready { return Ok(false); }
+                    preparation.renderer.seed_evaluation_context(preparation.request.context.clone());
+                    preparation.stage = Stage::Submit;
+                }
+                Stage::Submit => {
+                    let document = &preparation.request.project;
+                    let scene = document.scene();
+                    let restored: Vec<_> = scene.targets().filter_map(|t| scene.raster(t).map(|r| (t, r.clone()))).collect();
+                    let packet = FramePacket {
+                        commit_rasters: true,
+                        time_seconds: preparation.request.context.elapsed,
+                        view: preparation.request.view,
+                        document_extent: document.composition().size,
+                        scene,
+                        inspect_mask: None,
+                        selection_overlays: Some(&document.working.selection_overlays),
+                        dabs: &[],
+                        dab_batches: &[],
+                        restore_rasters: &restored,
+                        stamp_publication: None,
+                        reset_layers: true,
+                        composite_all: true,
+                        blend_space: document.composition().blend,
+                    };
+                    match preparation.renderer.submit_when_ready(packet, None) {
+                        std::task::Poll::Ready(result) => result.map_err(error)?,
+                        std::task::Poll::Pending => return Ok(false),
+                    }
+                    let done = Arc::new(AtomicBool::new(false));
+                    let (completed, signal) = (done.clone(), self.preparation.clone());
+                    preparation.renderer.on_gpu_done(move || {
+                        completed.store(true, Ordering::Release);
+                        if let Some(signal) = signal { signal.notify(); }
+                    });
+                    preparation.stage = Stage::Gpu(done);
+                }
+                Stage::Gpu(done) => {
+                    if !done.load(Ordering::Acquire) { return Ok(false); }
+                    let mut presenter = workspace_presenter(
+                        &preparation.renderer,
+                        self.config.format,
+                        self.hdr_encoding.unwrap_or_else(|| self.view_color.surface()),
+                    )?;
+                    let sdr = preparation.request.project.composition().color.depth.is_float().then_some(preparation.request.project.output().sdr);
+                    presenter.set_hdr_view(&preparation.renderer, sdr, if self.preview_sdr { 1. } else { self.display_headroom }).map_err(error)?;
+                    preparation.presenter = Some(presenter);
+                    preparation.stage = Stage::Chrome;
+                }
+                Stage::Chrome => {
+                    let presenter = preparation.presenter.as_mut().expect("the chrome stage has its presenter");
+                    if presenter.prepare_chrome(&preparation.renderer) { return Ok(true); }
+                    preparation.renderer.poll_startup().map_err(error)?;
+                    return Ok(false);
+                }
+            }
         }
-        let mut presenter = workspace_presenter(
-            &renderer,
-            self.config.format,
-            self.hdr_encoding.unwrap_or_else(|| self.view_color.surface()),
-        )?;
-        presenter.set_hdr_view(&renderer, request.project.composition().color.depth.is_float().then_some(request.project.output().sdr), if self.preview_sdr { 1. } else { self.display_headroom }).map_err(error)?;
-        while !presenter.prepare_chrome(&renderer) {
-            check()?;
-            renderer.poll_startup().map_err(error)?;
-            wait.after(Duration::from_millis(2)).await;
-        }
-        check()?;
-        Ok(Prepared {
-            id: request.id,
-            renderer,
-            presenter,
-        })
     }
 
     pub(super) fn adopt_color(&mut self, id: u64, telemetry: bool) -> Result<(), String> {
@@ -255,7 +279,7 @@ impl Worker {
             return Err("Prepared color renderer is missing".into());
         }
         let candidate = self.prepared_color.take().unwrap();
-        self.renderer = candidate.renderer;
+        self.renderer = *candidate.renderer;
         self.overlays = None;
         self.presenter = candidate.presenter;
         if let Ok(mut slot) = self.backdrop.lock() { *slot = None; }
@@ -268,6 +292,10 @@ impl Worker {
     pub(super) fn discard_color(&mut self, id: u64) {
         if self.prepared_color.as_ref().is_some_and(|p| p.id == id) {
             self.prepared_color = None;
+        }
+        if self.color_preparation.as_ref().is_some_and(|p| p.request.id == id) {
+            let preparation = self.color_preparation.take().unwrap();
+            self.finish_color(preparation.request, Err("Color preparation cancelled".into()));
         }
     }
 }
