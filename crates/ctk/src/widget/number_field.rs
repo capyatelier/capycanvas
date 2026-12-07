@@ -10,8 +10,6 @@ use crate::widget::dial::{DialOutcome, DialState};
 use crate::widget::range_slider::{RANGE_SLIDER_INSET, RangeSliderOutcome, RangeSliderState};
 use crate::widget::text_field::{TextField, TextFieldEvent, TextFieldView};
 
-pub const SCRUB_DRAG_SLOP: f32 = 3.0;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrubDrag {
     start_y: f32,
@@ -19,13 +17,13 @@ pub struct ScrubDrag {
 }
 
 impl ScrubDrag {
-    pub fn press(y: f32) -> Self { Self { start_y: y, moved: false } }
+    pub fn press(event: &PointerEvent) -> Self { Self { start_y: event.pos[1], moved: false } }
     pub fn moved(&self) -> bool { self.moved }
     pub fn pixels(&self, y: f32) -> f32 { self.start_y - y }
 
-    pub fn drag(&mut self, y: f32) -> Option<f32> {
-        let pixels = self.pixels(y);
-        self.moved |= pixels.abs() >= SCRUB_DRAG_SLOP;
+    pub fn drag(&mut self, event: &PointerEvent) -> Option<f32> {
+        let pixels = self.pixels(event.pos[1]);
+        self.moved |= pixels.abs() >= event.slop();
         self.moved.then_some(pixels)
     }
 }
@@ -275,7 +273,7 @@ impl NumberFieldState {
                     last_y: event.pos[1],
                     current: current_value,
                     fine: event.modifiers.shift,
-                    drag: ScrubDrag::press(event.pos[1]),
+                    drag: ScrubDrag::press(event),
                 };
                 NumberFieldOutcome::Capture
             }
@@ -293,7 +291,7 @@ impl NumberFieldState {
                     return NumberFieldOutcome::Ignored;
                 };
                 let next_fine = event.modifiers.shift;
-                if drag.drag(event.pos[1]).is_none() {
+                if drag.drag(event).is_none() {
                     *fine = next_fine;
                     *last_y = event.pos[1];
                     return NumberFieldOutcome::Capture;

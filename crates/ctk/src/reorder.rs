@@ -31,8 +31,6 @@ impl Pickup {
     }
 }
 
-pub const PULL_OUT_THRESHOLD: f32 = 8.0;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PullStep { Pending, Pulled, Following, Released, Clicked, Cancelled }
 
@@ -55,7 +53,7 @@ impl PullOut {
 
     pub fn track(&mut self, event: &PointerEvent) -> PullStep {
         if event.source != self.contact { return PullStep::Pending; }
-        self.moved |= (event.pos[0] - self.origin[0]).hypot(event.pos[1] - self.origin[1]) >= PULL_OUT_THRESHOLD;
+        self.moved |= event.moved_past(self.origin);
         match event.phase {
             PointerPhase::Move if self.pulled => PullStep::Following,
             PointerPhase::Move if self.moved && !self.source.contains(event.pos) => {

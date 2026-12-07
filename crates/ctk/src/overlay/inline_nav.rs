@@ -1,6 +1,6 @@
 use crate::{ScrollAreaKey, ScrollView};
 use crate::text_edit::{KEYSYM_DOWN, KEYSYM_END, KEYSYM_ESCAPE, KEYSYM_HOME, KEYSYM_LEFT, KEYSYM_RIGHT, KEYSYM_UP, activation_key};
-use crate::{DEFAULT_DRAG_SLOP, KeyPress};
+use crate::{KeyPress, PointerEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InlineMenuSample {
@@ -53,10 +53,10 @@ impl<P: Copy> InlineMenuNav<P> {
         self.press = Some(InlinePress { part, origin: position });
     }
 
-    pub fn drag(&mut self, position: [f32; 2], split: impl FnOnce([f32; 2], bool) -> InlineMenuSample) -> Option<bool> {
+    pub fn drag(&mut self, event: &PointerEvent, split: impl FnOnce([f32; 2], bool) -> InlineMenuSample) -> Option<bool> {
         let press = self.press.as_ref()?;
-        let delta = [position[0] - press.origin[0], position[1] - press.origin[1]];
-        Some(match split(delta, delta[0].hypot(delta[1]) >= DEFAULT_DRAG_SLOP) {
+        let delta = [event.pos[0] - press.origin[0], event.pos[1] - press.origin[1]];
+        Some(match split(delta, event.moved_past(press.origin)) {
             InlineMenuSample::Reveal(progress) => {
                 self.reveal = progress;
                 true
@@ -113,13 +113,14 @@ mod tests {
     #[test]
     fn l6_a_press_reveals_back_or_releases_its_row_and_cancel_forgets_it() {
         let mut nav = InlineMenuNav::<u8>::new(ScrollAreaKey(1));
-        assert_eq!(nav.drag([0.0, 0.0], |_, _| InlineMenuSample::Pending), None, "a drag without a press is not the menu's");
+        let at = |pos| PointerEvent::touch(1, crate::PointerPhase::Move, pos, [100.0; 2], 0);
+        assert_eq!(nav.drag(&at([0.0, 0.0]), |_, _| InlineMenuSample::Pending), None, "a drag without a press is not the menu's");
         nav.press(7, [10.0, 10.0]);
-        assert_eq!(nav.drag([12.0, 10.0], |delta, past_slop| {
+        assert_eq!(nav.drag(&at([12.0, 10.0]), |delta, past_slop| {
             assert_eq!((delta, past_slop), ([2.0, 0.0], false));
             InlineMenuSample::Pending
         }), Some(false));
-        assert_eq!(nav.drag([60.0, 10.0], |_, past_slop| { assert!(past_slop); InlineMenuSample::Reveal(0.4) }), Some(true));
+        assert_eq!(nav.drag(&at([60.0, 10.0]), |_, past_slop| { assert!(past_slop); InlineMenuSample::Reveal(0.4) }), Some(true));
         assert_eq!(nav.reveal(), 0.4);
         assert_eq!(nav.release(), Some(InlineMenuRelease::Revealed));
         assert_eq!(nav.reveal(), 0.0);

@@ -856,10 +856,9 @@ impl<M, A> PopupStack<M, A> {
         }
     }
 
-    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> Option<[f32; 2]> {
+    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64, policy: Policy) -> Option<[f32; 2]> {
         let bounds = self.menu_bounds()?;
         let world = [pos[0] + bounds.x, pos[1] + bounds.y];
-        let policy = Policy::logical(1.);
         if phase == PointerPhase::Down {
             if self.touch.is_none() {
                 let target = self.hit_pane(pos).map(|(level, row)| {
@@ -1604,19 +1603,19 @@ mod tests {
         let surface = stack.menu_bounds().unwrap();
         let start = [at.x - surface.x + row.x + 10., at.y - surface.y + row.y + row.height / 2.];
         assert_eq!(stack.hit_pane(start), Some((0, Some(2))));
-        stack.touch_menu(7, PointerPhase::Down, start, 1);
+        stack.touch_menu(7, PointerPhase::Down, start, 1, Policy::logical(1.));
         let horizontal = [start[0] + 30., start[1] - 8.];
-        stack.touch_menu(7, PointerPhase::Move, horizontal, 2);
+        stack.touch_menu(7, PointerPhase::Move, horizontal, 2, Policy::logical(1.));
         let turn = [start[0], start[1] - 32.];
-        stack.touch_menu(7, PointerPhase::Move, turn, 3);
+        stack.touch_menu(7, PointerPhase::Move, turn, 3, Policy::logical(1.));
         assert_eq!(stack.root_menu().unwrap().scroll_y, 0.);
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 4), None);
-        stack.touch_menu(7, PointerPhase::Down, start, 5);
-        stack.touch_menu(7, PointerPhase::Move, turn, 6);
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 4, Policy::logical(1.)), None);
+        stack.touch_menu(7, PointerPhase::Down, start, 5, Policy::logical(1.));
+        stack.touch_menu(7, PointerPhase::Move, turn, 6, Policy::logical(1.));
         assert_eq!(stack.root_menu().unwrap().scroll_y, 32.);
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, turn, 7), None);
-        stack.touch_menu(7, PointerPhase::Down, start, 8);
-        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 1_000_000_008), Some(start));
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, turn, 7, Policy::logical(1.)), None);
+        stack.touch_menu(7, PointerPhase::Down, start, 8, Policy::logical(1.));
+        assert_eq!(stack.touch_menu(7, PointerPhase::Up, start, 1_000_000_008, Policy::logical(1.)), Some(start));
     }
 
     #[test]

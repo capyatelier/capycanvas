@@ -9,7 +9,7 @@ use ctk_scene::{Rect, ScrollId, TransformId};
 
 use crate::a11y::{NodeOwners, TreeBuilder};
 use crate::dispatch::{
-    CaptureTransition, DEFAULT_DRAG_SLOP, Effect, InputDispatcher, PointerEvent, PointerPhase, PointerSource,
+    CaptureTransition, Effect, InputDispatcher, PointerEvent, PointerPhase, PointerSource,
     ScrollInput,
 };
 use crate::focus::{FocusManager, FocusModality, FocusScopeKind};
@@ -126,9 +126,6 @@ pub trait Component: Sized {
     fn scroll_area(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<ScrollBinding> { None }
     fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
-    fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
-        contact_gestures::Policy::logical(1.)
-    }
     fn can_reuse(&self) -> bool { true }
     fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool { true }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
@@ -242,9 +239,9 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         Self::take_slot(&mut self.pressed, &mut self.owner_revs)
     }
 
-    fn stays_within_press_slop(&mut self, at: [f32; 2]) -> bool {
+    fn stays_within_press_slop(&mut self, event: &PointerEvent) -> bool {
         let Some((origin, strayed, _)) = self.press_travel.as_mut() else { return true };
-        *strayed |= (at[0] - origin[0]).hypot(at[1] - origin[1]) > crate::DEFAULT_DRAG_SLOP;
+        *strayed |= event.moved_past(*origin);
         !*strayed
     }
 
@@ -305,6 +302,7 @@ pub struct Components<C: Component> {
     mounted_focus: Option<NodeId>,
     pruned_focus_owner: Option<(C::Key, NodeId)>,
     dispatcher: InputDispatcher<C::Key>,
+    gesture_policy: contact_gestures::Policy,
     gestures: Option<gestures::MountedContacts<C>>,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     interaction: InteractionState<C::Key, C::Target>,
@@ -324,11 +322,15 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gestures: None, deadlines: Vec::new(), interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: None, deadlines: Vec::new(), interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
     }
+
+    pub fn gesture_policy(&self) -> contact_gestures::Policy { self.gesture_policy }
+
+    pub fn set_gesture_policy(&mut self, policy: contact_gestures::Policy) { self.gesture_policy = policy; }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.transitions.borrow_mut().set_reduced_motion(reduced);
@@ -958,6 +960,7 @@ impl<C: Component> Components<C> {
     where
         C::Target: Clone + PartialEq,
     {
+        let event = event.with_slop(self.gesture_policy.slop);
         let is_down = event.phase == PointerPhase::Down;
         let prev_focused = self.focus.focused();
         let prev_takes_text = self.focus.focused_takes_text();
@@ -998,7 +1001,7 @@ impl<C: Component> Components<C> {
                         entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state))
                     }
                     PointerPhase::Move | PointerPhase::Up => {
-                        let stayed = interaction.stays_within_press_slop(ev.pos);
+                        let stayed = interaction.stays_within_press_slop(ev);
                         let over = interaction.pressed.as_ref().is_some_and(|(pk, pt)| {
                             hit_ref.is_some_and(|(r, _)| r.owner == *pk && r.target == *pt)
                         });
@@ -1043,7 +1046,7 @@ impl<C: Component> Components<C> {
             && let Some(hit) = hit.filter(|(routed, _)| crate::allows_long_press(event.source) || C::holds_from_mouse(ctx, &routed.target)) {
             let context = C::holds_for_context(ctx, &hit.0.target);
             if context || resp.long_press {
-                self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, C::gesture_policy(ctx), context));
+                self.gestures = Some(gestures::MountedContacts::hold_after_down(event, hit, self.gesture_policy, context));
             }
         }
         if !self.dispatcher.has_capture() { self.interaction.take_pressed(); }
@@ -1373,11 +1376,10 @@ impl SliderPrecision {
 
     fn mapped_pos(&mut self, event: &PointerEvent, track: Rect, vertical: bool) -> [f32; 2] {
         if self.pending {
-            let delta = [event.pos[0] - self.base_pos[0], event.pos[1] - self.base_pos[1]];
             if event.now_ns.saturating_sub(self.start_ns) >= crate::pointer::LONG_PRESS_NS {
                 self.held = true;
                 self.pending = false;
-            } else if delta[0].hypot(delta[1]) >= crate::DEFAULT_DRAG_SLOP {
+            } else if event.moved_past(self.base_pos) {
                 self.pending = false;
             }
         }
@@ -1665,7 +1667,7 @@ impl ScrollView {
                 }
                 _ => Update::ignored(),
             },
-            PointerPhase::Move => self.move_drag(event.pos, event.device_ns),
+            PointerPhase::Move => self.move_drag(event),
             PointerPhase::Up => self.end_drag(event.device_ns, event.now_ns),
             PointerPhase::Cancel | PointerPhase::Leave => self.cancel_drag(),
         }
@@ -1757,12 +1759,13 @@ impl ScrollView {
         Update::consumed().with_scroll_capture(self.key)
     }
 
-    pub(crate) fn move_drag<Msg>(&mut self, pos: [f32; 2], device_ns: u64) -> Update<Msg> {
+    pub(crate) fn move_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {
+        let (pos, device_ns) = (event.pos, event.device_ns);
         let mut resp = Update::ignored();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
         let dy_total = drag.origin_y - pos[1];
-        if !drag.moved && dy_total.abs() < DEFAULT_DRAG_SLOP { return resp; }
+        if !drag.moved && dy_total.abs() < event.slop() { return resp; }
         drag.moved = true;
         let dt_ns = device_ns.saturating_sub(drag.last_ns);
         if dt_ns > 0 {

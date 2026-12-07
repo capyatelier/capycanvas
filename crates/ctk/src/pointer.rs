@@ -4,7 +4,6 @@ use crate::dispatch::PointerSource;
 use crate::text_edit::KeyModifiers;
 
 pub const LONG_PRESS_NS: u64 = 500_000_000;
-pub const LONG_PRESS_SLOP: f32 = 8.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorRole {

@@ -12,7 +12,15 @@ pub enum Phase { Down, Move, Up, Cancel }
 pub struct Policy { pub tap_ms: u32, pub slop: f32 }
 impl Policy {
     pub const fn logical(scale: f32) -> Self { Self { tap_ms: 500, slop: 8. * scale } }
+    pub fn system(long_press_ms: Option<u32>, drag_threshold: Option<u32>, scale: f32) -> Self {
+        let fallback = Self::logical(scale);
+        Self {
+            tap_ms: long_press_ms.map_or(fallback.tap_ms, |ms| ms.max(1)),
+            slop: drag_threshold.map_or(fallback.slop, |px| px.max(1) as f32 * scale),
+        }
+    }
     pub fn tap_ns(self) -> u64 { u64::from(self.tap_ms) * 1_000_000 }
+    pub fn moved_past(self, origin: [f32; 2], position: [f32; 2]) -> bool { Axis::motion(origin, position, self.slop).is_some() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

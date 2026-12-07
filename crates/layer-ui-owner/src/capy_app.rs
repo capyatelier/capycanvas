@@ -146,6 +146,7 @@ pub enum CapyUiEvent {
     CanvasCursorHint(CursorIcon),
     SystemStatus(SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
+    GesturePolicy(ctk::GesturePolicy),
     FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
@@ -1138,6 +1139,10 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::WindowControlOrder(order) => {
                         let changed = self.host.set_window_control_order(order);
                         AppDirty { rebuild: changed, a11y: changed }
+                    }
+                    CapyUiEvent::GesturePolicy(policy) => {
+                        self.host.set_gesture_policy(policy);
+                        AppDirty::default()
                     }
                     CapyUiEvent::WorkspaceCloseRecovery(open) => {
                         let changed = self.host.set_workspace_close_recovery(open);

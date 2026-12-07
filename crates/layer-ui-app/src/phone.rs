@@ -356,7 +356,7 @@ impl PhoneMenuComponent {
                     PhoneMenuSwipe::Back(progress) => ctk::InlineMenuSample::Reveal(progress),
                     PhoneMenuSwipe::Scroll | PhoneMenuSwipe::Pending => ctk::InlineMenuSample::Pending,
                 };
-                match self.nav.drag(event.pos, split) {
+                match self.nav.drag(event, split) {
                     None => Update::ignored(),
                     Some(true) => Update::consumed().with_rebuild(),
                     Some(false) => Update::consumed(),

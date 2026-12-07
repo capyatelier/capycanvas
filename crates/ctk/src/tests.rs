@@ -200,14 +200,14 @@ fn scroll_controller_arbitrates_tap_vs_drag_and_launches_fling() {
 
     let down = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 100.0], 1_000_000);
     assert!(down.consumed);
-    let small = scroll.move_drag::<()>([50.0, 98.0], 5_000_000);
+    let small = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 98.0], [200.0; 2], 5_000_000));
     assert!(small.effects_vec().is_empty());
     let up = scroll.end_drag::<()>(10_000_000, 10_000_000);
     assert!(up.intents_vec().is_empty());
     assert!(!up.effects_iter().any(|e| matches!(e, Effect::StartFling(_))));
 
     let _ = scroll.begin_drag::<()>(sid, Some(tx), 400.0, [50.0, 200.0], 20_000_000);
-    let mv = scroll.move_drag::<()>([50.0, 140.0], 36_000_000);
+    let mv = scroll.move_drag::<()>(&PointerEvent::touch(1, PointerPhase::Move, [50.0, 140.0], [200.0; 2], 36_000_000));
     assert_eq!(mv.effects_vec(), vec![Effect::ScrollTo(area, 60.0)]);
     let up_fling = scroll.end_drag::<()>(40_000_000, 40_000_000);
     assert!(up_fling.intents_vec().is_empty());
@@ -1978,11 +1978,13 @@ fn t7_long_text_scrolls_to_reveal_the_caret_and_clips_to_the_field() {
 
 #[test]
 fn l5_scrub_drag_reports_raw_pixels_once_past_the_shared_slop() {
-    let mut drag = crate::ScrubDrag::press(50.0);
-    assert_eq!(drag.drag(50.0 - crate::SCRUB_DRAG_SLOP * 0.5), None);
+    let at = |y: f32| PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [10.0, y], [100.0; 2], 0);
+    let slop = at(0.0).slop();
+    let mut drag = crate::ScrubDrag::press(&at(50.0));
+    assert_eq!(drag.drag(&at(50.0 - slop * 0.5)), None);
     assert!(!drag.moved());
-    assert_eq!(drag.drag(50.0 - crate::SCRUB_DRAG_SLOP), Some(crate::SCRUB_DRAG_SLOP));
-    assert_eq!(drag.drag(52.0), Some(-2.0), "once moved, returning inside the slop keeps scrubbing");
+    assert_eq!(drag.drag(&at(50.0 - slop)), Some(slop));
+    assert_eq!(drag.drag(&at(52.0)), Some(-2.0), "once moved, returning inside the slop keeps scrubbing");
     assert!(drag.moved());
     assert_eq!(drag.pixels(40.0), 10.0);
 }
@@ -2973,7 +2975,7 @@ fn each_pointer_device_keeps_its_own_cursor_decision() {
 fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     use crate::{
         Component, ComponentInput, Components, DefaultClass, DefaultTheme, KeyModifiers,
-        LONG_PRESS_NS, LONG_PRESS_SLOP, MenuCatalog, SecondaryClickEvent, SurfaceTone,
+        LONG_PRESS_NS, MenuCatalog, SecondaryClickEvent, SurfaceTone,
         TooltipCatalog, WindowOutcome, WindowShell,
     };
 
@@ -3146,6 +3148,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _| (),
     );
 
+    let ctk_slop = comps.gesture_policy().slop;
     let _ = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,
@@ -3159,7 +3162,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         &mut comps,
         &hits, &mut shell,
         &[],
-        PointerEvent::touch(5, PointerPhase::Move, [20.0 + LONG_PRESS_SLOP + 1.0, 20.0], vp, 2_100),
+        PointerEvent::touch(5, PointerPhase::Move, [21.0 + ctk_slop, 20.0], vp, 2_100),
         |_, _, _, _, _| false,
         |_, _| (),
     );
@@ -3618,11 +3621,12 @@ fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ances
 
 #[test]
 fn a_pull_out_press_waits_for_the_threshold_and_the_source_edge_then_follows_to_release() {
-    use crate::{PULL_OUT_THRESHOLD, PullOut, PullStep};
+    use crate::{PullOut, PullStep};
+    let threshold = PointerEvent::touch(1, PointerPhase::Move, [0.; 2], [1.; 2], 0).slop();
     let source = Rect::new(0., 0., 100., 40.);
     let event = |phase, x: f32, y: f32| PointerEvent::touch(1, phase, [x, y], [400., 300.], 0);
     let mut tap = PullOut::press(&event(PointerPhase::Down, 50., 20.), source);
-    assert_eq!(tap.track(&event(PointerPhase::Move, 50., 20. + PULL_OUT_THRESHOLD - 1.)), PullStep::Pending);
+    assert_eq!(tap.track(&event(PointerPhase::Move, 50., 20. + threshold - 1.)), PullStep::Pending);
     assert_eq!(tap.track(&event(PointerPhase::Up, 50., 20.)), PullStep::Clicked);
 
     let mut pull = PullOut::press(&event(PointerPhase::Down, 50., 30.), source);

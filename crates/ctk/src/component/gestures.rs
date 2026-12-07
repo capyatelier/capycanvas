@@ -202,6 +202,17 @@ impl<C: Component> Components<C> {
         out
     }
 
+    fn pressed_within_slop(&self, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], event: &PointerEvent,
+        current: Option<ComponentHit<C>>) -> Option<ComponentHit<C>> where C::Target: Clone + PartialEq {
+        if !matches!(event.phase, PointerPhase::Move | PointerPhase::Up) { return current; }
+        let pressed = self.interaction.pressed.clone().or_else(|| self.gestures.as_ref()
+            .and_then(|g| g.paths.first()?.first()).map(|((hit, _), _)| (hit.owner.clone(), hit.target.clone())));
+        let Some((owner, target)) = pressed else { return current };
+        if current.as_ref().is_some_and(|(hit, _)| hit.owner == owner && hit.target == target) { return current; }
+        hits.rect_of(scrolls, &target).filter(|rect| rect.expand(self.gesture_policy.slop).contains(event.pos))
+            .map(|rect| (RoutedHit { owner, target }, rect)).or(current)
+    }
+
     fn settle_press(&mut self, g: &mut MountedContacts<C>) where C::Target: PartialEq {
         if let Some(press) = g.press.take() && self.interaction.pressed.as_ref() == Some(&press) {
             self.interaction.take_pressed();
@@ -209,8 +220,10 @@ impl<C: Component> Components<C> {
     }
 
     pub(crate) fn route_mounted_pointer(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
-        scrolls: &[crate::ScrollHitOffset], mut event: PointerEvent, current: Option<ComponentHit<C>>,
+        scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        let mut event = event.with_slop(self.gesture_policy.slop);
+        let current = self.pressed_within_slop(hits, scrolls, &event, current);
         if self.gestures.as_ref().is_some_and(|g| g.direct) {
             return self.route_pointer_with_hit_tracked(ctx, event, current);
         }
@@ -230,7 +243,7 @@ impl<C: Component> Components<C> {
                 !path.iter().any(|(_, offers)| offers.competes_with_tap()) {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }
-            let mut group = MountedContacts::new(event.source, C::gesture_policy(ctx));
+            let mut group = MountedContacts::new(event.source, self.gesture_policy);
             group.directional = directional;
             let scrolls = event.source.is_touch() && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::PREFER_SCROLL) != 0);
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls)) {

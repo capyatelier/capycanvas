@@ -772,7 +772,8 @@ mod tests {
     fn face_press_ends_at_drag_slop_without_losing_drag() {
         use super::*;
         use accesskit::NodeId;
-        use ctk::{Interaction, PULL_OUT_THRESHOLD};
+        use ctk::Interaction;
+        const PULL_OUT_THRESHOLD: f32 = ctk::GesturePolicy::logical(1.).slop;
         let mut session = make_session();
         let id = spawn_bubble(&mut session, BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } }, [500., 360.]);
         let snapshot = snap(&mut session, None, 1);

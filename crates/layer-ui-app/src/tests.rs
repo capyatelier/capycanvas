@@ -7697,7 +7697,7 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
         if out.needs_rebuild {
             rebuilds_during_drag += 1;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
-        } else if dy >= ctk::DEFAULT_DRAG_SLOP {
+        } else if dy >= host.gesture_policy().slop {
             sub_threshold_moves += 1;
         }
     }
@@ -13139,7 +13139,7 @@ fn a_header_tool_pulled_into_the_canvas_takes_its_bubble() {
         let mut h = PainterHeader::new(mouse);
         let from = h.tool;
         h.contact(ContactPhase::Down, from);
-        assert!(h.contact(ContactPhase::Move, [from[0], from[1] + ctk::PULL_OUT_THRESHOLD - 1.]).is_empty(), "{mouse}: within the threshold the source keeps the contact");
+        assert!(h.contact(ContactPhase::Move, [from[0], from[1] + ctk::GesturePolicy::logical(1.).slop - 1.]).is_empty(), "{mouse}: within the threshold the source keeps the contact");
         let pulled: Vec<_> = [[from[0], from[1] + 80.], [540., 495.]].into_iter().flat_map(|at| h.contact(ContactPhase::Move, at)).collect();
         assert!(pulled.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Drag { grab: BubbleGrab::Header { .. }, phase: ContactPhase::Down, .. } })), "{mouse}: {pulled:?}");
         assert!(h.session.bubble_placements().iter().any(|p| p.lifted), "{mouse}: the bubble follows before release");
@@ -13970,7 +13970,7 @@ fn grp1_export_puts_spin_rows_below_their_cards_and_presets_as_button_rows() {
 enum ClaimDevice { Mouse, Finger, Pen }
 
 #[derive(Clone, Copy, Debug)]
-enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]) }
+enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene) }
@@ -14015,15 +14015,16 @@ impl ClaimSeen {
     }
 }
 
-struct ClaimRig { scenes: Vec<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> }
+struct ClaimRig { scenes: Vec<(ClaimScene, Arc<UiSnapshot>, [f32; 2])>, scale: f32, policy: ctk::GesturePolicy }
 
 impl ClaimRig {
     fn host(&self, scene: ClaimScene) -> WorkspaceHost {
         let mut host = WorkspaceHost::new();
+        host.set_gesture_policy(self.policy);
         let (snap, viewport) = self.scene(scene);
         host.update_snapshot(snap, 0);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 1);
-        let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+        let _ = host.build_scene(viewport, self.scale, Some(true), 1);
+        let _ = host.build_scene(viewport, self.scale, Some(true), 600_000_000);
         host
     }
     fn scene(&self, scene: ClaimScene) -> (Arc<UiSnapshot>, [f32; 2]) {
@@ -14069,6 +14070,15 @@ impl ClaimRig {
                     t += 120_000_000;
                 }
             }
+            ClaimGesture::Jitter(delta) => {
+                let out = send(&mut host, ContactPhase::Down, at, t);
+                record(&mut seen, out, true);
+                let to = [at[0] + delta[0], at[1] + delta[1]];
+                let out = send(&mut host, ContactPhase::Move, to, t + 20_000_000);
+                record(&mut seen, out, false);
+                let out = send(&mut host, ContactPhase::Up, to, t + 40_000_000);
+                record(&mut seen, out, false);
+            }
             ClaimGesture::Hold => {
                 let out = send(&mut host, ContactPhase::Down, at, t);
                 record(&mut seen, out, true);
@@ -14096,7 +14106,7 @@ impl ClaimRig {
                 seen.scrolled = host.live_scroll_offsets() != start;
                 let out = send(&mut host, ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], t + 8_000_000);
                 record(&mut seen, out, false);
-                for settle in [100_000_000, 600_000_000] { let _ = host.build_scene(vp, 1.0, Some(true), t + settle); }
+                for settle in [100_000_000, 600_000_000] { let _ = host.build_scene(vp, self.scale, Some(true), t + settle); }
                 seen.swipe = Self::swiped(&host);
             }
         }
@@ -14170,7 +14180,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
     }
     scenes.push((Bubble, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 2), 40), viewport));
-    let probe = ClaimRig { scenes: scenes.clone() }.host(Workspace);
+    let probe = ClaimRig { scenes: scenes.clone(), scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }.host(Workspace);
     let icon = probe.latest_layout().hits.iter().find_map(|(_, hit)| match probe.latest_layout().parts.workspace(*hit) {
         Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, group, panel }) => Some((column, group, panel)),
         _ => None,
@@ -14184,7 +14194,7 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     scenes.extend(FORM_SCENES.map(form_scene));
     let mut tight = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
     scenes.push((Palettes, palettes(&mut tight, viewport), viewport));
-    let rig = ClaimRig { scenes };
+    let rig = ClaimRig { scenes, scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
     fn panel_rect(host: &WorkspaceHost, want: impl Fn(&PP) -> bool) -> Option<ctk_scene::Rect> {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| layout.parts.panel(*hit).filter(|(_, p)| want(p)).map(|_| *rect))
@@ -14406,6 +14416,71 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         }
     }
     assert!(failures.is_empty(), "{} failing region rows:\n{}", failures.len(), failures.join("\n"));
+}
+
+type TapProbe = ([f32; 2], [f32; 2]);
+const CONTINUOUS_CONTROLS: [&str; 5] = ["panel::Slider", "panel::ColorWheelStage", "panel::NumericReadout", "panel::Scrollbar", "panel::NavigatorOverview"];
+
+#[test]
+fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one_moved_past_it() {
+    use ClaimDevice::{Finger, Mouse, Pen};
+    let viewport = [1440.0, 720.0];
+    let kind = |host: &WorkspaceHost, hit: &ctk::LocalHit| -> Option<String> {
+        let layout = host.latest_layout();
+        let name = |family: &str, debug: String| debug.split(|c: char| !c.is_alphanumeric()).next().map(|variant| format!("{family}::{variant}"));
+        if let Some(part) = layout.parts.header(*hit) { return name("header", format!("{part:?}")); }
+        if let Some(part) = layout.parts.workspace(*hit) { return name("workspace", format!("{part:?}")); }
+        if let Some((_, part)) = layout.parts.panel(*hit) { return name("panel", format!("{part:?}")); }
+        layout.parts.with_overlay(*hit, |part| format!("{part:?}")).and_then(|debug| name("overlay", debug))
+    };
+    let activation = |seen: ClaimSeen| -> Vec<String> { seen.actions.into_iter().filter(|a| !a.starts_with("DragWorkspace")).collect() };
+    let released = |seen: ClaimSeen| Some(seen).filter(ClaimSeen::released_once).map(activation);
+    let mut failures = Vec::new();
+    let mut covered = std::collections::BTreeSet::new();
+    for (platform, scale, threshold) in [(Platform::Gtk, 1.0, None), (Platform::Gtk, 1.0, Some(12)), (Platform::Mac, 2.0, None), (Platform::Ios, 2.0, None), (Platform::Android, 3.0, None)] {
+        let mut session = test_session_with_preset(platform, [1440, 720], WorkspacePreset::Illustrator);
+        let workspace = snap_with_n_layers(&apply_host_measurements(&mut session, viewport, scale, 1), 40);
+        session.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+        let settings = apply_host_measurements(&mut session, viewport, scale, 2);
+        let policy = ctk::GesturePolicy::system(None, threshold, 1.);
+        let rig = ClaimRig { scenes: vec![(ClaimScene::Workspace, workspace, viewport), (ClaimScene::Settings, settings, viewport)], scale, policy };
+        let slop = policy.slop;
+        for scene in [ClaimScene::Workspace, ClaimScene::Settings] {
+            let host = rig.host(scene);
+            let layout = host.latest_layout();
+            let hits_itself = |hit: &ctk::LocalHit, at: [f32; 2]| layout.hits.routed_hit_scrolled(at, &[]).is_some_and(|(routed, _)| routed.target == *hit);
+            let mut kinds: Vec<(String, Vec<TapProbe>)> = Vec::new();
+            for (rect, hit) in layout.hits.iter() {
+                let centre = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                if rect.x < 0.0 || rect.y < 0.0 || rect.max_x() > viewport[0] || rect.max_y() > viewport[1] || !hits_itself(hit, centre) { continue }
+                let Some(name) = kind(&host, hit).filter(|name| !CONTINUOUS_CONTROLS.contains(&name.as_str())) else { continue };
+                let Some(edge) = (0..rect.width as usize / 2).map(|step| [rect.max_x() - 1.5 - step as f32, centre[1]]).find(|at| hits_itself(hit, *at)) else { continue };
+                match kinds.iter_mut().find(|(known, _)| *known == name) {
+                    Some((_, points)) => if points.len() < 3 { points.push((centre, edge)) },
+                    None => kinds.push((name, vec![(centre, edge)])),
+                }
+            }
+            for (name, points) in &kinds {
+                for device in [Mouse, Pen, Finger] {
+                    let Some(((centre, edge), still)) = points.iter().find_map(|&(centre, edge)| released(rig.run(scene, device, ClaimGesture::Tap, centre)).map(|still| ((centre, edge), still))) else { continue };
+                    covered.insert(name.clone());
+                    let label = format!("{platform:?} at {scale}x, slop {slop}, {scene:?} {name} by {device:?}");
+                    let diagonal = (slop - 1.0) / std::f32::consts::SQRT_2;
+                    for (how, at, delta) in [("diagonally", centre, [diagonal, diagonal]), ("off its right edge", edge, [slop - 1.0, 0.0])] {
+                        let seen = activation(rig.run(scene, device, ClaimGesture::Jitter(delta), at));
+                        if seen != still { failures.push(format!("{label}: a tap moving {} px {how} gave {seen:?}, a still tap {still:?}", slop - 1.0)); }
+                    }
+                    let seen = activation(rig.run(scene, device, ClaimGesture::Jitter([slop + 1.0, 0.0]), centre));
+                    if seen.iter().any(|action| still.contains(action)) { failures.push(format!("{label}: a press moving {} px still gave {seen:?}", slop + 1.0)); }
+                }
+            }
+        }
+    }
+    eprintln!("covered {covered:?}");
+    for want in ["header::Item", "workspace::PanelTab", "panel::ToolbarTile", "panel::LayerRow", "panel::ToolChoice", "panel::Action", "overlay::Form"] {
+        if !covered.contains(want) { failures.push(format!("no {want} part activated on a still tap")); }
+    }
+    assert!(failures.is_empty(), "{} jittered tap failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 #[test]

@@ -1958,13 +1958,13 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         if event.phase == PointerPhase::Down {
             let (part, _) = pressed.filter(|(part, _)| part.target == FormTarget::Field && self.scrubs.contains(&part.item))?;
             if self.fields.get(&part.item).is_some_and(|field| field.focused_by(focused)) { return None; }
-            self.press = Some(FieldPress { item: part.item, drag: ctk::ScrubDrag::press(event.pos[1]) });
+            self.press = Some(FieldPress { item: part.item, drag: ctk::ScrubDrag::press(event) });
             return Some(Update::consumed().with_capture());
         }
         let press = self.press.as_mut()?;
         let scrub = |item, phase, pixels| FormEvent::Scrub { item, phase, pixels, modifiers: event.modifiers };
         match event.phase {
-            PointerPhase::Move => Some(press.drag.drag(event.pos[1])
+            PointerPhase::Move => Some(press.drag.drag(event)
                 .map_or_else(Update::consumed, |pixels| Update::intent(scrub(press.item, PointerPhase::Move, pixels)))),
             PointerPhase::Up | PointerPhase::Cancel => {
                 let press = self.press.take()?;
@@ -2277,10 +2277,11 @@ mod tests {
         let field = Some((FormPart { item: 0, target: FormTarget::Field }, Rect::new(0., 0., 60., 30.)));
         let primary = |phase, y, now| PointerEvent::mouse(MouseButton::Primary, phase, [10., y], [400., 400.], now);
         let _ = host.pointer(field, &primary(PointerPhase::Down, 20., 1), None);
-        let still = host.pointer(None, &primary(PointerPhase::Move, 20. - ctk::SCRUB_DRAG_SLOP * 0.5, 2), None);
+        let slop = primary(PointerPhase::Move, 0., 0).slop();
+        let still = host.pointer(None, &primary(PointerPhase::Move, 20. - slop * 0.5, 2), None);
         assert!(still.consumed && still.intents_iter().next().is_none());
-        let moved = host.pointer(None, &primary(PointerPhase::Move, 20. - ctk::SCRUB_DRAG_SLOP, 3), None);
-        assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == ctk::SCRUB_DRAG_SLOP));
+        let moved = host.pointer(None, &primary(PointerPhase::Move, 20. - slop, 3), None);
+        assert!(matches!(moved.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == slop));
         let back = host.pointer(None, &primary(PointerPhase::Move, 21., 4), None);
         assert!(matches!(back.intents_iter().next(), Some(FormEvent::Scrub { pixels, .. }) if *pixels == -1.));
     }

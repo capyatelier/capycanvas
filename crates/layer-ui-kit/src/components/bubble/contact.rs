@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::{
-    ContactGesture, DoubleClickTracker, GestureIntent, GestureOffers, Interaction, OptimisticDrag, PULL_OUT_THRESHOLD,
+    ContactGesture, DoubleClickTracker, GestureIntent, GestureOffers, Interaction, OptimisticDrag,
     PointerEvent, PointerPhase, PointerSource, Update,
 };
 use ctk::style::RetainedTweens;
@@ -215,7 +215,7 @@ impl BubbleInteraction {
         drag.move_to(pos);
         let update = match press.contact {
             Contact::Face(hit) => {
-                let within_slop = drag.distance() < PULL_OUT_THRESHOLD;
+                let within_slop = !event.moved_past(drag.origin);
                 match phase {
                     C::Move if within_slop => return Update::consumed(),
                     C::Move => {
@@ -250,8 +250,8 @@ impl BubbleInteraction {
             Contact::Rim => Update::intent(I::drag(BubbleGrab::Rim { id: press.id }, phase, pos, event.viewport)),
             Contact::Button(part) => match (phase, part) {
                 (C::Move, _) => return Update::consumed(),
-                (C::Up, BubblePart::PaletteStep { id, step }) if drag.distance() < PULL_OUT_THRESHOLD => Update::intent(I::palette(id, step)),
-                (C::Up, BubblePart::PaletteMenu { id }) if drag.distance() < PULL_OUT_THRESHOLD => {
+                (C::Up, BubblePart::PaletteStep { id, step }) if !event.moved_past(drag.origin) => Update::intent(I::palette(id, step)),
+                (C::Up, BubblePart::PaletteMenu { id }) if !event.moved_past(drag.origin) => {
                     *feedback = BubbleFeedback::Palettes(id);
                     Update::consumed()
                 }

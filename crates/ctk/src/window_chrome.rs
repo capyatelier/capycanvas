@@ -429,9 +429,9 @@ impl WindowChromeInteraction {
         }
     }
 
-    pub fn drag_region_move(&mut self, pos: [f32; 2]) -> Option<Option<WindowCommand>> {
+    pub fn drag_region_move(&mut self, event: &PointerEvent) -> Option<Option<WindowCommand>> {
         let (origin, _) = self.pending_move.as_ref()?;
-        if (pos[0] - origin[0]).hypot(pos[1] - origin[1]) >= crate::DEFAULT_DRAG_SLOP {
+        if event.moved_past(*origin) {
             let (_, grant) = self.pending_move.take()?;
             self.drag_click.clear();
             Some(Some(WindowCommand::StartMove(grant)))
@@ -475,7 +475,7 @@ impl WindowChromeInteraction {
                 Some(Update::consumed().with_capture())
             }
             PointerPhase::Move if control.is_some() => Some(Update::consumed()),
-            PointerPhase::Move => self.drag_region_move(event.pos).map(|cmd| match cmd {
+            PointerPhase::Move => self.drag_region_move(event).map(|cmd| match cmd {
                 Some(cmd) => Update::consumed().with_window_command(cmd).with_rebuild().with_release(),
                 None => Update::consumed(),
             }),
@@ -729,15 +729,16 @@ mod tests {
         let mut chrome = WindowChromeInteraction::new();
 
         assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 1_000_000, Some(grant(7))), None);
-        assert_eq!(chrome.drag_region_move([402.0, 20.0]), Some(None));
+        let at = |x| PointerEvent::mouse(crate::dispatch::MouseButton::Primary, PointerPhase::Move, [x, 20.0], [800.0, 600.0], 1_000_000);
+        assert_eq!(chrome.drag_region_move(&at(402.0)), Some(None));
         assert_eq!(
-            chrome.drag_region_move([406.0, 20.0]),
+            chrome.drag_region_move(&at(400.0 + at(0.0).slop())),
             Some(Some(WindowCommand::StartMove(grant(7))))
         );
         assert!(!chrome.drag_region_up());
 
         assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 2_000_000, None), None);
-        assert_eq!(chrome.drag_region_move([420.0, 20.0]), None);
+        assert_eq!(chrome.drag_region_move(&at(420.0)), None);
         assert!(!chrome.drag_region_up());
 
         assert_eq!(chrome.drag_region_down(MOUSE, [400.0, 20.0], 400_000_000, Some(grant(8))), None);

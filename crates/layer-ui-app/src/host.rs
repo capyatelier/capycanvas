@@ -597,6 +597,8 @@ impl WorkspaceHost {
         let presented = self.presented_layout();
         target_rect(&self.state, presented.as_deref().unwrap_or_else(|| self.latest_layout()), target)
     }
+    pub fn gesture_policy(&self) -> ctk::GesturePolicy { self.components.gesture_policy() }
+    pub fn set_gesture_policy(&mut self, policy: ctk::GesturePolicy) { self.components.set_gesture_policy(policy); }
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.state.reduced_motion_override = Some(reduced);
         self.state.shell.set_reduced_motion(reduced);
@@ -847,7 +849,7 @@ impl WorkspaceHost {
     }
     pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
-        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, device_ns) { return self.popup_pointer_click(click); }
+        if let Some(click) = self.state.popups.touch_menu(id, phase, pos, device_ns, self.components.gesture_policy()) { return self.popup_pointer_click(click); }
         let changed = before != self.state.popups.content_rev();
         UiEventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() }
     }

@@ -475,6 +475,10 @@ fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> 
     ]
 }
 
+fn gesture_policy(settings: &ctk_runtime::services::SystemSettings) -> CapyUiEvent {
+    CapyUiEvent::GesturePolicy(ctk::GesturePolicy::system(settings.long_press_ms, settings.drag_threshold, 1.))
+}
+
 fn follow_system_settings(platform: &Arc<dyn ctk_runtime::services::PlatformServices>, owner: OwnerSender) {
     let source = Arc::downgrade(platform);
     platform.system_settings().subscribe(Arc::new(move || {
@@ -2995,6 +2999,7 @@ impl OwnerRuntime {
             });
         }
         follow_system_settings(&init.platform, owner_tx.clone());
+        let _ = ui_tx.send(UiMsg::App(gesture_policy(&init.platform.system_settings().current()), Delivery::BeforeRender));
         for action in system_settings_actions(&init.platform.system_settings().current()) {
             let _ = session.dispatch(action);
         }
@@ -3466,6 +3471,7 @@ impl OwnerLoopState {
             OwnerMsg::SystemSettings(settings) => {
                 let (seq, now_ns) = (self.rt.action_seq, self.rt.now_ns());
                 for action in system_settings_actions(&settings) { self.rt.handle_dispatch_async(action, seq, now_ns); }
+                let _ = self.rt.ui_tx.send(UiMsg::App(gesture_policy(&settings), Delivery::BeforeRender));
                 self.rt.system = settings;
             }
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),

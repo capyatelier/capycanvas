@@ -41,7 +41,7 @@ pub use coords::{
     ControlLocal, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
 };
 pub use dispatch::{
-    CaptureCursorPolicy, CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS, DEFAULT_DRAG_SLOP,
+    CaptureCursorPolicy, CaptureTransition, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
     DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, OptimisticDrag, ActivateOn, Activation, ContainerDrag, ContainerHandle,
     PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
 };
@@ -88,10 +88,10 @@ pub use paint::{
 };
 pub use placement::{Placement, PlacementAlign, PlacementRequest, PlacementSide, place_anchored};
 pub use pointer::{
-    CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LONG_PRESS_SLOP, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
+    CURSOR_DEVICES, CursorDecision, CursorDevice, CursorRole, HoverCursors, LONG_PRESS_NS, LongPressEvent, SecondaryClickEvent, allows_drag_scroll,
     allows_hover, allows_long_press, resolve_cursor,
 };
-pub use reorder::{DropIndicator, GhostScope, PULL_OUT_THRESHOLD, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep};
+pub use reorder::{DropIndicator, GhostScope, Pickup, PickupGhost, PullOut, PullStep, ReorderDrag, ReorderStep};
 pub use retained::{
     RetainedSubtree, SceneAssembly, SpliceOffsets, SubtreeBuilder,
     SubtreeSpliceTarget, SubtreeTransform, rect_bits,
@@ -131,7 +131,7 @@ pub use widget::{
     LabeledSliderLayout, LinearNumberPolicy, MenuBar, MenuButton, MenuButtonLayout,
     NumberFieldOutcome, NumberFieldState, NumberReadout, NumberReadoutStyle, PillStrip,
     RANGE_SLIDER_INSET, READOUT_PAD_X, RangeSlider, RangeSliderLayout, RangeSliderOutcome,
-    RangeSliderState, RangeSliderStyle, SCRUB_DRAG_SLOP, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
+    RangeSliderState, RangeSliderStyle, ScrollAreaKey, ScrollBinding, Scrollbar, ScrubDrag,
     SegmentedControl, SegmentedItem, SegmentedOptions, Separator, SheetColumn, TabBar, TextField,
     TextFieldEvent, TextFieldKind, TextFieldView, TextInput, ToggleSwitch, connected_radii, slider_thumb_offset,
 };

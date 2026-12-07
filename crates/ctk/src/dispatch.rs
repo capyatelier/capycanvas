@@ -5,7 +5,6 @@ use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
 use crate::widget::scrollbar::ScrollAreaKey;
 
-pub const DEFAULT_DRAG_SLOP: f32 = 6.0;
 pub const DEFAULT_DOUBLE_CLICK_NS: u64 = 350_000_000;
 pub const DEFAULT_DOUBLE_CLICK_DIST: f32 = 8.0;
 
@@ -69,6 +68,7 @@ pub struct PointerEvent {
     pub device_ns: u64,
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
+    slop: f32,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
 }
@@ -139,7 +139,7 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns, activation: None, container: None,
+            now_ns, slop: contact_gestures::Policy::logical(1.).slop, activation: None, container: None,
         }
     }
 
@@ -184,10 +184,16 @@ impl PointerEvent {
     pub fn drag_axis(&self, origin: [f32; 2]) -> Option<contact_gestures::Axis> {
         match (self.gesture, self.source) {
             (Some(contact_gestures::Intent::Drag(axis)), _) => Some(axis),
-            (None, PointerSource::Mouse { .. }) => contact_gestures::Axis::motion(origin, self.pos, DEFAULT_DRAG_SLOP),
+            (None, PointerSource::Mouse { .. }) => contact_gestures::Axis::motion(origin, self.pos, self.slop),
             _ => None,
         }
     }
+
+    pub const fn slop(&self) -> f32 { self.slop }
+
+    pub fn moved_past(&self, origin: [f32; 2]) -> bool { contact_gestures::Axis::motion(origin, self.pos, self.slop).is_some() }
+
+    pub(crate) const fn with_slop(mut self, slop: f32) -> Self { self.slop = slop; self }
 
     pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
 
@@ -227,7 +233,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            activation: None, container: None,
+            slop: self.slop, activation: None, container: None,
         }
     }
 }

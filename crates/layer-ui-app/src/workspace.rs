@@ -235,12 +235,13 @@ impl WorkspaceController {
     }
     pub(crate) fn is_dragging_tab_in(&self, group: u32) -> bool {
         self.drag.as_ref().is_some_and(|d| {
-            !d.is_released() && d.distance() >= ctk::DEFAULT_DRAG_SLOP
+            !d.is_released()
                 && matches!(
                     d.kind.contact,
                     WorkspaceDragKind::WorkspaceItem {
                         item: DockItem::Panel { .. },
                         group_id: Some(gid),
+                        pending_tab: None,
                         ..
                     } if gid == group
                 )
@@ -455,7 +456,7 @@ impl WorkspaceController {
                     (C::Up, drag.delta())
                 } else { (C::Move, drag.move_to(pos)) };
                 let mut update = Update::consumed();
-                if !up && drag.distance() >= ctk::DEFAULT_DRAG_SLOP
+                if !up && ev.moved_past(drag.origin)
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.kind.contact
                 {
                     if let Some((tabs, clip)) = pending_tab.take() {
