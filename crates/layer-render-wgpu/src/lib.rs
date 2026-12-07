@@ -3869,6 +3869,8 @@ impl CanvasRenderer for WgpuRasterizer {
         self.startup.as_ref().is_none_or(|startup| startup.brush_ready) && !self.startup_needs_update(document, brush, transform)
     }
     fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<GpuRasterError> {
+        let resident = self.resident_roots(packet);
+        let packet = resident.packet(packet);
         if self.wash_work.is_some() { return layer_render::SubmissionTurn::Held; }
         let turn = web_time::Instant::now();
         self.ready_since = None;
@@ -4506,6 +4508,8 @@ impl WgpuRasterizer {
     }
     fn submit_frame(&mut self, packet: FramePacket<'_>, native_commit: Option<raster::native_edit::NativeFrame>, settling: bool, begun: web_time::Instant)
         -> Result<(), GpuRasterError> {
+        let resident = self.resident_roots(packet);
+        let packet = resident.packet(packet);
         self.frame_pace.start(&self.device, &self.queue);
         self.activate_presentation(packet.scene);
         self.prepare_moving_projection(packet)?;

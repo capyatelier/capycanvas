@@ -2600,3 +2600,64 @@ fn queued_worker_frames_hide_the_previous_wash_capture() {
         assert_eq!(worker.wet_status().wet, [layer_render::WetLayerStatus { current_capture, ..proof }]);
     }
 }
+
+#[test]
+fn a_frame_queued_behind_a_refused_stroke_presents_the_resident_layer_and_later_edits_draw() {
+    let extent = [96, 64];
+    let mut document = layer_core::Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let target = document.working.target.unwrap();
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let (mut worker, commands, _chrome, _reply) = channels(document.composition().color);
+    let in_flight = worker.in_flight.clone();
+    let mut next_frame = |document: &layer_core::Document, reset: bool| {
+        overlay_packet(&mut worker, document).unwrap();
+        let mut frame = queued_frame(&commands);
+        frame.extent = extent; frame.view = view; frame.reset = reset; frame.composite = reset;
+        frame
+    };
+    let mut renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    renderer.resize_surface(view.width_px, view.height_px).unwrap();
+    let execute = |renderer: &mut WgpuRasterizer, frame: Box<Frame>| -> Result<(), layer_render_wgpu::GpuRasterError> {
+        let deadline = std::time::Instant::now() + layer_core::raster::CAPTURE_TIMEOUT;
+        let (mut frame, mut pending) = (Some(frame), VecDeque::new());
+        loop {
+            renderer.poll_pending(view)?;
+            let admitted = admit_frame(frame.take(), &mut pending, |frame| {
+                if !renderer.can_submit() { return Ok(false); }
+                match renderer.submit_when_ready(frame.packet(), frame.transform_preview.as_ref()) {
+                    std::task::Poll::Pending => Ok(false),
+                    std::task::Poll::Ready(result) => result.map(|_| true),
+                }
+            })?;
+            if admitted != 0 { in_flight.fetch_sub(admitted, Ordering::Release); }
+            renderer.wait_idle()?;
+            if pending.is_empty() { return Ok(()); }
+            assert!(std::time::Instant::now() < deadline, "GPU worker frame dependencies must become ready");
+            std::thread::yield_now();
+        }
+    };
+    let mut settle = |renderer: &mut WgpuRasterizer, document: &layer_core::Document, reset: bool| {
+        let deadline = std::time::Instant::now() + layer_core::raster::CAPTURE_TIMEOUT;
+        execute(renderer, next_frame(document, reset)).expect("a frame whose layer root a memory refusal failed keeps the worker running");
+        while !renderer.settled() {
+            execute(renderer, next_frame(document, false)).unwrap();
+            assert!(std::time::Instant::now() < deadline, "the drawing settles");
+        }
+        renderer.readback_srgb_rgba8().unwrap()
+    };
+    let resident = settle(&mut renderer, &document, true);
+    let committed = document.scene().raster(target).unwrap().clone();
+    let refused = layer_core::raster::RasterRevision::pending();
+    document.apply(layer_core::Edit::SetRaster { target, revision: refused.clone() }).unwrap();
+    refused.publish(Err("Not enough memory to submit the raster edit".into())).unwrap();
+    assert_eq!(settle(&mut renderer, &document, false), resident, "the layer shows its resident pixels until the refusal is recovered");
+    document.apply(layer_core::Edit::SetRaster { target, revision: committed }).unwrap();
+    assert_eq!(settle(&mut renderer, &document, false), resident, "recovery restores the committed layer");
+    let descriptor = document.composition().color.paint_descriptor();
+    let ink = layer_core::raster::TileBlob::encode(descriptor, &[0, 0, 0, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize)).unwrap();
+    let key = layer_core::raster::TileKey { plane: layer_core::raster::RasterPlane::Color, coordinate: [0, 0] };
+    let later = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData { tiles: [(key, layer_core::raster::RasterTile::backed(ink))].into_iter().collect(), watercolor: None });
+    document.apply(layer_core::Edit::SetRaster { target, revision: later }).unwrap();
+    assert_ne!(settle(&mut renderer, &document, false), resident, "a later edit draws after the refusal");
+}

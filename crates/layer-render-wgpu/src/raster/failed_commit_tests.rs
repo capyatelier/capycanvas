@@ -81,3 +81,39 @@ fn a_restart_after_a_failed_bake_restores_the_layers_from_before_the_bake() {
         before.iter().map(Contents::len).collect::<Vec<_>>(),after.iter().map(Contents::len).collect::<Vec<_>>());
     assert_eq!(canvas.session.engine().checkpoint(),checkpoint,"the bake whose commit failed leaves history");
 }
+
+#[test]
+fn every_layer_root_reader_shows_the_resident_layer_while_its_root_is_refused() {
+    let mut document=layer_core::Document::new(layer_core::PortableId::random(),96,64,layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+    let target=document.working.target.unwrap();
+    let resident=crate::test_support::tiled_raster(document.composition().color,&[[0,0]]);
+    document.apply(layer_core::Edit::SetRaster {target,revision:resident.clone()}).unwrap();
+    let extent=document.composition().size;
+    let mut r=WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r,crate::test_support::packet(document.scene(),extent));
+    let shown=r.current_raster_version(target,RasterPlane::Color,[0,0]).unwrap();
+    let refused=RasterRevision::pending();
+    document.apply(layer_core::Edit::SetRaster {target,revision:refused.clone()}).unwrap();
+    refused.publish(Err("Not enough memory to submit the raster edit".into())).unwrap();
+    let restore=[(target,refused)];
+    let frame=FramePacket {restore_rasters:&restore,..crate::test_support::packet(document.scene(),extent)};
+    {
+        let resident_roots=r.resident_roots(frame);
+        let frame=resident_roots.packet(frame);
+        let scene=frame.scene;
+        let resident=|root:&RasterRevision|root.content_fingerprint().is_some()&&root.content_fingerprint()==resident.content_fingerprint();
+        let readers:[(&str,Result<bool,GpuRasterError>);8]=[
+            ("scene root",Ok(scene.raster(target).is_some_and(resident))),
+            ("restore root",Ok(frame.restore_rasters.iter().all(|(_,root)|resident(root)))),
+            ("raster versions",r.raster_versions(scene,target).map(|versions|versions.tile(RasterPlane::Color,[0,0]).matches(&shown)==Some(true))),
+            ("declared versions",contents::declared_versions(scene,target).map(|versions|versions.tile(RasterPlane::Color,[0,0]).matches(&shown)==Some(true))),
+            ("tile version",r.raster_version_for(scene,target,RasterPlane::Color,[0,0]).map(|version|version.matches(&shown)==Some(true))),
+            ("tile",r.raster_tile_for(scene,target,RasterPlane::Color,[0,0]).map(|tile|tile.is_some())),
+            ("restore backing",Ok(r.raster_restore_backing_ready(frame))),
+            ("dependencies",Ok(r.raster_dependencies_ready(frame,None))),
+        ];
+        for (reader,outcome) in readers {assert_eq!(outcome,Ok(true),"{reader} reads the resident layer while its root is refused");}
+    }
+    crate::test_support::submit_settled(&mut r,crate::test_support::packet(document.scene(),extent));
+    assert_eq!(r.current_raster_version(target,RasterPlane::Color,[0,0]).unwrap().matches(&shown),Some(true),"a frame with a refused root keeps the resident layer");
+}

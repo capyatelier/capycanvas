@@ -489,7 +489,49 @@ impl Drop for RasterCapture {
     }
 }
 
+fn refused_root(root: &RasterRevision) -> bool {
+    matches!(root.try_data(), Some(Err(_)))
+}
+
+#[derive(Default)]
+pub(crate) struct ResidentRoots(Option<(layer_core::SceneSnapshot, Vec<(SourceTarget, RasterRevision)>)>);
+impl ResidentRoots {
+    pub(crate) fn packet<'a>(&'a self, packet: FramePacket<'a>) -> FramePacket<'a> {
+        self.0.as_ref().map_or(packet, |(scene, restore)| FramePacket { scene: scene.view(), restore_rasters: restore, ..packet })
+    }
+}
+
 impl WgpuRasterizer {
+    pub(crate) fn resident_root(&mut self, target: SourceTarget) -> RasterRevision {
+        let Some(runtime) = self.raster.as_mut() else { return RasterRevision::default() };
+        let Some(current) = runtime.targets.get_mut(&target) else { return RasterRevision::default() };
+        if refused_root(&current.revision) {
+            current.revision = RasterRevision::backed(current.contents.data().as_ref().clone());
+            runtime.generation += 1;
+        }
+        current.revision.clone()
+    }
+
+    pub(crate) fn resident_roots(&mut self, packet: FramePacket<'_>) -> ResidentRoots {
+        let refused: Vec<SourceTarget> = packet.scene.targets().filter(|target| packet.scene.raster(*target).is_some_and(refused_root)).collect();
+        if refused.is_empty() && !packet.restore_rasters.iter().any(|(_, root)| refused_root(root)) {
+            return ResidentRoots::default();
+        }
+        let mut scene = packet.scene.snapshot();
+        for target in refused {
+            let root = self.resident_root(target);
+            match target {
+                SourceTarget::Paint(handle) => if let Some(source) = scene.artwork.paint.get_mut(handle) { source.raster = root; },
+                SourceTarget::Coverage(handle) => if let Some(source) = scene.artwork.coverage.get_mut(handle) { source.raster = root; },
+                SourceTarget::Selection(_) => {}
+            }
+        }
+        let restore = packet.restore_rasters.iter()
+            .map(|(target, root)| (*target, if refused_root(root) { self.resident_root(*target) } else { root.clone() }))
+            .collect();
+        ResidentRoots(Some((scene, restore)))
+    }
+
     pub(crate) fn matches_target_revision(
         &self,
         target: SourceTarget,
