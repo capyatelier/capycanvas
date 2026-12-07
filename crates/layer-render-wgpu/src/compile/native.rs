@@ -222,11 +222,9 @@ fn compile(shared: Arc<Shared>) {
                 if let Some(job) = queue.take(Instant::now(), true) {
                     break job;
                 }
-                let delay = queue.delay(Instant::now());
-                queue = if queue.idle() && !delay.is_zero() {
-                    shared.wake.wait_timeout(queue, delay).unwrap().0
-                } else {
-                    shared.wake.wait(queue).unwrap()
+                queue = match queue.wake_in(Instant::now()) {
+                    Some(delay) => shared.wake.wait_timeout(queue, delay).unwrap().0,
+                    None => shared.wake.wait(queue).unwrap(),
                 };
             }
         };

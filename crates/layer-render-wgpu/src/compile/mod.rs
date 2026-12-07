@@ -645,6 +645,21 @@ impl<W> Queue<W> {
             .min()
             .unwrap_or_else(|| self.remaining(Class::Background, now))
     }
+    fn wake_in(&self, now: Instant) -> Option<Duration> {
+        let speculative = self.owners.values().all(|owner| owner.speculative_idle);
+        self.entries
+            .values()
+            .filter(|e| {
+                e.work.is_some()
+                    && !e.class.required()
+                    && (e.class == Class::Visible || speculative)
+                    && e.demands.iter().any(|d| self.live(d))
+            })
+            .map(|e| self.remaining(e.class, now))
+            .filter(|remaining| !remaining.is_zero())
+            .min()
+            .filter(|_| self.idle())
+    }
     fn fail(&mut self,owner:u64,error:String)->bool {
         let Some(owner)=self.owners.get_mut(&owner) else {return false;};
         if owner.error.is_some() {return false;}

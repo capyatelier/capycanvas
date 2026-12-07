@@ -37,6 +37,46 @@ fn quiet_intervals_and_every_active_owner_control_optional_admission() {
 }
 
 #[test]
+fn quiet_only_compiles_name_when_they_become_eligible_after_required_work() {
+    let start = Instant::now();
+    let after = |classes: &[Class], idle: bool, speculative: bool| {
+        let mut queue = Queue::<()>::new(2);
+        let owner = queue.owner();
+        declare(&mut queue, owner, 0, Class::Required);
+        let required = queue.take(start, true).unwrap();
+        for (key, &class) in classes.iter().enumerate() {
+            declare(&mut queue, owner, key + 1, class);
+        }
+        queue.finish(required.key, required.class, true, Ok(()));
+        queue.last_activity = Some(start);
+        let state = queue.owners.get_mut(&owner).unwrap();
+        (state.idle, state.speculative_idle) = (idle, speculative);
+        queue
+    };
+    let mut stranded = Vec::new();
+    for classes in [&[Class::Visible][..], &[Class::Anticipated], &[Class::Background], &[Class::Background, Class::Visible]] {
+        for (idle, speculative) in [(true, true), (true, false), (false, true), (false, false)] {
+            for elapsed in [Duration::ZERO, QUIET / 2, QUIET, BACKGROUND_QUIET / 2, BACKGROUND_QUIET] {
+                let now = start + elapsed;
+                if after(classes, idle, speculative).take(now, true).is_some() {
+                    continue;
+                }
+                let wake = after(classes, idle, speculative).wake_in(now);
+                let eventually = after(classes, idle, speculative).take(now + BACKGROUND_QUIET * 4, true).is_some();
+                let woken = wake.is_some_and(|delay| {
+                    after(classes, idle, speculative).take(now + delay, true).is_some()
+                        && after(classes, idle, speculative).take(now + delay - Duration::from_nanos(1), true).is_none()
+                });
+                if woken != eventually || wake.is_some() != eventually {
+                    stranded.push((classes, idle, speculative, elapsed, wake));
+                }
+            }
+        }
+    }
+    assert!(stranded.is_empty(), "quiet-only compiles that time alone admits must name that time: {stranded:?}");
+}
+
+#[test]
 fn required_work_uses_reserved_capacity_during_one_optional_compile() {
     let mut queue = Queue::<()>::new(2);
     let owner = queue.owner();

@@ -50,8 +50,12 @@ impl Coordinator {
                 }
                 let changed = shared.wait();
                 let _ = shared.step(true).await;
+                let eligible = shared.with_queue(|queue| queue.wake_in(Instant::now()));
                 drop(shared);
-                let _ = changed.await;
+                match eligible {
+                    Some(delay) => changed_or_elapsed(changed, delay).await,
+                    None => drop(changed.await),
+                }
             }
         });
     }
@@ -114,6 +118,25 @@ impl Coordinator {
             }
         })
     }
+}
+#[wasm_bindgen::prelude::wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = setTimeout)]
+    fn set_timeout(callback: &wasm_bindgen::closure::Closure<dyn FnMut()>, milliseconds: u32) -> i32;
+    #[wasm_bindgen(js_name = clearTimeout)]
+    fn clear_timeout(id: i32);
+}
+async fn changed_or_elapsed(changed: futures_channel::oneshot::Receiver<()>, delay: Duration) {
+    let (elapsed, timer) = futures_channel::oneshot::channel();
+    let mut elapsed = Some(elapsed);
+    let callback = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+        if let Some(elapsed) = elapsed.take() {
+            let _ = elapsed.send(());
+        }
+    });
+    let id = set_timeout(&callback, delay.as_micros().div_ceil(1000).min(u32::MAX.into()) as u32);
+    let _ = futures_util::future::select(changed, timer).await;
+    clear_timeout(id);
 }
 async fn run(shared: Arc<Coordinator>, jobs: Vec<Running<Work>>) -> Result<(), String> {
     let internal = shared.device.push_error_scope(wgpu::ErrorFilter::Internal);
