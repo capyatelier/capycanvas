@@ -48,7 +48,7 @@ fn listed<S: SessionStorage>(window: &RecoveryWindow<S>) -> Vec<String> { window
 fn attempt<S: SessionStorage>(window: &mut RecoveryWindow<S>, live: &[&str]) -> (RestoreTicket, Result<Restored, String>) {
     let RecoveryStep::Attempt(drawing) = window.next(live) else { panic!("a saved drawing is attempted") };
     let ticket = window.begin(&drawing.key).unwrap();
-    let restored = window.restore(&ticket);
+    let restored = window.restore(&ticket).map(|restored| restored.expect("a saved drawing has a checkpoint"));
     (ticket, restored)
 }
 
@@ -394,11 +394,12 @@ fn startup_restores_a_released_drawing_offers_a_broken_one_and_discards_it() {
                 RecoveryStep::Attempt(drawing) => {
                     let ticket = window.begin(&drawing.key).unwrap();
                     match window.restore(&ticket) {
-                        Ok(restored) => {
+                        Ok(Some(restored)) => {
                             assert_eq!(serde_json::to_value(&restored.restore.state).unwrap(), expected["metadata"], "{layout:?}");
                             window.end(&ticket, Ok(restored.drawing.id)).unwrap();
                             live.push(restored.drawing.key);
                         }
+                        Ok(None) => unreachable!("every saved drawing has a checkpoint"),
                         Err(cause) => {
                             assert_eq!(drawing.key, broken.key);
                             window.end(&ticket, Err(cause)).unwrap();
@@ -520,6 +521,32 @@ fn a_new_drawing_is_captured_only_after_its_listing_is_durable() {
     assert_eq!(saved_list(&sessions, SessionLayout::WINDOWS, &key).drawings, [fresh]);
     drop(window);
     std::fs::remove_dir_all(sessions).unwrap();
+}
+
+#[test]
+fn a_drawing_listed_before_its_first_checkpoint_restarts_without_a_notice() {
+    for layout in [SessionLayout::WINDOWS, SessionLayout::GTK] {
+        let sessions = scratch("unsaved");
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        let key = window.key().to_owned();
+        let fresh = allocated(&window, 1);
+        window.checkpoint(vec![fresh.clone()], 1, false, Vec::new()).unwrap();
+        let store = layout.stores_path(&sessions.join("packed"), &key).join(&fresh.key);
+        std::fs::create_dir_all(&store).unwrap();
+        opened(&store);
+        drop(window);
+        let (mut window, _) = RecoveryWindow::open(NativeSessionStorage::open(&sessions, layout).unwrap(), None).unwrap();
+        assert_eq!(listed(&window), std::slice::from_ref(&fresh.key), "{layout:?}");
+        let RecoveryStep::Attempt(drawing) = window.next(&[]) else { panic!("{layout:?} the listed drawing is attempted") };
+        let ticket = window.begin(&drawing.key).unwrap();
+        assert!(matches!(window.restore(&ticket), Ok(None)), "{layout:?} nothing was saved");
+        window.end_unsaved(&ticket).unwrap();
+        assert_eq!(window.next(&[]), RecoveryStep::Done, "{layout:?} an unsaved drawing is not offered");
+        assert!(listed(&window).is_empty() && saved_list(&sessions, layout, &key).drawings.is_empty(), "{layout:?}");
+        assert!(store.join(".lock").exists() && !has_head(&store), "{layout:?} the drawing's folder stays");
+        drop(window);
+        std::fs::remove_dir_all(sessions).unwrap();
+    }
 }
 
 #[test]
@@ -1296,7 +1323,7 @@ fn rec_5_the_recovery_seam_restores_a_released_drawing_through_its_async_contrac
     assert!(opening.set_aside.is_empty() && opening.unreadable.is_empty());
     let RecoveryStep::Attempt(drawing) = session.next(&[]) else { panic!("the released drawing is attempted") };
     let ticket = pollster::block_on(session.begin(&drawing.key)).unwrap();
-    let restored = pollster::block_on(session.restore(&ticket)).unwrap();
+    let restored = pollster::block_on(session.restore(&ticket)).unwrap().unwrap();
     assert_eq!(restored.drawing.key, "drawing-a");
     pollster::block_on(session.end(&ticket, Ok(1))).unwrap();
     assert_eq!(session.next(&["drawing-a"]), RecoveryStep::Done);

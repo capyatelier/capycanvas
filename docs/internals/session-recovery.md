@@ -214,8 +214,10 @@ numbers. Window generations and runtime identities stay within the exact integer
 range shared with JavaScript; exhausted counters fail instead of rounding or wrapping.
 
 Publish `stage` membership before the first checkpoint of a new drawing. If the
-process stops before that checkpoint, the indexed row is retained as unavailable;
-if its checkpoint completed, startup can find it. A complete checkpoint cannot
+process stops before that checkpoint, the drawing has nothing saved: restore ends
+that attempt with `end_unsaved`, which drops the row without a notice and leaves
+the window on its startup drawing, and the store's folder stays for cleanup. If
+its checkpoint completed, startup can find it. A complete checkpoint cannot
 become an invisible orphan between the drawing and window publications.
 `reconcile` refuses implicit removal or identity rebinding. Only explicit `remove`
 closes a row, and explicit validated `remap` changes runtime identities while

@@ -6,6 +6,8 @@ use layer_host::recovery::{Capture, Notice, RecoverySession, Restored, SessionLa
 use layer_host::session_stores::SessionStores;
 use layer_ui::session_recovery::{RecoveryStep, RestoreCause, RestoreChoice, RestoreTicket, SessionDrawing};
 use layer_ui::{DestinationFingerprint, UiSession};
+
+type RestoreOutcome = Result<Option<(Box<Restored>, Option<DestinationFingerprint>)>, String>;
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -16,6 +18,7 @@ enum Job {
     Next(Vec<String>),
     Attempt(String, Vec<String>),
     End(RestoreTicket, Result<u64, String>, Vec<String>),
+    EndUnsaved(RestoreTicket, Vec<String>),
     Choose(String, RestoreChoice, Vec<String>),
     DiscardSetAside(PathBuf),
     Checkpoint { live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture> },
@@ -25,7 +28,7 @@ enum Job {
 pub(crate) enum Done {
     Opened(Result<SessionStores, String>, Vec<Notice>, Vec<Notice>),
     Step(RecoveryStep, Vec<String>),
-    Restored(RestoreTicket, Result<(Box<Restored>, Option<DestinationFingerprint>), String>),
+    Restored(RestoreTicket, RestoreOutcome),
     Checkpointed { clean_exit: bool, result: Result<(), String> },
     Finished(Result<(), String>),
 }
@@ -61,17 +64,21 @@ async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
         Job::Next(live) => send(step(window, &live, None)),
         Job::Attempt(key, live) => match window.begin(&key).await {
             Ok(ticket) => {
-                let restored = window.restore(&ticket).await.map(|restored| {
+                let restored = window.restore(&ticket).await.map(|restored| restored.map(|restored| {
                     let observed = restored.restore.state.location.as_ref()
                         .and_then(|location| DestinationFingerprint::observe_path(&super::requests::location_path(location), restored.restore.state.destination.as_ref()));
                     (Box::new(restored), observed)
-                });
+                }));
                 send(Done::Restored(ticket, restored));
             }
             Err(error) => send(step(window, &live, Some(error))),
         },
         Job::End(ticket, result, live) => {
             let ended = window.end(&ticket, result).await.err();
+            send(step(window, &live, ended));
+        }
+        Job::EndUnsaved(ticket, live) => {
+            let ended = window.end_unsaved(&ticket).await.err();
             send(step(window, &live, ended));
         }
         Job::Choose(key, choice, live) => {
@@ -213,13 +220,17 @@ impl OwnerRuntime {
             }
             Done::Restored(ticket, restored) => {
                 let live = self.recovery_live_keys();
-                let result = match restored {
-                    Ok((restored, observed)) if self.close_state == WindowCloseState::Open => self.adopt_recovered(*restored, observed),
-                    Ok(_) => Err(layer_ui::bootstrap_view(&self.localization).editor_closed.to_string()),
-                    Err(cause) => Err(cause),
+                let job = match restored {
+                    Ok(None) => Job::EndUnsaved(ticket, live),
+                    Ok(Some((restored, observed))) if self.close_state == WindowCloseState::Open => {
+                        let result = self.adopt_recovered(*restored, observed);
+                        let live = if result.is_ok() { self.recovery_live_keys() } else { live };
+                        Job::End(ticket, result, live)
+                    }
+                    Ok(Some(_)) => Job::End(ticket, Err(layer_ui::bootstrap_view(&self.localization).editor_closed.to_string()), live),
+                    Err(cause) => Job::End(ticket, Err(cause), live),
                 };
-                let live = if result.is_ok() { self.recovery_live_keys() } else { live };
-                if let Some(recovery) = self.recovery.as_mut() { recovery.send(Job::End(ticket, result, live)); }
+                if let Some(recovery) = self.recovery.as_mut() { recovery.send(job); }
             }
             Done::Checkpointed { clean_exit, result } => {
                 if clean_exit {

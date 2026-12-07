@@ -572,13 +572,13 @@ impl<S: SessionStorage> RecoveryWindow<S> {
         Ok(ticket)
     }
 
-    pub fn restore(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> {
+    pub fn restore(&mut self, ticket: &RestoreTicket) -> Result<Option<Restored>, String> {
         let drawing = self.recovery.arm(ticket)?;
         let binding = Self::binding(ticket);
         self.stores.adopt_listed(binding, &drawing.key)?;
         match self.stores.restore(binding, ProjectLimits::for_import())?.wait_on_worker()? {
-            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Restored { drawing, restore, recovered: self.unclean || recovered_previous }),
-            StoreResult::Restored { session: None, .. } => Err("Saved drawing has no complete checkpoint".into()),
+            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Some(Restored { drawing, restore, recovered: self.unclean || recovered_previous })),
+            StoreResult::Restored { session: None, .. } => Ok(None),
             _ => Err("Unexpected drawing storage reply".into()),
         }
     }
@@ -598,6 +598,14 @@ impl<S: SessionStorage> RecoveryWindow<S> {
             }
             Err(_) => self.stores.release_binding(binding),
         }
+        Ok(())
+    }
+
+    pub fn end_unsaved(&mut self, ticket: &RestoreTicket) -> Result<(), String> {
+        let mut candidate = self.recovery.clone();
+        candidate.end_unsaved(ticket)?;
+        self.accept(candidate)?;
+        self.stores.release_binding(Self::binding(ticket));
         Ok(())
     }
 
@@ -668,8 +676,9 @@ impl<S: SessionStorage + Send> RecoverySession for RecoveryWindow<S> where S::Le
     fn stores(&self) -> &SessionStores { RecoveryWindow::stores(self) }
     fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { ready(RecoveryWindow::begin(self, key)) }
-    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Restored, String>> { ready(RecoveryWindow::restore(self, ticket)) }
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { ready(RecoveryWindow::restore(self, ticket)) }
     fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::end(self, ticket, result)) }
+    fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::end_unsaved(self, ticket)) }
     fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>> { ready(RecoveryWindow::choose(self, key, choice)) }
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> {
         ready(RecoveryWindow::checkpoint(self, live, active, clean_exit, captures))

@@ -6,6 +6,7 @@ import {createServer} from 'node:http';
 import {extname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {launchChrome} from '../../../tools/cdp.mjs';
+import {installSessionStoreFixture} from './session-store-fixture.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
@@ -14,6 +15,7 @@ if (!process.argv.some(arg => arg.startsWith('--site='))) execFileSync('bash', [
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.webmanifest': 'application/manifest+json'};
 const server = createServer(async (request, response) => {
+  if (request.url === '/blank.html') return response.writeHead(200, {'content-type': 'text/html'}).end('<!doctype html><title>Blank</title>');
   try {
     const path = join(site, new URL(request.url, 'http://localhost').pathname.replace(/^\/$/, '/index.html'));
     const body = await readFile(path);
@@ -40,19 +42,25 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
+const launched = `!document.getElementById('launch') && !!document.querySelector('canvas.ctk-ui')`;
+const navigate = async path => {
+  const loaded = cdp.once('Page.loadEventFired', 60000);
+  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}${path}`});
+  await loaded;
+};
 const guarded = `(() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented; })()`;
 const mouse = params => cdp.call('Input.dispatchMouseEvent', params);
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
+  await cdp.call('Page.bringToFront');
+  await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
   await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source: `window.persistRequests = 0;
     const persist = StorageManager.prototype.persist;
     StorageManager.prototype.persist = function () { window.persistRequests++; return persist.call(this); };`});
-  const loaded = cdp.once('Page.loadEventFired', 60000);
-  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
-  await loaded;
-  await until(`!document.getElementById('launch') && !!document.querySelector('canvas.ctk-ui')`, 'launch');
+  await navigate('/');
+  await until(launched, 'launch');
   await until('window.persistRequests === 1', 'the recovery store asks the browser to keep its storage');
   await new Promise(resolve => setTimeout(resolve, 3000));
   assert.equal(await cdp.evaluate(guarded), false, 'an untouched drawing leaves the page without a warning');
@@ -68,8 +76,23 @@ try {
   await until(`!${guarded}`, 'the warning ends once the stroke is checkpointed');
   assert.equal(await cdp.evaluate('window.persistRequests'), 1, 'storage is requested once per page');
   assert.equal(notices.length, 1, 'the storage outcome is logged once');
+  await installSessionStoreFixture(cdp.evaluate);
+  const key = await cdp.evaluate(`sessionStoreFixture.windows().then(windows => windows.flatMap(({manifest}) => manifest?.drawings ?? []).map(drawing => drawing.key)[0])`);
+  assert.ok(key, 'the checkpointed drawing is listed');
+  await navigate('/blank.html');
+  await until(`(async () => {
+    const root = await (await (await navigator.storage.getDirectory()).getDirectoryHandle('capy-session-store')).getDirectoryHandle('drawings');
+    const drawing = await root.getDirectoryHandle(${JSON.stringify(key)});
+    for (const name of ['head.0', 'head.1', 'head.json']) await drawing.removeEntry(name).catch(error => { if (error.name !== 'NotFoundError') throw error; });
+    return true;
+  })().catch(() => false)`, 'the drawing loses its published checkpoint');
+  await navigate('/');
+  await until(launched, 'relaunch');
+  await installSessionStoreFixture(cdp.evaluate);
+  await until(`sessionStoreFixture.windows().then(windows => windows.length > 0 && windows.every(({manifest}) => !manifest?.drawings.some(drawing => drawing.key === ${JSON.stringify(key)})))`,
+    'a listed drawing with no saved checkpoint leaves the session without being offered', 30000);
   assert.deepEqual(cdp.errors, []);
-  console.log(`Leave smoke: storage requested once (${notices[0]}), and leaving warns only while a stroke is not yet in the recovery copy`);
+  console.log(`Leave smoke: storage requested once (${notices[0]}), leaving warns only while a stroke is not yet in the recovery copy, and a listed drawing with no saved checkpoint reopens without being offered`);
 } finally {
   await cdp.close();
   server.close();

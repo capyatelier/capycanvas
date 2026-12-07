@@ -140,14 +140,14 @@ impl BrowserRecovery {
         Ok(ticket)
     }
 
-    async fn restore_drawing(&mut self, ticket: &RestoreTicket) -> Result<Restored, String> {
+    async fn restore_drawing(&mut self, ticket: &RestoreTicket) -> Result<Option<Restored>, String> {
         let drawing = self.recovery.arm(ticket)?;
         legacy_import::ensure_copy(&self.stores, &drawing.key).await?.ok_or(transport::DRAWING_IN_USE)?;
         let binding = Self::binding(ticket);
         self.stores.adopt_listed(binding, &drawing.key)?;
         match self.stores.restore(binding, ProjectLimits::for_import())?.await? {
-            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Restored { recovered: self.unclean.contains(&drawing.key) || recovered_previous, drawing, restore }),
-            StoreResult::Restored { session: None, .. } => Err("Saved drawing has no complete checkpoint".into()),
+            StoreResult::Restored { session: Some(restore), recovered_previous } => Ok(Some(Restored { recovered: self.unclean.contains(&drawing.key) || recovered_previous, drawing, restore })),
+            StoreResult::Restored { session: None, .. } => Ok(None),
             _ => Err("Unexpected drawing storage reply".into()),
         }
     }
@@ -161,6 +161,14 @@ impl BrowserRecovery {
             Ok(live) => self.stores.transfer_binding(binding, live),
             Err(_) => self.stores.release_binding(binding),
         }
+        Ok(())
+    }
+
+    async fn end_unsaved_drawing(&mut self, ticket: &RestoreTicket) -> Result<(), String> {
+        let mut candidate = self.recovery.clone();
+        candidate.end_unsaved(ticket)?;
+        self.commit(candidate).await?;
+        self.stores.release_binding(Self::binding(ticket));
         Ok(())
     }
 
@@ -228,8 +236,9 @@ impl RecoverySession for BrowserRecovery {
     fn stores(&self) -> &SessionStores { &self.stores }
     fn next(&self, live: &[&str]) -> RecoveryStep { self.recovery.next(live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(self.begin_drawing(key)) }
-    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Restored, String>> { Box::pin(self.restore_drawing(ticket)) }
+    fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { Box::pin(self.restore_drawing(ticket)) }
     fn end<'a>(&'a mut self, ticket: &'a RestoreTicket, result: Result<u64, String>) -> Pending<'a, Result<(), String>> { Box::pin(self.end_drawing(ticket, result)) }
+    fn end_unsaved<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<(), String>> { Box::pin(self.end_unsaved_drawing(ticket)) }
     fn choose<'a>(&'a mut self, key: &'a str, choice: RestoreChoice) -> Pending<'a, Result<(), String>> { Box::pin(self.choose_drawing(key, choice)) }
     fn checkpoint<'a>(&'a mut self, live: Vec<SessionDrawing>, active: u64, clean_exit: bool, captures: Vec<Capture>) -> Pending<'a, Result<(), String>> {
         Box::pin(self.checkpoint_drawings(live, active, clean_exit, captures))

@@ -42,7 +42,8 @@ keeps the recovery copies in OPFS `capy-session-store` (`windows/<key>`,
 `drawings/<key>`), as the shipped web app did, and imports its released
 `capy-session-restart` copies once.
 `node apps/layer-web-gpu/smoke/leave-smoke.mjs` checks that storage is requested
-once and that leaving warns only while a stroke is not yet in the recovery copy;
+once, that leaving warns only while a stroke is not yet in the recovery copy, and that
+a listed drawing whose published checkpoint is gone reopens without a notice;
 `node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds two closed windows of
 released 1.0.15 recovery copies and checks that one tab adopts and restores both, a
 second tab adopts none, and both restore again after a relaunch;

@@ -554,6 +554,11 @@ impl SessionRecovery {
         }
         self.manifest=manifest;Ok(self.manifest.clone())
     }
+    pub fn end_unsaved(&mut self,ticket:&RestoreTicket)->Result<SessionManifest,String> {
+        let attempt=self.open(ticket)?;
+        let manifest=self.manifest.finish_restore(attempt)?.remove(attempt.id)?;
+        self.armed=None;self.manifest=manifest;Ok(self.manifest.clone())
+    }
     pub fn choose(&mut self,key:&str,choice:RestoreChoice)->Result<Option<SessionManifest>,String> {
         let id=self.member(key)?.id;
         match choice {
@@ -1031,6 +1036,18 @@ pub(crate) mod tests {
         assert_ne!(moved,2);assert_eq!(recovery.manifest().restoring[0].id,moved);
         assert_eq!(recovery.arm(&retried).unwrap().key,"drawing-b");
         recovery.end(&retried,Ok(moved)).unwrap();assert!(recovery.manifest().restoring.is_empty());
+    }
+    #[test]
+    fn a_drawing_with_nothing_saved_leaves_the_list_without_being_offered() {
+        let mut recovery=claim(three());let mut live=Vec::new();
+        let (ticket,_)=recovery.begin("drawing-b").unwrap();recovery.arm(&ticket).unwrap();
+        let ended=recovery.end_unsaved(&ticket).unwrap();
+        assert!(ended.restoring.is_empty() && ended.blocked.is_empty());assert_eq!(ended.active,3);
+        assert_eq!(ended.drawings.iter().map(|drawing|drawing.key.as_str()).collect::<Vec<_>>(),["drawing-a","drawing-c"]);
+        assert!(!recovery.armed(&ticket));assert!(recovery.end_unsaved(&ticket).is_err());
+        assert_eq!(restore_next(&mut recovery,&mut live,Ok(1)).key,"drawing-a");
+        assert_eq!(restore_next(&mut recovery,&mut live,Ok(3)).key,"drawing-c");
+        assert_eq!(recovery.next(&["drawing-a","drawing-c"]),RecoveryStep::Done);
     }
     #[test]
     fn adoption_under_a_different_identity_moves_the_saved_row_without_disturbing_others() {
