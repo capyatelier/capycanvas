@@ -559,7 +559,7 @@ pub fn paint_brush_preview_row<T, O>(
         swatch.paint(ctx, theme, preview_rect, content_alpha);
     }
 
-    let row_base = if selected { c.selection } else { c.panel_opaque };
+    let row_base = theme.state_tint(if selected { c.selection_solid } else { c.panel_opaque }, spec.state, 0.08, 0.16);
     let caption_bg = row_base.with_alpha(TOOL_PREVIEW_METRICS.caption_opacity);
     let cap_h = caption_rect.height;
     let icon_pill = Rect::new(caption_rect.x, caption_rect.y, cap_h.min(caption_rect.width), cap_h);

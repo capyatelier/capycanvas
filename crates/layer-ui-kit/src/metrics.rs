@@ -222,3 +222,12 @@ pub mod workspace {
     pub const TAB_GRIP_MIN_WIDTH: f32 = 24.0;
     pub const TAB_CLIP_MIN_WIDTH: f32 = 32.0;
 }
+
+pub mod header_editor {
+    pub const PAD: [f32; 2] = [12.0, 8.0];
+    pub const SHADOW_OFFSET: f32 = 3.0;
+    pub const SHADOW_BLUR: f32 = 12.0;
+    pub const SHADOW_ALPHA: f32 = 0.18;
+    pub const CHIP_FILL_ALPHA: f32 = 0.06;
+    pub const CHIP_HEIGHT: f32 = 24.0;
+}

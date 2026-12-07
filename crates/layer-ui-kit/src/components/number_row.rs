@@ -169,7 +169,7 @@ pub fn paint_inline_slider<T, O>(
     let layout = NumberRowLayout::for_control(ctx, theme, ToolNumberStyle::Inline, rect, numeric, ("", Some(&readout)), state);
     let thumb_transform = thumb(ctx, layout.track_rect.unwrap_or(layout.hit_rect), fill);
     let mode = if scale { NumberRowMode::Scale { fill, thumb_transform } } else { NumberRowMode::Slider { fill, thumb_transform } };
-    NumberRow { layout, label: "", readout: &readout, mode, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
+    NumberRow { layout, label: "", readout: &readout, mode, slider: CapySlider::Labeled, row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme)
 }
 
 #[derive(Clone, Copy)]
@@ -178,6 +178,7 @@ pub struct NumberRow<'a> {
     pub label: &'a str,
     pub readout: &'a str,
     pub mode: NumberRowMode,
+    pub slider: CapySlider,
     pub row_state: Interaction,
     pub readout_state: Interaction,
     pub editor: Option<&'a TextField>,
@@ -468,7 +469,7 @@ impl NumberRow<'_> {
         match self.mode {
             NumberRowMode::Slider { fill, thumb_transform } => {
                 if let Some(track) = layout.track_rect {
-                    let style = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state.with(Interaction::HOVER | Interaction::PRESSED, false));
+                    let style = theme.slider_style(self.slider, ctx.tone, self.row_state.with(Interaction::HOVER | Interaction::PRESSED, false));
                     let radii = Radii::uniform(track.height * 0.5);
                     ctx.declare(track)
                         .radii(radii)
@@ -497,7 +498,7 @@ impl NumberRow<'_> {
             NumberRowMode::Scale { thumb_transform, .. } => {
                 if let Some(track) = layout.track_rect {
                     let radii = Radii::uniform(track.height * 0.5);
-                    let slider = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state);
+                    let slider = theme.slider_style(self.slider, ctx.tone, self.row_state);
                     let focus = slider.focus_ring.map(|ring| FocusRing { offset: -m.border.standard, ..ring });
                     ctx.declare(track).radii(radii).fill(slider.track_fill).finish();
                     let knob = m.icon.md + 2.0 * m.border.standard;
@@ -518,7 +519,7 @@ impl NumberRow<'_> {
             NumberRowMode::Dial { degrees } => {
                 if let Some(dial_r) = layout.dial_rect {
                     let indicator = Color::alpha_over(c.panel_opaque, c.text, 0.5);
-                    let track = theme.slider_style(CapySlider::Labeled, ctx.tone, self.row_state).track_fill;
+                    let track = theme.slider_style(self.slider, ctx.tone, self.row_state).track_fill;
                     let disc_fill = if disabled { track.with_alpha(track.0[3] * m.field.disabled_opacity) } else { track };
                     let dial_focus = self.row_state.contains(Interaction::FOCUS_VISIBLE).then_some(
                         FocusRing {
@@ -751,6 +752,7 @@ mod tests {
         let rect = Rect::new(94.0, 376.0, 226.0, NUMBER_ROW_HEIGHT);
         let (layout, cmds) = capture([400.0, 500.0], |ctx| {
             NumberRow {
+                slider: CapySlider::Labeled,
                 layout: NumberRowLayout::panel(rect, &theme, NumericKind::Slider, 52.0),
                 label: "Size",
                 readout: "24 px",
@@ -791,7 +793,7 @@ mod tests {
         let (layout, commands) = capture([200., 40.], |ctx| {
             let state = Interaction::default();
             let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", None), state);
-            NumberRow { layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
+            NumberRow { slider: CapySlider::Labeled, layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
                 style, &numeric, 1., 1., TransformId::ROOT),
                 row_state: state, readout_state: Interaction::FOCUSED, editor: Some(&editor), invalid: false,
             }.paint(ctx, &theme)
@@ -827,6 +829,7 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let ((dial_layout, range, vrange), _) = capture([300.0, 200.0], |ctx| {
             let dial_layout = NumberRow {
+                slider: CapySlider::Labeled,
                 layout: NumberRowLayout::panel(Rect::new(8.0, 8.0, 226.0, NUMBER_ROW_HEIGHT), &theme, NumericKind::Dial, 52.0),
                 label: "Angle",
                 readout: "90°",

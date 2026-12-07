@@ -14,6 +14,7 @@ use crate::theme::{CapyButton, CapySurface, CapyTabBar, CapyTheme, bounds_to_rec
 
 const TAB_GRIP_ICON: DockGripIcon = DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: -2. };
 pub const TAB_GRIP_ALPHA: f32 = 0.65;
+pub(crate) const DRAWER_DIVIDER_ALPHA: f32 = 0.12;
 
 pub fn tab_grip_color(theme: &CapyTheme) -> Color {
     theme.palette.text.with_alpha(TAB_GRIP_ALPHA)
@@ -502,7 +503,8 @@ pub fn drawer_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThe
     if height <= 0.0 {
         return;
     }
-    ctx.declare(Rect::new(x, y, 1.0, height)).fill(theme.palette.divider).finish();
+    let ink = theme.palette.text;
+    ctx.declare(Rect::new(x, y, 1.0, height)).fill(ink.with_alpha(ink.0[3] * DRAWER_DIVIDER_ALPHA)).finish();
 }
 
 pub fn header_icon<T, O>(

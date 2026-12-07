@@ -5,6 +5,7 @@ use ctk::a11y::{labeled_node, toggled};
 use ctk::paint::ButtonParent;
 use ctk::{Button, Checkbox, LocalHit, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, Size, Update};
 use layer_ui::{HeaderAction, HeaderDrag, HeaderDragPreview, HeaderDragSource, HeaderDragStart, HeaderLayout, Platform};
+use crate::metrics::header_editor as he;
 use crate::theme::{CapyCheckbox, CapySegmented};
 
 const EDITOR_INSET: f32 = 6.0;
@@ -61,7 +62,7 @@ pub struct HeaderEditorLayout {
 
 impl HeaderEditorLayout {
     pub fn resolve(header: &HeaderLayout, platform: Platform, loc: &Localizer, m: &CapyMetrics, width: f32, top: f32) -> Self {
-        let height = m.control_height;
+        let height = he::CHIP_HEIGHT;
         let label = |text: &str| measure_text_style(text, m.typography.label, None, Some(1))[0].ceil();
         let pad = m.spacing.md;
         let sources: Vec<_> = palette_sources(header, platform).collect();
@@ -72,7 +73,8 @@ impl HeaderEditorLayout {
         let [cancel_w, done_w] = [MessageId::COMMON_CANCEL, MessageId::COMMON_DONE].map(|id| (label(&loc.text(id)) + pad * 2.0).max(m.control_height * 2.0));
         let options = [size_w.iter().sum(), info_w, cancel_w, done_w];
         let options_w = options.iter().sum::<f32>() + OPTION_GAP * 2.0 + CHIP_GAP;
-        let inner = Rect::new(EDITOR_INSET * 2.0, top + EDITOR_INSET * 2.0, (width - EDITOR_INSET * 4.0).max(1.0), 0.0);
+        let [pad_x, pad_y] = he::PAD;
+        let inner = Rect::new(EDITOR_INSET + pad_x, top + EDITOR_INSET + pad_y, (width - EDITOR_INSET * 2.0 - pad_x * 2.0).max(1.0), 0.0);
         let sizes = chip_widths.chain([options_w]).map(|w| Size::new(w.min(inner.width), height));
         let (mut rects, content) = ctk::wrap([inner.x, inner.y], inner.width, [CHIP_GAP, LINE_GAP], sizes);
         let mut block = rects.pop().unwrap_or(Rect::ZERO);
@@ -82,7 +84,7 @@ impl HeaderEditorLayout {
         let (sizes, canvas_info) = (next(options[0], OPTION_GAP), next(options[1], OPTION_GAP));
         let (cancel, done) = (next(options[2], CHIP_GAP), next(options[3], 0.0));
         Self {
-            rect: Rect::new(EDITOR_INSET, top + EDITOR_INSET, (width - EDITOR_INSET * 2.0).max(1.0), content + EDITOR_INSET * 2.0),
+            rect: Rect::new(EDITOR_INSET, top + EDITOR_INSET, (width - EDITOR_INSET * 2.0).max(1.0), content + pad_y * 2.0),
             chips: sources.into_iter().zip(rects).collect(), sizes, canvas_info, cancel, done,
         }
     }
@@ -92,8 +94,8 @@ impl HeaderEditorLayout {
 
 pub(super) fn paint_chip<T, O>(out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, source: HeaderDragSource, rect: Rect, loc: &Localizer, state: Interaction) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    let fill = theme.state_tint(c.surface_subtle, state, 0.08, 0.16);
-    out.declare(rect).radius(rect.height * 0.5).fill(fill).border(Border::new(c.popover_border, 1.0)).finish();
+    let fill = theme.state_tint(c.text.with_alpha(c.text.0[3] * he::CHIP_FILL_ALPHA), state, 0.08, 0.16);
+    out.declare(rect).radius(m.radius.control).shape(m.radius.corner_shape).fill(fill).finish();
     let mut x = rect.x + m.spacing.md;
     let icon = |out: &mut PaintCtx<'_, T, O>, name: &'static str, x: f32, color: Color| {
         out.declare(Rect::new(x, rect.y + (rect.height - CHIP_ICON) * 0.5, CHIP_ICON, CHIP_ICON)).icon(name, color, Some(CHIP_ICON)).finish();
@@ -121,7 +123,10 @@ pub(super) fn paint_header_editor<O: Copy + Eq + std::hash::Hash>(
     editor: &HeaderEditorPaint<'_>, loc: &Localizer, ch: &mut Vec<NodeId>,
 ) -> Rect {
     let (layout, c) = (editor.layout, &theme.palette);
-    out.declare(layout.rect).radius(theme.metrics.radius.surface).fill(c.popup_surface).border(Border::new(c.popover_border, 1.0)).finish();
+    let surface = theme.metrics.radius.surface;
+    let shadow = ctk::BoxShadow { color: c.shadow.with_alpha(he::SHADOW_ALPHA), offset: [0.0, he::SHADOW_OFFSET], blur: he::SHADOW_BLUR, spread: 0.0 };
+    out.box_shadows(layout.rect, Radii::uniform(surface), theme.metrics.radius.corner_shape, &[shadow]);
+    out.declare(layout.rect).radius(surface).fill(c.surround).finish();
     for &(source, rect) in &layout.chips {
         let hit = controls.hit(HeaderPart::EditorChip(source));
         let state = out.interaction_for_owned(&controls.owner, &hit, None);

@@ -150,6 +150,7 @@ const CAPTION_ALPHA: f32 = 0.80;
 const TAB_CLOSE_SIZE: f32 = 24.0;
 const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
+const TAB_DIVIDER_ALPHA: f32 = 0.15;
 const CANVAS_BAR_HEIGHT: f32 = 36.0;
 const CANVAS_BAR_CLEARANCE: f32 = 5.0;
 const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
@@ -658,7 +659,7 @@ pub fn paint_document_tabs<T, O>(
         if tab_is_idle(idx) && tab_is_idle(idx + 1) {
             let div_x = resolved[idx + 1].0.x - 0.5;
             ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
-                .fill(c.border)
+                .fill(c.text.with_alpha(c.text.0[3] * TAB_DIVIDER_ALPHA))
                 .finish();
         }
     }

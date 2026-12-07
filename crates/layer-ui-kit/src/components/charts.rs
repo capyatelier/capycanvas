@@ -18,6 +18,8 @@ use crate::theme::{CapyCheckbox, CapyMenuButton, CapySeparator, CapyTheme};
 
 pub const SWATCH_TILE_RADIUS: f32 = layer_ui::PANEL_CONTROL_METRICS.control_radius;
 pub(crate) const PALETTE_TILE_HOVER_ALPHA: f32 = 0.08;
+pub(crate) const MARKER_OUTER_WIDTH: f32 = 4.0;
+pub(crate) const MARKER_INNER_WIDTH: f32 = 2.0;
 const PALETTE_ADD_RADIUS_EXTRA: f32 = 3.0;
 pub const PALETTE_TILE_INSET: f32 = 3.0;
 const PALETTE_ADD_ICON: &str = "list-add-symbolic";
@@ -1142,11 +1144,11 @@ fn paint_dial_marker<T, O>(
     let radii = Radii::uniform(radius);
     ctx.declare(r)
         .radii(radii)
-        .stroke(theme.palette.marker_outer_ring, 3.0, 0.0, StrokeAlign::Center)
+        .stroke(theme.palette.dial_marker_ring, MARKER_OUTER_WIDTH, 0.0, StrokeAlign::Center)
         .finish();
     ctx.declare(r)
         .radii(radii)
-        .stroke(theme.palette.marker_inner_ring, 1.5, 0.0, StrokeAlign::Center)
+        .stroke(theme.palette.marker_inner_ring, MARKER_INNER_WIDTH, 0.0, StrokeAlign::Center)
         .finish();
 }
 
@@ -1777,7 +1779,7 @@ pub fn paint_size_preset_tile_flat<T, O>(
     if fill.0[3] > 0.001 {
         ctx.declare(rect)
             .fill(fill)
-            .radius(m.radius.sm)
+            .radius(m.radius.surface)
             .shape(ShapeKind::Squircle)
             .finish();
     }

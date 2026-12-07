@@ -6,6 +6,9 @@ use layer_ui::{ContactPhase, CurveEditorAction, CurveEditorView};
 use crate::CapyTheme;
 use crate::components::form::FormEvent;
 
+pub(crate) const CURVE_GRID_ALPHA: f32 = 0.20;
+pub(crate) const CURVE_POLYGON_ALPHA: f32 = 0.35;
+
 fn circle_rect(cx: f32, cy: f32, radius: f32) -> Rect { Rect::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0) }
 
 pub fn curve_contact(rect: Rect, inset: f32, epoch: u64, phase: ContactPhase, pos: [f32; 2]) -> CurveEditorAction {
@@ -106,7 +109,7 @@ impl CurveEditor<'_> {
                 inner.y + (1.0 - gy.clamp(0.0, 1.0)) * inner.height,
             ]
         };
-        let grid = c.text.with_alpha(0.08);
+        let grid = c.text.with_alpha(CURVE_GRID_ALPHA);
         for step in 1..4 {
             let f = step as f32 * 0.25;
             ctx.declare(Rect::new(inner.x + inner.width * f, inner.y, 1.0, inner.height))
@@ -127,13 +130,13 @@ impl CurveEditor<'_> {
             ctx.polyline(vec![PolylineVertex::new(to_xy([0.0, white]), 1.0, wc), PolylineVertex::new(to_xy([1.0, white]), 1.0, wc)], false);
         }
         if view.controls.control_polygon && view.points.len() >= 2 {
-            let poly_col = c.text.with_alpha(0.25).0;
+            let poly_col = c.text.with_alpha(CURVE_POLYGON_ALPHA).0;
             let verts: Vec<_> = view.points.iter().map(|&p| PolylineVertex::new(to_xy(p), 1.0, poly_col)).collect();
             ctx.polyline(verts, false);
         }
         let curve_src: &[[f32; 2]] = if view.plot.len() >= 2 { &view.plot } else { &view.points };
         if curve_src.len() >= 2 {
-            let stroke = if self.disabled { c.secondary_text.with_alpha(0.5) } else { c.accent };
+            let stroke = if self.disabled { c.secondary_text.with_alpha(0.5) } else { c.text };
             let verts: Vec<_> = curve_src.iter().map(|&p| PolylineVertex::new(to_xy(p), 1.5, stroke.0)).collect();
             ctx.polyline(verts, false);
         }

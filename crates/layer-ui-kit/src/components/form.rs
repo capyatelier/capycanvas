@@ -16,7 +16,7 @@ use super::controls::ToolNumberStyle;
 use super::field::FieldFrame;
 use super::number_row::{NumberRow, NumberRowLayout, NumberRowMode, resolve_slider_fill_and_text};
 
-use crate::theme::CapyCheckbox;
+use crate::theme::{CapyCheckbox, CapySlider};
 use crate::components::curve::CurveEditor;
 use crate::components::panel_layout::ColorPanelStage;
 use crate::{CapyButton, CapyMenuButton, CapySegmented, CapyTextInput, CapyTheme, CapyToggle, FormMetrics};
@@ -252,7 +252,7 @@ pub enum FormStyle { #[default] Preferences, Sheet, Compact, Panel }
 
 #[derive(Clone, Copy)]
 struct Metrics { narrow: bool, control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
-    ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, f: FormMetrics, list: BoxedListMetrics }
+    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, panel_check: f32, f: FormMetrics, list: BoxedListMetrics }
 
 impl Metrics {
     fn new(theme: &CapyTheme, style: FormStyle) -> Self {
@@ -275,7 +275,7 @@ impl Metrics {
         };
         Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
-            ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, f: m.form, list: m.boxed_list }
+            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact => CapySlider::Dialog, FormStyle::Panel => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: style == FormStyle::Panel, panel_check: m.histogram_checkbox_size, f: m.form, list: m.boxed_list }
     }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
         let columns = columns.max(1);
@@ -854,7 +854,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         if let Some(icon) = entry.icon {
                             let size = m.f.icon_tile[1];
                             let r = Rect::new(cell.x + (cell.width - size) * 0.5, cell.y + (cell.height - size) * 0.5, size, size);
-                            ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), if entry.enabled { m.ink } else { m.muted }, Some(size)).finish();
+                            let ink = if !entry.enabled { m.muted } else if entry.selected { m.ink } else { m.ink.with_alpha(m.ink.0[3] * m.f.choice_icon_alpha) };
+                            ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
                         }
                     }
                 }
@@ -1300,7 +1301,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     });
                 }
                 let thumb_transform = (binding.thumb)(ctx, part(FormTarget::Slider), layout.track_rect.unwrap_or(layout.hit_rect), fill);
-                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform },
+                NumberRow { layout, label: "", readout: &readout, mode: NumberRowMode::Slider { fill, thumb_transform }, slider: m.slider,
                     row_state: state, readout_state: state, editor: None, invalid: false }.paint(ctx, theme);
             }
             FormControl::Affixed { field, prefix, unit, menu, .. } => {
@@ -1429,8 +1430,8 @@ fn paint_preview<O: Copy + Eq + Hash, I>(
         let sheet = Rect::new((card.x + (width - side * aspect) * 0.5).round(), (card.y + (height - side) * 0.5).round(), (side * aspect).round().max(4.0), side.round().max(4.0));
         let c = &theme.palette;
         ctx.box_shadows(sheet, Radii::ZERO, ShapeKind::Circle, &[
-            BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 2.0, spread: 0.0 },
-            BoxShadow { color: c.card_far_shadow, offset: [0.0, 4.0], blur: 14.0, spread: 0.0 },
+            BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[0]), offset: [0.0, 1.0], blur: 2.0, spread: 0.0 },
+            BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[1]), offset: [0.0, 4.0], blur: 14.0, spread: 0.0 },
         ]);
         ctx.declare(sheet).fill(swatch.color).finish();
     }
@@ -1755,7 +1756,8 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     let (fill, border) = selection(theme, entry.selected, state);
     let c = &theme.palette;
     ctx.declare(cell).radii(Radii::uniform(theme.metrics.radius.surface)).fill(fill).border(border).finish();
-    let stage = Rect::new(cell.x + m.gap, cell.y + m.gap, cell.width - m.gap * 2.0, m.stage_height(cell.width) - m.gap);
+    let pad = m.f.stage_pad;
+    let stage = Rect::new(cell.x + pad, cell.y + pad, cell.width - pad * 2.0, m.stage_height(cell.width) - pad);
     ctx.declare(stage).radii(Radii::uniform(theme.metrics.radius.control)).fill(c.paper_tile_fill).finish();
     if let Some(texture) = entry.image {
         let side = stage.width.min(stage.height) - m.gap;
