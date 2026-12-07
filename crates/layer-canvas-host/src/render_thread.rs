@@ -608,6 +608,7 @@ struct Frame {
     // Every queued producer must resolve its immutable roots, even on failure.
     pending_rasters: PendingRasters,
     memory_refusals: u64,
+    held: layer_render_wgpu::HeadHold,
     #[cfg(any(test, feature = "test-support"))]
     queued_ns: u64,
 }
@@ -1328,12 +1329,7 @@ impl RenderWorker {
                 worker.latency_trace = worker_latency_trace;
                 let runtime = worker_wait.clock.clone();
                 worker.renderer.set_runtime_clock(Arc::new(move || runtime.now_ns()));
-                let signal = preparation.clone();
-                let wake=layer_host::PreparationWake::new(Arc::new(move ||signal.notify()));
-                wake.install(&mut worker.renderer);
-                worker.device_failure=Some(worker.watch.wake_on_failure(wake.signal()));
-                worker.preparation_wake=Some(wake);
-                worker.preparation=Some(preparation);
+                worker.bind_preparation(preparation);
                 worker.run(
                     (&worker_receiver, &chrome_requests, &worker_reply),
                     &worker_telemetry,
@@ -2217,6 +2213,7 @@ impl CanvasRenderer for RenderWorker {
             present: self.present_frames,
             chrome: self.chrome_presentation(),
             aim: self.aim,
+            held: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             queued_ns: (self.platform.monotonic_ns)(),
         };
@@ -2374,7 +2371,6 @@ struct Worker {
     runtime: Arc<dyn RuntimeClock>,
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
-    head_hold: layer_render_wgpu::HeadHold,
     captures: VecDeque<PendingCapture>,
     capture_flights: Vec<CaptureFlight>,
     preparation_wake:Option<layer_host::PreparationWake>,
@@ -3262,7 +3258,7 @@ impl Worker {
             transition,
             watch: gpu.watch,
             device_failure: None,
-            preparation:None,head_hold:Default::default(),captures:VecDeque::new(),capture_flights:Vec::new(),preparation_wake:None,
+            preparation:None,captures:VecDeque::new(),capture_flights:Vec::new(),preparation_wake:None,
             view_color,
             overlays: None,
             platform,
@@ -3453,13 +3449,21 @@ impl Worker {
             && pending_frames.front().is_some_and(|frame| frame.dabs.is_empty() || startup.brush_ready)
             && self.renderer.can_submit()
     }
+    fn bind_preparation(&mut self, preparation: Arc<PreparationSignal>) {
+        let signal = preparation.clone();
+        let wake = layer_host::PreparationWake::new(Arc::new(move || signal.notify()));
+        wake.install(&mut self.renderer);
+        self.device_failure = Some(self.watch.wake_on_failure(wake.signal()));
+        self.preparation_wake = Some(wake);
+        self.preparation = Some(preparation);
+    }
     fn preparation_notices(&self) -> u64 {
         self.preparation.as_ref().map_or(0, |preparation| preparation.notices.load(Ordering::Acquire))
     }
     fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, context_capture: bool) -> Head {
         let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
         let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu)
-            .or(self.head_hold.input(self.preparation_notices()));
+            .or(frame.held.input(self.preparation_notices()));
         Head::of(self.renderer.can_submit(), eligible, held)
     }
     fn draw_ready_frame(
@@ -3476,9 +3480,7 @@ impl Worker {
             Ok(true)
         } else {
             if frame.commit_rasters { frame.pending_rasters.take(&mut self.carried, frame.scene.view(), frame.stamp_publication.as_ref()); }
-            if self.initial_completion.is_some() || !startup.canvas_ready
-                || !self.renderer.can_submit() || !frame.dabs.is_empty() && !startup.brush_ready
-                || frame.waits_for_raster() && !self.renderer.raster_ready() {
+            if self.head(frame, startup, false) != Head::Drawable || frame.waits_for_raster() && !self.renderer.raster_ready() {
                 return Ok(false);
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -3644,11 +3646,10 @@ impl Worker {
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
-        self.head_hold.clear();
         match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
             std::task::Poll::Pending => {
                 let blocked = self.renderer.outlook(self.stamp()).blocked;
-                self.head_hold.held(self.preparation_notices(), blocked);
+                frame.held.held(self.preparation_notices(), blocked);
                 return Ok(false);
             }
             std::task::Poll::Ready(result) => if result.map_err(error)?.is_some() {

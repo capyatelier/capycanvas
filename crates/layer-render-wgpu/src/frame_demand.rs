@@ -50,7 +50,6 @@ impl Head {
 pub struct HeadHold(Option<(u64, Input)>);
 impl HeadHold {
     pub fn held(&mut self, notices: u64, blocked: Option<Input>) { self.0 = blocked.map(|input| (notices, input)); }
-    pub fn clear(&mut self) { self.0 = None; }
     pub fn input(&self, notices: u64) -> Option<Input> { self.0.filter(|&(held, _)| held == notices).map(|(_, input)| input) }
 }
 

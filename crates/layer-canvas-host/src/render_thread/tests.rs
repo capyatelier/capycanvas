@@ -2987,3 +2987,57 @@ fn a_color_candidate_prepares_beside_the_inbox_while_a_capture_is_served() {
     assert_eq!(prepared, Ok(()), "the stepped candidate prepares without the old two-millisecond polls");
     harness.stop();
 }
+
+fn bound_worker(color: layer_core::color::DocumentColor) -> (Worker, Arc<PreparationSignal>) {
+    let (presented, _) = mpsc::channel();
+    let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default());
+    let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, runtime: Arc::new(crate::platform::test_now_ns as fn() -> u64) };
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), (Arc::default(), Arc::default()), color, &localization)).unwrap();
+    let preparation = Arc::new(PreparationSignal::new(test_waker()));
+    worker.bind_preparation(preparation.clone());
+    (worker, preparation)
+}
+
+#[test]
+fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enters_after_the_compile_notice() {
+    let mut document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let color = layer_core::color::DocumentColor { space: layer_core::color::RgbSpace::ProPhoto, depth: layer_core::color::SampleDepth::F32 };
+    let root = document.artwork.root;
+    document.artwork.compositions.get_mut(root).unwrap().color = color;
+    let (mut worker, preparation) = bound_worker(color);
+    let (mut owner, commands, _chrome, _reply) = channels(color);
+    overlay_packet(&mut owner, &document).unwrap();
+    let mut pending = VecDeque::from([queued_frame(&commands)]);
+    let startup = layer_render_wgpu::StartupProgress::COMPLETE;
+    let report = FrameReport::default();
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Arc::default(), CanvasPlatform::test());
+    let paused = worker.renderer.hold_compiles();
+    let mut wake = |worker: &mut Worker, pending: &mut VecDeque<Box<Frame>>| {
+        admit_frame(None, pending, |frame| worker.draw_ready_frame(frame, &startup, &report, &mut timing)).unwrap()
+    };
+    assert_eq!(wake(&mut worker, &mut pending), 0, "the first attempt meets the cold pipeline");
+    for _ in 0..2 {
+        worker.renderer.wait_idle().unwrap();
+        assert_eq!(wake(&mut worker, &mut pending), 0);
+    }
+    assert_eq!(worker.head(&pending[0], &startup, false), Head::Held(Input::Compile), "the held head names its compile");
+    let (notices, attempts) = (preparation.notices.load(Ordering::Acquire), worker.renderer.lane_generation());
+    let retries_on_notices = |worker: &Worker, during: &str| {
+        let (retries, noticed) = (worker.renderer.lane_generation() - attempts, preparation.notices.load(Ordering::Acquire) - notices);
+        assert!(retries <= noticed, "{during}: {retries} retries ran on {noticed} preparation notices");
+    };
+    for rate in [60, 120] {
+        CanvasRenderer::set_display_rate(&mut worker.renderer, rate);
+        assert_eq!(wake(&mut worker, &mut pending), 0);
+        retries_on_notices(&worker, &format!("a DisplayRate({rate}) wake"));
+    }
+    drop(paused);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while wake(&mut worker, &mut pending) == 0 {
+        retries_on_notices(&worker, "waiting for the compile");
+        assert!(std::time::Instant::now() < deadline, "the compile never notified the parked worker");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pending.is_empty(), "the head enters once its pipelines compile");
+}

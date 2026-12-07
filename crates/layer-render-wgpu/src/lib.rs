@@ -3509,6 +3509,10 @@ impl WgpuRasterizer {
         Ok(&mut self.moving_decode.as_mut().unwrap().1)
     }
     pub fn set_runtime_clock(&mut self, runtime: Arc<dyn Fn() -> u64 + Send + Sync>) { self.runtime = runtime; }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_compiles(&self) -> impl Sized + use<> { self.compilation.batch() }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lane_generation(&self) -> u64 { self.memory.lane_generation() }
     pub fn set_gpu_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.wash_budget.set_clock(clock); }
     pub(crate) fn now_ns(&self) -> u64 { (self.runtime)() }
     pub fn set_preparation_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
