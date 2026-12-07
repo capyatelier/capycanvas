@@ -500,6 +500,8 @@ impl Drop for OwnerExit {
     }
 }
 
+const THUMBNAILS_IN_FLIGHT: usize = 8;
+
 struct ThumbnailUploadQueue {
     owner: OwnerSender,
     next_req: u64,
@@ -561,6 +563,10 @@ impl ThumbnailUploadQueue {
         None
     }
 
+    fn full(&self) -> bool {
+        self.pending.len() >= THUMBNAILS_IN_FLIGHT
+    }
+
     fn alloc_req_id(&mut self) -> u64 {
         let req_id = self.next_req;
         self.next_req = self.next_req.wrapping_add(1).max(1);
@@ -578,7 +584,13 @@ impl ThumbnailUploadQueue {
 
     fn complete_pending(&mut self, req_id: u64) -> Option<(u64, bool, u64)> {
         let entry = self.pending.remove(&req_id)?;
-        self.uploaded.insert((entry.0, entry.1), entry.2);
+        let key = (entry.0, entry.1);
+        if self.deferred.contains_key(&key)
+            || self.pending.iter().any(|(&later, other)| later > req_id && (other.0, other.1) == key)
+        {
+            return None;
+        }
+        self.uploaded.insert(key, entry.2);
         Some(entry)
     }
 
@@ -1694,14 +1706,14 @@ impl OwnerRuntime {
             self.session.engine().has_pending_document_edits(),
             self.session.engine().has_active_stroke(),
             self.in_continuous_document_edit(now_ns),
-            !self.thumbnails.pending.is_empty(),
+            self.thumbnails.full(),
             self.thumbnails.last_submit_ns,
             now_ns,
             period,
         ) {
             return;
         }
-        while let Some((layer_id, mask, revision)) = self.thumbnails.pop_next_deferred() {
+        while !self.thumbnails.full() && let Some((layer_id, mask, revision)) = self.thumbnails.pop_next_deferred() {
             let Some(target) = layer_render::ThumbnailTarget::from_wire_id(layer_id) else {
                 continue;
             };
@@ -1714,7 +1726,6 @@ impl OwnerRuntime {
             {
                 self.thumbnails
                     .mark_pending(req_id, layer_id, mask, revision, now_ns);
-                break;
             }
         }
     }
@@ -4001,7 +4012,7 @@ impl ModelApp for OwnerLoopState {
             last_ui_notify_slot: self.rt.last_ui_notify_slot,
             current_slot: self.rt.session.engine().backend().clock.presentation(now_wait),
             has_deferred_thumbnails: !self.rt.thumbnails.deferred.is_empty(),
-            has_pending_thumbnails: !self.rt.thumbnails.pending.is_empty(),
+            thumbnail_queue_full: self.rt.thumbnails.full(),
             has_pending_document_edits: self.rt.session.engine().has_pending_document_edits(),
             last_thumbnail_submit_ns: self.rt.thumbnails.last_submit_ns,
             awaiting_launch_probe: self.rt.configured_geometry
@@ -4084,7 +4095,7 @@ fn thumbnail_pump_ready(
     has_pending_edits: bool,
     active_stroke: bool,
     in_continuous_edit: bool,
-    has_pending_thumbnails: bool,
+    queue_full: bool,
     last_thumbnail_submit_ns: u64,
     now_ns: u64,
     period_ns: u64,
@@ -4093,7 +4104,7 @@ fn thumbnail_pump_ready(
         || has_pending_edits
         || active_stroke
         || in_continuous_edit
-        || has_pending_thumbnails
+        || queue_full
     {
         return false;
     }
@@ -4121,7 +4132,7 @@ struct OwnerWaitInput {
     last_ui_notify_slot: u64,
     current_slot: u64,
     has_deferred_thumbnails: bool,
-    has_pending_thumbnails: bool,
+    thumbnail_queue_full: bool,
     has_pending_document_edits: bool,
     last_thumbnail_submit_ns: u64,
     awaiting_launch_probe: bool,
@@ -4150,7 +4161,7 @@ fn compute_owner_wait_deadline(input: &OwnerWaitInput) -> NextWake {
         && !input.active_stroke
         && !input.active_effect_gesture
         && !input.has_pending_document_edits
-        && !input.has_pending_thumbnails
+        && !input.thumbnail_queue_full
     {
         let edit_settle = input
             .last_continuous_edit_ns
@@ -4964,7 +4975,7 @@ mod tests {
             last_ui_notify_slot: t0 + period,
             current_slot: t0 + period * 11,
             has_deferred_thumbnails: true,
-            has_pending_thumbnails: false,
+            thumbnail_queue_full: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: false,
@@ -4984,7 +4995,7 @@ mod tests {
             last_ui_notify_slot: 0,
             current_slot: t0 + period * 3,
             has_deferred_thumbnails: false,
-            has_pending_thumbnails: false,
+            thumbnail_queue_full: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: false,
@@ -5025,7 +5036,7 @@ mod tests {
                 last_ui_notify_slot: 0,
                 current_slot: now + period,
                 has_deferred_thumbnails: deferred > 0,
-                has_pending_thumbnails: pending,
+                thumbnail_queue_full: pending,
                 has_pending_document_edits: false,
                 last_thumbnail_submit_ns: last_submit,
                 awaiting_launch_probe: false,
@@ -5063,7 +5074,7 @@ mod tests {
             last_ui_notify_slot: 0,
             current_slot: now + period,
             has_deferred_thumbnails: false,
-            has_pending_thumbnails: false,
+            thumbnail_queue_full: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: last_submit,
             awaiting_launch_probe: false,
@@ -5183,7 +5194,7 @@ mod tests {
             last_ui_notify_slot: 0,
             current_slot: now + period,
             has_deferred_thumbnails: false,
-            has_pending_thumbnails: false,
+            thumbnail_queue_full: false,
             has_pending_document_edits: false,
             last_thumbnail_submit_ns: 0,
             awaiting_launch_probe: true,
@@ -6742,6 +6753,30 @@ mod tests {
             &session.state().workspace.layout.collapsed
         ]);
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_stroke_that_lands_while_its_layer_thumbnail_is_in_flight_asks_for_the_new_revision_at_once_and_shows_only_it() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        let requested = |owner: &super::fixture::OwnerFixture, revision: u64| owner.runtime().thumbnails.pending.iter()
+            .find_map(|(&request, &entry)| (entry == (1, false, revision)).then_some(request));
+        owner.send(OwnerMsg::RequestThumbnails(vec![(1, 10, false)]));
+        owner.turn();
+        let before = requested(&owner, 10).expect("the layer thumbnail goes to the canvas worker");
+        owner.send(OwnerMsg::RequestThumbnails(vec![(1, 20, false)]));
+        owner.turn();
+        let after = requested(&owner, 20).expect("the stroke's revision goes to the canvas worker without waiting for the older one");
+        let _ = owner.compositor_messages();
+        for request in [before, after] {
+            owner.send(OwnerMsg::LayerThumbnailReady { request, pixels: Some(([1, 1], vec![0, 0, 0, 255])) });
+        }
+        owner.turn();
+        let shown: Vec<_> = owner.compositor_messages().into_iter().filter_map(|message| match message {
+            CompMsg::UploadTexture { key, .. } if key.namespace == layer_thumb_key(1, false, 0).namespace => Some(key),
+            _ => None,
+        }).collect();
+        assert_eq!(shown, vec![layer_thumb_key(1, false, 20)], "only the stroke's revision reaches the layer row");
     }
 
     #[test]

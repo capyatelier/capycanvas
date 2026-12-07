@@ -114,7 +114,7 @@ pub(super) struct OwnerFixture {
     pub(super) worker: DetachedWorker,
     pub(super) clock: Arc<SyntheticClock>,
     pub(super) ui: mpsc::Receiver<UiMsg>,
-    _comp: mpsc::Receiver<CompMsg>,
+    comp: mpsc::Receiver<CompMsg>,
 }
 
 impl OwnerFixture {
@@ -191,7 +191,7 @@ impl OwnerFixture {
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
-        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, _comp: comp }
+        Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, clock, ui, comp }
     }
 
     pub(super) fn deliver(&mut self) {
@@ -240,6 +240,10 @@ impl OwnerFixture {
             assert!(std::time::Instant::now() < deadline, "host requests never finished");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    pub(super) fn compositor_messages(&self) -> Vec<CompMsg> {
+        self.comp.try_iter().collect()
     }
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {
