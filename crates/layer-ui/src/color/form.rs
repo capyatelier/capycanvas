@@ -219,7 +219,7 @@ fn editor_response(
     Ok(serde_json::json!({"editor": editor, "view": view, "error": error}))
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct ColorPreview {
     pub space: RgbSpace,
     pub rgba: [f32; 4],

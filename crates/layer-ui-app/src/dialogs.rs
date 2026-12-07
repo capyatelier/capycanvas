@@ -3,7 +3,7 @@ use ctk::{PointerPhase, StableTransformPool, TextFieldEvent};
 use ctk_scene::Rect;
 use layer_core::color::hdr::SdrRendition;
 use layer_ui::{
-    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorRoute, ColorEditorTarget, ColorScrubSpeed,
+    CanvasSizeAction, CanvasSizeView, ChoicePresentation, ColorAction, ColorEditorAction, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorRoute,
     ColorLibraryAction, PalettePromptAction, PalettePromptView, PaperPickerAction, PaperPickerDialogView, FrequencySeparationAction, FrequencySeparationView, NumericControl, NumericKind, SelectionAction, SelectionRefineView, ContextMenu, ContextMenuItem, CustomizationAction, DialogEscape,
     DialogHeaderAction, DialogPresentation, DocumentPropertiesPublished, ExportChoice, ImportPromptAction, ImportPromptView, PackageAction, SourceDialogAction, SourceDialogView, ColorChangeChoices, ColorChangeDialogAction, ColorChangeDialogView, ExportDialogAction, ExportDialogPage, ExportDialogPresetOperation,
     ExportDialogPublished, ExportDraftAction, ImageSizeAction, ImageSizeView, NewDrawingAction, NewDrawingDialogView, NewDrawingDrawerView,
@@ -13,10 +13,9 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{
-    Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormReadout, FormRow, FormStyle,
+    Caption, CellSpacing, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
     FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize, ToggleInk,
 };
-use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageHeight, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
@@ -28,7 +27,7 @@ pub enum DialogItem {
     Name, Width, Height, Link, Unit, Orientation, Resolution, Resolutions, Space, Depth, Blending,
     Presets, Preview, Paper, PaperColor,
     PresetSearch, PresetTabs, PresetTiles, SavePreset, DeletePreset, PresetName, PresetGroup,
-    PaperTiles, Relief, Transparent, PaperColors, AddPaperColor,
+    PaperTiles, Relief, Transparent, PaperColors,
     Pages, Search, Results, Preference(layer_ui::PreferenceId),
     ToolName, ToolSearch, ToolChoices, Toolbars, DeleteToolbar,
     Relative, Anchor, Constrain, Resample, Radius,
@@ -50,8 +49,11 @@ pub enum DialogItem {
     Calibration(crate::calibration::CalibrationItem),
 }
 
+mod color_form;
 mod shortcuts;
 mod workspace;
+
+use color_form::ColorForm;
 
 const EXPORT_PAGES: [ExportDialogPage; 3] = [ExportDialogPage::Size, ExportDialogPage::Color, ExportDialogPage::Presets];
 const PRESET_OPERATIONS: [ExportDialogPresetOperation; 4] = [ExportDialogPresetOperation::Save, ExportDialogPresetOperation::Update,
@@ -76,7 +78,7 @@ pub fn page_dialog_dismissal(snap: &UiSnapshot) -> Option<UiAction> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum OpenDialog<'a> {
-    NewDrawing(&'a NewDrawingDialogView),
+    NewDrawing(&'a NewDrawingDialogView, (f32, SdrRendition)),
     Preferences(&'a PreferencesView),
     ToolPicker(&'a ToolPickerView),
     ToolbarManager(&'a ToolbarManagerView),
@@ -118,6 +120,7 @@ fn canvas_size(action: CanvasSizeAction) -> UiAction { UiAction::CanvasSize { ac
 fn image_size(action: ImageSizeAction) -> UiAction { UiAction::ImageSize { action } }
 fn color_dialog(action: ColorEditorDialogAction) -> UiAction { UiAction::ColorEditor { action } }
 fn color(action: ColorEditorAction) -> UiAction { color_dialog(ColorEditorDialogAction::Edit { action }) }
+fn paper_color(action: ColorEditorAction) -> UiAction { new_drawing(NewDrawingAction::Color { action }) }
 fn refine(action: SelectionAction) -> UiAction { UiAction::Selection { action } }
 fn separation(action: FrequencySeparationAction) -> UiAction { UiAction::FrequencySeparation { action } }
 fn palette(action: PalettePromptAction) -> UiAction { UiAction::PalettePrompt { action } }
@@ -141,7 +144,7 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
             |snap| snap.palette_prompt.as_deref().map(Self::PalettePrompt),
             |snap| snap.paper_picker.as_deref().map(Self::PaperPicker),
-            |snap| snap.document.new_drawing.as_ref().map(Self::NewDrawing),
+            |snap| snap.document.new_drawing.as_ref().map(|view| Self::NewDrawing(view, crate::panels::color::snapshot_color_display(snap, None))),
             |snap| snap.preferences.as_ref().as_ref().map(Self::Preferences),
             |snap| snap.tool_picker.as_deref().map(Self::ToolPicker),
             |snap| snap.toolbar_manager.as_deref().map(Self::ToolbarManager),
@@ -161,9 +164,18 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn subpage(&self, single_pane: bool) -> bool { self.depth(single_pane) > 0 }
 
+    fn color_form(&self) -> Option<ColorForm<'a>> {
+        match *self {
+            Self::ColorEditor(view, _) if view.form.editor.route != ColorEditorRoute::Swatches => Some(ColorForm { view: &view.form, edit: color, dialog: true, clear: None }),
+            Self::NewDrawing(NewDrawingDialogView { drawer: Some(NewDrawingDrawerView::PaperColor(drawer)), copy, .. }, _) =>
+                Some(ColorForm { view: drawer.form.as_deref()?, edit: paper_color, dialog: false, clear: drawer.transparent.then_some(&*copy.transparent) }),
+            _ => None,
+        }
+    }
+
     pub(crate) fn depth(&self, single_pane: bool) -> u8 {
         match self {
-            Self::NewDrawing(view) => match &view.drawer {
+            Self::NewDrawing(view, _) => match &view.drawer {
                 None => 0,
                 Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => 2,
                 Some(_) => 1,
@@ -173,14 +185,14 @@ impl<'a> OpenDialog<'a> {
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
-            Self::ColorEditor(view, _) => u8::from(view.editor.route == ColorEditorRoute::Swatches),
+            Self::ColorEditor(view, _) => u8::from(view.form.editor.route == ColorEditorRoute::Swatches),
             Self::PaperPicker(view) => u8::from(view.rename.is_some()),
         }
     }
 
     pub(crate) fn page_key(&self, single_pane: bool) -> u64 {
         match self {
-            Self::NewDrawing(view) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
+            Self::NewDrawing(view, _) => ctk::hash_key((1u8, view.drawer.as_ref().map(std::mem::discriminant),
                 matches!(&view.drawer, Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some()))),
             Self::Preferences(view) => ctk::hash_key(("preferences", view.page, self.subpage(single_pane), view.query.is_empty(),
                 shortcuts::title(view), view.shortcut_page.category.as_deref(), view.modifier_editor.is_some())),
@@ -206,7 +218,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn field_values(&self) -> Vec<(DialogItem, FormValue<'a>)> {
         match *self {
-            Self::NewDrawing(view) => match &view.drawer {
+            Self::NewDrawing(view, _) => match &view.drawer {
                 None => vec![
                     (DialogItem::Name, FormValue::Text(&view.name)),
                     (DialogItem::Width, FormValue::Number(&view.numeric, view.values[0])),
@@ -216,7 +228,7 @@ impl<'a> OpenDialog<'a> {
                 Some(NewDrawingDrawerView::Presets(browser)) => std::iter::once((DialogItem::PresetSearch, FormValue::Search(&browser.query)))
                     .chain(browser.save.as_ref().map(|save| (DialogItem::PresetName, FormValue::Text(&save.name)))).collect(),
                 Some(NewDrawingDrawerView::Paper { relief, .. }) => vec![(DialogItem::Relief, FormValue::Number(&relief.numeric, relief.value))],
-                Some(NewDrawingDrawerView::PaperColor(_)) => Vec::new(),
+                Some(NewDrawingDrawerView::PaperColor(_)) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
             },
             Self::Preferences(view) => std::iter::once((DialogItem::Search, FormValue::Search(&view.query)))
                 .chain(shortcuts::field_values(view))
@@ -258,11 +270,8 @@ impl<'a> OpenDialog<'a> {
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Draft(name))).into_iter().collect(),
             Self::ToolbarPrompt(view) => view.name.as_deref().map(|name| (DialogItem::PromptName, FormValue::Draft(name))).into_iter().collect(),
             Self::PaperPicker(view) => view.rename.as_ref().map(|rename| (DialogItem::PaperName, FormValue::Text(&rename.name))).into_iter().collect(),
-            Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.editor.search))],
-            Self::ColorEditor(view, _) => std::iter::once((DialogItem::ColorHex, FormValue::Edit(&view.editor.hex)))
-                .chain(view.editor.rows.iter().enumerate().flat_map(|(row, shown)| shown.values.iter().enumerate()
-                    .map(move |(index, value)| (DialogItem::ColorValue(row, index), FormValue::Scrub(&value.edit)))))
-                .chain(view.editor.intensity.iter().map(|value| (DialogItem::ColorIntensity, FormValue::Scrub(&value.edit)))).collect(),
+            Self::ColorEditor(view, _) if self.subpage(false) => vec![(DialogItem::ColorSearch, FormValue::Search(&view.form.editor.search))],
+            Self::ColorEditor(..) => self.color_form().map(|form| form.field_values().collect()).unwrap_or_default(),
             Self::Refine(_) | Self::Separation(_) => Vec::new(),
         }
     }
@@ -290,7 +299,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn escape(&self, single_pane: bool, focused: Option<(DialogItem, String)>) -> Option<UiAction> {
         let search_item = match self {
-            Self::NewDrawing(_) => Some(DialogItem::PresetSearch),
+            Self::NewDrawing(..) => Some(DialogItem::PresetSearch),
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
@@ -303,8 +312,8 @@ impl<'a> OpenDialog<'a> {
         let sheet = matches!(self, Self::Preferences(view) if shortcuts::back(view).is_some());
         let escape = layer_ui::dialog_escape(self.subpage(single_pane) || sheet, search.is_some(), search.is_some_and(|text| !text.is_empty()));
         match (self, escape) {
-            (Self::NewDrawing(_), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
-            (Self::NewDrawing(_), _) => Some(new_drawing(NewDrawingAction::Back)),
+            (Self::NewDrawing(..), DialogEscape::ClearSearch) => Some(new_drawing(NewDrawingAction::Search { query: String::new() })),
+            (Self::NewDrawing(..), _) => Some(new_drawing(NewDrawingAction::Back)),
             (Self::Preferences(_), DialogEscape::ClearSearch) => Some(preference(match search_item {
                 Some(DialogItem::ShortcutSearch) => PreferenceAction::SearchShortcuts { query: String::new() },
                 Some(DialogItem::PickerSearch) => PreferenceAction::SearchActionPicker { query: String::new() },
@@ -339,9 +348,9 @@ impl<'a> OpenDialog<'a> {
 
     fn header(&self, action: DialogHeaderAction, single_pane: bool) -> Option<UiAction> {
         match (self, action) {
-            (Self::NewDrawing(_), DialogHeaderAction::Back) => Some(new_drawing(NewDrawingAction::Back)),
-            (Self::NewDrawing(view), DialogHeaderAction::Cancel) => Some(new_drawing(view.close_action())),
-            (Self::NewDrawing(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(new_drawing(match &view.drawer {
+            (Self::NewDrawing(..), DialogHeaderAction::Back) => Some(new_drawing(NewDrawingAction::Back)),
+            (Self::NewDrawing(view, _), DialogHeaderAction::Cancel) => Some(new_drawing(view.close_action())),
+            (Self::NewDrawing(view, _), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(new_drawing(match &view.drawer {
                 None => NewDrawingAction::Create,
                 Some(NewDrawingDrawerView::Presets(browser)) if browser.save.is_some() => NewDrawingAction::SavePreset,
                 Some(NewDrawingDrawerView::Presets(_)) => NewDrawingAction::UsePreset,
@@ -405,7 +414,7 @@ impl<'a> OpenDialog<'a> {
                 let items = tile.actions.iter().enumerate().map(|(action, item)| command(&item.label, paper(PaperPickerAction::Tile { index, action }))).collect();
                 Some(ContextMenu { title: tile.label.to_string(), sections: vec![items] })
             }
-            (Self::NewDrawing(view), D::PresetTiles, T::Option(index)) => {
+            (Self::NewDrawing(view, _), D::PresetTiles, T::Option(index)) => {
                 let Some(NewDrawingDrawerView::Presets(browser)) = &view.drawer else { return None };
                 let tile = browser.tiles.get(index).filter(|tile| tile.own)?;
                 Some(ContextMenu { title: tile.name.clone(), sections: vec![vec![
@@ -413,7 +422,7 @@ impl<'a> OpenDialog<'a> {
                     command(&view.copy.delete, new_drawing(NewDrawingAction::DeletePreset { index })),
                 ]] })
             }
-            (Self::NewDrawing(view), D::PaperColors, T::Option(index)) => {
+            (Self::NewDrawing(view, _), D::PaperColors, T::Option(index)) => {
                 let Some(NewDrawingDrawerView::PaperColor(drawer)) = &view.drawer else { return None };
                 let choice = drawer.palette.get(index)?;
                 Some(ContextMenu { title: choice.name.to_string(), sections: vec![vec![command(&view.copy.delete, new_drawing(NewDrawingAction::RemovePaperColor { index }))]] })
@@ -433,7 +442,8 @@ impl<'a> OpenDialog<'a> {
                 export.view.name_valid.then(|| Activation::Action(export_action(export, ExportDialogAction::SavePreset))),
             (Self::Export(export), D::PromptHeader(_), _) => Some(Activation::Action(export_action(export, ExportDialogAction::PresetCancel))),
             (_, D::Header(header), _) => self.header(header, single_pane).map(Activation::Action),
-            (Self::NewDrawing(view), item, target) => {
+            (_, item, target) if let Some(activation) = self.color_form().and_then(|form| form.activate(item, target)) => Some(activation),
+            (Self::NewDrawing(view, _), item, target) => {
                 let setup = &view.setup;
                 match (item, target, &view.drawer) {
                     (D::Link, _, _) => action(NewDrawingAction::Linked { linked: !view.linked }),
@@ -474,7 +484,7 @@ impl<'a> OpenDialog<'a> {
                     (D::Transparent, T::Option(index), Some(NewDrawingDrawerView::PaperColor(_))) => action(NewDrawingAction::Transparent { transparent: index == 1 }),
                     (D::PaperColors, T::Option(index), Some(NewDrawingDrawerView::PaperColor(drawer))) =>
                         action(NewDrawingAction::PaperColorValue { color: drawer.palette.get(index)?.color }),
-                    (D::AddPaperColor, _, _) => action(NewDrawingAction::AddPaperColor),
+                    (D::PaperColors, T::Activate, _) => action(NewDrawingAction::AddPaperColor),
                     (D::PaperImport, _, _) => action(NewDrawingAction::ImportPaper),
                     _ => None,
                 }
@@ -526,20 +536,11 @@ impl<'a> OpenDialog<'a> {
             (Self::PaperPicker(_), D::PaperImport, _) => Some(Activation::Action(paper(PaperPickerAction::Import))),
             (Self::ColorEditor(view, _), item, target) => {
                 let edit = |action| Some(Activation::Action(color(action)));
-                let editor = &view.editor;
+                let editor = &view.form.editor;
                 match (item, target) {
-                    (D::ColorShapes, T::Option(index)) => edit(ColorEditorAction::Wheel { action: ColorAction::Shape { shape: editor.shapes.get(index)?.shape } }),
-                    (D::ColorPair, T::Option(0)) => edit(ColorEditorAction::Revert),
-                    (D::ColorForm(row), _) => {
-                        let shown = editor.rows.get(row)?;
-                        Some(menu(&view.copy.format, shown.forms.iter().map(|choice| (choice.form, choice.label.to_string(), true)), shown.form,
-                            |form| color(ColorEditorAction::Form { row, form })))
-                    }
                     (D::ColorRecent, T::Option(index)) => edit(ColorEditorAction::Color { color: view.recent.get(index)?.color }),
                     (D::ColorSwatches, _) => edit(ColorEditorAction::ToggleSwatches),
                     (D::ColorPick, _) => Some(Activation::Action(color_dialog(ColorEditorDialogAction::Pick))),
-                    (D::ColorHex, T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.hex.clone()))),
-                    (D::ColorValues(row), T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.rows.get(row)?.copy.clone()))),
                     (D::ColorSheet(section), T::Option(index)) =>
                         edit(ColorEditorAction::Color { color: view.sheet.as_ref()?.sections.get(section)?.tiles.get(index)?.color }),
                     (D::ColorSheet(section), T::Activate) => {
@@ -567,30 +568,26 @@ impl<'a> OpenDialog<'a> {
     }
 
     pub(crate) fn scrub(&self, item: DialogItem, phase: PointerPhase, pixels: f32, modifiers: KeyModifiers) -> Option<UiAction> {
-        let Self::ColorEditor(..) = self else { return None };
-        let target = color_target(item)?;
-        Some(color(match phase {
-            PointerPhase::Move => ColorEditorAction::Scrub { target, pixels, speed: scrub_speed(modifiers) },
-            phase => ColorEditorAction::EndScrub { cancel: phase == PointerPhase::Cancel },
-        }))
+        let form = self.color_form()?;
+        match phase {
+            PointerPhase::Move => form.scrub(item, pixels, modifiers),
+            phase => form.end_scrub(item, phase == PointerPhase::Cancel),
+        }
     }
 
     pub(crate) fn step(&self, item: DialogItem, steps: f32, modifiers: KeyModifiers) -> Option<UiAction> {
-        let Self::ColorEditor(..) = self else { return None };
-        Some(color_dialog(ColorEditorDialogAction::Step { target: color_target(item)?, steps, speed: scrub_speed(modifiers) }))
+        self.color_form()?.step(item, steps, modifiers)
     }
 
     pub(crate) fn contact(&self, item: DialogItem, phase: PointerPhase, point: [f32; 2], start: [f32; 2], rect: Rect) -> Option<UiAction> {
-        let (Self::ColorEditor(view, _), DialogItem::ColorWheel, PointerPhase::Down | PointerPhase::Move) = (self, item, phase) else { return None };
-        let stage = ColorPanelStage::bare(rect, view.hdr_range.is_some())?;
-        let action = stage.contact(&view.picker, view.hdr_range, start)?.action(point)?;
-        Some(color(ColorEditorAction::Wheel { action }))
+        if !matches!(phase, PointerPhase::Down | PointerPhase::Move) { return None; }
+        self.color_form()?.contact(item, point, start, rect)
     }
 
     pub(crate) fn clipboard(&self, command: ctk::text_edit::ClipboardCommand) -> Option<ctk::Effect> {
         let Self::ColorEditor(view, _) = self else { return None };
         match command {
-            ctk::text_edit::ClipboardCommand::Copy => Some(ctk::Effect::WriteClipboardText(view.editor.hex.clone())),
+            ctk::text_edit::ClipboardCommand::Copy => Some(ctk::Effect::WriteClipboardText(view.form.editor.hex.clone())),
             ctk::text_edit::ClipboardCommand::Paste => Some(ctk::Effect::ReadClipboardText(PAGE_DIALOG_NODE_ID)),
             ctk::text_edit::ClipboardCommand::Cut => None,
         }
@@ -615,11 +612,14 @@ impl<'a> OpenDialog<'a> {
         match (self, event) {
             (Self::ToolPicker(view), TextFieldEvent::Submitted(_)) => return view.can_confirm.then(|| customize(CustomizationAction::ConfirmTools)),
             (Self::Export(export), TextFieldEvent::Submitted(_)) => return export.view.name_valid.then(|| export_action(export, ExportDialogAction::SavePreset)),
-            (Self::NewDrawing(_), TextFieldEvent::Submitted(_)) if matches!(item, DialogItem::Name | DialogItem::PresetName) => return self.header(DialogHeaderAction::Primary, false),
+            (Self::NewDrawing(..), TextFieldEvent::Submitted(_)) if matches!(item, DialogItem::Name | DialogItem::PresetName) => return self.header(DialogHeaderAction::Primary, false),
             _ => {}
         }
         if let Some(action) = shortcuts::commit(item, event) { return Some(action); }
-        if let Self::ColorEditor(view, _) = self { return color_commit(view, item, event).map(color); }
+        if let (Self::ColorEditor(..), DialogItem::ColorSearch, TextFieldEvent::Edited(text)) = (self, item, event) {
+            return Some(color(ColorEditorAction::Search { text: text.clone() }));
+        }
+        if let Some(action) = self.color_form().and_then(|form| form.commit(item, event)) { return Some(action); }
         if let (Self::PaperPicker(_), DialogItem::PaperName) = (self, item) {
             return match event {
                 TextFieldEvent::Edited(text) => Some(paper(PaperPickerAction::Name { text: text.clone() })),
@@ -644,9 +644,9 @@ impl<'a> OpenDialog<'a> {
         let TextFieldEvent::Edited(text) = event else { return None };
         let text = text.clone();
         match (self, item) {
-            (Self::NewDrawing(_), DialogItem::Name) => Some(new_drawing(NewDrawingAction::Name { text })),
-            (Self::NewDrawing(_), DialogItem::PresetSearch) => Some(new_drawing(NewDrawingAction::Search { query: text })),
-            (Self::NewDrawing(_), DialogItem::PresetName) => Some(new_drawing(NewDrawingAction::PresetName { text })),
+            (Self::NewDrawing(..), DialogItem::Name) => Some(new_drawing(NewDrawingAction::Name { text })),
+            (Self::NewDrawing(..), DialogItem::PresetSearch) => Some(new_drawing(NewDrawingAction::Search { query: text })),
+            (Self::NewDrawing(..), DialogItem::PresetName) => Some(new_drawing(NewDrawingAction::PresetName { text })),
             (Self::Preferences(_), DialogItem::Search) => Some(preference(PreferenceAction::Search { query: text })),
             (Self::ToolPicker(_), DialogItem::ToolSearch) => Some(customize(CustomizationAction::PickerSearch { query: text })),
             (Self::ToolPicker(_), DialogItem::ToolName) => Some(customize(CustomizationAction::PickerName { name: text })),
@@ -665,10 +665,10 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn number(&self, item: DialogItem, value: f64) -> Option<UiAction> {
         match (self, item) {
-            (Self::NewDrawing(_), DialogItem::Width) => Some(new_drawing(NewDrawingAction::Width { value })),
-            (Self::NewDrawing(_), DialogItem::Height) => Some(new_drawing(NewDrawingAction::Height { value })),
-            (Self::NewDrawing(_), DialogItem::Resolution) => Some(new_drawing(NewDrawingAction::Resolution { value })),
-            (Self::NewDrawing(_), DialogItem::Relief) => Some(new_drawing(NewDrawingAction::PaperRelief { value })),
+            (Self::NewDrawing(..), DialogItem::Width) => Some(new_drawing(NewDrawingAction::Width { value })),
+            (Self::NewDrawing(..), DialogItem::Height) => Some(new_drawing(NewDrawingAction::Height { value })),
+            (Self::NewDrawing(..), DialogItem::Resolution) => Some(new_drawing(NewDrawingAction::Resolution { value })),
+            (Self::NewDrawing(..), DialogItem::Relief) => Some(new_drawing(NewDrawingAction::PaperRelief { value })),
             (Self::Preferences(_), DialogItem::Preference(id)) => Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Number(value as f32) })),
             (Self::CanvasSize(_), DialogItem::Width) => Some(canvas_size(CanvasSizeAction::Width { value })),
             (Self::CanvasSize(_), DialogItem::Height) => Some(canvas_size(CanvasSizeAction::Height { value })),
@@ -691,8 +691,8 @@ impl<'a> OpenDialog<'a> {
     ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
-            Self::NewDrawing(view) => {
-                let (title, form) = new_drawing_form(view, fields);
+            Self::NewDrawing(view, display) => {
+                let (title, form) = new_drawing_form(view, display, fields);
                 (view.dialog, title, layer_ui::NEW_DRAWING_DIALOG_SIZE, None, form)
             }
             Self::Preferences(view) => {
@@ -729,8 +729,8 @@ impl<'a> OpenDialog<'a> {
                 (properties.view.dialog, &*properties.view.title, layer_ui::DOCUMENT_PROPERTIES_DIALOG_SIZE, None, properties_form(&properties.view)),
             Self::Workspace(view) => workspace::page(view, fields, single_pane)?,
             Self::ColorEditor(view, display) => {
-                let title = if view.sheet.is_some() && view.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.copy.edit };
-                (view.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields))
+                let title = if view.sheet.is_some() && view.form.editor.route == ColorEditorRoute::Swatches { "" } else { &*view.form.copy.edit };
+                (view.form.editor.dialog, title, layer_ui::COLOR_EDITOR_DIALOG_SIZE, None, color_editor_form(view, display, fields))
             }
             Self::Refine(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
             Self::Separation(view) => (view.dialog, view.title, [0.0; 2], None, preview_form(fields, view.label, &view.numeric, view.radius)),
@@ -780,7 +780,7 @@ impl<'a> OpenDialog<'a> {
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
             Self::ColorEditor(..) => FormStyle::Picker,
-            Self::NewDrawing(_) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
+            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) => FormStyle::Compact,
             _ => FormStyle::Sheet,
         };
         let proof = |properties: &'a DocumentPropertiesPublished| PageButton {
@@ -796,7 +796,7 @@ impl<'a> OpenDialog<'a> {
         let (start, end, footer) = match self {
             Self::Workspace(view) if workspace::footer(view) => (None, Some(button(DialogHeaderAction::Close)),
                 PageFooter { lead: workspace::footer_lead(view), buttons: [start, end].into_iter().flatten().collect() }),
-            Self::NewDrawing(view) => (start, end, new_drawing_footer(view, fields)),
+            Self::NewDrawing(view, _) => (start, end, new_drawing_footer(view, fields)),
             Self::Properties(properties) if single_pane => (start, end, PageFooter { lead: Form { blocks: Vec::new() }, buttons: vec![proof(properties)] }),
             Self::ColorEditor(view, _) => (start, end, color_editor_footer(view)),
             Self::ImportPrompt(ImportPromptView::Package { summary, .. }) => {
@@ -812,7 +812,7 @@ impl<'a> OpenDialog<'a> {
         let name: &str = match self {
             Self::Preferences(view) => &view.title,
             Self::Export(export) => &export.view.copy.title,
-            Self::NewDrawing(view) => &view.copy.title,
+            Self::NewDrawing(view, _) => &view.copy.title,
             _ => title,
         };
         let height = match self {
@@ -858,9 +858,9 @@ impl<'a> OpenDialog<'a> {
 
     fn header_label(&self, action: DialogHeaderAction, (back, cancel, apply): (&'a str, &'a str, &'a str)) -> (&'a str, bool, CapyButton) {
         match (*self, action) {
-            (Self::NewDrawing(view), DialogHeaderAction::Back | DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
+            (Self::NewDrawing(view, _), DialogHeaderAction::Back | DialogHeaderAction::Cancel) => (&view.copy.cancel, true, CapyButton::Standard),
             (_, DialogHeaderAction::Back) => (back, true, CapyButton::Standard),
-            (Self::NewDrawing(view), _) => {
+            (Self::NewDrawing(view, _), _) => {
                 let (label, enabled): (&str, bool) = match &view.drawer {
                     None => (&view.copy.create, view.can_create),
                     Some(NewDrawingDrawerView::Presets(browser)) => match &browser.save {
@@ -868,7 +868,7 @@ impl<'a> OpenDialog<'a> {
                         None => (&view.copy.select, browser.can_select),
                     },
                     Some(NewDrawingDrawerView::Paper { .. }) => (&view.copy.use_texture, true),
-                    Some(NewDrawingDrawerView::PaperColor(_)) => (&view.copy.use_color, true),
+                    Some(NewDrawingDrawerView::PaperColor(drawer)) => (&view.copy.use_color, drawer.form.as_ref().is_none_or(|form| form.error.is_none())),
                 };
                 (label, enabled, CapyButton::Accent)
             }
@@ -887,7 +887,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Properties(properties), _) => (&properties.view.done, true, CapyButton::Standard),
             (Self::Workspace(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ColorEditor(view, _), DialogHeaderAction::Cancel) => (&view.cancel, true, CapyButton::Standard),
-            (Self::ColorEditor(view, _), _) => (&view.copy.use_color, true, CapyButton::Accent),
+            (Self::ColorEditor(view, _), _) => (&view.form.copy.use_color, true, CapyButton::Accent),
             (Self::Refine(_) | Self::Separation(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Standard),
             (Self::Refine(_) | Self::Separation(_), _) => (cancel, true, CapyButton::Standard),
             (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. }), DialogHeaderAction::Primary) => (confirm, true, CapyButton::Accent),
@@ -1177,42 +1177,9 @@ fn paper_picker_form<'a>(view: &'a PaperPickerDialogView, fields: &'a FormHost<D
     Form { blocks }
 }
 
-fn color_target(item: DialogItem) -> Option<ColorEditorTarget> {
-    match item {
-        DialogItem::ColorValue(row, index) => Some(ColorEditorTarget::Value { row, index }),
-        DialogItem::ColorIntensity => Some(ColorEditorTarget::Intensity),
-        _ => None,
-    }
-}
-
-fn scrub_speed(modifiers: KeyModifiers) -> ColorScrubSpeed {
-    if modifiers.shift { ColorScrubSpeed::Fast } else if modifiers.ctrl || modifiers.alt { ColorScrubSpeed::Fine } else { ColorScrubSpeed::Normal }
-}
-
-fn color_commit(view: &ColorEditorDialogView, item: DialogItem, event: &TextFieldEvent) -> Option<ColorEditorAction> {
-    let editor = &view.editor;
-    let text = match (item, event) {
-        (DialogItem::ColorSearch, TextFieldEvent::Edited(text)) => return Some(ColorEditorAction::Search { text: text.clone() }),
-        (_, TextFieldEvent::Submitted(text) | TextFieldEvent::Blurred(text)) => text.clone(),
-        _ => return None,
-    };
-    let current = match item {
-        DialogItem::ColorHex => &editor.hex,
-        DialogItem::ColorValue(row, index) => &editor.rows.get(row)?.values.get(index)?.edit,
-        DialogItem::ColorIntensity => &editor.intensity.as_ref()?.edit,
-        _ => return None,
-    };
-    if text.trim() == current { return None; }
-    Some(match item {
-        DialogItem::ColorHex => ColorEditorAction::Text { text, row: None },
-        DialogItem::ColorValue(row, index) => ColorEditorAction::Value { row, index, text },
-        _ => ColorEditorAction::Intensity { text },
-    })
-}
-
-fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition): (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
     use DialogItem as D;
-    let (editor, copy) = (&view.editor, &view.copy);
+    let (editor, copy) = (&view.form.editor, &view.form.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
     let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None };
     if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
@@ -1221,50 +1188,21 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
         for (index, section) in sheet.sections.iter().enumerate() {
             blocks.push(cells(vec![cell(D::ColorSheet(index), &section.title, FormControl::Status { text: &section.count, problem: false }, Caption::Before, 1.0)]));
             blocks.push(FormBlock::Swatches { id: D::ColorSheet(index), chips: section.tiles.iter().map(|tile| chip(tile.color, &tile.detail, tile.current)).collect(), layout: SwatchLayout::Grid,
-                add: (section.can_add && section.palette.is_some()).then_some(&*view.add_current), editor: None });
+                add: (section.can_add && section.palette.is_some()).then_some((&*view.add_current, true)), editor: None });
         }
         return Form { blocks };
     }
-    let lead = Form { blocks: vec![
-        FormBlock::Picker { id: D::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
-        cells(vec![cell(D::ColorShapes, &copy.wheel, FormControl::Options(editor.shapes.iter().map(|shape| FormOption { label: shape.label, face: OptionFace::IconLabel(shape.shape.icon()),
-            selected: shape.selected }).collect()), Caption::Hidden, 1.0)]),
-    ] };
-    let invalid = |field| view.invalid == Some(field);
-    let input = |item, name, invalid, text, large| FormField { item, field: fields.field(item), name, invalid, readout: Some(FormReadout { text, large }) };
-    let copy_icon = || Some(FormIcon { icon: "layer-copy-symbolic", label: &copy.copy });
-    let note = editor.hex_note.as_ref().map_or("", |note| &note.text);
-    let pair = FormControl::Pair { swatches: [FormSwatch::rgb(editor.current_value, None), FormSwatch::rgb(editor.value, None)], captions: [&copy.current, &copy.new] };
-    let mut values = vec![
-        cells(vec![
-            cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
-            cell(D::ColorPick, &copy.pick_canvas, FormControl::Eyedropper(&copy.pick_canvas), Caption::Hidden, 0.0),
-            cell(D::ColorHex, note, FormControl::Badge(note), Caption::Hidden, 0.0),
-            cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), &editor.hex, true)], copy_icon()), Caption::Hidden, 1.0),
-        ]),
-    ];
-    for (row, shown) in editor.rows.iter().enumerate() {
-        values.push(cells(vec![
-            cell(D::ColorForm(row), &shown.label, FormControl::FlatMenu(&shown.label), Caption::Hidden, 0.0),
-            cell(D::ColorForm(row), shown.space.unwrap_or(""), FormControl::Badge(shown.space.unwrap_or("")), Caption::Hidden, 0.0),
-            cell(D::ColorValues(row), &shown.label, FormControl::Fields(shown.values.iter().enumerate()
-                .map(|(index, value)| input(D::ColorValue(row, index), &value.name, invalid(ColorEditorField::Value { row, index }), &value.text, false)).collect(), copy_icon()), Caption::Hidden, 1.0),
-        ]));
-    }
-    values.extend(editor.intensity.as_ref().map(|value| cells(vec![cell(D::ColorIntensity, &value.name,
-        FormControl::Fields(vec![input(D::ColorIntensity, &value.name, invalid(ColorEditorField::Intensity), &value.text, false)], None), Caption::Indented, 1.0)])));
-    values.extend(view.error.as_deref().map(|error| cells(vec![cell(D::ColorHex, error, FormControl::Status { text: error, problem: true }, Caption::Hidden, 1.0)])));
-    if !view.recent.is_empty() {
-        values.push(FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(), add: None, layout: SwatchLayout::Grid, editor: None });
-    }
-    Form { blocks: vec![FormBlock::Panes { lead, main: Form { blocks: values }, minimum: layer_ui::COLOR_EDITOR_PANES }] }
+    let form = ColorForm { view: &view.form, edit: color, dialog: true, clear: None };
+    let recent = (!view.recent.is_empty()).then(|| FormBlock::Swatches { id: D::ColorRecent, chips: view.recent.iter().map(|recent| chip(recent.color, &recent.detail, false)).collect(),
+        add: None, layout: SwatchLayout::Grid, editor: None });
+    Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, None, recent.into_iter().collect()), minimum: layer_ui::COLOR_EDITOR_PANES }] }
 }
 
 fn color_editor_footer(view: &ColorEditorDialogView) -> PageFooter<'_, DialogItem> {
-    let shown = view.sheet.is_none() || view.editor.route != ColorEditorRoute::Swatches;
-    let toggle = FormAction { label: &view.copy.all_swatches, icon: "layer-pan-up-symbolic", text: false, flat: false, enabled: true };
+    let shown = view.sheet.is_none() || view.form.editor.route != ColorEditorRoute::Swatches;
+    let toggle = FormAction { label: &view.form.copy.all_swatches, icon: "layer-pan-up-symbolic", text: false, flat: false, enabled: true };
     PageFooter { lead: Form { blocks: shown.then(|| cells(vec![cell(DialogItem::ColorRecent, "", FormControl::Value(""), Caption::Hidden, 1.0),
-        cell(DialogItem::ColorSwatches, &view.copy.all_swatches, FormControl::Actions(vec![toggle]), Caption::Hidden, 0.0)])).into_iter().collect() }, buttons: Vec::new() }
+        cell(DialogItem::ColorSwatches, &view.form.copy.all_swatches, FormControl::Actions(vec![toggle]), Caption::Hidden, 0.0)])).into_iter().collect() }, buttons: Vec::new() }
 }
 
 fn tool_picker_form<'a>(view: &'a ToolPickerView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
@@ -1351,7 +1289,7 @@ pub(super) fn cell<'a>(id: DialogItem, label: &'a str, control: FormControl<'a, 
 
 pub(super) fn cells(cells: Vec<FormCell<'_, DialogItem>>) -> FormBlock<'_, DialogItem> { FormBlock::Inline { cells, spacing: CellSpacing::Tight } }
 
-fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
+fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendition), fields: &'a FormHost<DialogItem>) -> (&'a str, Form<'a, DialogItem>) {
     use DialogItem as D;
     let copy = &view.copy;
     let sheet = |extent: [u32; 2]| Some(extent[0] as f32 / extent[1].max(1) as f32);
@@ -1429,14 +1367,16 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<Dia
         Some(NewDrawingDrawerView::PaperColor(drawer)) => {
             let modes = [(copy.color.as_ref(), "layer-solid-symbolic", false), (copy.transparent.as_ref(), "layer-transparent-symbolic", true)]
                 .map(|(label, icon, transparent)| FormOption { label, face: OptionFace::Icon(icon), selected: drawer.transparent == transparent }).into();
-            (&copy.paper_color, Form { blocks: vec![
-                cells(vec![cell(D::Transparent, &copy.sheet_mode, FormControl::Options(modes), Caption::Hidden, 0.0)]),
-                FormBlock::Heading(&copy.paper_colors),
-                FormBlock::Tiles { id: D::PaperColors, size: TileSize::Small, entries: drawer.palette.iter().map(|choice| FormEntry {
-                    swatch: Some(FormSwatch::rgb(choice.color, None)), selected: choice.selected, ..entry(&choice.name)
-                }).collect() },
-                FormBlock::Row(FormRow { id: D::AddPaperColor, label: "", description: "", control: FormControl::Action(&copy.add_paper_color), enabled: drawer.can_add }),
-            ] })
+            let well = cell(D::Transparent, &copy.sheet_mode, FormControl::Options(modes), Caption::Hidden, 0.0);
+            let palette = [
+                cells(vec![cell(D::PaperColors, &copy.paper_colors, FormControl::Status { text: &drawer.count, problem: false }, Caption::Before, 1.0)]),
+                FormBlock::Swatches { id: D::PaperColors, layout: SwatchLayout::Grid, editor: None, add: Some((&copy.add_paper_color, drawer.can_add)),
+                    chips: drawer.palette.iter().map(|choice| FormChip { swatch: FormSwatch::rgb(choice.color, None), label: &choice.name, selected: choice.selected, icon: None, ink: None }).collect() },
+            ];
+            let Some(form) = OpenDialog::NewDrawing(view, display).color_form() else {
+                return (&copy.paper_color, Form { blocks: std::iter::once(cells(vec![well])).chain(palette).collect() });
+            };
+            (&copy.paper_color, Form { blocks: vec![FormBlock::Panes { lead: form.lead(display), main: form.values(fields, Some(well), palette.into()), minimum: layer_ui::COLOR_EDITOR_PANES }] })
         }
     }
 }

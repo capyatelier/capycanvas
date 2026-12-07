@@ -10429,7 +10429,7 @@ fn p6_gradient_journey(panel: Panel) {
     let editor = |action| UiAction::ColorEditor { action };
     session.dispatch(editor(layer_ui::ColorEditorDialogAction::Open { request: id })).unwrap();
     session.dispatch(editor(layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: new_color } })).unwrap();
-    let new_color = session.color_editor_view().unwrap().editor.value;
+    let new_color = session.color_editor_view().unwrap().form.editor.value;
     session.dispatch(editor(layer_ui::ColorEditorDialogAction::Apply)).unwrap();
     assert_eq!(p6_gradient_value(&session, panel).stops[1].color, new_color, "the stop takes the editor's colour");
     let stale_color = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.3, 0.1, 0.9, 1.0]).unwrap();
@@ -11399,6 +11399,70 @@ fn key(host: &mut WorkspaceHost, keysym: u32, utf8: &str, t: u64) -> crate::UiEv
 }
 
 #[test]
+fn nd_11_paper_color_drawer_edits_its_color_with_the_full_color_editor_form() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorAction, DialogHeaderAction, NewDrawingAction, NewDrawingDrawerView};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+    session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::PaperColor }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    for t in 0..30 { host.build_scene(viewport, 1.0, Some(true), t * 20_000_000); }
+    let drawer = |session: &UiSession<DummyRenderer>| match session.new_drawing_view().unwrap().drawer.clone() {
+        Some(NewDrawingDrawerView::PaperColor(drawer)) => drawer,
+        _ => panic!("the paper color drawer is open"),
+    };
+    let original = drawer(&session).color;
+    let (wheel, hex) = (node_bounds(&host, dialog_node(D::ColorWheel, T::Surface)), node_bounds(&host, dialog_node(D::ColorHex, T::Field)));
+    assert!(wheel.max_x() < hex.x, "the wheel pane {wheel:?} sits left of the values {hex:?}");
+    for (item, target) in [(D::ColorShapes, T::Option(0)), (D::ColorForm(0), T::Activate), (D::ColorValue(0, 0), T::Field), (D::Transparent, T::Option(1))] {
+        node_bounds(&host, dialog_node(item, target));
+    }
+    let tree = host.build_accessibility_tree();
+    for absent in [dialog_node(D::ColorPick, T::Activate), dialog_node(D::ColorHex, T::Activate), dialog_node(D::ColorValues(0), T::Activate)] {
+        assert!(tree.nodes.iter().all(|(id, _)| *id != absent), "the paper color form has no eyedropper or copy buttons");
+    }
+    let add_label = session.new_drawing_view().unwrap().copy.add_paper_color.clone();
+    let add_tile = |host: &WorkspaceHost| host.build_accessibility_tree().nodes.iter().find(|(_, node)| node.label() == Some(&*add_label)).map(|(id, node)| (*id, node.is_disabled()));
+    assert_eq!(add_tile(&host).map(|(_, disabled)| disabled), Some(true), "a paper color already in the list shows the add tile disabled");
+
+    let at = node_center(&mut host, dialog_node(D::ColorWheel, T::Surface));
+    let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000).into_ui_actions().collect();
+    actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_050_000).into_ui_actions());
+    actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [at[0] + 24.0, at[1] - 12.0], viewport, 1_100_000).into_ui_actions());
+    assert!(!actions.is_empty() && actions.iter().all(|a| matches!(a, UiAction::NewDrawing { action: NewDrawingAction::Color { action: ColorEditorAction::Wheel { .. } } })), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 2);
+    host.update_snapshot(snap.clone(), 2_000_000);
+    host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    let edited = drawer(&session);
+    assert_ne!(edited.color, original, "the wheel edits the paper color draft");
+    assert_eq!(edited.form.as_ref().unwrap().editor.value, edited.color);
+
+    let red = dialog_node(D::ColorValue(0, 0), T::Field);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, red, Some(accesskit::ActionData::Value("10".into())), 3_000_000);
+    let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
+    publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
+    assert_eq!(drawer(&session).form.unwrap().editor.rows[0].values[0].edit, "10");
+
+    let palette = drawer(&session).palette.len();
+    let (add, disabled) = add_tile(&host).expect("the add tile follows the paper colors");
+    assert!(!disabled, "a new color can be added");
+    click_dialog(&mut host, &mut session, add, &mut snap, 6_000_000);
+    assert_eq!(drawer(&session).palette.len(), palette + 1, "the add tile stores the edited color");
+
+    let chosen = drawer(&session).color;
+    click_dialog(&mut host, &mut session, dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate), &mut snap, 7_000_000);
+    let view = session.new_drawing_view().unwrap();
+    assert!(view.drawer.is_none() && view.setup.paper.color == chosen && !view.setup.paper.transparent, "Use Color applies the edited paper color");
+}
+
+#[test]
 fn new_drawing_dialog_edits_the_shared_draft_by_pointer_accessibility_and_keys_then_creates() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{DialogHeaderAction, NewDrawingAction, Orientation};
@@ -12095,7 +12159,7 @@ fn st_color_editor_values_are_flat_readouts_with_units_under_flat_format_menus()
     for t in 1..30 { built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
     let view = snap.color_editor.clone().expect("the colour editor view");
     let shown: Vec<String> = built.scene.text_runs_in_view().map(|(run, _)| run.text.to_string()).collect();
-    for value in view.editor.rows.iter().flat_map(|row| row.values.iter()) {
+    for value in view.form.editor.rows.iter().flat_map(|row| row.values.iter()) {
         assert!(shown.contains(&value.text), "GTK shows the formatted readout {:?} (with its unit) until the value is edited; painted {shown:?}", value.text);
     }
     let form = layer_ui_kit::CapyTheme::light_default().metrics.form;
@@ -12103,7 +12167,7 @@ fn st_color_editor_values_are_flat_readouts_with_units_under_flat_format_menus()
     assert_eq!(at(D::ColorForm(0), T::Activate).height, form.flat_menu_height, "the format menu is GTK's flat 28 px menu button");
     let rows = [at(D::ColorValue(0, 0), T::Field), at(D::ColorValue(1, 0), T::Field)];
     assert_eq!(rows[1].y - rows[0].y, form.readout_height[0] + form.readout_row_gap, "value rows are 28 px readouts 2 px apart, as GTK's grid");
-    let space = view.editor.rows.iter().find_map(|row| row.space).expect("a row names its colour space");
+    let space = view.form.editor.rows.iter().find_map(|row| row.space).expect("a row names its colour space");
     let (_, label) = built.scene.text_runs_in_view().find(|(run, _)| &*run.text == space).expect("the colour space label");
     assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, fill, .. }
         if rect.x < label.x && rect.max_x() > label.max_x() && rect.y <= label.y + 1.0 && fill[3] > 0.0 && fill[3] < 0.2)),
@@ -12154,11 +12218,11 @@ fn ce_5_eyedropper_hides_the_color_editor_behind_a_pick_strip_that_ends_the_pick
     click_dialog(&mut host, &mut session, pick, &mut snap, 1_000_000_000);
     let editor = snap.color_editor.as_ref().expect("picking keeps the editor session");
     let strip = editor.strip.as_ref().expect("picking shows the strip");
-    assert_eq!(strip.colors, [editor.editor.value; 2], "the strip starts from the draft");
+    assert_eq!(strip.colors, [editor.form.editor.value; 2], "the strip starts from the draft");
     let tree = host.build_accessibility_tree();
     assert!(tree.nodes.iter().all(|(id, _)| *id != pick), "the editor hides while picking");
     let (strip_node, node) = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("edit-color-strip")).expect("the pick strip is mounted");
-    assert_eq!(node.label(), Some(&*editor.copy.picking_strip));
+    assert_eq!(node.label(), Some(&*editor.form.copy.picking_strip));
     let area = snap.layout_input.resolve([1200.0, 900.0]).work_area;
     let placed = node_bounds(&host, *strip_node);
     assert!((placed.max_x() - (area.x + area.width - 12.0)).abs() < 1.0 && (placed.y - (area.y + 12.0)).abs() < 1.0, "the strip opens in the top right corner of {area:?}: {placed:?}");
@@ -12184,7 +12248,7 @@ fn act18_color_editor_copies_and_pastes_its_hex_outside_its_fields() {
     let snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
-    let hex = snap.color_editor.as_ref().unwrap().editor.hex.clone();
+    let hex = snap.color_editor.as_ref().unwrap().form.editor.hex.clone();
     let press = |host: &mut WorkspaceHost, keysym: u32, now| host.key_event(&ctk::KeyPress { keysym, utf8: String::new(),
         modifiers: ctk::KeyModifiers { ctrl: true, ..Default::default() } }, now);
     let effects = |out: crate::UiEventOutcome| out.ops.into_iter().filter_map(|op| match op { AppOutputOp::Effect(effect) => Some(effect), _ => None }).collect::<Vec<_>>();
@@ -12208,7 +12272,7 @@ fn ce8_escape_in_a_color_value_field_reverts_the_field_and_keeps_the_editor() {
     let snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
-    let editor = &snap.color_editor.as_ref().unwrap().editor;
+    let editor = &snap.color_editor.as_ref().unwrap().form.editor;
     for (item, committed) in [(D::ColorHex, editor.hex.clone()), (D::ColorValue(0, 0), editor.rows[0].values[0].edit.clone())] {
         let _ = a11y_action(&mut host, accesskit::Action::Focus, dialog_node(item, T::Field), None, 1_000_000);
         let _ = key(&mut host, '7' as u32, "7", 2_000_000);
@@ -12238,7 +12302,7 @@ fn ce6_color_shape_choices_show_their_icon_beside_their_label() {
         ctk_scene::DrawCmd::Icon { icon, .. } => Some((icon.as_str(), cmd.world_bounds(&built.scene.transforms))),
         _ => None,
     }).collect();
-    for shape in &snap.color_editor.as_ref().unwrap().editor.shapes {
+    for shape in &snap.color_editor.as_ref().unwrap().form.editor.shapes {
         let beside = |icon: ctk_scene::Rect, label: ctk_scene::Rect| icon.max_x() <= label.x && label.x - icon.max_x() < 12.0 && (icon.y + icon.height * 0.5 - label.y - label.height * 0.5).abs() < label.height;
         assert!(icons.iter().filter(|(name, _)| *name == shape.shape.icon()).any(|(_, icon)| built.scene.text_runs_in_view()
             .any(|(run, label)| *run.text == *shape.label && beside(*icon, label))), "{} shows its icon before its label", shape.label);
@@ -12261,7 +12325,7 @@ fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_op
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1.0, Some(true), 0);
-    let original = snap.color_editor.as_ref().unwrap().editor.value;
+    let original = snap.color_editor.as_ref().unwrap().form.editor.value;
 
     let at = node_center(&mut host, dialog_node(D::ColorWheel, T::Surface));
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 1_000_000);
@@ -12273,7 +12337,7 @@ fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_op
     snap = snap_from(&mut session, Some(&snap), 2);
     host.update_snapshot(snap.clone(), 2_000_000);
     host.build_scene(viewport, 1.0, Some(true), 2_000_000);
-    assert_ne!(snap.color_editor.as_ref().unwrap().editor.value, original, "the wheel drag edits the draft");
+    assert_ne!(snap.color_editor.as_ref().unwrap().form.editor.value, original, "the wheel drag edits the draft");
     assert_eq!(session.state().display_colors().foreground, original, "the slot keeps its color until Use color");
 
     let red = dialog_node(D::ColorValue(0, 0), T::Field);
@@ -12281,8 +12345,8 @@ fn color_editor_picks_on_the_wheel_types_a_channel_and_applies_to_the_slot_it_op
     let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
     publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
     let draft = snap.color_editor.as_ref().unwrap();
-    assert_eq!(draft.editor.rows[0].values[0].edit, "10");
-    let chosen = draft.editor.value;
+    assert_eq!(draft.form.editor.rows[0].values[0].edit, "10");
+    let chosen = draft.form.editor.value;
 
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let _ = a11y_action(&mut host, accesskit::Action::Focus, apply, None, 6_000_000);
@@ -12309,7 +12373,7 @@ fn color_editor_hdr_arc_and_intensity_field_set_the_slot_intensity() {
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1.0, Some(true), 0);
-    let range = snap.color_editor.as_ref().unwrap().hdr_range.expect("float drawings show the intensity arc");
+    let range = snap.color_editor.as_ref().unwrap().form.hdr_range.expect("float drawings show the intensity arc");
 
     let tree = host.build_accessibility_tree();
     let bounds = tree.nodes.iter().find(|(id, _)| *id == dialog_node(D::ColorWheel, T::Surface)).and_then(|(_, n)| n.bounds()).unwrap();
@@ -12324,14 +12388,14 @@ fn color_editor_hdr_arc_and_intensity_field_set_the_slot_intensity() {
     snap = snap_from(&mut session, Some(&snap), 2);
     host.update_snapshot(snap.clone(), 2_000_000);
     host.build_scene(viewport, 1.0, Some(true), 2_000_000);
-    let dragged = snap.color_editor.as_ref().unwrap().editor.stops.unwrap();
+    let dragged = snap.color_editor.as_ref().unwrap().form.editor.stops.unwrap();
     assert!((dragged - (range[0] + 0.75 * (range[1] - range[0]))).abs() < 0.1, "{dragged} {range:?}");
 
     let intensity = dialog_node(D::ColorIntensity, T::Field);
     let _ = a11y_action(&mut host, accesskit::Action::SetValue, intensity, Some(accesskit::ActionData::Value("1.5".into())), 3_000_000);
     let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 4_000_000);
     publish_dialog(&mut host, &mut session, entered, &mut snap, 5_000_000);
-    assert_eq!(snap.color_editor.as_ref().unwrap().editor.stops, Some(1.5));
+    assert_eq!(snap.color_editor.as_ref().unwrap().form.editor.stops, Some(1.5));
     let apply = dialog_node(D::Header(DialogHeaderAction::Primary), T::Activate);
     let _ = a11y_action(&mut host, accesskit::Action::Focus, apply, None, 6_000_000);
     let applied = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 7_000_000);
@@ -13090,13 +13154,13 @@ fn color_editor_copies_steps_scrubs_and_flags_the_refused_field() {
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene(viewport, 1.0, Some(true), 0);
-    let hex = snap.color_editor.as_ref().unwrap().editor.hex.clone();
+    let hex = snap.color_editor.as_ref().unwrap().form.editor.hex.clone();
     let at = node_center(&mut host, dialog_node(D::ColorHex, T::Activate));
     let copied = host.pointer_click(at, viewport, 1_000_000);
     assert!(copied.ops.iter().any(|op| matches!(op, AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)) if *text == hex)));
 
     let red = dialog_node(D::ColorValue(0, 0), T::Field);
-    let start = snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap();
+    let start = snap.color_editor.as_ref().unwrap().form.editor.rows[0].values[0].edit.parse::<f64>().unwrap();
     let at = node_center(&mut host, red);
     let mut scrubbed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 2_000_000).into_ui_actions().collect();
     scrubbed.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [at[0], at[1] - 20.0], viewport, 2_050_000).into_ui_actions());
@@ -13105,19 +13169,19 @@ fn color_editor_copies_steps_scrubs_and_flags_the_refused_field() {
     snap = snap_from(&mut session, Some(&snap), 3);
     host.update_snapshot(snap.clone(), 3_000_000);
     host.build_scene(viewport, 1.0, Some(true), 3_000_000);
-    let dragged = snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap();
+    let dragged = snap.color_editor.as_ref().unwrap().form.editor.rows[0].values[0].edit.parse::<f64>().unwrap();
     assert_eq!(dragged, (start + 10.0).min(255.0), "dragging up 20 px scrubs ten steps");
 
     let _ = a11y_action(&mut host, accesskit::Action::Focus, red, None, 4_000_000);
     let stepped = key(&mut host, ctk::text_edit::KEYSYM_DOWN, "", 5_000_000);
     publish_dialog(&mut host, &mut session, stepped, &mut snap, 6_000_000);
-    assert_eq!(snap.color_editor.as_ref().unwrap().editor.rows[0].values[0].edit.parse::<f64>().unwrap(), dragged - 1.0);
+    assert_eq!(snap.color_editor.as_ref().unwrap().form.editor.rows[0].values[0].edit.parse::<f64>().unwrap(), dragged - 1.0);
 
     let green = dialog_node(D::ColorValue(0, 1), T::Field);
     let _ = a11y_action(&mut host, accesskit::Action::SetValue, green, Some(accesskit::ActionData::Value("lots".into())), 7_000_000);
     let entered = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 8_000_000);
     publish_dialog(&mut host, &mut session, entered, &mut snap, 9_000_000);
-    assert_eq!(snap.color_editor.as_ref().unwrap().invalid, Some(ColorEditorField::Value { row: 0, index: 1 }));
+    assert_eq!(snap.color_editor.as_ref().unwrap().form.invalid, Some(ColorEditorField::Value { row: 0, index: 1 }));
     let tree = host.build_accessibility_tree();
     let node = tree.nodes.iter().find(|(id, _)| *id == green).map(|(_, node)| node).unwrap();
     assert_eq!(node.invalid(), Some(accesskit::Invalid::True));

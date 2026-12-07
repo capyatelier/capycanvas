@@ -310,6 +310,7 @@ pub enum ColorEditorAction {
     Value { row: usize, index: usize, text: String },
     Scrub { target: ColorEditorTarget, pixels: f32, #[serde(default)] speed: ColorScrubSpeed },
     EndScrub { cancel: bool },
+    Step { target: ColorEditorTarget, steps: f32, #[serde(default)] speed: ColorScrubSpeed },
     Intensity { text: String },
     Text { text: String, #[serde(default)] row: Option<usize> },
     Form { row: usize, form: ColorForm },
@@ -344,7 +345,7 @@ pub struct ColorEditor {
     scrub: Option<Scrub>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorShapeChoice {
     pub shape: ColorShape,
     pub label: &'static str,
@@ -358,24 +359,24 @@ pub enum ColorHexNoteKind {
     Base,
     Srgb,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorHexNote {
     pub kind: ColorHexNoteKind,
     pub text: Arc<str>,
     pub tip: Option<Arc<str>>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorValueView {
     pub text: String,
     pub edit: String,
     pub name: Arc<str>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorFormChoice {
     pub form: ColorForm,
     pub label: Arc<str>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorRowView {
     pub form: ColorForm,
     pub label: Arc<str>,
@@ -384,7 +385,7 @@ pub struct ColorRowView {
     pub values: [ColorValueView; 3],
     pub copy: String,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorEditorView {
     pub dialog: crate::DialogIntent,
     pub route: ColorEditorRoute,
@@ -537,6 +538,11 @@ impl ColorEditor {
                 }
             }
             ColorEditorAction::Scrub { target, pixels, speed } => self.scrub(target, pixels, speed),
+            ColorEditorAction::Step { target, steps, speed } => {
+                self.scrub(target, steps * 2., speed)?;
+                self.scrub = None;
+                Ok(())
+            }
             ColorEditorAction::EndScrub { cancel } => {
                 if let Some(scrub) = self.scrub.take() && cancel {
                     self.picker = scrub.picker;

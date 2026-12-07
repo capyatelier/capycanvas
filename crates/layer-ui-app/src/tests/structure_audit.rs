@@ -562,7 +562,7 @@ use crate::dialogs::{DialogItem, OpenDialog};
 
 fn dialog_name(dialog: &OpenDialog<'_>) -> &'static str {
     match dialog {
-        OpenDialog::NewDrawing(_) => "NewDrawing", OpenDialog::Preferences(_) => "Preferences", OpenDialog::ToolPicker(_) => "ToolPicker",
+        OpenDialog::NewDrawing(..) => "NewDrawing", OpenDialog::Preferences(_) => "Preferences", OpenDialog::ToolPicker(_) => "ToolPicker",
         OpenDialog::ToolbarManager(_) => "ToolbarManager", OpenDialog::CanvasSize(_) => "CanvasSize", OpenDialog::ImageSize(_) => "ImageSize",
         OpenDialog::Export(_) => "Export", OpenDialog::Properties(_) => "Properties", OpenDialog::Workspace(_) => "Workspace",
         OpenDialog::ColorEditor(..) => "ColorEditor", OpenDialog::Refine(_) => "Refine", OpenDialog::Separation(_) => "Separation",
@@ -574,10 +574,10 @@ fn dialog_name(dialog: &OpenDialog<'_>) -> &'static str {
 
 fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
     match dialog {
-        OpenDialog::NewDrawing(view) => view.dialog, OpenDialog::Preferences(view) => view.dialog, OpenDialog::ToolPicker(view) => view.dialog,
+        OpenDialog::NewDrawing(view, _) => view.dialog, OpenDialog::Preferences(view) => view.dialog, OpenDialog::ToolPicker(view) => view.dialog,
         OpenDialog::ToolbarManager(view) => view.dialog, OpenDialog::CanvasSize(view) => view.dialog, OpenDialog::ImageSize(view) => view.dialog,
         OpenDialog::Export(view) => view.view.dialog, OpenDialog::Properties(view) => view.view.dialog, OpenDialog::Workspace(view) => view.dialog.unwrap_or(layer_ui::DialogIntent::editor(None)),
-        OpenDialog::ColorEditor(view, _) => view.editor.dialog, OpenDialog::Refine(view) => view.dialog, OpenDialog::Separation(view) => view.dialog,
+        OpenDialog::ColorEditor(view, _) => view.form.editor.dialog, OpenDialog::Refine(view) => view.dialog, OpenDialog::Separation(view) => view.dialog,
         OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Interpret { dialog, .. }) => *dialog, OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Package { summary, .. }) => summary.dialog, OpenDialog::Source(view) => view.dialog, OpenDialog::ColorChange(view) => view.dialog,
         OpenDialog::ProfileManager(view) => view.dialog, OpenDialog::PalettePrompt(view) => view.dialog, OpenDialog::ToolbarPrompt(view) => view.dialog,
         OpenDialog::PaperPicker(view) => view.picker.dialog,

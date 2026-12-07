@@ -62,7 +62,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let picked = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.color_editor.as_deref())
-        .and_then(|editor| Some((editor.strip.clone()?, editor.copy.picking_strip.clone()))));
+        .and_then(|editor| Some((editor.strip.clone()?, editor.form.copy.picking_strip.clone()))));
     let strip = picked.as_ref().map(|(strip, tip)| (strip, &**tip));
     let placement = strip.map(|_| inputs.read(|ctx| {
         let (state, frame) = (ctx.state(), ctx.frame());

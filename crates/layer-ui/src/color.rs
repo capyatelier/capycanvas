@@ -252,7 +252,7 @@ struct ColorCoordinates {
 
 /// Derived presentation data for native hosts. Geometry is normalized to a
 /// unit square; hosts scale it and render gradients without converting colors.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorPanelView {
     pub hdr: bool,
     pub out_of_gamut: bool,
@@ -284,7 +284,7 @@ pub struct ColorPanelView {
     pub front_swatch: ColorSlot,
     pub swatches: [ColorSwatchView; 3],
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorComponentView {
     pub label: &'static str,
     pub name: std::sync::Arc<str>,
@@ -296,7 +296,7 @@ pub(crate) const PAINT_SLOTS: [(ColorSlot, crate::MessageId); 3] = [
     (ColorSlot::Background, crate::MessageId::COMMANDS_BACKGROUND_COLOR),
     (ColorSlot::Transparent, crate::MessageId::COMMANDS_TRANSPARENT_PAINT),
 ];
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct ColorSwatchView {
     pub slot: ColorSlot,
     pub label: std::sync::Arc<str>,
@@ -1526,7 +1526,7 @@ impl ColorPanelLayout {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct ColorWheelGeometry {
     pub center: [f32; 2],
     pub outer: f32,

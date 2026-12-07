@@ -98,9 +98,11 @@ iPadOS report pixels without a known PPI. The shared constructor applies the
 2. While `UiState.new_drawing` is present, the host presents it and sends a
    `NewDrawingAction` for every input. It renders again whenever the HOST
    region changes.
-3. The host keeps its own color editor for the paper color, like Edit Color,
-   and reports each value with `PaperColorValue`. Everything else, including
-   when Transparent switches back to Color, is decided by the session.
+3. The paper color drawer holds a color editor session like Edit Color's and
+   publishes its form in `PaperColorDrawerView.form`; the host sends each edit
+   as `NewDrawingAction::Color`. The GTK reference keeps its own editor and
+   reports each value with `PaperColorValue`. Everything else, including when
+   Transparent switches back to Color, is decided by the session.
 4. `Create` validates against the device's current limits, records the preset
    as recent and leaves a `NewDrawingOrder` with the setup, the name, the paper
    material and the limits. The host builds the drawing from it on its worker

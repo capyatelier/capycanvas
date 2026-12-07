@@ -72,6 +72,7 @@ pub enum FormControl<'a, I> {
     Badge(&'a str),
     Tile(FormEntry<'a>),
     Pair { swatches: [FormSwatch; 2], captions: [&'a str; 2] },
+    Patch(FormSwatch),
     Summary(FormEntry<'a>),
     Card(FormEntry<'a>),
 }
@@ -212,12 +213,13 @@ pub enum FormBlock<'a, I> {
     Strip { id: I, entries: Vec<FormEntry<'a>> },
     Tiles { id: I, entries: Vec<FormEntry<'a>>, size: TileSize },
     Comparison { labels: [&'a str; 2], textures: Option<[u64; 2]>, aspect: f32 },
-    Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<&'a str>, layout: SwatchLayout, editor: Option<FormSwatchEditor<'a, I>> },
+    Swatches { id: I, chips: Vec<FormChip<'a>>, add: Option<(&'a str, bool)>, layout: SwatchLayout, editor: Option<FormSwatchEditor<'a, I>> },
     Picker { id: I, stage: ColorStage<'a> },
     Curve { id: I, curve: CurveEditor<'a>, square: bool, readouts: Option<[FormField<'a, I>; 2]>, reset: &'a str },
     Image { texture: Option<u64>, aspect: f32 },
     Inline { cells: Vec<FormCell<'a, I>>, spacing: CellSpacing },
     Panes { lead: Form<'a, I>, main: Form<'a, I>, minimum: [f32; 2] },
+    Faded(Form<'a, I>),
     Preview { id: I, entry: FormEntry<'a>, note: &'a str, sizes: [PreviewSize; 2] },
 }
 
@@ -230,7 +232,7 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
-            Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Break => hash_key((kind, index)),
+            Self::Comparison { .. } | Self::Image { .. } | Self::Panes { .. } | Self::Faded(_) | Self::Break => hash_key((kind, index)),
         }
     }
 }
@@ -307,6 +309,7 @@ impl Metrics {
             FormControl::Card(entry) => self.boxed_entry_height(entry),
             FormControl::Status { .. } | FormControl::Badge(_) => self.detail.line_height,
             FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
+            FormControl::Patch(_) => self.f.pair_patch[1],
             FormControl::FlatMenu(_) => self.f.flat_menu_height,
             FormControl::Eyedropper(_) => self.f.pick_button[0],
             FormControl::Fields(fields, _) if readouts(fields) => self.f.readout_height[usize::from(fields.iter().any(|f| f.readout.is_some_and(|r| r.large)))],
@@ -479,6 +482,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Badge("") => 0.0,
             FormControl::Badge(text) => ctx.measure_text(text, m.detail, None).width.ceil() + m.f.badge[0] * 2.0,
             FormControl::Pair { .. } => m.f.pair_patch[0] * 2.0,
+            FormControl::Patch(_) => m.f.pair_patch[0],
             FormControl::Tile(entry) | FormControl::Summary(entry) => m.f.tile_thumb + m.f.caption_gap + m.f.tile_pad[0] + m.f.tile_pad[1]
                 + ctx.measure_text(entry.label, m.heading, None).width.ceil().max(ctx.measure_text(entry.detail, m.detail, None).width.ceil()),
         };
@@ -615,6 +619,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let heights = [lead.layout_in(ctx, theme, lead_area.width, &narrow).height, main.layout_in(ctx, theme, main_area.width, &narrow).height];
                     if narrow.narrow { heights[0] + m.f.pane_gap + heights[1] } else { heights[0].max(heights[1]) }
                 }
+                FormBlock::Faded(form) => form.layout_in(ctx, theme, w, &m).height,
                 FormBlock::Preview { sizes, note, .. } => m.preview_height(sizes, note),
             };
             out.slots.push(FormSlot { area: Rect::new(x, y, w, height), card: open, separator, edges: [first, false], suffix: false });
@@ -779,6 +784,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let rows = binding.rows.take();
                     lead.paint_in(ctx, theme, Rect::new(area.x + lead_area.x, area.y, lead_area.width, lead_height), &narrow, binding);
                     main.paint_in(ctx, theme, Rect::new(area.x + main_area.x, area.y + main_top, main_area.width, (area.height - main_top).max(0.0)), &narrow, binding);
+                    binding.rows = rows;
+                }
+                FormBlock::Faded(form) => {
+                    let rows = binding.rows.take();
+                    ctx.with_opacity(m.f.faded_opacity, |ctx| form.paint_in(ctx, theme, area, &m, binding));
                     binding.rows = rows;
                 }
                 FormBlock::Preview { id, entry, note, sizes } => paint_preview(ctx, theme, &m, binding, FormPart { item: *id, target: FormTarget::Activate }, entry, note, m.preview_size(sizes), area),
@@ -978,9 +988,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         });
                         paint_chip(ctx, theme, chip, cell, state, *layout);
                     }
-                    if let Some(label) = add {
+                    if let Some((label, enabled)) = add {
                         let cell = m.chip(area, chips.len());
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, true, MountedFocus::Button,
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, cell, *enabled, MountedFocus::Button,
                             |r| labeled_node(Role::Button, "", *label, Some(r)));
                         Button::new(CapyButton::Standard, cell).icon("list-add-symbolic").state(state).paint(ctx, theme);
                     }
@@ -1441,6 +1451,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     ctx.declare(line).text(*caption, m.detail, m.dim, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
                 }
                 ctx.declare(frame).radius(radius).border(Border::new(theme.palette.border, theme.metrics.border.thin)).finish();
+            }
+            FormControl::Patch(swatch) => {
+                let [width, height] = m.f.pair_patch;
+                let patch = Rect::new(control.x, control.y + ((control.height - height) * 0.5).round(), width, height);
+                ctx.declare(patch).radius(theme.metrics.radius.control).fill(swatch.color).border(Border::new(theme.palette.border, theme.metrics.border.thin)).finish();
             }
             FormControl::Tile(entry) => {
                 let tile = Rect::new(control.x, control.y + ((control.height - m.control_height(&row.control)) * 0.5).round(), control.width, m.control_height(&row.control));

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 macro_rules! copy_struct {
     ($name:ident { $($field:ident: $message:ident $(=> $argument:ident)?,)* } $(; $($dialog:ident = $intent:expr),* $(,)?)?) => {
-        #[derive(Clone, Debug, Serialize)]
+        #[derive(Clone, Debug, PartialEq, Serialize)]
         pub struct $name { $(pub $field: Arc<str>,)* $($(pub $dialog: crate::DialogIntent,)*)? }
         impl $name {
             pub(crate) fn new(l: &Localizer) -> Self { Self { $($field: copy_struct!(@value l, $message $(, $argument)?),)* $($($dialog: $intent,)*)? } }

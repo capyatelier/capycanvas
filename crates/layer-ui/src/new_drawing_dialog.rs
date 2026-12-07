@@ -1,9 +1,10 @@
 //! The New drawing dialog, owned by the session while its New request waits.
 //! Hosts open it with the screen they show it on, present
-//! `NewDrawingDialogView`, keep their own color editor for the paper color and
-//! send `NewDrawingAction`s. Create records the preset and leaves a
+//! `NewDrawingDialogView` with the paper color drawer's editor form and send
+//! `NewDrawingAction`s. Create records the preset and leaves a
 //! `NewDrawingOrder` for the host's project preparation.
 use super::*;
+use super::color_editor_dialog::ColorEditorSession;
 use crate::paper_library::PaperMaterial;
 use layer_core::BlendSpace;
 use layer_core::color::{RgbColor, RgbSpace, SampleDepth};
@@ -47,6 +48,7 @@ pub enum NewDrawingAction {
     ImportPaper,
     UsePaper,
     PaperColorValue { color: RgbColor },
+    Color { action: ColorEditorAction },
     Transparent { transparent: bool },
     AddPaperColor,
     RemovePaperColor { index: usize },
@@ -239,6 +241,7 @@ pub struct PaperColorDrawerView {
     pub palette: Vec<PaperColorChoice>,
     pub count: String,
     pub can_add: bool,
+    pub form: Option<Box<ColorEditorFormView>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -292,9 +295,18 @@ struct Browser {
 }
 
 struct PaperColorDraft {
-    value: RgbColor,
+    session: ColorEditorSession,
     transparent: bool,
     from: Option<RgbColor>,
+}
+
+impl PaperColorDraft {
+    fn value(&self) -> RgbColor { self.session.editor.value() }
+
+    fn edit(&mut self, action: ColorEditorAction) {
+        self.session.apply(action);
+        if self.transparent && self.from != Some(self.value()) { (self.transparent, self.from) = (false, None); }
+    }
 }
 
 struct PaperDraft {
@@ -305,7 +317,7 @@ struct PaperDraft {
 enum Drawer {
     Presets(Browser),
     Paper(PaperDraft),
-    PaperColor(PaperColorDraft),
+    PaperColor(Box<PaperColorDraft>),
 }
 
 pub(super) struct NewDrawingDialog {
@@ -454,12 +466,14 @@ impl NewDrawingDialog {
             },
             Drawer::PaperColor(draft) => {
                 let palette = catalog.settings.paper_palette();
+                let value = draft.value();
                 NewDrawingDrawerView::PaperColor(PaperColorDrawerView {
-                    color: draft.value,
+                    color: value,
                     transparent: draft.transparent,
                     count: palette.len().to_string(),
-                    can_add: !draft.transparent && palette.len() < MAX_PAPER_COLORS && !palette.contains(&opaque(draft.value)),
-                    palette: palette.into_iter().map(|color| PaperColorChoice { name: paper_color_name(color, l), selected: !draft.transparent && color == draft.value, color }).collect(),
+                    can_add: !draft.transparent && palette.len() < MAX_PAPER_COLORS && !palette.contains(&opaque(value)),
+                    palette: palette.into_iter().map(|color| PaperColorChoice { name: paper_color_name(color, l), selected: !draft.transparent && color == value, color }).collect(),
+                    form: draft.session.form(l).map(Box::new),
                 })
             }
         }
@@ -513,6 +527,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.new_drawing = None;
                 Ok(())
             }
+            NewDrawingAction::PaperColor => {
+                let dialog = self.new_drawing.as_mut().ok_or("New drawing is not open")?;
+                let paper = &dialog.draft.setup.paper;
+                if paper.texture.is_none() { return Err(self.state.localization.text(MessageId::DOCUMENTS_NO_PAPER).to_string()); }
+                let editor = ColorEditor::for_color(self.state.display_colors(), paper.color, true).map_err(|error| error.message(&self.state.localization))?;
+                let (transparent, from) = (paper.transparent, paper.transparent.then(|| editor.value()));
+                dialog.drawer = Some(Drawer::PaperColor(Box::new(PaperColorDraft { session: ColorEditorSession::new(editor), transparent, from })));
+                Ok(())
+            }
             NewDrawingAction::Back if self.new_drawing.as_ref().is_some_and(|dialog| dialog.drawer.is_none()) => {
                 self.new_drawing = None;
                 Ok(())
@@ -551,7 +574,7 @@ impl NewDrawingDialog {
         let apply = |settings: &mut NewDocumentSettings, action| settings.apply(action).map_err(|error: NewDocumentError| error.message(l));
         let finite = |value: f64| if value.is_finite() { Ok(value) } else { Err(NewDocumentError::CanvasSize.message(l)) };
         match action {
-            NewDrawingAction::Open { .. } | NewDrawingAction::ImportPaper | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
+            NewDrawingAction::Open { .. } | NewDrawingAction::ImportPaper | NewDrawingAction::PaperColor | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
             NewDrawingAction::Name { text } => self.name = text,
             NewDrawingAction::Width { value } => self.draft.apply(NewDrawingEdit::Width(finite(value)?)),
             NewDrawingAction::Height { value } => self.draft.apply(NewDrawingEdit::Height(finite(value)?)),
@@ -573,11 +596,6 @@ impl NewDrawingDialog {
             NewDrawingAction::Paper => {
                 let paper = &self.draft.setup.paper;
                 self.drawer = Some(Drawer::Paper(PaperDraft { picked: paper.texture.clone(), relief: paper.relief }));
-            }
-            NewDrawingAction::PaperColor => {
-                let paper = &self.draft.setup.paper;
-                if paper.texture.is_none() { return Err(l.text(MessageId::DOCUMENTS_NO_PAPER).to_string()); }
-                self.drawer = Some(Drawer::PaperColor(PaperColorDraft { value: paper.color, transparent: paper.transparent, from: paper.transparent.then_some(paper.color) }));
             }
             NewDrawingAction::CloseDrawer => self.drawer = None,
             NewDrawingAction::Back => match &mut self.drawer {
@@ -656,17 +674,16 @@ impl NewDrawingDialog {
             }
             NewDrawingAction::PaperColorValue { color } => {
                 color.validate()?;
-                let draft = self.paper_color()?;
-                draft.value = color;
-                if draft.transparent && draft.from != Some(color) { (draft.transparent, draft.from) = (false, None); }
+                self.paper_color()?.edit(ColorEditorAction::Color { color });
             }
+            NewDrawingAction::Color { action } => self.paper_color()?.edit(action),
             NewDrawingAction::Transparent { transparent } => {
                 let draft = self.paper_color()?;
-                (draft.transparent, draft.from) = (transparent, transparent.then_some(draft.value));
+                (draft.transparent, draft.from) = (transparent, transparent.then_some(draft.value()));
             }
             NewDrawingAction::AddPaperColor => {
                 let draft = self.paper_color()?;
-                let color = opaque(draft.value);
+                let color = opaque(draft.value());
                 let mut colors = settings.paper_palette();
                 if !draft.transparent && !colors.contains(&color) {
                     colors.push(color);
@@ -682,7 +699,8 @@ impl NewDrawingDialog {
             }
             NewDrawingAction::UsePaperColor => {
                 let draft = self.paper_color()?;
-                let edit = NewDrawingEdit::PaperColor { color: draft.value, transparent: draft.transparent };
+                if let Some(problem) = draft.session.problem(l) { return Err(problem); }
+                let edit = NewDrawingEdit::PaperColor { color: draft.value(), transparent: draft.transparent };
                 self.draft.apply(edit);
                 self.drawer = None;
             }

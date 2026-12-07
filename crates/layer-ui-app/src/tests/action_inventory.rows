@@ -266,7 +266,7 @@ NDR-12|new drawing|paper texture tile (Cold press)|tap|opens the paper texture p
 NDR-13|new drawing|paper colour tile (Natural white)|tap|opens the paper colour drawer|new_drawing.rs:1278/1152|newdrawing|label:Natural white|O:label:Use Color
 NDR-14|new drawing|paper colour swatch|secondary|opens the swatch menu|new_drawing.rs:1200|newdrawing>tap@label:Natural white|label:Natural white|M
 NDR-15|new drawing|paper colour swatch|hold|touch hold opens the swatch menu|new_drawing.rs:1204|newdrawing>tap@label:Natural white|label:Natural white|M
-NDR-16|new drawing|Add paper colour tile|tap|adds a paper colour|new_drawing.rs:1211|newdrawing>tap@label:Natural white|label:Add*colo*|A:PaperColor
+NDR-16|new drawing|Add paper colour tile|tap|adds a paper colour|new_drawing.rs:1211|newdrawing>tap@label:Natural white>type:C0FFEE@label:Hex|label:Add*colo*|A:AddPaperColor
 NDR-17|new drawing|Delete paper colour menu item|tap|deletes the saved paper colour|new_drawing.rs:1224|newdrawing>tap@label:Natural white>secondary@label:Cream|id:menu-delete|A:RemovePaperColor
 NDR-18|new drawing|paper relief scale|type:50|sets the paper texture relief|new_drawing.rs:1341|newdrawing>tap@label:Cold press|label:Texture visibility|A:NewDrawing
 NDR-19|new drawing|Use paper button|tap|applies the paper choice|new_drawing.rs:1345|newdrawing>tap@label:Cold press|label:Use Texture|A:NewDrawing

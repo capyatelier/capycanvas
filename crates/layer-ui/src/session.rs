@@ -119,7 +119,7 @@ pub use image_size::{ImageResample, ImageResampleChoice, ImageSizeAction, ImageS
 mod new_drawing_dialog;
 #[path = "color_editor_dialog.rs"]
 mod color_editor_dialog;
-pub use color_editor_dialog::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorPickStrip};
+pub use color_editor_dialog::{ColorChipView, ColorEditTarget, ColorEditorDialogAction, ColorEditorDialogView, ColorEditorField, ColorEditorFormView, ColorPickStrip};
 #[path = "palette_prompt.rs"]
 mod palette_prompt;
 pub use palette_prompt::{PalettePromptAction, PalettePromptView};
