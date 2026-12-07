@@ -3711,15 +3711,21 @@ impl Worker {
         } else {
             let wake = self.wake.clone();
             let owner = self.presented_chrome.owner;
+            let holds = self.last_canvas_epoch.is_none_or(|last| last[0] != epoch[0]);
+            let held = holds.then_some(epoch);
             let mut admitted = false;
             let mut target = Some(aim);
             #[cfg(any(test, feature = "test-support"))]
             let mut timing = timing;
             wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
                 admitted = true;
-                self.present_to_surface(view, Some(epoch), target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+                self.present_to_surface(view, held, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
             })?;
-            if !admitted {
+            if admitted && !holds {
+                self.last_canvas_epoch = Some(epoch);
+            } else if !admitted && !holds {
+                self.present_to_surface(view, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+            } else if !admitted {
                 self.pending_present = false;
                 self.geometry_changed = false;
             }

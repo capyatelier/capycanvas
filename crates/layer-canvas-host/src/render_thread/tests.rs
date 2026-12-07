@@ -2216,6 +2216,67 @@ impl QuietWorker {
     }
 }
 
+fn paired_worker() -> QuietWorker {
+    QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, |harness| {
+        harness.submit_doc(&[], true);
+        harness.worker.release_chrome(0)();
+        harness.worker.release_canvas_epoch(2, 0);
+        harness.worker.release_canvas_epoch(3, 1);
+        harness.worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+        harness.worker.release_canvas_epoch(3, 0);
+        let status = harness.worker.chrome_status().clone();
+        let owner = status.owner();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while status.state() != crate::glass::ChromeState::Visible(owner, 0) && std::time::Instant::now() < deadline {
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
+        }
+        harness.worker.release_canvas_epoch(3, 0);
+    })
+}
+
+fn presents_next_frame(harness: &mut QuietWorker, offset: Option<f32>) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let mut submitted = offset.is_none();
+    while std::time::Instant::now() < deadline {
+        let _ = harness.worker.ready();
+        if let Some(offset) = offset.filter(|_| !submitted && harness.worker.can_submit()) {
+            harness.view.document_to_surface[4] = offset;
+            harness.submit_doc(&[], false);
+            submitted = true;
+        }
+        if submitted && harness.presented_rx.try_recv().is_ok() {
+            return true;
+        }
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(2));
+    }
+    false
+}
+
+#[test]
+fn a_chrome_change_while_navigating_keeps_canvas_frames_presenting_without_the_pairing_hold() {
+    let mut harness = paired_worker();
+    assert!(presents_next_frame(&mut harness, Some(1.)) && presents_next_frame(&mut harness, Some(2.)), "panning presents every frame");
+    harness.worker.chrome = 1;
+    harness.worker.present_chrome().unwrap();
+    let presented: Vec<bool> = (3..7).map(|offset| presents_next_frame(&mut harness, Some(offset as f32))).collect();
+    harness.stop();
+    assert_eq!(presented, [true; 4], "a chrome change while panning does not hold the canvas for the window's commit");
+}
+
+#[test]
+fn a_chrome_only_change_on_a_still_canvas_presents_without_the_pairing_hold() {
+    let mut harness = paired_worker();
+    std::thread::sleep(Duration::from_millis(100));
+    harness.worker.chrome = 1;
+    harness.worker.present_chrome().unwrap();
+    let chrome = presents_next_frame(&mut harness, None);
+    std::thread::sleep(Duration::from_millis(100));
+    let presented: Vec<bool> = (1..4).map(|offset| presents_next_frame(&mut harness, Some(offset as f32))).collect();
+    harness.stop();
+    assert!(chrome, "the canvas presents the new chrome");
+    assert_eq!(presented, [true; 3], "chrome without canvas-anchored content never waits for the window's commit");
+}
+
 #[test]
 fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback() {
     use crate::glass::ChromeState;
