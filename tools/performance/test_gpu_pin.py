@@ -37,9 +37,12 @@ class Picker(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gpu_pin.short_bus("renderD129")
 
-    def test_benches_never_default_to_the_display_gpu_and_tests_overflow_to_it(self):
+    def test_neither_benches_nor_tests_use_the_display_gpu_unless_tests_opt_in(self):
         self.assertEqual(self.buses("bench"), ["c1:00.0", "21:00.0"])
-        self.assertEqual(self.buses("test"), ["c1:00.0", "21:00.0", "f1:00.0"])
+        self.assertEqual(self.buses("test"), ["c1:00.0", "21:00.0"])
+        with patch.dict(os.environ, {"CAPY_GPU_ALLOW_DISPLAY": "1"}):
+            self.assertEqual(self.buses("test"), ["c1:00.0", "21:00.0", "f1:00.0"])
+            self.assertEqual(self.buses("bench"), ["c1:00.0", "21:00.0"])
 
     def test_the_least_busy_gpu_comes_first(self):
         self.hold("c1:00.0", "test")
@@ -51,7 +54,9 @@ class Picker(unittest.TestCase):
             self.assertEqual(gpu_pin.pick("bench", "auto").bus, "21:00.0")
             self.assertEqual(gpu_pin.pick("test", "auto").bus, "21:00.0")
             self.hold("21:00.0", "bench")
-            self.assertEqual(gpu_pin.pick("test", "auto").bus, "f1:00.0")
+            self.assertNotEqual(gpu_pin.pick("test", "auto").bus, "f1:00.0")
+            with patch.dict(os.environ, {"CAPY_GPU_ALLOW_DISPLAY": "1"}):
+                self.assertEqual(gpu_pin.pick("test", "auto").bus, "f1:00.0")
 
     def test_shared_holders_share_a_gpu_and_block_a_bench(self):
         self.hold("c1:00.0", "test")

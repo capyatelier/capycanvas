@@ -6,7 +6,7 @@
   gpu-pick run bench|test [--gpu auto|INDEX|PCI] [--timeout SECONDS] -- COMMAND...
 
 A bench holds the GPU's lock exclusively and never lands on the display GPU unless
-named; a test holds it shared and uses the display GPU only when no other GPU
+named; a test holds it shared and uses the display GPU only when CAPY_GPU_ALLOW_DISPLAY=1 and no other GPU
 can take it. INDEX is the LAYER_GPU_INDEX (Vulkan) index. `run` waits for the
 lock, exports CAPY_BENCH_GPU (the PCI address that workspace-motion.sh pins its
 private Mutter to) and, for tests, LAYER_GPU_INDEX, then execs COMMAND holding
@@ -137,7 +137,8 @@ def named(spec, available):
 
 def preference(kind, available):
     quiet = sorted((gpu for gpu in available if not gpu.display), key=Gpu.load)
-    return quiet if kind == "bench" else quiet + [gpu for gpu in available if gpu.display]
+    display_ok = kind == "test" and os.environ.get("CAPY_GPU_ALLOW_DISPLAY") == "1"
+    return quiet + [gpu for gpu in available if gpu.display] if display_ok else quiet
 
 
 def try_lock(gpu, kind):
