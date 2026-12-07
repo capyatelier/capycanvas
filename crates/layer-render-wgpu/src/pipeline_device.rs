@@ -117,7 +117,7 @@ pub(crate) struct PipelineDevice {
     pub blend_pipelines: std::sync::Arc<std::sync::Mutex<std::sync::Weak<super::portable_blend::Pipelines>>>,
     pub tone_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::analysis_compute::Pipelines>>>,
     pub dehaze_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::analysis_compute::Pipelines>>>,
-    pub watercolor_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::watercolor::Pipelines>>>,
+    pub watercolor_pipelines: std::sync::Arc<[std::sync::OnceLock<std::sync::Arc<super::watercolor::Pipelines>>; 2]>,
     pub timestamp_marker: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::frame_timing::MarkerPipeline>>>,
     pub bounds_pipeline: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::thumbnails::BoundsPipeline>>>,
     pub levels_pipeline:std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::snapshot::levels::LevelsPipeline>>>,

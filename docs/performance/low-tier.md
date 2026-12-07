@@ -2351,6 +2351,24 @@ same straight, steady-run and four-sample limits. Contact GPU time per draw fell
 | Detail Round 32 px, R5 scene strokes | 61.2 → 59.8 |
 | Detail Round 20 px, ten-second tier stroke | 2.00 → 2.00 |
 
+### Watercolor wet cells at 8 px on low-tier GPUs
+
+Measured 2026-12-06 with three quiet trials per row against `d60c96ddcf`, using the
+same completed-update count. TCL TAB 11 Gen 2 runs Watercolor on 8 px wet cells. Its
+20 px flow grid, document pages and paper grain stay at full size. Contact GPU time
+per dab fell 60–70% on the broad strokes, while the 8 px bake costs 2.2–2.7× more
+per document pixel than the 4 px one. The runs used `27f072a86b`, before the review
+fixes widened the 8 px bake margin.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U1/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 1.60 → 3.30 |
+| Owner diagonal 479 px | 1.09 → 3.10 |
+| Owner scrub 396 px | 2.00 → 9.99 |
+| Detail Round 32 px, R5 scene strokes | 59.1 → 59.8 |
+| Detail Round 20 px, ten-second tier stroke | 2.00 → 2.30 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

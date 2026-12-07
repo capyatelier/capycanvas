@@ -1348,9 +1348,11 @@ impl WgpuRasterizer {
     }
     fn from_factory_inner(factory: RendererFactory, device: PipelineDevice, initialization: Initialization) -> Result<Box<Self>, GpuRasterError> {
         let (adapter, queue) = (factory.adapter().clone(), factory.queue().clone());
-        if adapter.get_info().device_type == wgpu::DeviceType::Cpu && !software_adapter_tests() {
+        let adapter_info = adapter.get_info();
+        if adapter_info.device_type == wgpu::DeviceType::Cpu && !software_adapter_tests() {
             return Err(GpuRasterError::HardwareAdapterRequired);
         }
+        let wet_pitch = watercolor::pitch_for_adapter(&adapter_info);
         let (mut device, recipes) = factory.resources(&device);
         let memory = memory::Memory::new(&factory, &device.source_samples);
         device.resource_limit = memory.resource_limit();
@@ -1619,7 +1621,7 @@ impl WgpuRasterizer {
             preview_damage: PixelRect::EMPTY,
             preview_footprint: std::collections::BTreeSet::new(),
             preview_layer_id: None,
-            wet: Default::default(),
+            wet: watercolor::Wet::new(wet_pitch),
             wet_plan: Default::default(),
             wet_reservation: None,
             wet_legacy: Vec::new(),

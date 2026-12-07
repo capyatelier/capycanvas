@@ -1,4 +1,4 @@
-use super::{DispatchList, Plane, SLOT_CELLS};
+use super::{CellPitch, DispatchList, Plane, CELL_PIXELS, SLOT_CELLS, TILE_PIXELS};
 use crate::{
     deferred::Deferred,
     submission::{CommandEncoder, Submission},
@@ -415,8 +415,9 @@ pub(crate) struct CoarsePipelines {
 }
 
 impl CoarsePipelines {
-    pub(crate) fn new(device: &PipelineDevice) -> Self {
-        let module = Deferred::wgsl(device, "Watercolor coarse simulation", include_str!("coarse.wgsl").to_owned());
+    pub(crate) fn new(device: &PipelineDevice, pitch: CellPitch) -> Self {
+        let source = format!("{}\n{}", pitch.shader_header(), include_str!("coarse.wgsl"));
+        let module = Deferred::wgsl(device, "Watercolor coarse simulation", source);
         let (layouts, pipelines) = COARSE_ENTRIES
             .iter()
             .map(|&(name, bindings)| {
@@ -471,20 +472,19 @@ impl CoarseAtlas {
     }
 }
 
-pub(crate) fn doc_cells(extent: [u32; 2]) -> [u32; 2] {
-    [extent[0].div_ceil(4), extent[1].div_ceil(4)]
+pub(crate) fn doc_cells(extent: [u32; 2], pitch: CellPitch) -> [u32; 2] {
+    let px = pitch.cell_pixels();
+    [extent[0].div_ceil(px), extent[1].div_ceil(px)]
 }
 
 pub(crate) fn doc_coarse(extent: [u32; 2]) -> [u32; 2] {
-    let fine = doc_cells(extent);
-    [(fine[0] / COARSE_F).max(1), (fine[1] / COARSE_F).max(1)]
+    [(extent[0].div_ceil(CELL_PIXELS) / COARSE_F).max(1), (extent[1].div_ceil(CELL_PIXELS) / COARSE_F).max(1)]
 }
 
 pub(crate) fn grid_dims(extent: [u32; 2]) -> ([u32; 2], [u32; 2]) {
-    let df = doc_cells(extent);
     let dc = doc_coarse(extent);
     (
-        [df[0].div_ceil(SLOT_CELLS).max(1), df[1].div_ceil(SLOT_CELLS).max(1)],
+        [extent[0].div_ceil(TILE_PIXELS).max(1), extent[1].div_ceil(TILE_PIXELS).max(1)],
         [dc[0].div_ceil(COARSE_TILE).max(1), dc[1].div_ceil(COARSE_TILE).max(1)],
     )
 }
@@ -517,6 +517,7 @@ pub(crate) struct CoarsePhase {
 
 #[derive(Clone)]
 pub(crate) struct CoarseState {
+    pitch: CellPitch,
     atlas: CoarseAtlas,
     max_rows: u32,
     tiles: BTreeMap<[u32; 2], u32>,
@@ -545,13 +546,14 @@ pub(crate) struct CoarseState {
 }
 
 impl CoarseState {
-    pub(crate) fn new(device: &PipelineDevice, extent: [u32; 2], max_texture_dim: u32, fine_capacity: u32, initial_rows: u32) -> Self {
+    pub(crate) fn new(device: &PipelineDevice, extent: [u32; 2], max_texture_dim: u32, fine_capacity: u32, initial_rows: u32, pitch: CellPitch) -> Self {
         let max_rows = (max_texture_dim / COARSE_TILE).max(1);
         let rows = initial_rows.max(1).next_power_of_two().min(max_rows);
         let atlas = CoarseAtlas::new(device, rows);
         let cap = atlas.capacity();
         let (fine_grid_dim, coarse_grid_dim) = grid_dims(extent);
         Self {
+            pitch,
             max_rows,
             tiles: BTreeMap::new(),
             occupants: vec![None; cap as usize],
@@ -830,8 +832,9 @@ impl CoarseState {
         moving: bool,
         run_sync: bool,
     ) -> Result<(), GpuRasterError> {
-        let df = doc_cells(extent);
+        let df = doc_cells(extent, self.pitch);
         let dc = doc_coarse(extent);
+        let groups = self.pitch.slot_cells() / 8;
         let tile_count: u32 = resident.counts.iter().copied().sum();
         let mut cparam_words = [
             df[0], df[1], dc[0], dc[1],
@@ -866,7 +869,7 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), cur.state.resource(), link.resource(),
                 carry_f16[0].resource(), carry_f16[2].resource(),
             ]);
-            run(encoder, CoarseEntry::CarryPrep, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryPrep, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -875,7 +878,7 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), flux_b.resource(),
                 carry_f16[0].resource(), carry_f16[1].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryFwdFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdFast, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -884,7 +887,7 @@ impl CoarseState {
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
                 flux_b.resource(), carry_f16[0].resource(), carry_f16[1].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryFwdHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdHw, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -893,7 +896,7 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), cur.state.resource(), flux_b.resource(), flux_a.resource(),
                 carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryMcFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcFast, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -902,7 +905,7 @@ impl CoarseState {
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
                 cur.state.resource(), flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryMcHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcHw, &g, [groups, groups, count]);
         }
         let mut chunk_base = 0u32;
         for chunk in 0..resident.counts.len() {
@@ -935,7 +938,7 @@ impl CoarseState {
                 cur.state.resource(), cur.pops.resource(), cur.deposit.resource(), link.resource(), flux_a.resource(),
                 spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), act_r32.resource(),
             ]);
-            run(encoder, CoarseEntry::CarryApplyFull, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryApplyFull, &g, [groups, groups, count]);
         }
         if run_sync {
             let plane_bytes = reach_dirty.size() / 4;
@@ -975,8 +978,9 @@ impl CoarseState {
         activity: &wgpu::Buffer,
         reach_dirty: &wgpu::Buffer,
     ) -> Result<(), GpuRasterError> {
-        let df = doc_cells(extent);
+        let df = doc_cells(extent, self.pitch);
         let dc = doc_coarse(extent);
+        let groups = self.pitch.slot_cells() / 8;
         let tile_count: u32 = resident.counts.iter().copied().sum();
         let cparam_words = [
             df[0], df[1], dc[0], dc[1],
@@ -1011,7 +1015,7 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), cur.state.resource(), link.resource(),
                 carry_f16[0].resource(), carry_f16[1].resource(),
             ]);
-            run(encoder, CoarseEntry::CarryPrep, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryPrep, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -1020,7 +1024,7 @@ impl CoarseState {
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(),
                 carry_f16[1].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryMfB1, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMfB1, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -1030,7 +1034,7 @@ impl CoarseState {
                 cur.state.resource(), link.resource(), self.atlas.u[up].resource(), self.atlas.u[up_alt].resource(),
                 carry_f16[2].resource(), carry_f16[1].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryDisp, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryDisp, &g, [groups, groups, count]);
         }
         let spare = &fields[1 - fine_parity];
         for chunk in 0..resident.counts.len() {
@@ -1040,13 +1044,13 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), flux_b.resource(),
                 carry_f16[0].resource(), carry_f16[1].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryFwdFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdFast, &g, [groups, groups, count]);
             let g = bind(device, pipelines, CoarseEntry::CarryFwdHw, &[
                 self.cparams.as_entire_binding(), self.fine_grid.as_entire_binding(), fine_slots.as_entire_binding(),
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
                 flux_b.resource(), carry_f16[0].resource(), carry_f16[1].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryFwdHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdHw, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -1055,13 +1059,13 @@ impl CoarseState {
                 self.carry_stats.as_entire_binding(), cur.state.resource(), flux_b.resource(), flux_a.resource(),
                 carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryMcFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcFast, &g, [groups, groups, count]);
             let g = bind(device, pipelines, CoarseEntry::CarryMcHw, &[
                 self.cparams.as_entire_binding(), self.fine_grid.as_entire_binding(), fine_slots.as_entire_binding(),
                 resident.buffers[chunk].as_entire_binding(), self.carry_stats.as_entire_binding(), link.resource(),
                 cur.state.resource(), flux_b.resource(), flux_a.resource(), carry_f16[0].resource(), carry_f16[2].resource(), samp.clone(),
             ]);
-            run(encoder, CoarseEntry::CarryMcHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcHw, &g, [groups, groups, count]);
         }
         for chunk in 0..resident.counts.len() {
             let count = resident.counts[chunk];
@@ -1085,7 +1089,7 @@ impl CoarseState {
                 cur.state.resource(), cur.pops.resource(), cur.deposit.resource(), link.resource(), flux_a.resource(),
                 spare.state.resource(), spare.pops.resource(), spare.deposit.resource(), act_r32.resource(),
             ]);
-            run(encoder, CoarseEntry::CarryApplyFull, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryApplyFull, &g, [groups, groups, count]);
         }
         let plane_bytes = reach_dirty.size() / 4;
         encoder.clear_buffer(reach_dirty, (2 + (1 - fine_parity as u64)) * plane_bytes, Some(plane_bytes));
@@ -1290,8 +1294,9 @@ impl CoarseState {
                 crate::vector::fill_words(mapped, 0, forces.iter().take(first_count as usize).flat_map(CoarseForce::words));
             })?;
         }
-        let df = doc_cells(extent);
+        let df = doc_cells(extent, self.pitch);
         let dc = doc_coarse(extent);
+        let groups = self.pitch.slot_cells() / 8;
         let tile_count: u32 = resident.counts.iter().copied().sum();
         let mut cparam_words = [
             df[0],
@@ -1623,7 +1628,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryPrep, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryPrep, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1645,7 +1650,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryMfB1, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMfB1, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1672,7 +1677,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryDisp, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryDisp, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1695,7 +1700,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryFwdFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdFast, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1720,7 +1725,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryFwdHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryFwdHw, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1744,7 +1749,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryMcFast, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcFast, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {
@@ -1770,7 +1775,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryMcHw, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryMcHw, &g, [groups, groups, count]);
         }
 
         let mut chunk_base = 0u32;
@@ -1842,7 +1847,7 @@ impl CoarseState {
                     ],
                 )
             });
-            run(encoder, CoarseEntry::CarryApplyFull, &g, [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            run(encoder, CoarseEntry::CarryApplyFull, &g, [groups, groups, count]);
         }
 
         for chunk in 0..resident.counts.len() {

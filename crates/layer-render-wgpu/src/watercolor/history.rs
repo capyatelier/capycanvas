@@ -1,4 +1,4 @@
-use super::{coarse::{CoarsePhase, COARSE_SLOTS, COARSE_TILE}, slot_copy, Grain, Pipelines, WetLayer, SLOT_CELLS};
+use super::{coarse::{CoarsePhase, COARSE_SLOTS, COARSE_TILE}, slot_copy, CellPitch, Grain, Pipelines, WetLayer};
 use crate::{submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use std::sync::Arc;
 
@@ -17,12 +17,18 @@ pub(super) struct Fields {
 }
 
 impl Fields {
-    fn size(fine: usize, coarse: usize) -> u64 {
-        fine as u64 * u64::from(SLOT_CELLS * SLOT_CELLS) * (16 + 16 + 16 + 4 + 8 + 4)
-            + coarse as u64 * u64::from(COARSE_TILE * COARSE_TILE) * 16
+    fn aligned_row(side: u32, block_bytes: u32) -> u32 {
+        (side * block_bytes).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+    }
+    fn size(fine: usize, coarse: usize, pitch: CellPitch) -> u64 {
+        let side = pitch.slot_cells();
+        let fine_tile: u64 = [16, 16, 16, 4, 8, 4].into_iter()
+            .map(|bpp| u64::from(Self::aligned_row(side, bpp) * side))
+            .sum();
+        fine as u64 * fine_tile + coarse as u64 * u64::from(Self::aligned_row(COARSE_TILE, 16) * COARSE_TILE)
     }
     pub(super) fn bytes(layer: &WetLayer) -> u64 {
-        Self::size(layer.tiles.len(), layer.coarse.tile_count())
+        Self::size(layer.tiles.len(), layer.coarse.tile_count(), layer.pitch())
     }
     pub(super) fn capture(layer: &WetLayer, encoder: &mut CommandEncoder) -> Self {
         let data = layer.device.create_buffer(&wgpu::BufferDescriptor {
@@ -36,7 +42,7 @@ impl Fields {
         fields
     }
     pub(super) fn extent(&self) -> [u32; 2] { self.extent }
-    pub(super) fn working_bytes(&self) -> u64 { WetLayer::atlas_bytes(self.extent, &self.tiles) }
+    pub(super) fn working_bytes(&self) -> u64 { WetLayer::atlas_bytes(self.extent, &self.tiles, self.pipelines.pitch()) }
     pub(super) fn restore(&self, device: &PipelineDevice, encoder: &mut CommandEncoder, capacity: &[[u32; 2]]) -> Result<WetLayer, GpuRasterError> {
         let mut layer = WetLayer::new_for_tiles(device, self.pipelines.clone(), self.paper.clone(), self.grain, self.extent, capacity)?;
         for &tile in &self.coarse {
@@ -54,10 +60,11 @@ impl Fields {
         Ok(layer)
     }
     fn copy(&self, layer: &WetLayer, mut transfer: impl FnMut(wgpu::TexelCopyTextureInfo<'_>, wgpu::TexelCopyBufferInfo<'_>, wgpu::Extent3d)) {
+        let pitch = self.pipelines.pitch();
+        let side = pitch.slot_cells();
         let mut offset = 0;
         let mut plane = |texture: wgpu::TexelCopyTextureInfo<'_>, side: u32| {
-            let row = side * texture.texture.format().block_copy_size(None).unwrap();
-            debug_assert!(row.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+            let row = Self::aligned_row(side, texture.texture.format().block_copy_size(None).unwrap());
             let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(row), rows_per_image: None };
             transfer(texture, wgpu::TexelCopyBufferInfo { buffer: &self.data, layout },
                 wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 });
@@ -67,7 +74,7 @@ impl Fields {
         for tile in &self.tiles {
             let slot = layer.tiles[tile];
             for field in [&fields.state, &fields.pops, &fields.deposit, &layer.atlas.fields[layer.word_parity].words, &layer.atlas.dry_cov, &layer.atlas.hold] {
-                plane(slot_copy(&field.texture, slot), SLOT_CELLS);
+                plane(slot_copy(&field.texture, slot, pitch), side);
             }
         }
         for &tile in &self.coarse {

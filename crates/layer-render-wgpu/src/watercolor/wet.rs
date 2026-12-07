@@ -1,4 +1,4 @@
-use super::{BrushRecordInit, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
+use super::{BrushRecordInit, CellPitch, CoarseForce, Dab, Phase, Timeline, WetLayer, BRUSH_SLOTS, CELL_PIXELS, SAMPLES, TILE_PIXELS};
 use crate::{frame_demand::{Input, Outstanding}, submission::CommandEncoder, GpuRasterError, PipelineDevice};
 use layer_core::{raster::{RasterIdentity, RasterRevision}, BrushExecution, SourceTarget, StrokeId, WatercolorTip};
 use layer_render::{DabBatch, DabBatchKind, DabMode, DabStyle, FramePacket, WetStatus};
@@ -76,11 +76,13 @@ pub(crate) struct LastPatch {
     pub speed: f32,
     pub pressure: f32,
     pub absorbance: [f32; 3],
+    pub pitch: CellPitch,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct StrokeRecord {
     pub slot: u32,
+    pub pitch: CellPitch,
     pub r_cells: f32,
     pub tip_shape: u32,
     pub ridge_k: f32,
@@ -107,15 +109,17 @@ pub(crate) struct StrokeRecord {
 }
 
 impl StrokeRecord {
-    pub(crate) fn open(slot: u32, first_dab: &layer_render::Dab, style: &DabStyle) -> (Self, BrushRecordInit, [f32; 2]) {
-        let tip = [first_dab.center.x / CELL_PIXELS as f32 - 0.5, first_dab.center.y / CELL_PIXELS as f32 - 0.5];
-        let r_cells = (style.diameter / 8.0).max(0.25);
+    pub(crate) fn open(slot: u32, first_dab: &layer_render::Dab, style: &DabStyle, pitch: CellPitch) -> (Self, BrushRecordInit, [f32; 2]) {
+        let cell_px = pitch.cell_pixels() as f32;
+        let scale = pitch.scale_f32();
+        let tip = [first_dab.center.x / cell_px - 0.5, first_dab.center.y / cell_px - 0.5];
+        let r_cells = (style.diameter / (2.0 * cell_px)).max(0.25 / scale);
         let water_load = style.transport.as_ref().map_or(0.86, |t| t.water_load).clamp(0.0, 2.0);
         let cap_factor = style.transport.as_ref().map_or(1.0, |t| t.capacity).max(0.01);
         let pull_scale = style.transport.as_ref().map_or(1.0, |t| t.pull_scale);
         let pull = ((0.6 + 1.8 * style.wet_mix.pull) * pull_scale).max(0.0);
-        const ROUND_WASH_RADIUS: f32 = 8.0;
-        let capillary_length = ROUND_WASH_RADIUS * (1.0 - r_cells / ROUND_WASH_RADIUS).max(0.0).powi(2);
+        let round_wash_radius = 8.0 / scale;
+        let capillary_length = round_wash_radius * (1.0 - r_cells / round_wash_radius).max(0.0).powi(2);
         let capacity = 90.0 * r_cells * (r_cells + capillary_length) * cap_factor;
         let wb = water_load.min(1.05) * capacity;
         let vt = 3.0 * r_cells * r_cells;
@@ -127,7 +131,8 @@ impl StrokeRecord {
         let ridge_k = style.contact.map_or(1.0, |c| c.ridge);
         let shear_k = style.contact.map_or(1.0, |c| c.hair_drag);
         let tip_shape = tip_shape_code(style.watercolor_tip);
-        let seed_val = (tip[0].abs() * 131.0 + tip[1].abs() * 17.0 + r_cells * 7.0).floor().max(0.0) as u64;
+        let seed_tip = if scale == 1.0 { tip } else { tip.map(|v| (v + 0.5) * scale - 0.5) };
+        let seed_val = (seed_tip[0].abs() * 131.0 + seed_tip[1].abs() * 17.0 + (r_cells * scale) * 7.0).floor().max(0.0) as u64;
         let mut rng = SplitMix64::new(seed_val);
         let char_seed = rng.range(0.0, 100.0);
         let plough_seed = rng.range(0.0, 100.0);
@@ -158,6 +163,7 @@ impl StrokeRecord {
         };
         let record = Self {
             slot,
+            pitch,
             r_cells,
             tip_shape,
             ridge_k,
@@ -188,17 +194,19 @@ impl StrokeRecord {
     pub(crate) fn advance(&mut self, dab: &layer_render::Dab, style: &DabStyle) -> Option<(Dab, Option<CoarseForce>)> {
         let p = dab.contact[0].clamp(0.0, 1.0);
         if p <= 0.0 || dab.flow <= 0.0 { return None; }
-        let tip = [dab.center.x / CELL_PIXELS as f32 - 0.5, dab.center.y / CELL_PIXELS as f32 - 0.5];
+        let cell_px = self.pitch.cell_pixels() as f32;
+        let scale = self.pitch.scale_f32();
+        let tip = [dab.center.x / cell_px - 0.5, dab.center.y / cell_px - 0.5];
         let first_pose = self.last_tip.is_none();
         let elapsed = dab.previous_contact[0];
         let dt_s = if elapsed.is_finite() && elapsed > 0.0 { elapsed } else if first_pose { DEFAULT_SAMPLE_DT } else { 0.0 };
         let dt_samples = dt_s * 240.0;
         let disp = match self.last_tip {
             Some(last) => [tip[0] - last[0], tip[1] - last[1]],
-            None => [dab.motion[0] / CELL_PIXELS as f32, dab.motion[1] / CELL_PIXELS as f32],
+            None => [dab.motion[0] / cell_px, dab.motion[1] / cell_px],
         };
         self.last_tip = Some(tip);
-        let sweep = if first_pose { [0.; 2] } else { dab.motion.map(|v| v / CELL_PIXELS as f32) };
+        let sweep = if first_pose { [0.; 2] } else { dab.motion.map(|v| v / cell_px) };
         for (pending, distance) in self.untimed_motion.iter_mut().zip(disp) { *pending += distance; }
         if dt_samples > 0.0 {
             let v_alpha = 1.0 - 0.6_f32.powf(dt_samples);
@@ -207,7 +215,8 @@ impl StrokeRecord {
             }
         }
         let speed = self.velocity[0].hypot(self.velocity[1]);
-        let moving = speed > 1e-4;
+        let phys_speed = speed * scale;
+        let moving = phys_speed > 1e-4;
         let move_dir = if moving { [self.velocity[0] / speed, self.velocity[1] / speed] } else { self.motion_axis };
         let tilt_az = dab.previous_contact[2];
         let tilt_mag = dab.previous_contact[3].clamp(0.0, 1.0);
@@ -215,7 +224,7 @@ impl StrokeRecord {
         let fade = ((tilt_mag - 0.08) / 0.32).clamp(0., 1.);
         let fade = fade * fade * (3. - 2. * fade);
         let lay = tilt_mag * fade;
-        let drag_bend = 0.6 * (speed / 0.5).min(1.0);
+        let drag_bend = 0.6 * (phys_speed / 0.5).min(1.0);
         let target = [
             -lay * tz_c + drag_bend * move_dir[0],
             -lay * tz_s + drag_bend * move_dir[1],
@@ -231,7 +240,7 @@ impl StrokeRecord {
         let bend_len = self.bend[0].hypot(self.bend[1]);
         if bend_len > 1e-4 {
             self.axis = [self.bend[0] / bend_len, self.bend[1] / bend_len];
-        } else if speed > 1e-4 {
+        } else if phys_speed > 1e-4 {
             self.axis = move_dir;
         }
         let elong = bend_len.min(1.2);
@@ -240,8 +249,9 @@ impl StrokeRecord {
         if moving { self.motion_axis = move_dir; }
         self.turn_bias = if dt_samples > 0.0 { (20.0 * cross / dt_samples).clamp(-1.0, 1.0) } else { 0.0 };
 
-        let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / CELL_PIXELS as f32;
-        let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(0.25);
+        let min_r = 0.25 / scale;
+        let dab_r = (dab.radii[0] * dab.radii[1]).sqrt() / cell_px;
+        let r_base = if dab_r > 0.0 { dab_r } else { self.r_cells }.max(min_r);
         let round_radius = r_base * (0.25 + 0.75 * p);
         let rb = round_radius * (0.85 + 0.25 * p);
         let lp = rb * (0.85 + 1.1 * elong * (0.6 + 0.6 * p));
@@ -293,7 +303,7 @@ impl StrokeRecord {
 
         let reset_anchor = match self.anchor {
             None => true,
-            Some(anchor) => (tip[0] - anchor[0]).hypot(tip[1] - anchor[1]) > DWELL_RADIUS_CELLS,
+            Some(anchor) => (tip[0] - anchor[0]).hypot(tip[1] - anchor[1]) > DWELL_RADIUS_CELLS / scale,
         };
         if reset_anchor {
             self.anchor = Some(tip);
@@ -309,9 +319,9 @@ impl StrokeRecord {
 
         let round = self.tip_shape == 0;
         let back = if round { lp } else { front };
-        let tip_bound = if round { (rb + 0.3).max(lp) } else if power == 2. { front.max(half_width) } else { front.hypot(half_width) };
+        let tip_bound = if round { (rb + 0.3 / scale).max(lp) } else if power == 2. { front.max(half_width) } else { front.hypot(half_width) };
         self.last_patch = Some(LastPatch { centre, axis, width: half_width, length: back, elong: elong_s, reach: tip_bound,
-            bend: self.bend.map(|v| -v), speed, pressure: p, absorbance });
+            bend: self.bend.map(|v| -v), speed: phys_speed, pressure: p, absorbance, pitch: self.pitch });
         let force_length = 0.5 * (front + back);
         let force_centre = std::array::from_fn(|i| centre[i] + 0.5 * (front - back) * axis[i]);
         let (long_axis, long, short) = if force_length >= half_width { (axis, force_length, half_width) }
@@ -324,7 +334,7 @@ impl StrokeRecord {
         if let Some(force) = force { self.last_drag = Some(force); }
 
         let bump_scale = 1.0 + 0.075 + 0.75 * style.contact.map_or(0.2, |c| c.edge_roughness).max(0.0);
-        let suction_r = (2.1 * tip_bound + 0.3) * bump_scale + 1.;
+        let suction_r = (2.1 * tip_bound + 0.3 / scale) * bump_scale + 1.;
         let ridge_r = if self.ridge_k > 0.0 { front.max(back).hypot(1.15 * half_width) + 1.0 } else { 0.0 };
         let tip_r = tip_bound * bump_scale + 1.;
         let distance = sweep[0].hypot(sweep[1]);
@@ -334,8 +344,8 @@ impl StrokeRecord {
         let mut release_exposure = dt_samples;
         if distance > 0.0 {
             let longitudinal = (sweep[0] * axis[0] + sweep[1] * axis[1]).abs() / distance;
-            let lateral = ((sweep[1] * axis[0] - sweep[0] * axis[1]).abs() / (distance * half_width.max(0.25))).powf(power);
-            let radius = |length: f32| ((longitudinal / length.max(0.25)).powf(power) + lateral).powf(-1.0 / power);
+            let lateral = ((sweep[1] * axis[0] - sweep[0] * axis[1]).abs() / (distance * half_width.max(min_r))).powf(power);
+            let radius = |length: f32| ((longitudinal / length.max(min_r)).powf(power) + lateral).powf(-1.0 / power);
             release_exposure = release_exposure.max(8.0 * distance / (radius(front) + radius(back)));
         }
         let exchange_rate = 0.12 * dab.flow / 0.54;
@@ -347,7 +357,7 @@ impl StrokeRecord {
             lp: back,
             elong_s,
             pressure: p,
-            speed,
+            speed: phys_speed,
             travel: self.travel,
             turn_bias: self.turn_bias,
             sweep,
@@ -360,6 +370,7 @@ impl StrokeRecord {
             contact_reach_cells,
             native_contact: half_width < 1.0 || (self.r_cells < 4.0 && half_width < 3.0),
             absorbance,
+            pitch: self.pitch,
         };
         Some((gpu_dab, force))
     }
@@ -383,7 +394,7 @@ impl StrokeRecord {
     }
 
     pub(crate) fn transport_margin_cells(&self) -> f32 {
-        if self.shear_k > 0.0 { 18.0 } else if self.ridge_k > 0.0 { 2.0 } else { 0.0 }
+        if self.shear_k > 0.0 { 18.0 / self.pitch.scale_f32() } else if self.ridge_k > 0.0 { 2.0 } else { 0.0 }
     }
 
     pub(crate) fn dwell_factor(&self) -> f32 {
@@ -400,7 +411,9 @@ const SPAN_BROAD: f32 = 0.25;
 struct Span { dab: Dab, arc: f32, narrowest: f32, step: f32 }
 
 impl Span {
-    fn limit(narrowest: f32) -> f32 { (0.5 * narrowest).min(1.0).max(SPAN_BROAD * narrowest) }
+    fn limit(narrowest: f32, pitch: CellPitch) -> f32 {
+        (0.5 * narrowest).min(1.0 / pitch.scale_f32()).max(SPAN_BROAD * narrowest)
+    }
 
     fn open(dab: Dab) -> Option<Self> {
         let step = dab.sweep[0].hypot(dab.sweep[1]);
@@ -409,7 +422,7 @@ impl Span {
     }
 
     fn full(&self, dt: f32) -> bool {
-        self.arc + self.step > Self::limit(self.narrowest) || self.dab.exposure + dt > SPAN_EXPOSURE
+        self.arc + self.step > Self::limit(self.narrowest, self.dab.pitch) || self.dab.exposure + dt > SPAN_EXPOSURE
     }
 
     fn joins(&self, next: &Dab) -> bool {
@@ -423,7 +436,7 @@ impl Span {
             && next.release_exposure.is_sign_negative() == self.dab.release_exposure.is_sign_negative()
             && next.absorbance == self.dab.absorbance && next.exchange_rate == self.dab.exchange_rate
             && next.native_contact == self.dab.native_contact
-            && self.arc + step <= Self::limit(self.narrowest.min(next.rb))
+            && self.arc + step <= Self::limit(self.narrowest.min(next.rb), self.dab.pitch)
             && self.dab.exposure + next.exposure <= SPAN_EXPOSURE
     }
 
@@ -438,8 +451,9 @@ impl Span {
 
 pub(crate) fn bead_tiles(patch: LastPatch, expand_px: f32, tiles: [u32; 2]) -> Vec<[u32; 2]> {
     let side = TILE_PIXELS as f32;
-    let center = [(patch.centre[0] + 0.5) * CELL_PIXELS as f32, (patch.centre[1] + 0.5) * CELL_PIXELS as f32];
-    let radius = (patch.reach + 2.0) * CELL_PIXELS as f32;
+    let px = patch.pitch.cell_pixels() as f32;
+    let center = [(patch.centre[0] + 0.5) * px, (patch.centre[1] + 0.5) * px];
+    let radius = (patch.reach + 2.0) * px;
     let reach = radius + expand_px;
     let span = |c: f32, n: u32| {
         let [first, last] = [c - reach, c + reach].map(|v| (v / side).floor());
@@ -454,8 +468,6 @@ pub(crate) use layer_render::WetContext as Context;
 pub(crate) fn tile_grid(extent: [u32; 2]) -> [u32; 2] { extent.map(|n| n.div_ceil(TILE_PIXELS)) }
 
 pub(crate) use layer_render::watercolor_footprint as footprint;
-
-pub(crate) const BAKE_MARGIN: f32 = 20.;
 
 pub(crate) fn tile_hits_circle(tile: [u32; 2], center: [f32; 2], radius: f32, expand: f32) -> bool {
     let side = TILE_PIXELS as f32;
@@ -476,9 +488,10 @@ pub(crate) fn dab_support_tiles(
     let side = TILE_PIXELS as f32;
     let mut out = BTreeSet::new();
     for dab in dabs.iter().filter(|dab| dab.exchange_rate > 0.0) {
+        let px = dab.pitch.cell_pixels() as f32;
         let center = dab.centre_px();
         if include_suction && dab.reach_cells > dab.contact_reach_cells {
-            let radius = dab.reach_cells * CELL_PIXELS as f32;
+            let radius = dab.reach_cells * px;
             let reach = radius + expand_px;
             let range = |c: f32, n: u32| ((c - reach) / side).floor().max(0.) as u32
                 ..(((c + reach) / side).floor() + 1.).clamp(0., n as f32) as u32;
@@ -489,9 +502,9 @@ pub(crate) fn dab_support_tiles(
             }
         }
         let t_margin = if dab.speed > 1e-3 { transport_cells } else { 0.0 };
-        let radius = (dab.contact_reach_cells + t_margin) * CELL_PIXELS as f32;
+        let radius = (dab.contact_reach_cells + t_margin) * px;
         let reach = radius + expand_px;
-        let sweep = dab.sweep.map(|v| v * CELL_PIXELS as f32);
+        let sweep = dab.sweep.map(|v| v * px);
         let span = |a: f32, b: f32, n: u32| {
             let first = ((a.min(b) - reach) / side).floor().max(0.) as u32;
             let end = (((a.max(b) + reach) / side).floor() + 1.).clamp(0., n as f32) as u32;
@@ -521,13 +534,14 @@ pub(crate) fn preview_batch_support(
     batch: &DabBatch,
     slice: &[layer_render::Dab],
     tiles: [u32; 2],
+    pitch: CellPitch,
 ) -> (BTreeSet<[u32; 2]>, BTreeSet<[u32; 2]>) {
     let mut alloc = BTreeSet::new();
     let mut bake = BTreeSet::new();
     if !strokes.contains_key(&batch.stroke_id)
         && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
     {
-        let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
+        let (rec, _, _) = StrokeRecord::open(0, first, &batch.style, pitch);
         strokes.insert(batch.stroke_id, rec);
     }
     if let Some(rec) = strokes.get_mut(&batch.stroke_id) {
@@ -538,7 +552,7 @@ pub(crate) fn preview_batch_support(
         if batch.stroke_end { rec.release(&mut gpu_dabs); }
         let transport = rec.transport_margin_cells();
         alloc.extend(dab_support_tiles(&gpu_dabs, 0.0, layer_render::WATERCOLOR_TRANSPORT_MARGIN, false, tiles));
-        bake.extend(dab_support_tiles(&gpu_dabs, transport, BAKE_MARGIN, true, tiles));
+        bake.extend(dab_support_tiles(&gpu_dabs, transport, pitch.bake_margin(), true, tiles));
     }
     alloc.extend(footprint(slice, true, tiles));
     if batch.stroke_end
@@ -547,7 +561,7 @@ pub(crate) fn preview_batch_support(
         && let Some(patch) = rec.last_patch
     {
         alloc.extend(bead_tiles(patch, 0.0, tiles));
-        bake.extend(bead_tiles(patch, BAKE_MARGIN, tiles));
+        bake.extend(bead_tiles(patch, pitch.bake_margin(), tiles));
     }
     (alloc, bake)
 }
@@ -694,9 +708,10 @@ impl WetTarget {
     }
 
     fn spread_support(&mut self, cells: u32) {
+        let px = self.layer.pitch().cell_pixels();
         let extent = self.tiles().map(|n| n * TILE_PIXELS);
         let spread: Vec<_> = self.layer.tiles().map(|tile| {
-            self.state.written.get(&tile).and_then(|w| w.support).unwrap_or_else(|| crate::page_rect(tile)).expand(cells * CELL_PIXELS, extent)
+            self.state.written.get(&tile).and_then(|w| w.support).unwrap_or_else(|| crate::page_rect(tile)).expand(cells * px, extent)
         }).collect();
         for rect in spread { self.add_support(rect); }
     }
@@ -704,7 +719,7 @@ impl WetTarget {
     fn add_contact_support(&mut self, centre: [f32; 2], sweep: [f32; 2], radius: f32) {
         let [x, y] = centre;
         let [dx, dy] = sweep;
-        let px = CELL_PIXELS as f32;
+        let px = self.layer.pitch().cell_pixels() as f32;
         let rect = crate::PixelRect::new(
             ((x.min(x - dx) - radius - 1.) * px).floor() as u32, ((y.min(y - dy) - radius - 1.) * px).floor() as u32,
             ((x.max(x - dx) + radius + 2.) * px).ceil() as u32, ((y.max(y - dy) + radius + 2.) * px).ceil() as u32,
@@ -925,6 +940,7 @@ fn over(ns: u64, period_ns: u64) -> bool { ns * 5 > period_ns * 4 }
 fn period_ns(display_hz: u32) -> u64 { 1_000_000_000 / u64::from(display_hz.max(1)) }
 
 pub(crate) struct Wet {
+    pitch: CellPitch,
     state: WetState,
     history: VecDeque<SavedWash>,
     staged: Option<Snapshot>,
@@ -987,9 +1003,13 @@ struct StepTimer {
 }
 
 impl Default for Wet {
-    fn default() -> Self {
+    fn default() -> Self { Self::new(CellPitch::Fine) }
+}
+
+impl Wet {
+    pub(crate) fn new(pitch: CellPitch) -> Self {
         let (sender, receiver) = mpsc::channel();
-        Self { state: WetState::default(), history: Default::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
+        Self { pitch, state: WetState::default(), history: Default::default(), staged: None, origin: web_time::Instant::now(), tickets: 0, flat_paper: None,
             sender, receiver, dropped: Vec::new(), unowned: Vec::new(), restored: Vec::new(), quiet: BTreeMap::new(), leases: Default::default(), writes: 0, frames: 0,
             budget: FIRST_BUDGET, display_hz: 60, mode_epoch: 0, strain: 0, headroom: false, step_samples: 0, timer: None,
             ladder: Ladder::default(), frame_prepared: false, frame_decisions: BTreeMap::new(), frame_due: None,
@@ -997,9 +1017,7 @@ impl Default for Wet {
             frame_step_sample: None, pending_frame_gpu: BTreeMap::new(), strained: 0,
             spare: 0, observed: VecDeque::new(), changes: Vec::new() }
     }
-}
-
-impl Wet {
+    pub(crate) fn pitch(&self) -> CellPitch { self.pitch }
     pub(crate) fn targets(&self) -> &BTreeMap<SourceTarget, WetTarget> { &self.state.targets }
     pub(crate) fn target(&self, target: SourceTarget) -> Option<&WetTarget> { self.state.targets.get(&target) }
     pub(crate) fn target_mut(&mut self, target: SourceTarget) -> Option<&mut WetTarget> {
@@ -1706,11 +1724,12 @@ impl Wet {
     ) -> Result<(), GpuRasterError> {
         let Some(wet) = self.target_mut(target) else { return Ok(()) };
         let grid = wet.tiles();
+        let pitch = wet.layer.pitch();
         let mut tiles = BTreeSet::new();
         let mut preview = wet.strokes.clone();
         for &(batch, skip, source) in batches.iter().chain(later_batches.iter()) {
             let slice = source.get(skip..).unwrap_or_default();
-            let (alloc, _) = preview_batch_support(&mut preview, batch, slice, grid);
+            let (alloc, _) = preview_batch_support(&mut preview, batch, slice, grid, pitch);
             tiles.extend(alloc);
         }
         tiles.extend(planned_growth.iter().copied());
@@ -1763,10 +1782,11 @@ impl Wet {
                 wet.layer.clear_coarse_velocity(encoder);
             }
             let grid = wet.tiles();
+            let pitch = wet.layer.pitch();
             let mut allocated = BTreeSet::new();
             let mut alloc_preview = wet.strokes.clone();
             for &(batch, slice, closed_edge) in &events {
-                let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid);
+                let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid, pitch);
                 allocated.extend(alloc);
                 if closed_edge {
                     allocated.extend(wet.open_bead_tiles(batch.stroke_id, 0.0));
@@ -1775,7 +1795,7 @@ impl Wet {
             if do_early {
                 for &(batch, skip, source) in extra_batches {
                     let slice = source.get(skip..).unwrap_or_default();
-                    let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid);
+                    let (alloc, _) = preview_batch_support(&mut alloc_preview, batch, slice, grid, pitch);
                     allocated.extend(alloc);
                 }
             }
@@ -1791,7 +1811,7 @@ impl Wet {
                         if !preview.contains_key(&batch.stroke_id)
                             && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
                         {
-                            let (rec, _, _) = StrokeRecord::open(0, first, &batch.style);
+                            let (rec, _, _) = StrokeRecord::open(0, first, &batch.style, pitch);
                             preview.insert(batch.stroke_id, rec);
                         }
                         if let Some(rec) = preview.get_mut(&batch.stroke_id) {
@@ -1844,7 +1864,7 @@ impl Wet {
                         stroke.film_frame = Some(frame);
                     }
                     wet.layer.inject_stroke(encoder, uploads, stroke.slot, &gpu_dabs, stroke.ridge_k > 0.0, stroke.shear_k > 0.0)?;
-                    let fresh: Vec<_> = dab_support_tiles(&gpu_dabs, stroke.transport_margin_cells(), BAKE_MARGIN, true, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                    let fresh: Vec<_> = dab_support_tiles(&gpu_dabs, stroke.transport_margin_cells(), wet.layer.pitch().bake_margin(), true, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
                     if gpu_dabs.iter().any(|dab| dab.native_contact) {
                         for tile in &fresh { wet.state.written.entry(*tile).or_default().native_contact = true; }
                     }
@@ -1864,7 +1884,7 @@ impl Wet {
                         && let Some(first) = slice.iter().find(|d| d.contact[0] > 0.0 && d.flow > 0.0)
                     {
                         let slot = wet.alloc_brush_slot();
-                        let (rec, init, tip_cell) = StrokeRecord::open(slot, first, &batch.style);
+                        let (rec, init, tip_cell) = StrokeRecord::open(slot, first, &batch.style, wet.layer.pitch());
                         wet.layer.open_brush(encoder, uploads, slot, &init, tip_cell)?;
                         wet.strokes.insert(batch.stroke_id, rec);
                     }
@@ -1895,7 +1915,7 @@ impl Wet {
                                 wet.allocate(encoder, alloc)?;
                             }
                             wet.layer.apply_bead(encoder, uploads, &patch, dwell_factor, rec.slot)?;
-                            let fresh: Vec<_> = bead_tiles(patch, BAKE_MARGIN, grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
+                            let fresh: Vec<_> = bead_tiles(patch, patch.pitch.bake_margin(), grid).into_iter().filter(|tile| wet.layer.slot(*tile).is_some()).collect();
                             wet.add_contact_support(patch.centre, [0.; 2], patch.reach);
                             wet.fresh.extend(fresh);
                             wet.state.stroke = wet.state.stroke.max(batch.stroke_id);
@@ -2220,7 +2240,7 @@ impl Wet {
             capacity.dedup();
         }
         let bytes = if extra.is_empty() { saved.restore_bytes } else {
-            WetLayer::atlas_bytes(saved.fields.extent(), &capacity)
+            WetLayer::atlas_bytes(saved.fields.extent(), &capacity, self.pitch)
         };
         let Ok(room) = tier.admit_unevicted(crate::residency::Class::Refinement, bytes) else { return Ok(()) };
         let saved = saved.clone();
@@ -2397,4 +2417,13 @@ mod rewind_tests {
         assert_eq!(wet.target(target).map(|wash| wash.layer.tile_count()), Some(64), "rewind restores all saved tiles");
     }
 
+    #[test]
+    fn coarse_span_limit_matches_physical_bound() {
+        for p in [CellPitch::Fine, CellPitch::Coarse] {
+            let px = p.cell_pixels() as f32;
+            for hw in [4.0f32, 8., 12., 16., 32., 64., 256.] {
+                assert!((super::Span::limit(hw / px, p) * px - (0.5 * hw).min(4.).max(0.25 * hw)).abs() < 1e-5);
+            }
+        }
+    }
 }

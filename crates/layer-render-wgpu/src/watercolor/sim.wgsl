@@ -1,5 +1,6 @@
-const SLOT: i32 = 64;
+const SUB_PX: i32 = i32(CELL_PX / 4u);
 const SIDE: i32 = SLOT + 2;
+const REACH_ROWS: i32 = SLOT + 10;
 const RING: u32 = u32(4 * SIDE - 4);
 const ATLAS_SLOTS: u32 = 32u;
 const MISSING: u32 = 0xffffffffu;
@@ -19,8 +20,8 @@ const EVAPORATION: f32 = 0.075;
 const EDGE_EVAPORATION: f32 = 0.6;
 const KAPPA_DAMP: f32 = 0.99;
 const KAPPA_DRY: f32 = 0.5;
-const DM: f32 = 0.005;
-const PUDDLE_MIX: f32 = 0.02;
+const DM: f32 = 0.005 / (SCALE * SCALE);
+const PUDDLE_MIX: f32 = 0.02 / (SCALE * SCALE);
 const GRANULATION: f32 = 1.0;
 const GRAN_RGB: vec3<f32> = vec3<f32>(0.3, 1.6, 1.0);
 const DRY_TOOTH_FEATHER: f32 = 0.03;
@@ -28,7 +29,7 @@ const DRY_EDGE: vec2<f32> = vec2<f32>(0.35, 0.5);
 const PAPER_CONTRAST: f32 = 0.12 / 0.17;
 const SETTLE: f32 = 0.05;
 const WET_DARKENING: f32 = 0.3;
-const EDGE_REACH: i32 = 8;
+const EDGE_REACH: i32 = 8 / i32(SCALE);
 const BAKE_REACH: i32 = 5;
 const ACTIVITY: u32 = 5u;
 const BORDERS: u32 = 255u << 8u;
@@ -188,7 +189,7 @@ fn place(index: u32) -> vec2<i32> { return vec2<i32>(i32(index % ATLAS_SLOTS), i
 fn origin(index: u32) -> vec2<i32> { return place(index) * SLOT; }
 fn padded(index: u32) -> vec2<i32> { return place(index) * PITCH + 1; }
 fn global_cell(index: u32, local: vec2<i32>) -> vec2<i32> { return slots[index].tile * SLOT + local; }
-fn doc_cells() -> vec2<i32> { return vec2<i32>((params.extent + vec2<u32>(3u)) / 4u); }
+fn doc_cells() -> vec2<i32> { return vec2<i32>((params.extent + vec2<u32>(CELL_PX - 1u)) / CELL_PX); }
 fn in_document(pixel: vec2<i32>) -> bool { return all(pixel >= vec2<i32>(0)) && all(pixel < vec2<i32>(params.extent)); }
 fn selected_level(pixel: vec2<i32>) -> u32 { return u32(floor(clamp(brush_selection_at(vec2<f32>(pixel) + 0.5), 0.0, 1.0) * 3.0)); }
 fn flag_stride_ro() -> u32 { return arrayLength(&tile_flags_ro) >> 2u; }
@@ -336,10 +337,14 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
         let dab = dab_at(dab_meta.w);
         let suction = suction_enabled(dab_meta.x);
         let base = global_cell(index, vec2<i32>(0));
-        for (var block = 0u; block < 64u; block++) {
-            let centre = vec2<f32>(base + vec2<i32>(i32(block & 7u), i32(block >> 3u)) * 8) + 3.5;
-            let hit = group_contact(centre, dab.pos, vec2<f32>(dab.motion.w, dab.abs_col.w));
-            if select(hit.x, hit.y, suction) { mask[block >> 5u] |= 1u << (block & 31u); }
+        let blocks = u32(SLOT / 8);
+        for (var by = 0u; by < blocks; by++) {
+            for (var bx = 0u; bx < blocks; bx++) {
+                let block = (by << 3u) | bx;
+                let centre = vec2<f32>(base + vec2<i32>(i32(bx), i32(by)) * 8) + 3.5;
+                let hit = group_contact(centre, dab.pos, vec2<f32>(dab.motion.w, dab.abs_col.w));
+                if select(hit.x, hit.y, suction) { mask[block >> 5u] |= 1u << (block & 31u); }
+            }
         }
     }
     contact_offsets[lane] = countOneBits(mask.x) + countOneBits(mask.y);
@@ -368,6 +373,7 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
 
 @compute @workgroup_size(8, 8)
 fn dab_bins(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_id) local: vec3<u32>) {
+    if local.x >= u32(SLOT / 8) || local.y >= u32(SLOT / 8) { return; }
     let index = dispatched(group.z);
     if index >= 4u * (dabs_rw.info.z - dabs_rw.info.y) { return; }
     let slot = bitcast<vec4<u32>>(dabs_rw.words[dabs_rw.info.y + (index >> 2u)])[index & 3u];
@@ -477,21 +483,22 @@ fn fill_paper(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatched(id.z);
     let texel = vec2<i32>(id.xy);
     let local = vec2<i32>(texel.x / 4, texel.y);
-    let row = vec2<f32>(global_cell(index, local) * 4) + vec2<f32>(0.5, f32(texel.x % 4) + 0.5);
+    let row = vec2<f32>(global_cell(index, local) * i32(CELL_PX)) + vec2<f32>(0.5, f32(texel.x % 4) + 0.5) * SCALE;
     let h0 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row, params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
-    let h1 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(1.0, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
-    let h2 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(2.0, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
-    let h3 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(3.0, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
+    let h1 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(SCALE, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
+    let h2 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(2.0 * SCALE, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
+    let h3 = clamp(0.5 + (paper_sample(paper_source, paper_sampler, row + vec2<f32>(3.0 * SCALE, 0.0), params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0);
     let o = origin(index);
     textureStore(paper_out, vec2<i32>(o.x * 4 + texel.x, o.y + texel.y), vec4<f32>(h0, h1, h2, h3));
 }
 
 fn excluded(global: vec2<i32>) -> bool {
-    if !in_document(global * 4) { return true; }
+    let base = global * i32(CELL_PX);
+    if !in_document(base) { return true; }
     if brush_selection.info.y == 0u { return false; }
-    for (var y = 0; y < 4; y += 1) {
-        for (var x = 0; x < 4; x += 1) {
-            let pixel = global * 4 + vec2<i32>(x, y);
+    for (var y = 0; y < i32(CELL_PX); y += 1) {
+        for (var x = 0; x < i32(CELL_PX); x += 1) {
+            let pixel = base + vec2<i32>(x, y);
             if in_document(pixel) && selected_level(pixel) > 0u { return false; }
         }
     }
@@ -522,7 +529,7 @@ fn is_open_neighbour(index: u32, local: vec2<i32>, offset: vec2<i32>) -> bool {
 fn links(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = dispatched(id.z);
     let local = vec2<i32>(id.xy);
-    let point = vec2<f32>(global_cell(index, local) * 4) + 2.0;
+    let point = vec2<f32>(global_cell(index, local) * i32(CELL_PX)) + 2.0 * SCALE;
     let grain = params.grain;
     let fine = paper_code(origin(index) + local);
     let medium = paper_sample(paper_source, paper_sampler, point, vec4<f32>(3.5 * grain.xy, grain.zw), params.axes);
@@ -769,8 +776,8 @@ fn flux_lbm(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     let rho = rest_new + sum4(g);
     var u = vec2<f32>(g.x - g.z, g.y - g.w) / max(rho, 1e-6);
     let speed = length(u);
-    if speed > 0.3 { u *= 0.3 / max(speed, 1e-9); }
-    let feq = (rho / 6.0) * (vec4<f32>(1.0) + 3.0 * vec4<f32>(u.x, u.y, -u.x, -u.y));
+    if speed > 0.3 / SCALE { u *= (0.3 / SCALE) / max(speed, 1e-9); }
+    let feq = (rho / 6.0) * (vec4<f32>(1.0 / (SCALE * SCALE)) + 3.0 * vec4<f32>(u.x, u.y, -u.x, -u.y));
     let feq0 = rho - sum4(feq);
     let d_dir = feq - g;
     let d0 = feq0 - rest_new;
@@ -780,7 +787,7 @@ fn flux_lbm(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
     let f_total = f0 + sum4(f_dir);
     let pops = select(vec4<f32>(0.0), f_dir * (rho / max(f_total, 1e-9)), f_total > 1e-9);
     let edge = select(0.0, exposed_from_link(word), rho > WET);
-    let w2 = max(rho - DT * params.evaporation * EVAPORATION * (1.0 + EDGE_EVAPORATION * edge), 0.0);
+    let w2 = max(rho - DT * params.evaporation * EVAPORATION * (1.0 + (EDGE_EVAPORATION / SCALE) * edge), 0.0);
     var populations = select(vec4<f32>(0.0), pops * (w2 / max(rho, 1e-30)), w2 >= MOBILE);
     let psum = sum4(populations);
     if psum > w2 { populations *= (w2 / psum) * 0.9999999; }
@@ -918,8 +925,9 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
     workgroupBarrier();
     let culled = (atomicLoad(&wg_state) & 2u) != 0u;
     if !culled {
-        let bx = i32((lane & 7u) * 8u);
-        let by = i32((lane >> 3u) * 8u);
+        let step = SLOT / 8;
+        let bx = i32(lane & 7u) * step;
+        let by = i32(lane >> 3u) * step;
         let base = origin(index);
         var max_ch = 0u;
         var max_w = 0u;
@@ -928,9 +936,9 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
         var rd = 0u;
         var td = 0u;
         var dry_bits = 0u;
-        for (var dy = 0; dy < 8; dy += 1) {
+        for (var dy = 0; dy < step; dy += 1) {
             let y = by + dy;
-            for (var dx = 0; dx < 8; dx += 1) {
+            for (var dx = 0; dx < step; dx += 1) {
                 let x = bx + dx;
                 let p = textureLoad(act_r32_in, base + vec2<i32>(x, y), 0).x;
                 if p == 0u { continue; }
@@ -989,10 +997,21 @@ fn reduce_activity(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
     }
 }
 
+fn selected_subcell_max(first: vec2<i32>, sub: vec2<i32>) -> u32 {
+    var lvl = 0u;
+    for (var dy = 0; dy < SUB_PX; dy += 1) {
+        for (var dx = 0; dx < SUB_PX; dx += 1) {
+            let px = first + sub * SUB_PX + vec2<i32>(dx, dy);
+            if in_document(px) { lvl = max(lvl, selected_level(px)); }
+        }
+    }
+    return lvl;
+}
+
 fn joins(pixel: vec2<i32>, first: vec2<i32>, c: f32, wx: f32, wy: f32, height: f32, scale: f32) -> u32 {
     let o = abs(2.0 * vec2<f32>(pixel) - 3.0) / 8.0;
     let wp = c + (o.x * (wx - c) + o.y * (wy - c));
-    return u32(wp * scale + 0.5 * (height - 0.5) > 1.0 && in_document(first + pixel)) << u32(pixel.y * 4 + pixel.x);
+    return u32(wp * scale + 0.5 * (height - 0.5) > 1.0 && in_document(first + pixel * SUB_PX)) << u32(pixel.y * 4 + pixel.x);
 }
 
 fn expand_joined(bits: u32) -> u32 {
@@ -1024,9 +1043,9 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
         let n = high.x;
         let hi_w = max(c, max(max(e, n), max(w, s)));
         if hi_w > 0.1102 {
-            let first = global_cell(index, local) * 4;
+            let first = global_cell(index, local) * i32(CELL_PX);
             let lo_w = min(c, min(min(e, n), min(w, s)));
-            if lo_w >= 0.35 && brush_selection.info.y == 0u && in_document(first + 3) {
+            if lo_w >= 0.35 && brush_selection.info.y == 0u && in_document(first + i32(CELL_PX) - 1) {
                 out = 0xFFFFFFFFu;
             } else {
                 let scale = 1.0 / (0.21 * capacity(height_of(textureLoad(link, at, 0).x)));
@@ -1046,7 +1065,8 @@ fn grow(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
                         for (var bit = 0u; bit < 16u; bit += 1u) {
                             if ((joined >> bit) & 1u) == 0u { continue; }
                             let shift = 2u * bit;
-                            out = (out & ~(3u << shift)) | (max((out >> shift) & 3u, selected_level(first + vec2<i32>(i32(bit % 4u), i32(bit / 4u)))) << shift);
+                            let sub_lvl = selected_subcell_max(first, vec2<i32>(i32(bit % 4u), i32(bit / 4u)));
+                            out = (out & ~(3u << shift)) | (max((out >> shift) & 3u, sub_lvl) << shift);
                         }
                     }
                 }
@@ -1159,7 +1179,7 @@ fn round_teardrop_dist(rxy: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_
     let s_neg = max(-u / max(lp, 1e-4), 0.0);
     let taper = clamp(1.0 - s_neg, 0.0, 1.0);
     let tp = select(0.0, pow(taper, 0.7), taper > 0.0);
-    let hw_neg = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_neg * s_neg, 0.0))) + 0.3;
+    let hw_neg = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_neg * s_neg, 0.0))) + 0.3 / SCALE;
     let hw = select(rb, hw_neg, u < 0.0);
     let d_pos = length(vec2<f32>(u / max(0.85 * rb, 1e-4), t / max(rb, 1e-4)));
     let d_neg = max(s_neg, abs(t) / max(hw, 1e-4));
@@ -1172,7 +1192,7 @@ fn round_teardrop(rxy: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_s: f3
     let s_neg = max(-u / max(lp, 1e-4), 0.0);
     let taper = clamp(1.0 - s_neg, 0.0, 1.0);
     let tp = select(0.0, pow(taper, 0.7), taper > 0.0);
-    let hw_neg = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_neg * s_neg, 0.0))) + 0.3;
+    let hw_neg = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_neg * s_neg, 0.0))) + 0.3 / SCALE;
     let hw = select(rb, hw_neg, u < 0.0);
     let d_pos = length(vec2<f32>(u / max(0.85 * rb, 1e-4), t / max(rb, 1e-4)));
     let d_neg = max(s_neg, abs(t) / max(hw, 1e-4));
@@ -1186,7 +1206,7 @@ fn round_teardrop(rxy: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_s: f3
 
 fn tip_distance(kind: u32, pos: vec2<f32>, axis: vec2<f32>, width: f32, length: f32, elong: f32) -> f32 {
     if kind == 0u { return round_teardrop_dist(pos, axis, width, length, elong); }
-    let uv = abs(vec2<f32>(dot(pos, axis), dot(pos, vec2<f32>(-axis.y, axis.x)))) / max(vec2<f32>(length, width), vec2<f32>(0.25));
+    let uv = abs(vec2<f32>(dot(pos, axis), dot(pos, vec2<f32>(-axis.y, axis.x)))) / max(vec2<f32>(length, width), vec2<f32>(0.25 / SCALE));
     if kind == 1u {
         let sq = uv * uv;
         return sqrt(sqrt(dot(sq, sq)));
@@ -1251,28 +1271,45 @@ var<workgroup> wg_dpt: array<vec3<f32>, 64>;
 
 fn eval_sel_frac(global: vec2<i32>) -> f32 {
     let unselected = brush_selection.info.y == 0u;
-    let whole = in_document(global * 4) && in_document(global * 4 + 3);
+    let base = global * i32(CELL_PX);
+    let whole = in_document(base) && in_document(base + i32(CELL_PX) - 1);
     if unselected && whole { return 1.0; }
     var sum_l = 0u;
-    for (var p = 0; p < 16; p += 1) {
-        let px = global * 4 + vec2<i32>(p % 4, p / 4);
-        if in_document(px) {
-            sum_l += select(selected_level(px), 3u, unselected);
+    for (var y = 0; y < i32(CELL_PX); y += 1) {
+        for (var x = 0; x < i32(CELL_PX); x += 1) {
+            let px = base + vec2<i32>(x, y);
+            if in_document(px) {
+                sum_l += select(selected_level(px), 3u, unselected);
+            }
         }
     }
-    return f32(sum_l) / 48.0;
+    return f32(sum_l) / f32(3u * CELL_PX * CELL_PX);
+}
+
+fn eval_sel_subcell(base: vec2<i32>, sub: vec2<i32>, unselected: bool) -> vec2<u32> {
+    var peak = 0u;
+    var total = 0u;
+    for (var dy = 0; dy < SUB_PX; dy += 1) {
+        for (var dx = 0; dx < SUB_PX; dx += 1) {
+            let px = base + sub * SUB_PX + vec2<i32>(dx, dy);
+            if in_document(px) {
+                let l = select(selected_level(px), 3u, unselected);
+                peak = max(peak, l);
+                total += l;
+            }
+        }
+    }
+    return vec2<u32>(peak, total);
 }
 
 fn eval_sel_mask(global: vec2<i32>) -> u32 {
     let unselected = brush_selection.info.y == 0u;
-    let whole = in_document(global * 4) && in_document(global * 4 + 3);
+    let base = global * i32(CELL_PX);
+    let whole = in_document(base) && in_document(base + i32(CELL_PX) - 1);
     if unselected && whole { return 0xFFFFFFFFu; }
     var mask = 0u;
     for (var p = 0; p < 16; p += 1) {
-        let px = global * 4 + vec2<i32>(p % 4, p / 4);
-        if in_document(px) {
-            mask |= select(selected_level(px), 3u, unselected) << (2u * u32(p));
-        }
+        mask |= eval_sel_subcell(base, vec2<i32>(p % 4, p / 4), unselected).x << (2u * u32(p));
     }
     return mask;
 }
@@ -1282,7 +1319,7 @@ fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32
     if speed <= 1e-3 { return vec2<f32>(0.0); }
     let rxc = cell_pos - dab_at(dab_idx).pos.xy;
     let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0);
+    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let travel = dab_at(dab_idx).motion.y;
     let exposure = dab_at(dab_idx).rate.w;
@@ -1294,20 +1331,20 @@ fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32
         let tg = brush_records[bslot].tr_g03;
         let tp = brush_records[bslot].tr_p03;
         let pickup = smoothstep(0.0, 0.5, w_h / c_h - brush_sat);
-        let width = mix(0.6, max(0.6, 0.55 * rb_s), pickup);
+        let width = mix(0.6 / SCALE, max(0.6 / SCALE, 0.55 * rb_s), pickup);
         var hair = 0.0;
         for (var k = 0; k < 4; k += 1) {
-            let ck = (tc[k] + 0.08 * sin(0.05 * travel + tp[k])) * rb_s;
+            let ck = (tc[k] + 0.08 * sin((0.05 * SCALE) * travel + tp[k])) * rb_s;
             hair += tg[k] * exp(-abs(ell - ck) / width);
         }
         let t45a = brush_records[bslot].tr_45_a;
         let t45b = brush_records[bslot].tr_45_b;
-        let c4 = (t45a.x + 0.08 * sin(0.05 * travel + t45b.x)) * rb_s;
-        let c5 = (t45a.y + 0.08 * sin(0.05 * travel + t45b.y)) * rb_s;
+        let c4 = (t45a.x + 0.08 * sin((0.05 * SCALE) * travel + t45b.x)) * rb_s;
+        let c5 = (t45a.y + 0.08 * sin((0.05 * SCALE) * travel + t45b.y)) * rb_s;
         hair += t45a.z * exp(-abs(ell - c4) / width) + t45a.w * exp(-abs(ell - c5) / width);
-        hair = min(hair * (0.6 / width), 1.0);
+        hair = min(hair * ((0.6 / SCALE) / width), 1.0);
         let mob = smoothstep(0.3, 1.0, w_h / c_h) * (1.0 - 0.75 * smoothstep(0.3, 0.8, film_h));
-        return (0.35 * shear_k * min(4.0 * speed, 3.0) * a_sel * mob * hair * exposure) * dab_at(dab_idx).dir.zw;
+        return ((0.35 / SCALE) * shear_k * min(4.0 * speed, 3.0) * a_sel * mob * hair * exposure) * dab_at(dab_idx).dir.zw;
     }
 
     return vec2<f32>(0.0);
@@ -1318,7 +1355,7 @@ fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, 
     if speed <= 1e-3 { return 0.0; }
     let rxc = cell_pos - dab_at(dab_idx).pos.xy;
     let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0);
+    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
     let lp = dab_at(dab_idx).geom.y;
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let u_loc = dot(rxc, axis);
@@ -1343,7 +1380,7 @@ fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, 
             let ext_now = max(dep_w, min(w_h / c_h, 2.0));
             let wet_r = smoothstep(0.4, 1.0, w_h / c_h) * (1.0 - smoothstep(0.15, 0.55, film_h))
                 * smoothstep(-0.2, 0.1, bsat_nom - w_h / c_h) * 1.5 * smoothstep(0.25, 0.45, ext_now - w_h / c_h);
-            return 0.8 * ridge_k * min(speed / 0.5, 1.0) * press * wet_r * env * side * exposure * sel_frac;
+            return (0.8 / SCALE) * ridge_k * min(speed / 0.5, 1.0) * press * wet_r * env * side * exposure * sel_frac;
         }
     }
     return 0.0;
@@ -1390,7 +1427,7 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
                     let p_cell = height_of(lword);
                     let c_h = capacity(p_cell);
                     let w_h = textureLoad(state_in, at, 0).x;
-                    let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
+                    let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
                     if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
                         let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
@@ -1430,12 +1467,12 @@ fn has_ridge_face(index: u32, local: vec2<i32>) -> bool {
 fn eval_streak_f(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, w_h: f32, c_h: f32, blot: f32) -> f32 {
     let rxc = cell_pos - dab_at(dab_idx).pos.xy;
     let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0);
+    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let u_loc = dot(rxc, axis);
-    let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * (4.0 / 128.0);
+    let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * ((4.0 * SCALE) / 128.0);
     let along = (dab_at(dab_idx).motion.y + u_loc) / (2.0 * rb_s);
-    let nib = u_loc / max(dab_at(dab_idx).geom.y + 0.85 * rb_s, 1.0);
+    let nib = u_loc / max(dab_at(dab_idx).geom.y + 0.85 * rb_s, 1.0 / SCALE);
     let cseed = brush_records[bslot].dyn_p.z;
     let strand_y = clamp(lat, -1.0, 1.0) - 0.5 * dab_at(dab_idx).motion.z * nib * nib + 0.25 * (vnoise(0.3 * along, 0.37 * cseed, 0.0) - 0.5);
     let bristle = vnoise((strand_y * 0.5 + 0.5) * strands, 0.08 * along * strands + cseed, 0.0);
@@ -1449,9 +1486,9 @@ struct DryTooth { transfer: f32, coverage: f32 }
 fn eval_dry_tooth(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, link_word: u32, db: f32) -> DryTooth {
     let rxc = cell_pos - dab_at(dab_idx).pos.xy;
     let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0);
+    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
-    let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * (4.0 / 128.0);
+    let strands = brush_records[bslot].char_p.y * 2.0 * rb_s * ((4.0 * SCALE) / 128.0);
     let along = (dab_at(dab_idx).motion.y + dot(rxc, axis)) / (2.0 * rb_s);
     let dry_var = vnoise((clamp(lat, -1.0, 1.0) * 0.5 + 0.5) * strands, 0.08 * along * strands + brush_records[bslot].aux_p.x, 0.0);
     let thr = 0.45 + 0.27 * db - 0.2 * dab_at(dab_idx).geom.w;
@@ -1481,7 +1518,7 @@ fn swept_shape(bslot: u32, i: u32, pixel: vec2<f32>, bump: f32, sweep: vec2<f32>
         return vec3<f32>(mid, mid.x);
     }
     let centre = dab_at(i).pos.xy;
-    let bound = length(vec2<f32>(dab_at(i).geom.x + 0.3, dab_at(i).geom.y));
+    let bound = length(vec2<f32>(dab_at(i).geom.x + 0.3 / SCALE, dab_at(i).geom.y));
     let radius = max(0.5, bound) * (1.1 + abs(bump)) + 0.5;
     let direction = sweep / distance;
     let relative = centre - pixel;
@@ -1528,20 +1565,25 @@ fn dab_contact(bslot: u32, i: u32, cell_pos: vec2<f32>, lword: u32, blot: f32, w
         tooth_coverage = select(0.0, tooth.coverage, load < 0.4);
     }
     if sample_weight > 0.0 && tooth_mask > 0.0 {
-        let selection = eval_sel_mask(vec2<i32>(cell_pos));
+        let unselected = brush_selection.info.y == 0u;
+        let base = vec2<i32>(cell_pos) * i32(CELL_PX);
+        let whole = in_document(base) && in_document(base + i32(CELL_PX) - 1);
+        let full = unselected && whole;
+        let full_sub = vec2<u32>(3u, 3u * u32(SUB_PX * SUB_PX));
         var sum = vec2<f32>(0.0);
         var selected = 0.0;
         for (var bit = 0u; bit < 16u; bit++) {
-            let level = (selection >> (2u * bit)) & 3u;
-            if level == 0u { continue; }
+            var sub = full_sub;
+            if !full { sub = eval_sel_subcell(base, vec2<i32>(i32(bit & 3u), i32(bit >> 2u)), unselected); }
+            if sub.x == 0u { continue; }
             let offset = (vec2<f32>(f32(bit & 3u), f32(bit >> 2u)) - 1.5) * 0.25;
             let pos = cell_pos + offset;
             let contact = swept_shape(bslot, i, pos, bump, sweep, half_width, false);
-            let weight = f32(level);
+            let weight = f32(sub.y);
             sum += contact.xy * weight;
             selected += weight;
             let covered = contact.z * native_weight;
-            pixels |= u32(round(covered * weight)) << (2u * bit);
+            pixels |= u32(round(covered * f32(sub.x))) << (2u * bit);
         }
         shape = mix(shape, sum / max(selected, 1.0), sample_weight);
     }
@@ -1605,7 +1647,7 @@ fn dab_rel_max(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_
     let global = global_cell(index, local);
     let pos = vec2<f32>(global);
     if (lword & LINK_ADMITTED) == 0u || eval_sel_frac(global) <= 0.0 || !within_dab(i, pos, false) { return; }
-    let bxy = pos / max(brush_records[bslot].char_p.w, 0.5);
+    let bxy = (pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
     let loaded = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) >= 0.4;
     var water = 0.0;
@@ -1649,7 +1691,7 @@ fn dab_belly_demand(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
                 let p_cell = height_of(lword);
                 let c_h = capacity(p_cell);
                 let wb = brush_records[bslot].open_wp.x;
-                let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
+                let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                 let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
                 var w_sim = textureLoad(state_in, at, 0).x;
                 for (var k = bin.x; k < bin.y; k += 1u) {
@@ -1749,7 +1791,7 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
                 let st_init = textureLoad(state_in, at0, 0);
                 wg_b0[lane] = st_init;
                 var w_sim = st_init.x;
-                let bxy = cell_pos / max(brush_records[bslot].char_p.w, 0.5);
+                let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                 let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
                 for (var k = bin.x; k < bin.y; k += 1u) {
                     let i = k;
@@ -2019,7 +2061,7 @@ fn dab_sync(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
         let dry_changed = (fb.y >> 31u) != 0u;
         let kept = first_w >= MOBILE && st.x >= MOBILE;
         let old_pops = textureLoad(pops_in, at, 0);
-        let scaled = select(vec4<f32>(st.x / 6.0), old_pops * (st.x / max(first_w, MOBILE)), kept);
+        let scaled = select(vec4<f32>(st.x / (6.0 * SCALE * SCALE)), old_pops * (st.x / max(first_w, MOBILE)), kept);
         var pops = select(vec4<f32>(0.0), scaled, st.x >= MOBILE);
         let psum = sum4(pops);
         if psum > st.x { pops *= (st.x / psum) * 0.9999999; }
@@ -2205,8 +2247,9 @@ fn publish_contact(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgr
 }
 
 fn shear_clamp_d(d: vec2<f32>) -> vec2<f32> {
+    let lim = 16.0 / SCALE;
     let m = length(d);
-    return select(d, d * (16.0 / m), m > 16.0);
+    return select(d, d * (lim / m), m > lim);
 }
 
 fn shear_face_open(index: u32, loc: vec2<i32>, dir: u32) -> bool {
@@ -2399,13 +2442,14 @@ fn shear_mc(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id)
 fn shear_sum_tiles(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let index = dispatched(gid.z);
     let base = padded(index);
-    let bx = i32((lane & 7u) * 8u);
-    let by = i32((lane >> 3u) * 8u);
+    let step = SLOT / 8;
+    let bx = i32(lane & 7u) * step;
+    let by = i32(lane >> 3u) * step;
     var sb = vec3<f32>(0.0);
     var sa = vec3<f32>(0.0);
-    let rows = select(0, 8, (displacement_group(index, vec2<i32>(bx, by)) & 1u) != 0u);
+    let rows = select(0, step, (displacement_group(index, vec2<i32>(bx, by)) & 1u) != 0u);
     for (var dy = 0; dy < rows; dy += 1) {
-        for (var dx = 0; dx < 8; dx += 1) {
+        for (var dx = 0; dx < step; dx += 1) {
             let at = base + vec2<i32>(bx + dx, by + dy);
             let mc = bitcast<vec4<f32>>(textureLoad(flux_b_in, at, 0));
             if mc.x >= 0.0 {
@@ -2558,7 +2602,7 @@ fn bead_solve(@builtin(local_invocation_index) lane: u32) {
     if br.aux_p.y <= 0.5 { amount *= bead_params.bend_spd_p.w; }
     amount = min(amount * bead_params.dwell_info.x, 2.0 * total.x);
     let base = total.z / max(total.y, 1e-30);
-    let reach = max(bead_params.tip_reach.z, 1.0);
+    let reach = max(bead_params.tip_reach.z, 1.0 / SCALE);
     let bend = length(bead_params.bend_spd_p.xy);
     let goal = min(base + 0.8 * reach * min(bend, 1.0), base + 0.8 * (total.w - base));
     bead_result_rw[0] = vec4<f32>(amount, 0.0, total.w, total.y);
@@ -2613,7 +2657,7 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
     let local = vec2<i32>(id.xy);
     let at = padded(index) + local;
     let tip = bead_params.tip_reach.xy;
-    let reach = max(bead_params.tip_reach.z, 1.0);
+    let reach = max(bead_params.tip_reach.z, 1.0 / SCALE);
     let bslot = u32(round(bead_params.tip_reach.w));
     let bend = bead_params.bend_spd_p.xy;
     let bend_len = length(bend);
@@ -2653,7 +2697,7 @@ fn bead_apply(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
                 let dp1 = vec4<f32>(dp0.xyz, max(dp0.w, min(w1 / cap, 2.0)));
                 let old_pops = textureLoad(pops_in, at, 0);
                 let kept = st0.x >= MOBILE && w1 >= MOBILE;
-                var pops = select(vec4<f32>(w1 / 6.0), old_pops * (w1 / max(st0.x, MOBILE)), kept);
+                var pops = select(vec4<f32>(w1 / (6.0 * SCALE * SCALE)), old_pops * (w1 / max(st0.x, MOBILE)), kept);
                 let psum = sum4(pops);
                 if psum > w1 { pops *= (w1 / psum) * 0.9999999; }
                 textureStore(flux_b_out, at, bitcast<vec4<u32>>(vec4<f32>(w1, s1)));
@@ -2769,7 +2813,7 @@ fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
     if bake_batch.groups[gid.z / 4u][gid.z % 4u] == 0u { return; }
     let o = i32(id.x);
     let y = i32(id.y);
-    if o >= PITCH || y >= 74 { return; }
+    if o >= PITCH || y >= REACH_ROWS { return; }
     let tile_info = bake_batch.tiles[gid.z];
     let index = tile_info.x;
     if tile_flags_ro[index] == 0u { return; }
@@ -2799,7 +2843,8 @@ fn reach_h(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
         let hi_k = min(8, 4 + doc_max.x - gx);
         res = blur4_edge(x0, x1, x2, x3, x4, x5, x6, x7, x8, lo_k, hi_k);
     }
-    let dst = vec2<i32>(i32(gid.z & 3u) * PITCH + o, i32(gid.z >> 2u) * 74 + y);
+    if SCALE > 1.0 { res = mix(vec2<f32>(x4), res, 1.0 / (SCALE * SCALE)); }
+    let dst = vec2<i32>(i32(gid.z & 3u) * PITCH + o, i32(gid.z >> 2u) * REACH_ROWS + y);
     textureStore(reach_h_out, dst, vec4<u32>(bitcast<u32>(res.x), bitcast<u32>(res.y), 0u, 0u));
 }
 
@@ -2816,7 +2861,7 @@ fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
     let doc_max_y = max(doc_cells().y - 1, 0);
     let gy = clamp(tile_y + (o - 1), 0, doc_max_y);
     let in_x = i32(gid.z & 3u) * PITCH + x;
-    let in_base = i32(gid.z >> 2u) * 74 + (gy - tile_y) + 5;
+    let in_base = i32(gid.z >> 2u) * REACH_ROWS + (gy - tile_y) + 5;
     let y0 = bitcast<f32>(textureLoad(reach_h_in, vec2<i32>(in_x, in_base - 4), 0).y);
     let y1 = bitcast<f32>(textureLoad(reach_h_in, vec2<i32>(in_x, in_base - 3), 0).y);
     let y2 = bitcast<f32>(textureLoad(reach_h_in, vec2<i32>(in_x, in_base - 2), 0).y);
@@ -2839,6 +2884,10 @@ fn reach_v(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) 
         b1 = (h1_l + 2.0 * v0.x + h1_r) * 0.25;
         b4 = blur4_edge(y0, y1, y2, vm1.y, v0.y, vp1.y, y6, y7, y8, lo_k, hi_k).y;
     }
+    if SCALE > 1.0 {
+        b1 = mix(v0.x, b1, 1.0 / (SCALE * SCALE));
+        b4 = mix(v0.y, b4, 1.0 / (SCALE * SCALE));
+    }
     textureStore(reach_out, place(index) * PITCH + vec2<i32>(x, o), vec4<f32>(max(b4, 0.9 * b1), 0.0, 0.0, 0.0));
 }
 
@@ -2850,11 +2899,11 @@ fn clear_reach_dirty(@builtin(local_invocation_index) lane: u32) {
 }
 
 fn absent_cell_height(g: vec2<i32>) -> f32 {
-    let base_px = vec2<f32>(g * 4);
+    let base_px = vec2<f32>(g * i32(CELL_PX));
     var sum = 0u;
     for (var py = 0; py < 4; py += 1) {
         for (var px = 0; px < 4; px += 1) {
-            let raw = paper_sample(paper_source, paper_sampler, base_px + vec2<f32>(f32(px) + 0.5, f32(py) + 0.5), params.grain, params.axes);
+            let raw = paper_sample(paper_source, paper_sampler, base_px + vec2<f32>(f32(px) + 0.5, f32(py) + 0.5) * SCALE, params.grain, params.axes);
             sum += u32(round(clamp(0.5 + PAPER_CONTRAST * (raw - 0.5), 0.0, 1.0) * 255.0));
         }
     }
@@ -2873,8 +2922,9 @@ fn bake_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     if px >= PITCH || py >= PITCH { return; }
     let batch_idx = gid.z;
     let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
-    let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * 4u;
-    let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * 4u;
+    let step_g = 16u / CELL_PX;
+    let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
+    let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
     if groups == 0u || any(id.xy < start) || any(id.xy > end + 1u) { return; }
     let tile_info = bake_batch.tiles[batch_idx];
     let index = tile_info.x;
@@ -2911,10 +2961,26 @@ fn reach_tap(base_at: vec2<i32>, tile_g: vec2<i32>, doc_max: vec2<i32>, c: vec2<
     return textureLoad(reach_in, base_at + cl, 0).x;
 }
 
-fn dry_cov_tap(base_at: vec2<i32>, tile_g: vec2<i32>, doc_max: vec2<i32>, c: vec2<i32>) -> f32 {
-    let cl = clamp(tile_g + c, vec2<i32>(0), doc_max) - tile_g;
+fn dry_cov_tap(h: Home, tile_g: vec2<i32>, doc_max: vec2<i32>, c_off: vec2<i32>) -> f32 {
+    let cl = clamp(tile_g + c_off, vec2<i32>(0), doc_max) - tile_g;
     if cl.x < -1 || cl.x > SLOT || cl.y < -1 || cl.y > SLOT { return 0.0; }
-    return bitcast<f32>(textureLoad(dry_cov_in, base_at + cl, 0).x);
+    let c = cell(h, cl);
+    if CELL_PX > 4u && !c.inside { return 0.0; }
+    return bitcast<f32>(textureLoad(dry_cov_in, c.at, 0).x);
+}
+
+fn coverage_tap(h: Home, tile_g: vec2<i32>, sc: vec2<i32>) -> vec3<f32> {
+    let global_sub = tile_g * 4 + sc;
+    if any(global_sub < vec2<i32>(0)) || any(global_sub * SUB_PX >= vec2<i32>(params.extent)) { return vec3<f32>(0.0); }
+    let cl = sc >> vec2<u32>(2u);
+    if any(cl < vec2<i32>(-1)) || any(cl > vec2<i32>(SLOT)) { return vec3<f32>(0.0); }
+    let c = cell(h, cl);
+    if !c.inside { return vec3<f32>(0.0); }
+    let xy = sc & vec2<i32>(3);
+    let lvl = level_at(textureLoad(words_in, c.at, 0).x, xy);
+    let contact_word = textureLoad(dry_cov_in, c.at, 0).y;
+    let contact = min(level_at(contact_word, xy), lvl);
+    return vec3<f32>(f32(lvl) * (1.0 / 3.0), f32(contact) * (1.0 / 3.0), f32(covered(contact_word)) / 48.0);
 }
 
 @compute @workgroup_size(16, 16)
@@ -2923,39 +2989,62 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
     let packed = bake_batch.groups[batch_index.x / 4u][batch_index.x % 4u];
     let start = select(vec2<u32>(packed & 255u, (packed >> 8u) & 255u) * 16u, vec2<u32>(0u), all(groups.xy == vec2<u32>(16u)));
     let pixel = vec2<i32>(id.xy + start);
-    let local = pixel >> vec2<u32>(2u);
+    let bidx = batch_index.x;
+    let base_at = padded(index);
+    let tile_g = vec2<i32>(i32(baked.z), i32(baked.w)) * SLOT;
+    let h = Home(base_at, bake_batch.tiles[bidx].w);
+    let doc_px = vec2<i32>(baked.zw * 256u) + pixel;
+    let local = pixel / i32(CELL_PX);
     let within = pixel & vec2<i32>(3);
-    let level = level_at(textureLoad(words_in, padded(index) + local, 0).x, within);
-    var paint = vec4<f32>(0.0);
-    if baked.y != 0u || level != 0u {
-        var t = vec3<f32>(1.0);
+    let center = (vec2<f32>(pixel) + 0.5) / SCALE;
+    var level_f = 0.0;
+    var native_alpha = 0.0;
+    var contact_area = 0.0;
+    if CELL_PX == 4u {
+        let level = level_at(textureLoad(words_in, base_at + local, 0).x, within);
+        level_f = f32(level) / 3.0;
         if level != 0u {
-            let bidx = batch_index.x;
+            let contact = textureLoad(dry_cov_in, base_at + local, 0).y;
+            native_alpha = f32(min(level_at(contact, within), level)) / 3.0;
+        }
+    } else {
+        let in_doc = in_document(doc_px);
+        let sel_cap = select(0.0, select(1.0, f32(selected_level(doc_px)) / 3.0, brush_selection.info.y != 0u), in_doc);
+        if sel_cap > 0.0 {
+            let cp = center - 0.5;
+            let q = vec2<i32>(floor(cp));
+            let f = cp - vec2<f32>(q);
+            let raw = mix(mix(coverage_tap(h, tile_g, q), coverage_tap(h, tile_g, q + vec2<i32>(1, 0)), f.x),
+                          mix(coverage_tap(h, tile_g, q + vec2<i32>(0, 1)), coverage_tap(h, tile_g, q + vec2<i32>(1, 1)), f.x), f.y);
+            level_f = min(raw.x, sel_cap);
+            native_alpha = min(raw.y, level_f);
+            contact_area = raw.z;
+        }
+    }
+    var paint = vec4<f32>(0.0);
+    if baked.y != 0u || level_f > 0.0 {
+        var t = vec3<f32>(1.0);
+        if level_f > 0.0 {
             let prep_base = vec2<f32>(f32(bidx & 3u) * f32(PITCH) + 1.0, f32(bidx >> 2u) * f32(PITCH) + 1.0);
-            let uv = (prep_base + (vec2<f32>(pixel) + 0.5) * 0.25) / vec2<f32>(textureDimensions(prep_a_in));
-            let tile_g = vec2<i32>(i32(baked.z), i32(baked.w)) * SLOT;
+            let uv = (prep_base + center * 0.25) / vec2<f32>(textureDimensions(prep_a_in));
             let doc_max = max(doc_cells() - vec2<i32>(1), vec2<i32>(0));
-            let rt = vec2<f32>(pixel) * 0.25 - 0.375;
+            let rt = select(center * 0.25 - 0.5, vec2<f32>(pixel) * 0.25 - 0.375, CELL_PX == 4u);
             let r0 = vec2<i32>(floor(rt));
             let rf = rt - vec2<f32>(r0);
             let r1 = r0 + vec2<i32>(1);
-            let base_at = padded(index);
-            let r00 = reach_tap(base_at, tile_g, doc_max, r0);
-            let r10 = reach_tap(base_at, tile_g, doc_max, vec2<i32>(r1.x, r0.y));
-            let r01 = reach_tap(base_at, tile_g, doc_max, vec2<i32>(r0.x, r1.y));
-            let r11 = reach_tap(base_at, tile_g, doc_max, r1);
-            let cover = mix(mix(r00, r10, rf.x), mix(r01, r11, rf.x), rf.y);
-            let d00 = dry_cov_tap(base_at, tile_g, doc_max, r0);
-            let d10 = dry_cov_tap(base_at, tile_g, doc_max, vec2<i32>(r1.x, r0.y));
-            let d01 = dry_cov_tap(base_at, tile_g, doc_max, vec2<i32>(r0.x, r1.y));
-            let d11 = dry_cov_tap(base_at, tile_g, doc_max, r1);
-            let dry_c = mix(mix(d00, d10, rf.x), mix(d01, d11, rf.x), rf.y);
-            let pixel_h = paper_pixel(origin(index) + local, within);
+            let cover = mix(mix(reach_tap(base_at, tile_g, doc_max, r0), reach_tap(base_at, tile_g, doc_max, vec2<i32>(r1.x, r0.y)), rf.x),
+                            mix(reach_tap(base_at, tile_g, doc_max, vec2<i32>(r0.x, r1.y)), reach_tap(base_at, tile_g, doc_max, r1), rf.x), rf.y);
+            let dry_c = mix(mix(dry_cov_tap(h, tile_g, doc_max, r0), dry_cov_tap(h, tile_g, doc_max, vec2<i32>(r1.x, r0.y)), rf.x),
+                            mix(dry_cov_tap(h, tile_g, doc_max, vec2<i32>(r0.x, r1.y)), dry_cov_tap(h, tile_g, doc_max, r1), rf.x), rf.y);
+            var pixel_h = 0.0;
+            if CELL_PX == 4u {
+                pixel_h = paper_pixel(origin(index) + local, within);
+            } else {
+                pixel_h = round(clamp(0.5 + (paper_sample(paper_source, paper_sampler, vec2<f32>(doc_px) + 0.5, params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0) * 255.0) / 255.0;
+            }
             let wet_alpha = smoothstep(0.42, 0.58, cover + 0.35 * (pixel_h - 0.5));
             let dry_alpha = select(0.0, smoothstep(DRY_EDGE.x, DRY_EDGE.y, dry_c + 0.6 * (pixel_h - 0.5)), dry_c > 0.0);
-            let contact = textureLoad(dry_cov_in, base_at + local, 0).y;
-            let native_alpha = f32(min(level_at(contact, within), level)) / 3.0;
-            let bulk_alpha = max(wet_alpha, dry_alpha) * (f32(level) / 3.0);
+            let bulk_alpha = max(wet_alpha, dry_alpha) * level_f;
             if native_alpha > 0.0 || bulk_alpha > 0.0 {
                 let a = textureSampleLevel(prep_a_in, linear_clamp, uv, 0.0);
                 let b = textureSampleLevel(prep_b_in, linear_clamp, uv, 0.0);
@@ -2965,8 +3054,12 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
                 let density = (a.xyz / norm) * gran + (b.xyz / norm);
                 if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
                 if native_alpha > bulk_alpha {
-                    let area = f32(countOneBits(contact & 0x55555555u) + 2u * countOneBits(contact & 0xaaaaaaaau)) / 48.0;
-                    let painted = area + (1.0 - area) * bulk_alpha;
+                    var area = contact_area;
+                    if CELL_PX == 4u {
+                        let contact = textureLoad(dry_cov_in, base_at + local, 0).y;
+                        area = f32(covered(contact)) / 48.0;
+                    }
+                    let painted = max(1e-6, area + (1.0 - area) * bulk_alpha);
                     t += (native_alpha - bulk_alpha) * (exp(-density / painted) - vec3<f32>(1.0));
                 }
             }
@@ -2974,7 +3067,9 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
         var under = vec4<f32>(0.0);
         if baked.y != 0u { under = textureLoad(base, pixel, 0); }
         paint = laid(under, t, min(t.r, min(t.g, t.b)));
-        if params.finish.z != 0.0 { paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a); }
+        if params.finish.z != 0.0 && (CELL_PX == 4u || any(t != vec3<f32>(1.0))) {
+            paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a);
+        }
         paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);
     }
     textureStore(paint_out, pixel, paint);

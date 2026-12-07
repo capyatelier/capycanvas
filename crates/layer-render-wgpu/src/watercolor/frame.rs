@@ -1,4 +1,4 @@
-use super::wet::{painting, preview_batch_support, simulated, tile_grid, Context, Op, Plan, StrokeRecord, Watermark, Writes, BAKE_MARGIN, PAGE_BYTES};
+use super::wet::{painting, preview_batch_support, simulated, tile_grid, Context, Op, Plan, StrokeRecord, Watermark, Writes, PAGE_BYTES};
 use super::timeline::MAX_STEPS_PER_FRAME;
 use super::{Finish, WetLayer};
 use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::CommandEncoder, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
@@ -265,7 +265,7 @@ impl WgpuRasterizer {
             let strokes = preview_strokes.entry(target).or_insert_with(|| {
                 self.wet.target(target).filter(|_| wash.existing).map_or_else(BTreeMap::new, |wet| wet.strokes.clone())
             });
-            let (alloc, bake) = preview_batch_support(strokes, batch, dabs, grid);
+            let (alloc, bake) = preview_batch_support(strokes, batch, dabs, grid, self.wet.pitch());
             if !alloc.is_empty() && closed_edge { wash.injected = true; }
             let fresh: Vec<_> = alloc.into_iter().filter(|tile| !self.holds(target, wash, *tile)).collect();
             wash.added.extend(fresh);
@@ -281,7 +281,7 @@ impl WgpuRasterizer {
                             wash.added.insert(tile);
                         }
                     }
-                    wash.fresh.extend(wet.open_bead_tiles(batch.stroke_id, BAKE_MARGIN));
+                    wash.fresh.extend(wet.open_bead_tiles(batch.stroke_id, wet.layer.pitch().bake_margin()));
                 }
             }
             if coalescing.as_ref().is_some_and(|(last_target, last_context)| *last_target == target && *last_context == context)
@@ -325,7 +325,7 @@ impl WgpuRasterizer {
                 plan.cold_tiles.insert(target, added.clone());
             }
             let atlas = |tiles: &[[u32; 2]]| if tiles.is_empty() { 0 } else {
-                current.map_or_else(|| WetLayer::atlas_bytes(extent, tiles), |wet| wet.layer.growth_bytes(tiles))
+                current.map_or_else(|| WetLayer::atlas_bytes(extent, tiles, self.wet.pitch()), |wet| wet.layer.growth_bytes(tiles))
             };
             let base_atlas = atlas(&added);
             plan.bytes += base_atlas + PAGE_BYTES * added.len() as u64;
@@ -518,7 +518,7 @@ impl WgpuRasterizer {
                 let closed_edge = batch.stroke_end
                     && (prev_mark.is_some_and(|m| m.stroke == batch.stroke_id && !m.closed) || !slice.is_empty());
                 let grid = tile_grid(packet.scene.target_extent(target));
-                let (alloc, _) = preview_batch_support(&mut entry.strokes, batch, slice, grid);
+                let (alloc, _) = preview_batch_support(&mut entry.strokes, batch, slice, grid, self.wet.pitch());
                 if !slice.is_empty() {
                     entry.has_active = true;
                     if batch.first_stroke_dab == 0 && skip == 0

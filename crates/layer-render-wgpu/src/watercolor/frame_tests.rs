@@ -1592,7 +1592,8 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let contact = blue([128., 128.], 20.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
     let dispatch_lists = 3 * super::DISPATCH_BYTES as u64 + super::CONTACT_BYTES;
-    let corrected = super::WetLayer::atlas_bytes(single, &[[0, 0]]) + super::wet::PAGE_BYTES;
+    let fine = super::CellPitch::Fine;
+    let corrected = super::WetLayer::atlas_bytes(single, &[[0, 0]], fine) + super::wet::PAGE_BYTES;
     let old = corrected - dispatch_lists;
 
     let try_reserve = |room: u64| {
@@ -1641,20 +1642,21 @@ fn wet_admission_accounts_for_uniform_dispatch_lists() {
     let wet = tight.wet.target(target).unwrap();
     assert_eq!(wet.layer.resident.bytes() + wet.layer.growing.list.bytes() + wet.layer.inject_list.bytes()
         + wet.layer.contact_groups.iter().map(wgpu::Buffer::size).sum::<u64>(), dispatch_lists);
-    assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(single, &[[0, 0]]));
+    assert_eq!(wet.layer.bytes(), super::WetLayer::atlas_bytes(single, &[[0, 0]], fine));
     assert_eq!(wet.charge.bytes(), wet.layer.bytes());
-    assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(single, &[[0, 0]]));
+    assert!(wet.charge.bytes() >= super::WetLayer::atlas_bytes(single, &[[0, 0]], fine));
     assert_eq!(wet.layer.growth_bytes(&[[1, 0]]), 0);
     let carry_bytes = |rows: u32| {
-        let (_, w, h) = super::carry_f16_layout(rows * super::ATLAS_SLOTS);
+        let (_, w, h) = super::carry_f16_layout(rows * super::ATLAS_SLOTS, fine);
         u64::from(w) * u64::from(h) * 24
     };
+    let row_bytes = super::WetLayer::row_bytes(fine);
     let extra: Vec<[u32; 2]> = (1..=32u32).map(|x| [x, 0]).collect();
-    assert_eq!(wet.layer.growth_bytes(&extra), 2 * super::WetLayer::ROW_BYTES + carry_bytes(2) + super::coarse::STATE_FLAGS_BYTES);
+    assert_eq!(wet.layer.growth_bytes(&extra), 2 * row_bytes + carry_bytes(2) + super::coarse::STATE_FLAGS_BYTES);
     let many_lo = vec![[0, 0]; super::DISPATCH_SLOTS];
     let many_hi = vec![[0, 0]; super::DISPATCH_SLOTS + 1];
-    let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi) - super::WetLayer::atlas_bytes(single, &many_lo);
-    assert_eq!(chunk_jump, 128 * super::WetLayer::ROW_BYTES + (carry_bytes(256) - carry_bytes(128))
+    let chunk_jump = super::WetLayer::atlas_bytes(single, &many_hi, fine) - super::WetLayer::atlas_bytes(single, &many_lo, fine);
+    assert_eq!(chunk_jump, 128 * row_bytes + (carry_bytes(256) - carry_bytes(128))
         + (2 + super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::DISPATCH_BYTES as u64
         + (super::DISPATCH_SLOTS / super::CONTACT_TILES) as u64 * super::CONTACT_BYTES);
 }
@@ -2092,7 +2094,8 @@ fn cold_wet_admission_charges_large_document_coarse_grids_and_multi_row_peak() {
     let layer = paint_document(huge, "huge cold wet admission");
     let contact = blue([128., 128.], 20.);
     let stroke = stroke_of(&layer, wash(), 1, &contact);
-    let needed = super::WetLayer::atlas_bytes(huge, &[[0, 0]]) + super::wet::PAGE_BYTES;
+    let fine = super::CellPitch::Fine;
+    let needed = super::WetLayer::atlas_bytes(huge, &[[0, 0]], fine) + super::wet::PAGE_BYTES;
     let undercharged = needed - 1_000_000;
 
     let try_reserve = |room: u64| {
@@ -2175,13 +2178,13 @@ fn cold_wet_admission_charges_large_document_coarse_grids_and_multi_row_peak() {
         "131,072^2 topology upload must stay incremental, not allocate 1.72 MB staging: before={uploads_before} after={uploads_after}"
     );
     let cold_wet = cold.wet.target(target(&layer)).unwrap();
-    assert_eq!(cold_wet.layer.bytes(), super::WetLayer::atlas_bytes(huge, &[[0, 0]]));
+    assert_eq!(cold_wet.layer.bytes(), super::WetLayer::atlas_bytes(huge, &[[0, 0]], fine));
     assert_eq!(cold_wet.charge.bytes(), cold_wet.layer.bytes());
 
     let multi_extent = [8192u32, 8192];
     let spaced: Vec<[u32; 2]> = (0..5u32).flat_map(|y| (0..5u32).map(move |x| [x * 6, y * 6])).collect();
-    let one_tile_bytes = super::WetLayer::atlas_bytes(multi_extent, &[[0, 0]]);
-    let multi_bytes = super::WetLayer::atlas_bytes(multi_extent, &spaced);
+    let one_tile_bytes = super::WetLayer::atlas_bytes(multi_extent, &[[0, 0]], fine);
+    let multi_bytes = super::WetLayer::atlas_bytes(multi_extent, &spaced, fine);
     assert!(
         multi_bytes >= one_tile_bytes + 2 * super::coarse::COARSE_ROW_BYTES,
         "cold multi-row coarse footprint must charge multi-row peak: multi={multi_bytes} one={one_tile_bytes}"
@@ -3420,7 +3423,7 @@ fn a_moving_tip_must_rest_on_the_paper_to_leave_a_lift_bead_at_any_size() {
         let mut dab = blue([64., 128.], size * 0.5);
         dab.contact[0] = 1.;
         dab.previous_contact = [1. / 240., 1., 0., 0.];
-        let (mut rec, _, _) = super::wet::StrokeRecord::open(0, &dab, &style);
+        let (mut rec, _, _) = super::wet::StrokeRecord::open(0, &dab, &style, super::CellPitch::Fine);
         for _ in 0..20 {
             rec.advance(&dab, &style).unwrap();
             assert_eq!(rec.dwell_factor(), 0., "moving {size} px tip at {}", dab.center.x);
@@ -3910,7 +3913,7 @@ fn history_fields(r: &WgpuRasterizer, target: SourceTarget) -> HistoryFields {
         }
     };
     for texture in textures {
-        collect(texture, false, super::SLOT_CELLS, layer.tiles().map(|tile| (tile, super::slot_origin(layer.slot(tile).unwrap()))).collect());
+        collect(texture, false, layer.pitch().slot_cells(), layer.tiles().map(|tile| (tile, super::slot_origin(layer.slot(tile).unwrap(), layer.pitch()))).collect());
     }
     use super::coarse::{COARSE_SLOTS, COARSE_TILE};
     collect(layer.coarse.u_texture(), true, COARSE_TILE, layer.coarse.slot_order().into_iter().map(|tile| {
@@ -4219,7 +4222,7 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
             pen.rotation = [angle.cos(), angle.sin()];
             pen.contact[0] = 1.;
             pen.previous_contact = [1. / 240., 1., azimuth, lean / 1.2];
-            let (mut stroke, _, _) = super::wet::StrokeRecord::open(0, &pen, &style);
+            let (mut stroke, _, _) = super::wet::StrokeRecord::open(0, &pen, &style, super::CellPitch::Fine);
             stroke.advance(&pen, &style).unwrap().0.chisel
         };
         let default_angle = brush.angle_radians;
@@ -4237,7 +4240,7 @@ fn leaned_chisels_keep_authored_twist_and_turn_continuously() {
         dab.rotation = [twist.cos(), twist.sin()];
         dab.contact[0] = 1.;
         dab.previous_contact = [1. / 240., 1., azimuth, 0.6];
-        let (mut record, _, _) = super::wet::StrokeRecord::open(0, &dab, &follow);
+        let (mut record, _, _) = super::wet::StrokeRecord::open(0, &dab, &follow, super::CellPitch::Fine);
         assert!(angular_distance(record.advance(&dab, &follow).unwrap().0.chisel, dab.rotation) < 0.001);
         for azimuth in [-0.0001f32, 0.0001] {
             let mut previous = pose(default_angle + twist, azimuth, 0.);
@@ -4382,4 +4385,98 @@ fn a_moving_wash_certifies_the_pixels_rebaked_on_both_sides_of_a_seam() {
         }
         assert!(changed > 0, "the moving dab changes pixels in {tile:?}");
     }
+}
+
+#[test]
+fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
+    for pitch in [super::CellPitch::Fine, super::CellPitch::Coarse] {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.wet = super::Wet::new(pitch);
+        let mut layer = paint_document(EXTENT, "selection strip");
+        set_source(&mut layer, layer_core::color::source::rgba8_source(EXTENT, |x, y| {
+            [(x * 7 % 251) as u8, (y * 13 % 241) as u8, ((x + y) * 5 % 239) as u8, 255]
+        }));
+        idle(&mut r, &layer);
+        let target = target(&layer);
+        let before = stored_pixels(&mut r, target, [0, 0]);
+        let mut style = wash();
+        style.selection = Some(Arc::new(Selection::polygon(vec![
+            Point { x: 129., y: 40. }, Point { x: 130., y: 40. }, Point { x: 130., y: 160. }, Point { x: 129., y: 160. },
+        ]).unwrap()));
+        let contact = blue([129.5, 100.], 12.);
+        held_mark(&mut r, &layer, EXTENT, contact, stroke_of(&layer, style, 1, &contact), true);
+        for _ in 0..4 { std::thread::sleep(Duration::from_millis(20)); idle(&mut r, &layer); }
+        let after_flow = live_pixels(&r, target, [0, 0]);
+        let other_sel = Arc::new(Selection::polygon(vec![
+            Point { x: 200., y: 200. }, Point { x: 220., y: 200. }, Point { x: 220., y: 220. }, Point { x: 200., y: 220. },
+        ]).unwrap());
+        crate::test_support::submit_encoded(&mut r, |r, enc| r.selection_clip.prepare(&r.device, enc, EXTENT, &other_sel).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        idle(&mut r, &layer);
+        let after_rebake = live_pixels(&r, target, [0, 0]);
+        for pixels in [&after_flow, &after_rebake] {
+            let mut inside = 0usize;
+            for (i, (&px, &orig)) in pixels.iter().zip(&before).enumerate() {
+                let (x, y) = (i % crate::PAGE_SIZE as usize, i / crate::PAGE_SIZE as usize);
+                if x == 129 && (40..160).contains(&y) { inside += usize::from(px.map(f32::to_bits) != orig.map(f32::to_bits)); }
+                else { assert_eq!(px.map(f32::to_bits), orig.map(f32::to_bits), "{pitch:?} outside ({x},{y})"); }
+            }
+            assert!(inside >= 10, "{pitch:?} strip painted {inside}");
+        }
+    }
+    for y in [128.0f32, 132.0] {
+        let mut rt = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        rt.wet = super::Wet::new(super::CellPitch::Coarse);
+        let doc = paint_document(EXTENT, "8px tapered 32px seam");
+        let style = DabStyle::for_brush(&layer_core::default_brush(DefaultBrushPreset::WatercolorDetail), StrokeTool::Brush);
+        let dabs: Vec<_> = (0..12).map(|k| {
+            let p = (k as f32 + 1.) / 12.;
+            let mut d = blue([212. + k as f32 * 8., y], 16. * (0.35 + 0.65 * p));
+            d.contact[0] = 0.25 + 0.75 * p; d
+        }).collect();
+        let mut stroke = DabBatch { dab_count: 12, damage: dabs.iter().map(|d| d.bounds()).reduce(|a, b| a.union(b)).unwrap(), ..stroke_of(&doc, style, 1, &dabs[0]) };
+        stroke.style.diameter = 32.;
+        submit_ready(&mut rt, FramePacket { dabs: &dabs, dab_batches: &[stroke], ..packet(doc.scene(), EXTENT) }).unwrap();
+        for tile in [[0, 0], [1, 0]] {
+            let px = live_pixels(&rt, target(&doc), tile);
+            assert!(px.iter().flatten().all(|c| c.is_finite()) && px.iter().any(|c| c[3] > 0.05));
+        }
+    }
+    let mut rn = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    rn.wet = super::Wet::new(super::CellPitch::Coarse);
+    let doc = paint_document(EXTENT, "8px neighbour reach margin");
+    let tgt = target(&doc);
+    let mut seed_style = drying();
+    seed_style.transport.as_mut().unwrap().water_load = 0.65;
+    let seed = blue([274., 128.], 18.);
+    let seed_dabs = [seed; 4];
+    let seed_batch = DabBatch { dab_count: 4, ..stroke_of(&doc, seed_style, 1, &seed) };
+    submit_ready(&mut rn, FramePacket { dabs: &seed_dabs, dab_batches: &[seed_batch], ..packet(doc.scene(), EXTENT) }).unwrap();
+    until(&mut rn, &doc, "seed wash settles", |r| settled(r, tgt));
+    let before_east = live_pixels(&rn, tgt, [1, 0]);
+    let mut tap_style = wash();
+    tap_style.diameter = 10.;
+    let tap = ink([219., 128.], 5., [0.9, 0.1, 0.1, 1.]);
+    let tap_dabs = [tap; 4];
+    let tap_batch = DabBatch { dab_count: 4, stroke_end: false, ..stroke_of(&doc, tap_style, 2, &tap) };
+    let paper_before = rn.wet.timeline_mut().paper();
+    submit_ready(&mut rn, FramePacket { dabs: &tap_dabs, dab_batches: &[tap_batch], ..packet(doc.scene(), EXTENT) }).unwrap();
+    assert_eq!(rn.wet.timeline_mut().paper(), paper_before, "zero-tick tap");
+    let forced = |r: &WgpuRasterizer, tile: [u32; 2]| {
+        let mut probe = r.wet.target(tgt).unwrap().layer.clone();
+        let out = crate::test_support::page_texture(r, wgpu::TextureFormat::Rgba32Float);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        let mut uploads = crate::Uploads::new(&r.device, 4096);
+        let base = r.wet.target(tgt).unwrap().state.bases.get(&tile).and_then(Option::as_ref).map(|base| &base.view);
+        probe.bake(&mut encoder, &mut uploads, tile, base, &out.create_view(&Default::default()), super::Finish::default()).unwrap();
+        uploads.finish(&encoder);
+        encoder.submit(&r.queue);
+        crate::test_support::complete_device(&r.device);
+        float_pixels(r, &out)
+    };
+    let after_west = live_pixels(&rn, tgt, [0, 0]);
+    let after_east = live_pixels(&rn, tgt, [1, 0]);
+    assert_ne!(after_east, before_east, "tap at x=218 shifts wet edge on page [1, 0]");
+    assert_eq!(after_west, forced(&rn, [0, 0]), "page [0, 0] matches full bake");
+    assert_eq!(after_east, forced(&rn, [1, 0]), "page [1, 0] matches full bake");
 }

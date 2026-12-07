@@ -21,7 +21,6 @@ pub(crate) const SLOT_CELLS: u32 = 64;
 pub(crate) const CELL_PIXELS: u32 = 4;
 pub(crate) const TILE_PIXELS: u32 = SLOT_CELLS * CELL_PIXELS;
 const ATLAS_SLOTS: u32 = 32;
-const PITCH: u32 = SLOT_CELLS + 2;
 const DISPATCH_SLOTS: usize = 4096;
 const INJECT_GROUPS_PER_TILE: usize = (SLOT_CELLS / 8 * (SLOT_CELLS / 8)) as usize;
 const CONTACT_TILES: usize = DISPATCH_SLOTS / INJECT_GROUPS_PER_TILE;
@@ -35,19 +34,10 @@ const BRUSH_DELTA_BYTES: u64 = BRUSH_SLOTS as u64 * BRUSH_DELTA_STRIDE;
 const BEAD_RESULT_BYTES: u64 = 32;
 pub(crate) const BAKE_BATCH: usize = 12;
 const REACH_COLS: u32 = 4;
-const REACH_ROWS: u32 = SLOT_CELLS + 10;
-const REACH_H_BYTES: u64 = (PITCH * REACH_ROWS * BAKE_BATCH as u32 * 8) as u64;
-const BAKE_PREP_W: u32 = PITCH * REACH_COLS;
-const BAKE_PREP_H: u32 = PITCH * (BAKE_BATCH as u32 / REACH_COLS);
-const BAKE_PREP_BYTES: u64 = 2 * (BAKE_PREP_W * BAKE_PREP_H * 8) as u64;
 const REACH_CHUNKS: usize = 32;
 const REACH_STRIDE: u64 = 256;
 const BAKE_META_SIZE: u64 = REACH_STRIDE;
 const REACH_SLOTS_BYTES: u64 = REACH_CHUNKS as u64 * REACH_STRIDE;
-const FINE_FIXED_BYTES: u64 = BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + REACH_H_BYTES + BAKE_PREP_BYTES + REACH_SLOTS_BYTES
-    + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES;
-const RING: u32 = 4 * SLOT_CELLS + 4;
-const PAPER_WIDTH: u32 = ATLAS_SLOTS * SLOT_CELLS * CELL_PIXELS;
 const ACTIVITY_BYTES: u64 = 20;
 const TILE_FLAGS_BYTES: u64 = 16;
 const SLOT_BYTES: usize = 48;
@@ -56,6 +46,39 @@ pub(crate) const SAMPLES: usize = 4;
 const DEFAULT_EVAPORATION: f32 = 1.0;
 const DEFAULT_RELIFT: f32 = 0.00798;
 const DEFAULT_PIN: f32 = 0.7;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CellPitch { #[default] Fine, Coarse }
+impl CellPitch {
+    pub(crate) const fn index(self) -> usize { match self { Self::Fine => 0, Self::Coarse => 1 } }
+    pub(crate) const fn cell_pixels(self) -> u32 { match self { Self::Fine => CELL_PIXELS, Self::Coarse => 8 } }
+    pub(crate) const fn scale(self) -> u32 { self.cell_pixels() / CELL_PIXELS }
+    pub(crate) const fn scale_f32(self) -> f32 { self.scale() as f32 }
+    pub(crate) const fn slot_cells(self) -> u32 { TILE_PIXELS / self.cell_pixels() }
+    pub(crate) const fn bake_margin(self) -> f32 { (5 * self.cell_pixels()) as f32 }
+    pub(crate) const fn pitch(self) -> u32 { self.slot_cells() + 2 }
+    pub(crate) const fn ring(self) -> u32 { 4 * self.slot_cells() + 4 }
+    pub(crate) const fn reach_rows(self) -> u32 { self.slot_cells() + 10 }
+    pub(crate) const fn paper_width(self) -> u32 { ATLAS_SLOTS * self.slot_cells() * CELL_PIXELS }
+    pub(crate) const fn slot_extent(self) -> wgpu::Extent3d { wgpu::Extent3d { width: self.slot_cells(), height: self.slot_cells(), depth_or_array_layers: 1 } }
+    const fn reach_h_bytes(self) -> u64 { (self.pitch() * self.reach_rows() * BAKE_BATCH as u32 * 8) as u64 }
+    const fn bake_prep_size(self) -> [u32; 2] { [self.pitch() * REACH_COLS, self.pitch() * (BAKE_BATCH as u32 / REACH_COLS)] }
+    const fn bake_prep_bytes(self) -> u64 { let [w, h] = self.bake_prep_size(); 2 * (w * h * 8) as u64 }
+    const fn fine_fixed_bytes(self) -> u64 {
+        BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
+    }
+    pub(crate) fn shader_header(self) -> String {
+        format!("const CELL_PX: u32 = {};\nconst SLOT: i32 = {};\nconst PITCH: i32 = {};\nconst SCALE: f32 = {}.0;",
+            self.cell_pixels(), self.slot_cells(), self.pitch(), self.scale())
+    }
+}
+
+pub(crate) fn pitch_for_adapter(info: &wgpu::AdapterInfo) -> CellPitch {
+    if !matches!(info.device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Other) { return CellPitch::Fine; }
+    let name = info.name.to_ascii_lowercase();
+    const LOW_TIER: &[&str] = &["mali-g52", "mali-g51", "mali-g31", "mali-t", "adreno (tm) 5", "adreno 5", "adreno (tm) 61", "adreno 61", "powervr rogue ge", "powervr ge"];
+    if LOW_TIER.iter().any(|t| name.contains(t)) { CellPitch::Coarse } else { CellPitch::Fine }
+}
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,6 +116,7 @@ pub(crate) struct Dab {
     pub contact_reach_cells: f32,
     pub native_contact: bool,
     pub absorbance: [f32; 3],
+    pub pitch: CellPitch,
 }
 impl Dab {
     pub(crate) fn absorb(&mut self, next: Dab) {
@@ -123,7 +147,10 @@ impl Dab {
             self.absorbance[0], self.absorbance[1], self.absorbance[2], self.sweep[1],
         ]
     }
-    pub(crate) fn centre_px(&self) -> [f32; 2] { [(self.centre[0] + 0.5) * CELL_PIXELS as f32, (self.centre[1] + 0.5) * CELL_PIXELS as f32] }
+    pub(crate) fn centre_px(&self) -> [f32; 2] {
+        let px = self.pitch.cell_pixels() as f32;
+        [(self.centre[0] + 0.5) * px, (self.centre[1] + 0.5) * px]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,7 +292,7 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("bake_prep", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::PaperSource, Binding::PaperSampler,
         Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut], false),
     ("bake_sample", &[Binding::Params, Binding::Words, Binding::Paper, Binding::Reach, Binding::PrepA, Binding::PrepB, Binding::LinearClamp,
-        Binding::BatchIndex, Binding::DryCov, Binding::BakeBatch], false),
+        Binding::BatchIndex, Binding::DryCov, Binding::BakeBatch, Binding::PaperSource, Binding::PaperSampler], false),
     ("border_values", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
@@ -329,6 +356,7 @@ impl Binding {
 }
 
 pub(crate) struct Pipelines {
+    pitch: CellPitch,
     layouts: Vec<wgpu::BindGroupLayout>,
     pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
     coarse: coarse::CoarsePipelines,
@@ -343,15 +371,19 @@ pub(crate) struct Pipelines {
     batch_indices: wgpu::Buffer,
 }
 impl Pipelines {
-    fn new(device: &PipelineDevice, queue: &wgpu::Queue) -> Self { Self::with_sim(device, queue, include_str!("sim.wgsl")) }
-    fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str) -> Self {
-        let stride = format!("const PITCH: i32 = {PITCH};");
-        let source = crate::compose_wgsl(&[&stride, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
+    pub(crate) fn for_pitch(device: &PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch) -> Self {
+        Self::with_sim(device, queue, include_str!("sim.wgsl"), pitch)
+    }
+    fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch) -> Self {
+        let header = pitch.shader_header();
+        let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), sim]);
         let module = Deferred::wgsl(device, "Watercolor simulation", source);
-        let selection = crate::bindings::layout(device, "Watercolor selection",
-            &[crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None)]);
-        let page = crate::bindings::layout(device, "Watercolor page", &PAGE.map(Binding::entry));
+        let selection_entry = crate::bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None);
+        let selection = crate::bindings::layout(device, "Watercolor selection", &[selection_entry]);
+        let mut page_entries = PAGE.map(Binding::entry).to_vec();
+        page_entries.push(selection_entry);
+        let page = crate::bindings::layout(device, "Watercolor page", &page_entries);
         let (layouts, pipelines): (Vec<_>, Vec<_>) = ENTRIES.iter().enumerate().map(|(index, &(name, bindings, selected))| {
             let layout = crate::bindings::layout(device, name, &bindings.iter().map(|b| b.entry()).collect::<Vec<_>>());
             let second = if selected { Some(&selection) } else { (index == Entry::BakeSample as usize).then_some(&page) };
@@ -365,7 +397,7 @@ impl Pipelines {
             };
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
         }).unzip();
-        let coarse = coarse::CoarsePipelines::new(device);
+        let coarse = coarse::CoarsePipelines::new(device, pitch);
         let all_kernels = pipelines.iter().chain(coarse.kernels()).cloned().collect();
         let unselected = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor without selection"),
             size: 48, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
@@ -399,13 +431,18 @@ impl Pipelines {
             ..Default::default()
         });
         let gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Watercolor gather"), ..Default::default() });
-        Self { layouts, pipelines, coarse, all_kernels, sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices }
+        Self { pitch, layouts, pipelines, coarse, all_kernels, sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices }
     }
+    pub(crate) fn pitch(&self) -> CellPitch { self.pitch }
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.all_kernels }
 }
 
+pub(crate) fn pipelines_for<'a>(device: &'a PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch) -> &'a Arc<Pipelines> {
+    device.watercolor_pipelines[pitch.index()].get_or_init(|| Arc::new(Pipelines::for_pitch(device, queue, pitch)))
+}
+
 pub(crate) fn pipelines(r: &crate::WgpuRasterizer) -> &Arc<Pipelines> {
-    r.device.watercolor_pipelines.get_or_init(|| Arc::new(Pipelines::new(&r.device, &r.queue)))
+    pipelines_for(&r.device, &r.queue, r.wet.pitch())
 }
 
 #[derive(Clone)]
@@ -458,25 +495,29 @@ struct Atlas {
     reach: Plane,
     borders: [Plane; 4],
 }
-pub(crate) fn carry_f16_layout(capacity: u32) -> (u32, u32, u32) {
+pub(crate) fn carry_f16_layout(capacity: u32, pitch: CellPitch) -> (u32, u32, u32) {
+    let p = pitch.pitch();
     let cols = if capacity <= 45 { 15 } else if capacity <= 540 { 30 } else { 60 };
-    let w = (cols * PITCH).next_power_of_two();
-    let h = (capacity.div_ceil(cols) * PITCH).next_power_of_two();
+    let w = (cols * p).next_power_of_two();
+    let h = (capacity.div_ceil(cols) * p).next_power_of_two();
     (cols, w, h)
 }
 
-pub(crate) fn carry_slot_origin(index: u32, capacity: u32) -> [u32; 2] {
-    let (cols, _, _) = carry_f16_layout(capacity);
-    [index % cols * PITCH + 1, index / cols * PITCH + 1]
+pub(crate) fn carry_slot_origin(index: u32, capacity: u32, pitch: CellPitch) -> [u32; 2] {
+    let p = pitch.pitch();
+    let (cols, _, _) = carry_f16_layout(capacity, pitch);
+    [index % cols * p + 1, index / cols * p + 1]
 }
 
 impl Atlas {
-    fn new(device: &PipelineDevice, rows: u32) -> Self {
-        let cells = [ATLAS_SLOTS * PITCH, rows * PITCH];
-        let (_, cw, ch) = carry_f16_layout(rows * ATLAS_SLOTS);
+    fn new(device: &PipelineDevice, rows: u32, pitch: CellPitch) -> Self {
+        let p = pitch.pitch();
+        let s = pitch.slot_cells();
+        let cells = [ATLAS_SLOTS * p, rows * p];
+        let (_, cw, ch) = carry_f16_layout(rows * ATLAS_SLOTS, pitch);
         let carry_cells = [cw, ch];
-        let unpadded = [ATLAS_SLOTS * SLOT_CELLS, rows * SLOT_CELLS];
-        let borders = [RING, rows * ATLAS_SLOTS];
+        let unpadded = [ATLAS_SLOTS * s, rows * s];
+        let borders = [pitch.ring(), rows * ATLAS_SLOTS];
         Self {
             rows,
             fields: [Fields::new(device, cells), Fields::new(device, cells)],
@@ -492,7 +533,7 @@ impl Atlas {
                 Plane::new(device, "Watercolor carry scratch B", carry_cells, wgpu::TextureFormat::Rgba16Float),
             ],
             act_r32: Plane::new(device, "Watercolor activity r32", unpadded, wgpu::TextureFormat::R32Uint),
-            paper: Plane::new(device, "Watercolor paper", [PAPER_WIDTH, rows * SLOT_CELLS], wgpu::TextureFormat::Rgba8Unorm),
+            paper: Plane::new(device, "Watercolor paper", [pitch.paper_width(), rows * s], wgpu::TextureFormat::Rgba8Unorm),
             reach: Plane::new(device, "Watercolor reach", cells, wgpu::TextureFormat::R32Float),
             borders: [
                 Plane::new(device, "Watercolor border values", borders, wgpu::TextureFormat::Rgba32Float),
@@ -513,7 +554,10 @@ impl Atlas {
     }
 }
 
-pub(crate) fn slot_origin(index: u32) -> [u32; 2] { [index % ATLAS_SLOTS * PITCH + 1, index / ATLAS_SLOTS * PITCH + 1] }
+pub(crate) fn slot_origin(index: u32, pitch: CellPitch) -> [u32; 2] {
+    let p = pitch.pitch();
+    [index % ATLAS_SLOTS * p + 1, index / ATLAS_SLOTS * p + 1]
+}
 
 const AXIS: [[i32; 2]; 4] = [[1, 0], [0, 1], [-1, 0], [0, -1]];
 const DIAGONAL: [[i32; 2]; 4] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
@@ -552,7 +596,7 @@ impl Dryness {
         self.still.resize(capacity, false);
         self.mirrored.resize(capacity, false);
     }
-    fn proved(&self) -> bool { self.taken.is_some_and(|taken| self.relaid < taken && self.steps - taken < u64::from(SLOT_CELLS)) }
+    fn proved(&self, pitch: CellPitch) -> bool { self.taken.is_some_and(|taken| self.relaid < taken && self.steps - taken < u64::from(pitch.slot_cells())) }
     fn still(&self, slot: u32) -> bool { slot == MISSING || self.still[slot as usize] }
 }
 
@@ -647,6 +691,7 @@ pub(crate) struct WetLayer {
     hold_dirty: bool,
     brush_dirty_mask: u8,
     selection: wgpu::BindGroup,
+    selection_buf: wgpu::Buffer,
     selected: bool,
     coarse: coarse::CoarseState,
     resident: DispatchList,
@@ -668,19 +713,25 @@ impl WetLayer {
         Self::new_for_tiles(device, pipelines, paper, grain, extent, &[])
     }
     pub(crate) fn new_for_tiles(device: &PipelineDevice, pipelines: Arc<Pipelines>, paper: wgpu::TextureView, grain: Grain, extent: [u32; 2], tiles: &[[u32; 2]]) -> Result<Self, GpuRasterError> {
+        let pitch = pipelines.pitch();
         let limit = device.limits().max_texture_dimension_2d;
-        if limit < PAPER_WIDTH { return Err(GpuRasterError::Invariant("the device cannot hold a watercolor atlas")); }
-        let max_rows = limit / PITCH;
+        if limit < pitch.paper_width() { return Err(GpuRasterError::Invariant("the device cannot hold a watercolor atlas")); }
+        let max_rows = limit / pitch.pitch();
         let rows = (tiles.len().div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32).min(max_rows);
         let coarse_rows = coarse::CoarseState::cold_rows(extent, tiles);
-        let atlas = Atlas::new(device, rows);
+        let atlas = Atlas::new(device, rows, pitch);
         let capacity = atlas.capacity();
         let mut dryness = Dryness::default();
         dryness.resize(capacity as usize);
+        let prep_size = pitch.bake_prep_size();
+        let side = pitch.slot_cells();
+        let clear_row = (side * 16).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let zeros_size = u64::from(clear_row * side).max(u64::from(coarse::COARSE_TILE * coarse::COARSE_TILE * 16));
         Ok(Self {
             selection: Self::selection_group(device, &pipelines, &pipelines.unselected),
+            selection_buf: pipelines.unselected.clone(),
             selected: false,
-            coarse: coarse::CoarseState::new(device, extent, limit, capacity, coarse_rows),
+            coarse: coarse::CoarseState::new(device, extent, limit, capacity, coarse_rows, pitch),
             pipelines,
             paper,
             grain,
@@ -700,10 +751,10 @@ impl WetLayer {
                 label: Some("Watercolor bead result"), size: BEAD_RESULT_BYTES,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             }),
-            reach_h: Plane::new(device, "Watercolor reach horizontal", [PITCH * REACH_COLS, REACH_ROWS * (BAKE_BATCH as u32 / REACH_COLS)], wgpu::TextureFormat::Rg32Uint),
+            reach_h: Plane::new(device, "Watercolor reach horizontal", [pitch.pitch() * REACH_COLS, pitch.reach_rows() * (BAKE_BATCH as u32 / REACH_COLS)], wgpu::TextureFormat::Rg32Uint),
             prep: [
-                Plane::new(device, "Watercolor bake prep A", [BAKE_PREP_W, BAKE_PREP_H], wgpu::TextureFormat::Rgba16Float),
-                Plane::new(device, "Watercolor bake prep B", [BAKE_PREP_W, BAKE_PREP_H], wgpu::TextureFormat::Rgba16Float),
+                Plane::new(device, "Watercolor bake prep A", prep_size, wgpu::TextureFormat::Rgba16Float),
+                Plane::new(device, "Watercolor bake prep B", prep_size, wgpu::TextureFormat::Rgba16Float),
             ],
             prep_slots: [MISSING; BAKE_BATCH],
             reach_slots: device.create_buffer(&wgpu::BufferDescriptor {
@@ -723,7 +774,7 @@ impl WetLayer {
             slot_present: vec![0; capacity as usize],
             readbacks: Self::readback_ring(device, capacity),
             sampled: 0,
-            zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: u64::from(SLOT_CELLS * SLOT_CELLS * 16),
+            zeros: device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor clear"), size: zeros_size,
                 usage: wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
             atlas,
             tiles: Default::default(),
@@ -750,13 +801,17 @@ impl WetLayer {
             device: device.clone(),
         })
     }
+    pub(crate) fn pitch(&self) -> CellPitch { self.pipelines.pitch() }
     fn selection_group(device: &PipelineDevice, pipelines: &Pipelines, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("Watercolor selection"), layout: &pipelines.selection,
             entries: &[wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }] })
     }
     pub(crate) fn select(&mut self, selection: Option<&wgpu::Buffer>) {
-        self.selection = Self::selection_group(&self.device, &self.pipelines, selection.unwrap_or(&self.pipelines.unselected));
+        let buffer = selection.unwrap_or(&self.pipelines.unselected);
+        self.selection = Self::selection_group(&self.device, &self.pipelines, buffer);
+        self.selection_buf = buffer.clone();
         self.selected = selection.is_some();
+        self.pages.clear();
         self.topology_changed = true;
         self.reach_reset = true;
         self.coarse.mark_dirty();
@@ -792,7 +847,7 @@ impl WetLayer {
         dryness.still[slot as usize] = dryness.taken.is_some_and(|taken| dryness.inked[slot as usize] < taken);
     }
     fn grow_list(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads) -> Result<u32, GpuRasterError> {
-        let proved = self.dryness.proved();
+        let proved = self.dryness.proved(self.pitch());
         let Self { tiles, around, dryness, growing, .. } = self;
         growing.count = 0;
         for &slot in tiles.values() {
@@ -814,13 +869,18 @@ impl WetLayer {
         growing.list.write(commands, uploads, &growing.slots[..growing.count])?;
         Ok(growing.count as u32)
     }
-    const ROW_BYTES: u64 = (ATLAS_SLOTS * PITCH * PITCH) as u64 * 168
-        + (ATLAS_SLOTS * SLOT_CELLS * SLOT_CELLS * 4) as u64
-        + (PAPER_WIDTH * SLOT_CELLS * 4) as u64 + (ATLAS_SLOTS * RING) as u64 * 32
-        + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + TILE_FLAGS_BYTES)
-        + coarse::FINE_WORK_ROW_BYTES;
-    fn carry_f16_bytes(rows: u32) -> u64 {
-        let (_, w, h) = carry_f16_layout(rows * ATLAS_SLOTS);
+    fn row_bytes(pitch: CellPitch) -> u64 {
+        let p = pitch.pitch();
+        let s = pitch.slot_cells();
+        u64::from(ATLAS_SLOTS * p * p) * 168
+            + u64::from(ATLAS_SLOTS * s * s * 4)
+            + u64::from(pitch.paper_width() * s * 4)
+            + u64::from(ATLAS_SLOTS * pitch.ring()) * 32
+            + ATLAS_SLOTS as u64 * (ACTIVITY_BYTES * (1 + SAMPLES as u64) + SLOT_BYTES as u64 + TILE_FLAGS_BYTES)
+            + coarse::FINE_WORK_ROW_BYTES
+    }
+    fn carry_f16_bytes(rows: u32, pitch: CellPitch) -> u64 {
+        let (_, w, h) = carry_f16_layout(rows * ATLAS_SLOTS, pitch);
         u64::from(w) * u64::from(h) * 8 * 3
     }
     fn new_contact_groups(device: &PipelineDevice, allocated: usize, capacity: u32) -> Vec<wgpu::Buffer> {
@@ -834,10 +894,10 @@ impl WetLayer {
         DispatchList::bytes_for(capacity, DISPATCH_SLOTS) * 2 + DispatchList::bytes_for(capacity, CONTACT_TILES)
             + capacity.div_ceil(CONTACT_TILES) as u64 * CONTACT_BYTES
     }
-    pub(crate) fn atlas_bytes(extent: [u32; 2], tiles: &[[u32; 2]]) -> u64 {
+    pub(crate) fn atlas_bytes(extent: [u32; 2], tiles: &[[u32; 2]], pitch: CellPitch) -> u64 {
         let rows = tiles.len().div_ceil(ATLAS_SLOTS as usize).max(1).next_power_of_two() as u32;
-        u64::from(rows) * Self::ROW_BYTES + Self::carry_f16_bytes(rows) + Self::dispatch_bytes(rows) + FINE_FIXED_BYTES
-            + coarse::CoarseState::cold_peak_bytes(extent, tiles)
+        u64::from(rows) * Self::row_bytes(pitch) + Self::carry_f16_bytes(rows, pitch) + Self::dispatch_bytes(rows)
+            + pitch.fine_fixed_bytes() + coarse::CoarseState::cold_peak_bytes(extent, tiles)
     }
     pub(crate) fn bytes(&self) -> u64 {
         self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
@@ -851,6 +911,7 @@ impl WetLayer {
             + self.coarse.bytes()
     }
     pub(crate) fn growth_bytes(&self, new_tiles: &[[u32; 2]]) -> u64 {
+        let pitch = self.pitch();
         let coarse_growth = self.coarse.growth_bytes(self.extent, new_tiles);
         let adding = new_tiles.iter().filter(|tile| !self.tiles.contains_key(*tile)).count();
         let free = self.occupants.iter().filter(|occupant| occupant.is_none()).count();
@@ -860,8 +921,8 @@ impl WetLayer {
         let next = rows.min(self.max_rows);
         if next <= self.atlas.rows { return coarse_growth; }
         let dispatch = self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES;
-        let row_bytes = (self.bytes() - Self::carry_f16_bytes(self.atlas.rows) - self.coarse.fixed_and_coarse_bytes() - FINE_FIXED_BYTES - dispatch) / u64::from(self.atlas.rows);
-        row_bytes * u64::from(next) + Self::carry_f16_bytes(next) + Self::dispatch_bytes(next).saturating_sub(dispatch)
+        let row_bytes = (self.bytes() - Self::carry_f16_bytes(self.atlas.rows, pitch) - self.coarse.fixed_and_coarse_bytes() - pitch.fine_fixed_bytes() - dispatch) / u64::from(self.atlas.rows);
+        row_bytes * u64::from(next) + Self::carry_f16_bytes(next, pitch) + Self::dispatch_bytes(next).saturating_sub(dispatch)
             + coarse::STATE_FLAGS_BYTES + coarse_growth
     }
     fn slot_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
@@ -958,7 +1019,7 @@ impl WetLayer {
             self.generations[slot as usize] += 1;
             self.tiles.insert(tile, slot);
             for plane in self.atlas.fields.iter().flat_map(Fields::planes).chain([&self.atlas.dry_cov, &self.atlas.hold, &self.atlas.link_base, &self.atlas.link]) {
-                clear_slot(encoder, &self.zeros, &plane.texture, slot);
+                clear_slot(encoder, &self.zeros, &plane.texture, slot, self.pitch());
             }
             encoder.clear_buffer(&self.activity, u64::from(slot) * ACTIVITY_BYTES, Some(ACTIVITY_BYTES));
             let cap_bytes = u64::from(self.atlas.capacity()) * 4;
@@ -990,7 +1051,7 @@ impl WetLayer {
         let rows = rows.min(self.max_rows);
         if rows <= self.atlas.rows { return None; }
         let old_cap = self.atlas.capacity();
-        let atlas = Atlas::new(&self.device, rows);
+        let atlas = Atlas::new(&self.device, rows, self.pitch());
         for (from, to) in self.atlas.persistent_planes().zip(atlas.persistent_planes()) {
             encoder.copy_texture_to_texture(from.texture.as_image_copy(), to.texture.as_image_copy(), from.texture.size());
         }
@@ -1038,7 +1099,7 @@ impl WetLayer {
                 .filter(|&(_, offset)| self.neighbour(tile, offset) != MISSING).fold(0, |mask, (bit, _)| mask | 1 << bit);
             self.slot_present[slot as usize] = present;
             around[slot as usize] = std::array::from_fn(|i| self.neighbour(tile, [AXIS, DIAGONAL].as_flattened()[i]));
-            let carry_origin = carry_slot_origin(slot, self.atlas.capacity());
+            let carry_origin = carry_slot_origin(slot, self.atlas.capacity(), self.pitch());
             let carry_packed = carry_origin[0] | (carry_origin[1] << 16);
             let words = [tile[0], tile[1], present, carry_packed].into_iter().chain(around[slot as usize]);
             let start = slot as usize * SLOT_BYTES;
@@ -1070,6 +1131,8 @@ impl WetLayer {
             AXIS.iter().map(move |&offset| (tile, offset))
         }).map(|(tile, offset)| self.neighbour(tile, offset)).filter(|&slot| slot != MISSING).chain(fresh.iter().copied()).collect();
         let params = self.params(Params::default())?;
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
         if !fresh.is_empty() {
             self.growing.receipt = Some(encoder.submission());
             self.growing.list.write(encoder, uploads, &fresh)?;
@@ -1077,7 +1140,7 @@ impl WetLayer {
                 self.dispatch(encoder, Entry::FillPaper, &[
                     self.slots.as_entire_binding(), fresh_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(),
                     wgpu::BindingResource::TextureView(&self.paper), wgpu::BindingResource::Sampler(&self.pipelines.sampler),
-                ], [TILE_PIXELS / 16, SLOT_CELLS / 16, count]);
+                ], [(side * CELL_PIXELS) / 16, side / 16, count]);
             }
         }
         let relinked: Vec<u32> = relinked.into_iter().collect();
@@ -1088,7 +1151,7 @@ impl WetLayer {
                 self.dispatch(encoder, Entry::Links, &[
                     self.slots.as_entire_binding(), relinked_list.as_entire_binding(), params.as_entire_binding(), self.atlas.paper.resource(),
                     self.atlas.link_base.resource(), wgpu::BindingResource::TextureView(&self.paper), wgpu::BindingResource::Sampler(&self.pipelines.sampler),
-                ], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+                ], [side / 16, side / 16, count]);
             }
         }
         let resident: Vec<u32> = self.tiles.values().copied().collect();
@@ -1102,7 +1165,7 @@ impl WetLayer {
                 _ => (&self.atlas.borders[0], Entry::BorderValues, Entry::HaloValues),
             };
             for (resident_list, count) in self.resident.chunks() {
-                let groups = [RING.div_ceil(64), 1, count];
+                let groups = [pitch.ring().div_ceil(64), 1, count];
                 self.dispatch(encoder, gather, &[self.slots.as_entire_binding(), resident_list.as_entire_binding(), haloed.resource(), border.resource()], groups);
                 self.dispatch(encoder, fill, &[resident_list.as_entire_binding(), border.resource(), haloed.resource()], groups);
             }
@@ -1112,7 +1175,7 @@ impl WetLayer {
                 self.slots.as_entire_binding(), resident_list.as_entire_binding(), params.as_entire_binding(),
                 current.state.resource(), self.atlas.fields[self.word_parity].words.resource(),
                 self.atlas.link_base.resource(), self.atlas.link.resource(), self.tile_flags.as_entire_binding(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
             self.dispatch(encoder, Entry::ClearTopoDirty, &[
                 resident_list.as_entire_binding(), self.tile_flags.as_entire_binding(),
             ], [count, 1, 1]);
@@ -1166,8 +1229,9 @@ impl WetLayer {
     }
 
     fn dispatch_contact(&self, encoder: &mut CommandEncoder, entry: Entry, resources: &[wgpu::BindingResource<'_>], count: u32, list: &wgpu::Buffer) {
+        let side = self.pitch().slot_cells();
         let group = self.bound(entry, resources);
-        self.run_grid(encoder, entry, &[&group, &self.selection], &[], [SLOT_CELLS / 8, SLOT_CELLS / 8, count], Some(list));
+        self.run_grid(encoder, entry, &[&group, &self.selection], &[], [side / 8, side / 8, count], Some(list));
     }
 
     fn contact_keys(list: &wgpu::Buffer) -> wgpu::BindingResource<'_> {
@@ -1242,12 +1306,14 @@ impl WetLayer {
         uploads.write_at(encoder, &self.brush_record, offset, &init.bytes())?;
         encoder.clear_buffer(&self.brush_delta, u64::from(slot) * BRUSH_DELTA_STRIDE, Some(BRUSH_DELTA_STRIDE));
         self.brush_dirty_mask &= !(1u8 << slot);
-        let doc_w = self.extent[0].div_ceil(CELL_PIXELS).max(1);
-        let doc_h = self.extent[1].div_ceil(CELL_PIXELS).max(1);
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
+        let doc_w = self.extent[0].div_ceil(pitch.cell_pixels()).max(1);
+        let doc_h = self.extent[1].div_ceil(pitch.cell_pixels()).max(1);
         let gx = (tip_cell[0].round() as i64).clamp(0, i64::from(doc_w - 1)) as u32;
         let gy = (tip_cell[1].round() as i64).clamp(0, i64::from(doc_h - 1)) as u32;
-        let tile_slot = self.slot([gx / SLOT_CELLS, gy / SLOT_CELLS]).unwrap_or(MISSING);
-        let meta = self.dab_meta([tile_slot, gx % SLOT_CELLS, gy % SLOT_CELLS, slot])?;
+        let tile_slot = self.slot([gx / side, gy / side]).unwrap_or(MISSING);
+        let meta = self.dab_meta([tile_slot, gx % side, gy % side, slot])?;
         let current = &self.atlas.fields[self.parity];
         self.dispatch(encoder, Entry::SampleStartWet, &[
             current.state.resource(), self.atlas.link.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
@@ -1272,7 +1338,9 @@ impl WetLayer {
         }
         encoder.wash_dabs = dabs.len() as u32;
         self.prepare(encoder, uploads)?;
-        let margin_cells = if run_shear { 18.0 } else if run_ridge { 2.0 } else { 0.0 };
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
+        let margin_cells = if run_shear { 18.0 / pitch.scale_f32() } else if run_ridge { 2.0 } else { 0.0 };
         let touched = self.touched(dabs, margin_cells);
         if touched.is_empty() { return Ok(()); }
         for &tile_slot in &touched {
@@ -1323,7 +1391,7 @@ impl WetLayer {
                         self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
                         current.state.resource(), current.deposit.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
                         self.atlas.flux_a.resource(), self.atlas.act_r32.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
-                    ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+                    ], [side / 8, side / 8, count]);
                 }
             }
             let (belly, inject) = if dab.uses_cell_midpoint() {
@@ -1392,19 +1460,20 @@ impl WetLayer {
     }
 
     fn displace_hair(&self, encoder: &mut CommandEncoder, total_touched: u32) -> Result<(), GpuRasterError> {
+        let side = self.pitch().slot_cells();
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         for (list, count) in self.inject_list.chunks() {
             self.dispatch(encoder, Entry::ShearFwd, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
                 current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
         }
         for (list, count) in self.inject_list.chunks() {
             self.dispatch(encoder, Entry::ShearMc, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.step_params.as_entire_binding(),
                 current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
                 self.atlas.flux_a.resource(), self.atlas.flux_b.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
         }
         let mut offset = 0u32;
         for (list, count) in self.inject_list.chunks() {
@@ -1425,12 +1494,13 @@ impl WetLayer {
                 self.slots.as_entire_binding(), list.as_entire_binding(), spare.state.resource(),
                 current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
                 self.atlas.flux_a.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
         }
         Ok(())
     }
 
     fn displace_ridge(&self, encoder: &mut CommandEncoder, dabs: &wgpu::Buffer, meta: &wgpu::Buffer) {
+        let side = self.pitch().slot_cells();
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         for (list, count) in self.inject_list.chunks() {
             self.dispatch(encoder, Entry::DabRidge, &[
@@ -1439,18 +1509,19 @@ impl WetLayer {
                 self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
                 dabs.as_entire_binding(), meta.as_entire_binding(),
                 self.atlas.flux_a.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
         }
         self.publish_contact(encoder);
     }
 
     fn publish_contact(&self, encoder: &mut CommandEncoder) {
+        let side = self.pitch().slot_cells();
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
         for (list, count) in self.inject_list.chunks() {
             self.dispatch(encoder, Entry::PublishContact, &[
                 self.slots.as_entire_binding(), list.as_entire_binding(), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
                 current.state.resource(), current.pops.resource(), current.deposit.resource(),
-            ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            ], [side / 8, side / 8, count]);
         }
     }
 
@@ -1483,17 +1554,19 @@ impl WetLayer {
         self.prepare(encoder, uploads)?;
         self.settle_brushes(encoder, 1u8 << brush_slot)?;
         if dwell_factor <= 0.0 || bead.reach <= 0.0 { return Ok(()); }
-        let doc_w = self.extent[0].div_ceil(CELL_PIXELS).max(1) as i32;
-        let doc_h = self.extent[1].div_ceil(CELL_PIXELS).max(1) as i32;
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
+        let doc_w = self.extent[0].div_ceil(pitch.cell_pixels()).max(1) as i32;
+        let doc_h = self.extent[1].div_ceil(pitch.cell_pixels()).max(1) as i32;
         let mut x0 = (bead.centre[0] - bead.reach).floor().max(0.0) as i32;
         let mut y0 = (bead.centre[1] - bead.reach).floor().max(0.0) as i32;
         let mut x1 = (bead.centre[0] + bead.reach).ceil().min((doc_w - 1) as f32) as i32;
         let mut y1 = (bead.centre[1] + bead.reach).ceil().min((doc_h - 1) as f32) as i32;
         if x1 < x0 || y1 < y0 { return Ok(()); }
-        let tx0 = (x0 / SLOT_CELLS as i32).max(0) as u32;
-        let ty0 = (y0 / SLOT_CELLS as i32).max(0) as u32;
-        let tx1 = (x1 / SLOT_CELLS as i32).max(0) as u32;
-        let ty1 = (y1 / SLOT_CELLS as i32).max(0) as u32;
+        let tx0 = (x0 / side as i32).max(0) as u32;
+        let ty0 = (y0 / side as i32).max(0) as u32;
+        let tx1 = (x1 / side as i32).max(0) as u32;
+        let ty1 = (y1 / side as i32).max(0) as u32;
         let mut entries: Vec<([u32; 2], u32)> = Vec::new();
         for ty in ty0..=ty1 {
             for tx in tx0..=tx1 {
@@ -1505,15 +1578,15 @@ impl WetLayer {
         if entries.is_empty() { return Ok(()); }
         if entries.len() > 16 {
             entries.sort_by(|a, b| {
-                let da = ((a.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[0]).hypot((a.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[1]);
-                let db = ((b.0[0] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[0]).hypot((b.0[1] as f32 + 0.5) * SLOT_CELLS as f32 - bead.centre[1]);
+                let da = ((a.0[0] as f32 + 0.5) * side as f32 - bead.centre[0]).hypot((a.0[1] as f32 + 0.5) * side as f32 - bead.centre[1]);
+                let db = ((b.0[0] as f32 + 0.5) * side as f32 - bead.centre[0]).hypot((b.0[1] as f32 + 0.5) * side as f32 - bead.centre[1]);
                 da.total_cmp(&db)
             });
             entries.truncate(16);
-            let min_tx = entries.iter().map(|e| e.0[0]).min().unwrap() as i32 * SLOT_CELLS as i32;
-            let min_ty = entries.iter().map(|e| e.0[1]).min().unwrap() as i32 * SLOT_CELLS as i32;
-            let max_tx = (entries.iter().map(|e| e.0[0]).max().unwrap() as i32 + 1) * SLOT_CELLS as i32 - 1;
-            let max_ty = (entries.iter().map(|e| e.0[1]).max().unwrap() as i32 + 1) * SLOT_CELLS as i32 - 1;
+            let min_tx = entries.iter().map(|e| e.0[0]).min().unwrap() as i32 * side as i32;
+            let min_ty = entries.iter().map(|e| e.0[1]).min().unwrap() as i32 * side as i32;
+            let max_tx = (entries.iter().map(|e| e.0[0]).max().unwrap() as i32 + 1) * side as i32 - 1;
+            let max_ty = (entries.iter().map(|e| e.0[1]).max().unwrap() as i32 + 1) * side as i32 - 1;
             x0 = x0.max(min_tx);
             y0 = y0.max(min_ty);
             x1 = x1.min(max_tx);
@@ -1529,9 +1602,9 @@ impl WetLayer {
         let mut groups = [0u32; 2];
         for (i, &(tile, _)) in entries.iter().enumerate() {
             for axis in 0..2 {
-                let origin = (tile[axis] * SLOT_CELLS) as i32;
-                let lo = ([x0, y0][axis] - origin).clamp(0, SLOT_CELLS as i32);
-                let hi = ([x1, y1][axis] - origin + 1).clamp(0, SLOT_CELLS as i32);
+                let origin = (tile[axis] * side) as i32;
+                let lo = ([x0, y0][axis] - origin).clamp(0, side as i32);
+                let hi = ([x1, y1][axis] - origin + 1).clamp(0, side as i32);
                 groups[axis] = groups[axis].max(((hi - lo).max(0) as u32).div_ceil(8));
                 offsets[i] |= (lo as u32) << (axis * 8);
             }
@@ -1590,7 +1663,7 @@ impl WetLayer {
             self.tile_flags.as_entire_binding(), self.pipelines.parity[self.parity].as_entire_binding(),
             self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(),
             bead_buf.as_entire_binding(), self.bead_result.as_entire_binding(),
-        ], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+        ], [side / 8, side / 8, count]);
         self.publish_contact(encoder);
         self.dispatch(encoder, Entry::BeadDebit, &[
             self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
@@ -1622,6 +1695,8 @@ impl WetLayer {
         self.prepare(encoder, uploads)?;
         self.settle_brushes(encoder, u8::MAX)?;
         if self.tiles.is_empty() { return Ok(()); }
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
         let (input, output) = (self.parity, 1 - self.parity);
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];
@@ -1633,7 +1708,7 @@ impl WetLayer {
                     layer.atlas.link_base.resource(), layer.atlas.link.resource(), layer.tile_flags.as_entire_binding(),
                 ])
             });
-            self.run(encoder, Entry::TopoUpdate, &[&topo_g], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            self.run(encoder, Entry::TopoUpdate, &[&topo_g], [side / 8, side / 8, count]);
             let clear_g = self.cached(Entry::ClearTopoDirty, chunk, |layer| {
                 layer.bound(Entry::ClearTopoDirty, &[
                     layer.resident.buffers[chunk].as_entire_binding(), layer.tile_flags.as_entire_binding(),
@@ -1654,7 +1729,7 @@ impl WetLayer {
                         wgpu::BindingResource::Sampler(&layer.pipelines.gather), layer.tile_flags.as_entire_binding(),
                     ])
                 });
-                self.run(encoder, Entry::Grow, &[&group, &self.selection], [SLOT_CELLS / 16, SLOT_CELLS / 16, count]);
+                self.run(encoder, Entry::Grow, &[&group, &self.selection], [side / 16, side / 16, count]);
             }
         }
         for chunk in 0..self.resident.counts.len() {
@@ -1668,7 +1743,7 @@ impl WetLayer {
                     layer.pipelines.parity[input].as_entire_binding(), layer.atlas.hold.resource(),
                 ])
             });
-            self.run(encoder, Entry::FluxLbm, &[&flux_g], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            self.run(encoder, Entry::FluxLbm, &[&flux_g], [side / 8, side / 8, count]);
         }
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];
@@ -1682,7 +1757,7 @@ impl WetLayer {
                     layer.pipelines.parity[input].as_entire_binding(),
                 ])
             });
-            self.run(encoder, Entry::Settle, &[&settle_g], [SLOT_CELLS / 8, SLOT_CELLS / 8, count]);
+            self.run(encoder, Entry::Settle, &[&settle_g], [side / 8, side / 8, count]);
         }
         for chunk in 0..self.resident.counts.len() {
             let count = self.resident.counts[chunk];
@@ -1696,6 +1771,7 @@ impl WetLayer {
         }
         if self.hold_dirty {
             self.hold_dirty = false;
+            let p_groups = pitch.pitch().div_ceil(8);
             for chunk in 0..self.resident.counts.len() {
                 let count = self.resident.counts[chunk];
                 let key = (Entry::ClearHold, 0, 0, chunk);
@@ -1704,7 +1780,7 @@ impl WetLayer {
                     self.groups.insert(key, created.clone());
                     created
                 });
-                self.run(encoder, Entry::ClearHold, &[&clear_g], [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
+                self.run(encoder, Entry::ClearHold, &[&clear_g], [p_groups, p_groups, count]);
             }
         }
         if tick.grow { self.word_parity = 1 - self.word_parity; }
@@ -1805,11 +1881,13 @@ impl WetLayer {
             packed[48] = count;
             packed[49] = u32::from(self.reach_needs_water);
             uploads.write_mapped(commands, &self.reach_slots, offset, BAKE_META_SIZE, |mapped| crate::vector::fill_words(mapped, 0, packed.into_iter()))?;
+            let pitch = self.pitch();
+            let p_groups = pitch.pitch().div_ceil(8);
             let dyn_offset = [offset as u32];
-            self.run_offset(encoder, Entry::ReachH, &[&reach_h], &dyn_offset, [PITCH.div_ceil(8), REACH_ROWS.div_ceil(8), count]);
-            self.run_offset(encoder, Entry::ReachV, &[&reach_v], &dyn_offset, [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
+            self.run_offset(encoder, Entry::ReachH, &[&reach_h], &dyn_offset, [p_groups, pitch.reach_rows().div_ceil(8), count]);
+            self.run_offset(encoder, Entry::ReachV, &[&reach_v], &dyn_offset, [p_groups, p_groups, count]);
             self.run_offset(encoder, Entry::ClearReachDirty, &[&clear_reach], &dyn_offset, [1, 1, 1]);
-            self.run_offset(encoder, Entry::BakePrep, &[&bake_prep], &dyn_offset, [PITCH.div_ceil(8), PITCH.div_ceil(8), count]);
+            self.run_offset(encoder, Entry::BakePrep, &[&bake_prep], &dyn_offset, [p_groups, p_groups, count]);
         }
         Ok(())
     }
@@ -1836,15 +1914,23 @@ impl WetLayer {
                 layer.atlas.paper.resource(), layer.atlas.reach.resource(), layer.prep[0].resource(), layer.prep[1].resource(),
                 wgpu::BindingResource::Sampler(&layer.pipelines.linear_clamp), idx_res, layer.atlas.dry_cov.resource(),
                 wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE) }),
+                wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
             ])
         });
         let generation = self.generations[slot as usize];
         if self.pages.get(&slot).is_none_or(|page| page.generation != generation || page.base.as_ref() != base || page.out != *out) {
             let index = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor baked slot"),
                 contents: &[slot, u32::from(base.is_some()), tile[0], tile[1]].map(u32::to_le_bytes).concat(), usage: wgpu::BufferUsages::UNIFORM })?;
-            let group = self.bind(&self.pipelines.page, "Watercolor page", &PAGE, &[
-                wgpu::BindingResource::TextureView(base.unwrap_or(&self.paper)), wgpu::BindingResource::TextureView(out), index.as_entire_binding(),
-            ]);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Watercolor page"),
+                layout: &self.pipelines.page,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: Binding::Base as u32, resource: wgpu::BindingResource::TextureView(base.unwrap_or(&self.paper)) },
+                    wgpu::BindGroupEntry { binding: Binding::PaintOut as u32, resource: wgpu::BindingResource::TextureView(out) },
+                    wgpu::BindGroupEntry { binding: Binding::Baked as u32, resource: index.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.selection_buf.as_entire_binding() },
+                ],
+            });
             self.pages.insert(slot, Page { generation, base: base.cloned(), out: out.clone(), group });
         }
         let batch = (self.reach_cursor - 1) % REACH_CHUNKS;
@@ -1861,12 +1947,16 @@ impl WetLayer {
 
     #[cfg(test)]
     fn slot_regions(&self, slot: u32) -> Vec<(wgpu::TexelCopyTextureInfo<'_>, wgpu::Extent3d)> {
-        let [x, y] = [slot % ATLAS_SLOTS * TILE_PIXELS, slot / ATLAS_SLOTS * SLOT_CELLS];
+        let pitch = self.pitch();
+        let side = pitch.slot_cells();
+        let paper_w = side * CELL_PIXELS;
+        let extent = pitch.slot_extent();
+        let [x, y] = [slot % ATLAS_SLOTS * paper_w, slot / ATLAS_SLOTS * side];
         let paper = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y, z: 0 }, ..self.atlas.paper.texture.as_image_copy() };
         self.atlas.fields.iter().flat_map(Fields::planes).chain([&self.atlas.link])
-            .map(|plane| (slot_copy(&plane.texture, slot), SLOT_EXTENT))
-            .chain([(paper, wgpu::Extent3d { width: TILE_PIXELS, ..SLOT_EXTENT })])
-            .chain([&self.atlas.dry_cov, &self.atlas.hold].map(|plane| (slot_copy(&plane.texture, slot), SLOT_EXTENT)))
+            .map(|plane| (slot_copy(&plane.texture, slot, pitch), extent))
+            .chain([(paper, wgpu::Extent3d { width: paper_w, ..extent })])
+            .chain([&self.atlas.dry_cov, &self.atlas.hold].map(|plane| (slot_copy(&plane.texture, slot, pitch), extent)))
             .collect()
     }
 
@@ -1925,15 +2015,15 @@ impl WetLayer {
     }
 }
 
-fn slot_copy(texture: &wgpu::Texture, slot: u32) -> wgpu::TexelCopyTextureInfo<'_> {
-    let [x, y] = slot_origin(slot);
+fn slot_copy(texture: &wgpu::Texture, slot: u32, pitch: CellPitch) -> wgpu::TexelCopyTextureInfo<'_> {
+    let [x, y] = slot_origin(slot, pitch);
     wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All }
 }
-const SLOT_EXTENT: wgpu::Extent3d = wgpu::Extent3d { width: SLOT_CELLS, height: SLOT_CELLS, depth_or_array_layers: 1 };
 
-fn clear_slot(encoder: &mut CommandEncoder, zeros: &wgpu::Buffer, texture: &wgpu::Texture, slot: u32) {
-    let row = SLOT_CELLS * texture.format().block_copy_size(None).unwrap();
+fn clear_slot(encoder: &mut CommandEncoder, zeros: &wgpu::Buffer, texture: &wgpu::Texture, slot: u32, pitch: CellPitch) {
+    let side = pitch.slot_cells();
+    let row = (side * texture.format().block_copy_size(None).unwrap()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     encoder.copy_buffer_to_texture(
-        wgpu::TexelCopyBufferInfo { buffer: zeros, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SLOT_CELLS) } },
-        slot_copy(texture, slot), SLOT_EXTENT);
+        wgpu::TexelCopyBufferInfo { buffer: zeros, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(side) } },
+        slot_copy(texture, slot, pitch), pitch.slot_extent());
 }

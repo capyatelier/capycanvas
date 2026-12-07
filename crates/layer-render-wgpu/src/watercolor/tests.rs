@@ -4,6 +4,9 @@ use crate::test_support::{float_pixels, page_texture, upload_page};
 use crate::PAGE_SIZE;
 use crate::WgpuRasterizer;
 
+const PITCH: u32 = CellPitch::Fine.pitch();
+const SLOT_EXTENT: wgpu::Extent3d = CellPitch::Fine.slot_extent();
+
 fn texel(x: f32, y: f32) -> u8 {
     let v = 0.5 + 0.22 * (x * 0.37 + y * 0.11).sin() * (y * 0.29 - x * 0.07).cos() + 0.12 * ((x * 1.7).sin() * (y * 1.3).cos());
     (v.clamp(0., 1.) * 255.).round() as u8
@@ -87,6 +90,7 @@ fn simple_brush_and_dabs(dabs: &[SimpleDab]) -> Option<(BrushRecordInit, [f32; 2
             contact_reach_cells: (d.radii[0].max(d.radii[1]) * 1.07 + 4.0) / CELL_PIXELS as f32,
             native_contact: 1.35 * r_cells < 3.0,
             absorbance: d.absorbance,
+            pitch: CellPitch::Fine,
         }
     }).collect();
     Some((init, tip, gpu))
@@ -139,6 +143,11 @@ impl Harness {
         self.run_with_uploads(|encoder, uploads| inject_simple(layer, encoder, uploads, dabs).unwrap());
     }
     fn layer_in(&self, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer { self.layer_with(pipelines(&self.r).clone(), tiles, extent) }
+    fn layer_at_pitch(&self, pitch: CellPitch, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer {
+        let p = pipelines_for(&self.r.device, &self.r.queue, pitch).clone();
+        crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        self.layer_with(p, tiles, extent)
+    }
     fn layer_with(&self, pipelines: Arc<Pipelines>, tiles: &[[u32; 2]], extent: [u32; 2]) -> WetLayer {
         let grain = Grain { tile: [self.paper.width() as f32, self.paper.height() as f32, 0., 0.], axes: Grain::FLAT.axes };
         let mut layer = WetLayer::new(&self.r.device, pipelines, self.paper.create_view(&Default::default()), grain, extent).unwrap();
@@ -158,7 +167,8 @@ impl Harness {
         uploads.finish(encoder);
     }
     fn tile_field(&self, layer: &WetLayer, field: usize, tile: [u32; 2]) -> Vec<u8> {
-        self.read_region(slot_copy(layer.fields()[field], layer.slot(tile).unwrap()), SLOT_EXTENT)
+        let pitch = layer.pitch();
+        self.read_region(slot_copy(layer.fields()[field], layer.slot(tile).unwrap(), pitch), pitch.slot_extent())
     }
     fn read_region(&self, source: wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d) -> Vec<u8> {
         let row = size.width * source.texture.format().block_copy_size(None).unwrap();
@@ -202,18 +212,22 @@ impl Harness {
     }
     fn padded(&self, layer: &WetLayer, tile: [u32; 2]) -> Vec<Vec<u8>> {
         let slot = layer.slot(tile).unwrap();
+        let pitch = layer.pitch();
+        let side = pitch.pitch();
         layer.atlas.fields.iter().flat_map(Fields::planes).map(|plane| {
-            let source = slot_copy(&plane.texture, slot);
+            let source = slot_copy(&plane.texture, slot, pitch);
             let origin = wgpu::Origin3d { x: source.origin.x - 1, y: source.origin.y - 1, z: 0 };
-            self.read_region(wgpu::TexelCopyTextureInfo { origin, ..source }, wgpu::Extent3d { width: PITCH, height: PITCH, depth_or_array_layers: 1 })
+            self.read_region(wgpu::TexelCopyTextureInfo { origin, ..source }, wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 })
         }).collect()
     }
     fn set_tile(&self, layer: &WetLayer, tile: [u32; 2], cell: impl Fn([u32; 2]) -> Cell) {
         let slot = layer.slot(tile).unwrap();
+        let pitch = layer.pitch();
+        let cells = pitch.slot_cells();
         let mut fields: [Vec<u8>; 4] = Default::default();
-        for y in 0..SLOT_CELLS {
-            for x in 0..SLOT_CELLS {
-                let c = cell([tile[0] * SLOT_CELLS + x, tile[1] * SLOT_CELLS + y]);
+        for y in 0..cells {
+            for x in 0..cells {
+                let c = cell([tile[0] * cells + x, tile[1] * cells + y]);
                 for (field, values) in [c.state, c.pops, c.deposit].iter().enumerate() {
                     fields[field].extend(values.iter().flat_map(|v| v.to_le_bytes()));
                 }
@@ -221,9 +235,9 @@ impl Harness {
             }
         }
         for (texture, bytes) in layer.fields().into_iter().zip(&fields) {
-            let row = SLOT_CELLS * texture.format().block_copy_size(None).unwrap();
-            self.r.queue.write_texture(slot_copy(texture, slot), bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(SLOT_CELLS) }, SLOT_EXTENT);
+            let row = cells * texture.format().block_copy_size(None).unwrap();
+            self.r.queue.write_texture(slot_copy(texture, slot, pitch), bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(cells) }, pitch.slot_extent());
         }
         let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize * 4).flatten().collect();
         self.r.queue.write_buffer(&layer.tile_flags, 0, &dirty);
@@ -296,7 +310,7 @@ fn travelled_film_exposure_adds_across_samples_and_counts_equal_times_once() {
         let mut dab = crate::tests::test_dab([64.; 2], [0.5; 4], brush.flow);
         dab.contact[0] = 1.0;
         dab.previous_contact = [0.; 4];
-        let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
         let first = record.advance(&dab, &style).unwrap().0;
         assert_eq!(first.sweep, [0.; 2]);
         let mut total = 0.;
@@ -326,7 +340,7 @@ fn dabs_within_a_cell_on_a_straight_steady_run_join_one_swept_dab_with_the_same_
         let mut dab = crate::tests::test_dab([64.; 2], [0.5; 4], brush.flow);
         dab.contact[0] = 1.0;
         dab.previous_contact = [0.; 4];
-        let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
         let (mut joined, mut separate) = (Vec::new(), Vec::new());
         for (step, &dx) in std::iter::once(&0.).chain(moves).enumerate() {
             if step > 0 {
@@ -366,7 +380,7 @@ fn a_broad_brush_joins_dabs_up_to_a_quarter_of_its_half_width_within_four_sample
     dab.radii = [256.; 2];
     dab.contact[0] = 1.0;
     dab.previous_contact = [0.; 4];
-    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
     let (mut joined, mut separate) = (Vec::new(), Vec::new());
     for step in 0..=64 {
         if step > 0 {
@@ -399,7 +413,7 @@ fn first_contact_takes_the_pen_lean_and_keeps_its_heading_at_rest() {
     dab.contact[0] = 1.0;
     dab.motion = [0.; 2];
     dab.previous_contact = [1. / 240., 1., azimuth, lean];
-    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+    let (mut record, _, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
     let first = record.advance(&dab, &style).unwrap().0;
     assert!((first.elong_s - lean).abs() < 1e-5);
     assert!(first.axis[0] * azimuth.cos() + first.axis[1] * azimuth.sin() < -0.99999);
@@ -426,7 +440,7 @@ fn switching_from_a_fine_round_to_broad_wash_reports_a_lost_brush_buffer() {
         let mut dab = crate::tests::test_dab([128., 128.], [0.1, 0.2, 0.8, 1.], brush.flow);
         dab.radii = [diameter * 0.5; 2];
         dab.contact[0] = 1.;
-        let (mut record, init, tip) = wet::StrokeRecord::open(slot, &dab, &style);
+        let (mut record, init, tip) = wet::StrokeRecord::open(slot, &dab, &style, CellPitch::Fine);
         let dabs: Vec<_> = (0..count).map(|_| {
             dab.center.x += 1.;
             record.advance(&dab, &style).unwrap().0
@@ -468,7 +482,7 @@ fn all_twelve_watercolor_presets_resolve_to_a14_gpu_brush_records() {
         dab.radii = [brush.diameter * 0.5; 2];
         dab.hardness = brush.hardness;
         dab.contact[0] = 1.0;
-        let (mut rec, init, _) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut rec, init, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
         assert_eq!(rec.tip_shape, tip_code, "{preset:?}");
         assert!((init.phys[0] - r_cells).abs() < 1e-5, "{preset:?}");
         let length = match preset {
@@ -1516,7 +1530,7 @@ fn still_dry_step_bypass_matches_full_transport_across_dry_rim_and_settling_cell
             _ => empty,
         }
     };
-    let full_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &full_sim));
+    let full_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &full_sim, CellPitch::Fine));
     pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_p.kernels())).unwrap();
     let mut fast = h.layer_in(&tiles, [1 << 16; 2]);
     let mut full = h.layer_with(full_p, &tiles, [1 << 16; 2]);
@@ -1560,7 +1574,7 @@ fn unselected_grow_shortcut_matches_masked_path_with_and_without_selection_edge(
     let needle = "if brush_selection.info.y == 0u {";
     assert_eq!(grow_src.matches(needle).count(), 1, "fn grow must contain one unselected branch");
     let masked_sim = format!("{}{}{}", &sim[..grow_at], grow_src.replacen(needle, "if false {", 1), &sim[grow_end..]);
-    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &masked_sim));
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &masked_sim, CellPitch::Fine));
     pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
     let header = [0u32, 0, 512, 512, 0, 2, 0, 0];
     let row_words: Vec<u32> = (0..128u32).map(|w| {
@@ -1653,7 +1667,7 @@ fn pigment_in_half_a_paper_cell_has_twice_the_optical_density() {
         let mask = if i % 64 < 32 { 0x0f0f0f0fu32 } else { u32::MAX };
         [0u32, mask].map(u32::to_le_bytes).into_iter().flatten()
     }).collect();
-    h.r.queue.write_texture(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap()), &coverage,
+    h.r.queue.write_texture(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap(), CellPitch::Fine), &coverage,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 8), rows_per_image: None }, SLOT_EXTENT);
     let out = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
     h.run_with_uploads(|enc, uploads| layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap());
@@ -1673,7 +1687,7 @@ fn a_round_wash_fades_at_lift_without_a_second_patch_of_ink() {
     let mut pen = crate::tests::test_dab([96., 128.], [0., 0., 0., 1.], brush.flow);
     pen.radii = [32.; 2];
     pen.hardness = brush.hardness;
-    let (mut record, init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+    let (mut record, init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
     let mut dabs = Vec::new();
     for i in 0..=24 {
         pen.center.x = 96. + 2. * i as f32;
@@ -1706,7 +1720,7 @@ fn a_six_pixel_diagonal_leaves_ink_between_cell_centres() {
         dab.radii = [3.; 2];
         dab.contact[0] = 0.6;
         dab.previous_contact = [1. / 240., 0.6, 0., 0.];
-        let (mut record, init, tip) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut record, init, tip) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
         let mut dabs = vec![record.advance(&dab, &style).unwrap().0];
         for _ in 0..48 / stride {
             dab.motion = [stride as f32, 0.5 * stride as f32];
@@ -1780,9 +1794,9 @@ fn dispatch_list_packs_4097_sentinels_and_last_chunk_runs_only_the_final_id() {
 
     let texture = &layer.atlas.hold.texture;
     let seed = 1f32.to_le_bytes().repeat((SLOT_CELLS * SLOT_CELLS) as usize);
-    let fill = |slot| h.r.queue.write_texture(slot_copy(texture, slot), &seed,
+    let fill = |slot| h.r.queue.write_texture(slot_copy(texture, slot, CellPitch::Fine), &seed,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SLOT_CELLS * 4), rows_per_image: Some(SLOT_CELLS) }, SLOT_EXTENT);
-    let read = |slot| h.read_region(slot_copy(texture, slot), SLOT_EXTENT);
+    let read = |slot| h.read_region(slot_copy(texture, slot, CellPitch::Fine), SLOT_EXTENT);
     fill(slot_a);
     fill(slot_b);
     let poison = vec![slot_b; DISPATCH_SLOTS];
@@ -2462,7 +2476,7 @@ fn circular_footprints_exclude_untouched_corner_tiles() {
     assert!(!touched.contains(&layer.slot([4, 4]).unwrap()), "far corner tile [4, 4] is outside dab circle");
     assert!(!touched.contains(&layer.slot([4, 1]).unwrap()), "far corner tile [4, 1] is outside dab circle");
     assert!(!touched.contains(&layer.slot([1, 4]).unwrap()), "far corner tile [1, 4] is outside dab circle");
-    let baked = super::wet::dab_support_tiles(&gpu_dabs, 0.0, super::wet::BAKE_MARGIN, true, [5, 5]);
+    let baked = super::wet::dab_support_tiles(&gpu_dabs, 0.0, CellPitch::Fine.bake_margin(), true, [5, 5]);
     assert!(!baked.contains(&[4, 4]), "far corner tile [4, 4] is outside 5-cell bake halo");
     assert!(baked.contains(&[2, 2]) && baked.contains(&[3, 2]) && baked.contains(&[2, 3]), "covered interior tiles are included");
 }
@@ -2908,7 +2922,7 @@ fn distant_tiles_keep_their_fields_when_another_part_of_the_wash_moves() {
     let stationary = fields(&layer, far);
     let moving = fields(&layer, tiles[0]);
     let stale = 3.0_f32.to_le_bytes().repeat((4 * SLOT_CELLS * SLOT_CELLS) as usize);
-    h.r.queue.write_texture(slot_copy(layer.flux_textures()[0], layer.slot(far).unwrap()),
+    h.r.queue.write_texture(slot_copy(layer.flux_textures()[0], layer.slot(far).unwrap(), CellPitch::Fine),
         &stale, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16 * SLOT_CELLS), rows_per_image: None }, SLOT_EXTENT);
     layer.push_coarse_forces(&[CoarseForce::from_velocity([32., 32.], 12., [0.06, 0.], 4.)]);
     h.run_with_uploads(|encoder, uploads| layer.step_coarse(encoder, uploads).unwrap());
@@ -3403,7 +3417,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
 }
 
 fn write_prepared_disp(h: &Harness, layer: &WetLayer, disp_fn: impl Fn([u32; 2]) -> [f32; 4]) {
-    let df = coarse::doc_cells(layer.extent);
+    let df = coarse::doc_cells(layer.extent, layer.pitch());
     let tiles: Vec<[u32; 2]> = layer.tiles().collect();
     for tile in tiles {
         let slot = layer.slot(tile).unwrap();
@@ -3427,7 +3441,7 @@ fn write_prepared_disp(h: &Harness, layer: &WetLayer, disp_fn: impl Fn([u32; 2])
                 }
             }
         }
-        let [ox, oy] = carry_slot_origin(slot, layer.atlas.capacity());
+        let [ox, oy] = carry_slot_origin(slot, layer.atlas.capacity(), layer.pitch());
         h.r.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &layer.atlas.carry_f16[1].texture,
@@ -3556,7 +3570,7 @@ fn carry_v2_global_rgb_renorm_clamp_zero_opening_unscaled_water_and_threshold() 
         l.parity = 1 - l.parity;
         let [flux_a_tex, _] = l.flux_textures();
         let fslot = l.slot([0, 0]).unwrap();
-        let mc_bytes = h.read_region(slot_copy(flux_a_tex, fslot), SLOT_EXTENT);
+        let mc_bytes = h.read_region(slot_copy(flux_a_tex, fslot, CellPitch::Fine), SLOT_EXTENT);
         let mc_cell = f32::from_le_bytes(mc_bytes[(32 * 64 + 32) * 16..(32 * 64 + 32) * 16 + 4].try_into().unwrap());
         let cells = h.tile_rgba(&l, 0, [0, 0]);
         (mc_cell >= 0.0, cells[32 * 64 + 32][1])
@@ -3603,7 +3617,7 @@ fn carry_v2_global_rgb_renorm_clamp_zero_opening_unscaled_water_and_threshold() 
         l.parity = 1 - l.parity;
         let [flux_a_tex, _] = l.flux_textures();
         let fslot = l.slot([0, 0]).unwrap();
-        let mc_bytes = h127.read_region(slot_copy(flux_a_tex, fslot), SLOT_EXTENT);
+        let mc_bytes = h127.read_region(slot_copy(flux_a_tex, fslot, CellPitch::Fine), SLOT_EXTENT);
         let mc_cell = f32::from_le_bytes(mc_bytes[(32 * 64 + 32) * 16..(32 * 64 + 32) * 16 + 4].try_into().unwrap());
         let cells = h127.tile_rgba(&l, 0, [0, 0]);
         (mc_cell >= 0.0, cells[32 * 64 + 32][1])
@@ -4084,7 +4098,7 @@ fn single_eval_flux_conserves_pigment_bit_exact_on_one_face_three_cell_and_seede
     let after_dep: Vec<Vec<[f32; 4]>> = tiles.iter().map(|&t| hv.tile_rgba(&wash, 2, t)).collect();
     let read_flux = |tex: &wgpu::Texture, tile: [u32; 2]| -> Vec<[u32; 4]> {
         let slot = wash.slot(tile).unwrap();
-        let src = slot_copy(tex, slot);
+        let src = slot_copy(tex, slot, CellPitch::Fine);
         let origin = wgpu::Origin3d { x: src.origin.x - 1, y: src.origin.y - 1, z: 0 };
         let bytes = hv.read_region(wgpu::TexelCopyTextureInfo { origin, ..src }, wgpu::Extent3d { width: PITCH, height: PITCH, depth_or_array_layers: 1 });
         bytes.as_chunks::<16>().0.iter().map(|b| std::array::from_fn(|k| u32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap()))).collect()
@@ -4189,7 +4203,7 @@ fn split_dispatch_lists_deliver_flux_across_seam_before_settle() {
 fn exact_dry_tile_cull_matches_full_across_two_parity_flips_and_rewet_across_seam() {
     let h = Harness::new(true);
     let no_cull_sim = without_dry_tile_culling();
-    let full_pipes = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &no_cull_sim));
+    let full_pipes = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &no_cull_sim, CellPitch::Fine));
     pollster::block_on(h.r.device.compilation().unwrap().prepare_all(full_pipes.kernels())).unwrap();
     let tiles = [[0, 0], [1, 0], [2, 0]];
     let mut culled = h.layer_in(&tiles, [1024, 256]);
@@ -4403,7 +4417,7 @@ fn tilted_taps_lay_the_heel_toward_the_handle_and_the_chisel_across_it() {
         pen.rotation = rotation;
         pen.contact[0] = 0.8;
         pen.previous_contact = [1. / 240., 0.8, azimuth, inclination];
-        let (mut stroke, init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+        let (mut stroke, init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
         let (dab, force) = stroke.advance(&pen, &style).unwrap();
         let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
         h.run_with_uploads(|enc, uploads| {
@@ -4475,7 +4489,7 @@ fn five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
             d.previous_contact = [1.0 / 240.0, 0.85, 0.0, 0.0];
             dabs_in.push(d);
         }
-        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &dabs_in[0], &style);
+        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &dabs_in[0], &style, CellPitch::Fine);
         let mut gpu_dabs = Vec::new();
         for d in &dabs_in {
             if let Some((gd, _)) = rec.advance(d, &style) {
@@ -4516,7 +4530,7 @@ fn five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
         d.radii = [32.0, 32.0];
         d.contact = [0.9, 0.0, 0.0, 0.0];
         d.previous_contact = [1.0 / 240.0, 0.9, 0.0, 0.0];
-        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d, &style);
+        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
         assert_eq!(init.wp[1..4], [0.0, 0.0, 0.0], "{preset:?} must open with zero pigment");
         let mut gpu_dabs = Vec::new();
         for _ in 0..8 {
@@ -4546,14 +4560,14 @@ fn five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
     d.radii = [40.0, 40.0];
     d.contact = [0.6, 0.0, 0.0, 0.0];
     d.previous_contact = [1.0 / 240.0, 0.6, 0.0, 0.0];
-    let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d, &dry_style);
+    let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d, &dry_style, CellPitch::Fine);
     let gpu_dabs: Vec<_> = (0..6).map(|_| rec.advance(&d, &dry_style).unwrap().0).collect();
     h_tex.run_with_uploads(|encoder, uploads| {
         dry_layer.open_brush(encoder, uploads, 0, &init, start_tip).unwrap();
         dry_layer.inject_stroke(encoder, uploads, 0, &gpu_dabs, false, false).unwrap();
         dry_layer.settle_brushes(encoder, 1).unwrap();
     });
-    let dry_bytes = h_tex.read_region(slot_copy(dry_layer.dry_cov_texture(), dry_layer.slot([0, 0]).unwrap()), SLOT_EXTENT);
+    let dry_bytes = h_tex.read_region(slot_copy(dry_layer.dry_cov_texture(), dry_layer.slot([0, 0]).unwrap(), CellPitch::Fine), SLOT_EXTENT);
     let dry_vals: Vec<f32> = dry_bytes.as_chunks::<8>().0.iter().map(|b| f32::from_le_bytes(b[..4].try_into().unwrap())).collect();
     let dry_vals = &dry_vals;
     let max_dry = dry_vals.iter().copied().fold(0f32, f32::max);
@@ -4577,7 +4591,7 @@ fn five_tip_shapes_dry_brush_tooth_and_lifting_water_tools_behave_distinctly() {
         d0.radii = [32.0, 32.0];
         d0.contact = [0.85, 0.0, 0.0, 0.0];
         d0.previous_contact = [1.0 / 240.0, 0.85, 0.0, 0.0];
-        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d0, &style);
+        let (mut rec, init, start_tip) = wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
         let mut gpu = Vec::new();
         for i in 0..8 {
             let mut di = d0;
@@ -4750,7 +4764,7 @@ fn water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_pickup_and_tip()
     first.radii = [32.0, 32.0];
     first.contact = [1.0, 0.0, 0.0, 0.0];
     first.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, CellPitch::Fine);
     let wb0 = f64::from(init.wp[0]);
     let pig0: [f64; 3] = std::array::from_fn(|c| f64::from(init.stock[c] + init.tip_stock[c]) * f64::from(abs[c]));
     let mut gpu_dabs = Vec::new();
@@ -4788,7 +4802,7 @@ fn water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_pickup_and_tip()
     full_brush.transport.as_mut().unwrap().capacity = 0.01;
     full_brush.transport.as_mut().unwrap().water_load = 1.04;
     let full_style = DabStyle::for_brush(&full_brush, StrokeTool::Brush);
-    let (mut p_rec, p_init, p_tip) = super::wet::StrokeRecord::open(0, &first, &full_style);
+    let (mut p_rec, p_init, p_tip) = super::wet::StrokeRecord::open(0, &first, &full_style, CellPitch::Fine);
     let p_cap = f64::from(p_init.tip_cap[3]);
     let p_wb0 = f64::from(p_init.wp[0]);
     let p_abs = {
@@ -4851,7 +4865,7 @@ fn water_and_pigment_ledger_conserves_brush_plus_paper_and_caps_pickup_and_tip()
     let mut tiny_brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
     tiny_brush.diameter = 16.0;
     let tiny_style = DabStyle::for_brush(&tiny_brush, StrokeTool::Brush);
-    let (mut t_rec, tiny_init, tiny_tip) = super::wet::StrokeRecord::open(0, &tiny_dab, &tiny_style);
+    let (mut t_rec, tiny_init, tiny_tip) = super::wet::StrokeRecord::open(0, &tiny_dab, &tiny_style, CellPitch::Fine);
     let tiny_wb0 = f64::from(tiny_init.wp[0]);
     let (tiny_gd, _) = t_rec.advance(&tiny_dab, &tiny_style).unwrap();
     h.run_with_uploads(|encoder, uploads| {
@@ -4873,7 +4887,7 @@ fn settling_a_nearly_empty_brush_stops_at_equal_concentrations() {
     brush.transport.as_mut().unwrap().water_load = 2.;
     let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
     let contact = crate::tests::test_dab([128.; 2], [0.25; 4], 0.54);
-    let (_, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let (_, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style, CellPitch::Fine);
     assert_eq!(init.wp[0], 1.05 * init.tip_cap[3]);
     let tip_water = 3. * init.phys[0].powi(2);
     init.wp = [tip_water / 10., 10., 0., 0.];
@@ -4900,7 +4914,7 @@ fn a_spent_belly_source_leaves_other_colours_available_before_settlement() {
     let mut contact = crate::tests::test_dab([128.; 2], [0.25; 4], 0.54);
     contact.radii = [32.; 2];
     contact.contact[0] = 1.;
-    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style, CellPitch::Fine);
     let d = record.advance(&contact, &style).unwrap().0;
     init.wp[1] = 1e-6;
     init.tip_stock = [0.; 4];
@@ -4958,7 +4972,7 @@ fn trace_pickup_preserves_each_clean_colour_across_injects_before_a_tick() {
     contact.radii = [32.; 2];
     contact.contact[0] = 1.;
     contact.previous_contact[0] = 1. / 240.;
-    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &contact, &style, CellPitch::Fine);
     let dab = record.advance(&contact, &style).unwrap().0;
     init.stock = [0.; 4];
     init.tip_stock = [1., 1., 1., 0.];
@@ -5001,7 +5015,7 @@ fn blue_crossing_wet_red_in_short_brush_intervals_keeps_its_colour_and_load() {
         d.previous_contact = [1. / 240., 0.6, std::f32::consts::PI * 1.5, 0.34];
         d
     };
-    let (mut record, init, tip) = wet::StrokeRecord::open(0, &contact(0), &style);
+    let (mut record, init, tip) = wet::StrokeRecord::open(0, &contact(0), &style, CellPitch::Fine);
     let dabs: Vec<_> = (0..64).map(|i| record.advance(&contact(i), &style).unwrap().0).collect();
     let inventory = |layer: &WetLayer| {
         let brush = read_brush_record(&h, layer, 0);
@@ -5068,7 +5082,7 @@ fn per_dab_colour_and_opacity_mappings_with_separate_paper_pickup() {
     let d_red = make(64.0, [0.95, 0.04, 0.04, 1.0]);
     let d_blue = make(192.0, [0.04, 0.04, 0.95, 1.0]);
     let d_blue_low_alpha = make(384.0, [0.04, 0.04, 0.95, 0.25]);
-    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d_red, &style);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d_red, &style, CellPitch::Fine);
     let g_red = rec.advance(&d_red, &style).unwrap().0;
     let g_blue = rec.advance(&d_blue, &style).unwrap().0;
     let g_low = rec.advance(&d_blue_low_alpha, &style).unwrap().0;
@@ -5099,7 +5113,7 @@ fn per_dab_colour_and_opacity_mappings_with_separate_paper_pickup() {
     });
     let d_p1 = make(64.0, [0.95, 0.04, 0.95, 1.0]);
     let d_p2 = make(384.0, [0.04, 0.95, 0.95, 1.0]);
-    let (mut p_rec, p_init, p_tip) = super::wet::StrokeRecord::open(0, &d_p1, &style);
+    let (mut p_rec, p_init, p_tip) = super::wet::StrokeRecord::open(0, &d_p1, &style, CellPitch::Fine);
     let mut pick_dabs = Vec::new();
     for _ in 0..4 {
         pick_dabs.push(p_rec.advance(&d_p1, &style).unwrap().0);
@@ -5132,7 +5146,7 @@ fn hair_shear_follows_open_faces_across_closed_selection() {
     d0.radii = [64.0, 64.0];
     d0.contact = [1.0, 0.0, 0.0, 0.0];
     d0.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
     let gpu_dabs: Vec<_> = (0..8).filter_map(|i| {
         let mut d = d0;
         d.center.x = 160.0 - i as f32 * 8.0;
@@ -5233,7 +5247,7 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
     let mut groups = vec![[0u32; 4]; 64 * 64];
     groups[32 * 64 + 24][1] = 2;
     let packed: Vec<_> = groups.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
-    h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot), &packed,
+    h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), &packed,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
     run(&mut layer);
     let after = h.tile_rgba(&layer, 0, tile);
@@ -5285,7 +5299,7 @@ fn ridge_seam_conservation_and_shear_zero_after_sum() {
     d0.radii = [32.0, 32.0];
     d0.contact = [1.0, 0.0, 0.0, 0.0];
     d0.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
     let mut gpu_dabs = Vec::new();
     for i in 0..4 {
         let mut d = d0;
@@ -5333,7 +5347,7 @@ fn ridge_seam_conservation_and_shear_zero_after_sum() {
     sd0.radii = [64.0, 64.0];
     sd0.contact = [1.0, 0.0, 0.0, 0.0];
     sd0.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let (mut srec, sinit, stip) = super::wet::StrokeRecord::open(0, &sd0, &sstyle);
+    let (mut srec, sinit, stip) = super::wet::StrokeRecord::open(0, &sd0, &sstyle, CellPitch::Fine);
     let mut sdabs = Vec::new();
     for i in 0..10 {
         let mut d = sd0;
@@ -5364,11 +5378,11 @@ fn a_bent_lift_positions_its_water_on_the_wet_part_of_the_contact_across_tiles()
     let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Mop);
     let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
     let dab = crate::tests::test_dab([252., 128.], [0., 0., 1., 1.], brush.flow);
-    let (_, mut init, tip) = wet::StrokeRecord::open(0, &dab, &style);
+    let (_, mut init, tip) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
     init.tip_cap[3] = 100.;
     init.wp[0] = 90.;
     let bead = wet::LastPatch { centre: [63., 32.], axis: [1., 0.], width: 10., length: 18.,
-        elong: 0., reach: 18., bend: [0.14, 0.], speed: 0., pressure: 1., absorbance: [0.; 3] };
+        elong: 0., reach: 18., bend: [0.14, 0.], speed: 0., pressure: 1., absorbance: [0.; 3], pitch: CellPitch::Fine };
     h.run_with_uploads(|e, u| {
         layer.open_brush(e, u, 0, &init, tip).unwrap();
         layer.apply_bead(e, u, &bead, 1., 0).unwrap();
@@ -5425,7 +5439,7 @@ fn seam_translation_invariance() {
             d.previous_contact = [1.0 / 60.0, 0.85, 0.0, 0.34];
             raw.push(d);
         }
-        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &raw[0], &style);
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &raw[0], &style, CellPitch::Fine);
         let mut init_fixed = init;
         init_fixed.dyn_p[2] = 17.0;
         init_fixed.dyn_p[3] = 31.0;
@@ -5460,7 +5474,7 @@ fn seam_translation_invariance() {
         });
         let read_tile = |layer: &WetLayer, tile: [u32; 2]| -> Vec<[f32; 4]> {
             let slot = layer.slot(tile).unwrap();
-            let [ox, oy] = slot_origin(slot);
+            let [ox, oy] = slot_origin(slot, layer.pitch());
             let f = layer.fields();
             let s_all = float_pixels(&h.r, f[0]);
             let sw = f[0].width() as usize;
@@ -5536,7 +5550,7 @@ fn dry_brush_tooth_gating_and_release_max_normalization() {
     dab.contact = [0.6, 0.0, 0.0, 0.0];
     dab.previous_contact = [1.0 / 240.0, 0.6, 0.0, 0.0];
 
-    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &dab, &style);
+    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
     let (gpu_dab, _) = rec.advance(&dab, &style).unwrap();
     let mut layer = h.layer_in(&tiles, extent);
     h.run_with_uploads(|encoder, uploads| {
@@ -5578,7 +5592,7 @@ fn dry_brush_skips_paper_valleys_wider_than_a_simulation_cell() {
     let mut d = crate::tests::test_dab([130.0, 130.0], [0.2, 0.1, 0.05, 1.0], 0.54);
     d.radii = [72.0; 2];
     d.contact[0] = 1.0;
-    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &d, &style);
+    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
     let dab = rec.advance(&d, &style).unwrap().0;
     h.run_with_uploads(|enc, uploads| {
         layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
@@ -5606,11 +5620,11 @@ fn dry_brush_holes_follow_the_height_of_the_paper_shoulder() {
         pen.radii = [72.; 2];
         pen.contact[0] = pressure;
         pen.previous_contact[0] = 1. / 240.;
-        let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+        let (mut record, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
         init.aux_p[0] = 0.;
         let dab = record.advance(&pen, &style).unwrap().0;
         h.run_with_uploads(|enc, uploads| layer.open_brush(enc, uploads, 0, &init, tip).unwrap());
-        let link = slot_copy(&layer.atlas.link.texture, layer.slot([0, 0]).unwrap());
+        let link = slot_copy(&layer.atlas.link.texture, layer.slot([0, 0]).unwrap(), CellPitch::Fine);
         let mut paper = h.read_region(link, SLOT_EXTENT);
         for (i, cell) in paper.chunks_exact_mut(8).enumerate() {
             cell[3] = if i % 64 < 32 { 32 } else { crest };
@@ -5623,7 +5637,7 @@ fn dry_brush_holes_follow_the_height_of_the_paper_shoulder() {
             layer.bake(enc, uploads, [0, 0], None, &out.create_view(&Default::default()), Finish::default()).unwrap();
         });
         if pressure < 0.25 {
-            let coverage = h.read_region(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap()), SLOT_EXTENT);
+            let coverage = h.read_region(slot_copy(layer.dry_cov_texture(), layer.slot([0, 0]).unwrap(), CellPitch::Fine), SLOT_EXTENT);
             let peak = coverage.as_chunks::<8>().0.iter().map(|c| f32::from_le_bytes(c[..4].try_into().unwrap())).fold(0., f32::max);
             assert!(peak > 0. && peak <= 4. * pressure, "dry contact {peak} at pressure {pressure}");
         }
@@ -5657,7 +5671,7 @@ fn bristles_leave_fibre_held_pigment_until_the_brush_is_thirsty() {
             layer.write_inject_list(enc, uploads, &[slot]).unwrap();
         });
         let drive = [brush_saturation, f32::from_bits(1), 1., 0.].map(f32::to_le_bytes).concat().repeat(64 * 64);
-        h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot), &drive,
+        h.r.queue.write_texture(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), &drive,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64 * 16), rows_per_image: None }, SLOT_EXTENT);
         h.run(|enc| layer.displace_hair(enc, 1).unwrap());
         let paper = h.tile_rgba(&layer, 0, tile);
@@ -5688,7 +5702,7 @@ fn a_lifting_brush_spreads_hair_drag_across_the_wet_contact() {
         let mut d = crate::tests::test_dab([130.0, 130.0], [1.0; 4], 0.54);
         d.radii = [32.0; 2];
         d.contact[0] = 1.0;
-        let (mut rec, mut init, tip) = wet::StrokeRecord::open(0, &d, &style);
+        let (mut rec, mut init, tip) = wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
         let mut dab = rec.advance(&d, &style).unwrap().0;
         dab.speed = 1.0;
         init.tr_c03 = [0.0; 4];
@@ -5703,7 +5717,7 @@ fn a_lifting_brush_spreads_hair_drag_across_the_wet_contact() {
             layer.inject_stroke(enc, uploads, 0, &[dab], false, true).unwrap();
         });
         let slot = layer.slot([0, 0]).unwrap();
-        let bytes = h.read_region(slot_copy(&layer.atlas.flux_a.texture, slot), SLOT_EXTENT);
+        let bytes = h.read_region(slot_copy(&layer.atlas.flux_a.texture, slot, CellPitch::Fine), SLOT_EXTENT);
         [32, 34].map(|y| {
             let offset = ((y * 64 + 32) * 4 + 2) * 4;
             f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
@@ -5757,7 +5771,7 @@ fn overlapping_dry_dabs_use_the_wetness_left_by_the_previous_contact() {
     first.hardness = 1.0;
     first.contact[0] = 1.0;
     first.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
-    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &first, &style);
+    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &first, &style, CellPitch::Fine);
     let mut second = first;
     second.center.x += 52.0;
     let dabs = [first, second].map(|d| rec.advance(&d, &style).unwrap().0);
@@ -5792,7 +5806,7 @@ fn round_wash_hair_and_ridge_match_across_input_packets() {
     contact.hardness = brush.hardness;
     contact.contact = [1., 0., 0., 0.];
     contact.previous_contact = [1. / 240., 1., 0., 0.];
-    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style, CellPitch::Fine);
     let dabs = std::array::from_fn::<_, 4, _>(|i| {
         let mut dab = contact;
         dab.center.x += 6. * i as f32;
@@ -5856,7 +5870,7 @@ fn ridge_water_colour_and_lattice_are_bit_identical_across_dab_packets() {
         d0.radii = [48.0, 48.0];
         d0.contact = [0.8, 0.0, 0.0, 0.0];
         d0.previous_contact = [1.0 / 240.0, 0.8, 0.0, 0.0];
-        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style);
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
         let mut all = Vec::new();
         for i in 0..dab_count {
             let mut d = d0;
@@ -5915,7 +5929,7 @@ fn clear_water_zero_stir_does_not_vacuum_belly_pigment() {
     dab.radii = [48.0, 48.0];
     dab.contact = [0.7, 0.0, 0.0, 0.0];
     dab.previous_contact = [1.0 / 240.0, 0.7, 0.0, 0.0];
-    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &dab, &style);
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
     let dabs: Vec<_> = (0..4).map(|_| rec.advance(&dab, &style).unwrap().0).collect();
     h.run_with_uploads(|encoder, uploads| {
         layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
@@ -6012,7 +6026,7 @@ fn sliding_drag_targets_only_the_filtered_tip_speed_at_every_radius() {
         dab.radii = [diameter * 0.5; 2];
         dab.contact[0] = 1.0;
         dab.previous_contact[0] = 1.0 / 240.0;
-        let (mut stroke, _, _) = wet::StrokeRecord::open(0, &dab, &style);
+        let (mut stroke, _, _) = wet::StrokeRecord::open(0, &dab, &style, CellPitch::Fine);
         for _ in 0..8 {
             assert_eq!(stroke.advance(&dab, &style).unwrap().1.unwrap().goal, [0.; 2]);
         }
@@ -6065,7 +6079,7 @@ fn tip_exchange_gap(seconds: f32) {
     pen.radii = [16.; 2];
     pen.contact[0] = 1.;
     pen.previous_contact = [1. / 240., 1., 0., 0.];
-    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
     init.stock = [0.; 4];
     let (first, _) = stroke.advance(&pen, &style).unwrap();
     let mut layer = h.layer_in(&[[0, 0]], [256; 2]);
@@ -6200,7 +6214,7 @@ fn a_ten_pixel_tip_feeds_the_middle_of_a_fast_sample_interval() {
     pen.radii = [5.; 2];
     pen.contact[0] = 1.;
     pen.previous_contact = [1. / 60., 1., 0., 0.];
-    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style);
+    let (mut stroke, mut init, tip) = wet::StrokeRecord::open(0, &pen, &style, CellPitch::Fine);
     init.stock = [0.; 4];
     let (first, _) = stroke.advance(&pen, &style).unwrap();
     pen.center.x += 25.;
@@ -6219,7 +6233,7 @@ fn a_ten_pixel_tip_feeds_the_middle_of_a_fast_sample_interval() {
 #[test]
 fn absent_donor_anchor_does_not_sample_the_atlas_origin() {
     let h = Harness::new(true);
-    let shader = format!("{}\n{}", include_str!("coarse.wgsl"), r#"
+    let shader = format!("{}{}\n{}", CellPitch::Fine.shader_header(), include_str!("coarse.wgsl"), r#"
 @group(0) @binding(99) var<storage, read_write> probe: array<vec4<f32>, 4>;
 @compute @workgroup_size(1) fn main() {
     let bounds = open_donor_extrema(vec2<f32>(63.75, 20.0), vec2<i32>(64, 20));
@@ -6303,7 +6317,7 @@ fn contact_prefixes_match_after_slot_reuse_across_seams_and_selection() {
     contact.radii = [48.; 2];
     contact.contact = [0.8, 0., 0., 0.];
     contact.previous_contact = [1. / 240., 0.8, 0., 0.];
-    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style);
+    let (mut record, opening, tip) = wet::StrokeRecord::open(0, &contact, &style, CellPitch::Fine);
     let dabs: Vec<_> = [[200., 250.], [250., 254.], [260., 260.], [320., 268.], [510., 290.], [540., 300.]]
         .into_iter().map(|[x, y]| {
             contact.motion = [x - contact.center.x, y - contact.center.y];
@@ -6348,7 +6362,7 @@ fn contact_prefixes_match_after_slot_reuse_across_seams_and_selection() {
             let slot = layer.slot(tile).unwrap();
             let textures = [layer.fields()[0], layer.fields()[1], layer.fields()[2], layer.fields()[3],
                 layer.dry_cov_texture(), &layer.atlas.hold.texture, &layer.atlas.link.texture];
-            textures.map(|texture| h.read_region(slot_copy(texture, slot), SLOT_EXTENT))
+            textures.map(|texture| h.read_region(slot_copy(texture, slot, CellPitch::Fine), SLOT_EXTENT))
         }).collect();
         fields.push(read_brush_record(&h, layer, 0).into_iter().flat_map(f32::to_le_bytes).collect());
         let flags = h.r.device.create_buffer(&wgpu::BufferDescriptor {
@@ -6404,4 +6418,160 @@ fn a_ridge_contact_preserves_both_dry_parities_outside_its_ink() {
     assert!(h.tile_rgba(&layer, 0, tiles[1]).iter().all(|s| *s == [0.; 4]));
     h.steps(&mut layer, 2..3, TRANSPORT);
     assert!(h.tile_rgba(&layer, 0, tiles[1]).iter().all(|s| *s == [0.; 4]), "a dry tile keeps zero state when the lattice flips");
+}
+
+#[test]
+fn coarse_pitch_adapter_tier_and_extent() {
+    let pick = |n: &str, ty| { let mut i = wgpu::AdapterInfo::new(ty, wgpu::Backend::Vulkan); i.name = n.into(); pitch_for_adapter(&i) };
+    for n in ["Mali-G52 MC2", "Mali-G51", "Mali-G31", "Mali-T880", "Adreno (TM) 512", "Adreno (TM) 610", "PowerVR Rogue GE8320"] {
+        assert_eq!(pick(n, wgpu::DeviceType::IntegratedGpu), CellPitch::Coarse);
+    }
+    for (n, ty) in [("Mali-G57 MC2", wgpu::DeviceType::IntegratedGpu), ("Adreno (TM) 640", wgpu::DeviceType::IntegratedGpu),
+        ("Adreno (TM) 735", wgpu::DeviceType::IntegratedGpu), ("Apple M3", wgpu::DeviceType::IntegratedGpu),
+        ("NVIDIA GeForce RTX 4090", wgpu::DeviceType::DiscreteGpu), ("Mali-G52 MC2", wgpu::DeviceType::Cpu)] {
+        assert_eq!(pick(n, ty), CellPitch::Fine);
+    }
+    assert_eq!((coarse::doc_coarse([33, 33]), coarse::doc_coarse([256, 256])), ([1, 1], [12, 12]));
+}
+
+#[test]
+fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
+    let (h, pitch, flat_cap) = (Harness::new(true), CellPitch::Coarse, 0.7 + 0.6 * (1. - 128. / 255.));
+    let mut ov = h.layer_at_pitch(pitch, &[[0, 0]], [512, 512]);
+    h.set_tile(&ov, [0, 0], |_| prewet(flat_cap + 1., 0.2));
+    ov.push_coarse_forces(&[CoarseForce::from_velocity([0., 0.], 1., [1e-3, 0.], 1.)]);
+    run_coarse_only(&h, &mut ov);
+    assert!((read_coarse_rgba(&h, ov.coarse.meta_texture(), &ov, [0, 0])[12 * 16 + 12][2] - 16. / 25.).abs() < 1e-4);
+    h.add(&mut ov, &[[1, 1]]);
+    h.set_tile(&ov, [1, 1], |_| prewet(flat_cap + 1., 0.2));
+    ov.push_coarse_forces(&[CoarseForce::from_velocity([0., 0.], 1., [1e-3, 0.], 1.)]);
+    run_coarse_only(&h, &mut ov);
+    assert!((read_coarse_rgba(&h, ov.coarse.meta_texture(), &ov, [0, 0])[12 * 16 + 12][2] - 17. / 25.).abs() < 1e-4);
+
+    let tiles = [[0, 0], [1, 0]];
+    let mut live = h.layer_at_pitch(pitch, &tiles, [512, 256]);
+    h.set_tile(&live, [0, 0], |_| Cell { state: [1.8, 0.6, 0., 0.1], pops: [0.3; 4], deposit: [0.; 4], word: u32::MAX });
+    h.set_tile(&live, [1, 0], |_| Cell { state: [1.5, 0., 0.7, 0.2], pops: [0.25; 4], deposit: [0.; 4], word: u32::MAX });
+    let before = h.totals(&live, &tiles);
+    h.steps(&mut live, 0..3, TRANSPORT);
+    for c in 0..4 { assert!((h.totals(&live, &tiles)[c] - before[c]).abs() < 1e-3); }
+    live.push_coarse_forces(&[CoarseForce::from_velocity([32., 16.], 8., [1.5, 0.2], 1.)]);
+    h.steps(&mut live, 3..8, TRANSPORT);
+    for c in 1..4 { assert!((h.totals(&live, &tiles)[c] - before[c]).abs() < 1e-2); }
+    h.assert_mobile_water_fits(&live, &tiles);
+    let snap = h.run(|enc| history::Fields::capture(&live, enc));
+    let mut rewound = h.run(|enc| snap.restore(&h.r.device, enc, &tiles).unwrap());
+    h.steps(&mut live, 8..12, TRANSPORT);
+    h.steps(&mut rewound, 8..12, TRANSPORT);
+    for tile in tiles { for f in 0..4 { assert_eq!(h.tile_field(&live, f, tile), h.tile_field(&rewound, f, tile)); } }
+
+    let hv = Harness::new(false);
+    let bake_clear = |l: &mut WetLayer, rect: crate::PixelRect| {
+        let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| rect).unwrap(); l.bake_region(e, [0, 0], None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap(); });
+        float_pixels(&hv.r, &out)
+    };
+    let mut seam = hv.layer_at_pitch(pitch, &[[0, 0]], [512, 512]);
+    hv.set_tile(&seam, [0, 0], |[x, y]| match (x, y) {
+        (31, 16) => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.4, 0.4, 0.4, 0.12], word: 3 },
+        (15, 16) => Cell { state: [0.; 4], pops: [0.; 4], deposit: [5., 0., 5., 0.12], word: 3u32 << 22 },
+        _ => Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 },
+    });
+    let mut dry = vec![0u32; 32 * 32 * 2];
+    (dry[(16 * 32 + 31) * 2 + 1], dry[(16 * 32 + 15) * 2 + 1]) = (3, 3u32 << 22);
+    hv.r.queue.write_texture(slot_copy(seam.dry_cov_texture(), seam.slot([0, 0]).unwrap(), pitch),
+        &dry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 8), rows_per_image: Some(32) }, pitch.slot_extent());
+    hv.run_with_uploads(|e, u| seam.prepare(e, u).unwrap());
+    let alone = bake_clear(&mut seam, crate::PixelRect::full([PAGE_SIZE; 2]));
+    assert!(alone[130 * PAGE_SIZE as usize + 255][3] == 0. && alone.iter().flatten().all(|c| c.is_finite()));
+    assert!(alone[133 * PAGE_SIZE as usize + 127][3] > alone[133 * PAGE_SIZE as usize + 128][3] && alone[133 * PAGE_SIZE as usize + 128][3] > 0.);
+    hv.add(&mut seam, &[[1, 0]]);
+    hv.run_with_uploads(|e, u| seam.prepare(e, u).unwrap());
+    let with_empty = bake_clear(&mut seam, crate::PixelRect::full([PAGE_SIZE; 2]));
+    assert_eq!(alone, with_empty);
+    let rect = crate::PixelRect::new(224, 112, 256, 144);
+    let partial = bake_clear(&mut seam, rect);
+    for y in rect.min_y()..rect.max_y() { for x in rect.min_x()..rect.max_x() {
+        assert_eq!(partial[(y * PAGE_SIZE + x) as usize].map(f32::to_bits), with_empty[(y * PAGE_SIZE + x) as usize].map(f32::to_bits));
+    } }
+
+    let mut dilute = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
+    let last_col = 0xC0C0C0C0u32;
+    h.set_tile(&dilute, [0, 0], |[x, y]| if (x, y) == (15, 16) {
+        Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.001, 0.001, 0.001, 0.12], word: last_col }
+    } else { Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 } });
+    let mut ddry = vec![0u32; 32 * 32 * 2];
+    ddry[(16 * 32 + 15) * 2 + 1] = last_col;
+    h.r.queue.write_texture(slot_copy(dilute.dry_cov_texture(), dilute.slot([0, 0]).unwrap(), pitch),
+        &ddry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 8), rows_per_image: Some(32) }, pitch.slot_extent());
+    let dout = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+    let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+    h.run_with_uploads(|e, u| {
+        dilute.prepare(e, u).unwrap();
+        dilute.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap();
+        dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), Finish::default(), full).unwrap();
+    });
+    let dpx = float_pixels(&h.r, &dout);
+    let (d127, d128) = (dpx[132 * PAGE_SIZE as usize + 127][3] * 255., dpx[132 * PAGE_SIZE as usize + 128][3] * 255.);
+    assert!(d127 > d128 && (d127 - 1.02).abs() < 0.02 && (d128 - 1.01).abs() < 0.02, "dilute rim: {d127} -> {d128}");
+
+    let base_tex = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
+    let base_px = vec![[0.42f32, 0.42, 0.42, 0.70]; (PAGE_SIZE * PAGE_SIZE) as usize];
+    hv.r.queue.write_texture(base_tex.as_image_copy(),
+        &base_px.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(PAGE_SIZE * 16), rows_per_image: Some(PAGE_SIZE) },
+        wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 });
+    let base_view = base_tex.create_view(&Default::default());
+    for p in [CellPitch::Fine, CellPitch::Coarse] {
+        let mut l = hv.layer_at_pitch(p, &[[0, 0]], [256, 256]);
+        let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
+        let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+        let lock = Finish { alpha_locked: true, ..Finish::default() };
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap(); l.bake_region(e, [0, 0], Some(&base_view), &out.create_view(&Default::default()), lock, full).unwrap(); });
+        let px = float_pixels(&hv.r, &out)[0][0];
+        if p == CellPitch::Coarse {
+            assert_eq!(px.to_bits(), 0.42f32.to_bits(), "Coarse alpha-lock unit-t bypass");
+        } else {
+            assert!(px.to_bits() != 0.42f32.to_bits() && (px - 0.42f32).abs() <= 2. * f32::EPSILON, "Fine alpha-lock runs 4px path: {:#x}", px.to_bits());
+        }
+    }
+
+    let mut sel_layer = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
+    let mut mask = vec![0u8; 256 * 256];
+    mask[128 * 256 + 128] = 255;
+    for y in 128..136 { for x in 136..144 { mask[y * 256 + x] = 255; } }
+    let bytes: Vec<u8> = [0u32, 0, 256, 256, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
+    let sel = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE });
+    sel_layer.select(Some(&sel));
+    let style = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash), layer_core::StrokeTool::Brush);
+    let mut pen = crate::tests::test_dab([136., 132.], [0.2, 0.3, 0.8, 1.], 1.0);
+    (pen.radii, pen.contact[0]) = ([48.; 2], 1.0);
+    let (mut rec, init, tip) = wet::StrokeRecord::open(0, &pen, &style, pitch);
+    let dab = rec.advance(&pen, &style).unwrap().0;
+    h.run_with_uploads(|e, u| { sel_layer.open_brush(e, u, 0, &init, tip).unwrap(); sel_layer.inject_stroke(e, u, 0, &[dab], false, false).unwrap(); });
+    let cells = h.tile_rgba(&sel_layer, 0, [0, 0]);
+    assert!((cells[16 * 32 + 16][0] / cells[16 * 32 + 17][0] - 1.0 / 64.0).abs() < 2e-3);
+
+    let mut small_mask = vec![0u8; 256 * 256];
+    small_mask[128 * 256 + 128] = 255;
+    for y in 128..130 { for x in 134..136 { small_mask[y * 256 + x] = 255; } }
+    let sbytes: Vec<u8> = [0u32, 0, 256, 256, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(small_mask).collect();
+    let ssel = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &sbytes, usage: wgpu::BufferUsages::STORAGE });
+    let mut dstyle = layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorDetail), layer_core::StrokeTool::Brush);
+    dstyle.diameter = 4.;
+    let dose_at = |x: f32| {
+        let mut l = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
+        l.select(Some(&ssel));
+        let mut p = crate::tests::test_dab([x, 129.], [0.2, 0.3, 0.8, 1.], 1.0);
+        (p.radii, p.contact[0]) = ([2.; 2], 1.0);
+        let (mut r, init, tip) = wet::StrokeRecord::open(0, &p, &dstyle, pitch);
+        let d = r.advance(&p, &dstyle).unwrap().0;
+        h.run_with_uploads(|e, u| { l.open_brush(e, u, 0, &init, tip).unwrap(); l.inject_stroke(e, u, 0, &[d], false, false).unwrap(); });
+        (h.tile_rgba(&l, 0, [0, 0])[16 * 32 + 16][0], h.words(&l, [0, 0])[16 * 32 + 16])
+    };
+    let ((w_one, m_one), (w_four, m_four)) = (dose_at(129.), dose_at(135.));
+    assert!(w_one > 0. && (w_four / w_one - 4.0).abs() < 0.15, "small-brush orientation dose: {w_one} vs {w_four}");
+    assert!((m_one & 3) != 0 && ((m_four >> 6) & 3) != 0, "coverage words: {m_one:#x}, {m_four:#x}");
 }

@@ -1,7 +1,7 @@
-const SLOT: i32 = 64;
-const PITCH: i32 = 66;
 const ATLAS_SLOTS: u32 = 32u;
-const COARSE_F: i32 = 5;
+const CANONICAL_COARSE: i32 = 5;
+const RATIO: f32 = 5.0 / SCALE;
+const OFFSET: f32 = 0.5 * (RATIO - 1.0);
 const COARSE_TILE: i32 = 16;
 const COARSE_SLOTS: u32 = 16u;
 const MISSING: u32 = 0xffffffffu;
@@ -11,16 +11,16 @@ const ACTIVITY: u32 = 5u;
 const MOBILE: f32 = 6.1035156e-5;
 const WET: f32 = 0.03;
 const WET_DARKENING: f32 = 0.3;
-const EDGE_REACH: i32 = 8;
+const EDGE_REACH: i32 = 8 / i32(SCALE);
 const BAKE_REACH: i32 = 5;
 const BORDERS: u32 = 255u << 8u;
 const DRY_WATER: u32 = 1u;
 const DRY_RIM_SHIFT: u32 = 1u;
 const DRY_STREAK_SHIFT: u32 = 5u;
 const DRY_PRIOR: u32 = 1u << 7u;
-const D_MIN: f32 = 0.05;
+const D_MIN: f32 = 0.05 / SCALE;
 const CONFINE_K: f32 = 0.15;
-const CONFINE_CAP: f32 = 0.6;
+const CONFINE_CAP: f32 = 0.6 / SCALE;
 const COARSE_NU: f32 = 0.05;
 const TAU_REF: f32 = 1.5;
 const TAU_MAX: f32 = 1.0;
@@ -30,7 +30,7 @@ const FILM_DEPTH_MM: f32 = 2.1;
 const GRAVITY_MM_S2: f32 = 9810.0;
 const MOM_FILM: f32 = 0.3;
 const TEA_K: f32 = 1.0;
-const MAX_COARSE_U: f32 = 64.0;
+const MAX_COARSE_U: f32 = 64.0 / SCALE;
 const FLAG_ANY_U: u32 = 0u;
 const FLAG_MOVING: u32 = 1u;
 const STATS_HEADER_WORDS: u32 = 4u;
@@ -691,16 +691,27 @@ fn coarse_restrict(@builtin(global_invocation_id) id: vec3<u32>) {
     var sum_mf = 0.0;
     var sum_film = 0.0;
     var admitted = 0u;
-    let base = c * COARSE_F;
-    for (var dy = 0; dy < COARSE_F; dy += 1) {
-        for (var dx = 0; dx < COARSE_F; dx += 1) {
-            let g = base + vec2<i32>(dx, dy);
+    let step_px = i32(SCALE);
+    let lo = c * CANONICAL_COARSE;
+    let hi = lo + CANONICAL_COARSE;
+    let begin = lo / step_px;
+    let end = (hi + step_px - 1) / step_px;
+    for (var yy = begin.y; yy < end.y; yy += 1) {
+        for (var xx = begin.x; xx < end.x; xx += 1) {
+            let g = vec2<i32>(xx, yy);
             if fine_admitted(g) {
                 admitted += 1u;
                 let film = fine_film(g);
-                sum_film += film;
                 let t = clamp(film / MOM_FILM, 0.0, 1.0);
-                sum_mf += t * t;
+                if CELL_PX == 4u {
+                    sum_film += film;
+                    sum_mf += t * t;
+                } else {
+                    let overlap = min(hi, (g + 1) * step_px) - max(lo, g * step_px);
+                    let weight = f32(overlap.x * overlap.y);
+                    sum_film += film * weight;
+                    sum_mf += (t * t) * weight;
+                }
             }
         }
     }
@@ -717,7 +728,7 @@ fn clamp_u(u: vec2<f32>) -> vec2<f32> {
 fn contact_drag(f: CoarseForce, at: vec2<f32>) -> f32 {
     let relative = at - f.center;
     let t = clamp(dot(relative, f.segment) / max(dot(f.segment, f.segment), 1e-9), -1.0, 1.0);
-    return f.drag * clamp((1.0 - length(relative - t * f.segment) / (f.radius + 2.5)) * 2.0, 0.0, 1.0);
+    return f.drag * clamp((1.0 - length(relative - t * f.segment) / (f.radius + 2.5 / SCALE)) * 2.0, 0.0, 1.0);
 }
 
 @compute @workgroup_size(8, 8)
@@ -745,7 +756,7 @@ fn coarse_blur_force(@builtin(global_invocation_id) id: vec3<u32>) {
     let live = select(smoothstep(0.0, 0.1, mc), 0.0, raw_film < 0.0);
     let film_c = max(raw_film, 0.0);
     var u = textureLoad(u_in, out_at, 0).xy;
-    let xf = vec2<f32>(c * COARSE_F) + 2.0;
+    let xf = vec2<f32>(c) * RATIO + OFFSET;
     for (var i = 0u; i < cparams.force_count; i += 1u) {
         let f = forces[i];
         u += contact_drag(f, xf) * (f.goal - u);
@@ -769,7 +780,7 @@ fn coarse_apply_forces(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     var u = textureLoad(u_in, out_at, 0).xy;
-    let xf = vec2<f32>(c * COARSE_F) + 2.0;
+    let xf = vec2<f32>(c) * RATIO + OFFSET;
     for (var i = 0u; i < cparams.force_count; i += 1u) {
         let f = forces[i];
         u += contact_drag(f, xf) * (f.goal - u);
@@ -801,7 +812,7 @@ fn coarse_advect_friction(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(u_out, out_at, vec4<f32>(u0 * m.y, 0.0, 0.0));
         return;
     }
-    var u = bilerp_u(vec2<f32>(c) - u0 / f32(COARSE_F));
+    var u = bilerp_u(vec2<f32>(c) - u0 / RATIO);
     let tau = friction_time(m.z);
     u *= exp(-1.0 / max(60.0 * tau, 1e-3));
     textureStore(u_out, out_at, vec4<f32>(u, 0.0, 0.0));
@@ -980,8 +991,8 @@ fn coarse_project(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_i
     if lane == 0u { atomicMax(&stats_rw[FLAG_MOVING], 1u); }
     if motion < 2u { return; }
     let block = c - (local % 8);
-    let first = (block - 1) * COARSE_F + 1;
-    let end = (block + 8) * COARSE_F + 3;
+    let first = select(vec2<i32>(floor(vec2<f32>(block - 1) * RATIO + OFFSET)) - 1, (block - 1) * CANONICAL_COARSE + 1, CELL_PX == 4u);
+    let end = select(vec2<i32>(ceil(vec2<f32>(block + 8) * RATIO + OFFSET)) + 1, (block + 8) * CANONICAL_COARSE + 3, CELL_PX == 4u);
     let apron = i32(MAX_COARSE_U) + 2;
     let lo = max(first - apron, vec2<i32>(0)) / SLOT;
     let hi = min((end + apron) / SLOT, cparams.fine_grid - 1);
@@ -1007,8 +1018,8 @@ fn coarse_tea_grad(@builtin(global_invocation_id) id: vec3<u32>) {
         textureStore(u_out, out_at, vec4<f32>(0.0));
         return;
     }
-    let gx = 0.5 * (load_q(c + vec2<i32>(1, 0)) - load_q(c + vec2<i32>(-1, 0))) / f32(COARSE_F);
-    let gy = 0.5 * (load_q(c + vec2<i32>(0, 1)) - load_q(c + vec2<i32>(0, -1))) / f32(COARSE_F);
+    let gx = 0.5 * (load_q(c + vec2<i32>(1, 0)) - load_q(c + vec2<i32>(-1, 0))) / RATIO;
+    let gy = 0.5 * (load_q(c + vec2<i32>(0, 1)) - load_q(c + vec2<i32>(0, -1))) / RATIO;
     textureStore(u_out, out_at, vec4<f32>(clamp_u(vec2<f32>(gx, gy)), 0.0, 0.0));
 }
 
@@ -1119,7 +1130,7 @@ fn carry_disp(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         } else {
             m_d = eval_blur2_exact(g, doc_max);
         }
-        let cp = (vec2<f32>(g) - 2.0) * (1.0 / f32(COARSE_F));
+        let cp = (vec2<f32>(g) - OFFSET) * (1.0 / RATIO);
         let u_c = clamp_u(bilerp_u(cp));
         var d_raw = u_c * m_d;
         var mag = length(d_raw);
@@ -1297,11 +1308,12 @@ fn carry_sum_tiles(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocat
     let index = dispatched(gid.z);
     if moving_tick && carry_core(index) {
         let base = fine_padded(index);
-        let bx = i32((lane & 7u) * 8u);
-        let by = i32((lane >> 3u) * 8u);
-        for (var dy = 0; dy < 8; dy += 1) {
+        let step = SLOT / 8;
+        let bx = i32(lane & 7u) * step;
+        let by = i32(lane >> 3u) * step;
+        for (var dy = 0; dy < step; dy += 1) {
             let y = by + dy;
-            for (var dx = 0; dx < 8; dx += 1) {
+            for (var dx = 0; dx < step; dx += 1) {
                 let at = base + vec2<i32>(bx + dx, y);
                 let mc = bitcast<vec4<f32>>(textureLoad(flux_a_in, at, 0));
                 if mc.x >= 0.0 {
@@ -1416,7 +1428,7 @@ fn carry_apply_full(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workg
         let w_moved = new_s.x != old_s.x;
         if w_moved {
             let kept = old_s.x >= MOBILE && new_s.x >= MOBILE;
-            let scaled = select(vec4<f32>(new_s.x / 6.0), old_pops * (new_s.x / max(old_s.x, MOBILE)), kept);
+            let scaled = select(vec4<f32>(new_s.x / (6.0 * SCALE * SCALE)), old_pops * (new_s.x / max(old_s.x, MOBILE)), kept);
             pops = select(vec4<f32>(0.0), scaled, new_s.x >= MOBILE);
             let psum = sum4(pops);
             if psum > new_s.x { pops *= new_s.x / max(psum, 1e-30); }
@@ -1477,8 +1489,9 @@ fn carry_reduce_act(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invoca
         atomicStore(&wg_topo, 0u);
     }
     workgroupBarrier();
-    let bx = i32((lane & 7u) * 8u);
-    let by = i32((lane >> 3u) * 8u);
+    let step = SLOT / 8;
+    let bx = i32(lane & 7u) * step;
+    let by = i32(lane >> 3u) * step;
     let base = fine_origin(index);
     var max_ch = 0u;
     var max_w = 0u;
@@ -1487,9 +1500,9 @@ fn carry_reduce_act(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invoca
     var rd = 0u;
     var td = 0u;
     var dry_bits = 0u;
-    for (var dy = 0; dy < 8; dy += 1) {
+    for (var dy = 0; dy < step; dy += 1) {
         let y = by + dy;
-        for (var dx = 0; dx < 8; dx += 1) {
+        for (var dx = 0; dx < step; dx += 1) {
             let x = bx + dx;
             let p = textureLoad(act_r32_in, base + vec2<i32>(x, y), 0).x;
             if p == 0u { continue; }
