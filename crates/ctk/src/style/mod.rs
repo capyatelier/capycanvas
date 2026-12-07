@@ -163,7 +163,7 @@ impl IconNames {
 pub struct MotionTokens {
     pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve,
-    pub floating_sheet_open: SpringParams, pub floating_sheet_close: SpringParams, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
+    pub floating_sheet: SpringParams, pub floating_sheet_scale: f32, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
 }
 
@@ -171,7 +171,7 @@ impl MotionTokens {
     pub const DEFAULT: Self = Self {
         fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
-        floating_sheet_open: SpringParams::new(1.0, 1.0, 500.0), floating_sheet_close: SpringParams::new(1.0, 1.0, 800.0), bottom_sheet: SpringParams::new(0.8, 1.0, 400.0),
+        floating_sheet: SpringParams::new(0.62, 1.0, 500.0), floating_sheet_scale: 0.8, bottom_sheet: SpringParams::new(0.8, 1.0, 400.0),
         menu_switch: SpringParams::new(1.0, 1.0, 2000.0), navigation: SpringParams::new(1.0, 1.0, 1000.0),
         enter_scale: 0.96, enter_offset: 4.0,
     };
@@ -203,10 +203,12 @@ impl MotionTokens {
         }
     }
 
-    pub fn dialog(self) -> SurfaceMotion {
-        let hidden = SurfaceFrame { opacity: 0.0, scale: self.enter_scale, ..SurfaceFrame::SETTLED };
-        let spring = |params: SpringParams| Transition::spring(AnimProp::Opacity, params.curve());
-        SurfaceMotion { from: hidden, enter: spring(self.floating_sheet_open), to: hidden, exit: spring(self.floating_sheet_close) }
+    pub fn dialog(self, reduced: bool) -> SurfaceMotion {
+        let (scale, damping_ratio) = if reduced { (1.0, 1.0) } else { (self.floating_sheet_scale, self.floating_sheet.damping_ratio) };
+        let hidden = SurfaceFrame { opacity: 0.0, scale, ..SurfaceFrame::SETTLED };
+        let spring = Transition::spring(AnimProp::Opacity, SpringParams { damping_ratio, ..self.floating_sheet }.curve());
+        let spring = if reduced { spring.for_reduced_motion() } else { spring };
+        SurfaceMotion { from: hidden, enter: spring, to: hidden, exit: spring }
     }
     pub fn menu(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.standard, false) }
     pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized, true) }

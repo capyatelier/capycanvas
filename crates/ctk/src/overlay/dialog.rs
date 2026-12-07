@@ -100,7 +100,7 @@ impl DialogFrame {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Presented { Floating, Slide, Page, BottomSheet }
+pub enum Presented { Floating, Panel, Slide, Page, BottomSheet }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogMotion {
@@ -217,7 +217,7 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
         let screen = Rect::new(0.0, 0.0, self.viewport[0], self.viewport[1]);
         let motion = match self.motion.present {
-            Presented::Floating => style.motion.dialog(),
+            Presented::Floating | Presented::Panel => style.motion.dialog(ctx.reduced_motion()),
             Presented::Slide => style.motion.sheet([0.0, 1.0]),
             Presented::Page => style.motion.page_slide(self.layout.card.max_y()),
             Presented::BottomSheet => style.motion.bottom_sheet((self.viewport[1] - self.layout.card.y).max(0.0), ctx.reduced_motion()),
@@ -229,7 +229,8 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
             ctx.hit_unconditional(screen, self.scrim);
         }
         let DialogLayout { card, header, body, footer, body_overflow } = self.layout;
-        let (pivot, modal) = ([card.x + card.width * 0.5, card.y + card.height * 0.5], self.modal);
+        let pivot = if self.motion.present == Presented::Floating { [self.viewport[0] * 0.5, self.viewport[1] * 0.5] } else { [card.x + card.width * 0.5, card.y + card.height * 0.5] };
+        let modal = self.modal;
         let pull = self.motion.pull.map(|(id, y)| (id, [0.0, y]));
         ctx.surface(self.dialog, motion, self.motion.transform, pivot, |ctx| ctx.translated(pull, |ctx| {
             ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
@@ -786,6 +787,56 @@ mod tests {
         assert_eq!(keys, [1, 2, 5, 6, 9]);
         let search = search_out.finish_owned(1, 7);
         assert_eq!(search.modal(), Some(ModalFocus { scope: FocusScopeId::modal(NodeId(30)), initial: NodeId(31) }));
+    }
+
+    #[test]
+    fn dlg_open_floating_dialogs_spring_about_the_window_centre_overshoot_settle_close_clamped_and_fade_under_reduced_motion() {
+        use std::cell::RefCell;
+        use crate::style::motion::{ControlTransitions, exit_frame};
+        const MS: u64 = 1_000_000;
+        let theme = DefaultTheme::dark();
+        let mount = MountRegistry::new().mount(&"dialogs");
+        let viewport = [800.0, 600.0];
+        let frame = DialogFrame { area: Rect::new(0.0, 0.0, viewport[0], viewport[1]), width: 320.0, align: DialogAlign::Top, inset: 24.0, gap: 0.0 };
+        let layout = frame.layout([40.0, 100.0, 40.0]);
+        let surface = ctk_scene::TransformIdAllocator::new().alloc();
+        let sample = |transitions: &RefCell<ControlTransitions<u8>>, now: u64| {
+            transitions.borrow_mut().set_current_owner(Some(7));
+            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
+            DialogSurface {
+                class: DefaultDialogClass::Modal, viewport, layout, role: Role::Dialog, author: "", label: "Preferences", description: "", parent: NodeId(1),
+                dialog: NodeId(10), initial_focus: NodeId(10), modal: false, scrim: LocalHit::probe(mount, 1), card: LocalHit::probe(mount, 2), owner: 7,
+                motion: DialogMotion { transform: surface, present: Presented::Floating, pull: None },
+            }.paint(&mut ctx, &theme, |_, _, _, _| {});
+            let opacity = out.effects.first().map_or(1.0, |(_, opacity)| *opacity);
+            (opacity, out.transforms.iter().find(|t| t.id == surface).map(|t| (t.scale[0], t.translation)))
+        };
+        let centre = [viewport[0] * 0.5, viewport[1] * 0.5];
+        let open = RefCell::new(ControlTransitions::<u8>::new());
+        let (mut peak, mut last) = (0.0f32, 0.0f32);
+        for step in 0..=60 {
+            let (opacity, moved) = sample(&open, step * 10 * MS);
+            assert!((0.0..=1.0).contains(&opacity));
+            let Some((scale, translation)) = moved else { assert!(step > 10, "the sheet moves until it settles"); break };
+            if step == 0 { assert_eq!((scale, opacity), (0.8, 0.0), "opens from 0.8 scale and transparent"); }
+            assert!((translation[0] - centre[0] * (1.0 - scale)).abs() < 1e-3 && (translation[1] - centre[1] * (1.0 - scale)).abs() < 1e-3,
+                "scales about the window centre, not the card's: {translation:?} at {scale}");
+            assert!((scale - (0.8 + 0.2 * opacity.min(1.0))).abs() < 1e-3 || opacity >= 1.0, "scale and opacity share one progress");
+            (peak, last) = (peak.max(scale), scale);
+        }
+        assert!(peak > 1.01, "the 0.62-damped spring grows past full size: {peak}");
+        assert!(last > 0.99 && sample(&open, 2_000 * MS).1.is_none(), "and settles back to rest");
+        let motion = theme.dialog_style(DefaultDialogClass::Modal, crate::SurfaceTone::default(), Interaction::NONE).motion.dialog(false);
+        let closing: Vec<crate::SurfaceFrame> = (0..=60).map_while(|step| exit_frame(motion.to, motion.exit, step * 10 * MS)).collect();
+        assert!(closing.len() > 5 && closing.iter().all(|f| f.scale >= 0.8 - 1e-4 && f.scale <= 1.0 && (0.0..=1.0).contains(&f.opacity)), "the close is clamped: no undershoot past 0.8");
+        assert!(closing.windows(2).all(|pair| pair[1].scale <= pair[0].scale + 1e-4), "and shrinks monotonically");
+        let reduced = RefCell::new(ControlTransitions::<u8>::new());
+        reduced.borrow_mut().set_reduced_motion(true);
+        let fading: Vec<(f32, bool)> = (0..=60).map(|step| sample(&reduced, step * 10 * MS)).map(|(opacity, moved)| (opacity, moved.is_some())).collect();
+        assert!(fading.iter().all(|(_, moved)| !moved), "reduced motion never scales or moves the sheet");
+        assert!(fading.iter().any(|(opacity, _)| *opacity > 0.05 && *opacity < 0.95), "but still fades it in");
+        assert!(fading.windows(2).all(|pair| pair[1].0 >= pair[0].0 - 1e-4), "on a critically damped spring that never overshoots");
     }
 
     #[test]

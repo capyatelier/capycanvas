@@ -31,7 +31,7 @@ pub(super) enum Ctk {
 pub(super) enum Travel { Opacity, Color, Outline, Offset(f32), FullSlide, Scale(f32), Position, Size }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pivot { None, Window, Own, Edge }
+pub(super) enum Pivot { None, Window, Edge }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reduced { Snap, Fade, Critical }
@@ -162,7 +162,7 @@ fn known(disposition: &str, ids: &[&str], exclusions: &[&str]) -> bool {
     exclusions.contains(&disposition) || disposition.strip_prefix("rows:").is_some_and(|prefix| ids.iter().any(|id| id.starts_with(prefix)))
 }
 
-const PINNED_FAILING: usize = 32;
+const PINNED_FAILING: usize = 29;
 const PINNED_DELIBERATE: usize = 5;
 
 #[test]

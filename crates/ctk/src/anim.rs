@@ -37,6 +37,15 @@ impl Curve {
 
     pub fn spring_settle_seconds(self) -> Option<f32> { self.spring_settle_from(1.0, 0.0, SPRING_EPSILON) }
 
+    pub fn spring_first_arrival(self) -> Option<f32> {
+        let Self::Spring { stiffness, damping, mass } = self else { return None };
+        let (beta, omega0) = (damping / (2.0 * mass.max(1e-3)), (stiffness / mass.max(1e-3)).sqrt());
+        (beta < omega0).then(|| {
+            let omega1 = (omega0 * omega0 - beta * beta).sqrt();
+            (std::f32::consts::PI - (omega1 / beta.max(1e-6)).atan()) / omega1
+        })
+    }
+
     pub fn spring_settle_from(self, displacement: f32, velocity: f32, epsilon: f32) -> Option<f32> {
         let Self::Spring { stiffness, damping, mass } = self else { return None };
         let (k, m, d, v) = (stiffness.max(1e-3), mass.max(1e-3), displacement, velocity);

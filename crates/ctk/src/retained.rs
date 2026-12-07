@@ -13,7 +13,7 @@ use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
 use crate::anim::Transition;
 use crate::motion::CompositorMotionState;
-use crate::style::{Lerp, SurfaceFrame};
+use crate::style::SurfaceFrame;
 use crate::tree::PodDamageTracker;
 
 pub struct InputLayouts<L> {
@@ -114,12 +114,12 @@ pub(crate) struct PaintOverlay {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintedSurface {
-    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceFrame, pub transition: Transition,
+    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceFrame, pub transition: Transition, pub pivot: [f32; 2],
 }
 
 pub(crate) struct RetiredSurface<K> {
     pub owner: K, pub bounds: Rect, pub key: u64, start_ns: u64,
-    base: TransformId, to: SurfaceFrame, transition: Transition,
+    base: TransformId, to: SurfaceFrame, transition: Transition, pivot: [f32; 2],
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
 }
 
@@ -141,7 +141,7 @@ impl<K> RetiredSurface<K> {
         }).collect();
         let reach = surface.exit.offset[0].abs().max(surface.exit.offset[1].abs());
         Self {
-            owner, key: surface.key, start_ns: now_ns, base: surface.base, to: surface.exit, transition: surface.transition,
+            owner, key: surface.key, start_ns: now_ns, base: surface.base, to: surface.exit, transition: surface.transition, pivot: surface.pivot,
             bounds: subtree.content_damage_base.iter().fold(subtree.base_rect, |bounds, rect| bounds.union(*rect)).expand(reach),
             commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
             transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
@@ -149,11 +149,12 @@ impl<K> RetiredSurface<K> {
     }
 
     pub(crate) fn frame(&self, now_ns: u64) -> Option<SurfaceFrame> {
-        self.transition.progress(now_ns.saturating_sub(self.start_ns)).map(|progress| SurfaceFrame::SETTLED.lerp(self.to, progress))
+        crate::style::motion::exit_frame(self.to, self.transition, now_ns.saturating_sub(self.start_ns))
     }
 
     pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>) {
-        let exit = target.transforms.push(Some(self.base), frame.offset, [frame.scale; 2]);
+        let (translation, scale) = frame.transform(self.pivot);
+        let exit = target.transforms.push(Some(self.base), translation, scale);
         let mut transforms = HashMap::from([(self.base, exit)]);
         for st in &self.transforms {
             let parent = st.parent.map(|parent| transforms.get(&parent).copied().unwrap_or(parent));

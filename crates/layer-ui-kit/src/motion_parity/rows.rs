@@ -25,17 +25,24 @@ const STACK_SLIDE: Want = want(timed(200.0, EASE_OUT_CUBIC), T::FullSlide);
 const STACK_FADE: Want = want(timed(200.0, EASE_OUT_CUBIC), T::Opacity);
 const BUTTON: Want = want(timed(200.0, EASE_OUT_QUAD), T::Color);
 
-fn dialog_open() -> super::Have {
-    let m = CAPY_METRICS.motion;
-    super::Have { curve: spring(m.floating_sheet_open), travel: T::Scale(m.enter_scale), pivot: Pivot::Own, overshoot: false, reduced: Reduced::Snap }
+fn params(curve: Curve) -> Option<SpringParams> {
+    let Curve::Spring { stiffness, damping, mass } = curve else { return None };
+    Some(SpringParams::new(damping / (2.0 * (stiffness * mass).sqrt()), mass, stiffness))
 }
-fn dialog_close() -> super::Have { super::Have { curve: spring(CAPY_METRICS.motion.floating_sheet_close), ..dialog_open() } }
+fn dialog_motion(open: bool, travel_opacity: bool) -> super::Have {
+    let (normal, reduced) = (CAPY_METRICS.motion.dialog(false), CAPY_METRICS.motion.dialog(true));
+    let transition = if open { normal.enter } else { normal.exit };
+    let fade_only = reduced.from.scale == 1.0 && reduced.enter.reduced && params(reduced.enter.curve).is_some_and(|p| p.damping_ratio >= 1.0);
+    let reduced = if fade_only { Reduced::Fade } else { Reduced::Snap };
+    let Some(spring_params) = params(transition.curve) else { return have(tween(transition.curve, transition.duration), T::Scale(normal.from.scale)) };
+    if travel_opacity { return super::Have { reduced, ..have(spring(spring_params), T::Opacity) } }
+    super::Have { curve: spring(spring_params), travel: T::Scale(normal.from.scale), pivot: Pivot::Window, overshoot: open && spring_params.damping_ratio < 1.0, reduced }
+}
 fn bottom_sheet() -> super::Have {
     let open = CAPY_METRICS.motion.bottom_sheet(100.0, false);
     let reduced = CAPY_METRICS.motion.bottom_sheet(100.0, true);
     let critical = matches!(reduced.enter.curve, Curve::Spring { .. }) && reduced.enter.reduced && open.enter.curve != reduced.enter.curve;
-    let Curve::Spring { stiffness, damping, mass } = open.enter.curve else { return have(tween(open.enter.curve, open.enter.duration), T::Offset(open.from.offset[1])) };
-    let params = SpringParams::new(damping / (2.0 * (stiffness * mass).sqrt()), mass, stiffness);
+    let Some(params) = params(open.enter.curve) else { return have(tween(open.enter.curve, open.enter.duration), T::Offset(open.from.offset[1])) };
     super::Have { curve: spring(params), travel: if open.from.offset[1] == 100.0 { T::FullSlide } else { T::Offset(open.from.offset[1]) }, pivot: Pivot::Edge,
         overshoot: params.damping_ratio < 1.0, reduced: if critical { Reduced::Critical } else { Reduced::Snap } }
 }
@@ -70,11 +77,11 @@ const OWNER_SPRINGS: &str = "owner 12-06: springs where a user expects them (spr
 pub(super) fn all() -> Vec<Row> {
     vec![
         Row { id: "dialog.floating.open", gtk: "adw-floating-sheet.c:34,85,221 (AdwDialog floating sheet, libadwaita 1.9.4)", trigger: "present a dialog on a wide window",
-            want: SHEET_OPEN, ctk: C::Ctk("ctk style MotionTokens::dialog, floating_sheet_open", dialog_open) },
+            want: SHEET_OPEN, ctk: C::Ctk("ctk MotionTokens::dialog on floating_sheet, DialogSurface pivots Floating on the window centre", || dialog_motion(true, false)) },
         Row { id: "dialog.floating.close", gtk: "adw-floating-sheet.c:485-489 (clamped close)", trigger: "close a floating dialog",
-            want: SHEET_CLOSE, ctk: C::Ctk("ctk style MotionTokens::dialog, floating_sheet_close", dialog_close) },
+            want: SHEET_CLOSE, ctk: C::Ctk("ctk MotionTokens::dialog exit, RetiredSurface::frame clamps", || dialog_motion(false, false)) },
         Row { id: "dialog.floating.dimming", gtk: "adw-floating-sheet.c dimming opacity = clamp(progress)", trigger: "dialog open and close",
-            want: with(want(adw(0.62, 1.0, 500.0), T::Opacity), Pivot::None, false, Reduced::Fade), ctk: C::Ctk("ctk DialogSurface scrim, motion.faded()", || have(spring(CAPY_METRICS.motion.floating_sheet_open), T::Opacity)) },
+            want: with(want(adw(0.62, 1.0, 500.0), T::Opacity), Pivot::None, false, Reduced::Fade), ctk: C::Ctk("ctk DialogSurface scrim, MotionTokens::dialog faded", || dialog_motion(true, true)) },
         Row { id: "dialog.bottom.open", gtk: "adw-bottom-sheet.c:33-34,216 (AdwDialog bottom sheet at <= 450 wide or <= 360 tall; preview_dialog.rs:38 Refine and Frequency Separation)",
             trigger: "present a canvas panel (Refine, Frequency Separation)", want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::bottom_sheet via Presented::BottomSheet", bottom_sheet) },
         Row { id: "dialog.bottom.alert", gtk: "adw-dialog.c:24-25,464 (AdwAlertDialog presents as a bottom sheet at <= 450 wide or <= 360 tall)", trigger: "present an alert on a narrow window",

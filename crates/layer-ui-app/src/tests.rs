@@ -11560,9 +11560,9 @@ fn surface_motion(host: &WorkspaceHost, built: &crate::BuiltScene, target: &crat
 }
 
 fn dialog_spring_ns(open: bool) -> u64 {
-    let motion = layer_ui_kit::CAPY_METRICS.motion.dialog();
-    let spring = if open { motion.enter.curve } else { motion.exit.curve };
-    (spring.spring_settle_seconds().expect("dialogs open and close on springs") * 1e9) as u64 + 1
+    let motion = layer_ui_kit::CAPY_METRICS.motion.dialog(false);
+    let seconds = if open { motion.enter.curve.spring_settle_seconds() } else { motion.exit.curve.spring_first_arrival().or(motion.exit.curve.spring_settle_seconds()) };
+    (seconds.expect("dialogs open and close on springs") * 1e9) as u64 + 1
 }
 
 fn surface_motion_at(host: &mut WorkspaceHost, t: u64, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {
@@ -11571,7 +11571,7 @@ fn surface_motion_at(host: &mut WorkspaceHost, t: u64, target: &crate::property_
 }
 
 #[test]
-fn dialogs_fade_and_scale_in_with_live_input_then_settle_and_open_instantly_under_reduced_motion() {
+fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_under_reduced_motion() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui_kit::components::header::ids::{PROGRESS_CANCEL_NODE_ID, PROGRESS_DIALOG_NODE_ID};
     let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
@@ -11590,14 +11590,14 @@ fn dialogs_fade_and_scale_in_with_live_input_then_settle_and_open_instantly_unde
     let dialog = PropertyTarget::Surface(PROGRESS_DIALOG_NODE_ID);
     let opened = show(&mut host, &saving, 10 * ms);
     assert!(opened.animating);
-    assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
+    assert_eq!(surface_motion(&host, &opened, &dialog).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.floating_sheet_scale)));
     let cancel = node_center(&mut host, PROGRESS_CANCEL_NODE_ID);
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, cancel, viewport, 10 * ms + 1);
     let released = host.pointer_event(ContactPhase::Up, PointerButton::Primary, cancel, viewport, 10 * ms + 2);
     assert!(matches!(released.ops.as_slice(), [AppOutputOp::Action(SessionCommand::CancelRequest(7))]), "input never waits for the entrance");
     let emphasized = motion.emphasized.as_nanos() as u64;
     let (opacity, scale, _) = surface_motion_at(&mut host, 10 * ms + emphasized / 2, &dialog).unwrap();
-    assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.enter_scale && scale < 1.0, "{opacity} {scale}");
+    assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.floating_sheet_scale && scale < 1.0, "{opacity} {scale}");
     assert_eq!(surface_motion_at(&mut host, 10 * ms + dialog_spring_ns(true), &dialog), None);
     let closed = show(&mut host, &idle, 20 * ms);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
@@ -11748,7 +11748,7 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     host.update_snapshot(snap.clone(), 0);
     let opened = host.build_scene(viewport, 1.0, Some(true), 0);
     let panel = PropertyTarget::Surface(floating);
-    assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
+    assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.floating_sheet_scale)));
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     assert_eq!(surface_motion_at(&mut host, dialog_spring_ns(true), &panel), None);

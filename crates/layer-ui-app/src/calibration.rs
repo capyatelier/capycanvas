@@ -106,7 +106,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let panel = calibration.panel();
     let floating = FloatingPanel {
         id: FloatingPanelId::Calibration,
-        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), present: ctk::Presented::Floating, pull: None },
+        motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), present: ctk::Presented::Panel, pull: None },
         page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
         bounds: layer_ui_kit::bounds_to_rect(panel.bounds), narrow: false, modal: panel.dialog.modal,
         eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, name: None, rename: None,

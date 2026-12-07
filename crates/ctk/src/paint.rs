@@ -387,7 +387,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             result
         };
         let commands = start..self.out.list.commands.len();
-        if !commands.is_empty() { self.out.surfaces.push(PaintedSurface { key, commands, base, exit: motion.to, transition: motion.exit }); }
+        if !commands.is_empty() { self.out.surfaces.push(PaintedSurface { key, commands, base, exit: motion.to, transition: motion.exit, pivot }); }
         result
     }
 
