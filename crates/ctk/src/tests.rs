@@ -3746,3 +3746,52 @@ fn a_hit_container_covers_its_children_without_being_a_target_and_children_must_
     assert_eq!(assembly.hits.iter().map(|(_, target)| *target).collect::<Vec<_>>(), [1, 2, 3]);
     assert_eq!(std::panic::catch_unwind(|| build(true)).is_err(), cfg!(debug_assertions), "a child outside its parent row");
 }
+
+#[test]
+fn the_wheel_goes_to_the_innermost_wheel_control_that_takes_it_then_the_innermost_scrollable_area() {
+    struct Page { view: crate::ScrollView, takes: bool }
+    impl crate::Component for Page {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = f32;
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 100., 100.), None, 1);
+            let body = out.begin_hit_children(&1);
+            out.hit_raw(Rect::new(0., 0., 100., 20.), None, 2);
+            out.hit_raw(Rect::new(0., 40., 100., 20.), None, 3);
+            out.end_hit_children(body);
+        }
+        fn scroll_area(max: &f32, target: &u8) -> Option<crate::ScrollBinding> {
+            let scroll_id = ctk_scene::ScrollTree::default().push(ScrollNode { offset: SyncedScrollOffset::default(), content_size: Size::new(100., 100.),
+                viewport_size: Size::new(100., 100.), transform: TransformId::ROOT });
+            (*target == 1).then_some(crate::ScrollBinding { built_offset_y: 0., scroll_id, transform_id: TransformId::ROOT,
+                viewport_rect: Rect::new(0., 0., 100., 100.), max_scroll_y: *max })
+        }
+        fn takes_wheel(_: &f32, target: &u8) -> bool { *target == 2 }
+        fn scroll_view<'a, 'b>(&'a mut self, _: &'a mut f32, target: &u8) -> Option<&'a mut crate::ScrollView> { (*target == 1).then_some(&mut self.view) }
+        fn handle(&mut self, _: &mut f32, hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: crate::ComponentInput<'_, u8, u8>) -> Update<()> {
+            let taken = self.takes && matches!(input, crate::ComponentInput::Scroll(_)) && hit.map(|h| h.target) == Some(2);
+            if taken { Update::intent(()) } else { Update::ignored() }
+        }
+    }
+    #[derive(Debug, PartialEq)]
+    enum Took { Control, Area, Nothing }
+    let wheel = |takes: bool, mut max: f32, y: f32| {
+        let mut components = crate::Components::new();
+        components.push(Page { view: crate::ScrollView::new(crate::ScrollAreaKey(9)), takes });
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [100., 100.], 1., 0.);
+        components.build_scene(&(), [100., 100.], 1., &mut assembly.splice_target());
+        match components.route_wheel(&mut max, &assembly.hits, &[], &crate::ScrollInput::new([50., y], [0., 30.], 1)) {
+            Some(update) if update.ops.iter().any(|op| matches!(op, crate::UpdateOp::Effect(Effect::ScrollTo(crate::ScrollAreaKey(9), 30.)))) => Took::Area,
+            Some(update) if !update.ops.is_empty() => Took::Control,
+            _ => Took::Nothing,
+        }
+    };
+    assert_eq!(wheel(true, 100., 10.), Took::Control, "a wheel control inside a scroll area takes the wheel first");
+    assert_eq!(wheel(false, 100., 10.), Took::Area, "a control that declines passes it to the enclosing area");
+    assert_eq!(wheel(true, 100., 50.), Took::Area, "any other part scrolls its innermost area");
+    assert_eq!(wheel(true, 0., 50.), Took::Nothing, "an area with nothing to scroll does not take the wheel");
+}

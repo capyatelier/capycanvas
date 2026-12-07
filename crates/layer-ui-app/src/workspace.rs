@@ -35,6 +35,23 @@ use crate::{
     retained::CapyPaintCtx,
 };
 
+pub(crate) fn takes_wheel(part: Option<WorkspacePart>) -> bool {
+    matches!(part, Some(WorkspacePart::PanelTab { .. } | WorkspacePart::GroupBody { .. } | WorkspacePart::CollapsedColumnIcon { .. } | WorkspacePart::CollapsedColumnBody { .. }))
+}
+
+pub(crate) fn wheel(ctx: &mut crate::host::CapyEventCtx<'_>, hit: Option<LocalHit>, scroll: &ctk::ScrollInput) -> Update<AppIntent> {
+    let layout = ctx.layout_arc();
+    match hit.and_then(|hit| layout.parts.workspace(hit)) {
+        Some(WorkspacePart::PanelTab { group, .. } | WorkspacePart::GroupBody { group, .. }) =>
+            ctx.state_mut().workspace.tabs.scroll_tabs(&layout.tabs, group, scroll.pos, scroll.delta)
+                .map_or_else(Update::ignored, |changed| { let mut update = Update::consumed(); update.rebuild = changed; update }),
+        Some(WorkspacePart::CollapsedColumnIcon { column, .. } | WorkspacePart::CollapsedColumnBody { column, .. }) =>
+            layout.resolved.as_ref().and_then(|r| r.collapsed.iter().find(|c| c.id == column)).filter(|c| c.scroll_max > 0.0).map_or_else(Update::ignored, |c|
+                Update::intent(AppIntent::from(UiAction::MeasureColumnScroll { column: c.id, offset: (c.scroll_offset + scroll.delta[1]).clamp(0.0, c.scroll_max) })).with_rebuild()),
+        _ => Update::ignored(),
+    }
+}
+
 pub(crate) fn previous_tabs(state: &HostState) -> Option<&Arc<DockTabSnapshot>> {
     let current = state.snapshot.as_ref()?;
     state.layout.snapshot.as_ref().filter(|s| s.layout.workspace_id == current.layout.workspace_id)?;

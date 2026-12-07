@@ -438,8 +438,6 @@ pub fn dispatch_standard_panel_event(
                 None => Update::ignored(),
             }
         }
-        PanelEvent::Scroll { delta, part: PanelPart::ScrollArea { max_scroll_y, .. }, .. } =>
-            scroll.map_or_else(Update::ignored, |sv| sv.handle_wheel(delta[1], *max_scroll_y)),
         PanelEvent::Scroll { delta, modifiers, part: PanelPart::Slider { id, numeric, value, .. } } =>
             sliders.map_or_else(Update::ignored, |sg| handle_slider_wheel(sg, id, numeric, *value, delta[1], modifiers)),
         PanelEvent::Reconcile { snapshot, .. } => {

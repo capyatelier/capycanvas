@@ -89,10 +89,16 @@ impl Component for CapyComponent {
         })
     }
     fn scroll_area(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ScrollBinding> {
-        ctx.layout().scroll_bindings.get(&ctx.layout().parts.overlay_scroll_key(*hit)?).copied()
+        ctx.layout().scroll_bindings.get(&ctx.layout().parts.scroll_key(*hit)?).copied()
+    }
+    fn takes_wheel(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
+        use crate::panels::PanelPart as P;
+        let parts = &ctx.layout().parts;
+        workspace::takes_wheel(parts.workspace(*hit))
+            || parts.with_panel(*hit, |_, part| matches!(part, P::NumericReadout { .. } | P::NumericDial { .. } | P::Slider { .. })) == Some(true)
     }
     fn scroll_view<'a, 'b>(&'a mut self, ctx: &'a mut CapyEventCtx<'b>, hit: &LocalHit) -> Option<&'a mut ctk::ScrollView> {
-        let key = ctx.layout().parts.overlay_scroll_key(*hit)?;
+        let key = ctx.layout().parts.scroll_key(*hit)?;
         if let Self::PhoneMenu(menu) = self { Some(menu.scroll_mut()) } else { ctx.state_mut().scroll_view_mut(key) }
     }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
@@ -287,6 +293,7 @@ impl CapyComponent {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
                 }).unwrap_or_else(Update::ignored)
             }
+            (Self::Workspace | Self::Group(..) | Self::Drawer(..) | Self::CollapsedColumn(..), I::Scroll(scroll)) => workspace::wheel(ctx, hit_target, scroll),
             (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, down_hit) }
             }
@@ -358,8 +365,11 @@ impl CapyComponent {
                         }))
                     }
                     I::Scroll(s) => part(hit_target).and_then(|p| {
-                        ctx.state_mut().panels.get_mut_by_mount(mount)
-                            .map(|v| v.event(PanelEvent::Scroll { delta: s.delta, modifiers: s.modifiers, part: &p }))
+                        let panels = &mut ctx.state_mut().panels;
+                        let before = panels.state_revision(mount);
+                        let mut update = panels.get_mut_by_mount(mount).map(|v| v.event(PanelEvent::Scroll { delta: s.delta, modifiers: s.modifiers, part: &p }))?;
+                        update.rebuild |= panels.state_revision(mount) != before;
+                        Some(update)
                     }).unwrap_or_else(Update::ignored),
                     I::Key(key, phase) => {
                         let (focused, hit, now_ns) = (ctx.focused(), ctx.focused_hit(), ctx.now_ns());

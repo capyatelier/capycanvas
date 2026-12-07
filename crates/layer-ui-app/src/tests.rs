@@ -14398,3 +14398,32 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     }
     assert!(failures.is_empty(), "{} failing region rows:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[test]
+fn mp2_the_wheel_reaches_the_innermost_numeric_control_then_its_scroll_area_and_a_dialog_page_before_the_panels_below() {
+    use crate::panels::PanelPart as PP;
+    let key = crate::panel_ctx::scroll_keys::TOOL_SETTINGS;
+    let viewport = [1440.0, 720.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Illustrator);
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(apply_host_measurements(&mut session, viewport, 1., 1), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+    let layout = host.latest_layout();
+    let list = layout.scroll_bindings.get(&key).expect("the tool settings list").viewport_rect;
+    let slider = layout.hits.iter().find_map(|(rect, hit)| (list.contains([rect.x + 1.0, rect.y + 1.0])
+        && matches!(layout.parts.panel(*hit), Some((_, PP::Slider { vertical: false, .. })))).then_some(*rect)).expect("a slider row in the list");
+    let on_slider = host.scroll_event([slider.x + slider.width * 0.5, slider.y + slider.height * 0.5], [0., 30.], 2);
+    assert!(on_slider.consumed && on_slider.ui_actions().next().is_some(), "the slider takes the wheel");
+    assert_eq!(host.scroll_offset(key), 0.0, "and the list stays put");
+    assert!(host.scroll_event([list.x + 2.0, slider.y + slider.height * 0.5], [0., 30.], 3).consumed);
+    assert!(host.scroll_offset(key) > 0.0, "beside the slider the list scrolls");
+    let (_, snap, viewport) = form_scene(FormScene::Preferences(layer_ui::SettingsPage::Appearance));
+    let mut host = WorkspaceHost::new();
+    host.update_snapshot(snap, 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+    let layout = host.latest_layout();
+    let (page, body) = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |p| match p {
+        crate::overlays::OverlayPart::DialogBody(key) => Some((*key, *rect)), _ => None }).flatten()).expect("the page body");
+    assert!(host.scroll_event([body.x + body.width * 0.5, body.y + body.height * 0.5], [0., 60.], 2).consumed);
+    assert_eq!(host.scroll_offset(page), 60.0, "the page under the pointer scrolls, not a panel beneath it");
+}

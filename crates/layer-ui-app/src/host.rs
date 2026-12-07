@@ -1180,58 +1180,10 @@ impl WorkspaceHost {
     }
     fn route_scroll(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome::default(); };
-        let top = layout.hits.routed_hit_scrolled(pos, &self.scroll_offsets);
-        if top.as_ref().is_some_and(|(h, _)| !self.components.target_is_live(&h.target)) {
-            return UiEventOutcome::default();
-        }
-        if let Some((hit, _)) = &top {
-            let part = layout.parts.workspace(hit.target);
-            let group = match part {
-                Some(crate::workspace::WorkspacePart::PanelTab { group, .. } | crate::workspace::WorkspacePart::GroupBody { group, .. }) => Some(group),
-                _ => None,
-            };
-            if let Some(group) = group && let Some(changed) = self.state.workspace.tabs.scroll_tabs(&layout.tabs, group, pos, delta) {
-                return UiEventOutcome { consumed: true, needs_rebuild: changed, ..Default::default() };
-            }
-            let column = match part {
-                Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, .. }
-                    | crate::workspace::WorkspacePart::CollapsedColumnBody { column, .. }) => Some(column),
-                _ => None,
-            };
-            if let Some(c) = layout.resolved.as_ref().and_then(|r| r.collapsed.iter().find(|c| Some(c.id) == column))
-                && c.scroll_max > 0.0
-            {
-                let offset = (c.scroll_offset + delta[1]).clamp(0.0, c.scroll_max);
-                return UiEventOutcome { consumed: true, needs_rebuild: true,
-                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::MeasureColumnScroll { column: c.id, offset }))], ..Default::default() };
-            }
-        }
-        let scroll = ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers);
-        let focused = self.components.focused_node();
-        if let Some(win) = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
-            |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns)) {
-            return self.finish_outcome(win, now_ns);
-        }
-        let mut dispatch = |hit: RoutedHit<LocalHit, ComponentKey>, rect| {
-            let (mount, owner) = (hit.target.mount, hit.owner);
-            let before = self.state.panels.state_revision(mount);
-            let mut win = self.dispatch_input_in_layout(&owner, Some((hit, rect)), ComponentInput::Scroll(&scroll), now_ns, layout.clone());
-            win.needs_rebuild |= self.state.panels.state_revision(mount) != before;
-            win
-        };
-        if top.as_ref().is_some_and(|(hit, _)| hit.owner == ComponentKey::Popups) {
-            return UiEventOutcome { consumed: true, ..Default::default() };
-        }
-        if let Some((hit, rect)) = top && layout.parts.with_panel(hit.target, |_, p|
-            matches!(p, PanelPart::NumericReadout { .. } | PanelPart::NumericDial { .. } | PanelPart::Slider { .. })) == Some(true)
-        {
-            let win = dispatch(hit, rect);
-            if win.consumed { return self.finish_outcome(win, now_ns); }
-        }
-        let Some((hit, _, binding)) = layout.scroll_bindings.hit_test(pos)
-        else { return UiEventOutcome::default() };
-        let win = dispatch(hit, binding.viewport_rect);
-        self.finish_outcome(win, now_ns)
+        let (scroll, focused) = (ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers), self.components.focused_node());
+        ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
+            |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns))
+            .map_or_else(UiEventOutcome::default, |win| self.finish_outcome(win, now_ns))
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());

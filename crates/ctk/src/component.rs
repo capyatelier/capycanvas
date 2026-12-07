@@ -124,6 +124,7 @@ pub trait Component: Sized {
     fn holds_from_mouse(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn container_handle(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<crate::ContainerHandle> { None }
     fn scroll_area(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> Option<ScrollBinding> { None }
+    fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn gesture_policy(_ctx: &Self::EventCtx<'_>) -> contact_gestures::Policy {
         contact_gestures::Policy::logical(1.)
@@ -1067,9 +1068,14 @@ impl<C: Component> Components<C> {
     pub fn route_wheel(
         &mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], input: &crate::ScrollInput,
     ) -> Option<Update<C::Msg>> {
-        for (hit, _) in hits.hit_path_for(input.pos, scrolls, None) {
+        let mut path = hits.hit_path_for(input.pos, scrolls, None).peekable();
+        if !path.peek().is_some_and(|(hit, _)| self.target_is_live(&hit.target)) { return None; }
+        for (hit, rect) in path {
             let Some(&idx) = self.index.get(&hit.owner) else { continue };
-            if let Some(b) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0)
+            if C::takes_wheel(ctx, &hit.target) {
+                let update = self.route_input(&hit.owner, ctx, Some(hit), rect, ComponentInput::Scroll(input));
+                if update.consumed { return Some(update); }
+            } else if let Some(b) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0)
                 && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) {
                 view.on_binding(b);
                 return Some(view.handle_wheel(input.delta[1], b.max_scroll_y));
