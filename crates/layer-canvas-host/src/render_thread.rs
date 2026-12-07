@@ -746,7 +746,7 @@ impl Drop for TransitionState {
     }
 }
 enum WorkerSurface {
-    Surface(wgpu::Surface<'static>),
+    Surface(crate::surface::NativeSurface),
     Offscreen {
         format: wgpu::TextureFormat,
         texture: Option<wgpu::Texture>,
@@ -3179,7 +3179,7 @@ impl Worker {
             } else {
                 let surface = match inherited {
                     Some(WorkerSurface::Surface(surface)) => surface,
-                    _ => unsafe { instance.create_surface_unsafe(child.target()) }.map_err(error)?,
+                    _ => crate::surface::NativeSurface::open(&instance, child.target())?,
                 };
                 let preferred = |adapter: &wgpu::Adapter| layer_host::gpu::prefers_compositor_adapter(
                     &adapter.get_info(), compositor_gpu.as_deref(), launcher_chose_gpu);
@@ -3805,7 +3805,7 @@ impl Worker {
             self.config.height = target_extent[1];
             self.configure_surface();
         }
-        match &self.surface {
+        match &mut self.surface {
             WorkerSurface::Surface(surface) => match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(target)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(target) => {
@@ -3819,10 +3819,7 @@ impl Worker {
                     Ok(None)
                 }
                 wgpu::CurrentSurfaceTexture::Lost => {
-                    self.surface = WorkerSurface::Surface(
-                        unsafe { self.instance.create_surface_unsafe(self.child.target()) }
-                            .map_err(error)?,
-                    );
+                    surface.reopen(&self.instance, self.child.target())?;
                     self.configure_surface();
                     Ok(None)
                 }

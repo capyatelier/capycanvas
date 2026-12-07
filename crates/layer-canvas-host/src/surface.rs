@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -13,6 +14,58 @@ pub struct Geometry {
     pub position: [i32; 2],
     pub scale: OutputScale,
     pub corner_radius: f32,
+}
+
+static OPEN_WINDOWS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+pub(crate) struct WindowClaim(Option<u64>);
+
+impl WindowClaim {
+    pub(crate) fn of(target: &wgpu::SurfaceTargetUnsafe) -> Result<Self, String> {
+        let wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle, .. } = target else { return Ok(Self(None)) };
+        let mut window = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(raw_window_handle, &mut window);
+        let window = std::hash::Hasher::finish(&window);
+        if OPEN_WINDOWS.lock().unwrap().get_or_insert_default().insert(window) {
+            Ok(Self(Some(window)))
+        } else {
+            Err("The canvas window already has a surface".into())
+        }
+    }
+}
+
+impl Drop for WindowClaim {
+    fn drop(&mut self) {
+        if let (Some(window), Some(open)) = (self.0, OPEN_WINDOWS.lock().unwrap().as_mut()) {
+            open.remove(&window);
+        }
+    }
+}
+
+pub(crate) struct NativeSurface {
+    surface: Option<wgpu::Surface<'static>>,
+    _claim: WindowClaim,
+}
+
+impl NativeSurface {
+    pub(crate) fn open(instance: &wgpu::Instance, target: wgpu::SurfaceTargetUnsafe) -> Result<Self, String> {
+        let claim = WindowClaim::of(&target)?;
+        let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|error| error.to_string())?;
+        Ok(Self { surface: Some(surface), _claim: claim })
+    }
+
+    pub(crate) fn reopen(&mut self, instance: &wgpu::Instance, target: wgpu::SurfaceTargetUnsafe) -> Result<(), String> {
+        self.surface = None;
+        self.surface = Some(unsafe { instance.create_surface_unsafe(target) }.map_err(|error| error.to_string())?);
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for NativeSurface {
+    type Target = wgpu::Surface<'static>;
+    fn deref(&self) -> &Self::Target {
+        self.surface.as_ref().expect("an open canvas surface")
+    }
 }
 
 #[derive(Default)]
@@ -107,4 +160,28 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
         self.feedback(id, frame);
     }
     fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowClaim;
+    use std::num::NonZeroIsize;
+    use wgpu::rwh::{RawWindowHandle, Win32WindowHandle};
+
+    fn window(id: isize) -> wgpu::SurfaceTargetUnsafe {
+        wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: None,
+            raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(NonZeroIsize::new(id).unwrap())),
+        }
+    }
+
+    #[test]
+    fn inp_r6_a_native_window_holds_one_canvas_surface_until_it_closes() {
+        let first = WindowClaim::of(&window(7)).unwrap();
+        assert!(WindowClaim::of(&window(7)).is_err(), "a second surface on the same window is refused while the first is open");
+        let other = WindowClaim::of(&window(8)).unwrap();
+        drop(first);
+        let reopened = WindowClaim::of(&window(7)).unwrap();
+        drop((other, reopened));
+    }
 }
