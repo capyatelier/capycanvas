@@ -131,6 +131,7 @@ impl LayoutTree {
     }
 }
 fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
+fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
@@ -149,6 +150,7 @@ pub(crate) struct HostState {
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
     pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
+    pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
     pub(crate) tool_clicks: layer_ui_kit::components::controls::ToolClicks,
@@ -199,7 +201,7 @@ impl HostState {
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
             launch: Default::default(),
-            canvas_camera_moving: false, workspace_close_recovery_open: false, session_recovery: None,
+            canvas_camera_moving: false, workspace_close_recovery_open: false, copied: None, session_recovery: None,
             command_search: SearchDialogState::default(),
             tool_clicks: Default::default(),
             dialogs: Default::default(),
@@ -1364,6 +1366,20 @@ impl WorkspaceHost {
                         out.ops.extend(edited.ops);
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
+                    AppIntent::Copy { text, target } => {
+                        out.ops.push(AppOutputOp::Effect(ctk::Effect::WriteClipboardText(text)));
+                        self.state.copied = Some(target);
+                        self.state.pending_full_redraw = true;
+                        out.needs_rebuild = true;
+                        out.a11y_changed = true;
+                        self.components.schedule(copy_timer(), Some((now_ns.saturating_add(layer_ui::native_copy::COPY_CONFIRMATION_NS), ctk::Update::intent(AppIntent::CopyEnded))));
+                    }
+                    AppIntent::CopyEnded => {
+                        self.state.copied = None;
+                        self.state.pending_full_redraw = true;
+                        out.needs_rebuild = true;
+                        out.a11y_changed = true;
+                    }
                     AppIntent::OpenMenu { source, anchor, opener } => {
                         let mut nested = WindowOutcome::default();
                         if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {

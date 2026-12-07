@@ -112,7 +112,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
-            file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(),
+            file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
         };
         let card = pctx.layer_card().map(|card| {
             let summary = card.full && !card.properties && !snapshot.document.layer_properties.disclosure.summary.is_empty();
@@ -201,6 +201,7 @@ pub struct PanelContentContext<'a> {
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
     pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
+    pub(crate) copied: Option<crate::panels::CopyTarget>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;

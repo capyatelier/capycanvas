@@ -649,6 +649,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = In der letzten Sekunde angezeigte Leinwandbilder. 0, solange sich auf der Leinwand nichts ändert.
 diagnostics-submitted-fps-tip = In der letzten Sekunde an den Bildschirm gesendete Leinwandbilder. Dieses System meldet nicht, wann sie erscheinen.
 diagnostics-chart-tip = CPU-Zeit der letzten 120 Bilder. Die gestrichelte Linie ist das Budget von { $value } ms.
+diagnostics-copy-details = Details kopieren
 
 workspace-slider-show-value = Wert anzeigen
 workspace-slider-expand = Verfügbaren Platz ausfüllen

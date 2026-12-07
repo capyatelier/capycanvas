@@ -652,6 +652,7 @@ diagnostics-budget-value = { $value } мс ({ $fps } FPS)
 diagnostics-fps-tip = Кадры холста, показанные за последнюю секунду. 0, пока на холсте ничего не меняется.
 diagnostics-submitted-fps-tip = Кадры холста, отправленные на экран за последнюю секунду. Эта система не сообщает, когда они появляются.
 diagnostics-chart-tip = Время CPU за последние 120 кадров. Пунктирная линия — бюджет { $value } мс.
+diagnostics-copy-details = Копировать сведения
 
 workspace-slider-show-value = Показывать значение
 workspace-slider-expand = Заполнить доступное место

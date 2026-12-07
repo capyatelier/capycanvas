@@ -649,6 +649,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = Images de la toile affichées pendant la dernière seconde. 0 tant que rien ne change sur la toile.
 diagnostics-submitted-fps-tip = Images de la toile envoyées à l’écran pendant la dernière seconde. Ce système n’indique pas quand elles apparaissent.
 diagnostics-chart-tip = Temps CPU des 120 dernières images. La ligne pointillée correspond au budget de { $value } ms.
+diagnostics-copy-details = Copier les détails
 
 workspace-slider-show-value = Afficher la valeur
 workspace-slider-expand = Agrandir pour remplir

@@ -4,9 +4,11 @@ use layer_ui_kit::components::charts::{paint_stats_panel, stats_content_height};
 use layer_ui_kit::metrics::stats::*;
 
 use crate::panel_ctx::PanelContentContext;
-use super::{PanelButtonOptions, PanelPart, PanelPartKey, bind_panel_button};
+use layer_ui::MessageId;
+use super::{CopyTarget, PanelButtonOptions, PanelPart, PanelPartKey, bind_panel_button};
 
 pub(super) fn recording_key() -> u64 { ctk::hash_key("stroke-recording") }
+pub(super) fn copy_key() -> u64 { ctk::hash_key("copy-details") }
 
 pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
     if body.width < MIN_BODY_WIDTH || body.height < MIN_BODY_HEIGHT { return; }
@@ -25,7 +27,7 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
             ctx.push_part_cursor(rect, CursorIcon::Default, PanelPart::Local { key });
             ctx.parts.declare_tip(&PanelPartKey::Local(key), layer_ui_kit::components::tooltip::content(tip));
         }
-        let rect = painted.recording;
+        let (rect, copy) = (painted.recording, painted.copy);
         let button = ctx.snapshot.recording_button;
         let label = layer_ui::stroke_recording_label(button.phase, loc);
         let key = recording_key();
@@ -35,5 +37,12 @@ pub(super) fn paint(ctx: &mut PanelContentContext<'_>, body: Rect) {
         bind_panel_button(ctx, rect, key, None, &label, PanelButtonOptions {
             author_id: Some("stroke-recording"), enabled: !button.saving, ..Default::default()
         });
+        let copied = ctx.copied == Some(CopyTarget::Diagnostics);
+        let label = loc.text(if copied { MessageId::NATIVE_COLOR_COPIED } else { MessageId::DIAGNOSTICS_COPY_DETAILS });
+        let key = copy_key();
+        let state = ctx.interaction_for_part(&PanelPartKey::Local(key), None);
+        let rect = ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_leading_panel_button(
+            paint, theme, copy, &label, state, record));
+        bind_panel_button(ctx, rect, key, None, &label, PanelButtonOptions { author_id: Some("copy-details"), enabled: stats_opt.is_some(), ..Default::default() });
     });
 }

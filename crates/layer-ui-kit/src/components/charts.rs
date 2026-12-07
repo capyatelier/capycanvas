@@ -256,7 +256,7 @@ fn properties_content_height(props: &LayerPropertiesView, m: &CapyMetrics, actio
 }
 
 #[derive(Clone, Copy, Hash)]
-enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording }
+enum StatsSlot { Metric(usize), Plot, Divider, Heading, MemoryMetric(usize), MemoryMeter(usize), Recording, Copy }
 
 fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut visit: impl FnMut(Rect, StatsSlot)) -> f32 {
     let (rows, chart_after) = stats.map_or((3, 2), |s| (s.rows.len(), s.chart_after_rows.min(s.rows.len())));
@@ -284,7 +284,8 @@ fn visit_stats_slots(stats: Option<&StatsView>, m: &CapyMetrics, rect: Rect, mut
         }
     }
     row(m.spacing.separator, group_gap, StatsSlot::Divider);
-    row(m.control_height, 0., StatsSlot::Recording);
+    row(m.control_height, m.spacing.sm, StatsSlot::Recording);
+    row(m.control_height, 0., StatsSlot::Copy);
     y - rect.y
 }
 
@@ -585,6 +586,7 @@ use super::ElementKind;
 
 pub struct StatsPanelLayout<'a> {
     pub recording: Rect,
+    pub copy: Rect,
     pub tips: Vec<(Rect, &'a layer_ui::Tip)>,
 }
 
@@ -592,7 +594,7 @@ pub fn paint_stats_panel<'a, T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     stats: Option<&'a StatsView>, loc: &Localizer, parent: accesskit::NodeId, mut record: impl FnMut(ElementKind, Rect, Option<&str>),
 ) -> StatsPanelLayout<'a> {
-    let mut recording = Rect::default();
+    let (mut recording, mut copy) = (Rect::default(), Rect::default());
     let mut tips = Vec::new();
     let mut tip = |r: Rect, tip: Option<&'a layer_ui::Tip>| if let Some(tip) = tip.filter(|tip| !tip.is_empty()) { tips.push((r, tip)); };
     let samples = stats.map_or(&[][..], |s| s.samples.as_slice());
@@ -643,8 +645,9 @@ pub fn paint_stats_panel<'a, T, O>(
             }
         }
         StatsSlot::Recording => recording = r,
+        StatsSlot::Copy => copy = r,
     });
-    StatsPanelLayout { recording, tips }
+    StatsPanelLayout { recording, copy, tips }
 }
 
 pub fn properties_toggle_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
@@ -2483,7 +2486,7 @@ mod tests {
             },
             samples: vec![5.0, 6.0], gpu_samples: Vec::new(), resident_bytes: 0, frames: 0, dabs: 0,
             effect_passes: 0, selection_values: 0, selection_previews: 0, budget_ms: StatsView::FRAME_BUDGET_MS,
-            chart_label: String::new(), chart_after_rows: 2,
+            chart_label: String::new(), chart_after_rows: 2, report: String::new(),
         };
         assert!(stats_content_height(Some(&rich), m) > base_stats);
         for (stats, width) in [(None, 20.0), (None, 220.0), (Some(&rich), 220.0)] {
@@ -2496,7 +2499,7 @@ mod tests {
                     if let (ElementKind::TextRun, Some(value)) = (kind, label) {
                         text_bounds.push((bounds, value.to_owned()));
                     }
-                }).recording;
+                }).copy;
             });
             assert_eq!(last_button.max_y(),
                 rect.y + stats_content_height(stats, m));

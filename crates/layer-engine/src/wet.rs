@@ -458,7 +458,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if display.hertz.replace(hertz) != Some(hertz) { self.backend.set_display_rate(hertz); }
     }
 
-    pub(super) fn display_rate(&self) -> Option<u32> { self.wet.display.hertz }
+    pub fn display_rate(&self) -> Option<u32> { self.wet.display.hertz }
 
     pub(super) fn poll_wet(&mut self) -> Result<(), DocumentError> {
         let layer_render::WetStatus { wet, dropped, quiet, unowned, restores } = self.backend.wet_status();

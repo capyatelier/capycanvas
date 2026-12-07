@@ -2572,11 +2572,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.stats_from_telemetry(telemetry)
     }
     pub(crate) fn stats_from_telemetry(&self, telemetry: layer_render::RendererTelemetry) -> crate::StatsView {
-        crate::StatsView {
+        let adapter = telemetry.adapter.clone();
+        let mut view = crate::StatsView {
             selection_values: self.selection_masks.refine_values,
             selection_previews: self.selection_masks.refine_previews,
             ..crate::stats::view(telemetry, self.localization())
-        }
+        };
+        view.report = crate::stats::report(&view.rows, adapter.as_deref(), &crate::stats::Environment {
+            version: crate::settings::version_label(env!("CAPY_BUILD_REVISION"), cfg!(debug_assertions)),
+            platform: self.state.platform,
+            phone: self.phone_layout().is_some(),
+            window: self.state.camera.viewport,
+            scale: self.surface_scale(),
+            refresh: self.engine.display_rate(),
+            screen: self.state.screen.assessment,
+        });
+        view
     }
     /// Live execution availability, including temporary canvas locks. Retained
     /// controls use `state.commands`; dispatch always rechecks this live state.

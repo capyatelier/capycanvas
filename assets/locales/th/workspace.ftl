@@ -634,6 +634,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = เฟรมผืนผ้าใบที่แสดงในวินาทีที่ผ่านมา เป็น 0 เมื่อไม่มีอะไรเปลี่ยนบนผืนผ้าใบ
 diagnostics-submitted-fps-tip = เฟรมผืนผ้าใบที่ส่งไปยังหน้าจอในวินาทีที่ผ่านมา ระบบนี้ไม่รายงานว่าเฟรมปรากฏเมื่อใด
 diagnostics-chart-tip = เวลา CPU ของ 120 เฟรมล่าสุด เส้นประคืองบเวลา { $value } ms
+diagnostics-copy-details = คัดลอกรายละเอียด
 
 workspace-slider-show-value = แสดงค่า
 workspace-slider-expand = ขยายให้เต็มพื้นที่

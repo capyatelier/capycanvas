@@ -646,6 +646,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = Son saniyede gösterilen tuval kareleri. Tuvalde bir şey değişmediği sürece 0.
 diagnostics-submitted-fps-tip = Son saniyede ekrana gönderilen tuval kareleri. Bu sistem karelerin ne zaman göründüğünü bildirmiyor.
 diagnostics-chart-tip = Son 120 karenin CPU süresi. Kesik çizgi { $value } ms bütçesidir.
+diagnostics-copy-details = Ayrıntıları kopyala
 
 workspace-slider-show-value = Değeri göster
 workspace-slider-expand = Boşluğu doldur

@@ -2,6 +2,8 @@ use crate::{FluentArgs, Localizer, MessageId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+pub const COPY_CONFIRMATION_NS: u64 = 1_200_000_000;
+
 macro_rules! copy_struct {
     ($name:ident { $($field:ident: $message:ident $(=> $argument:ident)?,)* } $(; $($dialog:ident = $intent:expr),* $(,)?)?) => {
         #[derive(Clone, Debug, PartialEq, Serialize)]

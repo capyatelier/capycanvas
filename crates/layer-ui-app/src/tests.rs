@@ -1,5 +1,6 @@
 use std::sync::Arc;
 mod action_inventory;
+mod copy_values;
 
 use layer_ui::{
     BubbleAction, BubbleGrab, CloseDecision, CommandId, ContactPhase, CustomizationAction,

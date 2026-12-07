@@ -50,9 +50,14 @@ pub enum SessionCommand {
     Chrome { event: layer_ui::ChromeEvent, facts: layer_ui::ChromeFacts, viewport: [f32; 2] },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CopyTarget { Preference(layer_ui::PreferenceId), Diagnostics, HostError }
+
 #[derive(Debug)]
 pub(crate) enum AppIntent {
     Session(SessionCommand),
+    Copy { text: String, target: CopyTarget },
+    CopyEnded,
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem> },
 }
@@ -519,6 +524,10 @@ impl PanelModule for StandardPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         if self.panel == Panel::Stats && matches!(event, PanelEvent::Activate { part: PanelPart::LocalButton { key }, .. } if *key == stats::recording_key()) {
             return Update::intent(AppIntent::Session(SessionCommand::StrokeRecording));
+        }
+        if self.panel == Panel::Stats && let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event && *key == stats::copy_key() {
+            return ctx.snapshot.and_then(|snapshot| snapshot.stats.as_ref().as_ref())
+                .map_or_else(Update::consumed, |stats| Update::intent(AppIntent::Copy { text: stats.report.clone(), target: CopyTarget::Diagnostics }));
         }
         dispatch_standard_panel_event(self.scroll.as_mut(), self.sliders.as_mut(), event)
     }

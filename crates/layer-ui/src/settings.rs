@@ -763,6 +763,8 @@ pub struct PreferencesView {
     pub navigation: PreferencesNavigation,
     pub title: String,
     pub close_label: String,
+    pub copy_label: String,
+    pub copied_label: String,
     pub search_label: String,
     pub search_placeholder: String,
     pub clear_search_label: String,
@@ -1066,7 +1068,7 @@ fn transparency_label(value: crate::Transparency, localizer: &Localizer) -> Stri
     let index = crate::Transparency::CHOICES.iter().position(|choice| choice.0 == value).unwrap();
     localizer.text([MessageId::SETTINGS_OFF, MessageId::SETTINGS_LOW, MessageId::SETTINGS_MEDIUM, MessageId::SETTINGS_HIGH][index]).to_string()
 }
-fn version_label(revision: &str, unoptimized: bool) -> String {
+pub(crate) fn version_label(revision: &str, unoptimized: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     if revision.is_empty() { return version.into(); }
     format!("{version}-dev+{revision}{}", if unoptimized { "\u{a0}dbg" } else { "" })
@@ -1922,6 +1924,8 @@ impl PreferencesState {
             navigation,
             title: localizer.text(MessageId::SETTINGS_TITLE).to_string(),
             close_label: localizer.text(MessageId::SETTINGS_CLOSE).to_string(),
+            copy_label: localizer.text(MessageId::COMMAND_COPY).to_string(),
+            copied_label: localizer.text(MessageId::NATIVE_COLOR_COPIED).to_string(),
             search_label: localizer.text(MessageId::SETTINGS_SEARCH).to_string(),
             search_placeholder: localizer.text(MessageId::SETTINGS_SEARCH_PLACEHOLDER).to_string(),
             clear_search_label: localizer.text(MessageId::SETTINGS_CLEAR_SEARCH).to_string(),

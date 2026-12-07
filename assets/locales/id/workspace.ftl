@@ -1223,6 +1223,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = Bingkai kanvas yang ditampilkan dalam satu detik terakhir. 0 selama tidak ada perubahan di kanvas.
 diagnostics-submitted-fps-tip = Bingkai kanvas yang dikirim ke layar dalam satu detik terakhir. Sistem ini tidak melaporkan kapan bingkai muncul.
 diagnostics-chart-tip = Waktu CPU untuk 120 bingkai terakhir. Garis putus-putus adalah anggaran { $value } ms.
+diagnostics-copy-details = Salin detail
 
 workspace-slider-show-value = Tampilkan nilai
 workspace-slider-expand = Perluas untuk mengisi

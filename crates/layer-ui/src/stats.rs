@@ -1,6 +1,8 @@
 //! Compact diagnostics, labels and summaries shared by native hosts.
-use crate::{byte_share, byte_size, Chip, FluentArgs, Localizer, Meter, MeterRow, MeterSection, MessageId, Tip};
-use layer_render::{MemoryPeak, MemoryPool, ProcessMemoryKind, RendererTelemetry};
+use crate::{byte_share, byte_size, Chip, FluentArgs, Localizer, Meter, MeterRow, MeterSection, MessageId, Platform, Tip};
+use layer_color::screen::{Chromaticities, ScreenAssessment};
+use layer_core::color::RgbSpace;
+use layer_render::{GpuAdapter, MemoryPeak, MemoryPool, ProcessMemoryKind, RendererTelemetry};
 use serde::Serialize;
 use layer_engine::recording::RecordingPhase;
 
@@ -38,6 +40,7 @@ pub struct StatsView {
     pub chart_label: String,
     /// Insert the chart after this many metric rows on every frontend.
     pub chart_after_rows: usize,
+    pub report: String,
 }
 const STALE_SECONDS: u64 = 3;
 const BUDGET_FPS: f32 = 120.;
@@ -47,7 +50,7 @@ impl StatsView {
     pub(crate) fn same_presentation(&self, other: &Self) -> bool {
         self.rows == other.rows && self.samples == other.samples && self.memory == other.memory
             && self.budget_ms == other.budget_ms && self.chart_label == other.chart_label
-            && self.chart_after_rows == other.chart_after_rows
+            && self.chart_after_rows == other.chart_after_rows && self.report == other.report
     }
 
     pub fn timing_plot(samples: &[f32], budget_ms: f32) -> (f32, impl Iterator<Item = [f32; 2]> + '_) {
@@ -209,7 +212,57 @@ pub(super) fn view(t: RendererTelemetry, l: &Localizer) -> StatsView {
         budget_ms: StatsView::FRAME_BUDGET_MS,
         chart_label: milliseconds(MessageId::DIAGNOSTICS_CHART_TIP, 1000. / BUDGET_FPS, l),
         chart_after_rows: 2,
+        report: String::new(),
     }
+}
+
+pub(crate) struct Environment {
+    pub version: String,
+    pub platform: Platform,
+    pub phone: bool,
+    pub window: [u32; 2],
+    pub scale: f32,
+    pub refresh: Option<u32>,
+    pub screen: ScreenAssessment,
+}
+
+fn platform_name(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Gtk => "Linux",
+        Platform::Web => "Web",
+        Platform::WebApple => "Web on Apple",
+        Platform::Windows => "Windows",
+        Platform::Mac => "macOS",
+        Platform::Ios => "iOS",
+        Platform::Android => "Android",
+    }
+}
+
+fn screen_color(screen: &ScreenAssessment) -> String {
+    let Some(gamut) = screen.gamut else { return "Unknown".into() };
+    let space = [RgbSpace::Srgb, RgbSpace::DisplayP3, RgbSpace::AdobeRgb, RgbSpace::ProPhoto].into_iter()
+        .find(|space| gamut.near(Chromaticities::of(*space), 0.004)).map_or("Custom", RgbSpace::name);
+    if screen.hdr_signal { format!("{space}, HDR") } else { space.into() }
+}
+
+pub(crate) fn report(rows: &[StatRow], adapter: Option<&GpuAdapter>, environment: &Environment) -> String {
+    let mut lines = vec![
+        format!("Version: {}", environment.version),
+        format!("Platform: {}, {}", platform_name(environment.platform), if environment.phone { "phone layout" } else { "desktop layout" }),
+    ];
+    if let Some(adapter) = adapter {
+        let identity = [adapter.name.trim(), adapter.api, adapter.driver.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", ");
+        if !identity.is_empty() { lines.push(format!("Graphics: {identity}")); }
+    }
+    let [width, height] = environment.window;
+    let refresh = environment.refresh.map_or_else(String::new, |hertz| format!(", {hertz} Hz"));
+    lines.push(format!("Window: {width} × {height} px, scale {}{refresh}", environment.scale));
+    lines.push(format!("Screen color: {}", screen_color(&environment.screen)));
+    for row in rows {
+        lines.push(format!("{}: {}", row.label, row.value));
+        lines.extend(row.tip.lines.iter().map(|line| format!("  {}: {}", line.label, line.value)));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -387,6 +440,41 @@ mod tests {
         budget.sampled_at -= std::time::Duration::from_secs(42);
         telemetry.memory_budget = Some(Arc::new(budget));
         assert_eq!(view(telemetry, &english()).memory.note, "42 s old");
+    }
+
+    #[test]
+    fn the_report_names_the_version_platform_graphics_window_screen_and_every_figure_the_panel_shows() {
+        let mut telemetry = telemetry(pool(Some(32_768), 6144, 1430, 880), None, false, "NVIDIA GeForce RTX 4070");
+        telemetry.gpu_timestamps = true;
+        for ms in 1..=100 { telemetry.cpu.push(ms as f32 / 10.); telemetry.gpu.push(ms as f32 / 20.); }
+        telemetry.frame_rate = Some(layer_render::FrameRate { fps: 119., source: layer_render::FrameRateSource::Presented });
+        let rows = view(telemetry.clone(), &english()).rows;
+        let environment = Environment {
+            version: "1.2.0".into(), platform: Platform::Android, phone: true, window: [2560, 1440], scale: 1.5, refresh: Some(120),
+            screen: ScreenAssessment { gamut: Some(Chromaticities::of(RgbSpace::DisplayP3)), hdr_signal: true, ..Default::default() },
+        };
+        assert_eq!(report(&rows, telemetry.adapter.as_deref(), &environment), [
+            "Version: 1.2.0",
+            "Platform: Android, phone layout",
+            "Graphics: NVIDIA GeForce RTX 4070, Vulkan, NVIDIA 580.95.05",
+            "Window: 2560 × 1440 px, scale 1.5, 120 Hz",
+            "Screen color: Display P3, HDR",
+            "CPU · ms: 5.10 / 9.50 / 9.90",
+            "  Typical: 5.10 ms",
+            "  Slowest 5%: 9.50 ms",
+            "  Slowest 1%: 9.90 ms",
+            "  Budget: 8.3 ms (120 fps)",
+            "GPU · ms: 2.55 / 4.75 / 4.95",
+            "  Typical: 2.55 ms",
+            "  Slowest 5%: 4.75 ms",
+            "  Slowest 1%: 4.95 ms",
+            "  Budget: 8.3 ms (120 fps)",
+            "FPS: 119",
+        ].join("\n"));
+        let bare = Environment { platform: Platform::Gtk, phone: false, refresh: None, screen: ScreenAssessment::default(), ..environment };
+        let unavailable = report(&view(RendererTelemetry::default(), &english()).rows, None, &bare);
+        assert_eq!(unavailable.lines().take(5).collect::<Vec<_>>(), ["Version: 1.2.0", "Platform: Linux, desktop layout", "Window: 2560 × 1440 px, scale 1.5", "Screen color: Unknown", "CPU · ms: —"]);
+        assert!(unavailable.ends_with("GPU · ms: Unavailable\nFPS: —"), "{unavailable}");
     }
 
     #[test]

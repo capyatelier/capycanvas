@@ -563,7 +563,7 @@ mod tests {
         let mut m = Mounted::open(SettingsPage::Touch, VIEWPORT);
         let view = m.view();
         let fields = FormHost::default();
-        let form = super::super::preferences_form(&view, &fields);
+        let form = super::super::preferences_form(&view, &fields, None);
         let names: Vec<String> = form.blocks.iter().map(|block| match block {
             FormBlock::Heading(title) => format!("# {title}"),
             FormBlock::Row(row) => row.label.to_string(),

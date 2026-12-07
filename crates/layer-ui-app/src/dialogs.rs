@@ -13,12 +13,13 @@ use layer_ui::{
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{
-    Caption, CellSpacing, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormHost, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
+    Caption, CellSpacing, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormHost, FormIcon, FormOption, FormOrdered, FormPart, FormRow, FormStyle,
     FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize, ToggleInk,
 };
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageHeight, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
+use crate::panels::CopyTarget;
 use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +71,7 @@ pub(crate) enum Activation {
     Menu(ContextMenu),
     MenuAfter(UiAction, ContextMenu),
     Effect(ctk::Effect),
+    Copy { text: String, target: CopyTarget },
 }
 
 pub fn page_dialog_dismissal(snap: &UiSnapshot) -> Option<UiAction> {
@@ -507,6 +509,7 @@ impl<'a> OpenDialog<'a> {
                     (PreferenceKind::Swatches { swatches, .. }, T::Option(index)) => edit(PreferenceValue::Text(swatches.get(index)?.value.clone())),
                     (PreferenceKind::Action { action, .. }, _) => Some(Activation::Action((**action).clone())),
                     (PreferenceKind::Link { link, .. }, _) => Some(Activation::Action(UiAction::Invoke { command: link.command() })),
+                    (PreferenceKind::Info { value }, T::Activate) => Some(Activation::Copy { text: value.clone(), target: CopyTarget::Preference(id) }),
                     _ => None,
                 }
             }
@@ -687,7 +690,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn page(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
+        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal, copied: Option<CopyTarget>,
     ) -> Option<PageDialog<'a, DialogItem, PropertyTarget>> {
         let single_pane = presentation.single_pane();
         let (intent, title, natural, side, form) = match *self {
@@ -711,9 +714,9 @@ impl<'a> OpenDialog<'a> {
                 let (side, form) = if single_pane && !subpage {
                     (None, navigation)
                 } else if single_pane {
-                    (None, preferences_form(view, fields))
+                    (None, preferences_form(view, fields, copied))
                 } else {
-                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), form: navigation }), preferences_form(view, fields))
+                    (Some(PageSidebar { kind: PaneKind::Sidebar, title: &view.title, start: Some(search_toggle(view)), form: navigation }), preferences_form(view, fields, copied))
                 };
                 (view.dialog, title, layer_ui::PREFERENCES_DIALOG_SIZE, side, form)
             }
@@ -835,7 +838,7 @@ impl<'a> OpenDialog<'a> {
 
     pub(crate) fn pages(
         &self, fields: &'a FormHost<DialogItem>, labels: (&'a str, &'a str, &'a str, &'a str), presentation: DialogPresentation,
-        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
+        pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal, copied: Option<CopyTarget>,
     ) -> Vec<PageDialog<'a, DialogItem, PropertyTarget>> {
         let prompt = match self {
             Self::Workspace(view) => workspace::prompt(view, fields, presentation, pool, scrollbars),
@@ -844,7 +847,7 @@ impl<'a> OpenDialog<'a> {
                 .or_else(|| shortcuts::import_prompt(view, fields, presentation, pool, scrollbars)),
             _ => None,
         };
-        self.page(fields, labels, presentation, pool, scrollbars).into_iter().chain(prompt).collect()
+        self.page(fields, labels, presentation, pool, scrollbars, copied).into_iter().chain(prompt).collect()
     }
 
     pub(crate) fn slider(&self, item: DialogItem) -> Option<(&'a NumericControl, f32)> {
@@ -1429,7 +1432,7 @@ fn preference_swatch_commit(view: &PreferencesView, id: layer_ui::PreferenceId, 
     Some(preference(PreferenceAction::Edit { id, value: PreferenceValue::Text(text.trim().to_owned()) }))
 }
 
-fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>) -> Form<'a, DialogItem> {
+fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogItem>, copied: Option<CopyTarget>) -> Form<'a, DialogItem> {
     if let Some(form) = shortcuts::form(view, fields) { return form; }
     if !view.query.is_empty() {
         if view.search_results.is_empty() { return Form { blocks: vec![FormBlock::Note(&view.no_results)] }; }
@@ -1480,7 +1483,10 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                 PreferenceKind::Number { control, value } if control.kind == NumericKind::Slider =>
                     FormControl::Number { numeric: control, value: fields.slider_value(id, *value), field: fields.field(id) },
                 PreferenceKind::Number { control, .. } => FormControl::Field { field: fields.field(id), placeholder: "", unit: &control.unit, steps: true },
-                PreferenceKind::Info { value } => FormControl::Value(value),
+                PreferenceKind::Info { value } => {
+                    let done = copied == Some(CopyTarget::Preference(pref.id));
+                    FormControl::Copyable(value, FormIcon { icon: if done { "layer-check-symbolic" } else { "layer-copy-symbolic" }, label: if done { &view.copied_label } else { &view.copy_label } })
+                }
                 PreferenceKind::Link { label, .. } => FormControl::Link(label),
                 PreferenceKind::Action { label, .. } => FormControl::Action(label),
             };

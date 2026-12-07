@@ -652,6 +652,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = Quadros da tela exibidos no último segundo. 0 enquanto nada muda na tela.
 diagnostics-submitted-fps-tip = Quadros da tela enviados ao monitor no último segundo. Este sistema não informa quando eles aparecem.
 diagnostics-chart-tip = Tempo de CPU dos últimos 120 quadros. A linha tracejada é o orçamento de { $value } ms.
+diagnostics-copy-details = Copiar detalhes
 
 workspace-slider-show-value = Mostrar valor
 workspace-slider-expand = Expandir para preencher

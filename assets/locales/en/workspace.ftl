@@ -649,6 +649,7 @@ diagnostics-budget-value = { $value } ms ({ $fps } fps)
 diagnostics-fps-tip = Canvas frames shown in the last second. 0 while nothing on the canvas changes.
 diagnostics-submitted-fps-tip = Canvas frames sent to the screen in the last second. This system doesn’t report when they appear.
 diagnostics-chart-tip = CPU time for the last 120 frames. The dashed line is the { $value } ms budget.
+diagnostics-copy-details = Copy details
 
 workspace-slider-show-value = Show value
 workspace-slider-expand = Expand to fit

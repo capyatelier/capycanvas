@@ -672,6 +672,7 @@ diagnostics-budget-value = { $value }ms ({ $fps }fps)
 diagnostics-fps-tip = 최근 1초 동안 표시된 캔버스 프레임 수입니다. 캔버스에 변화가 없으면 0입니다.
 diagnostics-submitted-fps-tip = 최근 1초 동안 화면으로 보낸 캔버스 프레임 수입니다. 이 시스템은 표시된 시각을 알려 주지 않습니다.
 diagnostics-chart-tip = 최근 120프레임의 CPU 시간입니다. 점선은 { $value }ms 예산입니다.
+diagnostics-copy-details = 세부 정보 복사
 
 workspace-slider-show-value = 값 표시
 workspace-slider-expand = 공간에 맞게 확장

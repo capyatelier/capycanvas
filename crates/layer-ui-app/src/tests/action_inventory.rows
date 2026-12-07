@@ -345,6 +345,7 @@ SET-33|settings|profile library Add button|tap|adds a profile|files/profile/libr
 SET-34|settings|profile library search|key:Return|filters the profiles|files/profile/library/manager.rs:388|-:profile library rows exist only after the host imports an ICC file through its file chooser, which this harness cannot answer|-|-
 SET-35|settings|profile library row menu item|tap|hides or removes the profile|files/profile/library/manager.rs:94|-:profile library rows exist only after the host imports an ICC file through its file chooser, which this harness cannot answer|-|-
 SET-36|settings|profile picker menu item|tap|chooses the profile|files/profile/picker.rs:210|color>tap@label:Untagged RGB and grayscale|id:menu-ask|A:Preferences
+SET-37|settings|About value|tap|selects the value so it can be copied|preferences.rs:958|about|label:Copy|P:WriteClipboardText
 SHC-01|shortcuts|shortcut category button (Tools)|tap|opens the category's shortcut list|shortcut_page.rs:1081|shortcuts|label:Tools|A:ShortcutCategory
 SHC-02|shortcuts|Modifier keys button|tap|opens the modifier key page|shortcut_page.rs:1287|shortcuts|label:Modifier keys|*
 SHC-03|shortcuts|Preset dropdown|tap|chooses the keymap preset|shortcut_page.rs:688|shortcuts|label:Preset|*

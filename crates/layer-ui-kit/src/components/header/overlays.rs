@@ -21,6 +21,7 @@ use crate::metrics::brush_settings_header as bsh;
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
+const COPY_ERROR_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 301);
 const WORKSPACE_STATUS_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 310;
 const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
 const COLOR_STRIP_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 320);
@@ -32,6 +33,7 @@ pub enum OverlayPart<A, I = ()> {
     CanvasBarMenu { key: u64, context: CanvasBarContext, id: CanvasBarMenuId, enabled: bool },
     NoticeAction { notice_id: u64, action_id: NoticeActionId, enabled: bool },
     RestartCanvas,
+    CopyError,
     WorkspaceStatusAction { retry: bool },
     DialogScrim, DialogCard,
     CloseConfirmAction { id: u32, decision: CloseDecision },
@@ -59,6 +61,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CanvasBarAction { .. } | Self::CanvasBarMenu { .. } => Some(ctk::a11y::keyed_node(a11y::CANVAS_BAR_ITEM_BASE, self.part_key())),
             Self::NoticeAction { .. } => Some(ctk::a11y::keyed_node(NOTICE_ACTION_NODE_BASE, self.part_key())),
             Self::RestartCanvas => Some(RESTART_CANVAS_NODE_ID),
+            Self::CopyError => Some(COPY_ERROR_NODE_ID),
             Self::WorkspaceStatusAction { retry } => Some(NodeId(WORKSPACE_STATUS_NODE_BASE + u64::from(*retry))),
             Self::CloseConfirmAction { decision, .. } => Some(match decision {
                 CloseDecision::Cancel => a11y::CLOSE_CONFIRM_CANCEL_NODE_ID,
@@ -95,6 +98,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
                 hash_key((11u8, *notice_id, std::mem::discriminant(action_id)))
             }
             Self::RestartCanvas => hash_key(12u8),
+            Self::CopyError => hash_key(20u8),
             Self::WorkspaceStatusAction { retry } => hash_key(("workspace-status", *retry)),
             Self::Form(part) => hash_key((13u8, part)),
             Self::DialogBody(_) => hash_key(14u8),
@@ -116,6 +120,7 @@ pub struct CanvasOverlayView<'a> {
     pub glass: GlassState,
     pub notice: Option<&'a layer_ui::Notice>,
     pub error: Option<&'a str>,
+    pub error_copied: bool,
     pub workspace: Option<&'a layer_ui::ManagerStatus>,
     pub file_drop: Option<&'a str>,
     pub placement: NoticePlacement,
@@ -229,11 +234,13 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     if let Some(err) = view.error {
         let err_placement = base_notice.above_notice(stacked.map(rect_to_bounds));
         let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
-        let restart = [NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
-        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &restart, error: true }, err_placement, glass, |out, _, rect| {
-            controls.button(OverlayPart::RestartCanvas, true)
+        let copy_label = loc.text(if view.error_copied { MessageId::NATIVE_COLOR_COPIED } else { MessageId::COMMAND_COPY });
+        let actions = [NoticeActionSpec { label: copy_label.as_ref(), accent: false, enabled: true }, NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
+        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &actions, error: true }, err_placement, glass, |out, idx, rect| {
+            let (part, node, label) = if idx == 0 { (OverlayPart::CopyError, "copy-error", copy_label.as_ref()) } else { (OverlayPart::RestartCanvas, "restart-canvas", restart_label.as_ref()) };
+            controls.button(part, true)
                 .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
-                    || labeled_button("restart-canvas", restart_label.as_ref(), rect))
+                    || labeled_button(node, label, rect))
         });
         bounds = bounds.union(err_rect);
         out.a11y_owned(

@@ -856,7 +856,7 @@ fn gtk_control(kind: &layer_ui::PreferenceKind) -> (String, String) {
         K::Number { control, .. } if control.kind == NumericKind::Number => ("SpinRow".into(), "field".into()),
         K::Number { .. } => ("NumberControl".into(), "number(slider, field, steps)".into()),
         K::Switch { .. } => ("SwitchRow".into(), "activate".into()),
-        K::Info { .. } => ("ActionRow value".into(), "row".into()),
+        K::Info { .. } => ("ActionRow selectable value".into(), "activate".into()),
         K::Link { .. } => ("ActionRow LinkButton".into(), "activate".into()),
         K::Action { .. } => ("ActionRow Button".into(), "activate".into()),
     }

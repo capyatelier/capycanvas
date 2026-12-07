@@ -58,6 +58,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     });
     let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
+    let error_copied = inputs.read(|ctx| ctx.state().copied == Some(crate::panels::CopyTarget::HostError));
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
@@ -72,7 +73,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             .map(|p| p.map(|v| v / scale)).chain(state.retained_hover().map(|(pointer, ..)| pointer)).collect();
         (area, avoid, state.strip_corner.get())
     }));
-    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(),
+    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), error_copied, workspace: workspace.as_ref(),
         file_drop: file_drop.as_deref(), placement: base_notice,
         bar, presentation, has_more, open_menu, notice_transform,
         strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {
@@ -130,6 +131,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
             .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
             Some(AppIntent::from(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
         OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
+        OverlayPart::CopyError => Some(AppIntent::Copy { text: snap.host.host_error.clone()?, target: crate::panels::CopyTarget::HostError }),
         OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
         OverlayPart::WorkspaceStatusAction { retry } => {
             let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
@@ -172,7 +174,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars))
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied))
         .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page }).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
@@ -321,6 +323,7 @@ fn dialog_part_update(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: L
     let update = match dialog.activate(part, single_pane(state), &state.dialogs, (&snapshot.saved_profiles, &snapshot.settings.localization)) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
+        Some(Activation::Copy { text, target }) => Update::intent(AppIntent::Copy { text, target }),
         Some(Activation::Sequence(actions)) => actions.into_iter().fold(Update::consumed(), |mut update, action| {
             update.push_intent(AppIntent::from(action));
             update
@@ -381,7 +384,7 @@ pub(crate) fn overlay_click(ctx: &CapyEventCtx<'_>, node: NodeId) -> Option<Upda
     let hit = overlay_hit(ctx, node)?;
     ctx.parts().with_overlay(hit, |part| match part {
         OverlayPart::CanvasBarAction { .. } | OverlayPart::CanvasBarMenu { .. } | OverlayPart::NoticeAction { .. } | OverlayPart::RestartCanvas
-            | OverlayPart::WorkspaceStatusAction { .. } =>
+            | OverlayPart::CopyError | OverlayPart::WorkspaceStatusAction { .. } =>
             canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent),
         _ => popup_part_update(ctx, part, hit),
     })

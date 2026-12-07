@@ -59,6 +59,7 @@ pub enum FormControl<'a, I> {
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
     Value(&'a str),
+    Copyable(&'a str, FormIcon<'a>),
     Link(&'a str),
     Grid { columns: usize, options: Vec<FormOption<'a>> },
     Slider { numeric: &'a NumericControl, value: f32 },
@@ -473,6 +474,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 + if *steps { (m.f.field_height + m.gap) * 2.0 } else { 0.0 },
             FormControl::Fields(fields, icon) => fields.len() as f32 * (m.control * 3.0 + m.gap) + if icon.is_some() { m.f.copy_button + m.f.copy_margin + m.gap } else { 0.0 },
             FormControl::Value(value) | FormControl::Link(value) => text(value),
+            FormControl::Copyable(value, _) => text(value) + m.gap + m.f.copy_button + m.f.copy_margin,
             FormControl::Detail { value, next } => text(value) + if *next { m.f.suffix_gap + theme.metrics.icon.md } else { 0.0 },
             FormControl::Grid { columns, options } => m.grid(*columns, options.len())[0],
             FormControl::Slider { .. } | FormControl::Button { .. } | FormControl::Card(_) => f32::MAX,
@@ -1355,6 +1357,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Value(value) => {
                 let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), control.width, m.label.line_height);
                 ctx.declare(r).text(*value, m.label, text_ink, TextAlign::End).max_lines(Some(1)).finish();
+            }
+            FormControl::Copyable(value, icon) => {
+                let button = Rect::new(control.max_x() - m.f.copy_button - m.f.copy_margin, area.y + ((area.height - m.f.copy_button) * 0.5).round(), m.f.copy_button, m.f.copy_button);
+                let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), (button.x - m.gap - control.x).max(0.0), m.label.line_height);
+                ctx.declare(r).text(*value, m.label, text_ink, TextAlign::End).max_lines(Some(1)).finish();
+                let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button, icon.label,
+                    |r| labeled_node(Role::Button, "", icon.label, Some(r)));
+                Button::new(CapyButton::Standard, button).icon(icon.icon).state(state).paint(ctx, theme);
             }
             FormControl::Link(label) => {
                 let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), control.width, m.label.line_height);

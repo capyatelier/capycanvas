@@ -672,6 +672,7 @@ diagnostics-budget-value = { $value } ms（{ $fps } fps）
 diagnostics-fps-tip = 最近一秒显示的画布帧数。画布没有变化时为 0。
 diagnostics-submitted-fps-tip = 最近一秒发送到屏幕的画布帧数。此系统不报告它们何时显示。
 diagnostics-chart-tip = 最近 120 帧的 CPU 时间。虚线是 { $value } ms 的预算。
+diagnostics-copy-details = 复制详细信息
 
 workspace-slider-show-value = 显示数值
 workspace-slider-expand = 扩展以填满

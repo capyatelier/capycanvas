@@ -28,6 +28,8 @@ Popup options remain left-aligned.
 At narrow widths, shortcut filters reflow and About values wrap within their
 rows; links remain clickable.
 Short About values stay whole, and wrapped links preserve their URL text.
+Every read-only About value ends in a Copy button; pressing it copies the value and
+shows a check for a moment.
 
 An accepted preference edit applies immediately and requests persistence.
 **Language** updates the running session, including open dialogs, search results,
