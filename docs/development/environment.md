@@ -41,7 +41,7 @@ repeated edit/run builds.
 | GTK native tests, `tools/performance/workspace-motion.sh`, `gtk-raster.sh` | `release` |
 | Apple and Windows Debug builds | `dev` |
 | Windows `run.cmd`, `build.ps1` and `test-without-gpu.ps1` defaults, Apple and Windows Release builds, Android release and benchmark APKs, the GTK package | `release` |
-| Web package (`apps/layer-web/package.mjs`) | `web-release`: ThinLTO, one codegen unit |
+| Web package (`apps/layer-web-gpu/package.mjs`) | `web-release`: ThinLTO, one codegen unit |
 
 `CAPY_RUST_PROFILE` overrides the GTK and Web scripts; Android also accepts
 `-PcapyRustProfile`. Windows `run.cmd` and `build.ps1` accept `-RustProfile dev-perf`,

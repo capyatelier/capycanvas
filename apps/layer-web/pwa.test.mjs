@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, resolve } from "node:path";
-import { filesIn, writeWorker } from "./package.mjs";
+import { filesIn, writeWorker } from "../layer-web-gpu/package.mjs";
 import { checkPenRendering } from "./pen-rendering.test.mjs";
 import { createDrawing } from "./new-drawing-fixture.mjs";
 import {readyCanvas,readyCanvasPixels,waitForPixels} from "./canvas-pixels-fixture.mjs";

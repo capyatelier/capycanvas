@@ -105,7 +105,7 @@ jobs:
           cargo install --locked wasm-bindgen-cli --version 0.2.128
           cargo install --locked cargo-about --version 0.9.2 --features cli
           cargo install --locked resvg --version 0.48.1
-      - run: node apps/layer-web/package.mjs
+      - run: node apps/layer-web-gpu/package.mjs
       - run: cd dist && zip -qr "capycanvas-${{ needs.version.outputs.version }}-web.zip" capycanvas
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

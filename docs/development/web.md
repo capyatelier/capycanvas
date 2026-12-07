@@ -82,6 +82,7 @@ the UI presents each change;
 without an adapter or device, on iOS, Android, Linux Chrome, another browser and
 an insecure address, and checks that the app icon and one message show in light
 and dark with no console errors;
+`node apps/layer-web-gpu/smoke/package-smoke.mjs` runs the release package (see [packaging](web-packaging.md#preview-and-test));
 `node apps/layer-web-gpu/smoke/splash-smoke.mjs` loads the page with a saved theme
 hint and a system theme that disagree, and with no hint, in headed Chromium
 (`--site=DIR` reuses a built site), and checks that the static splash shows the

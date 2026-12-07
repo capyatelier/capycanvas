@@ -22,7 +22,7 @@ cargo install wasm-bindgen-cli --version 0.2.128 --locked
 cargo install cargo-about --version 0.9.2 --features cli --locked
 cargo install resvg --version 0.48.1 --locked
 
-node apps/layer-web/package.mjs
+node apps/layer-web-gpu/package.mjs
 ```
 
 Run from the repository root. `wasm-bindgen` must match `Cargo.lock`. Tools are
@@ -32,22 +32,24 @@ downloads and license harvesting can need the network.
 
 The build:
 
-1. Compiles only `layer-web` with `--locked` and the `web-release` profile
+1. Compiles only `layer-web-gpu` with `--locked` and the `web-release` profile
    (ThinLTO), through the same `build.sh` as the development launcher. Debug
    data is off and source prefixes are remapped so panic strings carry no
    build-machine paths.
-2. Copies every runtime module, the stylesheet and artwork, and renders the
-   favicon and 180/192/512 px installation icons from the shared capybara SVG.
+2. Copies every runtime module (`start.js`, the workers, `gpu.js` and the
+   wasm-bindgen glue) and renders the favicon and 180/192/512 px installation
+   icons from the shared capybara SVG.
    The Apple 180 px icon is opaque and full-bleed because iPadOS applies its own
    corner mask.
 3. Fingerprints every runtime asset with the first 20 hex digits of its
-   SHA-256 (`assets/app.<sha>.js`, `assets/style.<sha>.css`, and so on).
+   SHA-256 (`assets/start.<sha>.js`, `assets/pkg/layer_web_gpu_bg.<sha>.wasm`, and so on).
    Dependencies are renamed first, so a rewritten file's name covers its final
    bytes and dependency URLs. Identical rebuilds keep identical URLs.
 4. Includes project and branding licenses, original notices for the Wasm
    dependency graph and the Rust toolchain's copyright notice. Placeholder
    licenses fail the build. Web and GTK share `tools/build/about.toml`.
-5. Writes a relative-scope manifest, a service worker whose cache version is
+5. Writes a relative-scope manifest per language from
+   `apps/layer-web-gpu/manifest.webmanifest`, a service worker whose cache version is
    derived from the whole package, an integrity-checked precache list and a
    `.nojekyll` marker.
 
@@ -61,12 +63,9 @@ Wasm. Adding a module, worker or import needs no packager change. The build
 fails, rather than shipping a page that cannot start, when a module references
 a missing file, modules import each other in a cycle (content hashes cannot name
 each other), `index.html` references an unpublished file, or an `index.html`
-insertion point changes. Paths computed at runtime cannot be followed: look them
-up through `app.js`'s `asset()`, whose map covers every published file except
-modules and the stylesheet.
+insertion point changes. Paths computed at runtime cannot be followed.
 
-Output is `dist/capycanvas/`; it and the intermediates in `target/` and
-`apps/layer-web/pkg/` are ignored. A rebuild replaces only a directory carrying
+Output is `dist/capycanvas/`; it and the intermediates in `target/` are ignored. A rebuild replaces only a directory carrying
 the `.capy-package` marker, and a failed build keeps the last good package. The
 toolchain notice accounts for most of the uncompressed size; it holds notices,
 not toolchain source or binaries.
@@ -78,33 +77,20 @@ checks the real runtime modules and worker URLs.
 
 ```bash
 # Serve the package, not the source tree. This does not rebuild it.
-python3 -m http.server 4174 --bind 127.0.0.1 --directory dist/capycanvas
+python3 -m http.server 4173 --bind 127.0.0.1 --directory dist/capycanvas
 
-# Launcher and packager unit tests: hashing, cache boundaries, failures.
-node --test apps/layer-web/run.test.mjs apps/layer-web/package.test.mjs
+# Packager unit tests: hashing, cache boundaries, failures.
+node --test apps/layer-web-gpu/package.test.mjs
 
-# Real Chrome, WebGPU and service workers; each starts its own test server.
-node apps/layer-web/test.mjs --package
-node apps/layer-web/test.mjs --package --gpu-startup
-node apps/layer-web/test.mjs --package --gpu-compatibility
-node apps/layer-web/test.mjs --package --outdated-browser
-node apps/layer-web/test.mjs --package --workspace
-node apps/layer-web/test.mjs --package --customization
-node apps/layer-web/test.mjs --package --smoke
+# Real Chrome, WebGPU and the service worker; --prebuilt reuses dist/capycanvas.
+node apps/layer-web-gpu/smoke/package-smoke.mjs --prebuilt
 ```
 
-`--package` serves the build at `/` and `/nested/capy/` in a fresh Chrome
-profile. It checks that a first visit downloads each file once, installability,
-the fullscreen button, cold offline start with the HTTP cache disabled, GPU ink
-and brush previews in both themes, touch taps without sticky hover, recovery
-from an integrity mismatch, and isolation between installations on different
-paths. Its update fixture changes real JS
-and CSS and checks that one ordinary refresh runs the new code while a second
-open editor keeps its state and can still fetch old assets offline.
-`--gpu-startup` injects missing API, adapter and device failures and delayed
-startup; `--gpu-compatibility` injects browser exceptions escaping Wasm startup;
-`--outdated-browser` removes popovers and WebGPU and checks the update help for
-Android and desktop in both themes.
+The package smoke serves the build in headed Chromium and checks that the app
+starts under the package worker, starts again offline, picks up a release with
+changed JS on the next launch through the same `./sw.js`, and then starts that
+release offline, with no console errors. Earlier releases installed the same
+worker at the same URL, so an installed copy updates the same way.
 The tests never install an OS app, touch an existing browser profile or deploy.
 OS installation UI, mobile browsers and real storage eviction need device testing.
 
@@ -115,14 +101,10 @@ Serve over HTTPS (or localhost), with JavaScript module MIME types and
 package cannot enable it. The client uses no shared-memory threads, so it needs
 no cross-origin isolation headers.
 
-The Rust UI session starts before the GPU. Without a GPU, menus, panels and
-preferences still work and the canvas area shows platform-specific help. A
-browser too old for the editor UI (no popover support) does not start the editor;
-the canvas area says the browser is out of date and shows the same help. There
-is no CPU renderer and no queued painting before the GPU attaches. Startup
-checks the secure context, the WebGPU API, real adapter and device requests and
-renderer validation, and reports each failure separately. It never blocks a
-browser by name; browser and platform hints only choose which help to show.
+The app draws its whole interface with WebGPU. When the secure context, the
+WebGPU API, an adapter or a device is missing, the launch screen keeps the app
+icon and shows one platform-specific message. There is no CPU renderer. It never
+blocks a browser by name; browser and platform hints only choose which help to show.
 
 Troubleshooting a user's GPU report:
 
@@ -173,8 +155,8 @@ keeps the exit warning while the browser has not agreed; see
 [restart snapshots](web.md#build-and-run). Storage the browser has not agreed to
 keep can still be cleared, so saved project files remain the durable copy.
 
-`./apps/layer-web/run.sh` registers no worker. Use different origins, such as
-ports 4173 and 4174, for development and package previews, so an installed
+`./apps/layer-web-gpu/run.sh` registers no worker. Use different origins, such as
+ports 4174 and 4173, for development and package previews, so an installed
 worker never serves an old package over development files.
 
 ## References
