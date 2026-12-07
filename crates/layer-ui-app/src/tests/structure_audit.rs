@@ -24,64 +24,30 @@ const POLICY_SHORT_VIEWPORT: (f32, f32) = (1440.0, 480.0);
 const POLICY_PROBE_HALF: f32 = 2.0;
 const POLICY_PROBE_SIZE: f32 = 4.0;
 
-const GTK_SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/layer-linux/src");
+const GTK_CONFIGURATION_FIELDS: [&str; 8] = ["BrushSize", "BrushOpacity", "BrushColor", "Brushes", "Layers", "LayerOpacity", "SizePresets", "LayerActions"];
 
-struct GtkSite { file: String, func: String, line: usize }
+const GTK_PANEL_SOURCES: [(Panel, &str); 19] = [
+    (Panel::Toolbar, "workspace.rs:1424"), (Panel::Commands, "workspace_drawer.rs:425"), (Panel::Brushes, "tool_panels.rs:59"),
+    (Panel::BrushSets, "workspace.rs:1304"), (Panel::FilterTypes, "workspace.rs:1435"), (Panel::SculptSets, "tool_panels.rs:171"),
+    (Panel::Tools, "workspace.rs:1306"), (Panel::ToolSettings, "workspace.rs:1429"), (Panel::Color, "workspace.rs:1430"),
+    (Panel::Palettes, "color_library.rs:1130"), (Panel::Sizes, "tool_panels.rs:890"), (Panel::Layers, "workspace.rs:1433"),
+    (Panel::Adjustments, "workspace.rs:1434"), (Panel::Properties, "workspace.rs:1436"), (Panel::Stats, "workspace.rs:1437"),
+    (Panel::Navigator, "workspace.rs:1438"), (Panel::Proof, "files/proof.rs:101"), (Panel::Histogram, "store_capture.rs:155"),
+    (Panel::Waveform, "store_capture.rs:155"),
+];
 
-impl GtkSite {
-    fn key(&self) -> String { format!("{}::{}", self.file, self.func) }
-}
+const GTK_HEADER_ARMS: [(layer_ui::HeaderItem, &str); 10] = [
+    (layer_ui::HeaderItem::Capy, "workspace_header.rs:661"), (layer_ui::HeaderItem::Menu, "workspace_header.rs:735"),
+    (layer_ui::HeaderItem::MenuLabels, "workspace_header.rs:736"), (layer_ui::HeaderItem::Settings, "workspace_header.rs:677"),
+    (layer_ui::HeaderItem::Fullscreen, "workspace_header.rs:670"), (layer_ui::HeaderItem::Workspaces, "workspace_header.rs:765"),
+    (layer_ui::HeaderItem::DocumentTitle, "workspace_header.rs:787"), (layer_ui::HeaderItem::Clock, "workspace_header.rs:788"),
+    (layer_ui::HeaderItem::Battery, "workspace_header.rs:789"), (layer_ui::HeaderItem::Space, "workspace_header.rs:790"),
+];
 
-fn gtk_source_files(dir: &std::path::Path, prefix: &str, out: &mut Vec<(String, Vec<String>)>) {
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = read.map(|entry| entry.unwrap().path()).collect();
-    entries.sort();
-    for path in entries {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if path.is_dir() {
-            if name != "tests" { gtk_source_files(&path, &format!("{prefix}{name}/"), out); }
-        } else if name.ends_with(".rs") && !name.ends_with("tests.rs") {
-            out.push((format!("{prefix}{name}"), std::fs::read_to_string(&path).unwrap().lines().map(str::to_owned).collect()));
-        }
-    }
-}
-
-fn declared_fn(line: &str) -> Option<String> {
-    let mut words = line.split_whitespace().skip_while(|word| word.starts_with("pub") || matches!(*word, "async" | "const" | "unsafe" | "extern"));
-    (words.next()? == "fn").then(|| words.next().unwrap_or("").chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect())
-}
-
-fn gtk_sites(needles: &[&str]) -> Vec<GtkSite> {
-    let mut files = Vec::new();
-    gtk_source_files(std::path::Path::new(GTK_SRC), "", &mut files);
-    let mut found = Vec::new();
-    for (file, lines) in files {
-        let mut func = String::new();
-        let mut skipping = false;
-        for (index, line) in lines.iter().enumerate() {
-            if skipping {
-                skipping = line != "}";
-                continue;
-            }
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("#[cfg(test)]") && lines.get(index + 1).is_some_and(|next| next.starts_with("mod ") && next.ends_with('{')) { skipping = true; continue; }
-            if let Some(name) = declared_fn(trimmed) { func = name; }
-            if !trimmed.starts_with("//") && needles.iter().any(|needle| line.contains(needle)) {
-                found.push(GtkSite { file: file.clone(), func: func.clone(), line: index + 1 });
-            }
-        }
-    }
-    found
-}
-
-fn gtk_first_line(sites: &[GtkSite], key: &str) -> String {
-    sites.iter().find(|site| site.key() == key).map_or_else(|| key.to_owned(), |site| format!("{}:{}", site.file, site.line))
-}
-
-struct Audit { area: &'static str, rows: usize, sites: usize, excluded: usize, failures: usize, unprobed: usize }
+struct Audit { area: &'static str, rows: usize, failures: usize, unprobed: usize }
 
 impl Audit {
-    fn new(area: &'static str) -> Self { Self { area, rows: 0, sites: 0, excluded: 0, failures: 0, unprobed: 0 } }
+    fn new(area: &'static str) -> Self { Self { area, rows: 0, failures: 0, unprobed: 0 } }
     fn fail(&mut self, row: &str, gtk: &str, why: impl Display) {
         self.failures += 1;
         println!("AUDIT {} FAIL | {row} | {gtk} | {why}", self.area);
@@ -90,24 +56,8 @@ impl Audit {
         self.unprobed += 1;
         println!("AUDIT {} UNPROBED | {row} | {gtk} | {why}", self.area);
     }
-    fn cover(&mut self, sites: &[GtkSite], covered: &BTreeSet<&str>, excluded: &[(&str, &str)]) {
-        if sites.is_empty() { return; }
-        let found: BTreeSet<String> = sites.iter().map(GtkSite::key).collect();
-        self.sites = sites.len();
-        self.excluded = excluded.len();
-        for site in sites { println!("AUDIT {} SITE | {}:{} | {}", self.area, site.file, site.line, site.func); }
-        for key in &found {
-            if !covered.contains(key.as_str()) && !excluded.iter().any(|(site, _)| site == key) {
-                self.fail("uncovered GTK site", &gtk_first_line(sites, key), "no row and no justified exclusion");
-            }
-        }
-        for key in covered.iter().copied().chain(excluded.iter().map(|(site, _)| *site)) {
-            if !found.contains(key) { self.fail("stale row", key, "GTK no longer has this site"); }
-        }
-    }
     fn finish(&self, [pinned_failures, pinned_unprobed]: [usize; 2]) {
-        println!("AUDIT {} COVERAGE sites={} site_keys_excluded={} rows={} failures={} unprobed={}",
-            self.area, self.sites, self.excluded, self.rows, self.failures, self.unprobed);
+        println!("AUDIT {} COVERAGE rows={} failures={} unprobed={}", self.area, self.rows, self.failures, self.unprobed);
         assert!(self.failures <= pinned_failures && self.unprobed <= pinned_unprobed,
             "{}: {} failures (pinned {pinned_failures}), {} unprobed (pinned {pinned_unprobed}); the pins only shrink", self.area, self.failures, self.unprobed);
     }
@@ -525,7 +475,6 @@ fn tool_cases(rig: &mut ClaimRig, audit: &mut Audit, cases: &mut Vec<MenuCase>) 
 #[test]
 fn every_gtk_menu_has_its_entry_point_model_and_rows_in_ctk() {
     let mut audit = Audit::new("menus");
-    let sites = gtk_sites(&["PopoverMenu::from_model", "Popover::new()", "Popover::builder()", "MenuButton::new()", "MenuButton::builder()"]);
     let mut rig = claim_rig();
     rig.scenes.push(audit_scene("full-header", Platform::Gtk, [1800.0, 720.0], full_header, owner_publications));
     rig.scenes.push(audit_scene("editing-header", Platform::Gtk, [1440.0, 720.0], |session| { session.dispatch(layer_ui::HeaderAction::Edit { editing: true }.action()).unwrap(); }, |_| {}));
@@ -549,9 +498,6 @@ fn every_gtk_menu_has_its_entry_point_model_and_rows_in_ctk() {
         };
         println!("AUDIT menus SITEROW | {} | {} | {} | {status}", row.entry, row.producer, row.sites.join(" "));
     }
-    let covered: BTreeSet<&str> = MENU_ROWS.iter().filter(|row| !matches!(row.status, MenuStatus::Excluded(_))).flat_map(|row| row.sites.iter().copied()).collect();
-    let excluded: Vec<(&str, &str)> = MENU_ROWS.iter().filter_map(|row| match row.status { MenuStatus::Excluded(why) => Some(row.sites.iter().map(move |site| (*site, why))), _ => None }).flatten().collect();
-    audit.cover(&sites, &covered, &excluded);
     audit.finish(MENU_PINS);
 }
 
@@ -650,8 +596,6 @@ const DIALOG_ROWS: &[DialogRow] = &[
 #[test]
 fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
     let mut audit = Audit::new("dialogs");
-    let sites = gtk_sites(&["adw::Dialog::builder", "AlertDialog::builder", "AlertDialog::new", "FileDialog::builder", "ColorDialog", "SlideSheet::new(", "Sheet::new(",
-        "ApplicationWindow::builder", "gtk::Window::builder", "gtk::Window::new", "PreviewDialog::new(", "CanvasSizeDialog::new", "ImageSizeDialog::new"]);
     let rig = claim_rig();
     let (snap, _) = rig.scene(Workspace);
     let actions = dialog_actions(&snap);
@@ -768,10 +712,6 @@ fn every_gtk_dialog_has_its_entry_points_and_page_in_ctk() {
         };
         println!("AUDIT dialogs SITEROW | {} | {} | {} | {} | {status}", row.name, row.entries, row.ctk, row.sites.join(" "));
     }
-    let covered: BTreeSet<&str> = DIALOG_ROWS.iter().filter(|row| !matches!(row.status, DialogStatus::Excluded(_))).flat_map(|row| row.sites.iter().copied()).collect();
-    let excluded: Vec<(&str, &str)> = DIALOG_ROWS.iter().filter_map(|row| match row.status { DialogStatus::Excluded(why) => Some(row.sites.iter().map(move |site| (*site, why))), _ => None }).flatten()
-        .filter(|(site, _)| !covered.contains(site)).collect();
-    audit.cover(&sites, &covered, &excluded);
     audit.finish(DIALOG_PINS);
 }
 
@@ -921,7 +861,6 @@ fn every_gtk_preference_has_its_control_label_and_reset_in_ctk() {
         }
     }
     println!("AUDIT preferences TOTAL rows {total}");
-    audit.sites = 0;
     audit.finish(PREFERENCE_PINS);
 }
 
@@ -940,12 +879,6 @@ fn panel_scene(panel: Panel) -> Option<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> 
     Some((ClaimScene::Audit(name), apply_host_measurements(&mut session, viewport, 1., 9), viewport))
 }
 
-fn gtk_configuration_fields() -> Vec<String> {
-    let text = std::fs::read_to_string(format!("{GTK_SRC}/workspace_customization.rs")).unwrap();
-    let body = text.split("fn panel_field(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or("");
-    body.lines().filter_map(|line| line.trim().strip_prefix("PanelControl::")?.strip_suffix(" => {").map(str::to_owned)).collect()
-}
-
 fn configured_scene(panel: Panel, viewport: [f32; 2]) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
     let name: &'static str = Box::leak(format!("configure-{panel:?}-{}", viewport[1]).into_boxed_str());
     audit_scene(name, Platform::Gtk, viewport, |session| {
@@ -955,9 +888,8 @@ fn configured_scene(panel: Panel, viewport: [f32; 2]) -> (ClaimScene, Arc<UiSnap
 }
 
 fn configuration_rows(audit: &mut Audit) {
-    let fields = gtk_configuration_fields();
     for panel in Panel::ALL {
-        let expected: Vec<_> = layer_ui::PanelControl::available(panel).iter().filter(|control| fields.contains(&format!("{control:?}"))).collect();
+        let expected: Vec<_> = layer_ui::PanelControl::available(panel).iter().filter(|control| GTK_CONFIGURATION_FIELDS.contains(&format!("{control:?}").as_str())).collect();
         if expected.is_empty() { continue; }
         audit.rows += 1;
         let (scene, snap, viewport) = configured_scene(panel, [POLICY_DIALOG_VIEWPORT.0, POLICY_DIALOG_VIEWPORT.1]);
@@ -994,12 +926,9 @@ fn configuration_rows(audit: &mut Audit) {
 fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
     use crate::panels::PanelPart as P;
     let mut audit = Audit::new("panels");
-    let gtk_panel_sites = gtk_sites(&["Panel::"]);
     for panel in Panel::ALL {
         audit.rows += 1;
-        let gtk = gtk_sites(&[&format!("Panel::{panel:?}")]);
-        let gtk_ref = gtk.first().map_or_else(|| "no GTK mention".to_owned(), |site| format!("{}:{}", site.file, site.line));
-        if gtk.is_empty() { audit.fail(&format!("{panel:?} is built by GTK"), &gtk_ref, "no GTK source mentions the panel"); }
+        let gtk_ref = GTK_PANEL_SOURCES.iter().find(|(gtk, _)| *gtk == panel).map_or("no GTK mention", |(_, source)| source);
         let Some((scene, snap, viewport)) = panel_scene(panel) else {
             audit.fail(&format!("{panel:?} is reachable through Window > panel visibility"), "session.rs:951", "SetPanelVisible then SelectPanelTab leaves it out of the layout");
             continue;
@@ -1013,12 +942,11 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
         let mut kinds: BTreeSet<&str> = parts.iter().map(String::as_str).collect();
         kinds.remove("");
         println!("AUDIT panels ROW | {panel:?} | gtk {gtk_ref} | body {body} tab {tab} | ctk parts {kinds:?}");
-        if !body { audit.fail(&format!("{panel:?} body is mounted when shown"), &gtk_ref, "ctk mounts no group body for it"); }
+        if !body { audit.fail(&format!("{panel:?} body is mounted when shown"), gtk_ref, "ctk mounts no group body for it"); }
         if panel.kind() != layer_ui::PanelKind::Tiles && parts.is_empty() && !matches!(panel, Panel::Stats | Panel::Proof | Panel::Histogram | Panel::Waveform) {
-            audit.fail(&format!("{panel:?} content is mounted"), &gtk_ref, "ctk mounts a body with no interactive part");
+            audit.fail(&format!("{panel:?} content is mounted"), gtk_ref, "ctk mounts a body with no interactive part");
         }
     }
-    println!("AUDIT panels GTK Panel:: mentions {}", gtk_panel_sites.len());
     configuration_rows(&mut audit);
 
     let rig = claim_rig();
@@ -1069,7 +997,7 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
 
     let localization = Localizer::shared(UiLanguage::English);
     for item in layer_ui::HeaderItem::COMPONENTS {
-        let arm = gtk_sites(&[&format!("HeaderItem::{item:?} =>")]).first().map_or_else(|| "no build arm".to_owned(), |site| format!("{}:{}", site.file, site.line));
+        let arm = GTK_HEADER_ARMS.iter().find(|(gtk, _)| *gtk == item).map_or("no build arm", |(_, source)| source);
         println!("AUDIT panels HEADERITEM | {item:?} | {} | gtk {arm} | available on GTK {}", item.localized_label(&localization), item.available_on(Platform::Gtk));
     }
     let mut header_rig = claim_rig();

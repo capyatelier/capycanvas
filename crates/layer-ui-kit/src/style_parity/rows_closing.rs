@@ -65,7 +65,7 @@ fn tool_preview() -> Vec<Row> {
 fn singles() -> Vec<Row> {
     vec![
         src!("layers.swipe.ink", ".layer-swipe-actions button.layer-swipe-delete color white", |_d| c(Color::WHITE), "components/swipe.rs", "SwipeTone::Destructive => (c.swipe_destructive_fill, Color::WHITE)", |_d| c(Color::WHITE)),
-        excluded!("editor.selection.outline", ".window-bar .header-item.editing-selection outline 1px alpha(window-fg,.45)", |d| c(d.fg(0.45)), "header item selection is GTK header editor state (apps/layer-linux workspace_header_editor.rs); the shared header model and the ctk editor have no selected item"),
+        excluded!("editor.selection.outline", ".window-bar .header-item.editing-selection outline 1px alpha(window-fg,.45)", |d| c(d.fg(0.45)), "header item selection is GTK header editor state (the GTK app's workspace_header_editor.rs); the shared header model and the ctk editor have no selected item"),
         src!("drawer.divider.color", ".content-drawer > scrolledwindow + scrolledwindow border-left 1px alpha(window-fg,.12)", |d| c(d.fg(0.12)), "components/surface.rs", "ink.with_alpha(ink.0[3] * DRAWER_DIVIDER_ALPHA)", |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * crate::components::surface::DRAWER_DIVIDER_ALPHA))),
         src!("choice.icon.rest.alpha", ".choice-grid button image color alpha(currentColor,.45) when unchecked", |_d| n(0.45), "components/controls.rs", "fg.with_alpha(fg.0[3] * m.form.choice_icon_alpha)", |d| n(d.theme.metrics.form.choice_icon_alpha)),
         row!("tooltip.key.alpha", ".tip-key opacity .75", |_d| n(0.75), |d| n(d.theme.tooltip_style(CapyClass, SurfaceTone::Opaque).key_color.0[3] / d.theme.tooltip_style(CapyClass, SurfaceTone::Opaque).text_color.0[3])),
@@ -78,7 +78,7 @@ fn singles() -> Vec<Row> {
         src!("brushsettings.eye.opacity", ".brush-setting-eye:not(:checked) image opacity .35, hover .7", |_d| n(0.35), "components/form.rs", "f.toggle_fade[usize::from(state.is_hovered()", |d| n(d.theme.metrics.form.toggle_fade[0])),
         src!("brushsettings.header.button.radius", ".brush-settings-header-button border-radius 6px", |_d| n(6.0), "components/header/overlays.rs", "a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,", |d| n(fit(d.theme.metrics.form.panel_header_button[1]))),
         src!("brushsettings.pad.look", ".brush-settings-pad border 1px alpha(black,.10) radius 8px", |_d| n(8.0), "components/header/overlays.rs", "Radii::uniform(m.form.pad_radius)", |d| n(fit(d.theme.metrics.form.pad_radius))),
-        excluded!("brushsettings.nameerror.look", ".brush-settings-name-error radius 6px, shadow 0 1px 5px", |_d| n(6.0), "the ctk brush name field is painted with invalid: false and shows no error text; the name check runs only in the GTK host (apps/layer-linux brush_settings.rs show_name_error)"),
+        excluded!("brushsettings.nameerror.look", ".brush-settings-name-error radius 6px, shadow 0 1px 5px", |_d| n(6.0), "the ctk brush name field is painted with invalid: false and shows no error text; the name check runs only in the GTK host (the GTK app's brush_settings.rs show_name_error)"),
         src!("brushsettings.tip.selected.ring", ".brush-tip-tile.selected inset 2px accent-bg-color", |_d| n(2.0), "components/form.rs", "Border::new(c.accent, m.f.tile_ring)", |d| n(d.theme.metrics.form.tile_ring)),
         src!("brushsettings.pen.add.opacity", ".brush-setting-pen-add opacity .45", |_d| n(0.45), "components/number_row.rs", "dim * theme.metrics.form.pen_add_opacity", |d| n(d.theme.metrics.form.pen_add_opacity)),
     ]

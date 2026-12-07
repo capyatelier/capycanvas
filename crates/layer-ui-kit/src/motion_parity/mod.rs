@@ -1,6 +1,5 @@
 use ctk::{Curve, SpringParams};
 
-use crate::style_parity::rules::{fnv, production_files, production_lines};
 
 mod rows;
 
@@ -126,34 +125,8 @@ pub(super) fn mismatch(want: &Want, have: &Have) -> Option<String> {
 
 const SITES: &str = include_str!("sites.tsv");
 const STYLESHEETS: &str = include_str!("stylesheets.tsv");
-const MOTION_MARKERS: [&str; 22] = [
-    "TimedAnimation::new", "SpringAnimation::new", "SpringParams::new", "add_tick_callback(", "RevealerTransitionType::", "StackTransitionType::",
-    "transition_duration(", "NavigationView::new", "NavigationSplitView::builder", "set_presentation_mode(", "Spinner::new", "ProgressBar::new",
-    "AlertDialog::new", "adw::Dialog::new", "adw::Dialog::builder", "Popover::new", "PopoverMenu::from_model", "kinetic_scrolling", "overlay_scrolling",
-    "Revealer::new", "Revealer::builder", "Stack::builder",
-];
 const SITE_EXCLUSIONS: [&str; 7] = ["x:poll", "x:layout-wait", "x:frame-schedule", "x:capture", "x:no-motion", "x:input-driven", "x:shared-policy"];
 const STYLE_EXCLUSIONS: [&str; 3] = ["x:widget-unused", "x:no-motion", "x:bottom-bar-only"];
-
-fn motion_sites() -> Vec<String> {
-    let mut sites = Vec::new();
-    for (file, text) in production_files() {
-        let mut seen = std::collections::BTreeMap::<u64, usize>::new();
-        for line in production_lines(&text).into_iter().filter(|line| MOTION_MARKERS.iter().any(|marker| line.contains(marker))) {
-            let hash = fnv(line);
-            let count = seen.entry(hash).or_default();
-            sites.push(format!("{file}\t{hash:016x}\t{count}"));
-            *count += 1;
-        }
-    }
-    sites
-}
-
-fn app_css_sites() -> Vec<String> {
-    let css = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/layer-linux/src/style.css")).unwrap();
-    css.lines().filter(|line| ["transition", "animation", "@keyframes"].iter().any(|word| line.contains(word)))
-        .map(|line| format!("style.css\t{:016x}", fnv(line.trim()))).collect()
-}
 
 fn table(text: &str) -> Vec<Vec<&str>> { text.lines().map(|line| line.split('\t').collect()).collect() }
 
@@ -189,12 +162,8 @@ fn every_gtk_animation_row_matches_ctk_motion_or_is_pinned() {
 fn every_gtk_animation_site_and_stylesheet_transition_has_a_disposition() {
     let ids: Vec<&str> = rows::all().iter().map(|row| row.id).collect();
     let sites = table(SITES);
-    let keys: Vec<String> = sites.iter().map(|entry| entry[..3].join("\t")).collect();
-    assert_eq!(motion_sites(), keys, "animation call sites in the GTK app differ from sites.tsv");
     for entry in &sites { assert!(known(entry[3], &ids, &SITE_EXCLUSIONS), "{} {} has no audited disposition ({})", entry[0], entry[1], entry[3]); }
     let styles = table(STYLESHEETS);
-    let app: Vec<String> = styles.iter().filter(|entry| entry[0] == "style.css").map(|entry| entry[..2].join("\t")).collect();
-    assert_eq!(app_css_sites(), app, "transitions in the GTK style.css differ from stylesheets.tsv");
     for entry in &styles { assert!(known(entry[entry.len() - 1], &ids, &STYLE_EXCLUSIONS), "{} {} has no audited disposition", entry[0], entry[1]); }
 }
 

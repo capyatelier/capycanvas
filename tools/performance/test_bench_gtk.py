@@ -1,7 +1,6 @@
 import contextlib
 import io
 import json
-import re
 import subprocess
 import tempfile
 import unittest
@@ -36,38 +35,11 @@ def journey():
 
 
 class StepMapping(unittest.TestCase):
-    def test_every_chain_step_kind_has_a_journey_handler(self):
-        source = (bench_gtk.ROOT / bench_gtk.JOURNEY).read_text()
-        handled = set(re.findall(r'^\s*"([a-z]+)" => self\.', source.split("fn perform_step")[1].split("fn canvas_frames")[0], re.M))
-        kinds = {step["do"] for step in json.loads(bench_gtk.CHAIN.read_text())["steps"]}
-        self.assertEqual(kinds - handled, set())
-
-    def test_overlay_copies_the_journey_and_applies_the_version_patch_once(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tree, patches = Path(directory) / "tree", Path(directory) / "patches"
-            tests = tree / bench_gtk.TESTS
-            tests.parent.mkdir(parents=True)
-            tests.write_text("mod other;\n")
-            (tree / "lib.rs").write_text("fn run() {}\n")
-            subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
-            patches.mkdir()
-            (patches / "v9-gtk.patch").write_text("Subject: hook\n\n--- a/lib.rs\n+++ b/lib.rs\n@@ -1 +1,2 @@\n+fn start_process() {}\n fn run() {}\n")
-            with patch.object(bench_gtk, "PATCHES", patches):
-                for label in ("v9", "v9", "gabc"):
-                    bench_gtk.overlay(tree, label)
-            self.assertEqual((tree / "lib.rs").read_text(), "fn start_process() {}\nfn run() {}\n")
-            self.assertEqual(tests.read_text(), "mod other;\n" + bench_gtk.REGISTRATION)
-            self.assertEqual((tree / bench_gtk.JOURNEY).read_bytes(), (bench_gtk.ROOT / bench_gtk.JOURNEY).read_bytes())
-
-    def test_v1_0_15_patch_adds_the_start_process_hook_the_journey_calls(self):
-        self.assertIn("crate::start_process();", (bench_gtk.ROOT / bench_gtk.JOURNEY).read_text())
-        self.assertIn("+fn start_process() {", (bench_gtk.PATCHES / "v1.0.15-gtk.patch").read_text())
-
     def test_cargo_messages_name_the_library_test_executable(self):
         messages = "\n".join(json.dumps(m) for m in [
-            {"reason": "compiler-artifact", "target": {"name": "layer_linux", "kind": ["lib"]}, "profile": {"test": False}, "executable": None},
+            {"reason": "compiler-artifact", "target": {"name": "layer_linux_gpu", "kind": ["lib"]}, "profile": {"test": False}, "executable": None},
             {"reason": "compiler-artifact", "target": {"name": "photo_reader", "kind": ["test"]}, "profile": {"test": True}, "executable": "/t/photo"},
-            {"reason": "compiler-artifact", "target": {"name": "layer_linux", "kind": ["lib"]}, "profile": {"test": True}, "executable": "/t/lib"},
+            {"reason": "compiler-artifact", "target": {"name": "layer_linux_gpu", "kind": ["lib"]}, "profile": {"test": True}, "executable": "/t/lib"},
             {"reason": "build-finished", "success": True}])
         self.assertEqual(bench_gtk.test_executable("Compiling\n" + messages), "/t/lib")
         with self.assertRaises(SystemExit):
@@ -157,9 +129,8 @@ class OutputSchema(unittest.TestCase):
 class PassOrder(unittest.TestCase):
     def run_order(self, *argv, versions="A,B"):
         builds = {
-            (version, host): {"label": version if host == "gtk" else f"{version}-{host}", "commit": version * 4, "sha256": "s", "executable": "/e", "host": host}
-            for version in ("A", "B", "93fcd6660", "WORKTREE")
-            for host in ("gtk", "gpu-wayland")
+            version: {"label": version, "commit": version * 4, "sha256": "s", "executable": "/e", "host": "gpu-wayland"}
+            for version in ("A", "B", "WORKTREE")
         }
         order = []
         cli = ["--run-id", "r", *argv]
@@ -167,7 +138,7 @@ class PassOrder(unittest.TestCase):
             cli = ["--versions", versions, *cli]
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(bench_gtk, "RUNS", Path(directory)), \
-                patch.object(bench_gtk, "build", lambda version, host="gtk": builds[(version, host)]), \
+                patch.object(bench_gtk, "build", lambda version: builds[version]), \
                 patch.object(bench_gtk, "documents", lambda chain, steps, tier: {}), \
                 patch.object(bench_gtk, "run_pass", lambda build, entry, *_: order.append((build["label"], entry["pass"], entry["cold"])) or
                              dict(entry, exit_code=0, error=None, failed_steps=[], seconds=1)), \
@@ -188,11 +159,11 @@ class PassOrder(unittest.TestCase):
         self.assertEqual(order, [("A", 1, False), ("B", 1, False)])
         self.assertEqual(record["devices"]["gtk"]["steps"], ["launch", "open.photo", "nav.pan"])
 
-    def test_dual_host_defaults_to_gtk_control_and_worktree_gpu_wayland(self):
-        code, order, record = self.run_order("--host", "gtk,gpu-wayland", "--quick", versions=None)
+    def test_versions_default_to_the_worktree(self):
+        code, order, record = self.run_order("--quick", versions=None)
         self.assertEqual(code, 0)
-        self.assertEqual(order, [("93fcd6660", 1, False), ("WORKTREE-gpu-wayland", 1, False)])
-        self.assertEqual(record["versions"], ["93fcd6660", "WORKTREE-gpu-wayland"])
+        self.assertEqual(order, [("WORKTREE", 1, False)])
+        self.assertEqual(record["versions"], ["WORKTREE"])
 
     def test_window_frames_pairs_feed_ui_input_to_present_completions(self):
         ms = 1_000_000

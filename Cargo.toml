@@ -31,7 +31,6 @@ members = [
     "crates/layer-canvas-host",
     "crates/layer-linux-common",
     "crates/layer-windows-common",
-    "apps/layer-linux",
     "apps/layer-linux-gpu",
     "apps/layer-web-gpu",
     "apps/layer-android-gpu",

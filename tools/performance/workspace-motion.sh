@@ -7,7 +7,7 @@ if [[ "${1:-}" != --session ]]; then
     exec dbus-run-session -- bash "$motion_script" --session "${@}"
 fi
 shift
-motion_platform=${1:-gtk}
+motion_platform=${1:-gpu-wayland}
 shift || true
 motion_gpu=${CAPY_BENCH_GPU:-}
 if [[ "$motion_platform" != command ]]; then
@@ -21,17 +21,8 @@ if [[ "$motion_platform" != command ]]; then
     done
     set -- ${motion_rest[@]+"${motion_rest[@]}"}
 fi
-if [[ $# -eq 0 ]]; then set -- --workspace-motion; fi
 case "$motion_platform" in
-    gtk)
-        if [[ -n ${LAYER_NATIVE_TEST_EXECUTABLE:-} ]]; then
-            [[ -x "$LAYER_NATIVE_TEST_EXECUTABLE" ]]
-        else
-            cargo test --locked --release -p layer-linux --no-run
-        fi
-        ;;
     gpu-wayland)
-        export LAYER_NATIVE_PACKAGE=layer-linux-gpu
         if [[ -n ${LAYER_NATIVE_TEST_EXECUTABLE:-} ]]; then
             [[ -x "$LAYER_NATIVE_TEST_EXECUTABLE" ]]
         else
@@ -39,7 +30,7 @@ case "$motion_platform" in
         fi
         ;;
     command) ;;
-    *) echo 'Usage: workspace-motion.sh [gtk|gpu-wayland] [test flag] | command COMMAND...' >&2; exit 2 ;;
+    *) echo 'Usage: workspace-motion.sh [gpu-wayland] --native-test=NAME [test flags] | command COMMAND...' >&2; exit 2 ;;
 esac
 motion_run_dir=$(mktemp -d "${TMPDIR:-/tmp}/capy-workspace-motion.XXXXXX")
 export XDG_RUNTIME_DIR="$motion_run_dir/runtime"
@@ -56,19 +47,6 @@ fi
 glib-compile-schemas "$motion_schema_dir"
 export GSETTINGS_SCHEMA_DIR="$motion_schema_dir" GSETTINGS_BACKEND=memory
 export WAYLAND_DISPLAY=layer-bench-motion
-export GDK_BACKEND=wayland GSK_RENDERER=vulkan GTK_A11Y=${GTK_A11Y:-none}
-unset LAYER_NATIVE_CAPTURE_ENCODING
-if [[ "$motion_platform" == gtk ]]; then
-    if [[ ${LAYER_NATIVE_CAPTURE_SDR:-0} == 1 ]]; then
-        [[ -n ${LAYER_NATIVE_CAPTURE_DIR:-} ]] || { echo 'SDR capture requires LAYER_NATIVE_CAPTURE_DIR' >&2; exit 2; }
-        export GDK_DEBUG=no-portals LAYER_NATIVE_CAPTURE_ENCODING=gamma22-on-srgb
-    else
-        export GDK_DEBUG="${GDK_DEBUG:+$GDK_DEBUG:}no-portals:color-mgmt"
-    fi
-    export XDG_CONFIG_DIRS="$PWD/tools/performance/gtk-config:${XDG_CONFIG_DIRS:-/etc/xdg}"
-    export XDG_DATA_HOME="$motion_run_dir/data"
-    mkdir "$XDG_DATA_HOME"
-fi
 export LAYER_NATIVE_INPUT_DIR="$motion_run_dir/input"
 export CAPY_STORAGE_DIR="$motion_run_dir/storage"
 mkdir "$LAYER_NATIVE_INPUT_DIR" "$CAPY_STORAGE_DIR"
@@ -107,5 +85,5 @@ fi
 if [[ "$motion_platform" == command ]]; then
     "$@" 2>&1 | tee "$motion_run_dir/test.log"
 else
-    G_DEBUG=fatal-criticals gjs apps/layer-linux/bench/native-input.js "$@" 2>&1 | tee "$motion_run_dir/test.log"
+    G_DEBUG=fatal-criticals gjs apps/layer-linux-gpu/bench/native-input.js "$@" 2>&1 | tee "$motion_run_dir/test.log"
 fi

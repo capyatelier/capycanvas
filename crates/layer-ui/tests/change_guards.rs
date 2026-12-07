@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-const PRODUCTION_CRATES: [&str; 7] = [
+const PRODUCTION_CRATES: [&str; 6] = [
     "crates/layer-ui", "crates/layer-ui-app", "crates/layer-ui-owner", "crates/layer-workspace", "crates/layer-host",
-    "apps/layer-linux", "apps/layer-apple/native",
+    "apps/layer-apple/native",
 ];
 
 fn workspace() -> PathBuf {

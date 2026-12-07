@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Run the bench chain in the GTK app on a private headless Mutter display, in palindrome order.
+"""Run the bench chain in the ctk Linux app on a private headless Mutter display, in palindrome order.
 
-  tools/performance/bench_gtk.py --versions v1.0.15,origin/main
+  tools/performance/bench_gtk.py --versions WORKTREE,origin/main
 
-Each version builds its release test executable from a detached tree under
-/mnt/localssd/capy-bench/gtk/src/LABEL, with this tree's
-apps/layer-linux/src/bench_chain_tests.rs journey copied in. The journey runs the
+Each version builds its layer-linux-gpu release test executable from a detached
+tree under /mnt/localssd/capy-bench/gtk/src/LABEL. The journey runs the
 production application setup and drives it with native pen (tablet proxy, with
 pressure), touch and keys through workspace-motion.sh. Each pass gets fresh app
 storage; a version keeps its shader caches between passes, and a cold pass starts
@@ -37,10 +36,7 @@ import pen_metrics
 
 ROOT = Path(__file__).resolve().parents[2]
 CHAIN = Path(__file__).with_name("bench-chain.json")
-JOURNEY = "apps/layer-linux/src/bench_chain_tests.rs"
-TESTS = "apps/layer-linux/src/tests.rs"
-PATCHES = Path(__file__).with_name("bench-patches")
-REGISTRATION = '#[path = "bench_chain_tests.rs"]\nmod bench_chain;\n'
+HOST = "gpu-wayland"
 TEST = "native_bench_chain"
 HELPER = "capy-photo-reader"
 SCRATCH = Path("/mnt/localssd/capy-bench/gtk")
@@ -56,18 +52,7 @@ def git(*args, cwd=ROOT):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def overlay(tree, label):
-    patch = PATCHES / f"{label}-gtk.patch"
-    if patch.exists() and subprocess.run(["git", "apply", "--reverse", "--check", str(patch)], cwd=tree, capture_output=True).returncode:
-        git("apply", str(patch), cwd=tree)
-    shutil.copy2(ROOT / JOURNEY, tree / JOURNEY)
-    tests = tree / TESTS
-    if REGISTRATION not in tests.read_text():
-        with tests.open("a") as stream:
-            stream.write(REGISTRATION)
-
-
-def test_executable(messages, target_name="layer_linux"):
+def test_executable(messages, target_name="layer_linux_gpu"):
     for line in messages.splitlines():
         message = json.loads(line) if line.startswith("{") else {}
         target = message.get("target", {})
@@ -77,56 +62,42 @@ def test_executable(messages, target_name="layer_linux"):
     raise SystemExit(f"cargo built no {target_name} test executable")
 
 
-def build(version, host="gtk"):
+def build(version):
     if version == "WORKTREE":
-        target = {"label": f"worktree-{host}", "commit": git("rev-parse", "HEAD")}
+        target = {"label": f"worktree-{HOST}", "commit": git("rev-parse", "HEAD")}
         tree = ROOT
         cargo = Path(os.environ.get("CARGO_TARGET_DIR") or str(SCRATCH / "target" / target["label"]))
     else:
         target = resolve(version)
-        if host != "gtk":
-            target = dict(target, label=f"{target['label']}-{host}")
+        target = dict(target, label=f"{target['label']}-{HOST}")
         tree, cargo = SCRATCH / "src" / target["label"], SCRATCH / "target" / target["label"]
         if not tree.exists():
             tree.parent.mkdir(parents=True, exist_ok=True)
             git("worktree", "add", "--detach", str(tree), target["commit"])
         elif git("rev-parse", "HEAD", cwd=tree) != target["commit"]:
             raise SystemExit(f"{tree} is not at {target['commit']}; remove it with git worktree remove")
-        if host == "gtk":
-            overlay(tree, target["label"])
-    package = "layer-linux-gpu" if host == "gpu-wayland" else "layer-linux"
-    target_name = "layer_linux_gpu" if host == "gpu-wayland" else "layer_linux"
     SCRATCH.mkdir(parents=True, exist_ok=True)
     log = SCRATCH / f"build-{target['label']}.log"
-    print(f"building {target['label']} ({host}, {target['commit'][:9]}); log: {log}", flush=True)
+    print(f"building {target['label']} ({target['commit'][:9]}); log: {log}", flush=True)
     with log.open("w") as stream:
-        result = subprocess.run(["cargo", "test", "--locked", "--release", "-p", package, "--no-run", "--message-format=json-render-diagnostics"],
+        result = subprocess.run(["cargo", "test", "--locked", "--release", "-p", "layer-linux-gpu", "--no-run", "--message-format=json-render-diagnostics"],
                                 cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(cargo)), stdout=subprocess.PIPE, stderr=stream, text=True)
     if result.returncode:
         raise SystemExit(f"Build of {target['label']} failed; see {log}")
-    executable = test_executable(result.stdout, target_name)
-    if host == "gtk":
-        helper = Path(executable).with_name(HELPER)
-        helper.unlink(missing_ok=True)
-        os.link(cargo / "release" / HELPER, helper)
-    else:
-        helper_src = cargo / "release" / HELPER
-        if not helper_src.exists():
-            owner = "layer-linux-common" if (tree / "crates/layer-linux-common/src/bin" / f"{HELPER}.rs").exists() else "layer-linux"
-            subprocess.run(["cargo", "build", "--locked", "--release", "-p", owner, "--bin", HELPER],
-                           cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(cargo)), check=True)
-        helper = Path(executable).with_name(HELPER)
-        helper.unlink(missing_ok=True)
-        os.link(helper_src, helper)
+    executable = test_executable(result.stdout)
+    helper_src = cargo / "release" / HELPER
+    if not helper_src.exists():
+        owner = "layer-linux-common" if (tree / "crates/layer-linux-common/src/bin" / f"{HELPER}.rs").exists() else "layer-linux"
+        subprocess.run(["cargo", "build", "--locked", "--release", "-p", owner, "--bin", HELPER],
+                       cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=str(cargo)), check=True)
+    helper = Path(executable).with_name(HELPER)
+    helper.unlink(missing_ok=True)
+    os.link(helper_src, helper)
     rustc = subprocess.run(["rustc", "--version"], cwd=tree, capture_output=True, text=True).stdout.strip()
-    if host == "gpu-wayland":
-        driver_journey = tree / "crates/layer-ui-driver/src/bench_chain.rs"
-        journey_file = driver_journey if driver_journey.exists() else tree / "apps/layer-linux-gpu/src/bench_chain_tests.rs"
-    else:
-        journey_file = tree / JOURNEY
-    return dict(target, host=host, executable=executable, sha256=sha256(executable),
-                journey_sha256=sha256(journey_file) if journey_file.exists() else None,
-                patch_sha256=sha256(PATCHES / f"{target['label']}-gtk.patch") if (PATCHES / f"{target['label']}-gtk.patch").exists() else None, rustc=rustc)
+    driver_journey = tree / "crates/layer-ui-driver/src/bench_chain.rs"
+    journey_file = driver_journey if driver_journey.exists() else tree / "apps/layer-linux-gpu/src/bench_chain_tests.rs"
+    return dict(target, host=HOST, executable=executable, sha256=sha256(executable),
+                journey_sha256=sha256(journey_file) if journey_file.exists() else None, rustc=rustc)
 
 
 def pass_environment(build, entry, profile, scratch, out, inputs, steps, viewport, scale, timeout_s, stress=None, gpu=None):
@@ -296,10 +267,9 @@ def run_pass(build, entry, run_dir, inputs, args, steps):
         stress["LAYER_NATIVE_CAPTURE_DIR"] = str(directory / "glass-capture")
         (directory / "glass-capture").mkdir(parents=True, exist_ok=True)
     env = pass_environment(build, entry, profile, scratch, out, pass_inputs, steps, args.viewport, args.scale, args.timeout * 60, stress=stress, gpu=args.pinned)
-    host = build.get("host", "gtk")
-    command = ["bash", str(ROOT / "tools/performance/workspace-motion.sh"), host, f"--native-test={TEST}",
+    command = ["bash", str(ROOT / "tools/performance/workspace-motion.sh"), HOST, f"--native-test={TEST}",
                "--tablet", "--native-storage", "--native-recovery"]
-    info = {"schema": 1, "host": host, "device": DEVICE, "version": label, "commit": build["commit"], "build": build["sha256"],
+    info = {"schema": 1, "host": HOST, "device": DEVICE, "version": label, "commit": build["commit"], "build": build["sha256"],
             "app_id": APP_ID, "pass": number, "cold": entry["cold"], "clock": "monotonic", "tier": args.tier,
             "viewport": args.viewport, "chain_sha256": sha256(inputs["chain"]), "executable": build["executable"]}
     rows, done, logs = [], threading.Event(), None
@@ -353,19 +323,10 @@ def run(args):
     args.pinned = gpu_pin.pick("test" if args.shared_lock else "bench", args.gpu) if args.gpu else None
     chain = json.loads(Path(args.chain).read_text())
     steps = step_closure(chain["steps"], [s.strip() for s in args.steps.split(",") if s.strip()]) if args.steps else None
-    hosts = [h.strip() for h in args.host.split(",") if h.strip()]
-    versions = [v.strip() for v in args.versions.split(",") if v.strip()] if args.versions else []
-    if len(hosts) == 1:
-        specs = [(v, hosts[0]) for v in (versions or ["WORKTREE"])]
-    elif len(versions) == len(hosts):
-        specs = list(zip(versions, hosts))
-    elif len(versions) == 1:
-        specs = [(versions[0], h) for h in hosts]
-    else:
-        specs = [("93fcd6660" if h == "gtk" else "WORKTREE", h) for h in hosts]
+    versions = [v.strip() for v in args.versions.split(",") if v.strip()] if args.versions else ["WORKTREE"]
     builds = {}
-    for version, host in specs:
-        built = build(version, host)
+    for version in versions:
+        built = build(version)
         builds[built["label"]] = built
     width, height = CANVAS[args.tier]
     inputs = dict(chain=Path(args.chain).resolve(),
@@ -377,7 +338,7 @@ def run(args):
     record = {**existing, "schema": 1, "run_id": args.run_id, "date": time.strftime("%Y-%m-%d"),
               "versions": list(dict.fromkeys([*existing.get("versions", []), *builds])), "chain_sha256": sha256(args.chain),
               "builds": {**existing.get("builds", {}), **builds},
-              "devices": {**existing.get("devices", {}), DEVICE: {"host": "gtk", "tier": args.tier, "refresh_hz": 120, "canvas": [width, height],
+              "devices": {**existing.get("devices", {}), DEVICE: {"host": HOST, "tier": args.tier, "refresh_hz": 120, "canvas": [width, height],
                                                                   "viewport": args.viewport, "scale": args.scale, "gpu": args.pinned.name if args.pinned else gpu_name(),
                                                                   "gpu_bus": args.pinned.bus if args.pinned else None,
                                                                   "steps": steps, "order": order, "passes": []}}}
@@ -398,8 +359,7 @@ def run(args):
 
 def parse(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--versions", help="comma-separated tags, git refs or WORKTREE (default: 93fcd6660 for gtk, WORKTREE for gpu-wayland)")
-    parser.add_argument("--host", default="gtk", help="comma-separated hosts: gtk, gpu-wayland, or gtk,gpu-wayland")
+    parser.add_argument("--versions", help="comma-separated tags, git refs or WORKTREE (default: WORKTREE)")
     parser.add_argument("--passes", type=int, default=2, help="passes per version (default 2: A B B A)")
     parser.add_argument("--quick", action="store_true", help="one warm pass per version, no cold pass")
     parser.add_argument("--steps", help="comma-separated steps; launch and the opens they need are added")

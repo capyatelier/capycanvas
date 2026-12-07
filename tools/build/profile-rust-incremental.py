@@ -25,7 +25,7 @@ SOURCE = ROOT / "crates/layer-core/src/color/rgb.rs"
 BEFORE = "if magnitude <= 0.04045 {"
 AFTER = "if magnitude <= 0.04046 {"
 PLATFORMS = {
-    "gtk": ("layer-linux", None),
+    "linux": ("layer-linux-gpu", None),
     "web": ("layer-web-gpu", "wasm32-unknown-unknown"),
     "android-arm64": ("layer-android-gpu", "aarch64-linux-android"),
     "android-x86_64": ("layer-android-gpu", "x86_64-linux-android"),
