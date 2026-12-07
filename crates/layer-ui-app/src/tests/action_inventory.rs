@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 14;
+const FAILING_ROWS: usize = 10;
 const UNREACHED_ROWS: usize = 149;
 const EXCLUDED_ROWS: usize = 59;
 

@@ -1564,6 +1564,7 @@ impl LayerRowControl {
             Self::Selection => LayerAction::ToggleSelection { id },
             Self::Content if row.group => LayerAction::Collapse { id },
             Self::Content => LayerAction::Select { id, mask: false },
+            Self::Paper if row.paper.as_ref().is_some_and(|paper| paper.editable) => return Some(UiAction::PaperPicker { action: PaperPickerAction::Open { layer: id } }),
             Self::Paper if row.paper.is_some() => LayerAction::Select { id, mask: false },
             Self::Link if row.has_mask && !row.locked => LayerAction::LinkMask { id, value: !row.mask_linked },
             Self::Mask if row.has_mask => LayerAction::Select { id, mask: true },

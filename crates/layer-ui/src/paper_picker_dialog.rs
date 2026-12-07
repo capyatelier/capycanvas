@@ -84,6 +84,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn paper_picker_action(&mut self, action: PaperPickerAction) -> Result<Option<UiAction>, String> {
         if let PaperPickerAction::Open { layer } = action {
             layer_picker(&self.state, layer).ok_or("Choose a paper layer")?;
+            if self.engine.document().working.occurrence != Some(crate::occurrence_handle(layer)?) {
+                self.layer_action(crate::LayerAction::Select { id: layer, mask: false })?;
+            }
             self.paper_picker = Some(PaperPickerDialog { layer, epoch: self.state.document_file.epoch, pending: None, renaming: None });
             return Ok(None);
         }

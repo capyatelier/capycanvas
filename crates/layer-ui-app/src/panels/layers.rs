@@ -12,7 +12,7 @@ use ctk_scene::{CursorIcon, Rect};
 use layer_ui::{
     ContextMenu, LayerAction, LayerDropBand, LayerDropHint, LayerDropProbe, LayerDropSurface,
     LayerFooterButton, LayerState, LayerSwipePolicy, MessageId, NumericControl,
-    PointerKind, SelectionAction, UiAction, UiSnapshot,
+    PaperPickerAction, PointerKind, SelectionAction, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::{charts::paint_flat_icon_button, controls::paint_panel_menu};
 use layer_ui_kit::components::layer_row::{
@@ -61,6 +61,7 @@ fn row_action_control(action: &UiAction) -> Option<(u64, LayerRowControl)> {
         UiAction::Layer { action: LayerAction::Visibility { id, .. } } => Some((*id, C::Visibility)),
         UiAction::Layer { action: LayerAction::ToggleSelection { id } } => Some((*id, C::Selection)),
         UiAction::Layer { action: LayerAction::Select { id, mask } } => Some((*id, if *mask { C::Mask } else { C::Paper })),
+        UiAction::PaperPicker { action: PaperPickerAction::Open { layer } } => Some((*layer, C::Paper)),
         UiAction::Layer { action: LayerAction::LinkMask { id, .. } } => Some((*id, C::Link)),
         UiAction::Selection { action: SelectionAction::LoadLayer { id, .. } } => Some((*id, C::Load)),
         _ => None,

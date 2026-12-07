@@ -84,11 +84,11 @@ LAY-17|layers|layer list scroll|drag:0,-60|redraws mask connection lines|layers.
 LAY-18|layers|layer list context popover dismiss|tap|closes the layer menu or opacity popover|layers.rs:1192|workspace>secondary@id:layer-row-4|id:title-bar+300,0|X:id:menu-delete-layer
 LAY-19|layers|layer opacity popover number|tap|sets the layer opacity from the popover|layers.rs:1176|-|-|-
 LAY-20|layers|layer panel action button (New layer, Duplicate, Merge, Group)|tap|runs the layer tool action|layers.rs:1225|workspace|label:New layer|*
-LAY-21|layers|layer panel New selection layer button|tap|invokes New Selection Layer|layers.rs:1234|workspace|label:New selection layer|A:NewSelectionLayer
+LAY-21|layers|layer panel New selection layer button|tap|invokes New Selection Layer|layers.rs:1234|workspace>tap@label:Layer actions|label:New Selection Layer|A:NewSelectionLayer
 LAY-22|layers|layer panel Add mask button|tap|adds a layer mask|layers.rs:1270|workspace|label:Add mask|A:AddMask
-LAY-23|layers|layer panel Import image button|tap|invokes Import Image|layers.rs:1294|workspace|label:Import image|A:ImportImage
+LAY-23|layers|layer panel Import image button|tap|invokes Import Image|layers.rs:1294|workspace|label:Import Image as Layer…|A:ImportImage
 LAY-24|layers|layer panel Delete selected layers button|tap|deletes the selected layers|layers.rs:1305|workspace|id:layer-delete|*
-LAY-25|layers|layer panel More button|tap|opens the overflow menu of layer actions|layers.rs:1316|workspace|label:More|M
+LAY-25|layers|layer panel More button|tap|opens the overflow menu of layer actions|layers.rs:1316|workspace|label:Layer actions|M
 LAY-26|layers|layer panel opacity slider|drag:20,0|sets the layer opacity|layers.rs:1331|workspace|id:layer-opacity-slider|A:Opacity
 LAY-27|layers|layer panel Alpha lock toggle|tap|locks transparency|layers.rs:1350|workspace|id:layer-alpha-lock|A:AlphaLock
 LAY-28|layers|layer panel Clip to layer below toggle|tap|toggles the attachment command|layers.rs:1365|workspace|id:layer-attachment|*
