@@ -297,7 +297,7 @@
 296	5c11c6b66c711e36	0	2	0	0	-	corner-join	-
 297	bd9c98f514f2df55	0	1	0	0	-	corner-join	-
 298	09d63fec78cf4789	0	1	0	0	-	corner-join	-
-299	da1f0694d2ed34e1	1	0	0	0	surface.bridge.tint	-	-
+299	da1f0694d2ed34e1	1	0	0	0	layout.configuration.join,surface.bridge.tint	-	-
 300	625942ce28f105e7	1	0	0	0	header.icon.toolbar	-	-
 301	8cd3fa99ab9cb232	0	1	0	0	-	reset-default	-
 302	5bc749c7578e064d	1	3	0	0	tile.radius.small	reset-default	-

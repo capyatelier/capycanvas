@@ -12,7 +12,7 @@ use layer_ui::{ApplicationMenu, ContextMenu, ContextMenuItem, ContextTarget};
 const MENU_PINS: [usize; 2] = [0, 6];
 const DIALOG_PINS: [usize; 2] = [0, 12];
 const PREFERENCE_PINS: [usize; 2] = [0, 0];
-const PANEL_PINS: [usize; 2] = [0, 0];
+const PANEL_PINS: [usize; 2] = [4, 0];
 
 const POLICY_GAP: f32 = 8.0;
 const POLICY_ROW_EDGE: f32 = 0.25;
@@ -20,6 +20,7 @@ const POLICY_SCROLL_STEP: (f32, f32) = (0.0, 200.0);
 const POLICY_DIALOG_VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const POLICY_PAGE_VIEWPORT: (f32, f32) = (1440.0, 4000.0);
 const POLICY_PANEL_VIEWPORT: (f32, f32) = (1440.0, 1600.0);
+const POLICY_SHORT_VIEWPORT: (f32, f32) = (1440.0, 360.0);
 const POLICY_PROBE_HALF: f32 = 2.0;
 const POLICY_PROBE_SIZE: f32 = 4.0;
 
@@ -937,6 +938,56 @@ fn panel_scene(panel: Panel) -> Option<(ClaimScene, Arc<UiSnapshot>, [f32; 2])> 
     Some((ClaimScene::Audit(name), apply_host_measurements(&mut session, viewport, 1., 9), viewport))
 }
 
+fn gtk_configuration_fields() -> Vec<String> {
+    let text = std::fs::read_to_string(format!("{GTK_SRC}/workspace_customization.rs")).unwrap();
+    let body = text.split("fn panel_field(").nth(1).and_then(|rest| rest.split("\n    }\n").next()).unwrap_or("");
+    body.lines().filter_map(|line| line.trim().strip_prefix("PanelControl::")?.strip_suffix(" => {").map(str::to_owned)).collect()
+}
+
+fn configured_scene(panel: Panel, viewport: [f32; 2]) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
+    let name: &'static str = Box::leak(format!("configure-{panel:?}-{}", viewport[1]).into_boxed_str());
+    audit_scene(name, Platform::Gtk, viewport, |session| {
+        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: true } });
+        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } });
+    }, |_| {})
+}
+
+fn configuration_rows(audit: &mut Audit) {
+    let fields = gtk_configuration_fields();
+    for panel in Panel::ALL {
+        let expected: Vec<_> = layer_ui::PanelControl::available(panel).iter().filter(|control| fields.contains(&format!("{control:?}"))).collect();
+        if expected.is_empty() { continue; }
+        audit.rows += 1;
+        let (scene, snap, viewport) = configured_scene(panel, [POLICY_DIALOG_VIEWPORT.0, POLICY_DIALOG_VIEWPORT.1]);
+        let rig = ClaimRig { scenes: vec![(scene, snap, viewport)], scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
+        let mut host = rig.host(scene);
+        host.set_accessibility_active(true);
+        host.build_scene(viewport, 1.0, Some(true), 700_000_000);
+        let tree = host.build_accessibility_tree();
+        let missing: Vec<_> = expected.iter().filter(|control| {
+            let id = format!("configure-{panel:?}-{control:?}");
+            !tree.nodes.iter().any(|(_, node)| node.author_id() == Some(id.as_str()))
+        }).collect();
+        println!("AUDIT panels CONFIGURE | {panel:?} | gtk fields {expected:?} | ctk missing {missing:?}");
+        if !missing.is_empty() {
+            audit.fail(&format!("{panel:?} configuration shows each control's live field"), "workspace_customization.rs:1333", format!("ctk shows no field for {missing:?}"));
+        }
+    }
+    audit.rows += 1;
+    let (scene, snap, viewport) = configured_scene(Panel::Toolbar, [POLICY_SHORT_VIEWPORT.0, POLICY_SHORT_VIEWPORT.1]);
+    let rig = ClaimRig { scenes: vec![(scene, snap, viewport)], scale: 1.0, policy: ctk::GesturePolicy::logical(1.) };
+    let host = rig.host(scene);
+    let layout = host.latest_layout();
+    let column = layout.expansion.as_ref().map(|(expansion, _)| {
+        let c = expansion.configuration;
+        Rect::new(expansion.bounds.x + c.x, expansion.bounds.y + c.y, c.width, c.height)
+    });
+    let scrolls = column.is_some_and(|column| layout.scroll_bindings.iter().any(|(_, binding)| binding.viewport_rect.intersect(column) == binding.viewport_rect && binding.max_scroll_y > 0.0));
+    if !scrolls {
+        audit.fail("the configuration column scrolls when its content is taller than the window", "workspace_customization.rs:867", "ctk binds no scroll area over the configuration column");
+    }
+}
+
 #[test]
 fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
     use crate::panels::PanelPart as P;
@@ -966,6 +1017,7 @@ fn every_gtk_panel_and_toolbar_item_exists_in_ctk_and_acts_the_same() {
         }
     }
     println!("AUDIT panels GTK Panel:: mentions {}", gtk_panel_sites.len());
+    configuration_rows(&mut audit);
 
     let rig = claim_rig();
     let (snap, _) = rig.scene(Workspace);
