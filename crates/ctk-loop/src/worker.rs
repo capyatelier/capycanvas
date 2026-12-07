@@ -150,7 +150,9 @@ pub fn lane_workers(lane: JobLane) -> WorkerLane {
 mod tests {
     use super::*;
 
-    fn recorder(log: &Arc<Mutex<Vec<(u32, Outcome<Vec<u8>>)>>>, job: u32) -> WorkerDone {
+    type Log = Arc<Mutex<Vec<(u32, Outcome<Vec<u8>>)>>>;
+
+    fn recorder(log: &Log, job: u32) -> WorkerDone {
         let log = log.clone();
         Box::new(move |outcome| log.lock().unwrap().push((job, outcome)))
     }

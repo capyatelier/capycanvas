@@ -559,16 +559,16 @@ mod tests {
     fn the_tablet_freeze_state_parks_on_the_frame_slot_and_its_completion_makes_the_held_frame_runnable() {
         let stamp = Stamp::at(4_000_000_000);
         let now = stamp.ns;
-        let overdue = Some(now - 3_000_000_000);
-        let held = Outlook { frame: true, slot_blocked: true, presentation: overdue.map(|at| Deadline { at, need: Some(Input::FrameSlot) }), ..Default::default() };
+        let overdue = now - 3_000_000_000;
+        let held = Outlook { frame: true, slot_blocked: true, presentation: Some(Deadline { at: overdue, need: Some(Input::FrameSlot) }), ..Default::default() };
         let facts = |slot_free| WorkerFacts { head: Head::of(slot_free, true, None), ..Default::default() };
         assert_eq!(classify(&DemandState::worker(now, held, facts(false))), Demand::Blocked(Input::FrameSlot));
         assert_eq!(WgpuRasterizer::host_demand(held, stamp), FrameDemand::Wait);
-        let released = Outlook { slot_blocked: false, presentation: overdue.map(|at| Deadline { at, need: None }), ..held };
+        let released = Outlook { slot_blocked: false, presentation: Some(Deadline { at: overdue, need: None }), ..held };
         assert_eq!(classify(&DemandState::worker(now, released, facts(true))), Demand::Runnable, "the slot's completion lets the held frame submit");
         assert_eq!(WgpuRasterizer::host_demand(released, stamp), FrameDemand::Work, "an open slot asks the host for the frame its work needs");
         let picture = Outlook { frame: false, ..released };
-        assert_eq!(WgpuRasterizer::host_demand(picture, stamp), FrameDemand::WaitUntil(stamp.instant(overdue.unwrap())), "an open slot hands the host the overdue picture's deadline");
+        assert_eq!(WgpuRasterizer::host_demand(picture, stamp), FrameDemand::WaitUntil(stamp.instant(overdue)), "an open slot hands the host the overdue picture's deadline");
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
