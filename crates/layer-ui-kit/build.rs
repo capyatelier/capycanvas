@@ -1,11 +1,11 @@
 use std::path::PathBuf;
 
 fn main() {
-    let source = PathBuf::from("../../apps/layer-web/icons");
+    let source = PathBuf::from("../../assets/icons");
     println!("cargo:rerun-if-changed={}", source.display());
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let mut files: Vec<PathBuf> = std::fs::read_dir(&source)
-        .expect("apps/layer-web/icons directory")
+        .expect("assets/icons directory")
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|ext| ext == "svg"))
         .collect();

@@ -148,12 +148,12 @@ export function packageWeb() {
       cpSync(join(web, path), join(runtime, path));
     for (const directory of ["icons", "brush-previews", "filter-previews"]) {
       mkdirSync(join(runtime, directory));
-      for (const path of readdirSync(join(web, directory)).sort()) {
+      for (const path of readdirSync(join(root, "assets", directory)).sort()) {
         if (path.endsWith(directory === "icons" ? ".svg" : ".webp"))
-          cpSync(join(web, directory, path), join(runtime, directory, path));
+          cpSync(join(root, "assets", directory, path), join(runtime, directory, path));
       }
     }
-    const brand = read(join(web, "icons/layer-zen-looking-up-symbolic.svg"));
+    const brand = read(join(root, "assets/icons/layer-zen-looking-up-symbolic.svg"));
     for (const size of [32, 180, 192, 512]) {
       const markSize = 440;
       const inset = (512 - markSize) / 2;

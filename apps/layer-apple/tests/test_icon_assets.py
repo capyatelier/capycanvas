@@ -87,7 +87,7 @@ class IconAssetTests(unittest.TestCase):
                 icon_layers(source)
 
     def test_every_canonical_svg_is_supported(self):
-        sources = Path(__file__).resolve().parents[2] / "layer-web" / "icons"
+        sources = Path(__file__).resolve().parents[3] / "assets" / "icons"
         self.assertTrue(sources.is_dir())
         for source in sources.glob('*.svg'):
             with self.subTest(source=source.name):

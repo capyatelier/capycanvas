@@ -735,7 +735,7 @@ mod tests {
 
     #[test]
     fn launch_marks_match_the_shared_capy_artwork() {
-        let icons = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/icons");
+        let icons = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
         for (icon, _) in crate::ZenIcon::CHOICES {
             let svg = std::fs::read_to_string(icons.join(format!("layer-{}-symbolic.svg", icon.icon()))).unwrap();
             let view = svg.split("viewBox=\"").nth(1).unwrap().split('"').next().unwrap()

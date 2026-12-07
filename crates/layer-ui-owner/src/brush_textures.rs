@@ -226,7 +226,7 @@ mod tests {
     fn bundled_brush_uploads_match_every_shipped_theme_image_pixel_for_pixel() {
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(crate::test_job_lane(), owner);
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/brush-previews");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brush-previews");
         for id in layer_ui::brush_ids() {
             uploads.queue_bundled_swatch(id, None);
             let OwnerMsg::BrushPixelsReady(receipt) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("pixel receipt") };

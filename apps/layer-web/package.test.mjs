@@ -12,7 +12,7 @@ import { FakeElement } from "./fake-dom.mjs";
 
 test("filter icons declare theme paint without GTK's symbolic CSS", () => {
   for (const name of ["exposure", "vibrance", "black_white", "gradient_map", "posterize"]) {
-    const svg = readFileSync(new URL(`./icons/layer-${name}-symbolic.svg`, import.meta.url), "utf8");
+    const svg = readFileSync(new URL(`../../assets/icons/layer-${name}-symbolic.svg`, import.meta.url), "utf8");
     // The shared icon audit replaced several outlines with filled silhouettes.
     // Either geometry is valid; browsers must not depend on GTK's CSS to paint it.
     assert.match(svg, /<svg\b[^>]*fill="(?:none|currentColor)"/);

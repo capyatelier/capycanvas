@@ -17,10 +17,10 @@ official application and are covered by this branding policy.
 
 The artwork subject to the separate license below is:
 
-- `apps/layer-web/icons/layer-zen-looking-up-symbolic.svg`: the default capybara mark.
-- `apps/layer-web/icons/layer-zen-facing-forward-symbolic.svg`
-- `apps/layer-web/icons/layer-zen-bathing-symbolic.svg`
-- `apps/layer-web/icons/layer-zen-sleeping-symbolic.svg`
+- `assets/icons/layer-zen-looking-up-symbolic.svg`: the default capybara mark.
+- `assets/icons/layer-zen-facing-forward-symbolic.svg`
+- `assets/icons/layer-zen-bathing-symbolic.svg`
+- `assets/icons/layer-zen-sleeping-symbolic.svg`
 
 These owner-supplied marks are the Zen button choices. This scope also includes
 copies embedded in application resources and app icons generated from the

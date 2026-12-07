@@ -114,9 +114,9 @@ fn rewrite_with(bytes: &[u8], added: Vec<(String,Vec<u8>)>, change: impl FnOnce(
 #[test]
 fn object_layer_fixtures_reopen_and_save_byte_for_byte() {
     for fixed in [include_bytes!("fixtures/shared-image-objects.capy").as_slice(), include_bytes!("fixtures/vector-objects.capy"),
-        include_bytes!("../../../../../apps/layer-web/fixtures/shared-image-f64-builtin.capy"),
-        include_bytes!("../../../../../apps/layer-web/fixtures/shared-image-f64-icc.capy"),
-        include_bytes!("../../../../../apps/layer-web/fixtures/shared-image-f64-nearest.capy")] {
+        include_bytes!("../../../tests/fixtures/shared-image-f64-builtin.capy"),
+        include_bytes!("../../../tests/fixtures/shared-image-f64-icc.capy"),
+        include_bytes!("../../../tests/fixtures/shared-image-f64-nearest.capy")] {
         let artwork=editable(fixed.to_vec());
         assert!(artwork.occurrences.iter().any(|(_,_,occurrence)|matches!(occurrence.content,OccurrenceContent::Objects(_)|OccurrenceContent::Vector(_))));
         let editor=crate::Editor::new(crate::Document::from_artwork(artwork).unwrap());

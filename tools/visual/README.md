@@ -282,7 +282,7 @@ python3 apps/layer-apple/tests/test_icon_assets.py
 python3 apps/layer-apple/scripts/prepare.py
 # Build the Mac app after preparing assets, then:
 CAPY_TEST_ASSETS_APP="$PWD/apps/layer-apple/DerivedData/ColorMac/Build/Products/Release/CapyCanvas-Mac.app" \
-CAPY_ICON_SOURCES="$PWD/apps/layer-web/icons" \
+CAPY_ICON_SOURCES="$PWD/assets/icons" \
 CAPY_ICON_CAPTURES="$PWD/artifacts/apple-icons" \
   bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/icon-capture.swift
 node tools/visual/chrome-capture.mjs 576 672 2 artifacts/apple-icons light icons \

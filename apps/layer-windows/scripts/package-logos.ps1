@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 Add-Type -AssemblyName PresentationCore,WindowsBase
 if([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA'){throw 'Generate package logos from an STA PowerShell session.'}
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-[xml]$svg=Get-Content (Join-Path $repo 'apps/layer-web/icons/layer-zen-looking-up-symbolic.svg') -Raw
+[xml]$svg=Get-Content (Join-Path $repo 'assets/icons/layer-zen-looking-up-symbolic.svg') -Raw
 $paths=@($svg.DocumentElement.ChildNodes|Where-Object NodeType -eq Element)
 if($paths.Count -ne 1 -or $paths[0].LocalName -ne 'path' -or $paths[0].GetAttribute('fill') -ne 'currentColor' -or $paths[0].GetAttribute('fill-rule') -ne 'evenodd'){throw 'Expected the shared symbolic capybara mark.'}
 $view=@($svg.DocumentElement.GetAttribute('viewBox').Split(' ')|ForEach-Object {[double]::Parse($_,[Globalization.CultureInfo]::InvariantCulture)})

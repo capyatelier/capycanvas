@@ -340,7 +340,7 @@ mod tests {
                 icons(&item.sections, names);
             }
         }
-        let bank = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/icons");
+        let bank = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
         for platform in Platform::ALL {
             let session = session(platform);
             let mut names = std::collections::BTreeSet::new();

@@ -250,7 +250,7 @@ mod tests {
     }
     #[test]
     fn bundled_webp_decodes_to_straight_rgba() {
-        let bytes = include_bytes!("../../../layer-web/filter-previews/curves.webp");
+        let bytes = include_bytes!("../../../../assets/filter-previews/curves.webp");
         let (mut width, mut height) = (0, 0);
         let packet = unsafe { capy_decode_webp(bytes.as_ptr(), bytes.len(), &mut width, &mut height) };
         assert_eq!([width, height], layer_render::FILTER_PREVIEW_SIZE);
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn webp_decode_rejects_invalid_ranges_and_overlapping_dimensions() {
-        let bytes = include_bytes!("../../../layer-web/filter-previews/curves.webp");
+        let bytes = include_bytes!("../../../../assets/filter-previews/curves.webp");
         let (mut width, mut height) = (93, 71);
         for (data, length) in [(std::ptr::null(), bytes.len()), (bytes.as_ptr(), 0), (bytes.as_ptr(), usize::MAX)] {
             assert_eq!(unsafe { capy_decode_webp(data, length, &mut width, &mut height) }, 0);

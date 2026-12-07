@@ -2445,7 +2445,7 @@ mod tests {
     fn deferred_objects_replace_empty_backdrop_and_survive_native_readback() {
         use layer_core::{authored::OccurrenceContent, package::{ImmutableBacking, codec::{open, OpenOutcome}}};
         use std::{sync::{Arc, atomic::AtomicBool}, time::{Duration, Instant}};
-        let bytes=include_bytes!("../../../apps/layer-web/fixtures/shared-image-f64-nearest.capy");
+        let bytes=include_bytes!("../../layer-core/tests/fixtures/shared-image-f64-nearest.capy");
         let backing=ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes.as_slice()))).unwrap();
         let OpenOutcome::Candidate {artwork,..}=open(backing,Default::default(),&AtomicBool::new(false)).unwrap() else {panic!("Editable object fixture")};
         let mut document=layer_core::Document::from_artwork(artwork).unwrap();

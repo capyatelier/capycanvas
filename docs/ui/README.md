@@ -19,8 +19,8 @@ while file dialogs, focus and accessibility follow the platform.
   [design criteria](default-workspaces.md#design-criteria).
 - Take colors only from `theme.rs` through the published palette; see
   [theme colors](theme-colors.md).
-- Take icons only from the shared bank in `apps/layer-web/icons`; see its
-  [README](../../apps/layer-web/icons/README.md) and [icons](#icons).
+- Take icons only from the shared bank in `assets/icons`; see its
+  [README](../../assets/icons/README.md) and [icons](#icons).
 - Check every change in both the light and the dark theme.
 - Write UI text by the [UI text rules](../development/writing.md#ui-text).
 - Draggable controls follow the [drag and reorder convention](drag-and-reorder.md).
@@ -302,7 +302,7 @@ visibility changes do not move artwork under the pen.
 
 ## Icons
 
-Every host draws the same SVGs from `apps/layer-web/icons`; Rust supplies the
+Every host draws the same SVGs from `assets/icons`; Rust supplies the
 icon identity for each command, preset, panel and tool setting.
 
 Tool Set uses a brush cup. Tool Settings and Tool Options use a brush with

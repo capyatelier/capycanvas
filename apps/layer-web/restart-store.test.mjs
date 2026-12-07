@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {launchChrome} from '../../tools/cdp.mjs';
 
 const modules=new Map(await Promise.all([
-  ['/released-writer.js','./fixtures/1.0.15/restart-store.js'],
+  ['/released-writer.js','../../crates/layer-host/tests/compat/1.0.15/web/restart-store.js'],
   ['/legacy-reader.js','./legacy-restart-store.js'],
 ].map(async([route,path])=>[route,await readFile(new URL(path,import.meta.url))])));
 const server=createServer((request,response)=>{

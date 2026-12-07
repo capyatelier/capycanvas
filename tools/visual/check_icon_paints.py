@@ -14,7 +14,7 @@ from PIL import Image, ImageCms, ImageOps
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("directory", type=Path, help="Icon fixture manifest and native/web PNG grids")
-parser.add_argument("--sources", type=Path, default=Path("apps/layer-web/icons"))
+parser.add_argument("--sources", type=Path, default=Path("assets/icons"))
 parser.add_argument("--output", type=Path, required=True)
 args = parser.parse_args()
 fixtures = json.loads((args.directory / "fixtures.json").read_text())["fixtures"]

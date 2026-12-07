@@ -23,7 +23,7 @@ def write_json(path, value):
 write_json(CATALOG / "Contents.json", {"info": {"version": 1, "author": "xcode"}})
 icon_manifest = {}
 icon_sets = set()
-for source in sorted((ROOT / "apps/layer-web/icons").glob("*.svg")):
+for source in sorted((ROOT / "assets/icons").glob("*.svg")):
     name = source.stem.removeprefix("layer-").removesuffix("-symbolic")
     try:
         layers = icon_layers(source.read_text())
@@ -57,7 +57,7 @@ write_json(manifest / "Contents.json", {
     "info": {"version": 1, "author": "xcode"},
 })
 for prefix, folder in (("preview", "brush-previews"), ("filter", "filter-previews")):
-    sources = sorted((ROOT / "apps/layer-web" / folder).glob("*.webp"))
+    sources = sorted((ROOT / "assets" / folder).glob("*.webp"))
     names = {f"{prefix}-{source.stem}.dataset" for source in sources}
     for stale in CATALOG.glob(f"{prefix}-*.*set"):
         if stale.name not in names:

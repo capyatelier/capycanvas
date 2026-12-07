@@ -1284,7 +1284,7 @@ scene: twelve by two matte ceramic tiles baked into
 768 × 128 preview document whose outer corners are already rounded, so filters
 treat the corners as transparent edges instead of hosts clipping their result.
 Built-in filters ship that result as 480 × 80 lossy WebP files in
-[`apps/layer-web/filter-previews`](../../apps/layer-web/filter-previews). Every host
+[`assets/filter-previews`](../../assets/filter-previews). Every host
 shows them at the row's full width and the strip's 6:1 shape, decoding off the UI
 thread, so opening the drawer runs no GPU work. `AdjustmentChoice::bundled_preview` marks rows whose definition matches the
 built-in catalog. Installed and custom filters render live on the same tiles:

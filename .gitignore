@@ -43,6 +43,10 @@ Thumbs.db
 *.profraw
 *.profdata
 /apps/layer-web/icons.svg
+/apps/layer-web/icons
+/apps/layer-web/brush-previews
+/apps/layer-web/filter-previews
+/apps/layer-web/fixtures
 
 # Apple generated resources, Xcode user state and build products.
 /apps/layer-apple/Generated/

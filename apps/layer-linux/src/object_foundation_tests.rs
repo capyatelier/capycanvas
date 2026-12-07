@@ -42,7 +42,7 @@ fn native_object_only_shared_images() {
     for (index, kind) in ["nearest", "builtin", "icc"].into_iter().enumerate() {
         eprintln!("Object-only {kind}: cold native startup");
         let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../layer-web/fixtures/shared-image-f64-{kind}.capy"));
+            .join(format!("../../crates/layer-core/tests/fixtures/shared-image-f64-{kind}.capy"));
         let mut document = open_native_document(std::fs::File::open(input).unwrap());
         let helpers = document.scene().order().iter().copied().filter(|h|
             !matches!(document.scene().occurrence(*h).unwrap().content, OccurrenceContent::Objects(_))).collect::<Vec<_>>();

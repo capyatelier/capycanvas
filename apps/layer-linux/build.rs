@@ -2,10 +2,10 @@
 mod filter_swatches;
 
 fn main() {
-    let source = "../layer-web/icons";
+    let source = "../../assets/icons";
     println!("cargo:rerun-if-changed={source}");
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    filter_swatches::write_filter_swatches(std::path::Path::new("../layer-web/filter-previews"), &output);
+    filter_swatches::write_filter_swatches(std::path::Path::new("../../assets/filter-previews"), &output);
     let mut names: Vec<_> = std::fs::read_dir(source)
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -35,7 +35,7 @@ fn main() {
     let target = output.join("layer-icons.gresource");
     let result = std::process::Command::new("glib-compile-resources")
         .arg(manifest)
-        .args(["--sourcedir=../layer-web/icons", "--target"])
+        .args(["--sourcedir=../../assets/icons", "--target"])
         .arg(target)
         .status()
         .expect("glib-compile-resources is required by the GTK build");

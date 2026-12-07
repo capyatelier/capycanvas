@@ -17680,7 +17680,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         for (name, hash) in layer_render::TOOL_CURSOR_ICONS {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("../../apps/layer-web/icons/layer-{name}-symbolic.svg"));
+                .join(format!("../../assets/icons/layer-{name}-symbolic.svg"));
             assert_eq!(format!("{:x}", Sha256::digest(std::fs::read(path).unwrap())), *hash,
                 "Regenerate the tool cursor bank after changing {name}");
         }

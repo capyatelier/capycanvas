@@ -12,7 +12,7 @@ const target = process.env.CARGO_TARGET_DIR || join(root, 'target');
 const out = join(target, 'nogpu-smoke');
 execFileSync('bash', ['apps/layer-web-gpu/build.sh', out, 'dev-perf'], {cwd: root, stdio: 'inherit'});
 
-const icon = (await readFile(join(root, 'apps/layer-web/icons/layer-zen-looking-up-symbolic.svg'), 'utf8')).match(/ d="([^"]+)"/)[1];
+const icon = (await readFile(join(root, 'assets/icons/layer-zen-looking-up-symbolic.svg'), 'utf8')).match(/ d="([^"]+)"/)[1];
 assert.ok((await readFile(join(out, 'index.html'), 'utf8')).includes(` d="${icon}"`), 'the splash draws the app icon');
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json', '.webmanifest': 'application/manifest+json'};

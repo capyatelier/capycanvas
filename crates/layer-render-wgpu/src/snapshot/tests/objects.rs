@@ -28,7 +28,7 @@ fn document() -> Document {
 #[test]
 fn object_only_worker_exact_capture_contains_authored_alpha() {
     use layer_core::package::{ImmutableBacking,codec::{open,OpenOutcome}};
-    let bytes=include_bytes!("../../../../../apps/layer-web/fixtures/shared-image-f64-builtin.capy");
+    let bytes=include_bytes!("../../../../layer-core/tests/fixtures/shared-image-f64-builtin.capy");
     let backing=ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes.as_slice()))).unwrap();
     let OpenOutcome::Candidate {artwork,..}=open(backing,Default::default(),&AtomicBool::new(false)).unwrap()
         else {panic!("editable object fixture")};

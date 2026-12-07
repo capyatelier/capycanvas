@@ -520,11 +520,11 @@ mod tests {
         }).collect()
     }
     fn bundled(id: &str) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web/filter-previews").join(format!("{id}.webp"))
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/filter-previews").join(format!("{id}.webp"))
     }
     #[cfg(feature = "bake")]
     #[test]
-    #[ignore = "writes apps/layer-web/filter-previews"]
+    #[ignore = "writes assets/filter-previews"]
     fn write_bundled_filter_previews() {
         let mut r = ready(&document([64; 2], [0; 4]));
         std::fs::create_dir_all(bundled("").parent().unwrap()).unwrap();

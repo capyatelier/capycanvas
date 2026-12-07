@@ -1,12 +1,12 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
-$web=Join-Path $repo 'apps/layer-web'
+$assets=Join-Path $repo 'assets'
 $palette=@{dark='#fafafb';light='#2e2e32'}
 foreach($theme in @('dark','light')) {
     $icons=Join-Path $Destination "icons/$theme"
     [IO.Directory]::CreateDirectory($icons) | Out-Null
-    foreach($file in Get-ChildItem -LiteralPath (Join-Path $web 'icons') -Filter '*.svg' -File) {
+    foreach($file in Get-ChildItem -LiteralPath (Join-Path $assets 'icons') -Filter '*.svg' -File) {
         $target=Join-Path $icons $file.Name
         $svg=[IO.File]::ReadAllText($file.FullName).Replace('currentColor',$palette[$theme])
         if(!(Test-Path -LiteralPath $target) -or [IO.File]::ReadAllText($target) -ne $svg) {
@@ -17,7 +17,7 @@ foreach($theme in @('dark','light')) {
 foreach($folder in 'brush-previews','filter-previews'){
     $previews=Join-Path $Destination $folder
     [IO.Directory]::CreateDirectory($previews) | Out-Null
-    Get-ChildItem -LiteralPath (Join-Path $web $folder) -Filter '*.webp' -File |
+    Get-ChildItem -LiteralPath (Join-Path $assets $folder) -Filter '*.webp' -File |
         Copy-Item -Destination $previews -Force
 }
 
@@ -26,7 +26,7 @@ foreach($folder in 'brush-previews','filter-previews'){
 $colorIcons=Join-Path $Destination 'color-icons'
 [IO.Directory]::CreateDirectory($colorIcons)|Out-Null
 foreach($name in @('square','circle','triangle')){
-    [xml]$source=[IO.File]::ReadAllText((Join-Path $web "icons/layer-color-$name-symbolic.svg"))
+    [xml]$source=[IO.File]::ReadAllText((Join-Path $assets "icons/layer-color-$name-symbolic.svg"))
     $nodes=@($source.DocumentElement.ChildNodes|Where-Object NodeType -eq Element)
     if($nodes.Count -ne 1){throw "Expected one shared color icon shape: $name"}
     $node=$nodes[0]

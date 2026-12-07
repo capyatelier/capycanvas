@@ -87,7 +87,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    sources = [(name, (ROOT / f"apps/layer-web/icons/layer-{name}-symbolic.svg").read_bytes()) for name in ICONS]
+    sources = [(name, (ROOT / f"assets/icons/layer-{name}-symbolic.svg").read_bytes()) for name in ICONS]
     rust = "pub const TOOL_CURSOR_ICONS: &[(&str, &str)] = &[\n" + "".join(
         f'    ("{name}", "{hashlib.sha256(source).hexdigest()}"),\n' for name, source in sources) + "];\n"
     rust += "pub fn tool_cursor_marker(icon: &str) -> Option<f32> {\n    TOOL_CURSOR_ICONS.iter().position(|(name, _)| *name == icon).map(|i| 7. + i as f32)\n}\n"

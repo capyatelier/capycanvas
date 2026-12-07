@@ -75,7 +75,7 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    sourceSets["main"].assets.srcDirs("../../layer-web/icons", "../../layer-web/brush-previews", "../../layer-web/filter-previews")
+    sourceSets["main"].assets.srcDirs("../../../assets/icons", "../../../assets/brush-previews", "../../../assets/filter-previews")
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/capy/assets").get().asFile)
     sourceSets["main"].res.srcDir(layout.buildDirectory.dir("generated/capy/res").get().asFile)
     sourceSets["androidTest"].assets.srcDirs("../../../crates/layer-workspace/tests/compat/1.0.15", "../../../crates/layer-workspace/tests/fixtures", "../../../crates/layer-core/tests/compat/1.1.0")
@@ -134,7 +134,7 @@ val launchMarks by tasks.registering(Exec::class) {
 // Adapt the existing brand paths to Android's maskable launcher and splash
 // formats. No second artwork source or checked-in raster exports.
 val generateBrand by tasks.registering {
-    val icons = rootDir.resolve("../layer-web/icons")
+    val icons = rootDir.resolve("../../assets/icons")
     val output = layout.buildDirectory.dir("generated/capy/res").get().asFile
     inputs.files(launchMarks)
     inputs.files(fileTree(icons) { include("layer-zen-*-symbolic.svg") })

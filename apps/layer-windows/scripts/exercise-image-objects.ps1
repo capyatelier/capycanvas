@@ -71,7 +71,7 @@ try{
     [CapyRowPointer]::SetForegroundWindow($drawingWindow)|Out-Null
     [CapyRowPointer]::Initialize([uint32]$review.Id)
     foreach($name in 'shared-image-f64-builtin','shared-image-f64-icc','shared-image-f64-nearest'){
-        $source=Join-Path $repo ('apps/layer-web/fixtures/'+$name+'.capy')
+        $source=Join-Path $repo ('crates/layer-core/tests/fixtures/'+$name+'.capy')
         $before=Package $source;$identity=Identity $before
         $objects=@($before.objects|Where-Object type -eq 'capy.image-object/1')
         if($objects.Count -ne 3 -or @($before.objects|Where-Object type -eq 'capy.image/1').Count -ne 1 -or $objects[0].data.affine[4] -ne 16777217.125){throw 'The fixed shared image fixture changed'}

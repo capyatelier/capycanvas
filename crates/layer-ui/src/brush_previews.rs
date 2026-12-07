@@ -1,7 +1,7 @@
 macro_rules! previews {
     ($preset:expr, $theme:literal; $($id:literal),*) => {
         match $preset {
-            $($id => Some(include_bytes!(concat!("../../../apps/layer-web/brush-previews/", $id, "-", $theme, ".webp")) as &'static [u8]),)*
+            $($id => Some(include_bytes!(concat!("../../../assets/brush-previews/", $id, "-", $theme, ".webp")) as &'static [u8]),)*
             _ => None,
         }
     };

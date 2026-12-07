@@ -527,7 +527,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return blend_study::run(Path::new(&directory), &blend_study::catalog());
     }
     if std::env::args().nth(1).as_deref() == Some("--brush-previews") {
-        let directory = std::env::args().nth(2).unwrap_or_else(|| "apps/layer-web/brush-previews".into());
+        let directory = std::env::args().nth(2).unwrap_or_else(|| "assets/brush-previews".into());
         return previews::generate(Path::new(&directory));
     }
     let options = parse_options()?;

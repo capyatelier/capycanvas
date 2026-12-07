@@ -115,7 +115,7 @@ group = icon.find(ns + "g")
 assert group.get("color") == "#f6f5f4"
 assert [path.attrib for path in group.iter(ns + "path")] == [path.attrib for path in mark.iter(ns + "path")]
 assert list(group.iter(ns + "path")), "The app icon must contain the capybara"
-`, join(root, "art.capycanvas.CapyCanvas.svg"), new URL("../layer-web/icons/layer-zen-looking-up-symbolic.svg", import.meta.url).pathname]);
+`, join(root, "art.capycanvas.CapyCanvas.svg"), new URL("../../assets/icons/layer-zen-looking-up-symbolic.svg", import.meta.url).pathname]);
 });
 
 test("staging only clears an owned generated directory", t => {

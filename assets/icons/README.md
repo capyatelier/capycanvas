@@ -3,7 +3,7 @@
 These SVGs are project assets, not imported GNOME artwork. Generic interface
 icons are MIT OR Apache-2.0. **Exception:** the four `layer-zen-*-symbolic.svg`
 capybara marks listed in BRANDING.md are covered only by the separate
-[branding license](../../../BRANDING.md), not either software license.
+[branding license](../../BRANDING.md), not either software license.
 These vector traces use the owner's four supplied screenshots. Looking up is
 the default, followed by Facing forward, Bathing and Sleeping. The capybara
 SVGs use square viewBoxes, centered artwork and a consistent maximum
@@ -27,7 +27,7 @@ for WinUI's SVG image source, replacing only `currentColor` and preserving the
 original geometry, explicit paints and opacity attributes.
 Apple builds compile vector assets from this bank, retaining foreground and
 fixed paints in SVG drawing order. The icon design rules are in the
-[UI guide](../../../docs/ui/README.md#icons).
+[UI guide](../../docs/ui/README.md#icons).
 The GPU tool cursor uses signed distances baked from this bank, with a dark
 silhouette and a light surround. After changing a tool icon, regenerate with
 `/usr/bin/python3 tools/build/cursor-icons.py` (PyGObject, Pycairo and librsvg),

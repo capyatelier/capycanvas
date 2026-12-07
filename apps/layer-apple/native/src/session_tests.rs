@@ -681,9 +681,9 @@ fn apple_explicit_failed_entry_discard_preserves_live_history_and_other_failed_c
 fn apple_shared_image_objects_keep_f64_poses_pixels_and_history_across_workers_and_restart() {
     use std::io::Seek;
     let packages: [(&str, &[u8]); 3] = [
-        ("builtin", include_bytes!("../../../layer-web/fixtures/shared-image-f64-builtin.capy")),
-        ("icc", include_bytes!("../../../layer-web/fixtures/shared-image-f64-icc.capy")),
-        ("nearest", include_bytes!("../../../layer-web/fixtures/shared-image-f64-nearest.capy")),
+        ("builtin", include_bytes!("../../../../crates/layer-core/tests/fixtures/shared-image-f64-builtin.capy")),
+        ("icc", include_bytes!("../../../../crates/layer-core/tests/fixtures/shared-image-f64-icc.capy")),
+        ("nearest", include_bytes!("../../../../crates/layer-core/tests/fixtures/shared-image-f64-nearest.capy")),
     ];
     for platform in [0, 1] {
         for (name, bytes) in packages {

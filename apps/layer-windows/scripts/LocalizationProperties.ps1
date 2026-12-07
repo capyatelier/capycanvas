@@ -160,7 +160,7 @@ function Blend-CaptionSurface{
  Use-Window $first
  $root.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
  Wait-Until {$root.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq [System.Windows.Automation.WindowVisualState]::Maximized} 'Blend proof window did not maximize' 15
- Menu-Command 'file' 'open_document';Choose-Path (Join-Path $repo 'apps/layer-web/fixtures/shared-image-f64-builtin.capy')
+ Menu-Command 'file' 'open_document';Choose-Path (Join-Path $repo 'crates/layer-core/tests/fixtures/shared-image-f64-builtin.capy')
  Wait-Canvas {@((Model).state.layers|Where-Object object).Count -eq 3 -and (Model).brush_ready} 'Blend image fixture did not prepare' 90
  $layer=@((Model).state.layers|Where-Object object)[0].id
  Invoke-Id "layer-$layer-name";Property-Panel 'properties'
@@ -879,7 +879,7 @@ function Notice-Surface{
  Use-Window $first
  $drawingRoot=$root
  Menu-Command 'file' 'open_document'
- Choose-Path (Join-Path $repo 'apps/layer-web/fixtures/shared-image-f64-builtin.capy')
+ Choose-Path (Join-Path $repo 'crates/layer-core/tests/fixtures/shared-image-f64-builtin.capy')
  Wait-Canvas {@((Model).state.layers|Where-Object object).Count -eq 3 -and (Model).brush_ready} 'The notice image fixture did not prepare' 90
  $drawingWindow=$drawingRoot.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern);$settingsWindow=$settingsRoot.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
  $drawingPlacement=$drawingRoot.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern);$settingsPlacement=$settingsRoot.GetCurrentPattern([System.Windows.Automation.TransformPattern]::Pattern)

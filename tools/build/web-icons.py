@@ -20,4 +20,4 @@ def bundle(directory: Path) -> str:
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
     output = Path(sys.argv[1]) if len(sys.argv) > 1 else root / "apps/layer-web/icons.svg"
-    output.write_text(bundle(root / "apps/layer-web/icons"))
+    output.write_text(bundle(root / "assets/icons"))

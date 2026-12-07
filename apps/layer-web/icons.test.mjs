@@ -8,7 +8,7 @@ export async function checkIcons({call, evaluate, settle, only}) {
   const output = process.env.LAYER_TEST_ARTIFACTS || "artifacts/ui/icons/web";
   await mkdir(output, {recursive: true});
   if(!only)await checkIconControls({call,evaluate,settle},output);
-  const available = (await readdir(new URL("./icons/", import.meta.url))).filter(n => n.endsWith(".svg")).sort();
+  const available = (await readdir(new URL("../../assets/icons/", import.meta.url))).filter(n => n.endsWith(".svg")).sort();
   const icons=only?available.filter(name=>Array.isArray(only)?only.includes(name):name===only):available;
   assert.ok(icons.length,"Requested icon exists");
   const commands = await evaluate("layerApp.state().commands.map(({id,icon})=>({id,icon}))");

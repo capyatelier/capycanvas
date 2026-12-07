@@ -25,6 +25,8 @@ if [[ "$layer_profile" == dev || "$layer_profile" == test ]]; then layer_directo
 "$layer_bindgen" --target web --out-dir "${1:-apps/layer-web/pkg}" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/$layer_directory/layer_web.wasm"
 python3 tools/build/web-icons.py "$(dirname -- "${1:-apps/layer-web/pkg}")/icons.svg"
+for asset in icons brush-previews filter-previews; do ln -sfn "../../assets/$asset" "apps/layer-web/$asset"; done
+ln -sfn ../../crates/layer-core/tests/fixtures apps/layer-web/fixtures
 layer_launch_path="$(dirname -- "${1:-apps/layer-web/pkg}")/launch.css"
 layer_launch_tmp=$(mktemp "${layer_launch_path}.XXXXXX")
 trap 'rm -f -- "$layer_launch_tmp"' EXIT

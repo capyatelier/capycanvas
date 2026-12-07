@@ -9,7 +9,7 @@ $ErrorActionPreference='Stop'
 $repo=(Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
 . (Join-Path $PSScriptRoot 'PortablePackage.ps1')
 $languages=@(Get-ShippedLanguages $repo)
-$generators=@('apps/layer-windows/scripts/package-msix.ps1','apps/layer-windows/scripts/PortablePackage.ps1','apps/layer-windows/scripts/normalize-msix.ps1','apps/layer-windows/scripts/package-logos.ps1','apps/layer-web/icons/layer-zen-looking-up-symbolic.svg','crates/layer-ui/src/localization.rs','crates/layer-ui/src/localization_languages.rs')+@($languages|ForEach-Object {"assets/locales/$_/common.ftl"})
+$generators=@('apps/layer-windows/scripts/package-msix.ps1','apps/layer-windows/scripts/PortablePackage.ps1','apps/layer-windows/scripts/normalize-msix.ps1','apps/layer-windows/scripts/package-logos.ps1','assets/icons/layer-zen-looking-up-symbolic.svg','crates/layer-ui/src/localization.rs','crates/layer-ui/src/localization_languages.rs')+@($languages|ForEach-Object {"assets/locales/$_/common.ftl"})
 $packager=Get-PackagingSource $repo $generators -AllowDirty:$AllowDirty
 $resources=($languages|ForEach-Object {'<Resource Language="'+[Security.SecurityElement]::Escape($_)+'" />'}) -join ''
 $displaySuffix=''

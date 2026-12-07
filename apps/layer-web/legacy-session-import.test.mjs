@@ -14,7 +14,7 @@ export async function checkLegacySessionImport({evaluate,settle}) {
   assert.equal(digest(current),head.current.sha256);assert.equal(digest(previous),head.previous.sha256);
   const records=[JSON.parse(previous),JSON.parse(current)],resourceIds=[...new Set(records.flatMap(record=>record.resources.map(resource=>resource.id)))];
   const resources=await Promise.all(resourceIds.map(async id=>({id,bytes:Array.from(await readFile(new URL(`resources/${id}.bin`,fixture)))})));
-  const writer=await readFile(new URL('./fixtures/1.0.15/restart-store.js',import.meta.url),'utf8');
+  const writer=await readFile(new URL('../../crates/layer-host/tests/compat/1.0.15/web/restart-store.js',import.meta.url),'utf8');
   await installSessionStoreFixture(evaluate);
   await evaluate(`window.releasedSessionFixture=(()=>{${writer.replace(/^export /gm,'')};return createRestartStore();})()`);
   await evaluate(`(async()=>{
