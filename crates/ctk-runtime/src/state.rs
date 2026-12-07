@@ -455,6 +455,10 @@ impl CanvasGeometryGate {
         true
     }
 
+    pub(crate) fn acquire_unpaired<T>(&self, acquire: impl FnOnce() -> T) -> (ParentFrameCommit<'_>, T) {
+        (ParentFrameCommit { gate: self, receipt: None }, acquire())
+    }
+
     pub(crate) fn acquire_frame_for_pair<T>(&self, epoch: CanvasEpoch, pair: Option<&Arc<CanvasPair>>, acquire: impl FnOnce() -> T) -> Option<(ParentFrameCommit<'_>, T)> {
         let receipt = {
             let _transaction = self.transaction.lock().unwrap();
@@ -918,6 +922,7 @@ pub struct RuntimeCore {
     pub ui: UiOwned,
     pub compositor: CompositorOwned,
     pub canvas_geometry: Arc<CanvasGeometryGate>,
+    pub composed_chrome: Arc<ctk_render::ComposedChrome>,
     pub telemetry: Arc<SharedTelemetry>,
 }
 
@@ -945,6 +950,7 @@ impl RuntimeCore {
                 ui_latch: Mutex::new(UiLatchPacer::default()),
             },
             canvas_geometry: Arc::new(CanvasGeometryGate::default()),
+            composed_chrome: Arc::default(),
             telemetry: Arc::new(SharedTelemetry::default()),
         }
     }

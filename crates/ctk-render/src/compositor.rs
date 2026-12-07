@@ -3115,7 +3115,7 @@ impl UiRenderer {
     }
 }
 
-fn owns_its_blur(cmd: &DrawCmd, transforms: &ctk_scene::TransformTree) -> bool {
+pub(crate) fn owns_its_blur(cmd: &DrawCmd, transforms: &ctk_scene::TransformTree) -> bool {
     let mode = match cmd {
         DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => mode,
         _ => return false,

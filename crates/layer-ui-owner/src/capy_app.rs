@@ -345,23 +345,79 @@ pub struct PublishedBackdropSource(pub Arc<Mutex<Option<PublishedBackdrop>>>);
 
 impl BackdropSource for PublishedBackdropSource {
     fn latest(&self) -> Option<BackdropFrame> {
-        let guard = self.0.lock().ok()?;
-        let backdrop = guard.as_ref()?;
-        use ctk_render::SurfaceColorSpace as Chrome;
-        use layer_render_wgpu::SdrSurfaceColor as Canvas;
+        let mut guard = self.0.lock().ok()?;
+        let backdrop = guard.as_mut()?;
         Some(BackdropFrame {
             texture: backdrop.texture.clone(),
-            color_space: match backdrop.color_space {
-                Canvas::Srgb => Chrome::Srgb,
-                Canvas::DisplayP3 => Chrome::DisplayP3,
-                Canvas::ExtendedLinearSrgb => Chrome::ExtendedLinearSrgb,
-                Canvas::ExtendedSrgb => Chrome::ExtendedSrgb,
-                Canvas::WindowsScrgb => Chrome::WindowsScrgb,
-                Canvas::Bt2100Pq => Chrome::Bt2100Pq,
-            },
+            color_space: chrome_space(backdrop.color_space),
             extent: backdrop.extent,
             reprojection: backdrop.reprojection.0,
+            damage: backdrop.damage.drain(..).map(|[x, y, width, height]| ctk_scene::PixelRect { x, y, width, height }).collect(),
         })
+    }
+}
+
+fn chrome_space(color: layer_render_wgpu::SdrSurfaceColor) -> ctk_render::SurfaceColorSpace {
+    use ctk_render::SurfaceColorSpace as Chrome;
+    use layer_render_wgpu::SdrSurfaceColor as Canvas;
+    match color {
+        Canvas::Srgb => Chrome::Srgb,
+        Canvas::DisplayP3 => Chrome::DisplayP3,
+        Canvas::ExtendedLinearSrgb => Chrome::ExtendedLinearSrgb,
+        Canvas::ExtendedSrgb => Chrome::ExtendedSrgb,
+        Canvas::WindowsScrgb => Chrome::WindowsScrgb,
+        Canvas::Bt2100Pq => Chrome::Bt2100Pq,
+    }
+}
+
+fn pixel_rects(rects: &[ctk_scene::PixelRect]) -> Vec<[u32; 4]> {
+    rects.iter().map(|rect| [rect.x, rect.y, rect.width, rect.height]).collect()
+}
+
+pub struct ComposedUi(pub Arc<ctk_render::ComposedChrome>);
+
+impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
+    fn composes(&self) -> bool {
+        self.0.composes()
+    }
+
+    fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
+        self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
+            coverage: pixel_rects(&frame.coverage),
+            texture: frame.texture,
+            geometry: frame.geometry,
+            revision: frame.revision,
+        })
+    }
+
+    fn take_damage(&self) -> Vec<[u32; 4]> {
+        pixel_rects(&self.0.take_damage())
+    }
+
+    fn present_with(&self, present: Arc<dyn layer_canvas_host::composed::PresentLayer>) {
+        self.0.present_with(Arc::new(move || present()));
+    }
+
+    fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: layer_render_wgpu::SdrSurfaceColor, quarter_turns: u32)
+        -> Box<dyn layer_canvas_host::composed::ComposedOverlay> {
+        Box::new(UiOverlay(ctk_render::ChromeOverlay::new(device, format, chrome_space(color), quarter_turns)))
+    }
+}
+
+struct UiOverlay(ctk_render::ChromeOverlay);
+
+impl layer_canvas_host::composed::ComposedOverlay for UiOverlay {
+    fn targets(&self, format: wgpu::TextureFormat, color: layer_render_wgpu::SdrSurfaceColor, quarter_turns: u32) -> bool {
+        self.0.targets(format, chrome_space(color), quarter_turns)
+    }
+
+    fn bind(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        self.0.bind(device, texture)
+    }
+
+    fn to_buffer(&self, [x, y, width, height]: [u32; 4], texture: &wgpu::Texture) -> [u32; 4] {
+        let rect = self.0.to_buffer(ctk_scene::PixelRect { x, y, width, height }, texture);
+        [rect.x, rect.y, rect.width, rect.height]
     }
 }
 

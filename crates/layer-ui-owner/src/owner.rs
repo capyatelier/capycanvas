@@ -12,7 +12,7 @@ pub use requests::{HostCompletion, OpenedPath};
 use requests::HostRequests;
 
 use crate::capy_app::{
-    CapyChrome, CapySharedState as SharedState, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
+    CapyChrome, CapySharedState as SharedState, ComposedUi, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, PublishedNavigatorSource, key_modifiers_for_platform, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
 };
@@ -682,6 +682,7 @@ struct OwnerRuntime {
     cursor_dirty: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
+    composed_chrome_shown: u64,
     size: SurfaceSize,
     scale: OutputScale,
     corner_radius: f32,
@@ -1153,6 +1154,7 @@ struct WorkerSpawnEnv<'a> {
     parent: &'a Arc<dyn CanvasParent>,
     surface_lease: &'a Arc<dyn std::any::Any + Send + Sync>,
     wake: &'a Arc<dyn WakeHost>,
+    chrome: &'a Arc<ctk_render::ComposedChrome>,
     localization: &'a Arc<Localizer>,
     latency_trace: &'a Option<Arc<LatencyTrace>>,
     comp_tx: &'a CompSender,
@@ -1178,6 +1180,7 @@ impl WorkerSpawnEnv<'_> {
             transition,
         )?;
         renderer.clock.set_dedicated_owner(true);
+        renderer.compose_chrome(Arc::new(ComposedUi(Arc::clone(self.chrome))));
         renderer.set_latency_trace(self.latency_trace.clone());
         let _ = self
             .comp_tx
@@ -1718,10 +1721,18 @@ impl OwnerRuntime {
         use layer_canvas_host::glass::ChromeState;
         let status = self.session.renderer_mut().chrome_status();
         let owner = status.owner();
-        let visible = matches!(status.state(), ChromeState::Visible(_, _)) && status.accepting();
+        let state = status.state();
+        let visible = matches!(state, ChromeState::Visible(_, _)) && status.accepting();
         let active = visible && !self.session.rendering_suspended() && self.session.state().host_error.is_none();
-        if self.shared.canvas_geometry.set_active(owner, active) {
-            self.shared.canvas_geometry.canvas_ready();
+        if !self.shared.composed_chrome.composes() {
+            if self.shared.canvas_geometry.set_active(owner, active) {
+                self.shared.canvas_geometry.canvas_ready();
+            }
+        } else if let ChromeState::Visible(_, revision) = state
+            && revision > self.composed_chrome_shown
+        {
+            self.composed_chrome_shown = revision;
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(revision), ctk_runtime::state::Delivery::Inline));
         }
     }
 
@@ -1791,6 +1802,7 @@ impl OwnerRuntime {
             parent: &self.parent,
             surface_lease: &self.surface_lease,
             wake: &self.wake,
+            chrome: &self.shared.composed_chrome,
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
@@ -2604,6 +2616,7 @@ impl OwnerRuntime {
             parent: &self.parent,
             surface_lease: &self.surface_lease,
             wake: &self.wake,
+            chrome: &self.shared.composed_chrome,
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
@@ -2706,6 +2719,7 @@ impl OwnerRuntime {
             parent: &self.parent,
             surface_lease: &self.surface_lease,
             wake: &self.wake,
+            chrome: &self.shared.composed_chrome,
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
@@ -2737,6 +2751,7 @@ impl OwnerRuntime {
             parent: &self.parent,
             surface_lease: &self.surface_lease,
             wake: &self.wake,
+            chrome: &self.shared.composed_chrome,
             localization: &self.localization,
             latency_trace: &self.latency_trace,
             comp_tx: &self.comp_tx,
@@ -3029,6 +3044,7 @@ impl OwnerRuntime {
             .wants_launch_probe()
             .then(|| Arc::new(LatencyTrace::new()));
         renderer.clock.set_dedicated_owner(true);
+        renderer.compose_chrome(Arc::new(ComposedUi(Arc::clone(&shared.composed_chrome))));
         renderer.set_latency_trace(latency_trace.clone());
         let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
             PublishedBackdropSource(renderer.backdrop_handle()),
@@ -3128,6 +3144,7 @@ impl OwnerRuntime {
             cursor_dirty: false,
             configured_geometry: false,
             geometry_epoch: 0,
+            composed_chrome_shown: 0,
             size: SurfaceSize::Logical(init.initial_logical),
             scale,
             corner_radius: initial_corner_radius,

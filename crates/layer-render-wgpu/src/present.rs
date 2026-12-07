@@ -195,6 +195,8 @@ pub struct ViewportPresenter {
     camera_data: Option<[f32; 160]>,
     quarter_turns: u32,
     retention: TargetRetention,
+    overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, Vec<crate::pixel_rect::PixelRect>)>,
+    overlay_damage: Vec<crate::pixel_rect::PixelRect>,
     retained_image: Option<RetainedImage>,
     history: crate::present_damage::Retained,
     presented_view: Option<(ViewState, [f32; 4], u32, f32)>,
@@ -910,6 +912,8 @@ impl ViewportPresenter {
             camera_data: None,
             quarter_turns: 0,
             retention: TargetRetention::Discarded,
+            overlay: None,
+            overlay_damage: Vec::new(),
             retained_image: None,
             history: Default::default(),
             presented_drawing: None,
@@ -1071,9 +1075,16 @@ impl ViewportPresenter {
             && self.backdrop.as_ref().is_some_and(|backdrop|backdrop.pipelines().into_iter().all(crate::Deferred::ready))
     }
 
+    pub fn take_backdrop_changes(&mut self) -> Vec<[u32; 4]> {
+        self.backdrop.as_mut().map_or_else(Vec::new, |b| b.take_changes().into_iter()
+            .map(|r| [r.min_x(), r.min_y(), r.width(), r.height()]).collect())
+    }
+
     pub fn backdrop_frames(&self) -> [u64; 2] {
         self.backdrop.as_ref().map_or([0; 2], |b| b.frames())
     }
+
+    pub fn surface_color(&self) -> SdrSurfaceColor { self.color }
 
     pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine, SdrSurfaceColor)> {
         self.backdrop.as_ref()?.cached().map(|(texture, transform)| (texture, transform, self.color))
@@ -1096,6 +1107,12 @@ impl ViewportPresenter {
     }
     /// Pixels of the last presentation that ran the artwork shader.
     pub fn shaded_area_pixels(&self) -> u64 { self.shaded_area }
+
+    pub fn overlay(&mut self, overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, Vec<[u32; 4]>)>, damage: impl IntoIterator<Item = [u32; 4]>) {
+        let rect = |[x, y, width, height]: [u32; 4]| crate::pixel_rect::PixelRect::new(x, y, x + width, y + height);
+        self.overlay = overlay.map(|(pipeline, group, coverage)| (pipeline, group, coverage.into_iter().map(rect).collect()));
+        self.overlay_damage.extend(damage.into_iter().map(rect));
+    }
 
     /// Reset destination history on every swapchain reconfiguration.
     pub fn set_target_retention(&mut self, retention: TargetRetention) {
@@ -1707,6 +1724,9 @@ impl ViewportPresenter {
             previous.cursor = cursor;
             previous.picker = self.picker.bounds();
             previous.overviews.clone_from(&self.overviews);
+            for area in std::mem::take(&mut self.overlay_damage).into_iter().filter(|_| !full) {
+                crate::present_damage::add_region(&mut regions, area);
+            }
             (regions, full, content_damage, camera_changed && !restyled && !bindings_changed && !content)
         } else {
             (vec![crate::pixel_rect::PixelRect::full(extent)], true, None, false)
@@ -1898,6 +1918,14 @@ impl ViewportPresenter {
                         pass.set_scissor_rect(area.min_x(),area.min_y(),area.width(),area.height());
                         draw.draw(&self.recipes.transition,&mut pass,2);
                     }
+                }
+            }
+            if let Some((pipeline, group, coverage)) = self.overlay.as_ref().filter(|_| !overview_only) {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                for area in coverage.iter().map(|covered| covered.intersect(*repaint)).filter(|area| !area.is_empty()) {
+                    pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+                    pass.draw(0..3, 0..1);
                 }
             }
         }

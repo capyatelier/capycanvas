@@ -44,6 +44,7 @@ fn retired_context_capture_resolves_failure_without_changing_sources() {
 }
 
 use super::*;
+use crate::composed::PresentLayer;
 use crate::surface::OutputScale;
 
 pub(super) struct NoopWake;
@@ -2216,11 +2217,11 @@ impl QuietWorker {
     }
 
     fn start_with_viewport(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform) -> Self {
-        Self::start_with_first_present(extent, viewport, prepare_regions, platform, 0, |_| {})
+        Self::start_with_first_present(extent, viewport, prepare_regions, platform, 0, None, |_| {})
     }
 
     fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
-        epoch: u64, on_first_present: impl FnOnce(&mut Self)) -> Self {
+        epoch: u64, chrome: Option<Arc<dyn ComposedLayer>>, on_first_present: impl FnOnce(&mut Self)) -> Self {
         struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
@@ -2266,6 +2267,7 @@ impl QuietWorker {
             localization,
             None,
         ).unwrap();
+        if let Some(chrome) = chrome { worker.compose_chrome(chrome); }
         worker.geometry = Some(Geometry { epoch, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
         let view = ViewState { width_px: viewport[0], height_px: viewport[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2389,7 +2391,7 @@ impl QuietWorker {
 }
 
 fn paired_worker() -> QuietWorker {
-    QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, |harness| {
+    QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, None, |harness| {
         harness.submit_doc(&[], true);
         harness.worker.release_chrome(0)();
         harness.worker.release_canvas_epoch(2, 0);
@@ -2452,7 +2454,7 @@ fn a_chrome_only_change_on_a_still_canvas_presents_without_the_pairing_hold() {
 #[test]
 fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback() {
     use crate::glass::ChromeState;
-    let harness = QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, |harness| {
+    let harness = QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, None, |harness| {
         harness.submit_doc(&[], true);
         let worker = &harness.worker;
         let status = worker.chrome_status().clone();
@@ -3103,4 +3105,102 @@ fn a_worker_step_submits_at_most_one_queued_capture_and_delivers_at_most_one_rea
     }
     let failures: Vec<_> = results.into_iter().flatten().filter_map(Result::err).collect();
     assert!(failures.is_empty(), "every capture reads back: {failures:?}");
+}
+
+const COMPOSED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const COMPOSED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT.union(wgpu::TextureUsages::TEXTURE_BINDING);
+
+#[derive(Default)]
+struct PublishedLayer {
+    frame: std::sync::Mutex<Option<ComposedFrame>>,
+    present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+}
+
+impl PublishedLayer {
+    fn publish(&self, texture: &wgpu::Texture, geometry: u64) {
+        {
+            let mut frame = self.frame.lock().unwrap();
+            let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, revision, coverage: Vec::new() });
+        }
+        let present = self.present.lock().unwrap().clone();
+        if let Some(present) = present { present(); }
+    }
+}
+
+struct UncoveredOverlay;
+
+impl ComposedOverlay for UncoveredOverlay {
+    fn targets(&self, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> bool { true }
+    fn bind(&mut self, _: &wgpu::Device, _: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> { None }
+    fn to_buffer(&self, rect: [u32; 4], _: &wgpu::Texture) -> [u32; 4] { rect }
+}
+
+impl ComposedLayer for PublishedLayer {
+    fn composes(&self) -> bool { true }
+    fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+    fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+    fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+    fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
+}
+
+#[test]
+fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome"), size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    for geometry in [0, 1] {
+        chrome.publish(&texture, geometry);
+        assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "UI frame {geometry} presents through the idle canvas");
+    }
+    let frame = chrome.latest().unwrap();
+    assert!(frame.shows_over(1) && !frame.shows_over(2), "a canvas frame waits only for UI laid out for its geometry");
+    harness.stop();
+}
+
+#[test]
+fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
+    struct Idle;
+    impl WakeHost for Idle {
+        fn wake_canvas(&self) {}
+        fn chrome_ready(&self, _: u64) {}
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+    }
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("launch cover"), size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let (presented, presented_rx) = mpsc::channel();
+    let platform = CanvasPlatform::test();
+    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()), None, Arc::new(Idle), Default::default(), localization, None).unwrap();
+    let chrome = Arc::new(PublishedLayer::default());
+    worker.compose_chrome(chrome.clone());
+    chrome.publish(&texture, 0);
+    assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the launch cover presents before the canvas has a document");
+    drop(worker.stop());
+}
+
+#[test]
+fn backdrop_damage_the_ui_has_not_taken_stays_bounded() {
+    let mut untaken = Vec::new();
+    for frame in 0..1000u32 {
+        untaken = with_untaken_damage(vec![[frame % 97, 10, 4, 4], [200, frame % 31, 8, 2]], &mut untaken);
+        assert!(untaken.len() <= UNTAKEN_BACKDROP_RECTS);
+    }
+    assert_eq!(bounding_rect(&untaken), [0, 0, 208, 32], "the canvas keeps the bounds of every change the UI has not taken");
 }

@@ -46,6 +46,9 @@ pub trait CompositorPlatform: Send + 'static {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
     }
+    fn composes_chrome(&self) -> bool {
+        false
+    }
     fn on_offscreen_present(
         &self,
         _device: &wgpu::Device,
@@ -120,6 +123,7 @@ pub struct BackdropFrame {
     pub color_space: ctk_render::SurfaceColorSpace,
     pub extent: [u32; 2],
     pub reprojection: [f32; 6],
+    pub damage: Vec<ctk_scene::PixelRect>,
 }
 
 pub trait BackdropSource: MaybeSend + MaybeSync + 'static {

@@ -1,0 +1,35 @@
+use ctk_loop::{MaybeSend, MaybeSync};
+use layer_render_wgpu::SdrSurfaceColor;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ComposedFrame {
+    pub texture: wgpu::Texture,
+    pub geometry: u64,
+    pub revision: u64,
+    pub coverage: Vec<[u32; 4]>,
+}
+
+impl ComposedFrame {
+    pub fn shows_over(&self, canvas_geometry: u64) -> bool {
+        self.geometry >= canvas_geometry
+    }
+}
+
+pub trait PresentLayer: Fn() + MaybeSend + MaybeSync {}
+
+impl<F: Fn() + MaybeSend + MaybeSync> PresentLayer for F {}
+
+pub trait ComposedLayer: MaybeSend + MaybeSync {
+    fn composes(&self) -> bool;
+    fn latest(&self) -> Option<ComposedFrame>;
+    fn take_damage(&self) -> Vec<[u32; 4]>;
+    fn present_with(&self, present: Arc<dyn PresentLayer>);
+    fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> Box<dyn ComposedOverlay>;
+}
+
+pub trait ComposedOverlay: MaybeSend {
+    fn targets(&self, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> bool;
+    fn bind(&mut self, device: &wgpu::Device, texture: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)>;
+    fn to_buffer(&self, rect: [u32; 4], texture: &wgpu::Texture) -> [u32; 4];
+}

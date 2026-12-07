@@ -184,6 +184,7 @@ pub(crate) struct BackdropBlur {
     region_buffer: Option<wgpu::Buffer>,
     uploaded: Arc<AtomicBool>,
     frames: [u64; 2],
+    changed: Vec<PixelRect>,
 }
 
 impl Recipes {
@@ -276,6 +277,7 @@ impl BackdropBlur {
             region_buffer: None,
             uploaded: Arc::new(AtomicBool::new(false)),
             frames: [0; 2],
+            changed: Vec::new(),
         }
     }
 
@@ -331,6 +333,10 @@ impl BackdropBlur {
 
     pub fn frames(&self) -> [u64; 2] {
         self.frames
+    }
+
+    pub fn take_changes(&mut self) -> Vec<PixelRect> {
+        std::mem::take(&mut self.changed)
     }
 
     pub fn cached(&self) -> Option<(&wgpu::Texture, Affine)> {
@@ -396,6 +402,7 @@ impl BackdropBlur {
         let levels = self.style.levels;
         if self.extent != extent || self.levels.len() + 1 != levels as usize {
             self.extent = extent;
+            self.changed = vec![PixelRect::full(extent)];
             let format = self.format;
             let texture = |shift: u32| {
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -571,6 +578,7 @@ impl BackdropBlur {
         self.document = Some(document);
         if self.reprojection != Affine::IDENTITY {
             self.reprojection = Affine::IDENTITY;
+            self.changed = vec![PixelRect::full(extent)];
             self.write_reprojection(uploads, encoder)?;
         }
         let damage = match damage {
@@ -624,6 +632,7 @@ impl BackdropBlur {
             return Ok(false);
         }
         self.frames[0] += 1;
+        self.changed.extend_from_slice(&work);
         self.compute(encoder, &work, viewport, timestamps.clone());
         for b in fresh {
             if !repaint.contains(&b) {
@@ -670,6 +679,7 @@ impl BackdropBlur {
         }
         self.age += 1;
         self.reprojection = relative;
+        self.changed = vec![PixelRect::full(self.extent)];
         self.write_reprojection(uploads, encoder)?;
         Ok(true)
     }

@@ -3483,3 +3483,114 @@ fn large_icons_get_their_own_texture_and_release_it_when_a_newer_size_replaces_i
     atlas.register(Arc::new(Dot));
     assert_eq!(atlas.take_released(), [second.texture_id]);
 }
+
+fn glass_scene(scale: f32) -> SceneTransaction {
+    let mut list = DisplayList::new(Size::new(600.0, 400.0), scale);
+    for (rect, mode) in [(Rect::new(80.0, 60.0, 200.0, 220.0), GlassMode::MovingOwnsBlur), (Rect::new(400.0, 60.0, 150.0, 150.0), GlassMode::StillContentBlur)] {
+        list.push(DrawCmd::GlassPanel {
+            rect, radii: Radii::uniform(TEST_SURFACE_RADIUS), shape: ShapeKind::Squircle, tint: [0.2, 0.2, 0.2, 0.7],
+            border_color: [1.0; 4], border_width: 1.0, mode, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+    }
+    let mut transforms = TransformTree::new();
+    transforms.resolve();
+    SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) }
+}
+
+#[test]
+fn a_canvas_change_redraws_only_the_moving_glass_it_reaches() {
+    let scene = glass_scene(2.0);
+    let px = |x, y, width, height| ctk_scene::PixelRect { x, y, width, height };
+    assert!(crate::glass_damage(&scene, &[]).is_empty());
+    assert!(crate::glass_damage(&scene, &[px(1000, 700, 40, 40)]).is_empty(), "a stroke outside every glass panel redraws no UI");
+    assert!(crate::glass_damage(&scene, &[px(820, 140, 100, 100)]).is_empty(), "still glass is blurred by the canvas frame, not the UI");
+    assert_eq!(crate::glass_damage(&scene, &[px(100, 100, 200, 200)]), vec![Rect::new(80.0, 60.0, 70.0, 90.0)],
+        "a stroke under moving glass redraws only its intersection with that panel");
+}
+
+fn filled_texture(device: &wgpu::Device, queue: &wgpu::Queue, extent: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages, texel: impl Fn(u32, u32) -> [u8; 4]) -> wgpu::Texture {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed test texture"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[],
+    });
+    let bytes: Vec<u8> = (0..extent[1]).flat_map(|y| (0..extent[0]).map(move |x| (x, y))).flat_map(|(x, y)| texel(x, y)).collect();
+    queue.write_texture(texture.as_image_copy(), &bytes,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: None },
+        wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 });
+    texture
+}
+
+#[test]
+fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
+    let (device, queue) = headless_device();
+    let canvas_extent = [64, 32];
+    let canvas_px = [40u8, 80, 160, 255];
+    let canvas = filled_texture(&device, &queue, canvas_extent, wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST, |_, _| canvas_px);
+    let chrome_texture = filled_texture(&device, &queue, [48, 32], crate::CHROME_FORMAT, crate::CHROME_USAGE | wgpu::TextureUsages::COPY_DST,
+        |x, _| if x < 16 { [0; 4] } else { [128, 0, 0, 128] });
+    let chrome = Arc::new(crate::ComposedChrome::default());
+    let presents = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    chrome.present_with({ let presents = presents.clone(); Arc::new(move || { presents.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
+    assert!(chrome.latest().is_none());
+    let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
+    chrome.publish(&chrome_texture, 1, &[], Vec::new());
+    assert_eq!(chrome.take_damage(), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
+    chrome.publish(&chrome_texture, 2, &[hover], Vec::new());
+    assert_eq!(chrome.take_damage(), vec![hover], "later UI frames damage only what they redrew");
+    assert!(chrome.take_damage().is_empty());
+    let frame = chrome.latest().unwrap();
+    assert_eq!((frame.geometry, frame.revision, presents.load(std::sync::atomic::Ordering::Acquire)), (2, 2, 2), "each UI frame asks the canvas to present");
+
+    let mut overlay = crate::ChromeOverlay::new(&device, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, 0);
+    let view = canvas.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (pipeline, group) = overlay.bind(&device, &frame.texture).unwrap();
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("canvas frame"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &view, resolve_target: None, depth_slice: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    });
+    pass.set_pipeline(&pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    queue.submit([encoder.finish()]);
+    let pixels = readback_rgba8(&device, &queue, &canvas, canvas_extent);
+    let over = |ui: u8, c: u8| (f32::from(ui) + f32::from(c) * (1.0 - 128.0 / 255.0)).round() as i32;
+    let expected_ui = [over(128, canvas_px[0]), over(0, canvas_px[1]), over(0, canvas_px[2]), 255];
+    for (x, expected) in [(4, canvas_px.map(i32::from)), (30, expected_ui), (60, canvas_px.map(i32::from))] {
+        let got = px_at(&pixels, canvas_extent[0], x, 10).map(i32::from);
+        assert!(got.iter().zip(expected).all(|(g, e)| (g - e).abs() <= 1), "x {x}: got {got:?}, expected {expected:?}");
+    }
+
+    for (format, space) in [
+        (wgpu::TextureFormat::Bgra8Unorm, SurfaceColorSpace::DisplayP3),
+        (wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::ExtendedLinearSrgb),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::ExtendedSrgb),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::WindowsScrgb),
+        (wgpu::TextureFormat::Rgba16Float, SurfaceColorSpace::Bt2100Pq),
+    ] {
+        for turns in 0..4 {
+            assert!(crate::ChromeOverlay::new(&device, format, space, turns).targets(format, space, turns));
+        }
+    }
+}
+
+#[test]
+fn ui_coverage_is_disjoint_tiles_around_the_ui_and_leaves_the_canvas_out() {
+    let scene = glass_scene(2.0);
+    let coverage = crate::chrome_coverage(&scene, [1200, 800]);
+    let area = |r: &ctk_scene::PixelRect| u64::from(r.width) * u64::from(r.height);
+    for (i, a) in coverage.iter().enumerate() {
+        assert!(coverage[i + 1..].iter().all(|b| a.intersect(*b).is_empty()), "{a:?} overlaps another rect, so the UI would blend twice");
+    }
+    for panel in [ctk_scene::PixelRect { x: 160, y: 120, width: 400, height: 440 }, ctk_scene::PixelRect { x: 800, y: 120, width: 300, height: 300 }] {
+        assert_eq!(coverage.iter().map(|r| area(&r.intersect(panel))).sum::<u64>(), area(&panel), "every panel pixel is covered");
+    }
+    assert!(coverage.iter().all(|r| r.intersect(ctk_scene::PixelRect { x: 0, y: 700, width: 1200, height: 100 }).is_empty()), "the canvas below the panels is not blended");
+}

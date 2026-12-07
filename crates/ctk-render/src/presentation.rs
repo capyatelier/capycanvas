@@ -229,13 +229,13 @@ impl CrossFade {
     }
 }
 
-struct TexelPipeline {
+pub(crate) struct TexelPipeline {
     layout: wgpu::BindGroupLayout,
     slot: Arc<PipelineSlot>,
 }
 
 impl TexelPipeline {
-    fn new(
+    pub(crate) fn new(
         device: &wgpu::Device, host: &PipelineHost, label: &str, source: String, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -268,8 +268,15 @@ impl TexelPipeline {
         Self { layout, slot }
     }
 
-    fn get(&self) -> Option<&wgpu::RenderPipeline> {
+    pub(crate) fn get(&self) -> Option<&wgpu::RenderPipeline> {
         self.slot.get()
+    }
+
+    pub(crate) fn bind(&self, device: &wgpu::Device, label: &str, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label), layout: &self.layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }],
+        })
     }
 
     fn binding(&self, device: &wgpu::Device, label: &str, size: wgpu::Extent3d, format: wgpu::TextureFormat) -> (wgpu::TextureView, wgpu::BindGroup) {
@@ -279,10 +286,7 @@ impl TexelPipeline {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(label), layout: &self.layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
-        });
+        let group = self.bind(device, label, &view);
         (view, group)
     }
 }

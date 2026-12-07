@@ -1,6 +1,7 @@
 //! Bounded frame handoff and canvas GPU/WSI owner. No GTK calls on the worker.
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
+    composed::{ComposedFrame, ComposedLayer, ComposedOverlay},
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
@@ -56,6 +57,7 @@ pub struct PublishedBackdrop {
     pub reprojection: layer_core::Affine,
     pub extent: [u32; 2],
     pub revision: u64,
+    pub damage: Vec<[u32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +91,22 @@ pub struct SurfaceProbeInfo {
     pub buffer_extent: [u32; 2],
     pub maximum_frame_latency: u32,
     pub swap_chain_addresses: Vec<String>,
+}
+
+const UNTAKEN_BACKDROP_RECTS: usize = 8;
+
+type ComposedDraw = (wgpu::RenderPipeline, wgpu::BindGroup, Vec<[u32; 4]>, Vec<[u32; 4]>);
+
+fn with_untaken_damage(mut damage: Vec<[u32; 4]>, untaken: &mut Vec<[u32; 4]>) -> Vec<[u32; 4]> {
+    damage.append(untaken);
+    if damage.len() > UNTAKEN_BACKDROP_RECTS { vec![bounding_rect(&damage)] } else { damage }
+}
+
+fn bounding_rect(rects: &[[u32; 4]]) -> [u32; 4] {
+    let [x0, y0, x1, y1] = rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |[x0, y0, x1, y1], &[x, y, w, h]| {
+        [x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)]
+    });
+    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
 fn wake_canvas(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
@@ -905,6 +923,7 @@ enum Command {
     Frame(Box<Frame>, Option<Presentation>),
     Wake,
     CanvasFrameOffered,
+    ComposeChrome(Arc<dyn ComposedLayer>),
     PreparationReady,
     Present(Option<Presentation>),
     ReleaseChrome(u64),
@@ -1211,6 +1230,11 @@ impl RenderWorker {
         self.clock.release_presentations();
     }
     pub fn wake_canvas_pair(&self) { let _ = self.send(Command::CanvasFrameOffered); }
+    pub fn compose_chrome(&self, chrome: Arc<dyn ComposedLayer>) {
+        let (commands, report) = (self.commands.clone(), self.report.clone());
+        chrome.present_with(Arc::new(move || if commands.send(Command::CanvasFrameOffered).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
+        let _ = self.send(Command::ComposeChrome(chrome));
+    }
     pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
         let _ = self.send(Command::ReleaseCanvasEpoch { geometry, chrome });
     }
@@ -2396,6 +2420,9 @@ struct Worker {
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
     backdrop: Arc<std::sync::Mutex<Option<PublishedBackdrop>>>,
+    chrome_layer: Option<Arc<dyn ComposedLayer>>,
+    chrome_overlay: Option<Box<dyn ComposedOverlay>>,
+    shown_chrome: u64,
     navigator: NavigatorSurface,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
     latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
@@ -2417,6 +2444,7 @@ struct Worker {
     checked_generation: u64,
     screen_reported: Option<u64>,
     last_publish: web_time::Instant,
+    last_canvas_draw: web_time::Instant,
     chrome: ChromeHandoff,
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
@@ -2544,7 +2572,7 @@ impl Worker {
             if let Some(frame) = self.launch_frame.take_presented() {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
-            if self.child.take_initial_commit() && self.geometry_hold.is_none() {
+            if self.chrome.first == FirstChrome::Submitted && self.geometry_hold.is_none() && self.child.take_initial_commit() {
                 self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
@@ -2639,8 +2667,10 @@ impl Worker {
                 }
             };
             if queued.is_none() {
-                if self.pending_present && self.renderer.has_presentable_frame() {
-                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                if self.pending_present && self.renderer.has_presentable_frame() || self.chrome_unshown() {
+                    if self.presents_chrome_alone() {
+                        self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                    }
                 } else {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                 }
@@ -3039,6 +3069,10 @@ impl Worker {
                 }
                 Command::Wake => (),
                 Command::CanvasFrameOffered => self.pending_present = true,
+                Command::ComposeChrome(chrome) => {
+                    self.chrome_layer = Some(chrome);
+                    self.pending_present = self.last_view.is_some();
+                }
                 Command::PreparationReady => {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     self.check_backing_publications();
@@ -3276,6 +3310,9 @@ impl Worker {
             surround: [0.; 4],
             geometry: None,
             geometry_changed: false,
+            chrome_layer: None,
+            chrome_overlay: None,
+            shown_chrome: 0,
             wake,
             backdrop,
             navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
@@ -3299,6 +3336,7 @@ impl Worker {
             checked_generation: 0,
             screen_reported: None,
             last_publish: web_time::Instant::now(),
+            last_canvas_draw: web_time::Instant::now(),
             chrome: ChromeHandoff::default(),
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
@@ -3334,7 +3372,7 @@ impl Worker {
         let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
             else if self.child.watching_display() || self.screen_check.is_some() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
-        screen.into_iter().chain(self.color_deadline()).min()
+        screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp)).min()
     }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
@@ -3672,6 +3710,7 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))]
         timing.mark(0);
         if !frame.present {return Ok(true);}
+        self.last_canvas_draw = web_time::Instant::now();
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
@@ -3686,6 +3725,43 @@ impl Worker {
         self.child.observe_draw_work(draw_start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         Ok(true)
     }
+    fn canvas_quiet_after(&self) -> Duration {
+        Duration::from_nanos(2 * self.clock.period())
+    }
+
+    fn chrome_quiet_deadline(&self, stamp: Stamp) -> Option<u64> {
+        let quiet_at = stamp.ns(self.last_canvas_draw + self.canvas_quiet_after());
+        (self.chrome_unshown() && quiet_at > stamp.ns).then_some(quiet_at)
+    }
+
+    fn chrome_unshown(&self) -> bool {
+        self.composed_chrome().and_then(|chrome| chrome.latest()).is_some_and(|frame| frame.revision != self.shown_chrome)
+    }
+
+    fn presents_chrome_alone(&self) -> bool {
+        self.composed_chrome().is_none() || self.last_canvas_draw.elapsed() >= self.canvas_quiet_after()
+    }
+
+    fn composed_chrome(&self) -> Option<Arc<dyn ComposedLayer>> {
+        self.chrome_layer.clone().filter(|chrome| chrome.composes())
+    }
+
+    fn chrome_overlay(&mut self) -> Option<ComposedDraw> {
+        let chrome = self.composed_chrome()?;
+        let frame = chrome.latest()?;
+        self.shown_chrome = frame.revision;
+        let (format, color, turns) = (self.config.format, self.presenter.surface_color(), self.presenter.quarter_turns());
+        let overlay = match self.chrome_overlay.take() {
+            Some(overlay) if overlay.targets(format, color, turns) => overlay,
+            _ => chrome.overlay(self.renderer.device(), format, color, turns),
+        };
+        let overlay = self.chrome_overlay.insert(overlay);
+        let to_buffer = |rects: Vec<[u32; 4]>| rects.into_iter().map(|rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
+        let (damage, coverage) = (to_buffer(chrome.take_damage()), to_buffer(frame.coverage.clone()));
+        let (pipeline, group) = overlay.bind(self.renderer.device(), &frame.texture)?;
+        Some((pipeline, group, coverage, damage))
+    }
+
     fn configure_surface(&mut self) {
         let shared = self.config.present_mode == wgpu::PresentMode::SharedDemandRefresh;
         self.config.usage = if shared { wgpu::TextureUsages::RENDER_ATTACHMENT } else { self.presentation.navigation_usage };
@@ -3764,6 +3840,22 @@ impl Worker {
         }
         if self.geometry_hold.is_some() { return Ok(()); }
         if self.chrome.release_unheld() { self.child.synchronize(false)?; }
+        if let Some(chrome) = self.composed_chrome() {
+            let Some(frame) = chrome.latest() else {
+                self.pending_present = false;
+                return Ok(());
+            };
+            let canvas_ready = self.chrome.can_present() && self.presenter.pipelines_ready(&self.renderer) && self.presenter.chrome_ready();
+            match self.last_view.filter(|_| canvas_ready && self.renderer.has_presentable_frame()) {
+                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch)) => {
+                    self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                }
+                Some(_) => self.pending_present = false,
+                None if frame.revision != self.shown_chrome => self.present_ui_alone(&frame)?,
+                None => (),
+            }
+            return Ok(());
+        }
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
         let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
@@ -3792,6 +3884,42 @@ impl Worker {
                 self.geometry_changed = false;
             }
         }
+        Ok(())
+    }
+
+    fn present_ui_alone(&mut self, frame: &ComposedFrame) -> Result<(), String> {
+        let view = ViewState { width_px: frame.texture.width(), height_px: frame.texture.height(), document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        let Some(target) = self.acquire_target(view)? else { return Ok(()) };
+        let target_view = target.texture().create_view(&Default::default());
+        let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
+        let overlay = self.chrome_overlay();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("UI before the first canvas frame"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view, resolve_target: None, depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        if let Some((pipeline, group, _, _)) = &overlay {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        self.renderer.submit_commands([encoder.finish()]);
+        drop(target_view);
+        let presented = match target {
+            AcquiredCanvasTarget::Surface(surface_texture) => {
+                let (mut surface_texture, queue) = (Some(surface_texture), self.renderer.queue());
+                self.child.present_attached(&mut || if let Some(surface_texture) = surface_texture.take() { queue.present(surface_texture); })
+            }
+            AcquiredCanvasTarget::Offscreen(_) => {
+                self.child.on_offscreen_present([view.width_px, view.height_px]);
+                true
+            }
+        };
+        if !presented { self.shown_chrome = 0; }
         Ok(())
     }
 
@@ -3903,6 +4031,10 @@ impl Worker {
             .renderer
             .device()
             .create_command_encoder(&Default::default());
+        match self.chrome_overlay() {
+            Some((pipeline, group, coverage, damage)) => self.presenter.overlay(Some((pipeline, group, coverage)), damage),
+            None => self.presenter.overlay(None, []),
+        }
         self.presenter
             .encode(&self.renderer, &mut encoder, &view, camera, surround)
             .map_err(error)?;
@@ -3926,6 +4058,7 @@ impl Worker {
             timing.mark(1);
         }
         self.renderer.submit_commands([commands]);
+        let mut damage = self.presenter.take_backdrop_changes();
         let published = self.presenter.cached_backdrop().map(|(texture, reprojection, color_space)| {
             self.backdrop_revision += 1;
             let size = texture.size();
@@ -3935,9 +4068,13 @@ impl Worker {
                 reprojection,
                 extent: [size.width, size.height],
                 revision: self.backdrop_revision,
+                damage: Vec::new(),
             }
         });
-        if let Ok(mut slot) = self.backdrop.lock() { *slot = published; }
+        if let Ok(mut slot) = self.backdrop.lock() {
+            if let Some(untaken) = slot.as_mut() { damage = with_untaken_damage(damage, &mut untaken.damage); }
+            *slot = published.map(|published| PublishedBackdrop { damage, ..published });
+        }
         self.present_navigator()?;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {

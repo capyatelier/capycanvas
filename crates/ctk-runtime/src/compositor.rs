@@ -41,6 +41,12 @@ impl PendingSceneDamage {
         }
     }
 
+    fn merge_rects(&mut self, rects: Vec<Rect>) {
+        if !self.full_redraw {
+            self.dirty_rects.extend(rects);
+        }
+    }
+
     fn is_empty(&self) -> bool {
         !self.full_redraw && self.dirty_rects.is_empty()
     }
@@ -163,28 +169,34 @@ enum CompositorTarget {
         format: wgpu::TextureFormat,
         texture: Option<wgpu::Texture>,
     },
+    Composed {
+        chrome: Arc<ctk_render::ComposedChrome>,
+        texture: Option<wgpu::Texture>,
+    },
 }
 
 enum AcquiredCompositorFrame {
     Surface(wgpu::SurfaceTexture),
     Offscreen(wgpu::Texture),
+    Composed(wgpu::Texture, Arc<ctk_render::ComposedChrome>),
 }
 
 impl AcquiredCompositorFrame {
     fn texture(&self) -> &wgpu::Texture {
         match self {
             Self::Surface(frame) => &frame.texture,
-            Self::Offscreen(texture) => texture,
+            Self::Offscreen(texture) | Self::Composed(texture, _) => texture,
         }
     }
 
     fn buffer_age(&self) -> u32 {
         match self {
             Self::Surface(frame) => frame.buffer_age(),
-            Self::Offscreen(_) => 1,
+            Self::Offscreen(_) | Self::Composed(..) => 1,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present(
         self,
         device: &wgpu::Device,
@@ -193,8 +205,13 @@ impl AcquiredCompositorFrame {
         slot: Option<PopupSlot>,
         physical_extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
+        (geometry, ui_damage, coverage): (u64, &[PixelRect], Vec<PixelRect>),
     ) -> bool {
         match self {
+            Self::Composed(texture, chrome) => {
+                chrome.publish(&texture, geometry, ui_damage, coverage);
+                true
+            }
             Self::Surface(frame) => {
                 let mut frame = Some(frame);
                 platform.present_attached(&mut || {
@@ -221,14 +238,14 @@ impl CompositorTarget {
     fn time_next_present(&self, seq: u64) -> bool {
         match self {
             Self::Surface(surface) => time_hal_ui_present(surface, seq),
-            Self::Offscreen { .. } => false,
+            Self::Offscreen { .. } | Self::Composed { .. } => false,
         }
     }
 
     fn past_presentations(&self) -> Vec<crate::pacing::PresentedFrame> {
         match self {
             Self::Surface(surface) => past_hal_ui_presentations(surface),
-            Self::Offscreen { .. } => Vec::new(),
+            Self::Offscreen { .. } | Self::Composed { .. } => Vec::new(),
         }
     }
 
@@ -236,20 +253,11 @@ impl CompositorTarget {
         match self {
             Self::Surface(surface) => surface.configure(device, config),
             Self::Offscreen { format, texture } => {
-                *texture = Some(device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("ui offscreen target"),
-                    size: wgpu::Extent3d {
-                        width: config.width.max(1),
-                        height: config.height.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: *format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                }));
+                *texture = Some(retained_target(device, config, "ui offscreen target", *format,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC));
+            }
+            Self::Composed { texture, .. } => {
+                *texture = Some(retained_target(device, config, "ui composed into canvas", ctk_render::CHROME_FORMAT, ctk_render::CHROME_USAGE));
             }
         }
     }
@@ -282,8 +290,24 @@ impl CompositorTarget {
             Self::Offscreen { texture, .. } => {
                 texture.clone().map(AcquiredCompositorFrame::Offscreen)
             }
+            Self::Composed { texture, chrome } => {
+                texture.clone().map(|texture| AcquiredCompositorFrame::Composed(texture, Arc::clone(chrome)))
+            }
         }
     }
+}
+
+fn retained_target(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, label: &str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: config.width.max(1), height: config.height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
 }
 
 pub struct PendingPopupConfigure {
@@ -658,6 +682,7 @@ impl PooledPopupState {
             Some(self.slot),
             extent.physical,
             &damage,
+            (0, &[], Vec::new()),
         );
         platform.flush();
 
@@ -993,7 +1018,17 @@ impl<App: CtkApp> CompositorLoop<App> {
     ) -> Result<Self, String> {
         let instance = gpu_factory.create_instance();
         let (gpu, main_target, format, alpha_mode, present_mode, output) =
-            if let Some(offscreen_format) = platform.offscreen_format() {
+            if platform.composes_chrome() {
+                shared.composed_chrome.compose();
+                (
+                    gpu_factory.create_headless(&instance)?,
+                    CompositorTarget::Composed { chrome: Arc::clone(&shared.composed_chrome), texture: None },
+                    ctk_render::CHROME_FORMAT,
+                    wgpu::CompositeAlphaMode::PreMultiplied,
+                    wgpu::PresentMode::Mailbox,
+                    SurfaceOutput::default(),
+                )
+            } else if let Some(offscreen_format) = platform.offscreen_format() {
                 let gpu = gpu_factory.create_headless(&instance)?;
                 (
                     gpu,
@@ -1365,6 +1400,15 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.dirty = true;
         }
 
+        let backdrop_opt = self.backdrop_source.as_ref().and_then(|src| src.latest());
+        if let (Some(backdrop), Some(frame)) = (backdrop_opt.as_ref(), self.latest_frame.as_ref()) {
+            let glass = ctk_render::glass_damage(&frame.scene, &backdrop.damage);
+            if !glass.is_empty() {
+                self.pending_damage.merge_rects(glass);
+                self.dirty = true;
+            }
+        }
+
         let cur_font_epoch = self.resident_fonts.epoch();
         if cur_font_epoch != self.font_epoch && self.resident_fonts.is_ready() {
             let (font_cx, ep, _) = self.resident_fonts.snapshot_font_context();
@@ -1388,7 +1432,8 @@ impl<App: CtkApp> CompositorLoop<App> {
         let mut wait_deadline_ns: Option<u64> = None;
 
         let live_geometry = self.shared.shell.layout.load().geometry_epoch;
-        let paired = self.shared.canvas_geometry.pending_pair();
+        let composed = matches!(self.main_target, CompositorTarget::Composed { .. });
+        let paired = if composed { None } else { self.shared.canvas_geometry.pending_pair() };
         let render_frame = paired.as_ref().map(|p| &p.frame).or(self.latest_frame.as_ref());
         let rendering_earlier_pair = paired.as_ref().is_some_and(|p| self.latest_frame.as_ref().is_none_or(|latest| latest.scene_seq != p.frame.scene_seq));
         let ready_configure = paired.as_ref().map(|pair| pair.configure).or_else(|| {
@@ -1397,7 +1442,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 cfg.generation == live_geometry && frame.canvas_epoch.geometry == cfg.generation
             })
         });
-        let canvas_requires_commit = render_frame.is_some_and(|frame| self.shared.canvas_geometry.requires_commit(frame.canvas_epoch));
+        let canvas_requires_commit = !composed && render_frame.is_some_and(|frame| self.shared.canvas_geometry.requires_commit(frame.canvas_epoch));
         let slot_open = if ready_configure.is_none() {
             false
         } else if !self.has_presented_once {
@@ -1440,14 +1485,14 @@ impl<App: CtkApp> CompositorLoop<App> {
             return Some(until_ns);
         }
 
-        if slot_open && paired.is_none() && let (Some(frame), Some(cfg)) = (render_frame, ready_configure) {
+        if slot_open && !composed && paired.is_none() && let (Some(frame), Some(cfg)) = (render_frame, ready_configure) {
             self.shared.canvas_geometry.offer_frame(CanvasPair {
                 frame: Arc::clone(frame), configure: cfg,
                 input_ns: self.dirty_input_ns, ui_build_ns: self.latest_ui_build_ns,
             });
         }
         let ready = ready_configure.filter(|_| slot_open && render_frame.is_some_and(|frame| {
-            self.shared.canvas_geometry.can_commit(frame.canvas_epoch)
+            composed || self.shared.canvas_geometry.can_commit(frame.canvas_epoch)
         }));
         let Some(cfg) = ready else {
             if parent_commit_only && self.has_presented_once && self.configure.pending.is_none() {
@@ -1561,7 +1606,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         };
 
         let canvas_epoch = render_frame.expect("ready frame").canvas_epoch;
-        if !self.shared.canvas_geometry.requires_commit(canvas_epoch) && !scene_needs_present(
+        if !canvas_requires_commit && !scene_needs_present(
             self.has_presented_once,
             needs_reconfig,
             force_full,
@@ -1590,13 +1635,15 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         if paired.is_none() && cfg.generation != self.shared.shell.layout.load().geometry_epoch { return RUN_AGAIN; }
         let gate = &self.shared.canvas_geometry;
-        let Some((commit, frame)) = gate.acquire_frame_for_pair(canvas_epoch, paired.as_ref(), || {
+        let acquire = || {
             self.main_target.acquire(&self.device, make_config, || {
                 self.driver.damage.clear();
                 self.pending_damage.mark_full();
                 self.shared.telemetry.swapchain_reconfigures.fetch_add(1, Ordering::AcqRel);
             })
-        }) else { return RUN_AGAIN };
+        };
+        let acquired = if composed { Some(gate.acquire_unpaired(acquire)) } else { gate.acquire_frame_for_pair(canvas_epoch, paired.as_ref(), acquire) };
+        let Some((commit, frame)) = acquired else { return RUN_AGAIN };
         let Some(frame) = frame else {
             return failed_acquire_backoff(
                 submitted_slot_ns,
@@ -1615,7 +1662,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             .texture()
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let backdrop_opt = self.backdrop_source.as_ref().and_then(|src| src.latest());
         let backdrop_view = backdrop_opt.as_ref().map(|b| {
             b.texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
@@ -1675,6 +1721,12 @@ impl<App: CtkApp> CompositorLoop<App> {
                 .collect()
         };
 
+        let coverage = match composed {
+            false => Vec::new(),
+            true if self.motion.cross_fade_opacity(frame_start_ns).is_some() => vec![PixelRect::full(extent.swapchain)],
+            true => ctk_render::chrome_coverage(active_scene, extent.swapchain),
+        };
+        let ui_damage = if profile.full_redraw { vec![PixelRect::full(extent.swapchain)] } else { profile.present_damage.clone() };
         let mut attached = true;
         commit.present(|| {
             self.platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
@@ -1721,6 +1773,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 None,
                 extent.physical,
                 &present_damage,
+                (cfg.generation, &ui_damage, coverage),
             );
             self.platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
             self.platform.flush_main_commit();

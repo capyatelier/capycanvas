@@ -200,14 +200,18 @@ fn pq_to_linear_2020(encoded: vec3<f32>) -> vec3<f32> {
 }
 "#;
 
-pub(crate) fn resolve_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput, pq: bool, quarter_turns: u32) -> String {
+fn logical_texel(quarter_turns: u32) -> String {
     let texel = match quarter_turns % 4 {
         1 => "vec2<i32>(p.y, size.y - 1 - p.x)",
         2 => "vec2<i32>(size.x - 1 - p.x, size.y - 1 - p.y)",
         3 => "vec2<i32>(size.x - 1 - p.y, p.x)",
         _ => "p",
     };
-    let lookup = format!("fn logical_texel(p: vec2<i32>) -> vec2<i32> {{ let size = vec2<i32>(textureDimensions(working)); return {texel}; }}");
+    format!("fn logical_texel(p: vec2<i32>) -> vec2<i32> {{ let size = vec2<i32>(textureDimensions(working)); return {texel}; }}")
+}
+
+pub(crate) fn resolve_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput, pq: bool, quarter_turns: u32) -> String {
+    let lookup = logical_texel(quarter_turns);
     if pq {
         format!("{}\n{lookup}", resolve_pq_shader(format, output))
     } else {
@@ -260,17 +264,41 @@ const RESOLVE_WGSL: &str = r#"
 }
 "#;
 
+pub(crate) fn overlay_shader(format: wgpu::TextureFormat, color_space: SurfaceColorSpace, quarter_turns: u32) -> String {
+    format!("{}\n{}\n{OVERLAY_WGSL}", encode_prelude(format, color_space), logical_texel(quarter_turns))
+}
+
+const OVERLAY_WGSL: &str = r#"
+@group(0) @binding(0) var working: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let corners = array(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
+    return vec4(corners[i], 0., 1.);
+}
+@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let texel = logical_texel(vec2<i32>(p.xy));
+    let size = vec2<i32>(textureDimensions(working));
+    if any(texel < vec2<i32>(0)) || any(texel >= size) { return vec4<f32>(0.0); }
+    let sample = textureLoad(working, texel, 0);
+    if sample.a <= 0.0 { return vec4<f32>(0.0); }
+    return vec4<f32>(encode_ui_rgb(sample.rgb / sample.a) * sample.a, sample.a);
+}
+"#;
+
 fn output_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
+    format!("{BASE_COLOR_WGSL}\n{}", encode_prelude(format, color_space))
+}
+
+fn encode_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
     let output_linear = format.is_srgb()
         || matches!(color_space, SurfaceColorSpace::ExtendedLinearSrgb | SurfaceColorSpace::WindowsScrgb);
     let output_pq = color_space == SurfaceColorSpace::Bt2100Pq;
     let output_p3 = color_space == SurfaceColorSpace::DisplayP3;
     if !output_linear && !output_pq && !output_p3 {
-        return format!("{BASE_COLOR_WGSL}\n{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
+        return format!("{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
     }
     let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb { 2.5375_f32 } else { 1.0_f32 };
     format!(
-        "{BASE_COLOR_WGSL}\n{TRANSFER_WGSL}\n\
+        "{TRANSFER_WGSL}\n\
 const OUTPUT_LINEAR: bool = {output_linear};\n\
 const OUTPUT_PQ: bool = {output_pq};\n\
 const OUTPUT_P3: bool = {output_p3};\n\
