@@ -36,21 +36,31 @@ const cdp = await launchChrome([
     cdp.report(event.params.args.map(arg => arg.value || arg.description).join(' '));
   if (event.method === 'Runtime.exceptionThrown') cdp.report(event.params.exceptionDetails.exception?.description || event.params.exceptionDetails.text);
 }});
+const safariResizeObserver = `delete ResizeObserverEntry.prototype.devicePixelContentBoxSize;
+const observe = ResizeObserver.prototype.observe;
+ResizeObserver.prototype.observe = function (target, options) {
+  if (options?.box === 'device-pixel-content-box') throw new TypeError('Type error');
+  return observe.call(this, target, options);
+};`;
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
-  const loaded = cdp.once('Page.loadEventFired', 60000);
-  await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
-  await loaded;
-  const [launched, remaining] = await cdp.evaluate('window.teardown.then(counts => [...counts])');
-  assert.ok(launched > 0, 'the shell attached its canvases');
-  assert.equal(remaining, 0, 'the shell detached its canvases before teardown finished');
-  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased'])
-    await cdp.call('Input.dispatchMouseEvent', {type, x: 50, y: 50, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1});
-  await new Promise(resolve => setTimeout(resolve, 300));
-  assert.deepEqual(cdp.errors, []);
-  console.log(`Teardown smoke: ${launched} canvases attached, none left once the shell exit completed`);
+  for (const [browser, script] of [['Chromium', ''], ['Safari', safariResizeObserver]]) {
+    const {identifier} = await cdp.call('Page.addScriptToEvaluateOnNewDocument', {source: script});
+    const loaded = cdp.once('Page.loadEventFired', 60000);
+    await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
+    await loaded;
+    const [launched, remaining] = await cdp.evaluate('window.teardown.then(counts => [...counts])');
+    assert.ok(launched > 0, `${browser}: the shell attached its canvases`);
+    assert.equal(remaining, 0, `${browser}: the shell detached its canvases before teardown finished`);
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased'])
+      await cdp.call('Input.dispatchMouseEvent', {type, x: 50, y: 50, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1});
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.deepEqual(cdp.errors, [], browser);
+    await cdp.call('Page.removeScriptToEvaluateOnNewDocument', {identifier});
+    console.log(`Teardown smoke (${browser}): ${launched} canvases attached, none left once the shell exit completed`);
+  }
 } finally {
   await cdp.close();
   server.close();

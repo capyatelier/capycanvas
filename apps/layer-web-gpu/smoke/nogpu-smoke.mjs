@@ -32,6 +32,7 @@ const firefox = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefo
 const withoutWebGpu = `Object.defineProperty(Navigator.prototype, 'gpu', {get: () => undefined, configurable: true});`;
 const withoutAdapter = `navigator.gpu.requestAdapter = async () => null;`;
 const withoutDevice = `GPUAdapter.prototype.requestDevice = () => Promise.reject(new DOMException('No device', 'OperationError'));`;
+const cannotCompile = `for (const name of ['instantiateStreaming', 'instantiate']) WebAssembly[name] = () => Promise.reject(new WebAssembly.CompileError('Out of memory compiling the app'));`;
 const secure = `http://127.0.0.1:${server.address().port}/`;
 const insecure = `http://insecure.test:${server.address().port}/`;
 const linuxMessage = 'Google Chrome on Linux doesn’t support WebGPU with Vulkan on your graphics card yet.';
@@ -43,6 +44,8 @@ const scenarios = [
   {name: 'iPhone', userAgent: iphone, platform: 'iPhone', script: withoutWebGpu, url: secure, message: 'Update iOS or iPadOS to 26 or later, then reopen this page in Safari.'},
   {name: 'Android', userAgent: android, platform: 'Linux armv81', script: withoutWebGpu, url: secure, message: 'Update Chrome and Android, then reopen this page in Chrome.'},
   {name: 'Firefox on Linux', userAgent: firefox, platform: 'Linux x86_64', script: withoutWebGpu, url: secure, message: genericMessage},
+  {name: 'a browser that cannot compile the app', userAgent: linuxChrome, platform: 'Linux x86_64', script: cannotCompile, url: secure,
+    message: 'Capy Canvas couldn’t open. Reload the page, and update your browser if it happens again.', uncaught: 'Out of memory compiling the app'},
   {name: 'an insecure address', userAgent: linuxChrome, platform: 'Linux x86_64', script: '', url: insecure, message: 'Open Capy Canvas from a secure https:// link.'},
 ];
 const themes = {dark: {background: 'rgb(51, 51, 51)', mark: 'rgb(250, 250, 251)'}, light: {background: 'rgb(184, 184, 184)', mark: 'rgb(46, 46, 50)'}};
@@ -94,7 +97,9 @@ try {
     await hide('launch-notice', false);
     assert.notEqual(both, withoutMark, `${name}: the icon is painted`);
     assert.notEqual(both, withoutNotice, `${name}: the message is painted`);
-    assert.deepEqual(cdp.errors, [], name);
+    const errors = cdp.errors.splice(0);
+    assert.ok(errors.every(error => scenario.uncaught && error.includes(scenario.uncaught)), `${name}: ${errors.join('; ')}`);
+    assert.equal(errors.length > 0, Boolean(scenario.uncaught), `${name}: an uncaught failure is logged only when the scenario expects one`);
   }
   console.log(`No-WebGPU smoke: ${scenarios.length} cases in light and dark show the icon with one message below it and log no errors`);
 } finally {

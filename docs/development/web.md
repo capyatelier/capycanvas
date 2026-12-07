@@ -53,15 +53,17 @@ closes it with Escape, a press on its owner and a press outside, and checks that
 the UI presents each change;
 `node apps/layer-web-gpu/smoke/nogpu-smoke.mjs` loads the page with WebGPU missing,
 without an adapter or device, on iOS, Android, Linux Chrome, another browser and
-an insecure address, and checks that the app icon and one message show in light
-and dark with no console errors;
+an insecure address, and with Wasm compilation failing, and checks that the app
+icon and one message show in light and dark with no console errors beyond the
+failure it injected;
 `node apps/layer-web-gpu/smoke/package-smoke.mjs` runs the release package (see [packaging](web-packaging.md#preview-and-test));
 `node apps/layer-web-gpu/smoke/splash-smoke.mjs` loads the page with a saved theme
 hint and a system theme that disagree, and with no hint, in headed Chromium
 (`--site=DIR` reuses a built site), and checks that the static splash shows the
 launch cover's colours and that the app writes the `capy-theme-hint` key;
-`node crates/ctk-web/smoke/teardown.mjs` checks that closing a ctk web app
-detaches its canvases and listeners before teardown finishes;
+`node crates/ctk-web/smoke/teardown.mjs` checks that a ctk web app launches in
+Chromium and with Safari's resize observer, which lacks device-pixel boxes, and
+that closing it detaches its canvases and listeners before teardown finishes;
 `node crates/ctk-web/smoke/services.mjs` checks the browser file, clipboard and
 launch-queue services.
 

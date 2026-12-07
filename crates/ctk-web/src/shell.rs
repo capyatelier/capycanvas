@@ -344,21 +344,33 @@ fn leave_guard() -> Option<Listener> {
     Some(Listener { target, name: "beforeunload", closure })
 }
 
+fn observes_device_pixels() -> bool {
+    js_sys::Reflect::get(&js_sys::global(), &"ResizeObserverEntry".into())
+        .and_then(|entry| js_sys::Reflect::get(&entry, &"prototype".into()))
+        .and_then(|prototype| js_sys::Reflect::has(&prototype, &"devicePixelContentBoxSize".into()))
+        .unwrap_or(false)
+}
+
 fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
-    let closure = Closure::<dyn FnMut(js_sys::Array)>::new(|entries: js_sys::Array| {
+    let device_pixels = observes_device_pixels();
+    let closure = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
         let Ok(entry) = entries.get(0).dyn_into::<web_sys::ResizeObserverEntry>() else { return };
         let rect = entry.content_rect();
         let scale = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio()).max(0.5);
-        let device = entry.device_pixel_content_box_size().get(0).dyn_into::<web_sys::ResizeObserverSize>().ok();
+        let device = device_pixels.then(|| entry.device_pixel_content_box_size().get(0).dyn_into::<web_sys::ResizeObserverSize>().ok()).flatten();
         let physical = device.map_or([(rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32], |size| {
             [size.inline_size().round() as u32, size.block_size().round() as u32]
         });
         with_shell(|shell| shell.resize_physical(physical, scale));
     });
     let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref()).ok()?;
-    let options = web_sys::ResizeObserverOptions::new();
-    options.set_box(web_sys::ResizeObserverBoxOptions::DevicePixelContentBox);
-    observer.observe_with_options(root, &options);
+    if device_pixels {
+        let options = web_sys::ResizeObserverOptions::new();
+        options.set_box(web_sys::ResizeObserverBoxOptions::DevicePixelContentBox);
+        observer.observe_with_options(root, &options);
+    } else {
+        observer.observe(root);
+    }
     Some(ResizeWatch { observer, _callback: closure })
 }
 
