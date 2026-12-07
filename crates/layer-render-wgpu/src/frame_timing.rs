@@ -35,15 +35,17 @@ pub struct GpuFrameTimingStats {
 // Metal can omit timestamp writes for empty passes. Keep a tiny storage write
 // in each marker pass. Created only when telemetry is enabled; its GPU overhead
 // is part of the measured span, and must be calibrated by the caller.
-pub(crate) enum TimestampMarker {
-    Encoder,
-    Pass { pipeline: crate::Deferred<wgpu::ComputePipeline>, bind_group: wgpu::BindGroup, _scope: crate::compile::Scope },
+pub(crate) struct MarkerPipeline {
+    layout: wgpu::BindGroupLayout,
+    pub(crate) pipeline: crate::Deferred<wgpu::ComputePipeline>,
 }
-impl TimestampMarker {
-    pub fn new(device: &crate::PipelineDevice, _invalid: Arc<AtomicU64>) -> Self {
-        if device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
-            return Self::Encoder;
-        }
+impl MarkerPipeline {
+    pub(crate) fn of(device: &crate::PipelineDevice) -> Option<Arc<Self>> {
+        let features = device.features();
+        (features.contains(wgpu::Features::TIMESTAMP_QUERY) && !features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS))
+            .then(|| device.timestamp_marker.get_or_init(|| Arc::new(Self::new(device))).clone())
+    }
+    fn new(device: &crate::PipelineDevice) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("timestamp marker"),
             source: wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage, read_write> marker: u32; @compute @workgroup_size(1) fn main() { marker = marker + 1u; }".into()),
@@ -57,6 +59,20 @@ impl TimestampMarker {
         });
         let pipeline = crate::Deferred::compute_module(device,
             "timestamp marker", &pipeline_layout, &module, "main");
+        Self { layout, pipeline }
+    }
+}
+
+pub(crate) enum TimestampMarker {
+    Encoder,
+    Pass { pipeline: crate::Deferred<wgpu::ComputePipeline>, bind_group: wgpu::BindGroup, _scope: crate::compile::Scope },
+}
+impl TimestampMarker {
+    pub fn new(device: &crate::PipelineDevice, _invalid: Arc<AtomicU64>) -> Self {
+        let Some(marker) = MarkerPipeline::of(device) else {
+            return Self::Encoder;
+        };
+        let pipeline = marker.pipeline.clone();
         let scope=device.compilation().expect("Timer compilation coordinator");
         scope.require([&pipeline],crate::compile::Class::Validation);
         #[cfg(target_arch="wasm32")]
@@ -72,7 +88,7 @@ impl TimestampMarker {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        let bind_group = crate::bindings::group(device, "timestamp marker", &layout, [
+        let bind_group = crate::bindings::group(device, "timestamp marker", &marker.layout, [
             buffer.as_entire_binding(),
         ]);
         Self::Pass { pipeline, bind_group, _scope: scope }
@@ -557,6 +573,21 @@ mod tests {
             0,
             "Each result is delivered once"
         );
+    }
+    #[test]
+    fn every_frame_timer_on_a_device_shares_the_marker_pipeline_a_watercolor_brush_prepares() {
+        let instance=crate::WgpuRasterizer::headless_instance();
+        let adapter=pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device,queue)=pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {required_features:wgpu::Features::TIMESTAMP_QUERY,..Default::default()})).unwrap();
+        let device=crate::PipelineDevice::from(device);device.bind_queue(&queue);
+        #[cfg(not(target_arch="wasm32"))]
+        device.initialize_poll_owner().unwrap();
+        let prepared=MarkerPipeline::of(&device).expect("pass markers without encoder timestamps").pipeline.identity();
+        let timers=[(),(),()].map(|()|GpuFrameTimer::with_device(&device,&queue));
+        for timer in &timers {
+            let Some(TimestampMarker::Pass {pipeline,..})=&timer.marker else {panic!("pass timestamps without encoder timestamps")};
+            assert_eq!(pipeline.identity(),prepared,"a stroke's frame timer compiles its own marker pipeline");
+        }
     }
     #[test]
     fn encoded_marker_and_resolve_recover_from_dropped_owners() {

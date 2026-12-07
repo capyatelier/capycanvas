@@ -320,6 +320,7 @@ impl Needs {
         }
         if watercolor::simulates(style) {
             self.compute.extend(watercolor::pipelines(r).kernels().iter().cloned());
+            self.compute.extend(crate::frame_timing::MarkerPipeline::of(&r.device).map(|marker| marker.pipeline.clone()));
             return;
         }
         if style.execution == BrushExecution::Liquify {

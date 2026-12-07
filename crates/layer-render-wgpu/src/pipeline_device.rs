@@ -118,6 +118,7 @@ pub(crate) struct PipelineDevice {
     pub tone_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::analysis_compute::Pipelines>>>,
     pub dehaze_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::analysis_compute::Pipelines>>>,
     pub watercolor_pipelines: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::watercolor::Pipelines>>>,
+    pub timestamp_marker: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::frame_timing::MarkerPipeline>>>,
     pub bounds_pipeline: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<super::thumbnails::BoundsPipeline>>>,
     pub levels_pipeline:std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::snapshot::levels::LevelsPipeline>>>,
     pub statistics_pipeline: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::snapshot::statistics::StatisticsPipeline>>>,
@@ -145,6 +146,7 @@ impl From<wgpu::Device> for PipelineDevice {
             tone_pipelines: Default::default(),
             dehaze_pipelines: Default::default(),
             watercolor_pipelines: Default::default(),
+            timestamp_marker: Default::default(),
             bounds_pipeline: Default::default(),
             sample_pipeline: Default::default(),
             statistics_pipeline: Default::default(),
@@ -197,6 +199,7 @@ impl PipelineDevice {
             tone_pipelines: recipes.tone_pipelines.clone(),
             dehaze_pipelines: recipes.dehaze_pipelines.clone(),
             watercolor_pipelines: recipes.watercolor_pipelines.clone(),
+            timestamp_marker: recipes.timestamp_marker.clone(),
             ..self.clone()
         }
     }
