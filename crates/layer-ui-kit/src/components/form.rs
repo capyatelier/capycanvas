@@ -163,7 +163,10 @@ pub struct FormEntry<'a> {
     pub marked: bool,
 }
 
-pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool }
+pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool, pub ink: ToggleInk }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleInk { Plain, Eye, Link }
 
 pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
 
@@ -173,11 +176,11 @@ pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub toggle: Option<For
 pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileSize { Preview, Large, Medium, Small, Icon }
+pub enum TileSize { Preview, Large, Medium, Small, Well, Icon }
 
 impl TileSize {
     fn min_width(self) -> f32 {
-        match self { Self::Preview => f32::MAX, Self::Large => 132.0, Self::Medium => 104.0, Self::Small => 88.0, Self::Icon => 0.0 }
+        match self { Self::Preview => f32::MAX, Self::Large => 132.0, Self::Medium => 104.0, Self::Small => 88.0, Self::Well | Self::Icon => 0.0 }
     }
 }
 
@@ -385,7 +388,13 @@ impl Metrics {
         let left = area.x + ((area.width - columns as f32 * (tile + gap) + gap) * 0.5).floor();
         (0..count).map(move |index| Rect::new(left + (index % columns) as f32 * (tile + gap), area.y + (index / columns) as f32 * (tile + gap), tile, tile))
     }
+    fn well_tiles(&self, area: Rect, count: usize) -> impl Iterator<Item = Rect> {
+        let [tile, gap, _] = self.f.well_tile;
+        let columns = (((area.width + gap) / (tile + gap)).floor() as usize).clamp(1, count.max(1));
+        (0..count).map(move |index| Rect::new(area.x + (index % columns) as f32 * (tile + gap), area.y + (index / columns) as f32 * (tile + gap), tile, tile))
+    }
     fn tiles_height(&self, width: f32, count: usize, size: TileSize) -> f32 {
+        if size == TileSize::Well { return self.well_tiles(Rect::new(0.0, 0.0, width, 0.0), count).last().map_or(0.0, |cell| cell.max_y() + self.gap); }
         if size == TileSize::Icon { return self.icon_tiles(Rect::new(0.0, 0.0, width, 0.0), count).last().map_or(0.0, |cell| cell.max_y() + self.gap); }
         let columns = self.tile_columns(width, size.min_width());
         count.div_ceil(columns) as f32 * (self.tile_height(self.tile_width(width, columns)) + self.gap)
@@ -869,6 +878,20 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         }
                     }
                 }
+                FormBlock::Tiles { id, entries, size: TileSize::Well } => {
+                    for ((index, entry), cell) in entries.iter().enumerate().zip(m.well_tiles(area, entries.len())) {
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
+                            MountedFocus::Button, |r| choice_node(Role::RadioButton, entry, r));
+                        let ring = if entry.selected || state.is_focus_visible() { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
+                        let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
+                        ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
+                        if let Some(texture) = entry.image {
+                            let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
+                            let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
+                            ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
+                        }
+                    }
+                }
                 FormBlock::Tiles { id, entries, size } => {
                     let columns = m.tile_columns(area.width, size.min_width());
                     let tile = m.tile_width(area.width, columns);
@@ -939,16 +962,16 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         |r| labeled_node(Role::Canvas, "", &curve.view.controls.help, Some(r)));
                     let axis = &curve.view.controls.axes[0];
                     let row = Rect::new(plot.x, plot.max_y() + m.gap, plot.width, m.control);
-                    let reset_width = if curve.view.modified { m.control + m.gap } else { 0.0 };
-                    let text = Rect::new(row.x, row.y + (row.height - m.detail.line_height) * 0.5, row.width - reset_width, m.detail.line_height);
+                    let text = Rect::new(row.x, row.y + (row.height - m.detail.line_height) * 0.5, row.width, m.detail.line_height);
                     for (label, align) in [(&axis.minimum, TextAlign::Start), (&axis.label, TextAlign::Center), (&axis.maximum, TextAlign::End)] {
                         ctx.declare(text).text(label.as_str(), m.detail, m.muted, align).max_lines(Some(1)).finish();
                     }
                     if curve.view.modified {
-                        let button = Rect::new(row.max_x() - m.control, row.y, m.control, m.control);
+                        let size = m.f.circular_button;
+                        let button = Rect::new(plot.max_x() - size, plot.max_y() - size, size, size);
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, button, !curve.disabled, MountedFocus::Button,
                             |r| labeled_node(Role::Button, "", *reset, Some(r)));
-                        Button::new(CapyButton::Standard, button).icon("layer-reset-symbolic").state(state).paint(ctx, theme);
+                        Button::new(CapyButton::Ghost, button).shape(ShapeKind::Circle).radius(size * 0.5).icon("layer-reset-symbolic").state(state).paint(ctx, theme);
                     }
                     if let Some(fields) = readouts {
                         let width = (row.width - m.gap) * 0.5;
@@ -1262,7 +1285,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let r = Rect::new(control.x, area.y + ((area.height - m.label.line_height) * 0.5).round(), control.width, m.label.line_height);
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), r, row.enabled, MountedFocus::Button,
                     |r| labeled_node(Role::Link, "", *label, Some(r)));
-                let ink = if row.enabled { theme.state_tint(theme.palette.accent, state, 0.16, 0.32) } else { m.off };
+                let ink = if row.enabled { theme.state_tint(theme.palette.standalone_accent, state, 0.16, 0.32) } else { m.off };
                 ctx.declare(r).text(*label, m.label, ink, TextAlign::End).max_lines(Some(1)).finish();
             }
             FormControl::Grid { columns, options } => {
@@ -1341,7 +1364,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             FormControl::Toggle { icon, on } => {
                 let r = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
-                paint_toggle(ctx, theme, binding, part(FormTarget::Activate), &FormToggle { icon, label: row.label, on: Some(*on), enabled: row.enabled }, r);
+                paint_toggle(ctx, theme, binding, part(FormTarget::Activate), &FormToggle { icon, label: row.label, on: Some(*on), enabled: row.enabled, ink: ToggleInk::Link }, r);
             }
             FormControl::Status { text, problem } => {
                 let ink = if *problem { theme.palette.destructive } else if row.enabled { m.dim } else { m.off };
@@ -1554,7 +1577,14 @@ fn paint_toggle<O: Copy + Eq + Hash, I>(
         if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
         node
     });
-    let ink = if toggle.on != Some(false) && toggle.enabled { theme.palette.text } else { theme.palette.secondary_text.with_alpha(0.5) };
+    let (text, f) = (theme.palette.text, &theme.metrics.form);
+    let ink = match toggle.ink {
+        ToggleInk::Eye if toggle.on == Some(false) || !toggle.enabled => text.with_alpha(text.0[3] * f.toggle_fade[usize::from(state.is_hovered() && toggle.enabled)]),
+        ToggleInk::Link if toggle.on == Some(true) => theme.palette.standalone_accent,
+        ToggleInk::Link => text.with_alpha(text.0[3] * f.link_toggle_alpha),
+        _ if toggle.on != Some(false) && toggle.enabled => text,
+        _ => theme.palette.secondary_text.with_alpha(0.5),
+    };
     ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
     let size = theme.metrics.icon.md;
     ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size)).icon(toggle.icon, ink, Some(size)).finish();
@@ -1736,7 +1766,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     let base = if entry.selected { m.fg.with_alpha(m.fg.0[3] * NAV_SELECTED) } else { Color::TRANSPARENT };
     let fill = theme.state_tint(base, state, NAV_HOVER, NAV_PRESS);
     let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
-    ctx.declare(cell).radius(m.f.nav_row_radius).shape(ShapeKind::Circle).fill(fill).border(border).finish();
+    ctx.declare(cell).radius(if m.panel { m.f.panel_nav_radius } else { m.f.nav_row_radius }).shape(ShapeKind::Circle).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.fg } else { m.off };
     let size = theme.metrics.icon.md;
     let mut x = cell.x + m.f.nav_row_pad;

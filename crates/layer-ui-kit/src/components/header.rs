@@ -13,7 +13,7 @@ use ctk::{
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
-    Color, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
+    Color, Edges, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
@@ -258,7 +258,7 @@ fn paint_header_menu_bar<T, O>(
         ctx.declare(r).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
         let fg = if state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) } else { c.text };
         if let Some(size) = compact_icon_size {
-            let size = size.min(r.height - m.spacing.lg).max(m.icon.sm);
+            let size = size.min(r.height - 2.0 * m.header_chrome_pad).max(m.icon.sm);
             ctx.declare(r).icon(m.icons.menu, fg, Some(size)).finish();
         } else {
             let width = (r.width - m.spacing.lg * 2.0).max(8.0);
@@ -604,10 +604,11 @@ pub fn paint_document_tabs<T, O>(
     if spec.tabs.len() <= 1 {
         let single_title = format_single_document_title(spec.tabs.first(), spec.fallback_title);
         let style = TypeStyle { weight: 600.0, ..m.typography.body };
-        let pad = m.header_title_pad * 0.5;
-        let tw = (rect.width - pad * 2.0).max(16.0);
+        let (pad_x, pad_y) = (m.header_title_pad * 0.5, m.header_title_pad_y);
+        let content = Rect::new(rect.x + pad_x, rect.y + pad_y, (rect.width - 2.0 * pad_x).max(0.0), (rect.height - 2.0 * pad_y).max(0.0));
+        let tw = content.width.max(16.0);
         let th = style.line_height;
-        ctx.declare(Rect::new(rect.x + pad, rect.y + (rect.height - th) * 0.5, tw, th))
+        ctx.declare(Rect::new(content.x, content.y + (content.height - th) * 0.5, tw, th))
             .text(single_title, style, c.text, TextAlign::Center)
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
@@ -747,9 +748,10 @@ pub fn paint_header_tool_tile<T, O>(
     } else {
         c.text
     };
-    let icon_sz = spec.icon_size.min(spec.rect.height - m.spacing.md).max(m.icon.sm);
+    let glyph_box = spec.rect.inset(Edges::all(m.header_tool_pad));
+    let icon_sz = spec.icon_size.min(glyph_box.height).max(m.icon.sm);
     match spec.glyph {
-        ControlGlyph::Symbol(icon) => { ctx.declare(spec.rect).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
+        ControlGlyph::Symbol(icon) => { ctx.declare(glyph_box).icon_id(ctk_scene::IconId::intern(icon), tint, Some(icon_sz)).finish(); }
         ControlGlyph::Colors(pair) => { pair.paint(ctx, theme, spec.rect, icon_sz, spec.state); }
         ControlGlyph::Divider => {
             let x = (spec.rect.x + spec.rect.width * 0.5).floor();

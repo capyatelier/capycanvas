@@ -303,6 +303,7 @@ impl<I> Default for PageFooter<'_, I> {
 pub enum PageHeight { #[default] Natural, Content }
 
 pub struct PageDialog<'a, I, K> {
+    pub class: CapyDialog,
     pub name: &'a str,
     pub title: &'a str,
     pub intent: layer_ui::DialogIntent,
@@ -560,7 +561,7 @@ fn paint_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clo
     let initial = page.end.as_ref().or(page.start.as_ref()).map_or(dialog, |b| OverlayPart::<A, I>::Form(b.item).node().expect("form parts have nodes"));
     let owner = controls.owner;
     DialogSurface {
-        class: CapyDialog::Modal, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.name, description: "",
+        class: page.class, viewport, layout, role: Role::Dialog, author: "page-dialog", label: page.name, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion,
     }.paint(out, theme, |ctx, style, slot, rect| if slot == DialogSlot::Body { paint_dialog_body(ctx, controls, page, dialog, rect, style, theme) });
@@ -843,8 +844,8 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
         DialogSlot::Header => {
             if let Some((pad, area)) = pad {
-                ctx.declare(area).radii(ctk_scene::Radii::uniform(m.radius.control)).fill(theme.palette.brush_pad_fill)
-                    .border(ctk::Border::new(theme.palette.border, m.border.thin)).finish();
+                ctx.declare(area).radii(ctk_scene::Radii::uniform(m.form.pad_radius)).fill(theme.palette.brush_pad_fill)
+                    .border(ctk::Border::new(theme.palette.brush_pad_border, m.border.thin)).finish();
                 if let Some(texture) = pad.texture {
                     let [r, g, b, a] = pad.ink;
                     ctx.declare(area).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
@@ -852,7 +853,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
             }
             let rect = Rect::new(rect.x, rect.y, rect.width, header_height);
             ctx.hit_unconditional(rect, grip);
-            let side = style.response_height.min(rect.height);
+            let side = m.form.panel_header_button[0].min(rect.height);
             let mut right = rect.max_x();
             for (tool, node, hit) in tools.iter().rev() {
                 right -= side;
@@ -860,7 +861,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                 right -= m.spacing.xs;
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, r, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, r));
-                let button = ctk::Button::new(tool.class, r).state(state.with(Interaction::DISABLED, !tool.enabled));
+                let button = ctk::Button::new(tool.class, r).radius(m.form.panel_header_button[1]).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
             }
             let titles = Rect::new(rect.x, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,

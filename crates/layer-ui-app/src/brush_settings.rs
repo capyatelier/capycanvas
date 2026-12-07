@@ -6,7 +6,7 @@ use layer_ui::{
     ContextMenu, ContextMenuItem, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue,
+    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormOption, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
     TileSize,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions};
@@ -110,11 +110,11 @@ fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<F
     let expanded = host.dynamics.open_key() == Some(row.setting.id);
     let pen = (!details.dynamics.is_empty()).then(|| FormToggle {
         icon: details.inputs.first().map_or("layer-pen-symbolic", |input| input.icon()), label: &details.pen_tooltip,
-        on: Some(expanded || !details.inputs.is_empty()), enabled: true,
+        on: Some(expanded || !details.inputs.is_empty()), enabled: true, ink: ToggleInk::Plain,
     });
     let shown = row.in_tool_panel.unwrap_or(true);
     let eye = FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
-        on: Some(shown), enabled: row.in_tool_panel.is_some() };
+        on: Some(shown), enabled: row.in_tool_panel.is_some(), ink: ToggleInk::Eye };
     vec![slider_row(&host.form, item(BrushItem::Setting(row.setting.id)), &row.setting, row.changed.then_some(&*row.default_tooltip),
         pen.into_iter().chain([eye]).collect())]
 }
@@ -169,7 +169,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
                 reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
             }));
             if tip.shape != layer_ui::BrushTipShape::Round {
-                blocks.push(FormBlock::Tiles { id: item(BrushItem::TipImages), size: TileSize::Small, entries: tip.tiles.iter().map(|tile| FormEntry {
+                blocks.push(FormBlock::Tiles { id: item(BrushItem::TipImages), size: TileSize::Well, entries: tip.tiles.iter().map(|tile| FormEntry {
                     selected: tile.selected, image: host.form.image(crate::TileImage::BrushTip.key(&tile.id)), mask: true, ..entry(&tile.label)
                 }).collect() });
                 if let Some(import) = &tip.import {
@@ -179,7 +179,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
             blocks.extend(tip.order.as_ref().and_then(choice_row));
         }
         if group.section == BrushSettingsSection::Texture && shows(view, BrushSettingsSection::Texture) && let Some(texture) = &view.texture_well {
-            blocks.push(FormBlock::Tiles { id: item(BrushItem::Textures), size: TileSize::Small, entries: texture.tiles.iter().map(|tile| FormEntry {
+            blocks.push(FormBlock::Tiles { id: item(BrushItem::Textures), size: TileSize::Well, entries: texture.tiles.iter().map(|tile| FormEntry {
                 selected: tile.selected, image: host.form.image(crate::TileImage::BrushTexture.key(&tile.preview_key)), ..entry(&tile.label)
             }).collect() });
             if let Some(import) = &texture.import {
@@ -208,7 +208,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
                         row: FormRow { id, label: &binding.label, description: "", enabled: true,
                             control: FormControl::Slider { numeric: &binding.amount.numeric, value: form.slider_value(id, binding.amount.value) } },
                         reset: None,
-                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true }],
+                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true, ink: ToggleInk::Plain }],
                     }));
                 }
                 if !input.addable.is_empty() {

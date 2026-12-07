@@ -52,7 +52,8 @@ impl SwipeTray {
             };
             ctx.declare(rect).fill(fill).radii(Radii::ZERO).finish();
             let style = theme.metrics.typography.body;
-            let text = Rect::new(rect.x + 4.0, rect.y + (rect.height - style.line_height) * 0.5, (rect.width - 8.0).max(0.0), style.line_height);
+            let pad = crate::metrics::layers::SWIPE_ACTION_PAD;
+            let text = Rect::new(rect.x + pad, rect.y + (rect.height - style.line_height) * 0.5, (rect.width - 2.0 * pad).max(0.0), style.line_height);
             if !text.is_empty() {
                 ctx.declare(text).text(label, style, ink, TextAlign::Center).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
             }

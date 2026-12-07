@@ -73,13 +73,13 @@ fn singles() -> Vec<Row> {
         src!("tab.document.close.radius", ".document-tab button.document-tab-close border-radius calc(12px*fit)", |_d| n(fit(12.0)), "components/header.rs", ".shape(close_style.shape).radius(cr.width * 0.5)", |_d| n(fit(TAB_CLOSE))),
         absent!("palette.preview.radius", ".palette-preview-strip border-radius 3px", |_d| n(3.0), "no palette preview strip style found in the kit"),
         absent!("newdrawing.combo.menu.radius", ".new-drawing-combo menubutton > button border-radius calc(var(--control-radius) - 2px)", |_d| n(fit(13.0) - 2.0), "combo menu button radius is not a form metric"),
-        absent!("newdrawing.link.color", "button.new-drawing-link color alpha(currentColor,.62), checked accent-color, icon 12px", |d| c(d.fg(0.62)), "the aspect lock link has no kit style"),
+        src!("newdrawing.link.color", "button.new-drawing-link color alpha(currentColor,.62), checked accent-color, icon 12px", |d| c(d.fg(0.62)), "components/form.rs", "ToggleInk::Link => text.with_alpha(text.0[3] * f.link_toggle_alpha)", |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * d.theme.metrics.form.link_toggle_alpha))),
         src!("brushsettings.dot.radius", ".brush-setting-dot border-radius 3px", |_d| n(3.0), "components/controls.rs", "pub const BRUSH_SETTING_DOT_SIZE: f32 = 6.0;", |_d| n(crate::components::controls::BRUSH_SETTING_DOT_SIZE * 0.5)),
-        absent!("brushsettings.eye.opacity", ".brush-setting-eye:not(:checked) image opacity .35, hover .7", |_d| n(0.35), "the enable eye is a form toggle with no per-state opacity token"),
-        absent!("brushsettings.header.button.radius", ".brush-settings-header-button border-radius 6px", |_d| n(6.0), "header buttons are PageButton with the catalog radius"),
-        absent!("brushsettings.pad.look", ".brush-settings-pad border 1px alpha(black,.10) radius 8px", |_d| n(8.0), "the pressure pad is drawn by the pad widget, not a style"),
+        src!("brushsettings.eye.opacity", ".brush-setting-eye:not(:checked) image opacity .35, hover .7", |_d| n(0.35), "components/form.rs", "f.toggle_fade[usize::from(state.is_hovered()", |d| n(d.theme.metrics.form.toggle_fade[0])),
+        src!("brushsettings.header.button.radius", ".brush-settings-header-button border-radius 6px", |_d| n(6.0), "components/header/overlays.rs", "radius(m.form.panel_header_button[1])", |d| n(fit(d.theme.metrics.form.panel_header_button[1]))),
+        src!("brushsettings.pad.look", ".brush-settings-pad border 1px alpha(black,.10) radius 8px", |_d| n(8.0), "components/header/overlays.rs", "Radii::uniform(m.form.pad_radius)", |d| n(fit(d.theme.metrics.form.pad_radius))),
         absent!("brushsettings.nameerror.look", ".brush-settings-name-error radius 6px, shadow 0 1px 5px", |_d| n(6.0), "the name error bubble has no kit style"),
-        absent!("brushsettings.tip.selected.ring", ".brush-tip-tile.selected inset 2px accent-bg-color", |_d| n(2.0), "tip tiles use the generic tile selection"),
+        src!("brushsettings.tip.selected.ring", ".brush-tip-tile.selected inset 2px accent-bg-color", |_d| n(2.0), "components/form.rs", "Border::new(c.accent, m.f.tile_ring)", |d| n(d.theme.metrics.form.tile_ring)),
         absent!("brushsettings.pen.add.opacity", ".brush-setting-pen-add opacity .45", |_d| n(0.45), "the add-input row is a plain action row"),
     ]
 }
@@ -115,8 +115,8 @@ fn widget_types() -> Vec<Row> {
         absent!("widget.spinner.opacity", "spinner:checked opacity 1 with a 1s spin", |_d| n(1.0), "kit has no spinner"),
         absent!("widget.searchbar.reveal", "searchbar > revealer > box padding 6px", |_d| n(6.0), "kit has no reveal search bar"),
         absent!("widget.textview.caret", "textview caret-color currentColor, text background transparent", |d| c(d.text()), "kit has no multi-line text view style"),
-        absent!("widget.link.color", "link, button.link color var(--accent-color) with underline", |d| c(d.theme.palette.standalone_accent), "kit form links are list rows with no link text style"),
-        absent!("widget.circular.size", "button.circular min 34x34 border-radius 9999px", |_d| n(34.0), "the ctk app uses no circular button class"),
+        src!("widget.link.color", "link, button.link color var(--accent-color) with underline", |d| c(d.theme.palette.standalone_accent), "components/form.rs", "theme.state_tint(theme.palette.standalone_accent, state, 0.16, 0.32)", |d| c(d.theme.palette.standalone_accent)),
+        src!("widget.circular.size", "button.circular min 34x34 border-radius 9999px", |_d| n(34.0), "components/form.rs", "let size = m.f.circular_button;", |d| n(d.theme.metrics.form.circular_button)),
         absent!("widget.warning.color", ".warning color --warning-color oklab(from yellow_5 / #cd9309 clamped)", |d| c(d.standalone(if d.dark { [0xcd, 0x93, 0x09] } else { [0xe5, 0xa5, 0x0a] })), "kit has no warning colour token"),
     ]
 }

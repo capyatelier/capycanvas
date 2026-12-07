@@ -3,8 +3,8 @@ use layer_ui::{
     ActionPickerView, ContextMenu, ContextMenuItem, DialogHeaderAction, DialogPresentation, GESTURE_TRIGGERS, KeyChord, MODIFIER_CAPTURE, MODIFIER_SECTION, ModifierKeyEditor, PenButtonEditor,
     Platform, PreferenceAction, PreferencesView, SettingsPage, ShortcutCapture, ShortcutEditor, ShortcutKeyInput, ShortcutRow, TriggerRow, UiAction,
 };
-use layer_ui_kit::CapyButton;
-use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue};
+use layer_ui_kit::{CapyButton, CapyDialog};
+use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue, ToggleInk};
 use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog, PageHeight, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
@@ -214,7 +214,7 @@ pub(super) fn sheet<'a>(
         kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
+        class: CapyDialog::Modal, name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
         start: None, end: Some(close), footer: Default::default(), height, side,
         form, style: FormStyle::Preferences,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
@@ -237,7 +237,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
             row: FormRow { id: D::ShortcutKeymap, label: &copy.preset, description: if view.keymap.outdated { &copy.updated } else { "" },
                 control: FormControl::Menu(preset), enabled: true },
             reset: None,
-            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true }],
+            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true, ink: ToggleInk::Plain }],
         }));
         blocks.push(FormBlock::Heading(&copy.title));
         let context = page.contexts.iter().find(|c| c.category == page.context).map_or("", |c| c.label.as_str());
@@ -295,7 +295,7 @@ pub(super) fn import_prompt<'a>(
     };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        name: &preview.heading, title: &preview.heading, intent, natural: [0.0; 2], presentation,
+        class: CapyDialog::Modal, name: &preview.heading, title: &preview.heading, intent, natural: [0.0; 2], presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None,
         form: Form { blocks: vec![FormBlock::Note(&preview.body)] }, style: FormStyle::Compact,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::KeymapImport.key()), slider_key: PropertyTarget::FormSlider, scrollbars,

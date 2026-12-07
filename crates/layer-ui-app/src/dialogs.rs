@@ -11,10 +11,10 @@ use layer_ui::{
     PreferenceKind, PreferenceValue, PreferencesLayout, PreferencesView, ToolPickerView, ToolbarManagerView, UiAction, UiSnapshot, WorkspaceView,
 };
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
-use layer_ui_kit::CapyButton;
+use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{
     Caption, CellSpacing, ColorStage, Form, FormAction, FormBlock, FormCell, FormChip, SwatchLayout, FormControl, FormEntry, FormField, FormIcon, FormHost, FormOption, FormOrdered, FormPart, FormReadout, FormRow, FormStyle,
-    FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize,
+    FormSwatch, FormSwatchEditor, FormTarget, FormToggle, FormValue, OptionFace, PreviewSize, TileSize, ToggleInk,
 };
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 use layer_ui_kit::components::header::{ids::PAGE_DIALOG_NODE_ID, overlays::{PageButton, PageButtonKind, PageDialog, PageFooter, PageHeight, PageSidebar, PaneKind}};
@@ -797,7 +797,7 @@ impl<'a> OpenDialog<'a> {
             _ => PageHeight::Natural,
         };
         Some(PageDialog {
-            name, title, intent, natural, height, presentation, start, end, footer, side, form, style,
+            class: if matches!(self, Self::Workspace(_)) { CapyDialog::Manager } else { CapyDialog::Modal }, name, title, intent, natural, height, presentation, start, end, footer, side, form, style,
             scroll: fields.scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::Dialog.key()), slider_key: PropertyTarget::FormSlider,
             scrollbars,
             page: fields.page(pool.id_for(PropertyTarget::DialogPage(PAGE_DIALOG_NODE_ID))),
@@ -972,7 +972,7 @@ fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<D
         FormControl::Field { field: fields.field(DialogItem::ProfileSearch), placeholder, unit: "", steps: false }));
     let rows = (!view.rows.is_empty()).then(|| FormBlock::Ordered { id: DialogItem::ProfileRows, rows: view.rows.iter().map(|row| FormOrdered {
         entry: FormEntry { detail: &row.description, enabled: !view.busy, ..entry(&row.name) },
-        toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: Some(row.visible), enabled: !view.busy }),
+        toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: Some(row.visible), enabled: !view.busy, ink: ToggleInk::Plain }),
         grip: false,
         editor: None,
     }).collect(), drag: None });
@@ -1129,7 +1129,7 @@ fn export_preset_prompt<'a>(
         view.preset_status.as_deref().filter(|status| !status.is_empty()).map(FormBlock::Error)].into_iter().flatten().collect() };
     let layer = layer_ui_kit::components::header::ids::page_dialog_node(1);
     Some(PageDialog {
-        name: &copy.save_preset_title, title: &copy.save_preset_title, intent: copy.preset_dialog, natural: [0.0; 2], height: PageHeight::Natural, presentation,
+        class: CapyDialog::Modal, name: &copy.save_preset_title, title: &copy.save_preset_title, intent: copy.preset_dialog, natural: [0.0; 2], height: PageHeight::Natural, presentation,
         start: Some(button(DialogHeaderAction::Cancel, &copy.common.cancel, true, CapyButton::Standard)),
         end: Some(button(DialogHeaderAction::Primary, &copy.common.save, view.name_valid, CapyButton::Accent)),
         footer: PageFooter::default(), side: None, form, style: FormStyle::Compact,

@@ -1614,7 +1614,8 @@ pub fn paint_stats_chip<T, O>(
         .fill(fill)
         .radius(rect.height * 0.5)
         .finish();
-    ctx.declare(rect.inset(Edges::all(2.0)))
+    let pad = theme.metrics.badge_pad_x;
+    ctx.declare(Rect::new(rect.x + pad, rect.y + 2.0, (rect.width - 2.0 * pad).max(0.0), (rect.height - 4.0).max(0.0)))
         .text(label, theme.metrics.display.badge, ink, TextAlign::Center)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
@@ -1640,7 +1641,7 @@ fn paint_stats_metric_row<T, O>(
         .text_tabular_nums(true)
         .finish();
     let lead_width = (val_r.x - theme.metrics.spacing.sm - rect.x).max(0.);
-    let chip_width = chip.map_or(0., |(s, _)| ctx.measure_text(s, theme.metrics.display.badge, None).width.ceil() + 10.);
+    let chip_width = chip.map_or(0., |(s, _)| ctx.measure_text(s, theme.metrics.display.badge, None).width.ceil() + 2.0 * theme.metrics.badge_pad_x);
     let gap = if chip.is_some() { theme.metrics.spacing.md } else { 0. };
     let name_width = ctx.measure_text(label, ts, None).width.ceil().min((lead_width - gap - chip_width).max(0.));
     let label_rect = (name_width > 0.).then(|| Rect::new(rect.x, rect.y, name_width, rect.height));
@@ -1866,7 +1867,7 @@ fn paint_stats_section_header<T, O>(
     let gap = theme.metrics.spacing.md;
     let mut right = rect.max_x();
     if let Some((label, warning)) = chip {
-        let width = (ctx.measure_text(label, theme.metrics.display.badge, None).width.ceil() + 10.).min(rect.width);
+        let width = (ctx.measure_text(label, theme.metrics.display.badge, None).width.ceil() + 2.0 * theme.metrics.badge_pad_x).min(rect.width);
         let bounds = Rect::new(right - width, rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5, width, STATS_CHIP_HEIGHT);
         paint_stats_chip(ctx, theme, bounds, label, warning);
         right = bounds.x - gap;

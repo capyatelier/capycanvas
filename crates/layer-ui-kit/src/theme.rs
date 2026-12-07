@@ -114,6 +114,8 @@ pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
 }
 
 const BRUSH_PAD_PAPER: Color = Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0);
+const BRUSH_PAD_BORDER: Color = Color::rgba(0.0, 0.0, 0.0, 0.10);
+const MANAGER_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.12);
 const PICKUP_ACCENT: Color = Color::rgba(0.35, 0.65, 1.0, 1.0);
 const PICKUP_REMOVAL: Color = Color::rgba(0.95, 0.38, 0.36, 1.0);
 const CALIBRATION_CURVE: Color = Color::rgba(0.16, 0.52, 0.95, 1.0);
@@ -214,6 +216,7 @@ pub struct CapyPalette {
     pub paper_tile_fill: Color,
     pub brush_pad_fill: Color,
     pub brush_ink: Color,
+    pub brush_pad_border: Color,
     pub pickup_accent: Color,
     pub pickup_removal: Color,
     pub calibration_curve: Color,
@@ -314,6 +317,7 @@ impl CapyPalette {
             paper_tile_fill: card,
             brush_pad_fill: BRUSH_PAD_PAPER,
             brush_ink: BRUSH_INK[dark as usize],
+            brush_pad_border: BRUSH_PAD_BORDER,
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -397,6 +401,7 @@ impl CapyPalette {
             paper_tile_fill: c.surface,
             brush_pad_fill: BRUSH_PAD_PAPER,
             brush_ink: BRUSH_INK[c.dark as usize],
+            brush_pad_border: BRUSH_PAD_BORDER,
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -459,7 +464,7 @@ impl CapyPalette {
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
             self.settings, self.sidebar, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
-            self.brush_ink, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
+            self.brush_ink, self.brush_pad_border, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
@@ -534,6 +539,14 @@ pub struct FormMetrics {
     pub preset_tile_radius: f32,
     pub tile_ring: f32,
     pub copy_button: f32,
+    pub well_tile: [f32; 3],
+    pub well_radius: f32,
+    pub panel_header_button: [f32; 2],
+    pub pad_radius: f32,
+    pub panel_nav_radius: f32,
+    pub toggle_fade: [f32; 2],
+    pub link_toggle_alpha: f32,
+    pub circular_button: f32,
     pub drag_source_opacity: f32,
     pub choice_icon_alpha: f32,
     pub large_readout: [f32; 2],
@@ -633,6 +646,14 @@ impl FormMetrics {
         preset_tile_radius: 26.0,
         tile_ring: 2.0,
         copy_button: 28.0,
+        well_tile: [42.0, 4.0, 2.0],
+        well_radius: squircle_radius(6.0),
+        panel_header_button: [30.0, squircle_radius(6.0)],
+        pad_radius: squircle_radius(8.0),
+        panel_nav_radius: 6.0,
+        toggle_fade: [0.35, 0.7],
+        link_toggle_alpha: 0.62,
+        circular_button: 34.0,
         drag_source_opacity: 0.45,
         choice_icon_alpha: 0.45,
         large_readout: [1.6, 500.0],
@@ -744,6 +765,10 @@ pub struct CapyMetrics {
     pub header_battery_width: f32,
     pub header_title_pad: f32,
     pub header_menu_item_pad: f32,
+    pub header_chrome_pad: f32,
+    pub header_tool_pad: f32,
+    pub header_title_pad_y: f32,
+    pub badge_pad_x: f32,
     pub header_menu_bar_pad: f32,
     pub header_menu_bar_gap: f32,
     pub header_compact_menu_threshold: f32,
@@ -853,6 +878,10 @@ impl CapyMetrics {
             header_battery_width: 44.0,
             header_title_pad: 16.0,
             header_menu_item_pad: 16.0,
+            header_chrome_pad: 6.0,
+            header_tool_pad: 4.0,
+            header_title_pad_y: 6.0,
+            badge_pad_x: 7.0,
             header_menu_bar_pad: 5.0,
             header_menu_bar_gap: 2.0,
             header_compact_menu_threshold: 120.0,
@@ -979,6 +1008,7 @@ pub enum CapySeparator {
 pub enum CapyDialog {
     #[default]
     Modal,
+    Manager,
     Alert,
     Search,
     Sheet,
@@ -1946,11 +1976,12 @@ impl DialogCatalog for CapyTheme {
             BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, 0.05), offset: [0.0; 2], blur: 0.0, spread: 1.0 },
         ];
         s.highlight = self.palette.dialog_highlight;
-        if class == CapyDialog::Modal {
+        if matches!(class, CapyDialog::Modal | CapyDialog::Manager) {
             s.heading = self.metrics.typography.title;
             s.heading_color = self.palette.text;
         }
         if class == CapyDialog::Sheet { s.scrim = Color::TRANSPARENT; }
+        if class == CapyDialog::Manager { s.scrim = MANAGER_SCRIM; }
         s
     }
 }

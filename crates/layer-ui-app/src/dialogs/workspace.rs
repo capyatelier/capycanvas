@@ -3,9 +3,9 @@ use layer_ui::{
     ContextMenu, ContextMenuItem, DialogEscape, DialogHeaderAction, DialogIntent, DialogPresentation, ManagerAction, ManagerCopy, ManagerPage, UiAction,
     WorkspaceInput, WorkspaceView, workspace_input_action as input, workspace_name_valid,
 };
-use layer_ui_kit::CapyButton;
+use layer_ui_kit::{CapyButton, CapyDialog};
 use layer_ui_kit::components::form::{
-    Caption, Form, FormAction, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue,
+    Caption, Form, FormAction, FormBlock, FormControl, FormEditor, FormEntry, FormHost, FormOrdered, FormPart, FormRow, FormStyle, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
 
@@ -50,7 +50,7 @@ pub(super) fn prompt<'a>(
     };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
+        class: CapyDialog::Manager, name: &prompt.title, title: &prompt.title, intent, natural: layer_ui::WORKSPACE_MANAGER_DIALOG_SIZE, presentation,
         start: header.start.map(button), end: header.end.map(button), footer: Default::default(), height: Default::default(), side: None, form: prompt_form(view, fields), style: FormStyle::Sheet,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::WorkspacePrompt.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("workspace-prompt", &prompt.title)), direction: std::cmp::Ordering::Equal,
@@ -229,7 +229,7 @@ fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHos
             entry: FormEntry { detail: &item.subtitle, selected: selected(&item.id), ..entry(&item.title) },
             toggle: item.pin.as_ref().map(|pin| FormToggle {
                 icon: if pin.selected { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" },
-                label: &pin.label, on: Some(pin.selected), enabled: pin.enabled && !view.switcher_busy,
+                label: &pin.label, on: Some(pin.selected), enabled: pin.enabled && !view.switcher_busy, ink: ToggleInk::Plain,
             }),
             grip: true,
             editor: (renamed_row(view) == Some(item.id.as_str())).then(|| FormEditor {

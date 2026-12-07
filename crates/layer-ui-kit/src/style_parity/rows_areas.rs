@@ -69,7 +69,7 @@ fn chips_and_tiles() -> Vec<Row> {
     vec![
         src!("chip.badge.fill", "label.badge background alpha(currentColor,.1)", |_d| n(0.10), C, "c.text.with_alpha(0.10)", |_d| n(0.10)),
         src!("chip.badge.alert.fill", "label.badge.alert background alpha(var(--capy-error),.16)", |_d| n(0.16), C, "c.error.with_alpha(0.20)", |_d| n(0.20)),
-        src!("chip.badge.radius", "label.badge border-radius 999px (pill)", |_d| n(0.5), C, ".radius(rect.height * 0.5)\n        .finish();\n    ctx.declare(rect.inset(Edges::all(2.0)))", |_d| n(0.5)),
+        src!("chip.badge.radius", "label.badge border-radius 999px (pill)", |_d| n(0.5), C, ".radius(rect.height * 0.5)", |_d| n(0.5)),
         src!("chip.badge.size", "label.badge font-size .85em", |_d| n(layer_ui::UI_TEXT_PX * 0.85), C, "theme.metrics.display.badge, ink, TextAlign::Center", |d| n(d.theme.metrics.display.badge.size)),
         src!("chip.badge.weight", "label.badge font-weight 600", |_d| n(600.0), C, "theme.metrics.display.badge, ink, TextAlign::Center", |d| n(d.theme.metrics.display.badge.weight)),
         src!("chip.badge.height", "label.badge font .85em line + padding 0 (adw label line-height)", |_d| n(16.0), C, "pub const STATS_CHIP_HEIGHT: f32 = 16.0;", |_d| n(16.0)),
@@ -83,7 +83,7 @@ fn chips_and_tiles() -> Vec<Row> {
         row!("tile.opentile.fill", "window.glass .toolbar-controls button.drawer-open:not(.selected-tool) background var(--glass-open-tile)", |d| c(d.glass(d.pal.glass.open_tile)), |d| c(d.theme.palette.open_tile_glass)),
         row!("tile.switcher.selection", "window.glass .workspace-switcher button:checked var(--glass-switcher-selection)", |d| c(d.glass(d.pal.glass.switcher_selection)), |d| c(d.theme.palette.switcher_selection_glass)),
         row!("tile.strip.fill", "window.glass .tab-strip-end background var(--glass-strip)", |d| c(d.glass(d.pal.glass.strip)), |d| c(d.theme.palette.surface_strip)),
-        row!("dialog.dimming.workspace", "#workspace-layout-history dimming, #workspace-manager dimming background-color rgb(0 0 0 / 12%)", |_d| c(Color::rgba(0.0, 0.0, 0.0, 0.12)), |d| c(d.theme.palette.scrim)),
+        row!("dialog.dimming.workspace", "#workspace-layout-history dimming, #workspace-manager dimming background-color rgb(0 0 0 / 12%)", |_d| c(Color::rgba(0.0, 0.0, 0.0, 0.12)), |d| c(d.theme.dialog_style(crate::theme::CapyDialog::Manager, SurfaceTone::Opaque, Interaction::NONE).scrim)),
     ]
 }
 
@@ -144,9 +144,9 @@ fn dialog_areas() -> Vec<Row> {
         row!("brushsettings.dot.color", ".brush-setting-dot background var(--accent-color)", |d| c(d.theme.palette.standalone_accent), |d| c(d.theme.palette.standalone_accent)),
         row!("brushsettings.pad.fill", ".brush-settings-pad background-color #faf9f6", |_d| c(Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0)), |d| c(d.theme.palette.brush_pad_fill)),
         row!("brushsettings.rail.fill", ".brush-settings-rail.pane background-color var(--sidebar-bg-color)", |d| c(d.hex(d.pal.sidebar)), |d| c(d.theme.palette.sidebar)),
-        row!("brushsettings.rail.row.radius", ".brush-settings-rail list.navigation-sidebar > row border-radius 6px", |_d| n(6.0), |d| n(d.theme.metrics.form.nav_row_radius)),
-        absent!("brushsettings.tip.radius", ".brush-settings-panel button.brush-tip-tile border-radius 6px", |_d| n(6.0), "tip tiles are generic FormBlock::Tiles with no per-class radius token"),
-        absent!("brushsettings.tip.size", ".brush-settings-panel button.brush-tip-tile min 42x42", |_d| n(42.0), "tip tile size comes from TileSize::min_width, not a style token"),
+        src!("brushsettings.rail.row.radius", ".brush-settings-rail list.navigation-sidebar > row border-radius 6px", |_d| n(6.0), "components/form.rs", "if m.panel { m.f.panel_nav_radius }", |d| n(d.theme.metrics.form.panel_nav_radius)),
+        src!("brushsettings.tip.radius", ".brush-settings-panel button.brush-tip-tile border-radius 6px", |_d| n(6.0), "components/form.rs", "Radii::uniform(m.f.well_radius)", |d| n(fit(d.theme.metrics.form.well_radius))),
+        src!("brushsettings.tip.size", ".brush-settings-panel button.brush-tip-tile min 42x42", |_d| n(42.0), "components/form.rs", "let [tile, gap, _] = self.f.well_tile;", |d| n(d.theme.metrics.form.well_tile[0])),
     ]
 }
 
