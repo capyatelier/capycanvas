@@ -489,7 +489,6 @@ impl ShellHandle for Win32ShellHandle {
 #[derive(Default)]
 struct VBlankQueue {
     frame_cb: bool,
-    main_seqs: Vec<u64>,
     popup_seqs: Vec<(PopupSlot, u64)>,
     shutdown: bool,
 }
@@ -510,13 +509,9 @@ impl VBlankPacer {
             .name("ctk-win32-vblank".into())
             .spawn(move || {
                 loop {
-                    let (want_cb, main_seqs, popup_seqs) = {
+                    let (want_cb, popup_seqs) = {
                         let mut guard = runner.state.lock().unwrap();
-                        while !guard.shutdown
-                            && !guard.frame_cb
-                            && guard.main_seqs.is_empty()
-                            && guard.popup_seqs.is_empty()
-                        {
+                        while !guard.shutdown && !guard.frame_cb && guard.popup_seqs.is_empty() {
                             guard = runner.cv.wait(guard).unwrap();
                         }
                         if guard.shutdown {
@@ -524,9 +519,8 @@ impl VBlankPacer {
                         }
                         let cb = guard.frame_cb;
                         guard.frame_cb = false;
-                        let ms = std::mem::take(&mut guard.main_seqs);
                         let ps = std::mem::take(&mut guard.popup_seqs);
-                        (cb, ms, ps)
+                        (cb, ps)
                     };
 
                     if unsafe { DwmFlush() }.is_err() {
@@ -538,7 +532,7 @@ impl VBlankPacer {
                     let presented_ns = if vblank_ns > 0 { vblank_ns } else { now_ns };
                     let presented = |seq| ctk_runtime::state::PresentedFrame { seq, presented_ns };
                     shared.record_vblank(presented_ns, period_ns);
-                    shared.record_presented(period_ns, main_seqs.into_iter().map(presented), popup_seqs.into_iter().map(|(_, seq)| presented(seq)));
+                    shared.record_presented(period_ns, [], popup_seqs.into_iter().map(|(_, seq)| presented(seq)));
 
                     if want_cb {
                         let _ = comp_tx.send(CompMsg::FrameCallbackDone);
@@ -552,12 +546,6 @@ impl VBlankPacer {
     fn request_frame_callback(&self) {
         let mut guard = self.state.lock().unwrap();
         guard.frame_cb = true;
-        self.cv.notify_one();
-    }
-
-    fn request_main_feedback(&self, seq: u64) {
-        let mut guard = self.state.lock().unwrap();
-        guard.main_seqs.push(seq);
         self.cv.notify_one();
     }
 
@@ -579,7 +567,6 @@ struct Win32CompositorPlatform {
     dcomp: Arc<Mutex<DCompTree>>,
     vblank: Arc<VBlankPacer>,
     vblank_thread: Option<JoinHandle<()>>,
-    last_main_clip: Mutex<[u32; 2]>,
     last_popup_clip: Mutex<[[u32; 2]; 2]>,
 }
 
@@ -593,16 +580,15 @@ impl Drop for Win32CompositorPlatform {
 }
 
 impl CompositorPlatform for Win32CompositorPlatform {
+    fn composes_chrome(&self) -> bool {
+        true
+    }
+
     fn create_main_surface(
         &self,
-        instance: &wgpu::Instance,
+        _instance: &wgpu::Instance,
     ) -> Result<wgpu::Surface<'static>, String> {
-        let mut tree = self.dcomp.lock().unwrap();
-        let raw = tree.visual_raw(VisualRole::Ui);
-        tree.mark_dirty();
-        drop(tree);
-        unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(raw)) }
-            .map_err(|e| format!("create_main_surface(CompositionVisual) failed: {e}"))
+        Err("The canvas visual composes the chrome".into())
     }
 
     fn create_popup_surface(
@@ -622,27 +608,14 @@ impl CompositorPlatform for Win32CompositorPlatform {
             .map_err(|e| format!("create_popup_surface({slot:?}) failed: {e}"))
     }
 
-    fn finish_main_viewport(&self, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
-        let w = source.2.round().max(1.0) as u32;
-        let h = source.3.round().max(1.0) as u32;
-        let mut prev = self.last_main_clip.lock().unwrap();
-        if *prev != [w, h] {
-            *prev = [w, h];
-            drop(prev);
-            let mut tree = self.dcomp.lock().unwrap();
-            let _ = tree.set_clip(VisualRole::Ui, w as f32, h as f32);
-        }
-    }
-
     fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
 
     fn request_main_frame_callback(&self) {
         self.vblank.request_frame_callback();
     }
 
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
-        self.vblank.request_main_feedback(seq);
-        true
+    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
+        false
     }
 
     fn set_popup_viewport(&self, slot: PopupSlot, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
@@ -2341,7 +2314,6 @@ fn spawn_win32_shell_thread(
                     dcomp: Arc::clone(&dcomp),
                     vblank,
                     vblank_thread: Some(vblank_thread),
-                    last_main_clip: Mutex::new([0, 0]),
                     last_popup_clip: Mutex::new([[0, 0], [0, 0]]),
                 });
 
