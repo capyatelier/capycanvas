@@ -55,6 +55,7 @@ fn sheet_drag() -> super::Have {
     super::Have { overshoot: spec.before != ctk::settle::Zone::Locked, ..bottom_sheet() }
 }
 fn page() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Offset(CAPY_METRICS.motion.enter_offset)) }
+fn stack_slide() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::FullSlide) }
 fn page_fade() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.standard), T::Opacity) }
 fn swipe_back() -> super::Have { super::Have { pivot: Pivot::Edge, ..have(spring(CAPY_METRICS.motion.navigation), T::FullSlide) } }
 fn control_state() -> super::Have { let t = CAPY_METRICS.motion.control_state(); have(tween(t.curve, t.duration), T::Color) }
@@ -96,8 +97,8 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "dialog.bottom.corners", gtk: "_bottom-sheet.scss:10,30 (border-radius 100ms ease-out, box-shadow 250ms ease)", trigger: "bottom sheet reaches the top edge",
             want: want(timed(100.0, CSS_EASE_OUT), T::Size), ctk: C::Missing("ctk sheets keep their corners") },
         Row { id: "nav.push", gtk: "adw-navigation-view.c:22,2152 (pages slide over the previous page, which dims)", trigger: "open a subpage in Preferences, Export, Shortcuts or the workspace manager",
-            want: NAVIGATION, ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Greater)", page) },
-        Row { id: "nav.pop", gtk: "adw-navigation-view.c:22,2152", trigger: "Back on a dialog subpage", want: NAVIGATION, ctk: C::Ctk("ctk DialogPage::paint, MotionTokens::page(Less)", page) },
+            want: NAVIGATION, ctk: C::Ctk("ctk PageStack StackTransition::Over (remembered page beneath, dimmed)", swipe_back) },
+        Row { id: "nav.pop", gtk: "adw-navigation-view.c:22,2152", trigger: "Back on a dialog subpage", want: NAVIGATION, ctk: C::Ctk("ctk PageStack StackTransition::Over (leaving page replayed on top)", swipe_back) },
         Row { id: "nav.swipe", gtk: "adw-navigation-view.c:2152, adw-swipe-tracker.c:21,29,460 (touch swipe back, 300 px/s fling)", trigger: "finger swipe right on a dialog subpage",
             want: NAVIGATION, ctk: C::Ctk("ctk PageStack + SwipeTrack on MotionTokens.navigation", swipe_back) },
         Row { id: "page.phone.open", gtk: "page_dialog.rs:59,195 (Stack SlideDown 200 ms; gtkstack.c ease-out cubic)", trigger: "open a dialog in the phone layout",
@@ -118,7 +119,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "drawer.swipe", gtk: "workspace_drawer.rs:1053", trigger: "release a drawer pulled from its column icon", want: want(timed(200.0, EASE_OUT_CUBIC), T::Size),
             ctk: C::Deliberate(OWNER_SPRINGS, || navigation_settle(T::Size)) },
         Row { id: "drawer.stack", gtk: "workspace_drawer.rs:181 (Stack SlideUp or SlideDown, PANEL_EXPANSION_MS)", trigger: "switch the page inside a drawer", want: want(timed(200.0, EASE_OUT_CUBIC), T::FullSlide),
-            ctk: C::Missing("drawer pages switch without motion") },
+            ctk: C::Ctk("ctk PageStack StackTransition::Slide { vertical } in the layer card drawer (panel_ctx sliding_pages)", stack_slide) },
         Row { id: "panel.expand", gtk: "workspace.rs:790, workspace_customization.rs:727 (PANEL_EXPANSION_MS 200 ms ease-out cubic)", trigger: "collapse, expand or move a panel group",
             want: want(timed(200.0, EASE_OUT_CUBIC), T::Size), ctk: C::Ctk("layer-ui-kit dock DOCK_TRANSITION", dock) },
         Row { id: "panel.column_give", gtk: "workspace.rs:790 (column swipe closed animates on PANEL_EXPANSION_MS)", trigger: "drag a column edge past its minimum",
@@ -152,8 +153,10 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "launch.reveal", gtk: "launch.rs:93 (Revealer Crossfade LAUNCH_REVEAL_MS 500 ms, gtkrevealer.c:261 ease-out cubic)", trigger: "the first canvas frame is ready",
             want: want(timed(500.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Ctk("layer-ui-kit launch.rs frame, motion.ease_out", launch_reveal) },
         Row { id: "launch.caption", gtk: "launch.rs:42-43 (Revealer Crossfade 150 ms)", trigger: "the launch caption appears after LAUNCH_CAPTION_DELAY_MS",
-            want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Missing("the launch caption appears without a fade") },
-        Row { id: "proof.mode", gtk: "files/proof.rs:446-450 (Stack SlideLeftRight, 200 ms)", trigger: "switch the Proof mode", want: STACK_SLIDE, ctk: C::Missing("Proof pages switch without motion") },
+            want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity),
+            ctk: C::Deliberate("owner 12-06: the thin launch progress bar replaces GTK's shader caption", || have(Ctk::Tween(CAPY_METRICS.motion.ease_out, 0.0), T::Opacity)) },
+        Row { id: "proof.mode", gtk: "files/proof.rs:446-450 (Stack SlideLeftRight, 200 ms)", trigger: "switch the Proof mode", want: STACK_SLIDE,
+            ctk: C::Ctk("ctk PageStack StackTransition::Slide in panels/proof.rs (panel_ctx sliding_pages)", stack_slide) },
         Row { id: "progress.spinner", gtk: "files/proof.rs:504 (GtkSpinner, _spinner.scss:12 spin 1s linear infinite)", trigger: "Proof is working",
             want: want(R::Loop { ms: 1000.0 }, T::Position), ctk: C::Ctk("layer-ui-kit progress PULSE_PERIOD_NS", pulse) },
         Row { id: "scroll.kinetic", gtk: "gtkscrolledwindow.c:182 (DECELERATION_FRICTION 4)", trigger: "fling a list", want: want(R::Decay { per_second: 4.0 }, T::Position),

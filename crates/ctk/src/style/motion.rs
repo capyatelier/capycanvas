@@ -198,27 +198,34 @@ pub(crate) trait TransitionResolver {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PageMemory { pub below: Option<Arc<crate::paint::PaintedRegion>>, pub leaving: Option<Arc<crate::paint::PaintedRegion>> }
+pub(crate) struct PageMemory { pub below: Option<Arc<crate::paint::PaintedRegion>>, pub leaving: Option<Arc<crate::paint::PaintedRegion>>, pub changed: bool, pub direction: Option<std::cmp::Ordering>, pub previous: u64 }
+
+const PAGE_HISTORY: usize = 8;
 
 #[derive(Clone, Debug, Default)]
-struct PageHistory { page: u64, painted: Option<Arc<crate::paint::PaintedRegion>>, below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>, leaving: Option<Arc<crate::paint::PaintedRegion>> }
+struct PageHistory { page: u64, painted: Option<Arc<crate::paint::PaintedRegion>>, below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>, leaving: Option<Arc<crate::paint::PaintedRegion>>, direction: Option<std::cmp::Ordering>, previous: u64 }
 
 impl PageHistory {
     fn show(&mut self, page: u64, direction: std::cmp::Ordering) -> PageMemory {
-        if self.page != page {
+        let changed = self.page != page;
+        if changed {
+            (self.direction, self.previous) = (Some(direction), self.page);
             let left = self.painted.take();
             self.leaving = None;
             match direction {
-                std::cmp::Ordering::Greater => self.below.extend(left.map(|region| (self.page, region))),
+                std::cmp::Ordering::Greater => {
+                    self.below.extend(left.map(|region| (self.page, region)));
+                    if self.below.len() > PAGE_HISTORY { self.below.remove(0); }
+                }
                 std::cmp::Ordering::Less => {
                     self.leaving = left;
                     while self.below.pop().is_some_and(|(key, _)| key != page) {}
                 }
-                std::cmp::Ordering::Equal => {}
+                std::cmp::Ordering::Equal => self.leaving = left,
             }
             self.page = page;
         }
-        PageMemory { below: self.below.last().map(|(_, region)| region.clone()), leaving: self.leaving.clone() }
+        PageMemory { below: self.below.last().map(|(_, region)| region.clone()), leaving: self.leaving.clone(), changed, direction: self.direction, previous: self.previous }
     }
 }
 

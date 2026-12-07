@@ -130,54 +130,138 @@ impl DialogPage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PageSwipe { Rest, Held(f32), Home, Back { left: bool } }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StackTransition { Over, Slide { vertical: bool } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackLook { pub dim: ctk_scene::Color, pub radius: f32 }
+
 pub struct PageStack<'a, K> {
     pub stack: u64,
     pub page: DialogPage,
     pub swipe: PageSwipe,
+    pub transition: StackTransition,
+    pub look: StackLook,
     pub pool: &'a StableTransformPool<K>,
     pub key: fn(u64) -> K,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PageMotion { Rest, Cover(f32), Uncover(f32), Slide(std::cmp::Ordering, f32) }
+
+pub struct PageScope {
+    saved: (TransformId, Option<ctk_scene::ClipId>),
+    start: usize,
+    motion: PageMotion,
+    leaving: Option<std::sync::Arc<crate::paint::PaintedRegion>>,
+    pane: Rect,
+}
+
+impl PageScope {
+    pub fn still(&self) -> bool { self.motion != PageMotion::Rest }
+}
+
 impl<K: Eq + Hash> PageStack<'_, K> {
-    pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &DialogStyle, pane: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>, bool) -> R) -> R {
+    pub fn paint<T, O, R>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect, f: impl FnOnce(&mut PaintCtx<'_, T, O>, bool) -> R) -> R {
+        let scope = self.begin(ctx, motion, pane);
+        let result = f(ctx, scope.still());
+        self.end(ctx, scope);
+        result
+    }
+
+    fn extent(&self, pane: Rect) -> f32 {
+        (if self.transition == (StackTransition::Slide { vertical: true }) { pane.height } else { pane.width }).max(1.0)
+    }
+
+    fn along(&self, offset: f32) -> [f32; 2] {
+        if self.transition == (StackTransition::Slide { vertical: true }) { [0.0, offset] } else { [offset, 0.0] }
+    }
+
+    fn layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, role: &str, offset: f32) -> TransformId {
+        let key = (self.key)(crate::hash_key((self.stack, role)));
+        ctx.alloc_transform(self.pool, key, self.along(offset), [1.0; 2])
+    }
+
+    fn replay<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion, role: &'static str, offset: f32) {
+        let (stack, key) = (self.stack, self.key);
+        let at = self.layer(ctx, role, offset);
+        ctx.replay(region, at, self.pool, |id| key(crate::hash_key((stack, role, id))));
+    }
+
+    fn dim<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, pane: Rect, alpha: f32) {
+        if self.look.dim.0[3] > 0.0 { ctx.with_opacity(alpha.clamp(0.0, 1.0), |ctx| ctx.declare(pane).fill(self.look.dim).finish()); }
+    }
+
+    pub fn begin<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect) -> PageScope {
         let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
-        let width = pane.width.max(1.0);
-        let target = match self.swipe { PageSwipe::Rest | PageSwipe::Home => 0.0, PageSwipe::Held(offset) => offset, PageSwipe::Back { .. } => width };
-        let offset = match self.swipe {
-            PageSwipe::Rest => 0.0,
-            swipe => ctx.settle_value((self.stack, "swipe"), target, matches!(swipe, PageSwipe::Held(_)), style.motion.navigation),
-        };
-        let (stack, key, pool) = (self.stack, self.key, self.pool);
-        let layer = |ctx: &mut PaintCtx<'_, T, O>, offset: f32| ctx.alloc_transform(pool, key(crate::hash_key((stack, "layer"))), [offset, 0.0], [1.0; 2]);
-        let below = |ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion| {
-            let at = ctx.alloc_transform(pool, key(crate::hash_key((stack, "below"))), [0.0; 2], [1.0; 2]);
-            ctx.replay(region, at, pool, |id| key(crate::hash_key((stack, "below", id))));
-        };
-        let dim = |ctx: &mut PaintCtx<'_, T, O>| ctx.with_opacity((1.0 - offset / width).clamp(0.0, 1.0), |ctx| ctx.declare(pane).fill(style.scrim).finish());
-        let clip = Radii::uniform(style.radius);
-        let covering = match self.swipe { PageSwipe::Held(_) | PageSwipe::Back { left: false } => true, PageSwipe::Home => offset > 0.0, _ => false };
-        match self.swipe {
-            PageSwipe::Back { left: true } if offset < width => ctx.with_clip(pane, clip, |ctx| {
-                let result = f(ctx, true);
-                if let Some(leaving) = &memory.leaving {
-                    dim(ctx);
-                    let at = layer(ctx, offset);
-                    ctx.replay(leaving, at, pool, |id| key(crate::hash_key((stack, "leaving", id))));
+        let extent = self.extent(pane);
+        let page_motion = match (self.transition, self.swipe) {
+            (StackTransition::Over, PageSwipe::Rest) | (StackTransition::Slide { .. }, _) => {
+                let curve = match self.transition {
+                    StackTransition::Over => crate::Transition::spring(crate::AnimProp::Opacity, motion.navigation.curve()),
+                    StackTransition::Slide { .. } => crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.emphasized),
+                };
+                let key = (self.stack, "pages");
+                let progress = if memory.changed { ctx.restart_value(key, 0.0, 1.0, Some(curve)) } else { ctx.transition_value(key, 1.0, Some(curve)) };
+                match (self.transition, memory.direction) {
+                    _ if progress >= 1.0 => PageMotion::Rest,
+                    (StackTransition::Over, None | Some(std::cmp::Ordering::Equal)) | (_, None) => PageMotion::Rest,
+                    (StackTransition::Over, Some(std::cmp::Ordering::Greater)) => PageMotion::Cover(progress),
+                    (StackTransition::Over, Some(_)) => PageMotion::Uncover(progress),
+                    (StackTransition::Slide { .. }, Some(std::cmp::Ordering::Equal)) => PageMotion::Slide(self.page.key.cmp(&memory.previous), progress),
+                    (StackTransition::Slide { .. }, Some(direction)) => PageMotion::Slide(direction, progress),
                 }
-                result
-            }),
-            _ if covering => ctx.with_clip(pane, clip, |ctx| {
-                if let Some(region) = &memory.below { below(ctx, region); }
-                dim(ctx);
-                let at = layer(ctx, offset);
-                ctx.with_transform(at, |ctx| f(ctx, true))
-            }),
-            _ => {
-                let start = ctx.command_count();
-                let result = f(ctx, false);
-                if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, start); }
-                result
             }
+            (StackTransition::Over, swipe) => {
+                let target = match swipe { PageSwipe::Rest | PageSwipe::Home => 0.0, PageSwipe::Held(offset) => offset, PageSwipe::Back { .. } => extent };
+                let offset = ctx.settle_value((self.stack, "swipe"), target, matches!(swipe, PageSwipe::Held(_)), motion.navigation);
+                let covered = 1.0 - offset / extent;
+                match swipe {
+                    PageSwipe::Back { left: true } if offset < extent => PageMotion::Uncover(covered),
+                    PageSwipe::Held(_) | PageSwipe::Back { left: false } => PageMotion::Cover(covered),
+                    PageSwipe::Home if offset > 0.0 => PageMotion::Cover(covered),
+                    _ => PageMotion::Rest,
+                }
+            }
+        };
+        let saved = (ctx.transform, ctx.clip);
+        let below = memory.below.clone();
+        let live = match page_motion {
+            PageMotion::Rest => None,
+            PageMotion::Cover(progress) => {
+                if let Some(region) = &below { self.replay(ctx, region, "below", 0.0); }
+                Some(extent * (1.0 - progress))
+            }
+            PageMotion::Uncover(_) => Some(0.0),
+            PageMotion::Slide(direction, progress) => {
+                let sign = if direction == std::cmp::Ordering::Greater { 1.0 } else { -1.0 };
+                let old = if memory.direction == Some(std::cmp::Ordering::Greater) { below.as_ref() } else { memory.leaving.as_ref() };
+                if let Some(region) = old { self.replay(ctx, region, "below", -sign * extent * progress); }
+                Some(sign * extent * (1.0 - progress))
+            }
+        };
+        let start = ctx.command_count();
+        if let Some(offset) = live {
+            let clip = ctx.push_clip(ctx.clip, pane, Radii::uniform(self.look.radius), ctx.transform);
+            if let PageMotion::Cover(progress) = page_motion { ctx.with_clip_id(Some(clip), |ctx| self.dim(ctx, pane, progress)); }
+            let layer = self.layer(ctx, "layer", offset);
+            (ctx.transform, ctx.clip) = (layer, Some(clip));
+        }
+        PageScope { saved, start, motion: page_motion, leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))), pane }
+    }
+
+    pub fn end<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, scope: PageScope) {
+        (ctx.transform, ctx.clip) = scope.saved;
+        match scope.motion {
+            PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start); },
+            PageMotion::Uncover(progress) => if let Some(leaving) = &scope.leaving {
+                let clip = ctx.push_clip(ctx.clip, scope.pane, Radii::uniform(self.look.radius), ctx.transform);
+                ctx.with_clip_id(Some(clip), |ctx| {
+                    self.dim(ctx, scope.pane, 1.0 - progress);
+                    self.replay(ctx, leaving, "leaving", self.extent(scope.pane) * progress);
+                });
+            },
+            PageMotion::Cover(_) | PageMotion::Slide(..) => {}
         }
     }
 }
@@ -837,6 +921,51 @@ mod tests {
         assert!(fading.iter().all(|(_, moved)| !moved), "reduced motion never scales or moves the sheet");
         assert!(fading.iter().any(|(opacity, _)| *opacity > 0.05 && *opacity < 0.95), "but still fades it in");
         assert!(fading.windows(2).all(|pair| pair[1].0 >= pair[0].0 - 1e-4), "on a critically damped spring that never overshoots");
+    }
+
+    #[test]
+    fn stack_pages_slide_over_or_beside_the_remembered_page_on_their_curves() {
+        use std::cell::RefCell;
+        use crate::style::motion::ControlTransitions;
+        const MS: u64 = 1_000_000;
+        let pool = StableTransformPool::<u64>::default();
+        let pane = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let motion = crate::MotionTokens::DEFAULT;
+        let look = StackLook { dim: ctk_scene::Color::rgba(0.0, 0.0, 0.0, 0.3), radius: 0.0 };
+        let frame = |transitions: &RefCell<ControlTransitions<u8>>, transition: StackTransition, key: u64, direction: std::cmp::Ordering, now: u64| {
+            transitions.borrow_mut().set_current_owner(Some(7));
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
+            let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, transition, look, pool: &pool, key: |k| k };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(10.0 * key as f32, 10.0, 50.0, 20.0)).fill(look.dim).finish());
+            let offset = |role: &str| out.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((1u64, role)))).map(|t| t.translation);
+            (offset("layer"), offset("below"), offset("leaving"))
+        };
+        let over = RefCell::new(ControlTransitions::<u8>::new());
+        frame(&over, StackTransition::Over, 1, std::cmp::Ordering::Equal, 0);
+        let pushed: Vec<_> = (0..40).map(|step| frame(&over, StackTransition::Over, 2, std::cmp::Ordering::Greater, 1000 * MS + step * 10 * MS)).collect();
+        let entering: Vec<f32> = pushed.iter().map_while(|(layer, below, _)| layer.zip(*below).map(|(layer, _)| layer[0])).collect();
+        assert!(entering.len() > 5 && entering[0] == 400.0 && entering.windows(2).all(|pair| pair[1] < pair[0]),
+            "a pushed page slides over the remembered page from the full width: {entering:?}");
+        let spring = crate::Transition::spring(crate::AnimProp::Opacity, motion.navigation.curve());
+        assert!((entering[3] - 400.0 * (1.0 - spring.progress(30 * MS).unwrap())).abs() < 1.0, "on the navigation spring");
+        assert!(pushed.last().is_some_and(|(layer, below, _)| layer.is_none() && below.is_none()), "and settles");
+        let popped: Vec<_> = (0..40).map(|step| frame(&over, StackTransition::Over, 1, std::cmp::Ordering::Less, 2000 * MS + step * 10 * MS)).collect();
+        let leaving: Vec<f32> = popped.iter().map_while(|(_, _, leaving)| leaving.map(|offset| offset[0])).collect();
+        assert!(leaving.len() > 5 && leaving[0] == 0.0 && leaving.windows(2).all(|pair| pair[1] > pair[0]), "a popped page slides off over the live parent: {leaving:?}");
+        let slide = RefCell::new(ControlTransitions::<u8>::new());
+        frame(&slide, StackTransition::Slide { vertical: true }, 1, std::cmp::Ordering::Equal, 0);
+        let up: Vec<_> = (0..25).map(|step| frame(&slide, StackTransition::Slide { vertical: true }, 2, std::cmp::Ordering::Greater, 1000 * MS + step * 10 * MS)).collect();
+        let tween = crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.emphasized);
+        for (step, (layer, below, _)) in up.iter().enumerate().take(19) {
+            let progress = tween.progress(step as u64 * 10 * MS).unwrap_or(1.0);
+            let (layer, below) = (layer.expect("the new page moves"), below.expect("beside the old one"));
+            assert!((layer[1] - 300.0 * (1.0 - progress)).abs() < 0.5 && (below[1] + 300.0 * progress).abs() < 0.5 && layer[0] == 0.0,
+                "slide up: new from below, old out the top on 200 ms ease-out cubic at {step}: {layer:?} {below:?}");
+        }
+        assert!(up.last().is_some_and(|(layer, _, _)| layer.is_none()), "and settles after 200 ms");
+        let back: Vec<_> = (0..3).map(|step| frame(&slide, StackTransition::Slide { vertical: false }, 0, std::cmp::Ordering::Equal, 2000 * MS + step * 10 * MS)).collect();
+        assert!(back[1].0.is_some_and(|layer| layer[0] < 0.0), "an equal-depth switch to an earlier page slides in from the start: {back:?}");
     }
 
     #[test]

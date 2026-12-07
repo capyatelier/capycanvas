@@ -915,8 +915,10 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         }
     };
     match page.swipe {
-        Some(swipe) => ctk::PageStack { stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, pool: page.pool, key: page.slider_key }
-            .paint(ctx, style, pane, paint_pane),
+        Some(swipe) => ctk::PageStack {
+            stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, transition: ctk::StackTransition::Over,
+            look: ctk::StackLook { dim: style.scrim, radius: style.radius }, pool: page.pool, key: page.slider_key,
+        }.paint(ctx, &style.motion, pane, |ctx, _| paint_pane(ctx, true)),
         None => paint_pane(ctx, false),
     }
 }

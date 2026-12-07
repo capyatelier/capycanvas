@@ -125,7 +125,11 @@ pub(crate) fn paint_mounted_panel<'a>(
         {
             pctx.panel_clip = content;
             let layer = pctx.paint.begin_retained_layer();
-            s.panels.paint_panel(panel_mount, &mut pctx, content);
+            match card.as_ref() {
+                Some((card, _)) => pctx.sliding_pages((ctk::hash_key(("layer-card-pages", slot)), u64::from(card.properties)), content, true,
+                    |pctx| s.panels.paint_panel(panel_mount, pctx, content)),
+                None => s.panels.paint_panel(panel_mount, &mut pctx, content),
+            }
             pctx.paint.end_retained_layer(layer);
             if let Some((card, layout)) = card {
                 pctx.panel_clip = body;
@@ -216,6 +220,18 @@ pub(crate) fn scoped_panel_node(secondary: Option<MountId>, base: NodeId) -> Nod
 }
 
 impl<'a> PanelContentContext<'a> {
+    pub(crate) fn sliding_pages<R>(&mut self, (stack, page): (u64, u64), rect: Rect, vertical: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let pages = ctk::PageStack {
+            stack, page: ctk::DialogPage { key: page, direction: std::cmp::Ordering::Equal, transform: TransformId::ROOT }, swipe: ctk::PageSwipe::Rest,
+            transition: ctk::StackTransition::Slide { vertical }, look: ctk::StackLook { dim: ctk_scene::Color::TRANSPARENT, radius: 0.0 },
+            pool: self.allocator, key: PropertyTarget::PageLayer,
+        };
+        let scope = pages.begin(&mut self.paint, &self.theme.metrics.motion, rect);
+        let result = f(self);
+        pages.end(&mut self.paint, scope);
+        result
+    }
+
     pub fn component_key(&self) -> ComponentKey { ComponentKey::Panel(self.slot, self.panel) }
     pub(crate) fn bubble_card(&self) -> Option<(u32, &'a layer_ui::BubbleCard)> {
         let PanelSlot::Bubble(id) = self.slot else { return None; };

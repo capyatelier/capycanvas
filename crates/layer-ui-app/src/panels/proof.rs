@@ -105,26 +105,29 @@ impl PanelModule for ProofPanel {
                 enabled, selected: Some(choice == mode), author_id: author.as_deref(), ..Default::default()
             });
         }
-        match mode {
-            ProofMode::Off => {}
-            ProofMode::Sdr => {
-                let (dial_rect, sliders) = layout.sdr(&m);
-                let dial_size = dial_rect.width;
-                let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
-                let recipe = effective_proof_recipe(ctx);
-                let spec = ProofDialSpec {
-                    dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture_ready,
-                    sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
-                };
-                ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));
-                ctx.push_part_cursor(dial_rect, CursorIcon::Default, PanelPart::ProofDial { size: dial_size });
-                let values = [recipe.exposure, recipe.highlight_color];
-                for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
-                    ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect, true);
+        let page = match mode { ProofMode::Off => 0, ProofMode::Sdr => 1, ProofMode::Print => 2 };
+        ctx.sliding_pages((hash_key(("proof-modes", ctx.panel)), page), layout.content, false, |ctx| {
+            match mode {
+                ProofMode::Off => {}
+                ProofMode::Sdr => {
+                    let (dial_rect, sliders) = layout.sdr(&m);
+                    let dial_size = dial_rect.width;
+                    let Some(geom) = ParameterDialGeometry::new(dial_size) else { return };
+                    let recipe = effective_proof_recipe(ctx);
+                    let spec = ProofDialSpec {
+                        dial_rect, texture_id: crate::TextureNamespace::ProofDial.texture_base(), texture_ready: ctx.shared.proof_texture_ready,
+                        sdr: recipe, reset_state: ctx.interaction_for(&PanelPart::ProofDial { size: dial_size }, None),
+                    };
+                    ctx.with_inventory(|paint, theme, record| paint_proof_dial(paint, theme, &geom, &spec, record));
+                    ctx.push_part_cursor(dial_rect, CursorIcon::Default, PanelPart::ProofDial { size: dial_size });
+                    let values = [recipe.exposure, recipe.highlight_color];
+                    for (((control, label), rect), value) in localized_number_controls(loc).into_iter().zip(sliders).zip(values) {
+                        ctx.numeric_slider(SliderId::ProofNumber(control.key), &label, &control.numeric, value, rect, true);
+                    }
                 }
+                ProofMode::Print => paint_print_controls(ctx, layout.content),
             }
-            ProofMode::Print => paint_print_controls(ctx, layout.content),
-        }
+        });
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
