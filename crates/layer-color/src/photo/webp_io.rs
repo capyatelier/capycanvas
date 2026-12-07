@@ -68,11 +68,6 @@ pub async fn write_webp_rows_async(
     encoder.encode(&pixels, extent[0], extent[1], color).map_err(err)
 }
 
-pub fn webp_extent(bytes: &[u8]) -> Result<[u32; 2], String> {
-    let (width, height) = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(err)?.dimensions();
-    Ok([width, height])
-}
-
 pub fn decode_rgba8_webp(bytes: &[u8]) -> Result<([u32; 2], Vec<u8>), String> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(err)?;
     let (width, height) = decoder.dimensions();

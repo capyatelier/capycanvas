@@ -39,7 +39,6 @@ pub const BUBBLE_RING_DISABLED_ALPHA: f32 = 0.4;
 pub fn bubble_shadow(lifted: bool) -> [f32; 3] {
     if lifted { [12., 4.5, 0.16] } else { [8., 2., 0.08] }
 }
-pub const SECOND_FINGER_REACH: f32 = 90.;
 const BRUSH_COLUMN: f32 = 170.;
 const PILL_PITCH: f32 = BRUSH_PILL[1] + 4.;
 const COLUMN_PITCH: f32 = BRUSH_PILL[0] + 6.;

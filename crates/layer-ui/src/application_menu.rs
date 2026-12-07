@@ -12,7 +12,6 @@ pub struct ZoomMenu {
     pub buttons: Vec<CommandState>,
 }
 
-pub const X11_SUPPORT_LINK: &str = "https://github.com/capyatelier/capycanvas/issues/35#issuecomment-7057532889";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

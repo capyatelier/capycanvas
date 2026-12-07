@@ -754,7 +754,6 @@ fn drop_transition_off_thread(native: NativeTransition) {
 pub struct CanvasTransition {
     state: Arc<std::sync::Mutex<TransitionState>>,
     extent: [u32; 2],
-    invalidated: Arc<AtomicBool>,
 }
 #[derive(Default)]
 struct TransitionState {
@@ -830,14 +829,6 @@ impl Drop for ParentRelease {
 struct TransitionReply(CanvasTransition, Option<ParentRelease>);
 impl CanvasTransition {
     pub fn new(extent: [u32; 2]) -> Self { Self { extent, ..Default::default() } }
-    fn resize(&self, extent: [u32; 2]) {
-        if extent == self.extent || self.invalidated.swap(true, Ordering::AcqRel) { return; }
-        let transition = self.clone();
-        ctk_loop::run_detached("capy-transition-drop", move || {
-            let held = transition.state.lock().unwrap().value.as_mut().and_then(|native| native.held.take());
-            drop(held);
-        });
-    }
     fn listen(&self, commands: ChannelSender<Command>) {
         let mut state = self.state.lock().unwrap();
         if state.ready { let _ = commands.send(Command::Wake); }
@@ -848,9 +839,7 @@ impl CanvasTransition {
         state.ready.then(|| self.take_value(&mut state))
     }
     fn take_value(&self, state: &mut TransitionState) -> Option<NativeTransition> {
-        let mut native = state.value.take()?;
-        if self.invalidated.load(Ordering::Acquire) { native.held = None; }
-        Some(native)
+        state.value.take()
     }
 }
 impl TransitionReply {
@@ -859,7 +848,7 @@ impl TransitionReply {
         let mut state = self.0.state.lock().unwrap();
         if state.ready { return; }
         if let Some(native) = &mut value && let Some(parent) = self.1.take() { native.parents.push(parent); }
-        if let Some(native) = value.as_mut().filter(|native| self.0.invalidated.load(Ordering::Acquire) || native.extent != self.0.extent)
+        if let Some(native) = value.as_mut().filter(|native| native.extent != self.0.extent)
             && let Some(held) = native.held.take() {
             ctk_loop::run_detached("capy-transition-drop", move || drop(held));
         }
@@ -879,9 +868,7 @@ enum Command {
     CaptureContext(ContextRequest),
     CanvasTransition(layer_render::CanvasFade),
     Hidden(bool),
-    LocalTone(Option<Arc<layer_render_wgpu::local_tone::GpuToneGuide>>, mpsc::Sender<Result<(),String>>),
     Proof(Option<Arc<layer_color::ProofLut>>, bool, bool, ProofReply),
-    Screen(u64, f32, Option<layer_render_wgpu::ScreenCheck>),
     HdrView(Option<layer_core::color::hdr::SdrRendition>, bool),
     PrepareColor(Box<color::Request>),
     AdoptColor(u64),
@@ -929,13 +916,9 @@ enum Command {
     ReleaseCanvasEpoch { geometry: u64, chrome: u64 },
     Asset(AssetId, layer_core::ProjectAsset),
     Release(AssetId),
-    #[cfg(any(test, feature = "test-support"))]
-    DocumentPixels(u64, ReadbackReply),
     Capture(crate::display_color::ViewColor, ReadbackReply),
     Stop,
     Park(TransitionReply),
-    #[cfg(any(test, feature = "test-support"))]
-    FailNextFrame,
     #[cfg(any(test, feature = "test-support"))]
     PendingDependency(mpsc::Sender<(usize, bool)>),
 }
@@ -1019,13 +1002,6 @@ pub const SCREEN_CHECK_DELAY: Duration = Duration::from_millis(250);
 #[cfg(any(test, feature = "test-support"))]
 static NEXT_STARTUP_PAUSE: std::sync::Mutex<Option<Arc<AtomicBool>>> = std::sync::Mutex::new(None);
 
-#[cfg(any(test, feature = "test-support"))]
-pub fn pause_next_startup() -> Arc<AtomicBool> {
-    let pause = Arc::new(AtomicBool::new(true));
-    *NEXT_STARTUP_PAUSE.lock().unwrap() = Some(pause.clone());
-    pause
-}
-
 enum WorkerJob<T> { Preparing(mpsc::Receiver<Result<T, String>>), Running(T) }
 impl<T> WorkerJob<T> {
     fn ready(&mut self) -> Result<Option<&mut T>, BackendError> {
@@ -1073,7 +1049,6 @@ pub struct RenderWorker {
     pub display_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
     pub screen_color: layer_color::screen::ScreenColor,
     pub screen_clipped: Option<bool>,
-    screen: Option<(f32, Option<layer_render_wgpu::ScreenCheck>)>,
     screen_generation: u64,
     snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     pub view_color: crate::display_color::ViewColor,
@@ -1168,9 +1143,6 @@ impl RenderWorker {
             backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
             style:self.backdrop_style,backdrop_hold:self.backdrop_hold,backdrop_full_cache:self.backdrop_full_cache,overviews:self.overviews.clone()}
     }
-    pub fn resize_transition(&self, extent: [u32; 2]) {
-        if let Some(transition) = &self.transition { transition.resize(extent); }
-    }
     pub fn launch_request_due(&self, frame: Option<u64>) -> bool {
         self.launch_requested.as_ref().map(|request| request.frame) != frame
     }
@@ -1236,15 +1208,6 @@ impl RenderWorker {
         let commands = self.commands.clone();
         move || { let _ = commands.send(Command::ReleaseChrome(revision)); }
     }
-    pub fn set_local_tone(
-        &self,
-        guide: Option<Arc<layer_render_wgpu::local_tone::GpuToneGuide>>,
-    ) -> Result<mpsc::Receiver<Result<(), String>>, String> {
-        let (tx, rx) = mpsc::channel();
-        self.send(Command::LocalTone(guide, tx)).map_err(error)?;
-        Ok(rx)
-    }
-
     pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>, preview_sdr: bool) -> Result<(), String> {
         if self.hdr_view != Some((rendition, preview_sdr)) {
             self.send(Command::HdrView(rendition, preview_sdr)).map_err(error)?;
@@ -1253,29 +1216,9 @@ impl RenderWorker {
         Ok(())
     }
 
-    pub fn set_screen(&mut self, headroom: f32, check: Option<layer_render_wgpu::ScreenCheck>) -> Result<(), String> {
-        if self.screen == Some((headroom, check)) {
-            return Ok(());
-        }
-        let unmarked = |c: Option<layer_render_wgpu::ScreenCheck>| c.map(|c| layer_render_wgpu::ScreenCheck { mark: false, ..c });
-        if self.screen.is_none_or(|(_, previous)| unmarked(previous) != unmarked(check)) {
-            self.screen_generation += 1;
-            self.screen_clipped = None;
-        }
-        self.send(Command::Screen(self.screen_generation, headroom, check)).map_err(error)?;
-        self.screen = Some((headroom, check));
-        Ok(())
-    }
-
     pub fn set_proof(&self, lut: Option<Arc<layer_color::ProofLut>>, enabled: bool, gamut: bool,
         published: impl FnOnce(Result<(), String>) + ctk_loop::MaybeSend + 'static) {
         let _ = self.send(Command::Proof(lut, enabled, gamut, ProofReply(Some(Box::new(published)))));
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn request_document_pixels(&self, request_id: u64) -> Result<Readback, String> {
-        let (reply, readback) = Readback::channel();
-        self.send(Command::DocumentPixels(request_id, reply)).map_err(error)?;
-        Ok(readback)
     }
     pub fn request_capture(&self, view: crate::display_color::ViewColor) -> Result<Readback, String> {
         let (reply, readback) = Readback::channel();
@@ -1438,7 +1381,6 @@ impl RenderWorker {
             display_encoding: None,
             screen_color: Default::default(),
             screen_clipped: None,
-            screen: None,
             screen_generation: 0,
             snapshot_gpu: None,
             view_color: Default::default(),
@@ -1514,10 +1456,6 @@ impl RenderWorker {
         };
         (renderer, receiver, chrome_requests, reply)
     }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn fail_next_frame(&self) {
-        self.send(Command::FailNextFrame).unwrap();
-    }
     fn send(&self, command: Command) -> Result<(), BackendError> {
         self.commands
             .send(command)
@@ -1547,14 +1485,6 @@ impl RenderWorker {
         self.present_frames=true;
         self.queue_startup(document, brush, transform)
     }
-    pub fn prepare_import(
-        &mut self,
-        document: layer_core::Document,
-        brush: layer_core::BrushSnapshot,
-    ) -> Result<(), String> {
-        self.present_frames=false;
-        self.queue_startup(document, brush, false)
-    }
     fn queue_startup(
         &mut self,
         document: layer_core::Document,
@@ -1569,10 +1499,6 @@ impl RenderWorker {
             Box::new((document, brush, transform)),
         ))
         .map_err(error)
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn has_paper_overlay(&self) -> bool {
-        self.overlays.paper.is_some()
     }
     pub fn started(&self) -> bool {
         self.initialized
@@ -2465,46 +2391,6 @@ struct Worker {
     carried: PendingRasters,
 }
 impl Worker {
-    #[cfg(any(test, feature = "test-support"))]
-    fn inject_validation_failure(&self) {
-        let device = self.renderer.device();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("isolated failure probe"),
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 256,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("isolated invalid scissor"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_scissor_rect(257, 0, 1, 1);
-        }
-        // Exercise a real wgpu validation failure, without resetting the driver
-        // or touching any other application's GPU device.
-        self.renderer.queue().submit([encoder.finish()]);
-    }
     async fn run(
         mut self,
         (receiver, chrome_requests, reply): (
@@ -2543,8 +2429,6 @@ impl Worker {
         let mut unsampled_frame = false;
         let mut filter_preview_generation = 0;
         let mut document_drawn = false;
-        #[cfg(any(test, feature = "test-support"))]
-        let mut fail_next_frame = false;
         let mut demand = Demand::Runnable;
         let mut command_streak = 0;
         loop {
@@ -2908,16 +2792,6 @@ impl Worker {
                     self.report_frame(report);
                 }
                 Command::CaptureContext(request) => context_capture = Some(request),
-                Command::LocalTone(guide, reply) => {
-                    let result = self
-                        .presenter
-                        .set_gpu_local_tone_guide(&self.renderer, guide)
-                        .map_err(error);
-                    if result.is_ok() {
-                        self.pending_present = self.last_view.is_some();
-                    }
-                    let _ = reply.send(result);
-                }
                 Command::HdrView(rendition, preview_sdr) => {
                     if rendition.is_some() && !self.hdr_attempted {
                         self.enable_hdr()?;
@@ -2932,13 +2806,6 @@ impl Worker {
                 Command::LaunchFrame(request) => {
                     self.pending_present |= request.is_some() && self.last_view.is_some();
                     self.launch_frame.request(request);
-                }
-                Command::Screen(generation, headroom, check) => {
-                    self.screen_generation = generation;
-                    self.screen_headroom = headroom;
-                    self.screen_check = check;
-                    self.presenter.set_screen_check(&self.renderer, check);
-                    self.pending_present = self.last_view.is_some();
                 }
                 Command::Proof(lut, enabled, gamut, reply) => {
                     let result = self.presenter.set_proof(&self.renderer, lut, enabled, gamut).map_err(error);
@@ -2959,8 +2826,6 @@ impl Worker {
                     let _ = reply.send(());
                     self.wake.wake_canvas();
                 }
-                #[cfg(any(test, feature = "test-support"))]
-                Command::FailNextFrame => fail_next_frame = true,
                 Command::MovingLayer(layer) => self.renderer.prepare_moving_layer(layer),
                 Command::MovingPixels(pixels) => self.renderer.prepare_moving_pixels(pixels),
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
@@ -3105,10 +2970,6 @@ impl Worker {
                     self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 }
                 Command::Frame(frame, _) => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    if fail_next_frame {
-                        self.inject_validation_failure();
-                    }
                     self.chrome_requests.considered(frame.input_order);
                     let admitted = admit_frame(Some(frame), &mut pending_frames,
                         |frame| self.draw_ready_frame(frame, &startup_progress, report, #[cfg(any(test, feature = "test-support"))] &mut timing))?;
@@ -3129,18 +2990,6 @@ impl Worker {
                         .map_err(error)?;
                 }
                 Command::Release(id) => self.renderer.release_asset(&id),
-                #[cfg(any(test, feature = "test-support"))]
-                Command::DocumentPixels(request_id, reply) => {
-                    let [width, height] = self.renderer.document_extent();
-                    let pixels = self.renderer.readback_srgb_rgba8().map_err(error);
-                    reply.send(pixels.map(|bytes| ReadbackImage {
-                        request_id,
-                        width,
-                        height,
-                        stride: width * 4,
-                        bytes,
-                    }));
-                }
                 Command::Capture(color, reply) => self.captures.push_back(PendingCapture { color, reply, presenter: None }),
                 Command::CanvasTransition(alpha) => {
                     self.renderer.set_canvas_transition(alpha);
@@ -4224,88 +4073,3 @@ struct PendingCapture {
 }
 type CaptureFlight = (Pin<Box<dyn Future<Output = Result<ReadbackImage, layer_render_wgpu::GpuRasterError>>>>, ReadbackReply);
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_worker {
-    use super::*;
-
-    pub struct CommandSender(ChannelSender<Command>);
-    pub struct CommandReceiver(CommandInbox, Arc<dyn LoopWaker>);
-    pub struct ReplySender(mpsc::Sender<Reply>);
-    pub struct ReplyReceiver(mpsc::Receiver<Reply>);
-
-    pub enum TestReply {
-        Initialized,
-        EffectValidation(layer_render::EffectValidationResult),
-        Other,
-    }
-
-    fn test_now_ns() -> u64 {
-        ctk_loop::RuntimeClock::now_ns(&ctk_loop::StdMonotonicClock)
-    }
-
-    pub fn command_channel() -> (CommandSender, CommandReceiver) {
-        let waker: Arc<dyn LoopWaker> = Arc::new(ctk_loop::CondvarWaker::new(Arc::new(test_now_ns as fn() -> u64)));
-        let (tx, rx) = ctk_loop::channel(waker.clone());
-        let inbox = CommandInbox::new(rx, Arc::new(PreparationSignal::new(waker.clone())));
-        (CommandSender(tx), CommandReceiver(inbox, waker))
-    }
-
-    pub fn reply_channel() -> (ReplySender, ReplyReceiver) {
-        let (tx, rx) = mpsc::channel();
-        (ReplySender(tx), ReplyReceiver(rx))
-    }
-
-    impl CommandSender {
-        pub fn stop(&self) -> Result<(), mpsc::SendError<()>> {
-            self.0.send(Command::Stop).map_err(|_| mpsc::SendError(()))
-        }
-        pub fn finish_startup_catalog(&self) -> Result<(), mpsc::SendError<()>> {
-            self.0.send(Command::FinishStartupCatalog).map_err(|_| mpsc::SendError(()))
-        }
-        pub fn effect_validation(&self, request: layer_render::EffectValidationRequest) -> Result<(), mpsc::SendError<()>> {
-            self.0.send(Command::EffectValidation(request)).map_err(|_| mpsc::SendError(()))
-        }
-    }
-
-    impl ReplyReceiver {
-        pub fn try_recv(&self) -> Result<TestReply, mpsc::TryRecvError> {
-            self.0.try_recv().map(|reply| match reply {
-                Reply::Initialized(..) => TestReply::Initialized,
-                Reply::EffectValidation(result) => TestReply::EffectValidation(result),
-                _ => TestReply::Other,
-            })
-        }
-    }
-
-    pub struct TestWorker(Worker);
-
-    impl TestWorker {
-        pub fn new(
-            platform: CanvasPlatform,
-            parent: impl CanvasParent + 'static,
-            wake: Arc<dyn WakeHost>,
-            status: Arc<ChromeStatus>,
-            color: layer_core::color::DocumentColor,
-            localization: &layer_ui::Localizer,
-        ) -> Result<Self, String> {
-            Ok(Self(pollster::block_on(Worker::new(WorkerHost { platform, parent: Box::new(parent), transition: None, chrome: None, runtime: Arc::new(test_now_ns as fn() -> u64) }, wake, Arc::default(), status, (Arc::default(), Arc::default()), color, localization))?))
-        }
-        pub fn set_display_headroom(&mut self, headroom: f32) { self.0.display_headroom = headroom; }
-        pub fn update_hdr_view(&mut self) -> Result<(), String> { self.0.update_hdr_view() }
-        pub fn renderer(&self) -> &WgpuRasterizer { &self.0.renderer }
-        pub fn renderer_mut(&mut self) -> &mut WgpuRasterizer { &mut self.0.renderer }
-        pub fn run(self, commands: &CommandReceiver, reply: &ReplySender) -> Result<(), String> {
-            let wait = WorkerWait::new(Arc::new(test_now_ns as fn() -> u64));
-            let chrome_requests = mpsc::channel().1;
-            let (telemetry, count, report) = (Default::default(), Arc::new(AtomicUsize::new(0)), Default::default());
-            let mut run = std::pin::pin!(self.0.run((&commands.0, &chrome_requests, &reply.0), &telemetry, &count, &report, &wait, Arc::default()));
-            loop {
-                wait.begin_poll();
-                match run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
-                    Poll::Ready(result) => return result,
-                    Poll::Pending => commands.1.wait_until(wait.deadline_ns.get()),
-                }
-            }
-        }
-    }
-}

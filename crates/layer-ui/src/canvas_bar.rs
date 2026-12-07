@@ -127,16 +127,6 @@ pub enum CanvasBarMenuId {
     More,
 }
 
-impl CanvasBarMenuId {
-    pub fn dropdown_id(self) -> Option<&'static str> {
-        match self {
-            Self::Named(menu) => Some(menu.id()),
-            Self::Choice(id) => Some(id),
-            Self::More => None,
-        }
-    }
-}
-
 pub struct CanvasBarDropdown<'a> {
     pub menu: CanvasBarMenuId,
     pub label: &'a str,

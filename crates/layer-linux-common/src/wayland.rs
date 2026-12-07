@@ -1,14 +1,10 @@
-//! Our child surface only. GTK retains its connection, parent, input and chrome.
+//! The canvas on the window's surface. The shell retains its connection, input and chrome.
 mod color;
 mod device;
 mod feedback;
 mod hdr;
-pub use layer_canvas_host::{
+use layer_canvas_host::{
     frame_clock::FrameClock,
-    pacing::{
-        CanvasDeadlinePlan, canvas_deadline_aligned, clamp_deadline_not_before,
-        plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before,
-    },
     surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale},
 };
 use layer_canvas_host::pacing::FrameFeedback;
@@ -21,7 +17,7 @@ use wayland_client::{
     backend::{Backend, ObjectId},
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_callback, wl_compositor, wl_region, wl_registry, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_callback, wl_compositor, wl_region, wl_registry, wl_surface,
     },
 };
 use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
@@ -31,21 +27,15 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 pub struct Parent {
     display: usize,
     surface: usize,
-    window: bool,
 }
 
 impl Parent {
-    pub fn from_raw(display: usize, surface: usize) -> Result<Self, String> {
+    pub fn window(display: usize, surface: usize) -> Result<Self, String> {
         if display == 0 || surface == 0 {
             return Err("Wayland handles unavailable".into());
         }
-        Ok(Self { display, surface, window: false })
+        Ok(Self { display, surface })
     }
-    pub fn window(display: usize, surface: usize) -> Result<Self, String> {
-        Ok(Self { window: true, ..Self::from_raw(display, surface)? })
-    }
-    pub fn display_ptr(self) -> usize { self.display }
-    pub fn surface_ptr(self) -> usize { self.surface }
 }
 
 impl CanvasParent for Parent {
@@ -83,9 +73,7 @@ pub fn opaque_region_rects(size: [i32; 2], corner_radius: f32) -> Vec<[i32; 4]> 
 
 pub struct Child {
     pub surface: wl_surface::WlSurface,
-    parent: wl_surface::WlSurface,
-    subsurface: Option<wl_subsurface::WlSubsurface>,
-    compositor: Option<wl_compositor::WlCompositor>,
+    compositor: wl_compositor::WlCompositor,
     connection: Connection,
     events: EventQueue<Events>,
     state: Events,
@@ -122,48 +110,25 @@ impl Child {
     pub fn set_clock(&mut self, clock: Arc<FrameClock>) { self.state.clock = clock; }
     pub fn new(parent: Parent, clock: Arc<FrameClock>) -> Result<Self, String> {
         // The system backend creates its OWN queue on the borrowed display.
-        // Neither this backend nor Vulkan dispatches GTK's event queue.
+        // Neither this backend nor Vulkan dispatches the shell's event queue.
         let backend = unsafe { Backend::from_foreign_display(parent.display as *mut _) };
         let connection = Connection::from_backend(backend);
         let (globals, events) = registry_queue_init::<Events>(&connection).map_err(error)?;
         let qh = events.handle();
         let compositor: wl_compositor::WlCompositor =
             globals.bind(&qh, 4..=4, ()).map_err(error)?;
-        let window = parent.window;
-        let parent = unsafe {
+        let surface = unsafe {
             ObjectId::from_ptr(wl_surface::WlSurface::interface(), parent.surface as *mut _)
         }
         .map_err(error)?;
-        let parent = wl_surface::WlSurface::from_id(&connection, parent).map_err(error)?;
-        let (surface, subsurface) = if window {
-            (parent.clone(), None)
-        } else {
-            let subcompositor: wl_subcompositor::WlSubcompositor =
-                globals.bind(&qh, 1..=1, ()).map_err(error)?;
-            let surface = compositor.create_surface(&qh, ());
-            let region = compositor.create_region(&qh, ());
-            surface.set_input_region(Some(&region));
-            region.destroy();
-            let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
-            subsurface.place_below(&parent);
-            subsurface.set_desync();
-            subcompositor.destroy();
-            (surface, Some(subsurface))
-        };
-        let compositor = window.then_some(compositor);
-        let viewporter: Option<wp_viewporter::WpViewporter> = if window {
-            globals.bind(&qh, 1..=1, ()).ok()
-        } else {
-            None
-        };
+        let surface = wl_surface::WlSurface::from_id(&connection, surface).map_err(error)?;
+        let viewporter: Option<wp_viewporter::WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
         let viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
         let presentation = globals.bind(&qh, 1..=1, ()).ok();
         let color = color::ColorSurface::bind(&globals, &qh);
         let dmabuf = globals.bind(&qh, 4..=5, ()).ok();
         Ok(Self {
             surface,
-            parent,
-            subsurface,
             compositor,
             connection,
             events,
@@ -200,14 +165,11 @@ impl Child {
     }
 
     fn sync_opaque_region(&mut self, logical: [i32; 2], corner_radius: f32) {
-        let Some(compositor) = &self.compositor else {
-            return;
-        };
         let r = clamped_corner_radius(logical, corner_radius);
         if self.opaque_state == Some((logical, r)) {
             return;
         }
-        let region = compositor.create_region(&self.events.handle(), ());
+        let region = self.compositor.create_region(&self.events.handle(), ());
         for [x, y, rw, rh] in opaque_region_rects(logical, corner_radius) {
             region.add(x, y, rw, rh);
         }
@@ -236,9 +198,6 @@ impl Child {
 
     pub fn geometry(&mut self, geometry: Geometry) -> bool {
         if self.geometry != Some(geometry) {
-            if let Some(subsurface) = &self.subsurface {
-                subsurface.set_position(geometry.position[0], geometry.position[1]);
-            }
             if self.viewport.is_none() {
                 self.surface.set_buffer_scale(geometry.scale.factor().round().max(1.) as i32);
             }
@@ -251,17 +210,12 @@ impl Child {
         false
     }
 
-    pub fn synchronize(&mut self, synchronized: bool) -> Result<(), String> {
-        match &self.subsurface {
-            Some(subsurface) if synchronized => subsurface.set_sync(),
-            Some(subsurface) => subsurface.set_desync(),
-            None => (),
-        }
+    pub fn synchronize(&mut self) -> Result<(), String> {
         self.connection.flush().map_err(error)
     }
 
     pub fn dispatch(&mut self) -> Result<(), String> {
-        // GTK/Vulkan read the shared socket. Dispatch only our pending events.
+        // The shell and Vulkan read the shared socket. Dispatch only our pending events.
         self.events
             .dispatch_pending(&mut self.state)
             .map_err(error)?;
@@ -277,7 +231,7 @@ impl Child {
     }
 
     pub fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
-        self.parent.frame(&self.events.handle(), LaunchFrame(completion));
+        self.surface.frame(&self.events.handle(), LaunchFrame(completion));
     }
     pub fn feedback(&mut self, id: u64, frame: FrameFeedback) {
         if let Some(presentation) = &self.presentation {
@@ -286,7 +240,7 @@ impl Child {
         }
     }
     pub fn initial_commit(&self) {
-        self.parent.frame(&self.events.handle(), ());
+        self.surface.frame(&self.events.handle(), ());
     }
     pub fn take_initial_commit(&mut self) -> bool {
         std::mem::take(&mut self.state.initial_applied)
@@ -321,7 +275,7 @@ impl CanvasSurface for Child {
     fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Child::describe_sdr(self) }
     fn dispatch(&mut self) -> Result<(), String> { Child::dispatch(self) }
     fn take_initial_commit(&mut self) -> bool { Child::take_initial_commit(self) }
-    fn synchronize(&mut self, synchronized: bool) -> Result<(), String> { Child::synchronize(self, synchronized) }
+    fn synchronize(&mut self, _: bool) -> Result<(), String> { Child::synchronize(self) }
     fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { Child::screen_color(self) }
     #[cfg(any(test, feature = "test-support"))]
     fn take_presented(&mut self) -> Vec<[u64; 4]> { Child::take_presented(self) }
@@ -378,10 +332,6 @@ impl Drop for Child {
         if let Some(viewporter) = self.viewporter.take() {
             viewporter.destroy();
         }
-        if let Some(subsurface) = self.subsurface.take() {
-            subsurface.destroy();
-            self.surface.destroy();
-        }
         if let Some(presentation) = &self.presentation {
             presentation.destroy();
         }
@@ -405,8 +355,6 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Events {
     }
 }
 wayland_client::delegate_noop!(Events: ignore wl_compositor::WlCompositor);
-wayland_client::delegate_noop!(Events: ignore wl_subcompositor::WlSubcompositor);
-wayland_client::delegate_noop!(Events: ignore wl_subsurface::WlSubsurface);
 wayland_client::delegate_noop!(Events: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(Events: ignore wl_region::WlRegion);
 wayland_client::delegate_noop!(Events: ignore wp_viewporter::WpViewporter);
@@ -469,44 +417,6 @@ mod launch_tests {
     wayland_client::delegate_noop!(Events: ignore wl_registry::WlRegistry);
 
     #[test]
-    fn initial_and_launch_completion_follow_the_parent_even_when_the_child_is_occluded() {
-        let (client, mut server) = UnixStream::pair().unwrap();
-        server.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
-        let connection = Connection::from_socket(client).unwrap();
-        let events = connection.new_event_queue::<Events>();
-        let handle = events.handle();
-        let registry = connection.display().get_registry(&handle, ());
-        let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 4, &handle, ());
-        let subcompositor = registry.bind::<wl_subcompositor::WlSubcompositor, _, _>(2, 1, &handle, ());
-        let parent = compositor.create_surface(&handle, ());
-        let surface = compositor.create_surface(&handle, ());
-        let parent_id = parent.id().protocol_id();
-        let child_id = surface.id().protocol_id();
-        let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
-        let child = Child {surface, parent, subsurface: Some(subsurface), compositor: None, connection, events,
-            state: Events::default(), geometry: None, logical_extent: None, opaque_state: None,
-            presentation: None, color: None, dmabuf: None,
-            viewporter: None, viewport: None, viewport_crop: None};
-        child.initial_commit();
-        child.launch_frame(Arc::default());
-        child.connection.flush().unwrap();
-        let mut targets = Vec::new();
-        while targets.len() < 2 {
-            let mut header = [0; 8];
-            server.read_exact(&mut header).unwrap();
-            let target = u32::from_ne_bytes(header[..4].try_into().unwrap());
-            let message = u32::from_ne_bytes(header[4..].try_into().unwrap());
-            let size = (message >> 16) as usize;
-            assert!(size >= 8);
-            server.read_exact(&mut vec![0; size - 8]).unwrap();
-            if (target == parent_id || target == child_id) && message & 0xffff == 3 {
-                targets.push(target);
-            }
-        }
-        assert_eq!(targets, [parent_id, parent_id]);
-    }
-
-    #[test]
     fn opaque_region_excludes_four_corner_boxes_when_floating_and_is_full_when_square() {
         assert_eq!(opaque_region_rects([1200, 800], 0.0), vec![[0, 0, 1200, 800]]);
         assert_eq!(opaque_region_rects([0, 800], 15.0), Vec::<[i32; 4]>::new());
@@ -539,44 +449,6 @@ mod launch_tests {
             vec![[16, 0, 1168, 800], [0, 16, 1200, 768]]
         );
         assert_eq!(opaque_region_rects([20, 20], 15.0), Vec::<[i32; 4]>::new());
-    }
-
-    #[test]
-    fn default_parent_does_not_manage_opaque_region_on_viewport_crop() {
-        assert!(!Parent::from_raw(1, 2).unwrap().window);
-        assert!(Parent::window(1, 2).unwrap().window);
-        assert!(Parent::window(0, 2).is_err());
-
-        let (client, _server) = UnixStream::pair().unwrap();
-        let connection = Connection::from_socket(client).unwrap();
-        let events = connection.new_event_queue::<Events>();
-        let handle = events.handle();
-        let registry = connection.display().get_registry(&handle, ());
-        let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 4, &handle, ());
-        let subcompositor = registry.bind::<wl_subcompositor::WlSubcompositor, _, _>(2, 1, &handle, ());
-        let parent_surf = compositor.create_surface(&handle, ());
-        let surface = compositor.create_surface(&handle, ());
-        let subsurface = subcompositor.get_subsurface(&surface, &parent_surf, &handle, ());
-        let mut child = Child {
-            surface,
-            parent: parent_surf,
-            subsurface: Some(subsurface),
-            compositor: None,
-            connection,
-            events,
-            state: Events::default(),
-            geometry: None,
-            logical_extent: None,
-            opaque_state: None,
-            presentation: None,
-            color: None,
-            dmabuf: None,
-            viewporter: None,
-            viewport: None,
-            viewport_crop: None,
-        };
-        child.set_viewport_crop([1200, 800], OutputScale::ONE);
-        assert_eq!(child.opaque_state, None);
     }
 
     type Request = (u32, u32, Vec<u32>);

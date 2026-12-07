@@ -30,7 +30,6 @@ impl ExportDialogContext {
 #[serde(rename_all = "snake_case")]
 pub enum ExportDialogPage { Root, Size, Color, Presets, SavePreset }
 impl ExportDialogPage {
-    pub fn from_tag(tag:&str)->Option<Self> {[Self::Root,Self::Size,Self::Color,Self::Presets].into_iter().find(|page|page.tag()==tag)}
     pub fn tag(self) -> &'static str {
         match self { Self::Root=>"main", Self::Size=>"size", Self::Color=>"color", Self::Presets|Self::SavePreset=>"presets" }
     }

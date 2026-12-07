@@ -1,4 +1,4 @@
-use layer_core::color::{RgbColor, RgbSpace};
+use layer_core::color::RgbSpace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdrSurface {
@@ -12,27 +12,16 @@ pub enum ViewColor {
     #[default]
     Srgb,
     DisplayP3,
-    Mapped { p3: bool, document: RgbSpace, recipe: [u32; 8] },
 }
 impl ViewColor {
-    pub fn with_rendition(self, document: layer_core::color::DocumentColor, rendition: layer_core::color::hdr::SdrRendition) -> Self {
-        if !document.depth.is_float() { return self.base(); }
-        Self::Mapped { p3: self.base() == Self::DisplayP3, document: document.space,
-            recipe: rendition.parameters().map(f32::to_bits) }
-    }
-    fn base(self) -> Self {
-        match self { Self::Mapped { p3, .. } => if p3 { Self::DisplayP3 } else { Self::Srgb }, other => other }
-    }
     pub fn space(self) -> RgbSpace {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
+        match self {
             Self::Srgb => RgbSpace::Srgb,
             Self::DisplayP3 => RgbSpace::DisplayP3,
         }
     }
     pub fn surface(self) -> layer_render_wgpu::SdrSurfaceColor {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
+        match self {
             Self::Srgb => layer_render_wgpu::SdrSurfaceColor::Srgb,
             Self::DisplayP3 => layer_render_wgpu::SdrSurfaceColor::DisplayP3,
         }
@@ -65,38 +54,6 @@ impl ViewColor {
         let encoded = format.add_srgb_suffix();
         if caps.color_spaces(encoded).contains(space) { encoded } else { format }
     }
-    pub fn description(self) -> &'static str {
-        match self.base() {
-            Self::Mapped { .. } => unreachable!(),
-            Self::Srgb => {
-                "sRGB fallback. Colors outside sRGB are clipped for viewing; document values remain intact."
-            }
-            Self::DisplayP3 => {
-                "Managed Display P3. The compositor maps canvas and artwork controls to each monitor. Document values remain intact."
-            }
-        }
-    }
-    pub fn checker_colors(self, color: RgbColor) -> [[f32; 4]; 2] {
-        let linear = if let Self::Mapped { document, recipe, .. } = self {
-            let rendition = layer_core::color::hdr::SdrRendition::from_parameters(recipe.map(f32::from_bits)).expect("validated rendition");
-            let p = color.linear_in(document).expect("validated artwork color");
-            let rgb = rendition.mapper(document, self.space()).map_rgb([p[0], p[1], p[2]]);
-            [rgb[0], rgb[1], rgb[2], p[3]]
-        } else { color.linear_in(self.space()).expect("validated artwork color") };
-        checker_linear().map(|checker| {
-            let mut rgba = [1.; 4];
-            for c in 0..3 {
-                rgba[c] = (self.space().encode(f64::from(
-                    linear[c] * linear[3] + checker * (1. - linear[3]),
-                )) as f32).clamp(0., 1.);
-            }
-            rgba
-        })
-    }
-}
-
-pub fn checker_linear() -> [f32; 2] {
-    layer_ui::TRANSPARENCY_CHECKER.map(|gray| gray.linear()[0])
 }
 
 #[cfg(test)]

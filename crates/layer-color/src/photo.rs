@@ -51,7 +51,7 @@ mod webp_io;
 pub use jpeg_io::{JPEG_MAX_DIMENSION, JpegEncodeOptions, write_jpeg, write_jpeg_rows, write_jpeg_rows_async};
 pub use png_io::{write_png, write_png_rows, write_png_rows_async};
 pub use tiff_io::{write_tiff, write_tiff_rows, write_tiff_rows_async};
-pub use webp_io::{WEBP_MAX_DIMENSION, WEBP_SIZE_LIMIT, decode_rgba8_webp, webp_extent, write_webp_rows, write_webp_rows_async};
+pub use webp_io::{WEBP_MAX_DIMENSION, WEBP_SIZE_LIMIT, decode_rgba8_webp, write_webp_rows, write_webp_rows_async};
 
 /// Decoder capabilities, also used by file pickers, clipboard and file drops.
 /// These describe implemented readers, not formats merely known to a host OS.

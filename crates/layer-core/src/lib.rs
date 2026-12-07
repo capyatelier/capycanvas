@@ -7,7 +7,7 @@
 #[cfg(unix)]
 mod atomic_file;
 #[cfg(unix)]
-pub use atomic_file::{atomic_write, atomic_write_checked};
+pub use atomic_file::atomic_write_checked;
 mod cancellable;
 pub use cancellable::{Cancellable, cancel};
 pub mod temp_files;

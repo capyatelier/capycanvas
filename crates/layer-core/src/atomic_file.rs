@@ -4,15 +4,6 @@ use std::{
     path::Path,
 };
 
-/// Local atomic streaming write: the original survives validation, encoding or
-/// disk errors. Only a fully flushed sibling temporary file replaces it.
-pub fn atomic_write(
-    path: &Path,
-    write: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), String>,
-) -> Result<(), String> {
-    atomic_write_checked(path, write, || Ok(()))
-}
-
 /// Seekable codecs share the save writer. `ready` runs after the completed
 /// temporary file is durable, immediately before publication; a cancelled job
 /// rejects publication here without changing the existing destination.

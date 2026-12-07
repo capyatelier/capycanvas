@@ -591,21 +591,12 @@ pub fn export_preview_status(localizer: &Localizer, format: crate::ExportFormat,
     ComparisonCopy::new(localizer).status_message(localizer,(kind,false,layer_core::color::RgbSpace::Srgb))
 }
 
-pub fn profile_unavailable(localizer: &Localizer, id: &str) -> String {
-    let mut args = FluentArgs::new(); args.set("id", id); localizer.format(MessageId::COLOR_FEATURES_PROFILE_UNAVAILABLE, &args)
-}
 pub fn profile_visibility(localizer: &Localizer, channels: Option<layer_core::color::ProfileChannels>, visible: bool) -> String {
     let channels: Arc<str> = match channels { Some(layer_core::color::ProfileChannels::Rgb) => Arc::from("RGB"),
         Some(layer_core::color::ProfileChannels::Cmyk) => Arc::from("CMYK"),
         Some(layer_core::color::ProfileChannels::Gray) => localizer.text(MessageId::COLOR_FEATURES_PROFILE_GRAYSCALE), None => Arc::from("") };
     if visible { return channels.to_string(); }
     let mut args = FluentArgs::new(); args.set("channels", channels.as_ref()); localizer.format(MessageId::COLOR_FEATURES_PROFILE_HIDDEN, &args)
-}
-
-pub fn proof_dial_value(recipe: layer_core::color::hdr::SdrRendition, localizer: &Localizer) -> String {
-    let balance = localizer.text(MessageId::COLOR_FEATURES_PROOF_BALANCE);
-    let contrast = localizer.text(MessageId::COLOR_FEATURES_PROOF_CONTRAST);
-    format!("{} {:+.0}%, {} {:.0}%", balance, recipe.balance * 100., contrast, recipe.contrast * 100.)
 }
 
 #[derive(Clone, Debug, Serialize)]

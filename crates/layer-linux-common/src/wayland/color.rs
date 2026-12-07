@@ -84,7 +84,6 @@ impl Child {
             for use_icc in [false, true] {
                 let state = &mut self.state.color;
                 let primaries = match view {
-                    ViewColor::Mapped { .. } => unreachable!("surface descriptions use display primaries"),
                     ViewColor::Srgb => manager::Primaries::Srgb,
                     ViewColor::DisplayP3 => manager::Primaries::DisplayP3,
                 };

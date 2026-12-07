@@ -1126,20 +1126,6 @@ fn switch_transition_receipt_does_not_wait_for_the_producer_lock() {
 }
 
 #[test]
-fn resized_switch_invalidates_the_native_handoff_without_waiting_for_its_producer() {
-    let transition = CanvasTransition::new([2560, 1600]);
-    let state = transition.state.lock().unwrap();
-    transition.resize([2560, 1600]);
-    assert!(!transition.invalidated.load(Ordering::Acquire));
-    transition.resize([1100, 750]);
-    transition.resize([2560, 1600]);
-    assert!(transition.invalidated.load(Ordering::Acquire));
-    drop(state);
-    TransitionReply(transition.clone(), None).finish(None);
-    assert!(matches!(transition.take(), Some(None)));
-}
-
-#[test]
 fn switch_transition_parent_release_wakes_its_async_retirement() {
     use std::{future::Future, task::{Context, Poll, Wake, Waker}};
     struct WakeCount(AtomicUsize);
