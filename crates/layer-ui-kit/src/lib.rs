@@ -15,7 +15,7 @@ pub use icons::capy_icons;
 pub use theme::{
     CAPY_ICONS, CAPY_METRICS, CapyButton, CapyCheckbox, CapyClass, CapyTextInput,
     CapyDialog, CapyMenu, CapyMenuButton, CapyMetrics, CapyPalette, FormMetrics, CapySegmented, CapyToggle, CapySeparator, CapySlider, CapySurface,
-    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, ProgressStyle,
+    CapyTabBar, CapyTheme, CapyToast, CapyWindowControl, ProgressStyle, UI_FONT,
     bounds_to_rect, color_from_glass, color_from_hex, default_platform, metric_style_tag,
     platform_tag, rect_to_bounds, selected_if,
 };
@@ -60,16 +60,16 @@ mod tests {
     #[test]
     fn bundled_ui_family_contains_the_upstream_upright_and_italic_variable_faces() {
         let store = ctk::style::text_measure::ResidentFontStore::from_packages(vec![]);
-        CapyTheme::UI_FONT.install_as_sans(&store);
+        UI_FONT.install_as_sans(&store);
         let (mut context, _, _) = store.snapshot_font_context();
-        let family = context.collection.family_by_name(CapyTheme::UI_FONT.name).unwrap();
+        let family = context.collection.family_by_name(UI_FONT.name).unwrap();
         let faces: Vec<_> = family.fonts().iter().map(|face| {
             assert!(face.axes().iter().any(|axis| axis.tag.to_be_bytes() == *b"wght"));
             context.source_cache.get(face.source()).unwrap()
         }).collect();
         assert_eq!(faces.len(), 2);
         assert_ne!(family.fonts()[0].style(), family.fonts()[1].style());
-        for expected in CapyTheme::UI_FONT.faces {
+        for expected in UI_FONT.faces {
             assert!(faces.iter().any(|blob| blob.as_ref() == *expected));
         }
     }

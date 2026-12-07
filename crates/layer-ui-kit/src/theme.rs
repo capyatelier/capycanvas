@@ -1110,15 +1110,15 @@ impl Default for CapyTheme {
     }
 }
 
-impl CapyTheme {
-    pub const UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::text_measure::BundledFontFamily {
-        name: layer_ui::ColorArcCaption::FONT_FAMILY,
-        faces: &[
-            include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf"),
-            include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
-        ],
-    };
+pub static UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::text_measure::BundledFontFamily {
+    name: layer_ui::ColorArcCaption::FONT_FAMILY,
+    faces: &[
+        include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Regular.ttf"),
+        include_bytes!("../fonts/adwaita-sans/AdwaitaSans-Italic.ttf"),
+    ],
+};
 
+impl CapyTheme {
     pub fn progress_style(&self, tone: SurfaceTone) -> ProgressStyle {
         let c = &self.palette;
         let track_fill = if tone == SurfaceTone::Opaque { c.text_input_fill } else { c.text.with_alpha(0.12) };
@@ -1173,7 +1173,7 @@ impl CapyTheme {
 
     pub fn install_ui_font() {
         static RESIDENT: std::sync::Once = std::sync::Once::new();
-        RESIDENT.call_once(|| Self::UI_FONT.install_as_sans(ctk::style::text_measure::shared_resident_fonts()));
+        RESIDENT.call_once(|| UI_FONT.install_as_sans(ctk::style::text_measure::shared_resident_fonts()));
     }
 
     pub fn from_palette(palette: &ThemePalette, dark: bool) -> Self {

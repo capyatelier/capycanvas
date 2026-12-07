@@ -792,7 +792,7 @@ impl CtkApp for CapyCtkApp {
     type Query = CapyUiEvent;
 
     fn ui_font(&self) -> Option<&'static ctk::style::text_measure::BundledFontFamily> {
-        Some(&layer_ui_kit::CapyTheme::UI_FONT)
+        Some(&layer_ui_kit::UI_FONT)
     }
 
     fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
