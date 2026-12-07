@@ -233,6 +233,41 @@ fn the_canvas_body_polls_its_gpu_work_only_in_render_and_stops_once_it_finishes(
 }
 
 #[test]
+fn an_overdue_deadline_fires_once_then_the_worker_sleeps_until_its_frame_slot_completion_wakes_it() {
+    let (_commands, inbox) = inbox();
+    let inbox = Rc::new(inbox);
+    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+    let overdue = FrameDemand::WaitUntil(web_time::Instant::now() - Duration::from_millis(50));
+    let (iterations, finished) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
+    let (counted, waiting, receiver, done) = (iterations.clone(), wait.clone(), inbox.clone(), finished.clone());
+    let mut body = WorkerLoop {
+        run: Some(Box::pin(async move {
+            let report = FrameReport::default();
+            while counted.get() < 16 {
+                counted.set(counted.get() + 1);
+                match waiting.receive(&receiver, overdue, &report).await {
+                    Ok(Command::PreparationReady) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                    _ => return Err("the worker received something other than its completion wake".into()),
+                }
+            }
+            Err("the worker iterated on an overdue deadline it could not act on".into())
+        })),
+        waker: std::task::Waker::noop().clone(),
+        wait,
+        finish: Some(Box::new(move |result, _| done.set(Some(result)))),
+        exited: Arc::default(),
+    };
+    assert_eq!(body.render(), None, "an overdue deadline the worker cannot act on hands its scheduler a wait for a wake");
+    assert_eq!(iterations.get(), 2, "the overdue deadline fires exactly one iteration");
+    for _ in 0..8 { assert_eq!(body.render(), None); }
+    assert_eq!(iterations.get(), 2, "turns without a wake consume no further iterations");
+    inbox.preparation.notify();
+    assert_eq!(body.render(), ctk_loop::RUN_AGAIN, "the frame slot's completion wake resumes the worker");
+    assert_eq!(finished.take(), Some(Ok(())));
+}
+
+#[test]
 fn a_readback_wakes_its_waiter_when_the_worker_replies_or_drops_the_request() {
     let poll = |readback: &mut std::pin::Pin<Box<dyn Future<Output = Result<ReadbackImage, String>>>>, woken: &Arc<AtomicUsize>| {
         let waker = ctk_loop::task_waker(Arc::new(CountingWaker(woken.clone())));

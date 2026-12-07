@@ -304,6 +304,7 @@ impl WgpuRasterizer {
         if self.scene_tiers.display.settle() && self.frame_work_filtered(include) { return FrameDemand::Work; }
         #[cfg(debug_assertions)]
         self.assert_blocked_inputs_outstanding();
+        if self.frame_slot_blocked() { return FrameDemand::Wait; }
         self.presentation_due().into_iter().chain(self.wet.quiet_due()).min().map_or(FrameDemand::Wait, FrameDemand::WaitUntil)
     }
     pub(crate) fn frame_demand(&self) -> FrameDemand { self.demand_with(true) }
@@ -361,6 +362,23 @@ mod tests {
         let need = r.scene_tiers.display.wanting(crate::residency::Class::Refinement, 1);
         r.device.poll_binding().retire_lost(|| {});
         assert_eq!(UnitWait::Parked(need).observe(&r), Turn::Dormant, "a retired release service granted a parked unit an attempt no released room backs");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_blocked_frame_slot_supersedes_an_overdue_held_picture_until_the_slot_opens() {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.set_preparation_wake(Arc::new(|| {}));
+        r.composite_revision = r.composite_revision.wrapping_add(1);
+        r.presentation_released = web_time::Instant::now().checked_sub(crate::frame_pace::SETTLE_PRESENTATION * 2);
+        let due = r.presentation_due().expect("a held picture names its settle deadline");
+        assert!(due <= web_time::Instant::now());
+        assert_eq!(r.host_frame_demand(), FrameDemand::WaitUntil(due), "an open frame slot acts on the overdue picture");
+        r.background_ready.store(false, std::sync::atomic::Ordering::Release);
+        assert!(r.frame_slot_blocked());
+        assert_eq!(r.host_frame_demand(), FrameDemand::Wait, "the slot's completion wake, not the overdue deadline, wakes a renderer that cannot submit");
+        assert_eq!(r.frame_demand(), FrameDemand::Wait);
+        r.background_ready.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(r.host_frame_demand(), FrameDemand::WaitUntil(due), "the open slot acts on the picture again");
     }
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

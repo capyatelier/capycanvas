@@ -331,9 +331,10 @@ impl ThumbnailDemand {
 struct WorkerWait {
     clock: Arc<dyn RuntimeClock>,
     deadline_ns: Rc<Cell<Option<u64>>>,
+    fired: Rc<Cell<Option<web_time::Instant>>>,
 }
 impl WorkerWait {
-    fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default() } }
+    fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default(), fired: Rc::default() } }
     async fn after(&self, delay: Duration) {
         self.until(Some(self.clock.now_ns().saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64))).await
     }
@@ -354,8 +355,13 @@ impl WorkerWait {
                 FrameDemand::Animate | FrameDemand::Work => return Err(mpsc::RecvTimeoutError::Timeout),
                 FrameDemand::WaitUntil(deadline) => {
                     let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-                    if remaining.is_zero() { return Err(mpsc::RecvTimeoutError::Timeout); }
-                    Some(self.clock.now_ns().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+                    if !remaining.is_zero() {
+                        Some(self.clock.now_ns().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
+                    } else if self.fired.replace(Some(deadline)) != Some(deadline) {
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    } else {
+                        None
+                    }
                 }
                 FrameDemand::Wait => None,
             };
