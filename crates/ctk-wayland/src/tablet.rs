@@ -48,6 +48,7 @@ pub(crate) struct ToolState {
     pub(crate) active_tablet: Option<ObjectId>,
     pub(crate) surface: TabletSurface,
     is_down: bool,
+    unframed: bool,
     pub(crate) pending_down: bool,
     pub(crate) pending_down_serial: Option<u32>,
     pub(crate) pending_up: bool,
@@ -90,6 +91,7 @@ impl ToolState {
             active_tablet: None,
             surface: TabletSurface::None,
             is_down: false,
+            unframed: false,
             pending_down: false,
             pending_down_serial: None,
             pending_up: false,
@@ -169,6 +171,16 @@ impl TabletRegistry {
         self.tablets.entry(id).or_default();
     }
 
+    pub(crate) fn part(&mut self, id: &ObjectId) -> Option<&mut ToolState> {
+        let tool = self.tools.get_mut(id)?;
+        tool.unframed = true;
+        Some(tool)
+    }
+
+    pub(crate) fn unframed_tools(&self) -> Vec<ObjectId> {
+        self.tools.iter().filter(|(_, tool)| tool.unframed).map(|(id, _)| id.clone()).collect()
+    }
+
     pub(crate) fn register_tool(&mut self, id: ObjectId) {
         let device_id = self.next_device_id.max(2);
         self.next_device_id = device_id + 1;
@@ -196,7 +208,8 @@ impl TabletRegistry {
         event_ms: u32,
         receipt_ns: u64,
     ) -> Option<CommittedPenFrame> {
-        let tool = self.tools.get_mut(tool_id)?;
+        let tool = self.tools.get_mut(tool_id).filter(|tool| tool.unframed)?;
+        tool.unframed = false;
         let timestamp_ns = self.clock.timestamp_ns(event_ms, receipt_ns);
         let device_id = tool.device_id;
         let tablet = tool.active_tablet.as_ref().and_then(|tid| self.tablets.get(tid));
@@ -375,9 +388,9 @@ mod tests {
         let tool_id = conn.display().sync(&queue.handle(), ()).id();
         let mut registry = TabletRegistry::default();
         registry.register_tool(tool_id.clone());
-        registry.tools.get_mut(&tool_id).unwrap().surface = TabletSurface::Toplevel;
+        registry.part(&tool_id).unwrap().surface = TabletSurface::Toplevel;
         let mut frame = |buttons: &[(u32, bool)]| {
-            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            let tool = registry.part(&tool_id).unwrap();
             tool.button_serials.extend(buttons.iter().map(|&(code, pressed)| (code, pressed, 1)));
             tool.pending_motion = true;
             registry.commit_frame(&tool_id, [0.0, 0.0], 1.0, 1, 1).unwrap().batch.unwrap().button
@@ -415,7 +428,7 @@ mod tests {
 
         registry.register_tool(tool_id.clone());
         {
-            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            let tool = registry.part(&tool_id).unwrap();
             tool.active_tablet = Some(tablet_id);
             tool.surface = TabletSurface::Toplevel;
             tool.has_pressure = true;
@@ -439,7 +452,7 @@ mod tests {
         let (samples_emitted, allocs) = count_heap_allocs(|| {
             let mut emitted = 0usize;
             for step in 1..=64u32 {
-                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                let tool = registry.part(&tool_id).unwrap();
                 tool.logical_position = [120.0 + step as f32, 240.0 + step as f32 * 0.5];
                 tool.pressure = 0.5 + (step as f32) * 0.005;
                 tool.tilt_deg = [12.0, -8.0];
@@ -457,7 +470,7 @@ mod tests {
             }
 
             {
-                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                let tool = registry.part(&tool_id).unwrap();
                 tool.pending_up = true;
                 tool.pressure = 0.0;
             }
@@ -469,7 +482,7 @@ mod tests {
             emitted += 1;
 
             for step in 1..=16u32 {
-                let tool = registry.tools.get_mut(&tool_id).unwrap();
+                let tool = registry.part(&tool_id).unwrap();
                 tool.logical_position = [200.0 + step as f32, 260.0];
                 tool.pending_motion = true;
                 let hover = registry
@@ -497,7 +510,7 @@ mod tests {
         registry.register_tool(tool_id.clone());
         let mut times = Vec::new();
         for step in 0..4u32 {
-            let tool = registry.tools.get_mut(&tool_id).unwrap();
+            let tool = registry.part(&tool_id).unwrap();
             tool.surface = TabletSurface::Toplevel;
             tool.pending_down = step == 0;
             tool.pending_motion = true;

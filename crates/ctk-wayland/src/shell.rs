@@ -2083,7 +2083,117 @@ impl ShellState {
         self.with_router(conn, |router, emit| router.handle(input, emit));
     }
 
-    pub(crate) fn end_touch_frame(&mut self, conn: &Connection) {
+    fn commit_pen_frame(&mut self, tid: &ObjectId, event_ms: u32, conn: &Connection) {
+        let now = monotonic_ns();
+        let scale = self.scale as f32;
+        let Some(committed) = self.tablet.commit_frame(tid, [0.0, 0.0], scale, event_ms, now) else { return };
+        let tool_id = committed.device_id;
+        let pen_secondary_serial = committed
+            .button_serials
+            .iter()
+            .rev()
+            .find_map(|&(btn, pressed, serial)| {
+                (pressed && (btn == 332 || btn == 273)).then_some(serial)
+            });
+        if let Some(batch) = committed.batch {
+            self.end_touch_frame(conn);
+            let phase = batch.last().phase;
+            let popup_surface = committed.surface.popup();
+            if phase == PenPhase::Down
+                && popup_surface.is_none()
+                && self.router.popup_generation(PopupSlot::Menu).is_none()
+                && let (Some(edge), Some(serial)) = (
+                    self.resize_edge_at(committed.logical_position),
+                    committed.down_serial,
+                )
+                && self.start_interactive_resize(edge, serial, now, conn)
+            {
+                self.router.capture_pen_for_ui(tool_id);
+                return;
+            }
+            let press_grant = if phase == PenPhase::Down
+                && popup_surface.is_none()
+                && self.router.popup_generation(PopupSlot::Menu).is_none()
+                && self.router.hits_ui(committed.logical_position)
+            {
+                let seat_id = self.seat_id();
+                committed
+                    .down_serial
+                    .map(|s| self.serials.record_pen_down(seat_id, tool_id, s))
+            } else {
+                None
+            };
+            let mut dismiss = None;
+            let modifiers = self.current_modifiers();
+            let sink = self.content_sink.as_ref();
+            let mut deliver_to_content = false;
+            let contact = ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant };
+            self.router.handle(RouterInput::Contact(contact), |action| {
+                deliver_to_content |= matches!(action, RouterAction::ContentContact { .. });
+                if let Some(surface) = dispatch_content_action(sink, action) {
+                    dismiss = Some(surface);
+                }
+            });
+            if let Some(surface) = dismiss {
+                self.close_popup_if_generation(
+                    surface.slot,
+                    Some(surface.generation),
+                    conn,
+                    false,
+                );
+            }
+            if phase == PenPhase::Hover {
+                self.apply_tablet_cursors(conn);
+            }
+            if !deliver_to_content {
+                if let Some(serial) = pen_secondary_serial
+                    && popup_surface.is_none()
+                    && self.try_secondary_click(
+                        PointerSource::Pen { tool_id },
+                        Some(committed.logical_position),
+                        modifiers,
+                        now,
+                        conn,
+                    )
+                {
+                    self.serials.record_pen_secondary(tool_id, serial);
+                }
+                if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
+                    self.serials.clear_pen_down(tool_id);
+                }
+            }
+        } else if committed.left {
+            self.serials.clear_pen_down(tool_id);
+            let sink = self.content_sink.as_ref();
+            self.router.handle(RouterInput::ContactLeave { contact: tool_id, time_ns: now }, |action| {
+                let _ = dispatch_content_action(sink, action);
+            });
+        } else if let Some(serial) = pen_secondary_serial {
+            let modifiers = self.current_modifiers();
+            if self.try_secondary_click(
+                PointerSource::Pen { tool_id },
+                Some(committed.logical_position),
+                modifiers,
+                now,
+                conn,
+            ) {
+                self.serials.record_pen_secondary(tool_id, serial);
+            }
+        }
+    }
+
+    fn end_dispatch_batch(&mut self, conn: &Connection) {
+        self.end_touch_frame(conn);
+        let receipt_ms = (monotonic_ns() / 1_000_000) as u32;
+        for tool in self.tablet.unframed_tools() {
+            self.commit_pen_frame(&tool, receipt_ms, conn);
+        }
+        if self.scroll_frame.time_ns.is_some() {
+            self.route_scroll_frame(conn);
+        }
+    }
+
+    fn end_touch_frame(&mut self, conn: &Connection) {
         self.route_input(RouterInput::TouchFrame, conn);
     }
 
@@ -2657,7 +2767,7 @@ fn run_shell(
     let mut failure = None;
     while state.running && failure.is_none() {
         let dispatched = event_loop.dispatch(None, &mut state);
-        state.end_touch_frame(&conn);
+        state.end_dispatch_batch(&conn);
         failure = match dispatched {
             Err(err) => Some(format!("dispatch: {err}")),
             Ok(()) => match conn.flush() {
@@ -3855,7 +3965,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 } else {
                     TabletSurface::None
                 };
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.active_tablet = Some(tablet.id());
                     t.surface = target_surface;
                 }
@@ -3872,7 +3982,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::ProximityOut => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.surface = TabletSurface::None;
                     t.pending_leave = true;
                 }
@@ -3882,42 +3992,42 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 }
             }
             zwp_tablet_tool_v2::Event::Down { serial } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.pending_down = true;
                     t.pending_down_serial = Some(serial);
                 }
             }
             zwp_tablet_tool_v2::Event::Up => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.pending_up = true;
                 }
             }
             zwp_tablet_tool_v2::Event::Motion { x, y } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.logical_position = [x as f32, y as f32];
                     t.pending_motion = true;
                 }
             }
             zwp_tablet_tool_v2::Event::Pressure { pressure } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.has_pressure = true;
                     t.pressure = (pressure as f32 / 65535.0).clamp(0.0, 1.0);
                 }
             }
             zwp_tablet_tool_v2::Event::Distance { distance } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.has_distance = true;
                     t.distance = (distance as f32 / 65535.0).clamp(0.0, 1.0);
                 }
             }
             zwp_tablet_tool_v2::Event::Tilt { tilt_x, tilt_y } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.has_tilt = true;
                     t.tilt_deg = [tilt_x as f32, tilt_y as f32];
                 }
             }
             zwp_tablet_tool_v2::Event::Rotation { degrees } => {
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.has_rotation = true;
                     t.rotation_deg = degrees as f32;
                 }
@@ -3928,109 +4038,11 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 state: WEnum::Value(btn_state),
             } => {
                 let pressed = btn_state == zwp_tablet_tool_v2::ButtonState::Pressed;
-                if let Some(t) = state.tablet.tools.get_mut(&tid) {
+                if let Some(t) = state.tablet.part(&tid) {
                     t.button_serials.push((button, pressed, serial));
                 }
             }
-            zwp_tablet_tool_v2::Event::Frame { time } => {
-                let now = monotonic_ns();
-                let scale = state.scale as f32;
-                if let Some(committed) = state.tablet.commit_frame(&tid, [0.0, 0.0], scale, time, now) {
-                    let tool_id = committed.device_id;
-                    let pen_secondary_serial = committed
-                        .button_serials
-                        .iter()
-                        .rev()
-                        .find_map(|&(btn, pressed, serial)| {
-                            (pressed && (btn == 332 || btn == 273)).then_some(serial)
-                        });
-                    if let Some(batch) = committed.batch {
-                        state.end_touch_frame(conn);
-                        let phase = batch.last().phase;
-                        let popup_surface = committed.surface.popup();
-                        if phase == PenPhase::Down
-                            && popup_surface.is_none()
-                            && state.router.popup_generation(PopupSlot::Menu).is_none()
-                            && let (Some(edge), Some(serial)) = (
-                                state.resize_edge_at(committed.logical_position),
-                                committed.down_serial,
-                            )
-                            && state.start_interactive_resize(edge, serial, now, conn)
-                        {
-                            state.router.capture_pen_for_ui(tool_id);
-                            return;
-                        }
-                        let press_grant = if phase == PenPhase::Down
-                            && popup_surface.is_none()
-                            && state.router.popup_generation(PopupSlot::Menu).is_none()
-                            && state.router.hits_ui(committed.logical_position)
-                        {
-                            let seat_id = state.seat_id();
-                            committed
-                                .down_serial
-                                .map(|s| state.serials.record_pen_down(seat_id, tool_id, s))
-                        } else {
-                            None
-                        };
-                        let mut dismiss = None;
-                        let modifiers = state.current_modifiers();
-                        let sink = state.content_sink.as_ref();
-                        let mut deliver_to_content = false;
-                        let contact = ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant };
-                        state.router.handle(RouterInput::Contact(contact), |action| {
-                            deliver_to_content |= matches!(action, RouterAction::ContentContact { .. });
-                            if let Some(surface) = dispatch_content_action(sink, action) {
-                                dismiss = Some(surface);
-                            }
-                        });
-                        if let Some(surface) = dismiss {
-                            state.close_popup_if_generation(
-                                surface.slot,
-                                Some(surface.generation),
-                                conn,
-                                false,
-                            );
-                        }
-                        if phase == PenPhase::Hover {
-                            state.apply_tablet_cursors(conn);
-                        }
-                        if !deliver_to_content {
-                            if let Some(serial) = pen_secondary_serial
-                                && popup_surface.is_none()
-                                && state.try_secondary_click(
-                                    PointerSource::Pen { tool_id },
-                                    Some(committed.logical_position),
-                                    modifiers,
-                                    now,
-                                    conn,
-                                )
-                            {
-                                state.serials.record_pen_secondary(tool_id, serial);
-                            }
-                            if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
-                                state.serials.clear_pen_down(tool_id);
-                            }
-                        }
-                    } else if committed.left {
-                        state.serials.clear_pen_down(tool_id);
-                        let sink = state.content_sink.as_ref();
-                        state.router.handle(RouterInput::ContactLeave { contact: tool_id, time_ns: now }, |action| {
-                            let _ = dispatch_content_action(sink, action);
-                        });
-                    } else if let Some(serial) = pen_secondary_serial {
-                        let modifiers = state.current_modifiers();
-                        if state.try_secondary_click(
-                            PointerSource::Pen { tool_id },
-                            Some(committed.logical_position),
-                            modifiers,
-                            now,
-                            conn,
-                        ) {
-                            state.serials.record_pen_secondary(tool_id, serial);
-                        }
-                    }
-                }
-            }
+            zwp_tablet_tool_v2::Event::Frame { time } => state.commit_pen_frame(&tid, time, conn),
             zwp_tablet_tool_v2::Event::Removed => {
                 if let Some(tc) = state.tablet_cursors.remove(&tid) {
                     if let Some(dev) = tc.shape_device {

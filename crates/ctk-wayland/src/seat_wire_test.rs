@@ -985,3 +985,97 @@ fn display_tablet_tool_and_resting_mouse_take_their_own_decisions_while_drawing(
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }
+
+#[derive(Debug, PartialEq)]
+enum Delivered {
+    Pen(PenPhase, f32, [f32; 2]),
+    Scroll,
+}
+
+struct PenAndScroll(mpsc::Sender<Delivered>);
+impl ContentEventSink for PenAndScroll {
+    fn on_content_event(&self, event: RoutedContentEvent) {
+        match event {
+            RoutedContentEvent::Contact { batch, .. } if batch.last().phase != PenPhase::Hover => {
+                let sample = batch.last();
+                let tilt = sample.tilt.map(|radians| (radians.to_degrees() * 10.0).round() / 10.0);
+                self.0.send(Delivered::Pen(sample.phase, (sample.pressure * 100.0).round() / 100.0, tilt)).unwrap();
+            }
+            RoutedContentEvent::Scroll(_) => self.0.send(Delivered::Scroll).unwrap(),
+            _ => {}
+        }
+    }
+}
+
+fn delivered_within_batch(rx: &mpsc::Receiver<Delivered>, count: usize) -> Vec<Delivered> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut delivered = Vec::new();
+    while delivered.len() < count && std::time::Instant::now() < deadline {
+        delivered.extend(rx.recv_timeout(Duration::from_millis(50)));
+    }
+    delivered
+}
+
+#[test]
+fn tablet_and_axis_parts_without_their_frame_reach_the_canvas_when_their_dispatch_batch_ends() {
+    use wayland_protocols::wp::tablet::zv2::client::{zwp_tablet_manager_v2, zwp_tablet_seat_v2, zwp_tablet_tool_v2, zwp_tablet_v2};
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.tablet_manager = Some(0);
+    let (tx, rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(PenAndScroll(tx)));
+    let mut manager = 0;
+    while manager == 0 || server.devices.contains(&0) {
+        if let (object, zwp_tablet_manager_v2::REQ_GET_TABLET_SEAT_OPCODE, args) = server.request()
+            && Some(object) == server.tablet_manager { manager = args[0]; }
+    }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    let (tablet, tool) = (0xff00_0000, 0xff00_0001);
+    let pointer = server.devices[0];
+    server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[290, server.surface, 10 << 8, 10 << 8]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.event(manager, zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE, &[tablet]);
+    server.event(tablet, zwp_tablet_v2::EVT_DONE_OPCODE, &[]);
+    server.event(manager, zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE, &[tool]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_TYPE_OPCODE, &[0x140]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_CAPABILITY_OPCODE, &[1]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_CAPABILITY_OPCODE, &[2]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_DONE_OPCODE, &[]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_PROXIMITY_IN_OPCODE, &[300, tablet, server.surface]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[200 << 8, 200 << 8]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[1]);
+    server.roundtrip(301);
+
+    server.event(tool, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[210 << 8, 200 << 8]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_PRESSURE_OPCODE, &[32768]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_TILT_OPCODE, &[45 << 8, 30 << 8]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_DOWN_OPCODE, &[302]);
+    server.flush();
+    assert_eq!(delivered_within_batch(&rx, 1), [Delivered::Pen(PenPhase::Down, 0.5, [45.0, 30.0])],
+        "a tip-down whose frame is late reaches the canvas at the end of its batch, with its pressure and tilt");
+
+    server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[2]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_MOTION_OPCODE, &[220 << 8, 200 << 8]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_TILT_OPCODE, &[40 << 8, 20 << 8]);
+    server.flush();
+    assert_eq!(delivered_within_batch(&rx, 1), [Delivered::Pen(PenPhase::Move, 0.5, [40.0, 20.0])],
+        "the late frame emits nothing again; the next unframed motion keeps the tool's last pressure");
+
+    server.event(tool, zwp_tablet_tool_v2::EVT_PRESSURE_OPCODE, &[0]);
+    server.event(tool, zwp_tablet_tool_v2::EVT_UP_OPCODE, &[]);
+    server.flush();
+    assert_eq!(delivered_within_batch(&rx, 1), [Delivered::Pen(PenPhase::Up, 0.0, [40.0, 20.0])],
+        "a tip-up with no frame ends the stroke without waiting for later input");
+
+    server.event(tool, zwp_tablet_tool_v2::EVT_PROXIMITY_OUT_OPCODE, &[]);
+    server.event(pointer, wl_pointer::EVT_AXIS_OPCODE, &[5, 0, 15 << 8]);
+    server.flush();
+    assert_eq!(delivered_within_batch(&rx, 1), [Delivered::Scroll], "a wheel step with no wl_pointer.frame scrolls at the end of its batch");
+
+    server.event(tool, zwp_tablet_tool_v2::EVT_FRAME_OPCODE, &[3]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.roundtrip(303);
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [], "late frames after a flush deliver nothing twice");
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
