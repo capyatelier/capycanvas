@@ -257,6 +257,24 @@ fn imply_live_regions(nodes: &mut [(NodeId, Node)]) {
     }
 }
 
+pub fn hide_beneath(update: &mut TreeUpdate, cover: NodeId) {
+    let Some(root) = update.tree.as_ref().map(|tree| tree.root) else { return };
+    let parents: HashMap<NodeId, NodeId> = update.nodes.iter().flat_map(|(id, node)| node.children().iter().map(move |child| (*child, *id))).collect();
+    if !parents.contains_key(&cover) { return; }
+    let mut child = cover;
+    while let Some(&parent) = parents.get(&child) {
+        if let Some((_, node)) = update.nodes.iter_mut().find(|(id, _)| *id == parent) {
+            let above = node.children().iter().position(|id| *id == child).map_or_else(Vec::new, |at| node.children()[at..].to_vec());
+            node.set_children(above);
+        }
+        if parent == root { break; }
+        child = parent;
+    }
+    let hidden: std::collections::HashSet<_> = unreachable_nodes(&update.nodes, root).into_iter().collect();
+    update.nodes.retain(|(id, _)| !hidden.contains(id));
+    if hidden.contains(&update.focus) { update.focus = cover; }
+}
+
 fn unreachable_nodes(nodes: &[(NodeId, Node)], root: NodeId) -> Vec<NodeId> {
     let index: HashMap<_, _> = nodes.iter().map(|(id, node)| (*id, node)).collect();
     let (mut seen, mut stack) = (std::collections::HashSet::from([root]), vec![root]);

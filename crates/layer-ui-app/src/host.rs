@@ -1123,6 +1123,7 @@ impl WorkspaceHost {
             let (tree, root) = a11y::new_tree_builder(&self.state);
             self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root)
         };
+        if crate::overlays::shows_page(&self.state) { ctk::a11y::hide_beneath(&mut update, layer_ui_kit::components::header::ids::page_dialog_node(0)); }
         if let Some(popup) = popup { a11y::popups::POPUP_A11Y_IDS.attach(&mut update, popup); }
         update
     }

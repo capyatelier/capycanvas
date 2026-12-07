@@ -230,6 +230,10 @@ pub(crate) fn presentation(snap: Option<&UiSnapshot>, resolved: Option<&layer_ui
         resolved.and_then(|r| r.phone.as_ref()).map(|p| p.work_area), Bounds { x: 0., y: 0., width, height })
 }
 
+pub(crate) fn shows_page(state: &HostState) -> bool {
+    single_pane(state) && state.snapshot.as_deref().and_then(OpenDialog::of).is_some_and(|dialog| !matches!(dialog, OpenDialog::Refine(_) | OpenDialog::Separation(_)))
+}
+
 fn single_pane(state: &HostState) -> bool {
     presentation(state.snapshot.as_deref(), state.layout.resolved.as_deref(), state.last_viewport, DialogRole::Editor).single_pane()
 }

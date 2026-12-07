@@ -817,3 +817,23 @@ fn inp_r6_phone_pages_without_a_primary_end_with_a_filled_done_and_no_start_clos
 }
 
 fn phone_done_label() -> String { layer_ui::Localizer::shared(layer_ui::UiLanguage::English).text(layer_ui::MessageId::COMMON_DONE).to_string() }
+
+#[test]
+fn inp_r6_an_open_phone_page_is_modal_to_accessibility() {
+    use layer_ui::CommandId;
+    let mut phone = Phone::note10();
+    phone.host.set_accessibility_active(true);
+    let labels = |phone: &mut Phone| {
+        phone.now += 1_000_000_000;
+        phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+        phone.host.build_accessibility_tree().nodes.iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect::<Vec<_>>()
+    };
+    let main_menu = phone.session.localization().text(layer_ui::MessageId::MENU_MAIN_MENU).to_string();
+    let behind = |labels: &[String]| labels.contains(&main_menu);
+    let rest = labels(&mut phone);
+    assert!(behind(&rest), "Capy is exposed at rest: {rest:?}");
+    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
+    let open = labels(&mut phone);
+    assert!(!behind(&open), "the bars behind an open Preferences page are hidden: {open:?}");
+    assert!(open.iter().any(|label| *label == phone_done_label()), "the page itself stays exposed: {open:?}");
+}
