@@ -3759,6 +3759,9 @@ impl Worker {
     }
 
     fn acquire_target(&mut self, view: ViewState) -> Result<Option<AcquiredCanvasTarget>, String> {
+        if !self.child.attached() {
+            return Ok(None);
+        }
         let target_extent = if self.child.has_viewport() {
             let bucket = |px: u32| px.max(1).div_ceil(128) * 128;
             let needed = [bucket(view.width_px), bucket(view.height_px)];
@@ -3903,19 +3906,31 @@ impl Worker {
             self.child.set_viewport_crop([camera.width_px, camera.height_px], geom.scale);
         }
         drop(view);
-        match target {
+        let presented = match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
-                self.renderer.queue().present(surface_texture);
-                self.presented_view = Some(camera);
-                if let Some(ready) = ready {
-                    let now_ns = self.platform.monotonic_ns;
-                    self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
+                let mut surface_texture = Some(surface_texture);
+                let queue = self.renderer.queue();
+                let presented = self.child.present_attached(&mut || {
+                    if let Some(surface_texture) = surface_texture.take() {
+                        queue.present(surface_texture);
+                    }
+                });
+                if presented {
+                    self.presented_view = Some(camera);
+                    if let Some(ready) = ready {
+                        let now_ns = self.platform.monotonic_ns;
+                        self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
+                    }
+                } else {
+                    self.surface_configured = false;
                 }
+                presented
             }
             AcquiredCanvasTarget::Offscreen(_) => {
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
+                true
             }
-        }
+        };
         let presented_ns = (self.platform.monotonic_ns)();
         self.latency_trace.record_present(presented_ns);
         self.clock.submitted(presented_ns);
@@ -3932,7 +3947,7 @@ impl Worker {
         if let Some(timing) = timing {
             timing.end(&self.renderer);
         }
-        self.pending_present = self.launch_frame.waiting() && self.last_view.is_some();
+        self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
         self.geometry_changed = false;
         self.renderer.after_present();
         Ok(())

@@ -1,4 +1,5 @@
 use ctk_runtime::lifecycle::{Lifecycle, MemoryPressure};
+use std::sync::Mutex;
 
 const ON_START: i32 = 1;
 const ON_RESUME: i32 = 2;
@@ -28,8 +29,84 @@ pub(crate) fn from_trim(level: i32) -> Option<MemoryPressure> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Attachment(Mutex<bool>);
+
+impl Attachment {
+    pub(crate) fn set(&self, attached: bool) {
+        *self.0.lock().unwrap() = attached;
+    }
+
+    pub(crate) fn attached(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
+
+    pub(crate) fn present(&self, present: &mut dyn FnMut()) -> bool {
+        let attached = self.0.lock().unwrap();
+        if *attached {
+            present();
+        }
+        *attached
+    }
+}
+
+pub(crate) fn presented(activity: Lifecycle, attached: bool) -> Lifecycle {
+    if attached { activity } else { Lifecycle::Hidden }
+}
+
+pub(crate) fn publishes_layout(changed: bool, attached: bool, physical: [u32; 2]) -> bool {
+    changed && attached && !physical.contains(&0)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inp_r6_layers_detached_from_the_window_are_hidden_and_get_no_layout_until_they_return() {
+        use super::{presented, publishes_layout};
+        use ctk_runtime::lifecycle::Lifecycle::{Active, Hidden, Inactive};
+        assert_eq!([presented(Active, false), presented(Inactive, false)], [Hidden, Hidden], "a detached surface stops the compositor whatever the activity reports");
+        assert_eq!([presented(Active, true), presented(Inactive, true), presented(Hidden, true)], [Active, Inactive, Hidden]);
+        assert!(!publishes_layout(true, false, [1080, 2190]), "losing the surface configures no frame into the detached layers");
+        assert!(publishes_layout(true, true, [1080, 2190]), "the reattached surface publishes a fresh layout");
+        assert!(!publishes_layout(false, true, [1080, 2190]) && !publishes_layout(true, true, [0, 2190]));
+    }
+
+    #[test]
+    fn inp_r6_detaching_waits_for_the_present_in_flight_and_refuses_every_later_present() {
+        use super::Attachment;
+        use std::sync::{Arc, Mutex, mpsc};
+        let attachment = Arc::new(Attachment::default());
+        let presents = Arc::new(Mutex::new(Vec::new()));
+        let record = |presents: &Arc<Mutex<Vec<&'static str>>>, event| presents.lock().unwrap().push(event);
+        assert!(!attachment.present(&mut || record(&presents, "before attach")), "layers present nothing before the surface first attaches");
+        attachment.set(true);
+        assert!(attachment.present(&mut || record(&presents, "attached")));
+        let (entered, presenting) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let presenter = std::thread::spawn({
+            let (attachment, presents) = (Arc::clone(&attachment), Arc::clone(&presents));
+            move || attachment.present(&mut || {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                record(&presents, "in flight");
+            })
+        });
+        presenting.recv().unwrap();
+        let detacher = std::thread::spawn({
+            let (attachment, presents) = (Arc::clone(&attachment), Arc::clone(&presents));
+            move || {
+                attachment.set(false);
+                record(&presents, "detached");
+            }
+        });
+        release.send(()).unwrap();
+        assert!(presenter.join().unwrap());
+        detacher.join().unwrap();
+        assert!(!attachment.present(&mut || record(&presents, "after detach")), "no present reaches layers the window let go of");
+        assert!(!attachment.attached());
+        assert_eq!(*presents.lock().unwrap(), ["attached", "in flight", "detached"], "surfaceDestroyed returns only after the present in flight");
+    }
+
     #[test]
     fn mob_2_activity_callbacks_become_window_lifecycle_states() {
         use ctk_runtime::lifecycle::Lifecycle::{Active, Hidden, Inactive};

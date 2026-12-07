@@ -91,6 +91,14 @@ impl CanvasSurface for AndroidCanvasSurface {
         self.window.target()
     }
 
+    fn attached(&self) -> bool {
+        self.window.attached()
+    }
+
+    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        self.window.present_attached(present)
+    }
+
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> {
         Ok(ctk_android::current_display_color().1.hdr10.then_some(layer_render_wgpu::SdrSurfaceColor::Bt2100Pq))
     }

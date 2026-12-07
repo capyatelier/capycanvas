@@ -193,11 +193,19 @@ impl AcquiredCompositorFrame {
         slot: Option<PopupSlot>,
         physical_extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
-    ) {
+    ) -> bool {
         match self {
-            Self::Surface(frame) => queue.present_with_damage(frame, damage),
+            Self::Surface(frame) => {
+                let mut frame = Some(frame);
+                platform.present_attached(&mut || {
+                    if let Some(frame) = frame.take() {
+                        queue.present_with_damage(frame, damage);
+                    }
+                })
+            }
             Self::Offscreen(texture) => {
                 platform.on_offscreen_present(device, queue, slot, &texture, physical_extent, damage);
+                true
             }
         }
     }
@@ -420,6 +428,10 @@ impl PopupSlotTracker {
         self.dirty = false;
     }
 
+    pub fn present_refused(&mut self) {
+        self.current_extent = None;
+    }
+
     pub fn shows(&self) -> bool {
         self.shown_gen.is_some()
     }
@@ -639,7 +651,7 @@ impl PooledPopupState {
         self.output.describe();
         platform.flush();
         drop(target_view);
-        frame.present(
+        let presented = frame.present(
             device,
             queue,
             platform,
@@ -649,7 +661,11 @@ impl PooledPopupState {
         );
         platform.flush();
 
-        self.tracker.finish_render(&prepared);
+        if presented {
+            self.tracker.finish_render(&prepared);
+        } else {
+            self.tracker.present_refused();
+        }
         self.publish_shown(&shared.telemetry);
     }
 
@@ -1659,6 +1675,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 .collect()
         };
 
+        let mut attached = true;
         commit.present(|| {
             self.platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
             if let Some(serial) = configure_serial {
@@ -1697,7 +1714,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.platform.flush_before_main_present();
 
             drop(target_view);
-            frame.present(
+            attached = frame.present(
                 &self.device,
                 &self.queue,
                 self.platform.as_ref(),
@@ -1716,7 +1733,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         if submitted_slot_ns != 0 {
             self.last_submitted_present_ns = submitted_slot_ns;
         }
-        self.current_extent = Some(extent);
+        self.current_extent = attached.then_some(extent);
         self.has_presented_once = true;
         self.configure.presented(cfg);
         if let Some(frame) = render_frame

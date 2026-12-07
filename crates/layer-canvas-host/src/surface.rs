@@ -58,6 +58,13 @@ pub trait CanvasSurface: ctk_loop::MaybeSend + 'static {
     }
     fn on_offscreen_present(&mut self, _extent: [u32; 2]) {}
     fn on_surface_configured(&mut self) {}
+    fn attached(&self) -> bool {
+        true
+    }
+    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        present();
+        true
+    }
     fn compositor_gpu(&mut self) -> Result<Option<String>, String>;
     fn target(&self) -> wgpu::SurfaceTargetUnsafe;
     fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String>;

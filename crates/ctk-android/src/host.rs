@@ -1,6 +1,7 @@
 use crate::a11y::AccessibilityState;
 use crate::drag;
 use crate::ime::EditorState;
+use crate::lifecycle::Attachment;
 use crate::motion::MotionEvent;
 use crate::services::{ChooserIntent, ClipContents};
 use ctk_runtime::services::{Completion, DataPayload, DragSession, DropPhase, FileChoice, FileHandle, PlatformFile, ReadSeek, ServiceError};
@@ -28,7 +29,10 @@ impl Layer {
     }
 }
 
-pub struct NativeWindow(NonNull<ndk_sys::ANativeWindow>);
+pub struct NativeWindow {
+    window: NonNull<ndk_sys::ANativeWindow>,
+    attachment: Arc<Attachment>,
+}
 
 unsafe impl Send for NativeWindow {}
 unsafe impl Sync for NativeWindow {}
@@ -37,14 +41,22 @@ impl NativeWindow {
     pub fn target(&self) -> wgpu::SurfaceTargetUnsafe {
         wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
-            raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(self.0.cast())),
+            raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(self.window.cast())),
         }
+    }
+
+    pub fn attached(&self) -> bool {
+        self.attachment.attached()
+    }
+
+    pub fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        self.attachment.present(present)
     }
 }
 
 impl Drop for NativeWindow {
     fn drop(&mut self) {
-        unsafe { ndk_sys::ANativeWindow_release(self.0.as_ptr()) };
+        unsafe { ndk_sys::ANativeWindow_release(self.window.as_ptr()) };
     }
 }
 
@@ -90,6 +102,7 @@ struct Choices {
 }
 
 pub(crate) struct Host {
+    attachment: Arc<Attachment>,
     vm: JavaVM,
     shell: GlobalRef,
     windows: [Arc<NativeWindow>; 4],
@@ -122,6 +135,10 @@ pub(crate) fn host() -> Result<&'static Host, String> {
 impl Host {
     pub(crate) fn window(&self, layer: Layer) -> Arc<NativeWindow> {
         Arc::clone(&self.windows[layer.index()])
+    }
+
+    pub(crate) fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        self.attachment.present(present)
     }
 
     pub(crate) fn view(&self) -> ViewState {
@@ -369,13 +386,16 @@ fn nullable_strings(env: &mut JNIEnv, array: &JObjectArray) -> Vec<Option<String
 
 fn attach(env: &mut JNIEnv, class: &JClass, surfaces: &JObjectArray) -> Result<(), String> {
     let error = |error: jni::errors::Error| error.to_string();
+    let attachment = Arc::new(Attachment::default());
     let mut windows = Vec::with_capacity(Layer::ALL.len());
     for layer in Layer::ALL {
         let surface = env.get_object_array_element(surfaces, layer.index() as jint).map_err(error)?;
         let window = unsafe { ndk_sys::ANativeWindow_fromSurface(env.get_native_interface().cast(), surface.as_raw().cast()) };
-        windows.push(Arc::new(NativeWindow(NonNull::new(window).ok_or("Android did not provide a layer surface")?)));
+        let window = NonNull::new(window).ok_or("Android did not provide a layer surface")?;
+        windows.push(Arc::new(NativeWindow { window, attachment: Arc::clone(&attachment) }));
     }
     let host = Host {
+        attachment,
         vm: env.get_java_vm().map_err(error)?,
         shell: env.new_global_ref(class).map_err(error)?,
         windows: windows.try_into().map_err(|_| "Android provided the wrong number of layers")?,
@@ -413,6 +433,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
 ) {
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
+        host.attachment.set(visible != 0);
         host.update_view(|view| {
             if width > 0 && height > 0 {
                 view.physical = [width as u32, height as u32];

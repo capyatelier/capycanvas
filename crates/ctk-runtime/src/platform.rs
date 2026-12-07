@@ -87,6 +87,10 @@ pub trait CompositorPlatform: Send + 'static {
     fn popup_closed(&self, _slot: PopupSlot, _generation: u64) {}
     fn commit_main_only(&self);
     fn flush(&self);
+    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        present();
+        true
+    }
 }
 
 pub trait AccessibilityPlatform: MaybeSend + 'static {

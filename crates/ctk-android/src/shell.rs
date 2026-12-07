@@ -158,6 +158,10 @@ impl CompositorPlatform for AndroidCompositorPlatform {
 
     fn commit_main_only(&self) {}
 
+    fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
+        self.host.present_attached(present)
+    }
+
     fn flush(&self) {}
 }
 
@@ -190,6 +194,7 @@ struct ShellState {
     cmd_rx: mpsc::Receiver<ShellCmd>,
     stopped: Arc<AtomicBool>,
     view: ViewState,
+    activity: ctk_runtime::lifecycle::Lifecycle,
     buffer_quarter_turns: Arc<AtomicU32>,
     configure_serial: u32,
     menu: Option<PlacedPopup>,
@@ -227,16 +232,21 @@ impl ShellState {
     fn apply_view(&mut self, view: ViewState, input_ns: u64) {
         let previous = std::mem::replace(&mut self.view, view);
         self.buffer_quarter_turns.store(view.buffer_quarter_turns, Ordering::Release);
-        if previous != view {
+        if previous.visible != view.visible {
+            self.publish_lifecycle();
+        }
+        if crate::lifecycle::publishes_layout(previous != view, view.visible, view.physical) {
             self.publish_layout(input_ns);
         }
     }
 
+    fn publish_lifecycle(&self) {
+        let state = crate::lifecycle::presented(self.activity, self.view.visible);
+        ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx);
+    }
+
     fn publish_layout(&mut self, input_ns: u64) {
         let physical = self.view.physical;
-        if physical.contains(&0) {
-            return;
-        }
         self.host.place(Layer::Canvas, [0, 0], physical, true);
         self.host.place(Layer::Ui, [0, 0], physical, true);
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
@@ -381,6 +391,10 @@ impl ShellState {
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
                 ShellEvent::Back => self.content.request_close(&self.shared),
+                ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)) => {
+                    self.activity = state;
+                    self.publish_lifecycle();
+                }
                 ShellEvent::Platform(event) => event.publish(&self.shared, &self.comp_tx, &self.ui_tx),
             }
         }
@@ -581,6 +595,7 @@ fn spawn_shell_thread(
                 initial_scale: f64::from(view.density).max(0.5),
                 form_factor: FormFactor::from_smallest_display_width(view.smallest_display_dp),
             };
+            let activity = shared.shell.lifecycle();
             let mut state = ShellState {
                 host,
                 router: InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone()),
@@ -591,6 +606,7 @@ fn spawn_shell_thread(
                 cmd_rx,
                 stopped,
                 view: ViewState::default(),
+                activity,
                 buffer_quarter_turns,
                 configure_serial: 0,
                 menu: None,
