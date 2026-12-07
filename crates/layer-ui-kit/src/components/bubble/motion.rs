@@ -11,6 +11,7 @@ const ITEM_IN_MS: u64 = 180;
 const ITEM_OUT_MS: u64 = 120;
 const BEAD_TWEEN_MS: u64 = 220;
 const UNFOLD_MS: u64 = 200;
+const FOLD_MS: u64 = 150;
 const FACE_IN_MS: u64 = 180;
 
 fn eased(ms: u64, delay_ms: u64) -> Transition {
@@ -95,7 +96,7 @@ impl BubbleMotions {
             self.halo.set_target(id, f32::from(u8::from(open)), f32::from(u8::from(open && fresh)),
                 eased(if open { HALO_IN_MS } else { HALO_OUT_MS }, 0), now_ns, reduced);
             let card = view.card.is_some();
-            self.card.set_target(id, f32::from(u8::from(card)), f32::from(u8::from(card && fresh)), eased(UNFOLD_MS, 0), now_ns, reduced);
+            self.card.set_target(id, f32::from(u8::from(card)), f32::from(u8::from(card && fresh)), eased(if card { UNFOLD_MS } else { FOLD_MS }, 0), now_ns, reduced);
             self.face.set_target(id, f32::from(u8::from(!card)), f32::from(u8::from(!card && fresh)), eased(if card { 0 } else { FACE_IN_MS }, 0), now_ns, reduced);
             if view.chooser.is_empty() {
                 for (_, key) in &retained.chooser { self.items.set_target((id, *key), 0., 1., eased(ITEM_OUT_MS, 0), now_ns, reduced); }

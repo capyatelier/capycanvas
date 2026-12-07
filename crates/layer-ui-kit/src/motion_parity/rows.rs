@@ -133,7 +133,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "bubble.unfold", gtk: "workspace_bubbles.rs:14,471 (200 ms, 1 - (1 - t)^3)", trigger: "open a tool bubble", want: want(timed(200.0, EASE_OUT_CUBIC), T::Opacity),
             ctk: C::Ctk("layer-ui-kit bubble/motion.rs UNFOLD_MS", || bubble("UNFOLD_MS")) },
         Row { id: "bubble.fold", gtk: "workspace_bubbles.rs:20 (150 ms)", trigger: "close a tool bubble", want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity),
-            ctk: C::Ctk("layer-ui-kit bubble/motion.rs card target, UNFOLD_MS in both directions", || bubble("UNFOLD_MS")) },
+            ctk: C::Ctk("layer-ui-kit bubble/motion.rs card target, FOLD_MS", || bubble("FOLD_MS")) },
         Row { id: "bubble.fade", gtk: "workspace_bubbles.rs:13,475,1079 (140 ms smoothstep)", trigger: "a bubble fades away or returns", want: want(R::Smooth { ms: 140.0 }, T::Opacity),
             ctk: C::Ctk("layer-ui-kit bubble.rs bubble_fade_transition", || { let t = crate::components::bubble::bubble_fade_transition(false); have(tween(t.curve, t.duration), T::Opacity) }) },
         Row { id: "bubble.item_in", gtk: "workspace_bubbles.rs:15 (180 ms)", trigger: "bubble items appear", want: want(timed(180.0, EASE_OUT_CUBIC), T::Opacity),
