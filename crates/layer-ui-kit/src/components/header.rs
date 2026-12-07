@@ -522,7 +522,7 @@ impl DocumentTabDragState {
                 .before
                 .and_then(|uid| self.order.get(uid.saturating_sub(1) as usize).cloned());
             if self.target_offsets != slide.offsets {
-                for (index, offset) in slide.offsets.iter().enumerate() { self.slides.set_target(index, *offset, now_ns, false); }
+                for (index, offset) in slide.offsets.iter().enumerate() { self.slides.set_target(index, *offset, now_ns, false, crate::CAPY_METRICS.motion.tab_slide()); }
                 self.target_offsets = slide.offsets;
             }
         }

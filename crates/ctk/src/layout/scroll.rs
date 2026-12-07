@@ -105,9 +105,11 @@ impl ListRows {
                 restart.map_or(current, |(from, transition)| ctx.restart_value((key, part), from, rest, transition))
             };
             let entering = matches!(moved, Some(None));
-            let reveal = settle("reveal", 1.0, entering.then_some((0.0, Some(Transition::spring(AnimProp::Scale, motion.shift.curve())))));
+            let reveal = settle("reveal", 1.0, entering.then_some((0.0, Some(Transition { prop: AnimProp::Scale, ..motion.shift }))));
             let opacity = settle("opacity", 1.0, entering.then_some((0.0, Some(motion.fade))));
-            let offset = ctx.shift_settle((key, "offset"), moved.flatten().unwrap_or(0.0), motion.shift);
+            let resting = ctx.transition_value((key, "offset"), 0.0, None);
+            let offset = moved.flatten().filter(|by| *by != 0.0)
+                .map_or(resting, |by| ctx.restart_value((key, "offset"), resting + by, 0.0, Some(motion.shift)));
             RowMotion { row, offset, reveal, opacity }
         }).collect();
         ListRows { list, start: visible.start, rows }

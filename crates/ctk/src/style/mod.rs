@@ -161,7 +161,7 @@ impl IconNames {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionTokens {
-    pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
+    pub fast: Duration, pub standard: Duration, pub emphasized: Duration, pub row_shift: Duration, pub tab_slide: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve, pub css_ease_out: Curve, pub css_ease_in_out: Curve,
     pub floating_sheet: SpringParams, pub floating_sheet_scale: f32, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
@@ -170,6 +170,7 @@ pub struct MotionTokens {
 impl MotionTokens {
     pub const DEFAULT: Self = Self {
         fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
+        row_shift: Duration::from_millis(140), tab_slide: Duration::from_millis(120),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
         css_ease_out: Curve::CSS_EASE_OUT, css_ease_in_out: Curve::CSS_EASE_IN_OUT,
         floating_sheet: SpringParams::new(0.62, 1.0, 500.0), floating_sheet_scale: 0.8, bottom_sheet: SpringParams::new(0.8, 1.0, 400.0),
@@ -190,11 +191,13 @@ impl MotionTokens {
 
     pub const fn tab_state(self) -> Transition { Transition::new(AnimProp::Opacity, self.css_ease_in_out, self.standard) }
 
+    pub const fn tab_slide(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.tab_slide) }
+
     pub const fn toggle(self) -> Transition { Transition::new(AnimProp::Translation, self.ease_out, self.fast) }
 
     pub const fn list(self) -> ListMotion {
         ListMotion {
-            shift: self.navigation,
+            shift: Transition::new(AnimProp::Translation, self.ease_out, self.row_shift),
             fade: Transition::new(AnimProp::Opacity, self.ease_out, self.fast),
         }
     }
@@ -240,7 +243,7 @@ impl MotionTokens {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ListMotion { pub shift: SpringParams, pub fade: Transition }
+pub struct ListMotion { pub shift: Transition, pub fade: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition, pub to: SurfaceFrame, pub exit: Transition }

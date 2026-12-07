@@ -11,7 +11,7 @@ const TIMER_ALLOWANCES: &[(&str, usize, &str)] = &[
     ("crates/ctk-runtime/src/app.rs", 1, "the compositor barrier deadline"),
     ("crates/ctk-runtime/src/state.rs", 1, "the caller's deadline for the first present"),
     ("crates/ctk-win32/src/shell.rs", 2, "the vblank stand-in when DwmFlush fails"),
-    ("crates/ctk/src/style/mod.rs", 3, "motion tokens"),
+    ("crates/ctk/src/style/mod.rs", 5, "motion tokens"),
     ("crates/layer-ui-kit/src/components/bubble.rs", 2, "bubble fade motion"),
     ("crates/layer-ui-kit/src/components/bubble/motion.rs", 2, "bubble motion"),
     ("crates/layer-ui-kit/src/components/swipe.rs", 1, "layer swipe settle motion"),

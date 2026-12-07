@@ -63,7 +63,8 @@ fn tab_state() -> super::Have { let t = CAPY_METRICS.motion.tab_state(); have(tw
 fn toggle() -> super::Have { let t = CAPY_METRICS.motion.toggle(); have(tween(t.curve, t.duration), T::Position) }
 fn dock() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::Size) }
 fn navigation_settle(travel: T) -> super::Have { have(spring(CAPY_METRICS.motion.navigation), travel) }
-fn list_shift() -> super::Have { have(spring(CAPY_METRICS.motion.list().shift), T::Position) }
+fn list_shift() -> super::Have { let t = CAPY_METRICS.motion.list().shift; have(tween(t.curve, t.duration), T::Position) }
+fn tab_slide() -> super::Have { let t = CAPY_METRICS.motion.tab_slide(); have(tween(t.curve, t.duration), T::Position) }
 fn carousel() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
 fn zen_fade() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.css_ease_out, source_number("layer-ui-app/src/host.rs", "ZEN_FADE_DURATION_NS") / 1e6), T::Opacity) }
 fn launch_reveal() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out, layer_ui::LAUNCH_REVEAL_MS as f32), T::Opacity) }
@@ -125,11 +126,11 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "layer.swipe", gtk: "swipe_row.rs:174 (150 ms, TimedAnimation default ease-out cubic)", trigger: "release a layer row swipe", want: want(timed(150.0, EASE_OUT_CUBIC), T::Position),
             ctk: C::Deliberate(OWNER_SPRINGS, carousel) },
         Row { id: "palette.reorder", gtk: "palette_grid.rs:230 (140 ms ease-out cubic)", trigger: "drop a palette swatch", want: want(timed(140.0, EASE_OUT_CUBIC), T::Position),
-            ctk: C::Ctk("ctk ListMotion.shift (MotionTokens::list)", list_shift) },
+            ctk: C::Ctk("ctk ListRows via ListMotion.shift (MotionTokens::list)", list_shift) },
         Row { id: "tab.reorder", gtk: "workspace_tab_drag.rs:72,85 (120 ms)", trigger: "drag a panel tab along its strip", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
-            ctk: C::Ctk("ctk reorder ListMotion.shift", list_shift) },
+            ctk: C::Ctk("ctk TabSlideTracker via MotionTokens::tab_slide", tab_slide) },
         Row { id: "header.reorder", gtk: "workspace_header_drag.rs:217,40 (120 ms)", trigger: "drag a header item while editing the header", want: want(timed(120.0, EASE_OUT_CUBIC), T::Position),
-            ctk: C::Ctk("ctk reorder ListMotion.shift", list_shift) },
+            ctk: C::Missing("the header editor moves neighbours without motion") },
         Row { id: "bubble.unfold", gtk: "workspace_bubbles.rs:14,471 (200 ms, 1 - (1 - t)^3)", trigger: "open a tool bubble", want: want(timed(200.0, EASE_OUT_CUBIC), T::Opacity),
             ctk: C::Ctk("layer-ui-kit bubble/motion.rs UNFOLD_MS", || bubble("UNFOLD_MS")) },
         Row { id: "bubble.fold", gtk: "workspace_bubbles.rs:20 (150 ms)", trigger: "close a tool bubble", want: want(timed(150.0, EASE_OUT_CUBIC), T::Opacity),

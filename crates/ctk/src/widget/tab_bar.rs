@@ -4,17 +4,25 @@ use std::hash::Hash;
 use accesskit::NodeId;
 use ctk_scene::{Color, CursorIcon, GlassMode, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
 
-use crate::DragSettle;
+use crate::anim::Transition;
 use crate::glass::ConcaveFillet;
-use crate::settle::free_spec;
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::{BuildMeasureCtx, MotionTokens, TabBarCatalog, TypeStyle};
+use crate::style::{BuildMeasureCtx, TabBarCatalog, TypeStyle};
 
 pub const TAB_FOOT_RADIUS: f32 = 6.0;
 
+#[derive(Clone, Copy, Debug)]
+struct Slide { from: f32, target: f32, start_ns: u64, transition: Transition }
+
+impl Slide {
+    fn progress(&self, now_ns: u64) -> Option<f32> { self.transition.progress(now_ns.saturating_sub(self.start_ns)) }
+
+    fn sample(&self, now_ns: u64) -> f32 { self.progress(now_ns).map_or(self.target, |progress| self.from + (self.target - self.from) * progress) }
+}
+
 #[derive(Clone, Debug)]
-pub struct TabSlideTracker<K>(HashMap<K, DragSettle>);
+pub struct TabSlideTracker<K>(HashMap<K, Slide>);
 
 impl<K> Default for TabSlideTracker<K> {
     fn default() -> Self { Self(HashMap::new()) }
@@ -23,13 +31,15 @@ impl<K> Default for TabSlideTracker<K> {
 impl<K: Eq + Hash> TabSlideTracker<K> {
     pub fn new() -> Self { Self::default() }
 
-    pub fn set_target(&mut self, key: K, target: f32, now_ns: u64, reduced_motion: bool) {
-        let spec = free_spec(MotionTokens::DEFAULT.navigation);
-        self.0.entry(key).or_default().retarget(&spec, target, now_ns, reduced_motion);
+    pub fn set_target(&mut self, key: K, target: f32, now_ns: u64, reduced_motion: bool, transition: Transition) {
+        let current = self.0.get(&key).copied();
+        if current.map_or(0.0, |slide| slide.target) == target { return; }
+        let from = current.map_or(0.0, |slide| slide.sample(now_ns));
+        self.0.insert(key, Slide { from, target, start_ns: now_ns, transition: transition.effective(reduced_motion) });
     }
 
-    pub fn sample(&self, key: &K, fallback: f32, now_ns: u64) -> f32 { self.0.get(key).map_or(fallback, |settle| settle.sample(now_ns)) }
-    pub fn is_active(&self, now_ns: u64) -> bool { self.0.values().any(|settle| settle.settling(now_ns)) }
+    pub fn sample(&self, key: &K, fallback: f32, now_ns: u64) -> f32 { self.0.get(key).map_or(fallback, |slide| slide.sample(now_ns)) }
+    pub fn is_active(&self, now_ns: u64) -> bool { self.0.values().any(|slide| slide.progress(now_ns).is_some()) }
     pub fn retain(&mut self, keep: impl Fn(&K) -> bool) { self.0.retain(|key, _| keep(key)); }
     pub fn clear(&mut self) { self.0.clear(); }
 }
@@ -918,20 +928,20 @@ mod tests {
         assert_eq!(assembly.hits.hit_test(pt).map(|(_, t, _)| *t), Some(99));
         assert_eq!(assembly.hits.cursor_at(pt, &[]), Some(CursorIcon::Grabbing));
 
+        let slide = crate::style::MotionTokens::DEFAULT.tab_slide();
+        let duration_ns = slide.duration.as_nanos() as u64;
         let mut slides = TabSlideTracker::new();
-        slides.set_target(1u32, 80.0, 1_000_000, false);
+        slides.set_target(1u32, 80.0, 1_000_000, false, slide);
         assert!(slides.is_active(1_000_000));
-        let spring = MotionTokens::DEFAULT.navigation.curve();
-        let settle_ns = (spring.spring_settle_from(-80.0, 0.0, 0.25).unwrap() * 1e9) as u64;
-        let mid = slides.sample(&1u32, 0.0, 1_000_000 + settle_ns / 4);
-        assert!(mid > 40.0 && mid < 80.0, "the slide springs toward its slot, got {mid}");
-        slides.set_target(1u32, 120.0, 1_000_000 + settle_ns / 4, false);
-        assert!((slides.sample(&1u32, 0.0, 1_000_000 + settle_ns / 4) - mid).abs() < 1e-3, "a new slot keeps the slide's position");
-        let late = 1_000_000 + settle_ns / 4 + (spring.spring_settle_from(mid - 120.0, 0.0, 0.25).unwrap() * 1e9) as u64;
+        let mid = slides.sample(&1u32, 0.0, 1_000_000 + duration_ns / 4);
+        assert!(mid > 40.0 && mid < 80.0, "the slide eases toward its slot, got {mid}");
+        slides.set_target(1u32, 120.0, 1_000_000 + duration_ns / 4, false, slide);
+        assert!((slides.sample(&1u32, 0.0, 1_000_000 + duration_ns / 4) - mid).abs() < 1e-3, "a new slot keeps the slide's position");
+        let late = 1_000_000 + duration_ns / 4 + duration_ns;
         assert_eq!((slides.sample(&1u32, 0.0, late), slides.is_active(late)), (120.0, false));
 
         let mut reduced = TabSlideTracker::new();
-        reduced.set_target(1u32, 80.0, 1_000_000, true);
+        reduced.set_target(1u32, 80.0, 1_000_000, true, slide);
         assert!(!reduced.is_active(1_000_000));
         assert_eq!(reduced.sample(&1u32, 0.0, 1_000_000), 80.0);
     }

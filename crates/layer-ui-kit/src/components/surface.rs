@@ -64,7 +64,7 @@ fn dock_tab_items<T, O>(
         };
         if let Some(drag) = drag {
             let target = drag.preview.offsets.x(idx);
-            slides.set_target(panel, target, now_ns, reduced_motion);
+            slides.set_target(panel, target, now_ns, reduced_motion, theme.metrics.motion.tab_slide());
             item.preview_dx = slides.sample(&panel, target, now_ns);
             if panel == drag.panel {
                 item.dragged_x_w = Some((drag.preview.bounds.x - translation[0], drag.preview.bounds.width));
