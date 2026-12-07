@@ -144,6 +144,7 @@ mod stroke_start_tests;
 #[cfg(test)]
 mod cold_camera_storm;
 mod frame_demand;
+pub use frame_demand::{classify, Consumer, Deadline, Demand, DemandState, DISPLAY_POLL, Head, Input, Outlook, WorkerFacts};
 mod schedule;
 #[cfg(test)]
 mod test_support;

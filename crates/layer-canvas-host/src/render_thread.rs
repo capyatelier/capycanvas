@@ -11,7 +11,7 @@ use layer_render::{
     BackendError, BrushSource, CanvasRenderer, CursorSegment, Dab, DabBatch, FrameDemand, FramePacket, HostImage,
     ReadbackImage, TipOutline, ViewState,
 };
-use layer_render_wgpu::{TargetRetention, ViewportPresenter, WgpuRasterizer};
+use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
 use ctk_loop::{ChannelSender, Handled, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
 use std::{
     cell::Cell,
@@ -292,11 +292,14 @@ struct ChromeRequests {
     latest: Option<(u64, ChromePresentation)>,
 }
 enum PreparationCommand<T> { Command(T), Ready, Wait, Closed }
-fn preparation_command(receiver: &CommandInbox, ready: bool) -> PreparationCommand<Command> {
+fn preparation_command(receiver: &CommandInbox, ready: bool, report: &FrameReport) -> PreparationCommand<Command> {
+    let sent = report.sent.load(Ordering::Acquire);
     match receiver.try_recv() {
         Ok(command) => PreparationCommand::Command(command),
-        Err(mpsc::TryRecvError::Empty) if ready => PreparationCommand::Ready,
-        Err(mpsc::TryRecvError::Empty) => PreparationCommand::Wait,
+        Err(mpsc::TryRecvError::Empty) => {
+            report.handled.store(sent, Ordering::Release);
+            if ready { PreparationCommand::Ready } else { PreparationCommand::Wait }
+        },
         Err(mpsc::TryRecvError::Disconnected) => PreparationCommand::Closed,
     }
 }
@@ -307,66 +310,36 @@ fn update_pending_work(report: &FrameReport, pending: bool, wake: &Arc<dyn WakeH
     }
     changed
 }
-struct ThumbnailDemand {
-    ready: bool,
-    progress: bool,
-    queued: bool,
-    frame_admissible: bool,
-    filter_previews_pending: bool,
-    quiet: web_time::Instant,
-    now: web_time::Instant,
-}
-impl ThumbnailDemand {
-    fn demand(self) -> FrameDemand {
-        if self.ready && self.progress {
-            FrameDemand::Work
-        } else if (self.queued && !self.frame_admissible || self.filter_previews_pending) && self.quiet > self.now {
-            FrameDemand::WaitUntil(self.quiet)
-        } else {
-            FrameDemand::Wait
-        }
-    }
-}
+const STEP_BUDGET: u32 = 32;
 #[derive(Clone)]
 struct WorkerWait {
     clock: Arc<dyn RuntimeClock>,
     deadline_ns: Rc<Cell<Option<u64>>>,
-    fired: Rc<Cell<Option<web_time::Instant>>>,
+    credits: Rc<Cell<u32>>,
 }
 impl WorkerWait {
-    fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default(), fired: Rc::default() } }
-    async fn after(&self, delay: Duration) {
-        self.until(Some(self.clock.now_ns().saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64))).await
+    fn new(clock: Arc<dyn RuntimeClock>) -> Self { Self { clock, deadline_ns: Rc::default(), credits: Rc::new(Cell::new(STEP_BUDGET)) } }
+    fn begin_poll(&self) {
+        self.deadline_ns.set(None);
+        self.credits.set(STEP_BUDGET);
     }
+    fn after_ns(&self, delay: Duration) -> u64 {
+        self.clock.now_ns().saturating_add(delay.as_nanos().min(u128::from(u64::MAX)) as u64)
+    }
+    async fn after(&self, delay: Duration) { self.until(Some(self.after_ns(delay))).await }
     async fn until(&self, deadline_ns: Option<u64>) {
         self.deadline_ns.set(deadline_ns);
         let mut yielded = false;
         std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await
     }
-    async fn receive(&self, receiver: &CommandInbox, demand: FrameDemand, report: &FrameReport) -> Result<Command, mpsc::RecvTimeoutError> {
-        loop {
-            let sent = report.sent.load(Ordering::Acquire);
-            match receiver.try_recv() {
-                Ok(command) => return Ok(command),
-                Err(mpsc::TryRecvError::Disconnected) => return Err(mpsc::RecvTimeoutError::Disconnected),
-                Err(mpsc::TryRecvError::Empty) => report.handled.store(sent, Ordering::Release),
-            }
-            let deadline_ns = match demand {
-                FrameDemand::Animate | FrameDemand::Work => return Err(mpsc::RecvTimeoutError::Timeout),
-                FrameDemand::WaitUntil(deadline) => {
-                    let remaining = deadline.saturating_duration_since(web_time::Instant::now());
-                    if !remaining.is_zero() {
-                        Some(self.clock.now_ns().saturating_add(remaining.as_nanos().min(u128::from(u64::MAX)) as u64))
-                    } else if self.fired.replace(Some(deadline)) != Some(deadline) {
-                        return Err(mpsc::RecvTimeoutError::Timeout);
-                    } else {
-                        None
-                    }
-                }
-                FrameDemand::Wait => None,
-            };
-            self.until(deadline_ns).await;
-        }
+    async fn park(&self, demand: Demand) {
+        let deadline_ns = match demand {
+            Demand::Runnable if self.credits.get() > 0 => return self.credits.set(self.credits.get() - 1),
+            Demand::Runnable => ctk_loop::RUN_AGAIN,
+            Demand::Due(at) => Some(self.after_ns(at.saturating_duration_since(web_time::Instant::now()))),
+            Demand::Blocked(_) | Demand::Idle => None,
+        };
+        self.until(deadline_ns).await
     }
 }
 type WorkerRun = Pin<Box<dyn Future<Output = Result<(), String>>>>;
@@ -384,7 +357,7 @@ impl LoopBody for WorkerLoop {
     }
     fn render(&mut self) -> Option<u64> {
         let mut run = self.run.take()?;
-        self.wait.deadline_ns.set(None);
+        self.wait.begin_poll();
         let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run.as_mut().poll(&mut std::task::Context::from_waker(&self.waker))
         }));
@@ -2489,7 +2462,9 @@ impl Worker {
         let mut document_drawn = false;
         #[cfg(any(test, feature = "test-support"))]
         let mut fail_next_frame = false;
+        let mut demand = Demand::Runnable;
         loop {
+            wait.park(std::mem::replace(&mut demand, Demand::Runnable)).await;
             let preparation_progress = self.renderer.preparation_progress();
             if !matches!(self.chrome.first, FirstChrome::Granted | FirstChrome::Submitted) {
                 for request in chrome_requests.try_iter() {
@@ -2694,15 +2669,10 @@ impl Worker {
             let ready = !document_drawn
                 && frame_admissible
                 && self.renderer.raster_preparation_ready(preparation_progress);
-            let queued = match queued.map(PreparationCommand::Command).unwrap_or_else(|| preparation_command(receiver,ready)) {
-                PreparationCommand::Command(command)=>Some(command),
-                PreparationCommand::Ready=>continue,
-                PreparationCommand::Wait=>None,
-                PreparationCommand::Closed=>break,
-            };
-            let next = match queued {
-                Some(command) => Ok(command),
-                None => {
+            let mut command = match queued.map(PreparationCommand::Command).unwrap_or_else(|| preparation_command(receiver, ready, report)) {
+                PreparationCommand::Command(command) => command,
+                PreparationCommand::Closed => break,
+                idle => {
                     if thumbnail_ready && thumbnail_waiting && self.renderer.has_ready_decodes() {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
@@ -2716,45 +2686,8 @@ impl Worker {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
                     }
-                    let quiet = last_canvas_frame + Duration::from_millis(50);
-                    self.clock.expire_presentations((self.platform.monotonic_ns)());
-                    let display = !self.hidden && (self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
-                        || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted
-                        || self.presenter.screen_check_busy());
-                    let idle = ThumbnailDemand {
-                        ready: thumbnail_ready,
-                        progress: thumbnail_progress,
-                        queued: !pending_thumbnails.is_empty(),
-                        frame_admissible,
-                        filter_previews_pending: self.renderer.filter_previews_pending(),
-                        quiet,
-                        now: web_time::Instant::now(),
-                    }
-                    .demand();
-                    let screen = if self.hdr_encoding.is_some() { FrameDemand::after(Duration::from_millis(100)) }
-                        else if self.child.watching_display() || self.screen_check.is_some() { FrameDemand::after(SCREEN_CHECK_DELAY) }
-                        else { FrameDemand::Wait };
-                    let host = self.publish_demand(report);
-                    let worker = if self.renderer.region_step_runnable()
-                        || self.renderer.completion_edge()
-                        || (host == FrameDemand::Work && (self.renderer.has_pending_submission() || frame_admissible))
-                    {
-                        FrameDemand::Work
-                    } else if let FrameDemand::WaitUntil(deadline) = host {
-                        FrameDemand::WaitUntil(deadline)
-                    } else {
-                        FrameDemand::Wait
-                    };
-                    let demand = [worker, idle, screen, if display { FrameDemand::after(Duration::from_millis(8)) } else { FrameDemand::Wait }]
-                        .into_iter().fold(FrameDemand::Wait, FrameDemand::sooner);
-                    wait.receive(receiver, demand, report).await
-                }
-            };
-            let mut command = match next {
-                Ok(command) => command,
-                Err(mpsc::RecvTimeoutError::Timeout) if context_capture.is_some() => continue,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if !self.pending_present
+                    if context_capture.is_none()
+                        && !self.pending_present
                         && pending_frames.is_empty()
                         && count.load(Ordering::Acquire) == 0
                         && self.last_publish.elapsed() >= SCREEN_CHECK_DELAY
@@ -2762,7 +2695,7 @@ impl Worker {
                     {
                         self.checked_generation = self.screen_generation;
                     }
-                    if thumbnail_ready
+                    if context_capture.is_none() && thumbnail_ready && thumbnail_progress
                         && !receiver.frame_due()
                         && let Some(&(id, target)) = pending_thumbnails.front()
                     {
@@ -2797,9 +2730,29 @@ impl Worker {
                             Err(failure) => return Err(error(failure)),
                         }
                     }
+                    self.clock.expire_presentations((self.platform.monotonic_ns)());
+                    let mut outlook = self.publish_demand(report);
+                    if outlook.quiet.is_some_and(|at| at <= web_time::Instant::now()) { outlook = self.report_frame(report); }
+                    let now = web_time::Instant::now();
+                    let quiet = last_canvas_frame + Duration::from_millis(50);
+                    let optional = (!pending_thumbnails.is_empty() && !frame_admissible || self.renderer.filter_previews_pending()) && quiet > now;
+                    let screen = if self.hdr_encoding.is_some() { Some(now + Duration::from_millis(100)) }
+                        else if self.child.watching_display() || self.screen_check.is_some() { Some(now + SCREEN_CHECK_DELAY) }
+                        else { None };
+                    let facts = WorkerFacts {
+                        work: matches!(idle, PreparationCommand::Ready)
+                            || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
+                        submission: self.renderer.has_pending_submission(),
+                        head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
+                        visible: !self.hidden,
+                        presenting: self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
+                            || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted
+                            || self.presenter.screen_check_busy(),
+                        polls: [optional.then_some(quiet), screen],
+                    };
+                    demand = layer_render_wgpu::classify(&DemandState::worker(now, outlook, facts));
                     continue;
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             #[cfg(any(test, feature = "test-support"))]
             if let Command::PendingDependency(reply) = command {
@@ -3315,7 +3268,7 @@ impl Worker {
     /// Publish whether the renderer has work for later frames, and wake an
     /// idle canvas when it newly does. A retouching stroke that missed its
     /// source is kept for the session to replay.
-    fn report_frame(&mut self, report: &FrameReport) {
+    fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
         let navigator = self.renderer.showing_navigator();
         let drawing_changed = report.showing_drawing.swap(showing, Ordering::AcqRel) != showing;
@@ -3343,13 +3296,13 @@ impl Worker {
             && self.renderer.paper_overlay_ready(&overlay.paper) {
             report.paper_drawn.store(state.paper_generation, Ordering::Release);
         }
-        self.publish_demand(report);
+        self.publish_demand(report)
     }
-    fn publish_demand(&self, report: &FrameReport) -> FrameDemand {
+    fn publish_demand(&self, report: &FrameReport) -> Outlook {
         let settling = self.renderer.has_pending_submission();
         report.settling.store(settling, Ordering::Release);
-        let demand = self.renderer.host_frame_demand();
-        let pending = demand == FrameDemand::Work;
+        let outlook = self.renderer.outlook();
+        let pending = WgpuRasterizer::host_demand(outlook) == FrameDemand::Work;
         let settled = !pending
             && !settling
             && self.renderer.settled()
@@ -3358,7 +3311,7 @@ impl Worker {
         report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
         report.compiling_shaders.store(self.renderer.compiling_shaders(), Ordering::Release);
         update_pending_work(report, pending, &self.wake, &self.presented_chrome);
-        demand
+        outlook
     }
     fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {
         self.wake.canvas_frames_submitted(admitted);
@@ -3431,6 +3384,11 @@ impl Worker {
             && startup.canvas_ready
             && pending_frames.front().is_some_and(|frame| frame.dabs.is_empty() || startup.brush_ready)
             && self.renderer.can_submit()
+    }
+    fn head(&self, frame: &Frame, startup: &layer_render_wgpu::StartupProgress, context_capture: bool) -> Head {
+        let eligible = startup.canvas_ready && (frame.dabs.is_empty() || startup.brush_ready);
+        let held = (self.initial_completion.is_some() || context_capture).then_some(Input::Gpu);
+        Head::of(self.renderer.can_submit(), eligible, held)
     }
     fn draw_ready_frame(
         &mut self,
@@ -3543,7 +3501,11 @@ impl Worker {
             && self.presenter.pipelines_ready(&self.renderer) && self.presenter.chrome_ready() {
             let done = Arc::new(AtomicBool::new(false));
             let completed = done.clone();
-            self.renderer.on_gpu_done(move || completed.store(true, Ordering::Release));
+            let preparation = self.preparation.clone();
+            self.renderer.on_gpu_done(move || {
+                completed.store(true, Ordering::Release);
+                if let Some(preparation) = &preparation { preparation.notify(); }
+            });
             self.initial_completion = Some(done);
         }
     }
@@ -4055,6 +4017,7 @@ pub mod test_worker {
             let (telemetry, count, report) = (Default::default(), Arc::new(AtomicUsize::new(0)), Default::default());
             let mut run = std::pin::pin!(self.0.run((&commands.0, &chrome_requests, &reply.0), &telemetry, &count, &report, &wait, Arc::default()));
             loop {
+                wait.begin_poll();
                 match run.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
                     Poll::Ready(result) => return result,
                     Poll::Pending => commands.1.wait_until(wait.deadline_ns.get()),

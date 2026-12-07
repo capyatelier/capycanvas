@@ -262,7 +262,6 @@ impl FrameDemand {
             (Self::Wait, demand) | (demand, Self::Wait) => demand,
         }
     }
-    pub fn after(delay: std::time::Duration) -> Self { Self::WaitUntil(web_time::Instant::now() + delay) }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

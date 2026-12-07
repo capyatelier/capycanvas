@@ -140,11 +140,11 @@ fn ready_preparation_finishes_each_cpu_step_without_a_receiver_wait() {
     let (_commands, receiver) = inbox();
     let mut renderer = ReadyPreparation { remaining: STEPS, steps: 0 };
     for _ in 0..STEPS {
-        assert!(matches!(preparation_command(&receiver, renderer.ready()), PreparationCommand::Ready));
+        assert!(matches!(preparation_command(&receiver, renderer.ready(), &FrameReport::default()), PreparationCommand::Ready));
         renderer.step();
     }
     assert_eq!(renderer.steps, STEPS);
-    assert!(matches!(preparation_command(&receiver, renderer.ready()), PreparationCommand::Wait));
+    assert!(matches!(preparation_command(&receiver, renderer.ready(), &FrameReport::default()), PreparationCommand::Wait));
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn input_queued_during_ready_preparation_waits_at_most_one_cpu_step() {
     for _ in 0..STEPS {
         if renderer.steps == INPUT_AT { commands.send(Command::DisplayRate(7)).unwrap(); }
         renderer.step();
-        match preparation_command(&receiver, renderer.ready()) {
+        match preparation_command(&receiver, renderer.ready(), &FrameReport::default()) {
             PreparationCommand::Command(Command::DisplayRate(7)) => handled_at = Some(renderer.steps),
             PreparationCommand::Ready => assert!(renderer.ready()),
             PreparationCommand::Wait => assert!(!renderer.ready()),
@@ -172,41 +172,95 @@ fn input_queued_during_ready_preparation_waits_at_most_one_cpu_step() {
 #[test]
 fn preparation_waits_without_ready_work_and_prioritizes_queued_commands() {
     let (commands, receiver) = inbox();
-    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Wait));
+    assert!(matches!(preparation_command(&receiver, false, &FrameReport::default()), PreparationCommand::Wait));
     commands.send(Command::DisplayRate(7)).unwrap();
-    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Command(Command::DisplayRate(7))));
+    assert!(matches!(preparation_command(&receiver, false, &FrameReport::default()), PreparationCommand::Command(Command::DisplayRate(7))));
     commands.send(Command::DisplayRate(9)).unwrap();
     drop(commands);
-    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Command(Command::DisplayRate(9))));
-    assert!(matches!(preparation_command(&receiver, true), PreparationCommand::Closed));
-    assert!(matches!(preparation_command(&receiver, false), PreparationCommand::Closed));
+    assert!(matches!(preparation_command(&receiver, true, &FrameReport::default()), PreparationCommand::Command(Command::DisplayRate(9))));
+    assert!(matches!(preparation_command(&receiver, true, &FrameReport::default()), PreparationCommand::Closed));
+    assert!(matches!(preparation_command(&receiver, false, &FrameReport::default()), PreparationCommand::Closed));
+}
+
+struct CountingWaker(AtomicUsize);
+impl LoopWaker for CountingWaker {
+    fn wake(&self) { self.0.fetch_add(1, Ordering::AcqRel); }
+    fn wait_until(&self, _: Option<u64>) {}
+}
+fn stepping_body(wait: &WorkerWait, run: impl Future<Output = Result<(), String>> + 'static) -> WorkerLoop {
+    WorkerLoop { run: Some(Box::pin(run)), waker: std::task::Waker::noop().clone(), wait: wait.clone(), finish: Some(Box::new(|_, _| {})), exited: Arc::default() }
 }
 
 #[test]
-fn a_settled_worker_yields_its_wait_to_the_loop_host_and_resumes_on_a_command() {
-    let (commands, receiver) = inbox();
-    let soon = web_time::Instant::now() + Duration::from_millis(5);
-    assert_eq!(FrameDemand::Wait.sooner(FrameDemand::Wait), FrameDemand::Wait);
-    assert_eq!(FrameDemand::WaitUntil(soon + Duration::from_secs(1)).sooner(FrameDemand::WaitUntil(soon)), FrameDemand::WaitUntil(soon));
-    assert_eq!(FrameDemand::WaitUntil(soon).sooner(FrameDemand::Work), FrameDemand::Work);
-    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
-    let report = FrameReport::default();
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    let mut poll = |future: std::pin::Pin<&mut dyn Future<Output = Result<Command, mpsc::RecvTimeoutError>>>| future.poll(&mut context);
-    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::Work, &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
-    assert!(matches!(poll(std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(web_time::Instant::now()), &report))), Poll::Ready(Err(mpsc::RecvTimeoutError::Timeout))));
-    let before = crate::platform::test_now_ns();
-    let mut waiting = std::pin::pin!(wait.receive(&receiver, FrameDemand::WaitUntil(soon + Duration::from_secs(1)), &report));
-    assert!(poll(waiting.as_mut()).is_pending());
-    assert!(wait.deadline_ns.get().is_some_and(|deadline| deadline > before + 900_000_000 && deadline <= crate::platform::test_now_ns() + 1_005_000_000));
-    commands.send(Command::DisplayRate(7)).unwrap();
-    assert!(matches!(poll(waiting.as_mut()), Poll::Ready(Ok(Command::DisplayRate(7)))));
-    let mut idle = std::pin::pin!(wait.receive(&receiver, FrameDemand::Wait, &report));
-    assert!(poll(idle.as_mut()).is_pending());
-    assert_eq!(wait.deadline_ns.get(), None);
-    assert!(poll(idle.as_mut()).is_pending());
-    drop(commands);
-    assert!(matches!(poll(idle.as_mut()), Poll::Ready(Err(mpsc::RecvTimeoutError::Disconnected))));
+fn each_demand_class_ends_its_poll_within_the_step_budget_and_only_runnable_work_runs_again_at_once() {
+    let soon = web_time::Instant::now() + Duration::from_secs(1);
+    for (demand, steps, expected) in [
+        (Demand::Runnable, STEP_BUDGET as usize + 1, Some(ctk_loop::RUN_AGAIN)),
+        (Demand::Due(soon), 1, None),
+        (Demand::Blocked(Input::FrameSlot), 1, Some(None)),
+        (Demand::Idle, 1, Some(None)),
+    ] {
+        let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+        let iterations = Rc::new(Cell::new(0));
+        let (counted, waiting) = (iterations.clone(), wait.clone());
+        let mut body = stepping_body(&wait, async move { loop { counted.set(counted.get() + 1); waiting.park(demand).await; } });
+        let before = crate::platform::test_now_ns();
+        for poll in 1..=3 {
+            let deadline = body.render();
+            assert_eq!(iterations.get(), steps * poll, "{demand:?}: poll {poll} runs a bounded number of steps");
+            match expected {
+                Some(expected) => assert_eq!(deadline, expected, "{demand:?}"),
+                None => assert!(deadline.is_some_and(|ns| ns > before + 900_000_000 && ns <= crate::platform::test_now_ns() + 1_005_000_000), "{demand:?} arms its own deadline: {deadline:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn t3_a_completion_latched_before_or_after_the_worker_parks_is_consumed_by_exactly_one_step_and_a_stale_one_by_none() {
+    for before_arming in [true, false] {
+        let kind = if before_arming { "a completion before arming" } else { "a completion after arming" };
+        let waker = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let (commands, receiver) = mpsc::channel::<Command>();
+        let signal = Arc::new(PreparationSignal::new(waker.clone()));
+        let inbox = Rc::new(CommandInbox::new(receiver, signal.clone()));
+        let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
+        let (consumed, steps) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (taken, stepped, waiting, reading) = (consumed.clone(), steps.clone(), wait.clone(), inbox.clone());
+        let mut body = stepping_body(&wait, async move {
+            let report = FrameReport::default();
+            loop {
+                stepped.set(stepped.get() + 1);
+                let demand = match preparation_command(&reading, false, &report) {
+                    PreparationCommand::Command(Command::PreparationReady) => { taken.set(taken.get() + 1); Demand::Runnable },
+                    PreparationCommand::Closed => return Ok(()),
+                    _ => Demand::Blocked(Input::Gpu),
+                };
+                waiting.park(demand).await;
+            }
+        });
+        if before_arming { signal.notify(); }
+        assert_eq!(body.render(), None, "{kind}: the worker parks once nothing is left");
+        if !before_arming {
+            assert_eq!(consumed.get(), 0, "{kind}: nothing is consumed before the completion");
+            signal.notify();
+            assert_eq!(waker.0.load(Ordering::Acquire), 1, "{kind}: a completion after arming wakes the parked worker once");
+            assert_eq!(body.render(), None);
+        }
+        assert_eq!(consumed.get(), 1, "{kind}: exactly one step consumes the completion");
+        let settled = steps.get();
+        assert_eq!(body.render(), None);
+        assert_eq!((consumed.get(), steps.get()), (1, settled + 1), "{kind}: a bare wake runs one fresh step and finds no completion to repeat");
+        let replaced = Arc::new(PreparationSignal::new(waker.clone()));
+        replaced.notify();
+        assert_eq!(body.render(), None);
+        assert_eq!(consumed.get(), 1, "{kind}: a completion latched for a replaced generation does no work in this one");
+        drop(commands);
+        assert_eq!(body.render(), ctk_loop::RUN_AGAIN, "{kind}: a closed inbox ends the worker");
+        signal.notify();
+        assert_eq!(body.render(), None, "{kind}: a completion after cancellation reaches no step");
+        assert_eq!(consumed.get(), 1);
+    }
 }
 
 #[test]
@@ -233,37 +287,43 @@ fn the_canvas_body_polls_its_gpu_work_only_in_render_and_stops_once_it_finishes(
 }
 
 #[test]
-fn an_overdue_deadline_fires_once_then_the_worker_sleeps_until_its_frame_slot_completion_wakes_it() {
+fn an_overdue_picture_behind_a_blocked_frame_slot_parks_the_worker_until_the_slot_completion_wakes_it() {
     let (_commands, inbox) = inbox();
     let inbox = Rc::new(inbox);
     let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
-    let overdue = FrameDemand::WaitUntil(web_time::Instant::now() - Duration::from_millis(50));
+    let now = web_time::Instant::now();
+    let held = Outlook { frame: true, slot_blocked: true, presentation: Some(now - Duration::from_millis(50)), ..Default::default() };
+    let state = move |slot_free: bool| DemandState::worker(now, Outlook { slot_blocked: !slot_free, ..held },
+        WorkerFacts { head: Head::of(slot_free, true, None), ..Default::default() });
     let (iterations, finished) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
     let (counted, waiting, receiver, done) = (iterations.clone(), wait.clone(), inbox.clone(), finished.clone());
     let mut body = WorkerLoop {
         run: Some(Box::pin(async move {
             let report = FrameReport::default();
-            while counted.get() < 16 {
+            let mut slot_free = false;
+            loop {
                 counted.set(counted.get() + 1);
-                match waiting.receive(&receiver, overdue, &report).await {
-                    Ok(Command::PreparationReady) => return Ok(()),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {},
+                match preparation_command(&receiver, false, &report) {
+                    PreparationCommand::Command(Command::PreparationReady) => slot_free = true,
+                    PreparationCommand::Wait => {},
                     _ => return Err("the worker received something other than its completion wake".into()),
                 }
+                match layer_render_wgpu::classify(&state(slot_free)) {
+                    Demand::Runnable => return Ok(()),
+                    demand => waiting.park(demand).await,
+                }
             }
-            Err("the worker iterated on an overdue deadline it could not act on".into())
         })),
         waker: std::task::Waker::noop().clone(),
         wait,
         finish: Some(Box::new(move |result, _| done.set(Some(result)))),
         exited: Arc::default(),
     };
-    assert_eq!(body.render(), None, "an overdue deadline the worker cannot act on hands its scheduler a wait for a wake");
-    assert_eq!(iterations.get(), 2, "the overdue deadline fires exactly one iteration");
-    for _ in 0..8 { assert_eq!(body.render(), None); }
-    assert_eq!(iterations.get(), 2, "turns without a wake consume no further iterations");
+    assert_eq!(body.render(), None, "an overdue picture the worker cannot act on parks it on the slot's completion");
+    assert_eq!(iterations.get(), 1, "the overdue deadline runs no step it cannot act on");
     inbox.preparation.notify();
-    assert_eq!(body.render(), ctk_loop::RUN_AGAIN, "the frame slot's completion wake resumes the worker");
+    assert_eq!(body.render(), ctk_loop::RUN_AGAIN, "the frame slot's completion lets the held frame submit");
+    assert_eq!(iterations.get(), 2);
     assert_eq!(finished.take(), Some(Ok(())));
 }
 
@@ -1919,18 +1979,11 @@ fn frames_idle_waits_until_the_worker_has_handled_every_sent_command() {
     worker.report.settled.store(true, Ordering::Release);
     worker.send(Command::Wake).unwrap();
     assert!(!worker.frames_idle(), "a command the worker has not handled keeps it busy");
-    let wait = WorkerWait::new(Arc::new(crate::platform::test_now_ns as fn() -> u64));
     let commands = CommandInbox::new(commands, Arc::new(PreparationSignal::new(test_waker())));
-    let receive = |demand| {
-        let receive = std::pin::pin!(wait.receive(&commands, demand, &worker.report));
-        match std::future::Future::poll(receive, &mut std::task::Context::from_waker(std::task::Waker::noop())) {
-            Poll::Ready(received) => received.is_ok(),
-            Poll::Pending => panic!("a working receive never waits"),
-        }
-    };
-    assert!(receive(FrameDemand::Work));
+    let receive = || matches!(preparation_command(&commands, false, &worker.report), PreparationCommand::Command(_));
+    assert!(receive());
     assert!(!worker.frames_idle(), "a command being handled keeps the worker busy");
-    assert!(!receive(FrameDemand::Work));
+    assert!(!receive());
     assert!(worker.frames_idle(), "an empty queue after handling makes the worker idle");
 }
 
@@ -2521,28 +2574,6 @@ fn worker_completes_thumbnail_while_frame_in_flight_with_no_admissible_frame() {
     let image = image.expect("thumbnail should run when no frame is admissible even if a frame is in flight");
     assert_eq!(image.request_id, 9);
     assert_eq!([image.width, image.height], [32, 32]);
-}
-
-#[test]
-fn thumbnail_idle_demand_yields_to_pending_frames_and_advances_on_progress() {
-    let now = std::time::Instant::now();
-    let past = now - Duration::from_millis(10);
-    let future = now + Duration::from_millis(40);
-    let base = |ready, progress, frame_admissible, quiet| ThumbnailDemand {
-        ready,
-        progress,
-        queued: true,
-        frame_admissible,
-        filter_previews_pending: false,
-        quiet,
-        now,
-    };
-    assert_eq!(base(true, true, false, past).demand(), FrameDemand::Work);
-    assert_eq!(base(true, false, false, past).demand(), FrameDemand::Wait);
-    assert_eq!(base(false, false, true, past).demand(), FrameDemand::Wait);
-    assert_eq!(base(false, false, true, future).demand(), FrameDemand::Wait);
-    assert_eq!(base(false, false, false, past).demand(), FrameDemand::Wait);
-    assert_eq!(base(false, false, false, future).demand(), FrameDemand::WaitUntil(future));
 }
 
 #[test]
