@@ -403,6 +403,7 @@ tilt-swap-axes = Scambia assi
 tilt-use-pen = Usa la penna qui
 common-stroke-input-limit = Il tratto ha raggiunto il limite di input ed è stato terminato. Quanto dipinto è stato conservato.
 common-stroke-memory = Memoria insufficiente per dipingere qui. Chiudi un altro disegno per liberare memoria.
+common-brush-unavailable = Questo pennello non è disponibile su questo dispositivo. Scegli un altro pennello.
 
 native-color-stroke-recording-file-type = Registrazione dei tratti Capy
 

@@ -378,6 +378,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.discarded_contacts.push(event.device_id);
             return;
         }
+        if starts_contact(&event) && self.brush_unavailable() {
+            self.discarded_contacts.push(event.device_id);
+            self.raise_message_notice(MessageId::COMMON_BRUSH_UNAVAILABLE);
+            return;
+        }
         let held = starts_contact(&event) && !self.paint_ready();
         if !held && self.deferred_edits.is_empty() {
             match self.region_tap_capture(&event) {
@@ -416,6 +421,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn paint_ready(&self) -> bool {
         let engine = &self.engine;
         engine.backend().paint_ready(engine.document(), engine.brush(), engine.transform_preview().is_some())
+    }
+    fn brush_unavailable(&self) -> bool {
+        let engine = &self.engine;
+        engine.backend().brush_unavailable(engine.document(), engine.brush(), engine.transform_preview().is_some())
     }
     fn held_contact(&self, id: u64) -> Option<usize> {
         let index = self.deferred_edits.iter().rposition(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && event.device_id == id))?;

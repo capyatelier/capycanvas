@@ -167,15 +167,11 @@ impl Scope {
         }
     }
     fn request<T: Resource>(&self, recipe: &Deferred<T>, class: Class, generation: Option<u64>) {
-        let (changed,wake)=self.with_queue(|q| {
+        let changed=self.with_queue(|q| {
             let demand=Demand {owner:self.0.id,generation,class};
-            if !q.live(&demand) {return (false,None);}
-            if let Some(error)=recipe.error() {
-                return (false,q.failure_wakes(&demand,error.into()).then(||q.owners[&self.0.id].wake.clone()).flatten());
-            }
-            (q.submit(Key::Recipe(recipe.identity()),demand,recipe.async_pipeline(),||platform::pipeline(recipe.clone())),None)
+            q.live(&demand) && recipe.error().is_none()
+                && q.submit(Key::Recipe(recipe.identity()),demand,recipe.async_pipeline(),||platform::pipeline(recipe.clone()))
         });
-        wake_owners(wake.map(|wake|(self.0.id,wake)),|owner,error|self.with_queue(|q|{q.fail(owner,error);}));
         if changed {self.0.coordinator.notify_one();}
     }
     pub fn enqueue(&self, class: Class, work: impl Task) -> u64 {
@@ -314,6 +310,9 @@ impl Needs {
     pub fn ready(&self) -> bool {
         self.render.iter().all(Deferred::ready) && self.compute.iter().all(Deferred::ready)
     }
+    pub fn failed(&self) -> bool {
+        self.render.iter().any(|recipe| recipe.error().is_some()) || self.compute.iter().any(|recipe| recipe.error().is_some())
+    }
     pub fn covers(&self, style: &layer_render::DabStyle) -> bool {
         self.styles.contains(style) && self.ready()
     }
@@ -330,6 +329,10 @@ impl Needs {
     }
 }
 
+fn report(message: std::fmt::Arguments<'_>) {
+    ctk_loop::report_error(message);
+}
+
 fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut fail:impl FnMut(u64,String)) {
     for (owner,wake) in wakes {
         if let Err(payload)=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||wake())) {
@@ -340,6 +343,14 @@ fn wake_owners(wakes:impl IntoIterator<Item=(u64,Arc<dyn Fn()+Send+Sync>)>,mut f
 
 pub(super) const QUIET: Duration = Duration::from_millis(200);
 pub(super) const BACKGROUND_QUIET: Duration = Duration::from_secs(1);
+pub(super) fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(2) * 2u32.pow(attempt.saturating_sub(1))
+}
+pub(super) enum Failed<W> {
+    Durable(String),
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code))]
+    Retry { message: String, attempt: u32, work: W },
+}
 struct Owner {
     generation: u64,
     idle: bool,
@@ -380,6 +391,7 @@ struct Entry<W> {
     sequence: u64,
     independent: bool,
     running: bool,
+    not_before: Option<Instant>,
 }
 struct Running<W> {
     key: Key,
@@ -475,6 +487,7 @@ impl<W> Queue<W> {
                 sequence,
                 independent,
                 running: false,
+                not_before: None,
             }
         });
         if !entry.demands.iter().any(|d| {
@@ -519,6 +532,7 @@ impl<W> Queue<W> {
             .filter(|(_, e)| {
                 e.work.is_some()
                     && !e.running
+                    && e.not_before.is_none_or(|retry| retry <= now)
                     && e.demands.iter().any(|d| {
                         self.live(d)
                             && d.class == e.class
@@ -568,7 +582,7 @@ impl<W> Queue<W> {
         key: Key,
         class: Class,
         independent: bool,
-        result: Result<(), String>,
+        result: Result<(), Failed<W>>,
     ) -> Vec<(u64, std::sync::Arc<dyn Fn() + Send + Sync>)> {
         if class.required() {
             self.required -= 1;
@@ -584,17 +598,35 @@ impl<W> Queue<W> {
         {
             self.input();
         }
+        let error = match result {
+            Ok(()) => None,
+            Err(Failed::Durable(message)) => {
+                report(format_args!("Shader preparation failed: {message}"));
+                Some(message)
+            }
+            Err(Failed::Retry { message, attempt, work }) => {
+                let live = self.entries.get(&key).is_some_and(|entry| entry.demands.iter().any(|d| self.live(d)));
+                if let Some(entry) = self.entries.get_mut(&key).filter(|_| live) {
+                    let delay = retry_delay(attempt);
+                    report(format_args!("Shader compile failed on attempt {attempt}, retrying in {delay:?}: {message}"));
+                    entry.running = false;
+                    entry.work = Some(work);
+                    entry.not_before = Some(Instant::now() + delay);
+                    return Vec::new();
+                }
+                Some(message)
+            }
+        };
         let Some(mut entry) = self.entries.remove(&key) else {
             return Vec::new();
         };
         entry.demands.sort_by_key(|demand| demand.class);
-        let error = result.err();
         let mut wakes = Vec::new();
         for demand in entry.demands {
             if !self.live(&demand) {
                 continue;
             }
-            let failed = error.clone().is_some_and(|error| self.failure_wakes(&demand, error));
+            let failed = !matches!(key, Key::Recipe(_)) && error.clone().is_some_and(|error| self.failure_wakes(&demand, error));
             if (demand.generation.is_none() || failed)
                 && let Some(wake) = self.owners.get(&demand.owner).and_then(|owner| owner.wake.clone())
             {
@@ -647,7 +679,13 @@ impl<W> Queue<W> {
     }
     fn wake_in(&self, now: Instant) -> Option<Duration> {
         let speculative = self.owners.values().all(|owner| owner.speculative_idle);
-        self.entries
+        let retry = self.entries
+            .values()
+            .filter(|e| e.work.is_some() && e.demands.iter().any(|d| self.live(d)))
+            .filter_map(|e| e.not_before.map(|retry| retry.saturating_duration_since(now)))
+            .filter(|remaining| !remaining.is_zero())
+            .min();
+        let quiet = self.entries
             .values()
             .filter(|e| {
                 e.work.is_some()
@@ -658,14 +696,15 @@ impl<W> Queue<W> {
             .map(|e| self.remaining(e.class, now))
             .filter(|remaining| !remaining.is_zero())
             .min()
-            .filter(|_| self.idle())
+            .filter(|_| self.idle());
+        quiet.into_iter().chain(retry).min()
     }
     fn fail(&mut self,owner:u64,error:String)->bool {
         let Some(owner)=self.owners.get_mut(&owner) else {return false;};
         if owner.error.is_some() {return false;}
         owner.error=Some(error);true
     }
-    fn failure_wakes(&mut self,demand:&Demand,error:String)->bool {self.fail(demand.owner,error) && demand.class<=Class::Visible}
+    fn failure_wakes(&mut self,demand:&Demand,error:String)->bool {demand.class.required() && self.fail(demand.owner,error)}
     fn check(&self, owner: u64) -> Result<(), GpuRasterError> {
         self.owners
             .get(&owner)

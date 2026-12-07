@@ -1158,6 +1158,9 @@ pub trait CanvasRenderer {
     fn paint_ready(&self, _document: &layer_core::Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool {
         true
     }
+    fn brush_unavailable(&self, _document: &layer_core::Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool {
+        false
+    }
     /// The layer a placement or transform that just began may move. The
     /// renderer may prepare what drawing its drag needs while idle. None
     /// when the transaction ends.

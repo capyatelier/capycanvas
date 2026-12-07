@@ -627,6 +627,7 @@ tilt-swap-axes = Achsen tauschen
 tilt-use-pen = Stift hier verwenden
 common-stroke-input-limit = Der Strich hat die Eingabegrenze erreicht und wurde beendet. Deine Zeichnung bleibt erhalten.
 common-stroke-memory = Nicht genug Speicher, um hier zu malen. Schließe eine andere Zeichnung, um Speicher freizugeben.
+common-brush-unavailable = Dieser Pinsel ist auf diesem Gerät nicht verfügbar. Wähle einen anderen Pinsel.
 
 native-color-stroke-recording-file-type = Capy-Strichaufzeichnung
 

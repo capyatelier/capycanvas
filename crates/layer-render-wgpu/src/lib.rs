@@ -3870,6 +3870,9 @@ impl CanvasRenderer for WgpuRasterizer {
     fn paint_ready(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.startup.as_ref().is_none_or(|startup| startup.brush_ready) && !self.startup_needs_update(document, brush, transform)
     }
+    fn brush_unavailable(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
+        self.startup.as_ref().is_some_and(|startup| startup.brush_unavailable) && !self.startup_needs_update(document, brush, transform)
+    }
     fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<GpuRasterError> {
         let resident = self.resident_roots(packet);
         let packet = resident.packet(packet);

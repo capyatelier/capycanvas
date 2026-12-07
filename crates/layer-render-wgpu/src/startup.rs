@@ -26,10 +26,11 @@ pub fn enqueue_compiler_failure(renderer: &WgpuRasterizer, cause: &'static str) 
 pub struct StartupProgress {
     pub canvas_ready: bool,
     pub brush_ready: bool,
+    pub brush_unavailable: bool,
     pub complete: bool,
 }
 impl StartupProgress {
-    pub const COMPLETE: Self = Self { canvas_ready: true, brush_ready: true, complete: true };
+    pub const COMPLETE: Self = Self { canvas_ready: true, brush_ready: true, brush_unavailable: false, complete: true };
 }
 /// Only changes that can require different pipelines invalidate readiness.
 /// Ordinary raster/parameter edits reuse their prepared dependencies. The
@@ -394,6 +395,7 @@ pub(super) struct Startup {
     pub(super) host_catalog_pending: bool,
     pub(super) finished: bool,
     pub(super) brush_ready: bool,
+    pub(super) brush_unavailable: bool,
 }
 #[derive(PartialEq, Eq)]
 pub struct ShaderBrushKey {
@@ -455,6 +457,7 @@ impl Startup {
             host_catalog_pending: false,
             finished: false,
             brush_ready: false,
+            brush_unavailable: false,
         })
     }
     /// Pipelines a selected tool draws with, compiled before pen-down.
@@ -806,6 +809,7 @@ impl WgpuRasterizer {
         let brush_ready = canvas_ready && startup.current.ready() && startup.strokes.ready() && startup.masks.ready()
             && startup.papers.iter().all(|(_,id)| self.papers.view(id).is_some());
         startup.brush_ready = brush_ready;
+        startup.brush_unavailable = !brush_ready && (startup.current.failed() || startup.strokes.failed());
         #[cfg(not(target_arch = "wasm32"))]
         let was_finished = startup.finished;
         startup.finished = brush_ready
@@ -818,6 +822,7 @@ impl WgpuRasterizer {
         let progress = StartupProgress {
             canvas_ready,
             brush_ready,
+            brush_unavailable: startup.brush_unavailable,
             complete: startup.finished,
         };
         if canvas_ready && self.scene.is_none() {
@@ -1440,7 +1445,7 @@ mod gpu_tests {
     }
 
     #[test]
-    fn optional_context_failure_surfaces_only_when_the_recipe_is_required() {
+    fn a_failed_context_recipe_never_fails_startup_even_when_required() {
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         r.startup = Some(Startup::new(r.compilation.clone()).unwrap());
         let recipe = Deferred::new(|| -> () { panic!("optional context recipe failed") });
@@ -1451,11 +1456,11 @@ mod gpu_tests {
         assert!(recipe.error().is_some());
         r.context_compilation.warm(&recipe, BACKGROUND, r.context_compilation.generation());
         assert!(r.poll_startup().is_ok());
-        r.compilation.require([&recipe], BRUSH);
-        assert!(r.poll_startup().is_err());
+        assert!(!r.compilation.require([&recipe], BRUSH));
+        assert!(r.poll_startup().is_ok());
     }
     #[test]
-    fn a_failed_brush_kernel_ends_the_startup_wait_and_fails_its_owner() {
+    fn a_failed_brush_kernel_leaves_the_brush_unready_and_the_renderer_working() {
         use crate::frame_demand::{Input, Outstanding};
         let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let (wake, woken) = mpsc::channel();
@@ -1465,16 +1470,22 @@ mod gpu_tests {
         let mut startup = Startup::new(r.compilation.clone()).unwrap();
         startup.brush = Some(ShaderBrushKey::new(&document, &layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil)));
         let batch = r.compilation.batch();
-        startup.require_brush(&[], &[Deferred::pipeline(|_| -> crate::Compilation<wgpu::ComputePipeline> { panic!("brush kernel rejected") })]);
+        let rejected = Deferred::pipeline(|_| -> crate::Compilation<wgpu::ComputePipeline> { panic!("brush kernel rejected") });
+        startup.require_brush(&[], std::slice::from_ref(&rejected));
         r.startup = Some(startup);
         assert_eq!(r.outstanding_terms(), [("startup", Outstanding::Blocked(Input::Compile))]);
         assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait);
         while woken.try_recv().is_ok() {}
         drop(batch);
-        crate::test_support::wait_until("the brush kernel fails", || r.compilation.check().err().ok_or(()));
+        crate::test_support::wait_until("the brush kernel fails", || rejected.error().map(str::to_owned).ok_or(()));
         woken.recv_timeout(Duration::from_secs(5)).expect("the failure wakes its owner");
-        assert_eq!(r.frame_demand(), layer_render::FrameDemand::Work, "a failed compile ends the wait on it");
-        assert!(r.poll_startup().unwrap_err().to_string().contains("brush kernel rejected"));
+        assert!(r.compilation.check().is_ok(), "a failed kernel must not fail the renderer");
+        let progress = r.poll_startup().unwrap();
+        assert!(!progress.brush_ready && progress.brush_unavailable, "{progress:?}");
+        assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait, "the failed brush waits without spinning");
+        let healthy = Deferred::new(|| 3u32);
+        assert!(!r.compilation.require([&healthy], BRUSH));
+        crate::test_support::wait_until("another kernel compiles", || healthy.ready().then_some(()).ok_or(()));
     }
     #[test]
     fn restore_readiness_admits_the_integer_normalizer_without_the_float_recipe() {

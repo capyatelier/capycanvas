@@ -173,7 +173,7 @@ async fn run(shared: Arc<Coordinator>, jobs: Vec<Running<Work>>) -> Result<(), S
         let wakes = shared
             .queue
             .borrow_mut()
-            .finish(key, class, independent, compiled);
+            .finish(key, class, independent, compiled.map_err(Failed::Durable));
         wake_owners(wakes,|owner,error|shared.with_queue(|q|{q.fail(owner,error);}));
     }
     shared.notify();

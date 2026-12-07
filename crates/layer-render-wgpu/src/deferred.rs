@@ -12,16 +12,39 @@ pub(super) enum CompileMode {
 }
 pub(super) enum Compilation<T> {
     Ready(T),
+    #[cfg(not(target_arch = "wasm32"))]
+    Failed(Failure),
     #[cfg(target_arch = "wasm32")]
     Pending(std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>>>>),
 }
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    pub(crate) message: String,
+    pub(crate) transient: bool,
+}
 impl<T> Compilation<T> {
-    pub fn immediate(self) -> T {
+    pub fn immediate(self) -> Result<T, Failure> {
         match self {
-            Self::Ready(value) => value,
+            Self::Ready(value) => Ok(value),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Failed(failure) => Err(failure),
             #[cfg(target_arch = "wasm32")]
             Self::Pending(_) => panic!("Asynchronous pipeline used before compilation completed"),
         }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn scoped<T>(device: &wgpu::Device, create: impl FnOnce() -> T) -> Compilation<T> {
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let value = create();
+    let validation = pollster::block_on(validation.pop());
+    let transient = pollster::block_on(memory.pop()).or(pollster::block_on(internal.pop()));
+    match (validation, transient) {
+        (Some(error), _) => Compilation::Failed(Failure { message: error.to_string(), transient: false }),
+        (None, Some(error)) => Compilation::Failed(Failure { message: error.to_string(), transient: true }),
+        (None, None) => Compilation::Ready(value),
     }
 }
 impl CompileMode {
@@ -32,7 +55,7 @@ impl CompileMode {
     ) -> Compilation<wgpu::RenderPipeline> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Immediate => Compilation::Ready(device.create_render_pipeline(desc)),
+            Self::Immediate => scoped(device, || device.create_render_pipeline(desc)),
             #[cfg(target_arch = "wasm32")]
             Self::Async => {
                 Compilation::Pending(Box::pin(device.create_render_pipeline_async(desc)))
@@ -46,7 +69,7 @@ impl CompileMode {
     ) -> Compilation<wgpu::ComputePipeline> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Immediate => Compilation::Ready(device.create_compute_pipeline(desc)),
+            Self::Immediate => scoped(device, || device.create_compute_pipeline(desc)),
             #[cfg(target_arch = "wasm32")]
             Self::Async => {
                 Compilation::Pending(Box::pin(device.create_compute_pipeline_async(desc)))
@@ -56,9 +79,9 @@ impl CompileMode {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-type Factory<T> = Box<dyn FnOnce(CompileMode) -> Compilation<T> + Send>;
+type Factory<T> = Box<dyn FnMut(CompileMode) -> Compilation<T> + Send>;
 #[cfg(target_arch = "wasm32")]
-type Factory<T> = Box<dyn FnOnce(CompileMode) -> Compilation<T>>;
+type Factory<T> = Box<dyn FnMut(CompileMode) -> Compilation<T>>;
 
 struct Inner<T> {
     value: OnceLock<T>,
@@ -96,18 +119,20 @@ impl<T> Clone for Deferred<T> {
 impl<T> Deferred<T> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(factory: impl FnOnce() -> T + Send + 'static) -> Self {
-        Self::boxed(Box::new(move |_| Compilation::Ready(factory())), false)
+        let mut factory = Some(factory);
+        Self::boxed(Box::new(move |_| Compilation::Ready(factory.take().expect("resource recipe")())), false)
     }
     #[cfg(target_arch = "wasm32")]
     pub fn new(factory: impl FnOnce() -> T + 'static) -> Self {
-        Self::boxed(Box::new(move |_| Compilation::Ready(factory())), false)
+        let mut factory = Some(factory);
+        Self::boxed(Box::new(move |_| Compilation::Ready(factory.take().expect("resource recipe")())), false)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn pipeline(factory: impl FnOnce(CompileMode) -> Compilation<T> + Send + 'static) -> Self {
+    pub fn pipeline(factory: impl FnMut(CompileMode) -> Compilation<T> + Send + 'static) -> Self {
         Self::boxed(Box::new(factory), true)
     }
     #[cfg(target_arch = "wasm32")]
-    pub fn pipeline(factory: impl FnOnce(CompileMode) -> Compilation<T> + 'static) -> Self {
+    pub fn pipeline(factory: impl FnMut(CompileMode) -> Compilation<T> + 'static) -> Self {
         Self::boxed(Box::new(factory), true)
     }
     fn boxed(factory: Factory<T>, async_pipeline: bool) -> Self {
@@ -126,25 +151,39 @@ impl<T> Deferred<T> {
         self.0.async_pipeline
     }
     pub fn compile(&self) -> &T {
-        if !self.ready() { crate::compile::assert_execution(); }
-        self.0.value.get_or_init(|| {
-            #[cfg(target_arch = "wasm32")]
-            assert!(!self.0.async_pipeline, "Pipeline used before preparation");
-            #[cfg(target_arch = "wasm32")]
-            let mode = CompileMode::Async;
-            #[cfg(not(target_arch = "wasm32"))]
-            let mode = CompileMode::Immediate;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(||self.take_factory()(mode).immediate())) {
-                    Ok(value)=>value,
-                    Err(payload)=>{self.fail(&crate::panic_message(&*payload));std::panic::resume_unwind(payload)}
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            self.take_factory()(mode).immediate()
-        })
+        self.try_compile().unwrap_or_else(|failure| panic!("{}", failure.message))
     }
+    pub(crate) fn try_compile(&self) -> Result<&T, Failure> {
+        if let Some(value) = self.0.value.get() { return Ok(value); }
+        crate::compile::assert_execution();
+        let mut factory = self.0.factory.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(value) = self.0.value.get() { return Ok(value); }
+        let durable = |message: &str| Failure { message: message.into(), transient: false };
+        let Some(create) = factory.as_mut() else { return Err(durable(self.error().unwrap_or("resource recipe"))); };
+        #[cfg(target_arch = "wasm32")]
+        assert!(!self.0.async_pipeline, "Pipeline used before preparation");
+        #[cfg(target_arch = "wasm32")]
+        let mode = CompileMode::Async;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mode = CompileMode::Immediate;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create(mode).immediate())) {
+            Ok(Ok(value)) => {
+                *factory = None;
+                Ok(self.0.value.get_or_init(|| value))
+            }
+            Ok(Err(failure)) => {
+                if !failure.transient { self.fail(&failure.message); *factory = None; }
+                Err(failure)
+            }
+            Err(payload) => {
+                self.fail(&crate::panic_message(&*payload));
+                *factory = None;
+                drop(factory);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
     fn take_factory(&self) -> Factory<T> {
         let factory = self.0.factory.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         factory.unwrap_or_else(||panic!("{}",self.error().unwrap_or("resource recipe")))
@@ -189,7 +228,7 @@ impl<T> Deferred<T> {
     pub fn validation(&self) -> Validation<T> { Validation { pipeline: self.clone(), active: std::cell::Cell::new(false) } }
     pub(crate) fn identity(&self) -> usize { Arc::as_ptr(&self.0) as usize }
     pub(crate) fn error(&self)->Option<&str> {self.0.error.get().map(String::as_str)}
-    fn fail(&self,error:&str) {let _=self.0.error.set(error.into());}
+    pub(crate) fn fail(&self,error:&str) {let _=self.0.error.set(error.into());}
 }
 impl<T> std::ops::Deref for Deferred<T> {
     type Target = T;

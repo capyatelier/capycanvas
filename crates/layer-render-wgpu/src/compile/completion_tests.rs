@@ -3,7 +3,7 @@ use super::*;
 const CLASSES:[Class;5]=[Class::Required,Class::Validation,Class::Visible,Class::Anticipated,Class::Background];
 
 #[test]
-fn every_compile_class_completes_but_wakes_only_real_waiters_and_visible_failures() {
+fn every_compile_class_completes_but_wakes_only_real_waiters_and_required_failures() {
     let mut missing=Vec::new();
     for class in CLASSES {for failed in [false,true] {for generation in [None,Some(0)] {
         let mut queue=Queue::<()>::new(1);
@@ -13,26 +13,27 @@ fn every_compile_class_completes_but_wakes_only_real_waiters_and_visible_failure
         queue.owners.get_mut(&owner).unwrap().wake=Some(Arc::new(move||{count.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}));
         queue.submit(Key::Job(1),Demand {owner,generation,class},false,||());
         let job=queue.take(Instant::now(),true).unwrap();
-        let wakes=queue.finish(job.key,job.class,job.independent,if failed {Err("compile failure".into())}else {Ok(())});
+        let wakes=queue.finish(job.key,job.class,job.independent,if failed {Err(Failed::Durable("compile failure".into()))}else {Ok(())});
         assert!(!queue.entries.contains_key(&Key::Job(1)));
-        assert_eq!(queue.check(owner).is_err(),failed);
+        assert_eq!(queue.check(owner).is_err(),failed && class.required());
         for (_,wake) in wakes {wake();}
         let actual=called.load(std::sync::atomic::Ordering::Relaxed);
-        let expected=usize::from(generation.is_none() || failed && class<=Class::Visible);
+        let expected=usize::from(generation.is_none() || failed && class.required());
         if actual!=expected {missing.push((class,failed,generation,actual,expected));}
     }}}
     assert!(missing.is_empty(),"compile completion wake classes differ: {missing:?}");
 }
 
 #[test]
-fn a_failure_wakes_an_owner_whose_most_urgent_warming_is_visible() {
+fn an_optional_warming_failure_neither_wakes_nor_fails_its_owner() {
     for classes in [[Class::Background,Class::Visible],[Class::Visible,Class::Background]] {
         let mut queue=Queue::<()>::new(1);
         let owner=queue.owner();
         queue.owners.get_mut(&owner).unwrap().wake=Some(Arc::new(||{}));
         for class in classes {queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class},false,||());}
         let job=queue.take(Instant::now(),true).unwrap();
-        assert_eq!(queue.finish(job.key,job.class,job.independent,Err("compile failure".into())).len(),1,"{classes:?}");
+        assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("compile failure".into()))).is_empty(),"{classes:?}");
+        assert!(queue.check(owner).is_ok(),"{classes:?}");
     }
 }
 
@@ -44,7 +45,7 @@ fn stale_generations_and_retired_compile_owners_receive_no_completion() {
         queue.submit(Key::Job(1),Demand {owner,generation:Some(0),class},false,||());
         let job=queue.take(Instant::now(),true).unwrap();
         if retire {queue.owners.remove(&owner);}else {queue.owners.get_mut(&owner).unwrap().generation+=1;}
-        assert!(queue.finish(job.key,job.class,job.independent,Err("stale failure".into())).is_empty());
+        assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("stale failure".into()))).is_empty());
         assert!(queue.check(owner).is_ok());
         assert!(!queue.entries.contains_key(&Key::Job(1)));
     }}
@@ -87,7 +88,7 @@ fn queued_recipe_completed_by_another_executor_wakes_its_owner() {
 
 #[cfg(not(target_arch="wasm32"))]
 #[test]
-fn a_late_failed_recipe_request_wakes_with_its_durable_error() {
+fn a_failed_required_recipe_stays_unavailable_without_failing_early_or_late_owners() {
     let owner=super::tests::scope(1);
     let (notify,completed)=std::sync::mpsc::channel();
     owner.set_wake(Arc::new(move||{let _=notify.send(());}));
@@ -101,8 +102,13 @@ fn a_late_failed_recipe_request_wakes_with_its_durable_error() {
     late.set_wake(Arc::new(move||{let _=notify.send(());}));
     while observed.try_recv().is_ok() {}
     assert!(!late.require([&recipe],Class::Required));
-    observed.recv_timeout(Duration::from_secs(2)).expect("requesting a completed failure must wake the late owner");
-    assert!(late.check().unwrap_err().to_string().contains("durable recipe failure"));
+    assert!(observed.recv_timeout(Duration::from_millis(100)).is_err(),"a known failure is not new work for the late owner");
+    assert!(owner.check().is_ok() && late.check().is_ok());
+    assert!(!late.outstanding(),"a failed recipe is never queued again");
+    let healthy=Deferred::new(||5u32);
+    assert!(!late.require([&healthy],Class::Required));
+    observed.recv_timeout(Duration::from_secs(2)).expect("the owner keeps compiling other recipes");
+    assert!(healthy.ready());
 }
 
 #[cfg(not(target_arch="wasm32"))]
@@ -135,18 +141,18 @@ fn a_queued_recipe_keeps_its_external_compile_failure() {
     while completed.try_recv().is_ok() {}
     let batch=scope.batch();
     let recipe=Deferred::<u32>::new(||panic!("original external compile failure"));
-    scope.warm(&recipe,Class::Visible,scope.generation());
+    assert!(!scope.require([&recipe],Class::Required));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||scope.blocking(||recipe.compile()))).is_err());
     assert!(recipe.error().unwrap().contains("original external compile failure"));
     drop(batch);
     completed.recv_timeout(Duration::from_secs(2)).expect("a failed queued recipe must notify its owner");
-    let error=scope.check().unwrap_err().to_string();
-    assert!(error.contains("original external compile failure"),"the owner lost the durable recipe failure: {error}");
+    assert!(recipe.error().unwrap().contains("original external compile failure"));
+    assert!(!recipe.ready() && scope.check().is_ok());
 }
 
 #[cfg(not(target_arch="wasm32"))]
 #[test]
-fn optional_known_compile_errors_remain_durable_without_waking_the_host() {
+fn optional_known_compile_errors_stay_durable_without_failing_or_waking_the_host() {
     let owner=super::tests::scope(1);
     let (notify,completed)=std::sync::mpsc::channel();
     owner.set_wake(Arc::new(move||{let _=notify.send(());}));
@@ -161,7 +167,7 @@ fn optional_known_compile_errors_remain_durable_without_waking_the_host() {
         optional.set_wake(Arc::new(move||{let _=notify.send(());}));
         while observed.try_recv().is_ok() {}
         optional.warm(&recipe,class,optional.generation());
-        assert!(optional.check().unwrap_err().to_string().contains("optional durable failure"));
+        assert!(optional.check().is_ok(),"{class:?} warming failed its owner");
         assert!(observed.try_recv().is_err(),"{class:?} warming dirtied a host without required work");
     }
 }
@@ -203,4 +209,51 @@ fn an_owner_compiles_while_a_recipe_it_awaits_is_queued_or_running() {
     completed.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(recipe.ready());
     assert!(!scope.outstanding());
+}
+
+#[cfg(not(target_arch="wasm32"))]
+fn flaky_recipe(failures: u32) -> (Deferred<u32>, Arc<std::sync::atomic::AtomicU32>) {
+    let attempts=Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted=attempts.clone();
+    let recipe=Deferred::pipeline(move|_| if counted.fetch_add(1,std::sync::atomic::Ordering::Relaxed)<failures {
+        crate::Compilation::Failed(crate::deferred::Failure {message:"Compiler encountered an internal error".into(),transient:true})
+    } else {crate::Compilation::Ready(7)});
+    (recipe,attempts)
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn a_background_compile_that_fails_once_retries_after_a_backoff_and_succeeds() {
+    let scope=super::tests::scope(1);
+    let (recipe,attempts)=flaky_recipe(1);
+    let started=Instant::now();
+    scope.warm(&recipe,Class::Background,scope.generation());
+    while !recipe.ready() {
+        assert!(recipe.error().is_none() && scope.check().is_ok(),"a transient failure must not fail the recipe or its owner");
+        assert!(started.elapsed()<Duration::from_secs(20),"the failed compile was never retried");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(started.elapsed()>=retry_delay(1),"the retry waited {:?}",started.elapsed());
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed),2);
+    assert_eq!(*recipe.compile(),7);
+    assert!(scope.check().is_ok());
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn a_required_compile_that_keeps_failing_gives_up_and_fails_only_that_recipe() {
+    let mut queue=Queue::<()>::new(1);
+    let owner=queue.owner();
+    queue.submit(Key::Job(1),Demand {owner,generation:None,class:Class::Required},false,||());
+    for attempt in 1..native::COMPILE_ATTEMPTS {
+        let job=queue.take(Instant::now()+Duration::from_secs(3600),true).expect("the retry is scheduled");
+        assert!(queue.finish(job.key,job.class,job.independent,Err(Failed::Retry {message:"internal".into(),attempt,work:()})).is_empty());
+        assert!(queue.take(Instant::now(),true).is_none(),"attempt {attempt} retried before its backoff");
+        assert!(queue.wake_in(Instant::now()).is_some_and(|wait| wait<=retry_delay(attempt)),"compile threads sleep until the retry");
+        assert!(queue.check(owner).is_ok());
+    }
+    let job=queue.take(Instant::now()+Duration::from_secs(3600),true).unwrap();
+    queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("internal".into())));
+    assert!(!queue.entries.contains_key(&Key::Job(1)));
+    assert!(queue.check(owner).unwrap_err().to_string().contains("internal"));
 }

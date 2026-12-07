@@ -628,6 +628,7 @@ tilt-swap-axes = Swap axes
 tilt-use-pen = Use your pen here
 common-stroke-input-limit = That stroke reached the input limit and was finished. Your paint was kept.
 common-stroke-memory = Not enough memory to paint here. Close another drawing to free memory.
+common-brush-unavailable = This brush isn't available on this device. Choose another brush.
 
 native-header-recovery-help = Title bar recovery: menus and customization
 

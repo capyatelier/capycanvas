@@ -78,7 +78,7 @@ fn device_teardown_joins_inflight_recipes_before_releasing_the_device() {
         entered.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(60)).unwrap();
         pipeline.compile();
-        drop((device, held));
+        let _ = (&device, &held);
         Compilation::Ready(())
     });
     scope.require([&recipe], DOCUMENT);
@@ -138,7 +138,7 @@ fn final_shutdown_joins_pools_created_while_another_pool_is_finishing() {
 fn submit_unowned(coordinator: &native::Coordinator, work: impl FnOnce() -> Result<(), String> + Send + 'static) {
     coordinator.with_queue(|queue| {
         let id = queue.next();
-        queue.submit(Key::Job(id), Demand { owner: 0, generation: None, class: DOCUMENT }, false, || Box::new(work) as platform::Work);
+        queue.submit(Key::Job(id), Demand { owner: 0, generation: None, class: DOCUMENT }, false, || platform::task(work));
     });
     coordinator.notify();
 }
@@ -937,4 +937,29 @@ fn retired_scope_rejects_late_work_and_wakes_existing_owners() {
     assert!(scope.check().is_err());
     assert!(pollster::block_on(scope.prepare_all([&ready])).is_err());
     assert!(pollster::block_on(scope.prepare_all([&recipe])).is_err());
+}
+#[test]
+fn a_pipeline_the_driver_rejects_fails_its_recipe_without_an_uncaptured_device_error() {
+    let renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let uncaptured = Arc::new(std::sync::Mutex::new(None::<String>));
+    let latched = uncaptured.clone();
+    renderer.device.on_uncaptured_error(Arc::new(move |error| { latched.lock().unwrap().get_or_insert(error.to_string()); }));
+    let scope = renderer.device.compilation().unwrap();
+    let module = renderer.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("rejected"),
+        source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+    });
+    let layout = renderer.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[], immediate_size: 0 });
+    let rejected = Deferred::compute_module(&renderer.device, "rejected", &layout, &module, "missing");
+    let accepted = Deferred::compute_module(&renderer.device, "accepted", &layout, &module, "main");
+    scope.require([&rejected, &accepted], BACKGROUND);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while rejected.error().is_none() || !accepted.ready() {
+        assert!(std::time::Instant::now() < deadline, "the compiles never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    renderer.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert!(rejected.error().unwrap().contains("missing"), "{:?}", rejected.error());
+    assert_eq!(*uncaptured.lock().unwrap(), None);
+    assert!(scope.check().is_ok(), "a background compile failure must not fail its owner");
 }

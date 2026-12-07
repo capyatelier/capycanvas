@@ -1002,3 +1002,23 @@ fn queued_scoped_color_contact_preserves_owner_identity_through_deferred_ink() {
     selected.apply(ColorAction::Select { slot: ColorSlot::Background }).unwrap();
     assert_eq!(s.state.colors, selected);
 }
+
+#[test]
+fn a_contact_with_a_brush_this_device_cannot_compile_is_refused_with_a_notice_and_another_brush_paints() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let checkpoint = s.engine.checkpoint();
+    s.renderer_mut().painting_unready = true;
+    s.renderer_mut().brush_unavailable = true;
+    for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] { s.pen(event(&s, sequence, phase, 0.5)); }
+    settle(&mut s);
+    assert_eq!(s.state.notice.as_ref().map(|notice| notice.text.as_str()), Some(s.localization().text(MessageId::COMMON_BRUSH_UNAVAILABLE).as_ref()));
+    assert!(!s.holding_input() && !s.pen_contact && !s.engine.has_active_stroke());
+    assert_eq!(s.engine.checkpoint(), checkpoint);
+    s.renderer_mut().painting_unready = false;
+    s.renderer_mut().brush_unavailable = false;
+    for (sequence, phase) in [(4, PenPhase::Down), (5, PenPhase::Move), (6, PenPhase::Up)] { s.pen(event(&s, sequence, phase, 0.5)); }
+    settle(&mut s);
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    assert_ne!(s.engine.checkpoint(), checkpoint);
+}

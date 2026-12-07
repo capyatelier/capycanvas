@@ -93,6 +93,7 @@ pub(crate) struct Recorder {
     pub(crate) evaluation: EvaluationContext,
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
+    pub(crate) brush_unavailable: bool,
     pub(crate) raster_dependencies_blocked: bool,
     pub(crate) vector_preview: Option<layer_render::VectorPreview>,
     pub(crate) vector_motion: Option<layer_render::VectorMotion>,
@@ -145,6 +146,7 @@ impl CanvasRenderer for Recorder {
         self.stamp_display = display;
     }
     fn paint_ready(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { !self.painting_unready }
+    fn brush_unavailable(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { self.brush_unavailable }
     fn next_frame(&self) -> layer_render::FrameDemand {
         self.pending_root_publishes_on_scan.set(false);
         if self.refining || self.settling { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Wait }

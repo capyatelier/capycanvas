@@ -144,7 +144,7 @@ fn completed_and_cancelled_recipes_release_their_resources() {
         scope.idle(!cancel, !cancel);
         let resource = Arc::new(());
         let released = Arc::downgrade(&resource);
-        let recipe = Deferred::pipeline(move |_| Compilation::Ready(resource));
+        let recipe = Deferred::pipeline(move |_| Compilation::Ready(resource.clone()));
         scope.warm(&recipe, Class::Background, 0);
         drop(recipe);
         if cancel {
@@ -221,7 +221,7 @@ fn final_shutdown_joins_a_pool_retained_by_the_device_cache() {
 }
 
 #[test]
-fn failed_shared_recipes_publish_one_failure_and_never_retry() {
+fn failed_shared_recipes_fail_once_without_failing_their_owners_and_never_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let scope = scope(1);
     let second = scope.0.coordinator.scope().unwrap();
@@ -240,11 +240,12 @@ fn failed_shared_recipes_publish_one_failure_and_never_retry() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::yield_now();
     }
-    assert!(scope.check().is_err());
-    assert!(second.check().is_err());
+    assert!(recipe.error().unwrap().contains("shared compile failure"));
+    assert!(scope.check().is_ok());
+    assert!(second.check().is_ok());
     let later = scope.0.coordinator.scope().unwrap();
     assert!(!later.require([&recipe], Class::Required));
-    assert!(later.check().is_err());
+    assert!(later.check().is_ok());
     assert_eq!(later.pending(), 0);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

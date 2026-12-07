@@ -1751,6 +1751,9 @@ impl CanvasRenderer for RenderWorker {
     fn paint_ready(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.startup.brush_ready && !self.startup_needs_update(document, brush, transform)
     }
+    fn brush_unavailable(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
+        self.startup.brush_unavailable && !self.startup_needs_update(document, brush, transform)
+    }
     fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
     fn adopt_prepared_color(&mut self, color: layer_core::color::DocumentColor) -> Result<bool, Self::Error> { self.adopt_color(color) }
     fn supports_tiled_sources(&self) -> bool { true }

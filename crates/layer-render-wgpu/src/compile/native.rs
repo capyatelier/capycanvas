@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-pub(super) type Work = Box<dyn FnOnce() -> Result<(), String> + Send>;
+pub(super) struct Work(Box<dyn FnOnce() -> Result<(), Failed<Work>> + Send>);
 pub(super) struct Shared {
     pub(super) queue: Mutex<Queue<Work>>,
     wake: Condvar,
@@ -60,7 +60,7 @@ pub fn stop_shader_compilers() {
     }
 }
 pub(super) fn workers(parallelism: usize) -> usize {
-    (parallelism * 3).div_ceil(8).clamp(1, 6)
+    (parallelism * 3).div_ceil(8).clamp(1, if cfg!(target_os = "ios") { 2 } else { 6 })
 }
 impl Coordinator {
     pub(super) fn drive(self: &Arc<Self>) {}
@@ -168,14 +168,24 @@ impl Coordinator {
         self.notify_one();
     }
 }
+pub(super) const COMPILE_ATTEMPTS: u32 = 4;
 pub(super) fn pipeline<T: Resource>(recipe: Deferred<T>) -> Work {
-    Box::new(move || {
-        recipe.compile();
-        Ok(())
-    })
+    compile_attempt(recipe, 1)
+}
+fn compile_attempt<T: Resource>(recipe: Deferred<T>, attempt: u32) -> Work {
+    Work(Box::new(move || match recipe.try_compile() {
+        Ok(_) => Ok(()),
+        Err(failure) if failure.transient && attempt < COMPILE_ATTEMPTS => {
+            Err(Failed::Retry { message: failure.message, attempt, work: compile_attempt(recipe, attempt + 1) })
+        }
+        Err(failure) => {
+            recipe.fail(&failure.message);
+            Err(Failed::Durable(failure.message))
+        }
+    }))
 }
 pub(super) fn task(work: impl Task) -> Work {
-    Box::new(work)
+    Work(Box::new(move || work().map_err(Failed::Durable)))
 }
 struct Blocking<'a>(&'a Shared);
 impl Drop for Blocking<'_> {
@@ -204,10 +214,10 @@ fn schedule_save(shared: &Shared, queue: &mut Queue<Work>) {
                 class: Class::Background,
             },
             false,
-            || Box::new(move || {
+            || Work(Box::new(move || {
                 save.run();
                 Ok(())
-            }),
+            })),
         );
     }
 }
@@ -228,8 +238,8 @@ fn compile(shared: Arc<Shared>) {
                 };
             }
         };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(job.work)))
-            .unwrap_or_else(|payload| Err(crate::panic_message(&*payload)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(job.work.0)))
+            .unwrap_or_else(|payload| Err(Failed::Durable(crate::panic_message(&*payload))));
         let wakes = {
             let mut queue = shared.queue.lock().unwrap();
             let wakes = queue.finish(job.key, job.class, job.independent, result);

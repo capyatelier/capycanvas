@@ -16,6 +16,7 @@ display-geometry = { path = "../display-geometry" }
 layer-core = { path = "../layer-core" }
 layer-color = { path = "../layer-color" }
 layer-render = { path = "../layer-render" }
+ctk-loop = { path = "../ctk-loop" }
 pollster = "0.4.0"
 webpkit = { version = "0.1.0", optional = true }
 wgpu.workspace = true
