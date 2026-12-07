@@ -17,9 +17,8 @@ impl PopupFade {
         })
     }
 
-    pub(crate) fn enter(motion: PopupMotion, switching: bool, reduced: bool, start_ns: u64) -> Option<Self> {
-        Self::new(if switching { motion.switch } else { motion.open }, motion.curve, reduced, start_ns)
-            .map(|fade| Self { scale: if switching { 1.0 } else { motion.scale }, ..fade })
+    pub(crate) fn enter(motion: PopupMotion, reduced: bool, start_ns: u64) -> Option<Self> {
+        Self::new(motion.open, motion.curve, reduced, start_ns).map(|fade| Self { scale: motion.scale, ..fade })
     }
 
     pub(crate) fn hint(motion: PopupMotion, reduced: bool, start_ns: u64) -> Option<Self> {

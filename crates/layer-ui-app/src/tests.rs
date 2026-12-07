@@ -14033,7 +14033,7 @@ fn grp1_export_puts_spin_rows_below_their_cards_and_presets_as_button_rows() {
 enum ClaimDevice { Mouse, Finger, Pen }
 
 #[derive(Clone, Copy, Debug)]
-enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]) }
+enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]), Hover([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, Drawer, Settings, Form(FormScene), Audit(&'static str) }
@@ -14064,7 +14064,7 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, menu_items: Vec<ctk::PopupItemSpec<UiAction>>, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, menu_items: Vec<ctk::PopupItemSpec<UiAction>>, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool, menu_surfaces: Vec<Option<u64>> }
 
 impl ClaimSeen {
     fn note_menu(&mut self, host: &WorkspaceHost) {
@@ -14141,6 +14141,22 @@ impl ClaimRig {
                     record(&mut seen, out, false);
                     t += 120_000_000;
                 }
+            }
+            ClaimGesture::Hover(delta) => {
+                let out = send(&mut host, ContactPhase::Down, at, t);
+                record(&mut seen, out, true);
+                let out = send(&mut host, ContactPhase::Up, at, t + 40_000_000);
+                record(&mut seen, out, false);
+                t += 600_000_000;
+                let _ = host.build_scene(vp, self.scale, Some(true), t);
+                seen.menu_surfaces.push(host.popup_surface(ctk::PopupSlot::Menu, None, self.scale).map(|spec| spec.id));
+                let _ = host.pointer_hover(Some([at[0] + delta[0], at[1] + delta[1]]), t + 1);
+                for _ in 0..60 {
+                    t += 8_000_000;
+                    let _ = host.build_scene(vp, self.scale, Some(true), t);
+                    seen.menu_surfaces.push(host.popup_surface(ctk::PopupSlot::Menu, None, self.scale).map(|spec| spec.id));
+                }
+                seen.settled = !host.has_active_transitions();
             }
             ClaimGesture::Jitter(delta) => {
                 let out = send(&mut host, ContactPhase::Down, at, t);
@@ -14268,12 +14284,15 @@ fn claim_rig() -> ClaimRig {
 #[test]
 fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
     use ClaimDevice::{Finger, Mouse, Pen};
-    use ClaimGesture::{DoubleTap, Drag, Hold, Secondary, Tap};
+    use ClaimGesture::{DoubleTap, Drag, Hold, Hover, Secondary, Tap};
     use ClaimScene::{Bubble, Drawer, Form, Palettes, PalettesRoomy, Roomy, Settings, Workspace};
     use crate::panels::PanelPart as PP;
     use crate::overlays::OverlayPart as OP;
     use layer_ui_kit::components::form::{FormPart, FormTarget};
     let rig = claim_rig();
+    let probe = rig.host(Workspace);
+    let menu_step = [layer_ui::ApplicationMenu::File, layer_ui::ApplicationMenu::Edit].map(|menu| probe.target_rect(TargetQuery::Menu(menu)).expect("menu bar titles"))
+        .into_iter().map(|r| r.x + r.width * 0.5).reduce(|file, edit| edit - file).unwrap();
     fn panel_rect(host: &WorkspaceHost, want: impl Fn(&PP) -> bool) -> Option<ctk_scene::Rect> {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| layout.parts.panel(*hit).filter(|(_, p)| want(p)).map(|_| *rect))
@@ -14335,6 +14354,9 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Finger, Pen], Drag([0.0, 160.0]), Box::new(|s| s.scroll_travel == 0.0 && s.settled && !s.moved_panel())),
         ("SPR-2 layer row finger and pen swipe settles open on its spring", "swipe_row.rs:174", Workspace, Box::new(layer_row),
             vec![Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| s.swipe && s.settled)),
+        ("MENU-1 hovering from an open menu bar menu to its neighbour morphs one surface into the new menu and settles", "gtkpopovermenubar.c hover switch", Workspace,
+            Box::new(query(TargetQuery::Menu(layer_ui::ApplicationMenu::File))), vec![Mouse], Hover([menu_step, 0.0]),
+            Box::new(|s| s.menu_key.contains("Edit") && s.menu_surfaces.len() > 2 && s.menu_surfaces.iter().all(|id| id.is_some() && *id == s.menu_surfaces[0]) && s.settled)),
         ("SPR-3 column edge drag past its minimum gives, closes at the crossover and settles", "workspace.rs column swipe closed", Workspace,
             Box::new(query(TargetQuery::RightColumnEdge)), vec![Mouse, Finger, Pen], Drag([400.0, 0.0]), Box::new(|s| s.acted("DragDivider") && s.settled)),
         ("6.1 list scrollbar thumb mouse drag scrolls the list", "input.rs:202", Workspace,
