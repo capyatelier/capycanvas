@@ -7,7 +7,7 @@ use crate::a11y::{labeled_node, text_run_id, text_run_node};
 use crate::dispatch::{DoubleClickTracker, Effect, MouseButton, PointerEvent, PointerPhase, PointerSource};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::TextInputCatalog;
+use crate::style::{TextInputCatalog, TextInputStyle};
 use crate::text_edit::{
     ClipboardCommand, ImeCursorState, ImeEvent, InlineEditResult, InlineTextEditor, KEYSYM_ISO_LEFT_TAB, KEYSYM_TAB,
     KeyPress, clipboard_command,
@@ -37,9 +37,11 @@ pub struct TextField {
     node: Cell<Option<NodeId>>,
     rect: Cell<Option<Rect>>,
     line_inset: Cell<Option<Rect>>,
+    clear_inset: Cell<Option<Rect>>,
     scale: f32,
     revision: u64,
     selecting: bool,
+    clearing: bool,
     clicks: DoubleClickTracker,
 }
 
@@ -50,20 +52,27 @@ impl Default for TextField {
 impl TextField {
     pub fn new(kind: TextFieldKind) -> Self {
         Self {
-            kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None),
-            scale: 1.0, revision: 0, selecting: false, clicks: DoubleClickTracker::new(),
+            kind, editor: None, node: Cell::new(None), rect: Cell::new(None), line_inset: Cell::new(None), clear_inset: Cell::new(None),
+            scale: 1.0, revision: 0, selecting: false, clearing: false, clicks: DoubleClickTracker::new(),
         }
     }
 
     pub fn kind(&self) -> TextFieldKind { self.kind }
     pub fn is_open(&self) -> bool { self.editor.is_some() }
     pub fn is_composing(&self) -> bool { self.editor.as_ref().is_some_and(|e| e.is_composing()) }
-    pub fn is_selecting(&self) -> bool { self.selecting }
+    pub fn is_selecting(&self) -> bool { self.selecting || self.clearing }
     pub fn revision(&self) -> u64 { self.revision }
     pub fn node(&self) -> Option<NodeId> { self.node.get() }
     pub fn text(&self) -> &str { self.editor.as_ref().map_or("", |e| e.raw_text()) }
     pub fn value(&self) -> String { self.editor.as_ref().map_or_else(String::new, |e| e.committed_text()) }
     pub fn focused_by(&self, focused: Option<NodeId>) -> bool { self.is_open() && focused.is_some() && focused == self.node() }
+    fn clear_rect(&self, rect: Rect, style: &TextInputStyle) -> Option<Rect> {
+        let (_, size) = style.clear.filter(|_| self.kind == TextFieldKind::Search && !self.text().is_empty())?;
+        Some(Rect::new(rect.max_x() - style.pad_x - size, rect.y + (rect.height - size) * 0.5, size, size))
+    }
+    fn over_clear(&self, pos: [f32; 2]) -> bool {
+        self.clear_inset.get().zip(self.rect.get()).is_some_and(|(clear, rect)| clear.translate(rect.x, rect.y).contains(pos))
+    }
 
     pub fn set_node(&self, node: NodeId) { self.node.set(Some(node)); }
     pub fn place(&self, rect: Option<Rect>) { self.rect.set(rect); }
@@ -101,6 +110,20 @@ impl TextField {
 
     pub fn pointer(&mut self, event: &PointerEvent, over: bool) -> Update<TextFieldEvent> {
         self.sync();
+        if self.editor.is_none() { return Update::ignored(); }
+        match event.phase {
+            PointerPhase::Down if over && self.over_clear(event.pos) => {
+                self.clearing = true;
+                return Update::consumed().with_capture();
+            }
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave if self.clearing => {
+                self.clearing = false;
+                let cleared = event.phase == PointerPhase::Up && self.over_clear(event.pos);
+                return if cleared { self.set_text("") } else { Update::consumed() }.with_release();
+            }
+            _ if self.clearing => return Update::consumed(),
+            _ => {}
+        }
         let Some(editor) = self.editor.as_mut() else { return Update::ignored() };
         match event.phase {
             PointerPhase::Down if over && event.source == (PointerSource::Mouse { button: MouseButton::Middle }) => {
@@ -268,7 +291,13 @@ impl<C: Copy> TextFieldView<'_, C> {
                 .icon(icon, style.placeholder_color, Some(size))
                 .finish();
         }
-        let line = editor_line_rect(r, style);
+        let mut line = editor_line_rect(r, style);
+        let clear = self.field.clear_rect(r, &style);
+        if let (Some(clear), Some((icon, size))) = (clear, style.clear) {
+            line.width = (clear.x - style.pad_x - line.x).max(8.0);
+            ctx.declare(clear).icon(icon, style.placeholder_color, Some(size)).finish();
+        }
+        self.field.clear_inset.set(clear.map(|clear| Rect::new(clear.x - style.pad_x, r.y, r.max_x() - clear.x + style.pad_x, r.height).translate(-r.x, -r.y)));
         self.field.line_inset.set(Some(line.translate(-r.x, -r.y)));
         let geometry = self.field.editor.as_ref().map(|e| e.paint_geometry(line)).unwrap_or_default();
         let focused = self.state.is_focused();

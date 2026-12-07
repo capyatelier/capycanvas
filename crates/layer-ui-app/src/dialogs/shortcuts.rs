@@ -236,7 +236,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
             row: FormRow { id: D::ShortcutKeymap, label: &copy.preset, description: if view.keymap.outdated { &copy.updated } else { "" },
                 control: FormControl::Menu(preset), enabled: true },
             reset: None,
-            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: false, enabled: true }],
+            toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true }],
         }));
         blocks.push(FormBlock::Heading(&copy.title));
         let context = page.contexts.iter().find(|c| c.category == page.context).map_or("", |c| c.label.as_str());
@@ -632,6 +632,60 @@ mod tests {
         assert!(!form(&view, &FormHost::default()).unwrap().blocks.iter().any(|block| matches!(block, FormBlock::Row(FormRow { id: D::CaptureShortcut, .. }))),
             "the recorder is not inline on the modifier page");
         assert_eq!(m.click(D::ShortcutSheetClose, FormTarget::Activate), [preference(PreferenceAction::CancelShortcut)]);
+    }
+
+    #[test]
+    fn d2_the_tool_and_action_filters_are_standalone_dropdown_buttons_as_in_gtk() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let view = m.view();
+        let page = &view.shortcut_page;
+        let theme = layer_ui_kit::CapyTheme::light_default();
+        for (item, label) in [(D::ShortcutContext, page.contexts.iter().find(|c| c.category == page.context).unwrap().label.as_str()),
+            (D::ShortcutShow, page.shows.iter().find(|c| c.show == page.show).unwrap().label.as_str())] {
+            let rect = m.hit(item, FormTarget::Activate).unwrap();
+            let button = theme.menu_button_natural_width(layer_ui_kit::CapyMenuButton::AlertChoice, ctk::SurfaceTone::Opaque, false,
+                |style| ctk::with_shared_measurer(|text| text.measure_simple(label, style.size, style.weight, None).width.ceil()));
+            assert!((rect.width - button).abs() <= 1.0, "{item:?} is a dropdown button {button} wide, not {}", rect.width);
+        }
+    }
+
+    #[test]
+    fn d3_a_search_with_text_clears_from_the_icon_at_its_end() {
+        use ctk::TextInputCatalog;
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m.sync([preference(PreferenceAction::SearchShortcuts { query: "Undo".into() })]);
+        let field = m.hit(D::ShortcutSearch, FormTarget::Field).unwrap();
+        let style = layer_ui_kit::CapyTheme::light_default().text_input_style(layer_ui_kit::CapyTextInput::Page, ctk::TextFieldKind::Search,
+            ctk::SurfaceTone::Opaque, ctk::Interaction::FOCUSED);
+        let (_, size) = style.clear.expect("search fields have a clear icon");
+        let icon = [field.max_x() - style.pad_x - size * 0.5, field.y + field.height * 0.5];
+        let press = |m: &mut Mounted, at: [f32; 2]| {
+            m.t += 1_000;
+            let mut actions: Vec<_> = m.host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, m.viewport, m.t).into_ui_actions().collect();
+            actions.extend(m.host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, m.viewport, m.t + 1).into_ui_actions());
+            actions
+        };
+        assert!(press(&mut m, [field.x + 60.0, icon[1]]).is_empty(), "a press on the text places the caret and edits nothing");
+        assert_eq!(press(&mut m, icon), [preference(PreferenceAction::SearchShortcuts { query: String::new() })]);
+    }
+
+    #[test]
+    fn the_category_list_sits_one_group_child_gap_below_the_search_row() {
+        let m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let search = m.hit(D::ShortcutSearch, FormTarget::Field).unwrap();
+        let first = m.hit(D::ShortcutCategories, FormTarget::Option(0)).unwrap();
+        assert_eq!(first.y - search.max_y(), layer_ui_kit::CapyTheme::light_default().metrics.form.sheet_gap, "GTK spaces a preferences group's children 12 px apart");
+    }
+
+    #[test]
+    fn d5_keymap_options_is_a_plain_menu_button_not_an_unset_toggle() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let label = m.view().shortcut_copy.keymap_options.to_string();
+        m.host.set_accessibility_active(true);
+        let _ = m.host.build_scene(m.viewport, 1.0, Some(true), m.t + 1);
+        let tree = m.host.build_accessibility_tree();
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.label() == Some(label.as_str())).expect("keymap options button");
+        assert_eq!((node.role(), node.toggled()), (accesskit::Role::Button, None));
     }
 
     #[test]

@@ -367,7 +367,7 @@ pub trait MenuButtonCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextInputStyle {
     pub fill: Color, pub border: Border, pub error_border: Border, pub radius: f32, pub icon: Option<(&'static str, f32)>,
-    pub text_color: Color, pub placeholder_color: Color, pub selection_fill: Color,
+    pub clear: Option<(&'static str, f32)>, pub text_color: Color, pub placeholder_color: Color, pub selection_fill: Color,
     pub preedit_color: Color, pub caret_color: Color, pub caret_width: f32,
     pub text: TypeStyle, pub pad_x: f32, pub height: f32,
     pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,

@@ -1468,6 +1468,7 @@ impl TextInputCatalog for CapyTheme {
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
             radius: if dialog { squircle_radius(f.dialog_radius) } else { m.radius.control },
             icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
+            clear: (kind == TextFieldKind::Search).then_some(("edit-clear-symbolic", f.icon_size)),
             text_color: dim(ink),
             placeholder_color: dim(c.secondary_text),
             selection_fill: c.accent.with_alpha(f.selection_opacity),

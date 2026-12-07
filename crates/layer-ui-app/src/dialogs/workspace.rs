@@ -229,7 +229,7 @@ fn list_form<'a>(view: &'a WorkspaceView, page: ManagerPage, fields: &'a FormHos
             entry: FormEntry { detail: &item.subtitle, selected: selected(&item.id), ..entry(&item.title) },
             toggle: item.pin.as_ref().map(|pin| FormToggle {
                 icon: if pin.selected { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" },
-                label: &pin.label, on: pin.selected, enabled: pin.enabled && !view.switcher_busy,
+                label: &pin.label, on: Some(pin.selected), enabled: pin.enabled && !view.switcher_busy,
             }),
             grip: true,
             editor: (renamed_row(view) == Some(item.id.as_str())).then(|| FormEditor {

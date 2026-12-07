@@ -285,7 +285,7 @@ impl TextInputCatalog for DefaultTheme {
                 if active { c.accent } else { c.border },
                 if active { t.border.emphasis } else { t.border.standard },
             ),
-            error_border: Border::new(c.error, t.border.emphasis), icon: None,
+            error_border: Border::new(c.error, t.border.emphasis), icon: None, clear: None,
             radius: t.radius.input, text_color: self.fg(state.is_disabled()),
             placeholder_color: c.secondary_text, selection_fill: c.accent.with_alpha(0.32),
             preedit_color: c.accent, caret_color: c.text, caret_width: t.border.emphasis,

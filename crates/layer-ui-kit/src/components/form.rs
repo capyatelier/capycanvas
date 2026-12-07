@@ -158,7 +158,7 @@ pub struct FormEntry<'a> {
     pub marked: bool,
 }
 
-pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: bool, pub enabled: bool }
+pub struct FormToggle<'a> { pub icon: &'static str, pub label: &'a str, pub on: Option<bool>, pub enabled: bool }
 
 pub struct FormEditor<'a, I> { pub id: I, pub field: Option<&'a TextField>, pub invalid: bool }
 
@@ -497,6 +497,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Flat(_) => m.f.sheet_gap,
                 FormBlock::Lead(_) | FormBlock::Note(_) | FormBlock::Error(_) | FormBlock::Caption { .. } => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
+                _ if boxed && open.is_none() && matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Inline { .. })) => m.f.sheet_gap,
                 _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
                 _ => 0.0,
             };
@@ -612,8 +613,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         (rects, (y - gap).max(0.0))
     }
 
+    fn cell_metrics(m: &Metrics, cell: &FormCell<'_, I>) -> Metrics {
+        if matches!(cell.row.control, FormControl::Menu(_)) { m.flat() } else { *m }
+    }
+
     fn cell_natural(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, m: &Metrics, cell: &FormCell<'_, I>) -> f32 {
-        let row = &cell.row;
+        let (row, m) = (&cell.row, &Self::cell_metrics(m, cell));
         let control = match row.control {
             FormControl::Check(_) => {
                 let word = if m.panel { ctx.measure_text(row.label, m.label, None).width.ceil() }
@@ -631,6 +636,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
     }
 
     fn cell_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, m: &Metrics, cell: &FormCell<'_, I>, width: f32) -> f32 {
+        let m = &Self::cell_metrics(m, cell);
         let control = match cell.row.control {
             FormControl::Check(_) => m.check_label_height(ctx, cell.row.label, width) + m.check_pad() * 2.0,
             _ => m.control_height(&cell.row.control),
@@ -794,10 +800,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             let r = slot();
                             let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
                                 let mut node = labeled_node(Role::Switch, "", toggle.label, Some(r));
-                                node.set_toggled(toggled(toggle.on));
+                                if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
                                 node
                             });
-                            Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on)).paint(ctx, theme);
+                            Button::new(CapyButton::Ghost, r).icon(toggle.icon).state(state.with(Interaction::SELECTED, toggle.on == Some(true))).paint(ctx, theme);
                         }
                     }
                     if let Some((drag, row, cell, state)) = drag.and_then(|drag| Some((drag, rows.get(drag.from)?, cells.get(drag.from)?, *states.get(drag.from)?))) {
@@ -962,7 +968,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     Rect::new(rect.x, top, rect.width, (rect.max_y() - top).max(0.0))
                 }
             };
-            self.paint_control(ctx, theme, m, &cell.row, control, control, Radii::ZERO, binding);
+            self.paint_control(ctx, theme, &Self::cell_metrics(m, cell), &cell.row, control, control, Radii::ZERO, binding);
         }
     }
 
@@ -1295,7 +1301,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             FormControl::Toggle { icon, on } => {
                 let r = Rect::new(control.x, control.y + ((control.height - m.f.field_height) * 0.5).round(), control.width, m.f.field_height);
-                paint_toggle(ctx, theme, binding, part(FormTarget::Activate), &FormToggle { icon, label: row.label, on: *on, enabled: row.enabled }, r);
+                paint_toggle(ctx, theme, binding, part(FormTarget::Activate), &FormToggle { icon, label: row.label, on: Some(*on), enabled: row.enabled }, r);
             }
             FormControl::Status { text, problem } => {
                 let ink = if *problem { theme.palette.error } else if row.enabled { m.dim } else { m.off };
@@ -1477,10 +1483,10 @@ fn paint_toggle<O: Copy + Eq + Hash, I>(
 ) {
     let state = bind_control(ctx, binding, part, rect, toggle.enabled, MountedFocus::Button, |r| {
         let mut node = labeled_node(Role::Button, "", toggle.label, Some(r));
-        node.set_toggled(toggled(toggle.on));
+        if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }
         node
     });
-    let ink = if toggle.on && toggle.enabled { theme.palette.text } else { theme.palette.secondary_text.with_alpha(0.5) };
+    let ink = if toggle.on != Some(false) && toggle.enabled { theme.palette.text } else { theme.palette.secondary_text.with_alpha(0.5) };
     ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
     let size = theme.metrics.icon.md;
     ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size)).icon(toggle.icon, ink, Some(size)).finish();

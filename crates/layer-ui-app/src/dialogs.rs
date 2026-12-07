@@ -944,7 +944,7 @@ fn profile_manager_form<'a>(view: &'a ProfileManagerView, fields: &'a FormHost<D
         FormControl::Field { field: fields.field(DialogItem::ProfileSearch), placeholder, unit: "", steps: false }));
     let rows = (!view.rows.is_empty()).then(|| FormBlock::Ordered { id: DialogItem::ProfileRows, rows: view.rows.iter().map(|row| FormOrdered {
         entry: FormEntry { detail: &row.description, enabled: !view.busy, ..entry(&row.name) },
-        toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: row.visible, enabled: !view.busy }),
+        toggle: Some(FormToggle { icon: if row.visible { "layer-pin-symbolic" } else { "layer-pin-outline-symbolic" }, label: &view.shown, on: Some(row.visible), enabled: !view.busy }),
         grip: false,
         editor: None,
     }).collect(), drag: None });

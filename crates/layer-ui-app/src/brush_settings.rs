@@ -110,11 +110,11 @@ fn setting_rows<'a>(host: &BrushSettingsHost, row: &'a BrushSettingRow) -> Vec<F
     let expanded = host.dynamics.open_key() == Some(row.setting.id);
     let pen = (!details.dynamics.is_empty()).then(|| FormToggle {
         icon: details.inputs.first().map_or("layer-pen-symbolic", |input| input.icon()), label: &details.pen_tooltip,
-        on: expanded || !details.inputs.is_empty(), enabled: true,
+        on: Some(expanded || !details.inputs.is_empty()), enabled: true,
     });
     let shown = row.in_tool_panel.unwrap_or(true);
     let eye = FormToggle { icon: if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" }, label: &row.panel_tooltip,
-        on: shown, enabled: row.in_tool_panel.is_some() };
+        on: Some(shown), enabled: row.in_tool_panel.is_some() };
     vec![slider_row(&host.form, item(BrushItem::Setting(row.setting.id)), &row.setting, row.changed.then_some(&*row.default_tooltip),
         pen.into_iter().chain([eye]).collect())]
 }
@@ -208,7 +208,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &BrushSettingsHost) -> Form<'a, D
                         row: FormRow { id, label: &binding.label, description: "", enabled: true,
                             control: FormControl::Slider { numeric: &binding.amount.numeric, value: form.slider_value(id, binding.amount.value) } },
                         reset: None,
-                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: true, enabled: true }],
+                        toggles: vec![FormToggle { icon: "layer-window-close-symbolic", label: &binding.remove_tooltip, on: None, enabled: true }],
                     }));
                 }
                 if !input.addable.is_empty() {
