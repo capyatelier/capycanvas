@@ -1554,7 +1554,7 @@ struct ThumbDragState {
     start_offset_y: f32,
 }
 
-const SCROLL_DECELERATION: f32 = 4.2;
+const SCROLL_DECELERATION: f32 = 4.0;
 const SCROLL_REACH: f32 = 400.0;
 
 pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {

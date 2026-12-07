@@ -574,4 +574,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn panel_scrollbars_grow_from_3_px_to_the_margin_less_2_centred_on_the_slider_motion_and_fade_out() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let margin = theme.metrics.spacing.panel_inset;
+            for (state, thickness) in [(Interaction::NONE, 3.0), (Interaction::HOVER, margin - 2.0), (Interaction::PRESSED, margin - 2.0)] {
+                let style = theme.panel_scrollbar_style(CapyClass, SurfaceTone::Glass, state);
+                assert_eq!((style.thickness, style.edge_inset), (thickness, (margin - thickness) * 0.5), "{state:?}");
+                assert_eq!((style.transition, style.fade), (Some(theme::SCROLLBAR_SLIDER), Some(theme::SCROLLBAR_FADE)));
+            }
+        }
+    }
 }

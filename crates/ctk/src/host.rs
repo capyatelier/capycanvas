@@ -41,6 +41,7 @@ pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
 pub struct ScrollbarReveal { mouse: Option<bool>, hovered: Option<crate::ScrollAreaKey>, pointer: Option<[f32; 2]>, shown: Option<(crate::ScrollAreaKey, u64)> }
 
 pub const SCROLLBAR_FADE_DELAY_NS: u64 = 2_000_000_000;
+pub const SCROLLBAR_FADE_NS: u64 = 1_000_000_000;
 
 impl ScrollbarReveal {
     pub fn presentation(&self, key: crate::ScrollAreaKey, scrolling: bool) -> Option<ScrollbarPresentation> {

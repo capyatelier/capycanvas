@@ -68,6 +68,8 @@ fn launch_reveal() -> super::Have { have(Ctk::Tween(CAPY_METRICS.motion.ease_out
 fn bubble(name: &'static str) -> super::Have {
     have(Ctk::Tween(Curve::EASE_OUT_CUBIC, source_number("layer-ui-kit/src/components/bubble/motion.rs", name)), T::Opacity)
 }
+fn scrollbar_slider() -> super::Have { let t = crate::theme::SCROLLBAR_SLIDER; have(tween(t.curve, t.duration), T::Size) }
+fn scrollbar_fade() -> super::Have { let t = crate::theme::SCROLLBAR_FADE; have(tween(t.curve, t.duration), T::Opacity) }
 fn kinetic() -> super::Have { have(Ctk::Decay(source_number("ctk/src/component.rs", "SCROLL_DECELERATION")), T::Position) }
 fn overshoot() -> super::Have { have(spring(ctk::settle::CAROUSEL_SPRING), T::Position) }
 fn pulse() -> super::Have { have(Ctk::Loop(source_number("layer-ui-kit/src/components/progress.rs", "PULSE_PERIOD_NS") / 1e6), T::Position) }
@@ -156,9 +158,9 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "scroll.overshoot", gtk: "gtkscrolledwindow.c:181,183, gtkkineticscrolling.c:44-52 (critically damped, k = 20^2 / 4)", trigger: "fling or drag past a list end",
             want: with(want(adw(1.0, 1.0, 100.0), T::Position), Pivot::None, true, Reduced::Snap), ctk: C::Deliberate(OWNER_SPRINGS, || super::Have { overshoot: true, ..overshoot() }) },
         Row { id: "scrollbar.slider", gtk: "_scrolling.scss:4,8,18 (all 200 ms linear: slider grows on hover)", trigger: "hover a scrollbar", want: want(timed(200.0, LINEAR), T::Size),
-            ctk: C::Missing("ctk scrollbar thumbs change width without motion") },
+            ctk: C::Ctk("layer-ui-kit theme SCROLLBAR_SLIDER", scrollbar_slider) },
         Row { id: "scrollbar.fade", gtk: "gtkscrolledwindow.c:192-193,3801,3830 (overlay indicator fades out 2 s after the last scroll over 1 s ease-out cubic)", trigger: "stop scrolling a list",
-            want: want(timed(1000.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Missing("ctk hides the thumb at once after SCROLLBAR_FADE_DELAY_NS") },
+            want: want(timed(1000.0, EASE_OUT_CUBIC), T::Opacity), ctk: C::Ctk("layer-ui-kit theme SCROLLBAR_FADE after ctk SCROLLBAR_FADE_DELAY_NS", scrollbar_fade) },
         Row { id: "button.background", gtk: "_common.scss:6 $button_transition (background 200 ms ease-out-quad); _buttons.scss:476, _checks.scss:22, _scale.scss:2,13", trigger: "hover or press a button, check or slider",
             want: BUTTON, ctk: C::Ctk("ctk MotionTokens::control_state", control_state) },
         Row { id: "focus.ring", gtk: "_common.scss:3 $focus_transition (outline 200 ms ease-out-quad); _drawing.scss:16", trigger: "keyboard focus moves", want: want(timed(200.0, EASE_OUT_QUAD), T::Outline),

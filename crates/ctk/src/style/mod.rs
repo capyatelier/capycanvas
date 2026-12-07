@@ -425,7 +425,7 @@ pub trait TabBarCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollbarStyle {
     pub track_fill: Color, pub thumb_fill: Color, pub thickness: f32,
-    pub end_inset: f32, pub edge_inset: f32, pub min_length: f32, pub transition: Option<Transition>,
+    pub end_inset: f32, pub edge_inset: f32, pub min_length: f32, pub transition: Option<Transition>, pub fade: Option<Transition>,
 }
 
 pub trait ScrollbarCatalog {

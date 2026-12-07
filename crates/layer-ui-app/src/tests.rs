@@ -2079,7 +2079,8 @@ fn photo_properties_shows_the_color_mode_selector_before_scrolling() {
         assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), 9)), "leaving keeps it until the fade delay");
         let faded = 6 + ctk::SCROLLBAR_FADE_DELAY_NS;
         let _ = host.tick_timers(faded);
-        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), faded + 1)), "then the overlay fades");
+        assert!(thumb_visible(&host.build_scene(viewport, 1., Some(true), faded + 1)), "then the overlay starts to fade");
+        assert!(!thumb_visible(&host.build_scene(viewport, 1., Some(true), faded + 1 + ctk::SCROLLBAR_FADE_NS)), "and is gone when the fade ends");
     }
 }
 
@@ -6892,7 +6893,8 @@ fn mouse_drag_does_not_drag_scroll_layers_while_pen_and_scrollbar_do() {
     assert!(thumb_visible(&host.build_scene(viewport, 1.0, Some(true), 527_000_000)), "the indicator stays until GTK's fade delay");
     let faded = 526_000_000 + ctk::SCROLLBAR_FADE_DELAY_NS;
     let _ = host.tick_timers(faded);
-    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), faded + 1)), "then fades with the pointer away");
+    assert!(thumb_visible(&host.build_scene(viewport, 1.0, Some(true), faded + 1)), "then it starts to fade with the pointer away");
+    assert!(!thumb_visible(&host.build_scene(viewport, 1.0, Some(true), faded + 1 + ctk::SCROLLBAR_FADE_NS)), "and is gone when the fade ends");
 }
 
 #[test]

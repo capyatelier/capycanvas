@@ -5,7 +5,7 @@ use ctk::style::defaults::{
     DefaultTabBarClass, DefaultTheme, DefaultToastClass,
 };
 use ctk::{
-    Border, BorderTokens, BoxShadow, ButtonCatalog, ButtonStyle,
+    AnimProp, Border, BorderTokens, Curve, Transition, BoxShadow, ButtonCatalog, ButtonStyle,
     CheckboxCatalog, CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ReorderCatalog, ReorderStyle,
@@ -51,6 +51,8 @@ const HIGH_CONTRAST_DIM_OPACITY: f32 = 0.90;
 const SWITCH_TRACK_ALPHA: [f32; 2] = [0.15, 0.20];
 const SCROLLBAR_THUMB_ALPHA: [f32; 3] = [0.20, 0.40, 0.60];
 const SCROLLBAR_TRACK_HOVER_ALPHA: f32 = 0.10;
+pub const SCROLLBAR_SLIDER: Transition = Transition::new(AnimProp::Scale, Curve::CubicBezier { x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 }, CAPY_METRICS.motion.emphasized);
+pub const SCROLLBAR_FADE: Transition = Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::from_nanos(ctk::SCROLLBAR_FADE_NS));
 const CHIP_FILL_ALPHA: f32 = 0.08;
 const ACCENT_BUTTON_HOVER_ALPHA: f32 = 0.10;
 const ACCENT_BUTTON_PRESS_SHADE: Color = Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.20);
@@ -1925,17 +1927,16 @@ impl ScrollbarCatalog for CapyTheme {
     fn scrollbar_style(&self, _: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
         self.ctk_base().scrollbar_style(DefaultClass, tone, state)
     }
-    fn panel_scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
+    fn panel_scrollbar_style(&self, _: Self::Class, _: SurfaceTone, state: Interaction) -> ScrollbarStyle {
         let expanded = state.is_hovered() || state.is_pressed();
         let ink = |alpha: f32| self.palette.text.with_alpha(self.palette.text.0[3] * alpha);
         let [rest, hover, press] = SCROLLBAR_THUMB_ALPHA;
         let margin = self.metrics.spacing.panel_inset;
         let thickness = if expanded { margin - 2. } else { 3. };
         ScrollbarStyle { end_inset: 9., edge_inset: (margin - thickness) * 0.5, min_length: 40.,
-            thickness,
+            thickness, transition: Some(SCROLLBAR_SLIDER), fade: Some(SCROLLBAR_FADE),
             thumb_fill: ink(if state.is_pressed() { press } else if state.is_hovered() { hover } else { rest }),
-            track_fill: if expanded { ink(SCROLLBAR_TRACK_HOVER_ALPHA) } else { Color::TRANSPARENT },
-            ..self.scrollbar_style(class, tone, state) }
+            track_fill: if expanded { ink(SCROLLBAR_TRACK_HOVER_ALPHA) } else { Color::TRANSPARENT } }
     }
 
 }

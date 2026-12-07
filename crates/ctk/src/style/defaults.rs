@@ -341,7 +341,7 @@ impl ScrollbarCatalog for DefaultTheme {
             thumb_fill: self.tokens.color.secondary_text.with_alpha(alpha),
             end_inset: 2., edge_inset: 2., min_length: 20.,
             thickness: if state.is_hovered() || state.is_pressed() { 6.0 } else { 4.0 },
-            transition: self.control_transition(),
+            transition: self.control_transition(), fade: None,
         }
     }
 }
