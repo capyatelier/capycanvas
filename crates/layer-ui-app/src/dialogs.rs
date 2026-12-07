@@ -43,7 +43,7 @@ pub enum DialogItem {
     KeymapDifferences, Trigger(u16, u16), PenSame, PenActions, ResetPen,
     KeymapLink(u8), ShortcutSheetClose, ShortcutBinding(u8), AddShortcut, ResetShortcut, CaptureShortcut, CancelCapture, ConfirmCapture, EditorGestures,
     ColorWheel, ColorShapes, ColorPair, ColorHex, ColorForm(usize), ColorValues(usize), ColorValue(usize, usize), ColorIntensity,
-    ColorRecent, ColorSwatches, ColorSearch, ColorSheet(usize),
+    ColorRecent, ColorSwatches, ColorPick, ColorSearch, ColorSheet(usize),
     Brush(crate::brush_settings::BrushItem),
     PaletteName,
     PaperChoices, PaperAction(usize), PaperImport, PaperName,
@@ -137,7 +137,7 @@ impl<'a> OpenDialog<'a> {
         let open: [fn(&'a UiSnapshot) -> Option<Self>; 19] = [
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
-            |snap| snap.color_editor.as_deref().map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
+            |snap| snap.color_editor.as_deref().filter(|view| !view.picking).map(|view| Self::ColorEditor(view, crate::panels::color::snapshot_color_display(snap, None))),
             |snap| snap.palette_prompt.as_deref().map(Self::PalettePrompt),
             |snap| snap.paper_picker.as_deref().map(Self::PaperPicker),
             |snap| snap.document.new_drawing.as_ref().map(Self::NewDrawing),
@@ -519,6 +519,7 @@ impl<'a> OpenDialog<'a> {
                     }
                     (D::ColorRecent, T::Option(index)) => edit(ColorEditorAction::Color { color: view.recent.get(index)?.color }),
                     (D::ColorSwatches, _) => edit(ColorEditorAction::ToggleSwatches),
+                    (D::ColorPick, _) => Some(Activation::Action(color_dialog(ColorEditorDialogAction::Pick))),
                     (D::ColorHex, T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.hex.clone()))),
                     (D::ColorValues(row), T::Activate) => Some(Activation::Effect(ctk::Effect::WriteClipboardText(editor.rows.get(row)?.copy.clone()))),
                     (D::ColorSheet(section), T::Option(index)) =>
@@ -1215,6 +1216,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
     let mut values = vec![
         cells(vec![
             cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
+            cell(D::ColorPick, &copy.pick_canvas, FormControl::Actions(vec![FormAction { label: &copy.pick_canvas, icon: "layer-eyedropper-symbolic", text: false, flat: false, enabled: true }]), Caption::Hidden, 0.0),
             cell(D::ColorHex, note, FormControl::Badge(note), Caption::Hidden, 0.0),
             cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), &editor.hex, true)], copy_icon()), Caption::Hidden, 1.0),
         ]),

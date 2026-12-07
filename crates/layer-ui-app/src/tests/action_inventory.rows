@@ -403,7 +403,7 @@ CED-10|colour editor|channel Up and Down keys|key:Up|steps the channel|color_edi
 CED-11|colour editor|channel scrub|drag:0,-20|scrubs the channel|color_editor.rs:774/775/785|coloreditor|label:Red|A:ColorEditor
 CED-12|colour editor|colour form change|type:ff0000|updates the draft colour|color_editor.rs:917|coloreditor|label:Hex|A:ColorEditor
 CED-13|colour editor|add palette colour tile|tap|adds the colour to the palette|color_editor.rs:992|coloreditor>tap@button:All recent colors and palettes|button:Add current color to this palette@0|A:Store
-CED-14|colour editor|eyedropper button|tap|starts picking from the canvas|color_editor.rs:1094|coloreditor|button:Eyedropper@1|A:ColorEditor
+CED-14|colour editor|eyedropper button|tap|starts picking from the canvas|color_editor.rs:1094|coloreditor|button:Pick from the canvas|A:Pick & X:button:Pick from the canvas
 CED-15|colour editor|swatches button|tap|opens the swatches sheet|color_editor.rs:1095|coloreditor|button:All recent colors and palettes|A:ToggleSwatches & O:input:Search palettes, colors or hex
 CED-16|colour editor|sheet close button|tap|closes the swatches sheet|color_editor.rs:1098|coloreditor>tap@button:All recent colors and palettes|button:Back|A:Back & X:input:Search palettes, colors or hex
 CED-17|colour editor|swatch search|type:zzzz|searches the swatches|color_editor.rs:1099|coloreditor>tap@button:All recent colors and palettes|input:Search palettes, colors or hex|A:Search & X:button:Deep Water*

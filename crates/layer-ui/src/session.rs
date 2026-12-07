@@ -5566,6 +5566,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let before = self.paint_before();
                 if self.eyedropper.editor {
                     self.state.color_picker.picked = Some(color);
+                    self.apply_picked_color(color);
                 } else if self.selection_masks.target().is_some() {
                     self.mask_color_action(ColorAction::Definition { color })?;
                 } else {

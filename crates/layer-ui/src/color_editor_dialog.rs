@@ -40,6 +40,7 @@ pub enum ColorEditorDialogAction {
     Open { request: u32 },
     OpenBrush { id: String },
     Edit { action: ColorEditorAction },
+    Pick,
     Step { target: ColorEditorTarget, steps: f32, speed: ColorScrubSpeed },
     Apply,
     Cancel,
@@ -91,6 +92,7 @@ pub struct ColorEditorDialogView {
     pub invalid: Option<ColorEditorField>,
     pub recent: Vec<ColorChipView>,
     pub sheet: Option<SwatchSheetView>,
+    pub picking: bool,
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -113,7 +115,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             invalid: dialog.error.as_ref().and_then(|(field, _)| *field),
             recent: library.history.iter().map(|&color| ColorChipView { color, detail: ColorLibrary::tile_detail("", color) }).collect(),
             sheet,
+            picking: self.eyedropper.editor,
         })
+    }
+
+    pub(super) fn apply_picked_color(&mut self, color: RgbColor) {
+        if let Some(dialog) = self.color_editor.as_mut() {
+            dialog.error = dialog.editor.apply(ColorEditorAction::Color { color }).err().map(|error| (None, error));
+        }
     }
 
     pub(super) fn color_editor_action(&mut self, action: ColorEditorDialogAction) -> Result<Vec<UiAction>, String> {
@@ -138,6 +147,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let field = ColorEditorField::of(&action);
                 dialog.error = dialog.editor.apply(action).err().map(|error| (field, error));
                 Ok(Vec::new())
+            }
+            ColorEditorDialogAction::Pick => {
+                let dialog = self.color_editor.as_ref().ok_or("The color editor is not open")?;
+                Ok(vec![UiAction::ColorPicker { action: ColorPickerAction::Editor { original: dialog.editor.value(), touch_offset: 0. } }])
             }
             ColorEditorDialogAction::Step { target, steps, speed } => {
                 let dialog = self.color_editor.as_mut().ok_or("The color editor is not open")?;
