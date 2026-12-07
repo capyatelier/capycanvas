@@ -64,6 +64,7 @@ try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
   await cdp.call('Page.enable');
+  await cdp.call('Emulation.setFocusEmulationEnabled', {enabled: true});
   await navigate('/seed.html');
   const sources = await cdp.evaluate(`(async () => {
     const store = (() => { ${writer.replace(/^export /gm, '')}; return createRestartStore(); })();
