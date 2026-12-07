@@ -8,7 +8,7 @@ use crate::ime::{DomText, WebTextInput, input_mode};
 use ctk_runtime::ime::{ImeComposer, ImeFocus};
 use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
 use ctk_runtime::platform::{
-    AccessibilityFactory, CompositorPlatform, FormFactor, LoopHost, RuntimePlatform, SharedFonts, ShellHandle,
+    AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SharedFonts, ShellHandle,
     ShellLaunchConfig, ShellReady, SpawnedShell,
 };
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotion, ScrollSource};
@@ -227,7 +227,7 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 shell: Arc::new(WebShellHandle),
                 services,
                 initial_scale: scale,
-                form_factor: FormFactor::Desktop,
+                form_factor: crate::form_factor::browser_form_factor(),
             },
             bind,
             Box::new(WebShellExit),
@@ -521,7 +521,7 @@ impl WebShell {
         let kind = event.type_();
         let device = match event.pointer_type().as_str() {
             "mouse" => Some(ctk::CursorDevice::Pointer),
-            "pen" => Some(ctk::CursorDevice::Pen(self.pen.id)),
+            "pen" => Some(crate::formats::pen_cursor_device(event.pointer_id())),
             _ => None,
         };
         if let Some(device) = device.filter(|device| *device != self.cursor_device) {
@@ -594,7 +594,7 @@ impl WebShell {
 
     fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let receipt_ns = now_ns();
-        let contact = u64::from(event.pointer_id().unsigned_abs()).max(1);
+        let contact = crate::formats::pen_contact(event.pointer_id());
         let pressed = event.buttons() & 1 != 0;
         let phase = match kind {
             "pointerdown" => {

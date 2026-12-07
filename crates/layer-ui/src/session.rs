@@ -17547,6 +17547,7 @@ mod tests {
             ("Mac pen", Platform::Mac, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, false),
             ("Web desktop pen", Platform::Web, DeviceClass::Desktop, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, false),
             ("Web tablet pen", Platform::Web, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
+            ("Web phone pen", Platform::Web, DeviceClass::Phone, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
             ("Android pen", Platform::Android, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
             ("iPad pen", Platform::Ios, DeviceClass::Tablet, ToolKind::Pen, SampleFlags::PRIMARY, PointerKind::Pen, true),
         ];

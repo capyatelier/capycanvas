@@ -6,6 +6,8 @@ mod clock;
 #[cfg(target_arch = "wasm32")]
 mod files;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod form_factor;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod formats;
 #[cfg(target_arch = "wasm32")]
 mod gpu;

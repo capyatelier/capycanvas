@@ -14,6 +14,14 @@ pub(crate) fn page_lifecycle(event: &str, visible: bool) -> Lifecycle {
     }
 }
 
+pub(crate) fn pen_contact(pointer_id: i32) -> u64 {
+    u64::from(pointer_id.unsigned_abs()).max(1)
+}
+
+pub(crate) fn pen_cursor_device(pointer_id: i32) -> ctk::CursorDevice {
+    ctk::CursorDevice::Pen(pen_contact(pointer_id))
+}
+
 pub(crate) fn css_px(value: &str) -> f32 {
     value.trim().strip_suffix("px").and_then(|number| number.trim().parse::<f32>().ok()).filter(|px| px.is_finite() && *px >= 0.0).unwrap_or(0.0)
 }
@@ -34,6 +42,17 @@ pub(crate) fn app_media_type(format: &str, known: &[&'static str]) -> Option<&'s
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn the_pen_cursor_is_keyed_by_the_contact_the_router_hovers_with() {
+        use ctk::{CursorDecision, CursorDevice, PointerSource};
+        use ctk_scene::CursorIcon;
+        for pointer_id in [0, 1, 2, 7, -3] {
+            let source = PointerSource::Pen { tool_id: pen_contact(pointer_id) };
+            let decision = CursorDecision { idle: CursorIcon::Hidden, devices: [Some((CursorDevice::of(source).unwrap(), CursorIcon::Default)), None, None, None] };
+            assert_eq!(decision.for_device(pen_cursor_device(pointer_id)), CursorIcon::Default, "pointer {pointer_id}");
+        }
+    }
 
     #[test]
     fn web8_safe_area_insets_read_from_css_pixels_and_safari_rotation_arrives_as_steps() {

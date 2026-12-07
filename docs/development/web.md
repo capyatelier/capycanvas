@@ -51,6 +51,7 @@ Chromium and checks that a worker encoded its tiles;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
 closes it with Escape, a press on its owner and a press outside, and checks that
 the UI presents each change;
+`node apps/layer-web-gpu/smoke/pen-cursor-smoke.mjs` checks that a pen shows the same arrow over the header that the mouse does;
 `node apps/layer-web-gpu/smoke/nogpu-smoke.mjs` loads the page with WebGPU missing,
 without an adapter or device, on iOS, Android, Linux Chrome, another browser and
 an insecure address, and with Wasm compilation failing, and checks that the app
