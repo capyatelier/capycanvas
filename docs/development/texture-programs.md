@@ -302,9 +302,8 @@ data version, as `fx_noise` belongs to its filters. Texture programs are
 artistic surfaces: improving a built-in's appearance keeps its ID and version,
 while a change of parameter meaning needs a new version.
 
-Texture programs are built in. Installing custom filters refuses a package
-with a texture program, a texture preset or a texture parameter, so no drawing
-can depend on a texture another installation lacks.
+Texture programs are built in, so no drawing can depend on a texture another
+installation lacks.
 
 ## Decisions
 
@@ -319,7 +318,7 @@ the app simpler to use.
 | Normalization | Probe percentiles in the bake | Each program normalizes itself. Every parameter change would then shift the paper's contrast, and Texture strength would mean something different on each paper. The probe adds about 2% to a 2048² bake. |
 | Relief | Programs return micrometers | Normalized height only, plus a separate relief setting. Hot press, cold press and rough would then feel the same under a pencil unless the artist adjusted each brush. Returning physical units costs nothing and needs no extra control. |
 | Sampling | One jittered sample per texel | See [one jittered sample per texel](#one-jittered-sample-per-texel). |
-| User programs | Built-in only | Development loading through custom filters. A drawing that names a custom texture would then lose its paper anywhere else; portable user programs need a contract for custom code shared with custom filters, which is separate from Paper. |
+| User programs | Built-in only | Loading user programs. A drawing that names a custom texture would then lose its paper anywhere else; portable user programs need a contract for custom code, which is separate from Paper. |
 | Catalog | A texture catalog beside the filter manifest | Texture entries in the filter manifest. Every filter list, search and installer would then have to skip them. |
 
 ## Reference surfaces

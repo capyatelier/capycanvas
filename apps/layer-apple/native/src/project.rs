@@ -267,24 +267,6 @@ pub unsafe extern "C" fn capy_apple_project_task(
 }
 
 /// # Safety
-/// Session owner only. Used as a barrier before a host decides whether to close.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn capy_apple_project_ready(app: u64) -> i32 {
-    let Some(mut lease_app)=handles::app(app) else {
-        return -1;
-    };
-    let app=&mut *lease_app;
-    app.perform(|app| {
-        if app.host.session.state().filter_load.pending {
-            return Ok(1);
-        }
-        app.host.session.require_document_idle()?;
-        Ok(0)
-    })
-    .unwrap_or(-1)
-}
-
-/// # Safety
 /// Owner only. Submit queued input without a drawable, then validate a committed
 /// snapshot. An active stroke can retain its preceding committed raster. This
 /// is preparation only: the caller must capture a project job, wait for its

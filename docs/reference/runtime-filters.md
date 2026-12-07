@@ -3,17 +3,18 @@
 [Technical documentation](../README.md)
 
 Built-in filters use the current bundled JSON/WGSL catalog. Artwork stores their
-stable IDs, parameter-data versions and all authored keyed values. Custom filters
-are a development feature: recovery and worker captures embed their code and
-schema, but `.capy` files cannot contain them yet. Both use the shared renderer; custom filters
-execute separately and do not join built-in fusion.
+stable IDs, parameter-data versions and all authored keyed values. Programs that
+are not built in appear only in recovery copies and worker captures, which embed
+their code and schema; `.capy` files cannot contain them. Both use the shared
+renderer; such programs execute separately and do not join built-in fusion.
 Their recovery execution follows the shared
 [program approval contract](../internals/session-recovery.md#private-custom-programs).
 **Curves and Gradient Map are
 the agreed exceptions:** their custom controls and parameter preparation remain
 in Rust; GPU shaders evaluate the prepared segments/stops. Generic preparation,
 including Gaussian coefficients, is WGSL.
-No shader-editor UI or general node graph was added.
+No shader-editor UI or general node graph was added. All shaders added here are
+original code; no third-party shader implementation was imported.
 
 ## Photo color adjustments
 
@@ -213,8 +214,8 @@ loaded tables and generic controls are preserved across hosts.
 icons, parameters, constraints, ordered passes, sampling bounds, animation and
 preview presets. WGSL modules live beside it. `BuiltinEffect`, built-in category
 switches, Rust filter constructors and the Rust Gaussian algorithm are removed.
-The same parser resolves custom packages and the bundled catalog. Built-in IDs
-and metadata belong to the app and cannot be overridden by imported packages.
+The same parser resolves the bundled catalog. Built-in IDs and metadata belong to
+the app.
 
 Each parameter declares its semantic `dimension`: `scalar` (the default),
 `count`, `angle`, `time`, `source_pixels`, `composition_pixels` or `normalized`.
@@ -227,7 +228,7 @@ Image resize composes that mapping and keeps authored values and reference exten
 explicit distances and implicit periods scale together. Displayed `unit` labels
 affect presentation only. The bundled catalog declares composition pixel lengths,
 degree angles and seconds explicitly.
-Custom packages retain their own declarations; built-in files omit the schema.
+Custom programs retain their own declarations; built-in files omit the schema.
 Percentages keep their existing meanings: center coordinates use the composition
 frame's width/height, radial controls use the frame extents listed in
 [evaluation meaning](capy-package.md#evaluation-meaning), and color amounts are
@@ -235,12 +236,11 @@ scalar strengths. They are not rescaled as pixel lengths.
 
 | Owner | Responsibility |
 | --- | --- |
-| `layer-core/effect_catalog.rs` | Parse/resolve packages, validate metadata and stage catalogs |
+| `layer-core/effect_catalog.rs` | Parse and resolve the bundled catalog, validate metadata |
 | `layer-core/effects.rs` | Generic parameter/layout validation; the two custom-editor exceptions |
-| `layer-ui/filter_loading.rs` | Catalog publication and preview revisions; existing artwork stays unchanged |
 | `layer-render-wgpu/effect_validation.rs` | Per-program interface checks and device compilation |
 | `layer-render-wgpu/effects.rs`, `effect_preparation.rs` | Shared storage, compilation reuse, ordered preparation/render work |
-| Every client | Obtains bytes and renders the shared schema |
+| Every client | Renders the shared schema |
 
 A package has `format: 2`, `categories` and `filters`. Other package versions are
 rejected; there is no compatibility reader. Each filter contains a
@@ -465,21 +465,10 @@ luminosity without silently clipping native RGB. Neutral native tone controls
 bypass their nonlinear round trips. CPU/GPU arithmetic remains independent of
 integer storage depth; output/export quantization is a separate boundary.
 
-Installation modes are explicit:
-
-- `add`: reject existing catalog IDs, including conflicting document-only IDs.
-- `replace`: update existing IDs; reject missing IDs.
-- `merge`: update existing IDs and admit new IDs. Startup resources use this,
-  so editing their manifest can add a filter without rebuilding the executable.
-  Omitted IDs remain available; this is not a catalog-deletion operation.
-
 Duplicate IDs inside a package, conflicting WGSL declarations, invalid metadata,
 ABI/interfaces and excessive resource requests are rejected. Module names cannot
 escape their directory or select another origin. Limits include 1,024 filters,
 64 categories, 256 modules, a 16 MiB manifest and 16 MiB aggregate module text.
-Native directory loaders admit only regular resource files and bound each read
-before allocating the complete text. Shared Rust exposes the manifest, module
-and aggregate byte limits used by the loaders and catalog validation.
 
 ## Filter spaces
 
@@ -513,7 +502,7 @@ unencoded preparation work and bindings while retaining compiled recipes.
 
 Picker previews show each filter on a built-in tile scene rather than the
 document, so a filter row looks the same whatever is open. Built-in filters use
-bundled images; installed filters render live on the same scene. See
+bundled images; filters without one render live on the same scene. See
 [filter previews](../internals/rendering.md) for how the images are made.
 
 | Space | Built-in filters |
@@ -521,32 +510,6 @@ bundled images; installed filters render live on the same scene. See
 | `blending` (retouching) | Gaussian Blur, Unsharp Mask, High Pass, Soft Focus, Edge-Preserving Smooth, Threshold, Brightness to Opacity |
 | `linear`, declared (light) | Vignette (in stops), Bloom, Motion Blur |
 | `linear`, undeclared | Every other filter; the pointwise tone and color adjustments convert each pixel to the values they edit |
-
-## Transactional loading
-
-`UiSession::load_effect_package` stages the candidate while keeping the current
-catalog and document live. The renderer validates each changed program separately
-and compiles its preparation/render interfaces. Device error scopes are polled
-without blocking. Validation does not dispatch preparation or allocate canvas
-image intermediates; accepted compilation results are reused.
-
-Publication waits for idle input and pending document edits, then updates the
-catalog for future insertions. It never rebinds or rewrites existing applications,
-drops removed parameters, or substitutes new defaults. Existing custom filters
-keep their embedded definitions; built-ins change only with the application.
-An unchanged catalog refresh clears any previous validation error without
-recompiling or editing artwork. Failed validation retains the working
-catalog and artwork.
-
-`UiState.filter_load` reports request ID, pending and error. Catalog revision
-refreshes picker categories, rows and controls, and participates in preview
-invalidation. GTK's idle scheduler follows the session's pending work, so shader
-validation completes even when nothing is being drawn. Superseded compilation
-versions are pruned at this cold publication boundary.
-
-Compilation is cold work, not a 120 Hz operation. Authored WGSL is executable
-content: bounded storage and interface validation do not prove termination,
-safety from GPU watchdog resets, or a particular execution time.
 
 ## Persistent GPU preparation
 
@@ -569,8 +532,7 @@ Gaussian preparation definition. It generates normalized, bilinear-paired taps
 with a tree reduction. Consumers use signed-safe pair means and accumulate at
 half scale, then restore the scale within the finite Float32 range.
 Kernels without effective side taps return the center sample unchanged. Coverage
-is clamped to its valid range after accumulation. Coefficients are prepared once, outside pixel evaluation. The
-standalone Tent Blur example demonstrates a different kernel using the same ABI.
+is clamped to its valid range after accumulation. Coefficients are prepared once, outside pixel evaluation.
 Radius edits sigma from 0 to 85 px, with a 0–21 px soft slider range and
 square-root mapping for finer low values. Saved sigma can exceed those editor bounds; image resizing changes its
 reference mapping. Preparation uses 256 lanes and 129 records through 85
@@ -617,25 +579,6 @@ updates its dirty tiles, not the entire cache or an unrelated frozen filter.
 Neighborhood footprints propagate through multipass chains; global remapping
 conservatively invalidates the required image. Masks, layer properties and blend
 apply to final output, not independently to every intermediate pass.
-
-## Use without rebuilding
-
-- GTK checks `CAPY_FILTERS_DIR`, then `filters` beside the executable, then
-  development `assets/filters`, alongside the bundled catalog. Built-in changes require rebuilding the app.
-  `CAPY_FILTERS_MODE` defaults to `merge`. For an isolated custom package:
-  `CAPY_FILTERS_DIR=examples/filters/tent-blur CAPY_FILTERS_MODE=add
-  ./target/debug/layer-linux`. The native transport also accepts directories
-  for live add/replace/merge. There is no automatic file watcher.
-- The native packager ships editable resources in
-  `dist/capycanvas-linux/share/capycanvas/filters`; custom packages can be added without rebuilding.
-  Shipped built-in resources must match the executable.
-- Every other client uses the shared embedded catalog, without duplicate
-  filter manifests or shaders in its host asset tree. Only the GTK reference app
-  loads runtime packages (`CAPY_FILTERS_DIR`).
-
-See [the Tent Blur package](../../examples/filters/tent-blur/README.md) and
-[web packaging](../development/web-packaging.md). All shaders added here are original code;
-no third-party shader implementation was imported.
 
 ## Dither Spread, Scatter and Crystallize
 
@@ -705,14 +648,13 @@ the saved-artwork render comparisons; unrelated filter tolerances stay fixed.
 ## Validation
 
 Run the changed-layer checks in [Testing](../development/testing.md). Core tests
-cover reserved IDs, explicit keyed values, dimensions, opaque colors and stable
+cover explicit keyed values, dimensions, opaque colors and stable
 color-space choices. The fixed `builtin-contracts.json` snapshot protects semantic
 parameter contracts, color domain and alpha behavior independently of shader
 parameter order and ABI; the fixed artwork fixture
 retains pixel, material, lookup and authored-value assertions. Renderer
 tests compile all current built-ins and custom programs with overlapping function
-names separately. UI tests cover atomic catalog publication without document
-mutation and shared property controls. Native journeys verify open/edit/save/reopen
+names separately. UI tests cover shared property controls. Native journeys verify open/edit/save/reopen
 and alpha controls in both themes.
 
 ## Performance

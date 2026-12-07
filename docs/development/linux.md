@@ -138,7 +138,7 @@ shares a running instance or files with an installed package
 `tools/performance/delivered-binary-smoke.sh dist/capycanvas-linux/bin/capycanvas`.
 
 The output holds the executables, desktop entry, AppStream metainfo, `.capy` MIME
-definition, icon, runtime filters and notices. Staging replaces only
+definition, icon and notices. Staging replaces only
 a directory carrying the generated `.capy-package` marker and installs nothing;
 the [publication guide](publication.md) covers distribution. The Linux and Web
 packagers share `tools/build/about.toml`, need original license texts including

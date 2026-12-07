@@ -2628,8 +2628,6 @@ impl OwnerRuntime {
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
         self.shared.canvas_geometry.register_owner(self.session.renderer_mut().chrome_status().owner());
-        let now = self.now_ns();
-        self.filter_previews.reset(now);
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
         self.brush_textures.reset_renderer();
@@ -3563,10 +3561,10 @@ impl OwnerLoopState {
                 let now = self.rt.now_ns();
                 self.rt.filter_previews.set_demand(demand, now);
             }
-            OwnerMsg::DecodedFilterPreviews { revision, rows } => {
+            OwnerMsg::DecodedFilterPreviews { rows } => {
                 let now = self.rt.now_ns();
                 let active = self.rt.session.engine().has_active_stroke();
-                for msg in self.rt.filter_previews.decoded(revision, rows, now) {
+                for msg in self.rt.filter_previews.decoded(rows, now) {
                     self.rt.thumbnails.send_or_defer_upload(&self.rt.comp_tx, msg, active);
                 }
             }
@@ -4070,9 +4068,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.pump_deferred_thumbnails(now_wait);
         self.rt.flush_deferred_ui_snapshot(false);
         self.rt.sync_status_activity();
-        let view_color = self.rt.session.engine().backend().view_color;
-        self.rt.filter_previews.observe_view_color(&mut self.rt.session, view_color, now_wait);
-        self.rt.filter_previews.poll(&mut self.rt.session, &self.rt.ui_tx, now_wait, period_ns);
+        self.rt.filter_previews.poll(&self.rt.session, now_wait);
         if self.rt.requests.adopting_color() { self.rt.poll_color_adoption(); }
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
@@ -7497,22 +7493,19 @@ mod tests {
         assert!(session.filter_previews_idle());
         let (decode_owner, decoded_rx) = owner_channel(Arc::new(NoopWaker));
         let mut filters = FilterPreviewUpload::new(decode_owner, crate::test_job_lane());
-        let id = session.state().adjustments.iter().find(|choice| choice.bundled_preview)
-            .expect("default catalog includes a bundled preview").id.clone();
-        let (_ui_slot, ui_tx, _ui_rx) = crate::capy_app::test_ui_channel();
+        let id = session.state().adjustments.first().expect("default catalog includes filters").id.clone();
         let demand = crate::owner_state::FilterPreviewDemand { visible: vec![id.clone()], ..Default::default() };
         filters.set_demand(demand.clone(), 100);
-        filters.poll(&mut session, &ui_tx, 100, FRAME_NS);
-        let OwnerMsg::DecodedFilterPreviews { revision, rows } = decoded_rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("expected real bundled preview"); };
-        assert_eq!(revision, None);
-        let uploaded = filters.decoded(revision, rows, 200);
+        filters.poll(&session, 100);
+        let OwnerMsg::DecodedFilterPreviews { rows } = decoded_rx.recv_timeout(Duration::from_secs(1)).unwrap() else { panic!("expected real bundled preview"); };
+        let uploaded = filters.decoded(rows, 200);
         assert_eq!(uploaded.len(), 1);
         assert!(matches!(&uploaded[0], CompMsg::UploadTexture { key, width: 480, height: 80, rgba, .. }
-            if *key == crate::capy_app::filter_preview_key(&id, None) && rgba.len() == 480*80*4));
+            if *key == crate::capy_app::filter_preview_key(&id) && rgba.len() == 480*80*4));
         filters.set_demand(crate::owner_state::FilterPreviewDemand {
-            cached_bundled: vec![id], ..demand
+            cached: vec![id], ..demand
         }, 300);
-        filters.poll(&mut session, &ui_tx, 300, FRAME_NS);
+        filters.poll(&session, 300);
         assert!(filters.deadline().is_none());
     }
 

@@ -2,7 +2,7 @@ use crate::{
     AdjustmentChoice, BrushState, BubblePlacement, BubblePresentation, Camera, CanvasBarView,
     ColorLibrary, ColorPickerState, ColorState, CommandSearchView, CommandState,
     CustomizationState, DocumentFileState, DocumentTab, FillGestureView, FilterCategoryChoice,
-    FilterLoadState, FilterPickerState, HistogramView, HostRequest, LayerPropertiesView,
+    FilterPickerState, HistogramView, HostRequest, LayerPropertiesView,
     LayerState, LayersView, Localizer, NewDrawingDialogView, Notice, PhoneState, Platform,
     PreferencesState, PreferencesView, PressureCalibrationView, ScreenState, Settings, Theme, ThemePalette,
     TiltCalibrationView, ToolOption, ToolPanels, ToolSetView, ToolSetting, ToolSettingAction,
@@ -63,7 +63,6 @@ pub struct DocumentSnapshot {
     pub filter_picker: FilterPickerState,
     pub filter_categories: Vec<FilterCategoryChoice>,
     pub filter_catalog_revision: u64,
-    pub filter_load: FilterLoadState,
     pub fill_gesture: Option<FillGestureView>,
 }
 
@@ -415,7 +414,6 @@ impl UiSnapshot {
                 filter_picker: state.filter_picker.clone(),
                 filter_categories: state.filter_categories.clone(),
                 filter_catalog_revision: state.filter_catalog_revision,
-                filter_load: state.filter_load.clone(),
                 fill_gesture: state.fill_gesture.clone(),
             }),
             commands: Arc::from(state.commands.clone()),
@@ -580,7 +578,6 @@ impl UiSnapshot {
                     filter_picker: state.filter_picker.clone(),
                     filter_categories: state.filter_categories.clone(),
                     filter_catalog_revision: state.filter_catalog_revision,
-                    filter_load: state.filter_load.clone(),
                     fill_gesture: state.fill_gesture.clone(),
                 })
             } else {

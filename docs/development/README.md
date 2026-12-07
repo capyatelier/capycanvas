@@ -51,7 +51,7 @@ substitute for the platform build scripts.
 | Preferences or shortcut rules | [Settings](../ui/settings.md), then the shared definitions. |
 | A control, its states or its motion | The [GPU UI toolkit](../ui/toolkit.md), then `ctk` and `layer-ui-kit`. |
 | Input collection, surfaces, file pickers or other operating-system services | [Platform integration](../platforms/README.md), then the `ctk-*` shell. |
-| A runtime filter | The [JSON/WGSL contract](../reference/runtime-filters.md) and the [Tent Blur example](../../examples/filters/tent-blur). |
+| A built-in filter | The [JSON/WGSL contract](../reference/runtime-filters.md). |
 
 New UI is written once, in the ctk crates, and appears on every client. GTK
 (`apps/layer-linux`) stays only as the parity reference for the

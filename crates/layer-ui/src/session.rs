@@ -187,8 +187,6 @@ pub(crate) mod effects;
 #[path = "filter_previews.rs"]
 mod filter_previews;
 pub use filter_previews::{FilterPreviewCache, FilterPreviewStatus, FilterPreviewUpdate};
-#[path = "filter_loading.rs"]
-mod filter_loading;
 #[path = "renderer_lifecycle.rs"]
 mod renderer_lifecycle;
 pub use renderer_lifecycle::ThumbnailRequests;
@@ -197,7 +195,6 @@ pub use effects::{
     GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState,
     LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
 };
-pub use filter_loading::FilterLoadState;
 
 #[derive(Clone, Copy)]
 struct WorkspaceDrag {
@@ -402,7 +399,6 @@ pub struct UiSession<R: CanvasRenderer> {
     layer_interaction: art_layers::LayerInteraction,
     layer_preview_revisions: art_layers::PreviewRevisions,
     effect_catalog: layer_core::EffectCatalog,
-    pending_filters: Option<filter_loading::Pending>,
     tools: tools::ToolMemory,
     tool_origin: Option<(DrawerAnchor, tool_slots::ToolControlGroup)>,
     pending_tool_drawer: Option<(DrawerAnchor, DrawerAnchor, ToolVariant)>,
@@ -542,7 +538,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_brush_settings();
         self.state.preferences.set_localization(&self.state.settings, self.state.platform, &self.state.localization);
         self.state.customization.set_localization(&self.state.localization);
-        self.state.filter_load.set_localization(&self.state.localization);
         let l = &self.state.localization;
         self.state.filter_picker.search_label = l.text(MessageId::RESOURCES_SEARCH_FILTERS);
         self.state.filter_picker.empty_label = l.text(MessageId::RESOURCES_NO_MATCHING_FILTERS);
@@ -756,7 +751,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 filter_picker: effects::FilterPickerState::new(&localization),
                 filter_categories: effects::categories(&effect_catalog, &localization),
                 filter_catalog_revision: 0,
-                filter_load: FilterLoadState::default(),
                 layer_properties: LayerPropertiesView::default(),
                 tabs: Vec::new(),
                 document_file: DocumentFileState::localized(&localization),
@@ -781,7 +775,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush_stamps: Default::default(),
             canvas_bar: Default::default(),
             notices: Default::default(),
-            pending_filters: None,
         };
         session.state.color_library.ensure_starters_localized(&session.state.localization);
         session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
@@ -5413,7 +5406,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.input_ui_pending() || self.effect_analyses.busy() || (self.histogram.demand && !self.histogram.settled) || (self.tonal_histogram.demand && !self.tonal_histogram.settled)
             || (!self.rendering_suspended && self.papers.pending.as_ref().is_some_and(|pending| pending.image.is_some()))
             || self.vector_lines.active()
-            || self.pending_filters.is_some()
             || self.targeted_curve_busy()
             || self.auto_levels.is_some()
             || self.eyedropper.busy()
@@ -5453,7 +5445,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let fill_changed=self.advance_fill_gesture(now_ns)?;
         self.update_shader_idle();
-        let mut changed = stamp_changed | fill_changed | self.poll_filter_installation() | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
+        let mut changed = stamp_changed | fill_changed | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
             | self.advance_edge_contact(now_ns)?.regions;
         if std::mem::take(&mut self.pressure_meter_changed) { changed |= regions::PRESSURE_CALIBRATION; }
         if std::mem::take(&mut self.tilt_meter_changed) { changed |= regions::TILT_CALIBRATION; }
@@ -8150,46 +8142,6 @@ mod tests {
         let mut parked = session(Platform::Web);
         parked.inherit_window_state(&s).unwrap();
         assert!(parked.preferences_revision() > s.preferences_revision());
-    }
-
-    #[test]
-    fn resource_references_are_rejected_at_session_and_package_admission() {
-        use layer_core::{EffectInstallMode, EffectOption, EffectParameterKind, ResourceLabel};
-        use std::sync::Arc;
-        let localization = Localizer::shared(UiLanguage::Japanese);
-        for key in ["resources-missing", MessageId::RESOURCES_ANIMATED_TOOLTIP.key()] {
-            for field in 0..5 {
-                let mut definition = layer_core::bundled_effect_catalog().get("curves").unwrap().clone();
-                let mut categories = layer_core::bundled_effect_catalog().categories().to_vec();
-                let invalid = ResourceLabel::Message { message: key.into() };
-                if field == 0 { categories[0].label = invalid; }
-                else {
-                    let program = Arc::make_mut(&mut definition.program);
-                    match field {
-                        1 => program.label = invalid,
-                        2 => Arc::make_mut(&mut program.parameters)[0].label = invalid,
-                        3 => Arc::make_mut(&mut program.parameters)[0].section = Some(invalid),
-                        _ => {
-                            let EffectParameterKind::Choice { options } = &mut Arc::make_mut(&mut program.parameters)[4].kind else { panic!() };
-                            let option = &mut Arc::make_mut(options)[0];
-                            *option = EffectOption::Labeled { value: option.value().into(), label: invalid };
-                        }
-                    }
-                }
-                {
-                    let mut session = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, localization.clone()).unwrap();
-                    let document = session.engine().document().clone();
-                    let catalog_revision = session.state().filter_catalog_revision;
-                    let package = package_json(categories.clone(), vec![definition.clone()]);
-                    let result = session.load_effect_package(&package, |_| panic!("inline program"), EffectInstallMode::Replace);
-                    assert!(matches!(result, Err(error) if error == localization.text(MessageId::RESOURCES_INVALID_MESSAGE).as_ref()), "package field {field}: {key}");
-                    assert_eq!(session.engine().document(), &document);
-                    assert_eq!(session.state().filter_catalog_revision, catalog_revision);
-                    assert!(!session.state().filter_load.pending);
-                    assert!(session.renderer_mut().validation.is_none());
-                }
-            }
-        }
     }
 
     #[test]
@@ -11557,27 +11509,7 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_library_refresh_does_not_validate_or_lock_document_commands() {
-        use layer_core::{EffectInstallMode};
-        let mut s = session(Platform::Gtk);
-        s.frame(0, 0).unwrap();
-        let package = package_json(s.effect_catalog.categories().to_vec(), s.effect_catalog.filters().to_vec());
-        let revision = s.state.filter_catalog_revision;
-        let commands = [CommandId::NewDocument, CommandId::OpenDocument, CommandId::ExportDocument];
-        let enabled = commands.map(|id| s.command(id).enabled);
-        let change = s.load_effect_package(&package,
-            |_| panic!("inline sources"), EffectInstallMode::Merge).unwrap();
-        assert!(!change.canvas_wake);
-        assert_eq!(s.state.filter_catalog_revision, revision);
-        assert!(!s.state.filter_load.pending);
-        assert!(s.renderer_mut().validation.is_none());
-        assert!(s.require_document_idle().is_ok());
-        assert_eq!(commands.map(|id| s.command(id).enabled), enabled);
-    }
-
-    #[test]
-    fn background_readback_waits_for_contacts_and_pending_filters() {
-        use layer_core::{EffectInstallMode};
+    fn background_readback_waits_for_contacts() {
         let mut s = session(Platform::Gtk);
         s.frame(0, 0).unwrap();
         s.pen(event(&s, 1, PenPhase::Down, 1.0));
@@ -11588,17 +11520,6 @@ mod tests {
         assert!(s.background_readback_idle());
         s.frame(2, 2).unwrap();
         assert!(s.background_readback_idle());
-        let package = package_json(s.effect_catalog.categories().to_vec(), vec![custom_filter("unsharp_mask")]);
-        s.load_effect_package(
-            &package,
-            |_| panic!("inline sources"),
-            EffectInstallMode::Merge,
-        )
-        .unwrap();
-        assert!(s.state.filter_load.pending && s.filter_previews_idle());
-        assert!(!s.background_readback_idle());
-        assert!(s.renderer_mut().validation.is_some());
-        assert_eq!(s.engine.backend().shader_idle.get(), (true, false), "speculative compiles hold while the validation is pending, and its required recipes still compile");
     }
 
     #[test]
@@ -11705,318 +11626,6 @@ mod tests {
         s.renderer_mut().refining = false;
         assert_eq!(s.frame_demand(), layer_render::FrameDemand::Wait);
         assert_eq!(s.engine.backend().shader_idle.get(), (true, true));
-    }
-
-    #[test]
-    fn runtime_filter_publication_is_atomic_and_uses_current_values() {
-        use layer_core::{EffectInstallMode, EffectValue};
-        use std::sync::Arc;
-        let mut s = session(Platform::Gtk);
-        insert_effect(&mut s, "unsharp_mask");
-        s.frame(0, 0).unwrap();
-        let id = s.engine.document().working.occurrence.unwrap();
-        let original = effects::effect_draft(s.engine.document(),id).unwrap();
-        let mut definition = custom_filter("unsharp_mask");
-        Arc::make_mut(&mut definition.program).label = "Runtime sharpness".into();
-        let parameters = Arc::make_mut(&mut Arc::make_mut(&mut definition.program).parameters);
-        parameters[0].label = "Runtime radius".into();
-        let package = package_json(s.effect_catalog.categories().to_vec(), vec![definition]);
-        let json = package;
-        let change = s
-            .load_effect_package(
-                &json,
-                |_| panic!("inline sources"),
-                EffectInstallMode::Merge,
-            )
-            .unwrap();
-        assert!(change.canvas_wake);
-        assert_eq!(s.state.filter_catalog_revision, 0);
-        assert_eq!(
-            effects::effect_draft(s.engine.document(),id).unwrap(),
-            original
-        );
-        assert!(
-            s.load_effect_package(&json, |_| panic!(), EffectInstallMode::Merge)
-                .is_err()
-        );
-        s.dispatch(UiAction::Effect {
-            action: EffectAction::Set {
-                layer: occurrence_token(id),
-                key: "amount".into(),
-                value: EffectValue::Number(175.),
-            },
-        })
-        .unwrap();
-        s.frame(1, 1).unwrap();
-        let request = s.renderer_mut().validation.take().unwrap();
-        assert_eq!(request.programs.len(), 1);
-        s.renderer_mut().validation_result = Some(layer_render::EffectValidationResult {
-            request_id: request.request_id,
-            result: Ok(()),
-        });
-        s.pen.push(event(&s, 1, PenPhase::Hover, 0.)).unwrap();
-        assert!(s.frame(2, 2).unwrap().canvas_wake);
-        assert!(
-            s.state.filter_load.pending,
-            "publication waits for pending pen input"
-        );
-        s.frame(3, 3).unwrap();
-        assert!(!s.state.filter_load.pending);
-        assert!(s.state.filter_load.error.is_none());
-        assert_eq!(s.state.filter_catalog_revision, 1);
-        let current = effects::effect_draft(s.engine.document(),id).unwrap();
-        assert_eq!(current.program,original.program);
-        assert_eq!(s.effect_catalog.get("test:unsharp_mask").unwrap().label(),&layer_core::ResourceLabel::from("Runtime sharpness"));
-        assert_eq!(current.value("amount"), Some(&EffectValue::Number(175.)));
-        assert_ne!(s.state.layer_properties.controls[0].label, "Runtime radius");
-        assert_eq!(s.filter_preview_revision(), 1);
-        s.frame(4, 4).unwrap();
-        // Device-side compilation failure must not publish any metadata or layers.
-        let mut changed:serde_json::Value=serde_json::from_str(&json).unwrap();
-        changed["filters"][0]["program"]["label"]=serde_json::json!("Rejected update");
-        s.load_effect_package(&changed.to_string(), |_| panic!(), EffectInstallMode::Merge).unwrap();
-        let request_id = s.state.filter_load.request_id;
-        s.renderer_mut().validation_result = Some(layer_render::EffectValidationResult {
-            request_id,
-            result: Err("Invalid WGSL".into()),
-        });
-        s.frame(5, 5).unwrap();
-        assert_eq!(s.state.filter_load.error.as_deref(), Some(s.localization().text(MessageId::RESOURCES_PACKAGE_VALIDATION_FAILED).as_ref()));
-        assert_eq!(s.state.filter_catalog_revision, 1);
-        assert_eq!(
-            effects::effect_draft(s.engine.document(),id).unwrap(),
-            current
-        );
-        let document = s.engine.document().clone();
-        let checkpoint = s.engine.checkpoint();
-        s.renderer_mut().validation = None;
-        let change = s.load_effect_package(&json, |_| panic!(), EffectInstallMode::Merge).unwrap();
-        assert_ne!(change.regions & regions::DOCUMENT, 0);
-        assert!(!s.state.filter_load.pending);
-        assert!(s.renderer_mut().validation.is_none());
-        s.set_localization(Localizer::shared(crate::UiLanguage::Japanese));
-        assert!(s.state.filter_load.error.is_none());
-        assert_eq!(s.state.filter_catalog_revision, 1);
-        assert_eq!(s.engine.document(), &document);
-        assert_eq!(s.engine.checkpoint(), checkpoint);
-    }
-
-    #[test]
-    fn runtime_filter_add_refreshes_catalog_and_shared_controls() {
-        use layer_core::{EffectCategory, EffectInstallMode};
-        use std::sync::Arc;
-        for platform in [Platform::Gtk, Platform::Web, Platform::Android] {
-            let mut s = session(platform);
-            let mut definition = custom_filter("brightness_contrast");
-            s.frame(0, 0).unwrap();
-            let program = Arc::make_mut(&mut definition.program);
-            program.id = "test:runtime".into();
-            program.label = "Runtime test".into();
-            definition.category = "examples".into();
-            let package = package_json(vec![EffectCategory { id: "examples".into(), label: "Examples".into(), }], vec![definition]);
-            s.load_effect_package(
-                &package,
-                |_| panic!(),
-                EffectInstallMode::Add,
-            )
-            .unwrap();
-            let request_id = s.state.filter_load.request_id;
-            s.renderer_mut().validation_result = Some(layer_render::EffectValidationResult {
-                request_id,
-                result: Ok(()),
-            });
-            s.frame(0, 0).unwrap();
-            assert_eq!(s.state.adjustments.len(), s.effect_catalog.filters().len());
-            assert_eq!(
-                s.state.filter_categories.last().unwrap().label.as_ref(),
-                "Examples"
-            );
-            let menu = s.application_menu(ApplicationMenu::Filter);
-            let category = menu
-                .sections
-                .iter()
-                .flatten()
-                .find(|i| i.label == "Examples")
-                .unwrap();
-            let filter = &category.sections[0][0];
-            assert_eq!(filter.label, "Runtime test");
-            s.dispatch(filter.action.clone().unwrap()).unwrap();
-            assert_eq!(s.state.layer_properties.controls.len(), 2);
-        }
-    }
-    #[test]
-    fn runtime_filter_add_preserves_a_document_only_program() {
-        use layer_core::{EffectInstallMode, EffectInstance};
-        use std::sync::Arc;
-        let mut s = session(Platform::Gtk);
-        let mut definition = custom_filter("brightness_contrast");
-        Arc::make_mut(&mut definition.program).id = "document:custom".into();
-        let (id,edit)=effect_insertion(s.engine.document(),EffectInstance::new(definition.program()),"Document-only filter");
-        s.layer_edit(edit).unwrap();
-        s.frame(0, 0).unwrap();
-        let original = effects::effect_draft(s.engine.document(),id).unwrap();
-        Arc::make_mut(&mut definition.program).label = "Different definition".into();
-        let package = package_json(s.effect_catalog.categories().to_vec(), vec![definition]);
-        s.load_effect_package(&package, |_| panic!(), EffectInstallMode::Add).unwrap();
-        s.renderer_mut().validation_result=Some(layer_render::EffectValidationResult {request_id:s.state.filter_load.request_id,result:Ok(())});
-        s.frame(1,1).unwrap();
-        assert_eq!(effects::effect_draft(s.engine.document(),id).unwrap(),original);
-        assert_eq!(s.effect_catalog.get("document:custom").unwrap().label(),&layer_core::ResourceLabel::from("Different definition"));
-    }
-
-    #[test]
-    fn clean_close_during_library_warmup_preserves_document_and_input_guards() {
-        use layer_core::{EffectInstallMode};
-        {
-            for dirty in [false, true] {
-                for interaction in [false, true] {
-                    let mut s = session(Platform::Web);
-                    s.set_document_replacement(true);
-                    if dirty {
-                        invoke(&mut s, CommandId::AddLayer);
-                        s.frame(0, 0).unwrap();
-                    }
-                    s.frame(0, 0).unwrap();
-                    let mut definition = custom_filter("unsharp_mask");
-                    std::sync::Arc::make_mut(&mut definition.program).label = "Changed library program".into();
-                    let package = package_json(s.effect_catalog.categories().to_vec(), vec![definition]);
-                    let manifest = package;
-                    s.load_effect_package(&manifest, |_| panic!(), EffectInstallMode::Merge).unwrap();
-                    assert!(s.state.filter_load.pending);
-                    // A pending read-only library does not make document
-                    // replacement safe: its validation still belongs to this session.
-                    assert!(s.request_document_open(false).is_err());
-                    assert!(s.request_document_open(true).is_err());
-                    let checkpoint = s.engine.checkpoint();
-                    if interaction { s.pen.push(event(&s, 1, PenPhase::Hover, 0.)).unwrap(); }
-                    assert_eq!(s.require_workspace_idle().is_ok(), !interaction);
-                    let accepted = !interaction;
-                    let can_close = accepted && !dirty;
-                    s.refresh_commands();
-                    assert_eq!(s.command(CommandId::CloseDocument).enabled, accepted);
-                    assert_eq!(s.request_document_close().is_ok(), accepted);
-                    if accepted && dirty {
-                        let id = s.files.pending.as_ref().unwrap().0;
-                        s.respond_document_close(id, CloseDecision::Cancel).unwrap();
-                        assert!(s.state.document_file.modified);
-                    }
-                    assert_eq!(s.state.document_file.close_ready, can_close);
-                    assert_eq!(s.engine.checkpoint(), checkpoint);
-                    assert!(s.state.filter_load.pending);
-                    s.frame(0, 0).unwrap();
-                    // If application termination is cancelled, completion remains
-                    // valid and a later unsaved prompt still preserves edits.
-                    if can_close {
-                        s.reset_document_close();
-                    }
-                    s.renderer_mut().validation_result =
-                        Some(layer_render::EffectValidationResult {
-                            request_id: s.state.filter_load.request_id,
-                            result: Ok(()),
-                        });
-                    s.frame(1, 1).unwrap();
-                    assert!(!s.state.filter_load.pending);
-                    assert_eq!(s.engine.checkpoint(), checkpoint);
-                    if !can_close {
-                        s.request_document_close().unwrap();
-                        if dirty {
-                            let id = s.files.pending.as_ref().unwrap().0;
-                            s.respond_document_close(id, CloseDecision::Cancel).unwrap();
-                            assert!(!s.state.document_file.close_ready);
-                            assert!(s.state.document_file.modified);
-                        } else {
-                            assert!(s.state.document_file.close_ready);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn save_and_close_during_library_warmup_waits_for_the_saved_checkpoint() {
-        use layer_core::{EffectInstallMode};
-        use std::sync::Arc;
-        let mut s = session(Platform::Gtk);
-        invoke(&mut s, CommandId::AddLayer);
-        s.frame(0, 0).unwrap();
-        let document = s.engine.document().clone();
-        let mut definition = custom_filter("unsharp_mask");
-        Arc::make_mut(&mut definition.program).label = "New library version".into();
-        let package = package_json(s.effect_catalog.categories().to_vec(), vec![definition]);
-        s.load_effect_package(
-            &package,
-            |_| panic!(),
-            EffectInstallMode::Merge,
-        )
-        .unwrap();
-        s.request_document_close().unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
-        s.respond_document_close(id, CloseDecision::Save).unwrap();
-        let id = s.files.pending.as_ref().unwrap().0;
-        let project = s
-            .capture_project_save(
-                id,
-                DocumentLocation {
-                    uri: "fixture.capy".into(),
-                    name: "fixture.capy".into(),
-                },
-            )
-            .unwrap();
-        let captured = Document::from_artwork((*project.artwork).clone()).unwrap();
-        let mut expected = document.clone();
-        expected.artwork.outputs.get_mut(expected.artwork.default_output).unwrap().context = captured.output().context.clone();
-        assert_live_artwork_eq(&captured, &expected);
-        assert!(s.state.filter_load.pending);
-        assert!(s.state.document_file.modified);
-        assert!(!s.state.document_file.close_ready);
-        s.complete_document_request(id, Ok(true)).unwrap();
-        assert!(s.state.filter_load.pending);
-        assert!(!s.state.document_file.modified);
-        assert!(s.state.document_file.close_ready);
-        assert_eq!(s.engine.document(), &document);
-    }
-
-    #[test]
-    fn startup_filter_library_does_not_rewrite_saved_programs() {
-        use layer_core::{EffectInstallMode};
-        use std::sync::Arc;
-        let mut s = session(Platform::Gtk);
-        insert_effect(&mut s, "unsharp_mask");
-        s.frame(0, 0).unwrap();
-        let document = s.engine.document().clone();
-        let handle=document.working.occurrence.unwrap();
-        let (_,application)=effects::effect_application(&document,handle).unwrap();
-        let original=application.program.clone();
-        let checkpoint = s.engine.checkpoint();
-        let mut definition = custom_filter("unsharp_mask");
-        Arc::make_mut(&mut definition.program).label = "New library version".into();
-        let package = package_json(s.effect_catalog.categories().to_vec(), vec![definition]);
-        s.load_effect_package(
-            &package,
-            |_| panic!(),
-            EffectInstallMode::Merge,
-        )
-        .unwrap();
-        assert!(
-            s.renderer_mut()
-                .validation
-                .as_ref()
-                .unwrap()
-                .retained_programs
-                .contains(&original)
-        );
-        s.renderer_mut().validation_result = Some(layer_render::EffectValidationResult {
-            request_id: s.state.filter_load.request_id,
-            result: Ok(()),
-        });
-        s.frame(1, 1).unwrap();
-        assert_eq!(s.engine.document(), &document);
-        assert_eq!(s.engine.checkpoint(), checkpoint);
-        assert_eq!(
-            s.effect_catalog.get("test:unsharp_mask").unwrap().label(),
-            &layer_core::ResourceLabel::from("New library version")
-        );
     }
 
     #[test]

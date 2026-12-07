@@ -243,7 +243,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::test_support::{Recorder, custom_filter, package_json};
+    use crate::session::test_support::{Recorder, add_custom_filters, custom_filter};
     use layer_core::Document;
     use layer_render::{BackendError, ReadbackImage};
 
@@ -289,13 +289,8 @@ mod tests {
         )
         .unwrap();
         session.frame(0, 0).unwrap();
-        let filters = LIVE.iter().map(|id| custom_filter(id)).collect();
-        let package = package_json(session.effect_catalog.categories().to_vec(), filters);
-        session.load_effect_package(&package, |_| panic!("inline package"), layer_core::EffectInstallMode::Merge).unwrap();
+        add_custom_filters(&mut session, LIVE.iter().map(|id| custom_filter(id)).collect());
         session.frame(1, 1).unwrap();
-        let request = session.renderer_mut().validation.take().unwrap();
-        session.renderer_mut().validation_result = Some(layer_render::EffectValidationResult { request_id: request.request_id, result: Ok(()) });
-        session.frame(2, 2).unwrap();
         assert!(session.filter_previews_idle());
         session
     }

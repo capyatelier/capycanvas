@@ -162,7 +162,6 @@ fn panel_context_stamp(snap: &UiSnapshot, panel: layer_ui::Panel) -> u64 {
         Panel::Layers => ctk::hash_key(layer),
         Panel::Properties => ctk::hash_key((snap.document.layer_properties.layer, snap.document.layer_properties.epoch)),
         Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) => snap.toolbar_context_generation,
-        Panel::Adjustments | Panel::FilterTypes => snap.filter_catalog_revision,
         _ => 0,
     };
     ctk::hash_key((snap.document.document_file.epoch, snap.layout.workspace_id.as_deref(), target))

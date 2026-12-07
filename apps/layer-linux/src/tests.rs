@@ -913,7 +913,6 @@ fn native_document_files() {
             pump(20);
             if w.gpu.borrow().as_ref().is_some_and(|g| {
                 g.session.engine().backend().startup.complete
-                    && !g.session.state().filter_load.pending
                     && !g.session.engine().has_pending_document_edits()
             }) {
                 return;
@@ -4108,91 +4107,6 @@ fn native_tool_and_color_panels() {
     }
     w.window.close();
     pump(50);
-}
-
-#[test]
-#[ignore = "private Wayland display and GPU"]
-fn native_runtime_filter_packages() {
-    let app = native_test_app("art.capycanvas.RuntimeFilters");
-    let w = fixture_workspace(&app);
-    w.window.present();
-    pump(900);
-    let load = |path: &str, mode| {
-        crate::canvas::load_filter_directory(
-            &mut ui_session_mut(&w),
-            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path),
-            mode,
-        )
-        .unwrap();
-        w.wake();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while state(&w).filter_load.pending && Instant::now() < deadline {
-            pump(20);
-        }
-        assert!(!state(&w).filter_load.pending);
-        assert!(
-            state(&w).filter_load.error.is_none(),
-            "{:?}",
-            state(&w).filter_load.error
-        );
-    };
-    let bundled = layer_core::bundled_effect_catalog().filters().len();
-    load("../../assets/filters", layer_core::EffectInstallMode::Merge);
-    assert_eq!(state(&w).adjustments.len(), bundled);
-    load(
-        "../../examples/filters/tent-blur",
-        layer_core::EffectInstallMode::Merge,
-    );
-    assert_eq!(state(&w).adjustments.len(), bundled + 1);
-    let checker = layer_core::color::source::rgba8_source([1024, 768], |x, y| {
-        if (x / 32 + y / 32) % 2 == 0 {
-            [230, 50, 80, 255]
-        } else {
-            [30, 160, 220, 255]
-        }
-    });
-    ui_session_mut(&w)
-        .import_layer_source("Runtime checker", std::sync::Arc::unwrap_or_clone(checker))
-        .unwrap();
-    w.wake();
-    pump(100);
-    w.dispatch(UiAction::FilterPicker {
-        action: layer_ui::FilterPickerAction::Category {
-            category: Some("examples".into()),
-        },
-    });
-    w.dispatch(UiAction::SelectPanelTab {
-        group: 8,
-        panel: Panel::Adjustments,
-    });
-    pump(300);
-    named::<gtk::Button>(w.effects.adjustments.upcast_ref(), "adjustment-example:tent_blur")
-    .emit_clicked();
-    pump(300);
-    let view = state(&w).layer_properties;
-    assert_eq!(view.description, "Tent Blur");
-    assert_eq!(view.controls[0].label, "Radius");
-    assert!(view.enabled);
-    w.dispatch(UiAction::Effect {
-        action: layer_ui::EffectAction::Set {
-            layer: view.layer.unwrap(),
-            key: "radius".into(),
-            value: layer_core::EffectValue::Number(9.),
-        },
-    });
-    pump(150);
-    load(
-        "../../examples/filters/tent-blur",
-        layer_core::EffectInstallMode::Replace,
-    );
-    assert_eq!(
-        state(&w).layer_properties.controls[0].value,
-        layer_core::EffectValue::Number(9.)
-    );
-    let dir = artifact_dir("../../artifacts/ui/runtime-filters-gtk");
-    crate::capture(&w, &format!("{dir}/runtime-properties.png"));
-    w.window.close();
-    pump(80);
 }
 
 #[test]

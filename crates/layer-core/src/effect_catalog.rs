@@ -1,5 +1,3 @@
-//! Runtime custom-filter packages. Hosts supply bytes; shared code reserves
-//! built-in identities and stages catalog updates without editing documents.
 use crate::{EffectInstance, EffectProgram, EffectShader, EffectValue, EffectView};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -118,9 +116,9 @@ pub struct EffectPackage {
     pub filters: Vec<EffectDefinition>,
 }
 impl EffectPackage {
-    pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
-    pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
-    pub const MAX_MODULES_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_MODULE_BYTES: usize = 1024 * 1024;
+    const MAX_MODULES_BYTES: usize = 16 * 1024 * 1024;
     pub fn parse(json: &str) -> Result<Self, String> {
         if json.len() > Self::MAX_MANIFEST_BYTES {
             return Err("Filter manifest is too large".into());
@@ -133,8 +131,6 @@ impl EffectPackage {
         package.module_names()?;
         Ok(package)
     }
-    /// Manifest-local filenames only: a package cannot request arbitrary paths
-    /// from a native host or fetch a different origin through its module list.
     pub fn module_names(&self) -> Result<Vec<Arc<str>>, String> {
         let mut names = Vec::new();
         for filter in &self.filters {
@@ -209,15 +205,6 @@ impl EffectPackage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectInstallMode {
-    Add,
-    Replace,
-    /// Update custom IDs and add new ones. Omitted IDs stay.
-    Merge,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct EffectCatalog {
     categories: Vec<EffectCategory>,
@@ -232,49 +219,6 @@ impl EffectCatalog {
     }
     pub fn get(&self, id: &str) -> Option<&EffectDefinition> {
         self.filters.iter().find(|f| f.id() == id)
-    }
-    /// Build a candidate without mutating the published catalog. The host must
-    /// also validate shader interfaces/device compilation before publication.
-    pub fn stage(&self, package: EffectCatalog, mode: EffectInstallMode) -> Result<Self, String> {
-        let mut candidate = self.clone();
-        for category in package.categories {
-            if let Some(builtin)=bundled_effect_catalog().categories().iter().find(|c|c.id==category.id) {
-                if builtin!=&category {return Err("Reserved built-in filter category".into());}
-            } else if !matches!(category.label,ResourceLabel::Literal(_)) {return Err("Custom categories require literal labels".into());}
-            match candidate
-                .categories
-                .iter_mut()
-                .find(|c| c.id == category.id)
-            {
-                Some(old) if *old == category => {}
-                Some(old) if !matches!(mode, EffectInstallMode::Add) => *old = category,
-                Some(_) => return Err("Conflicting filter category".into()),
-                None => candidate.categories.push(category),
-            }
-        }
-        for filter in package.filters {
-            if let Some(builtin) = bundled_effect_catalog().get(filter.id()) {
-                if matches!(mode,EffectInstallMode::Add) || filter != *builtin { return Err(format!("Reserved built-in filter ID: {}", filter.id())); }
-                continue;
-            }
-            if filter.program.kind == crate::EffectKind::Texture || !filter.presets.is_empty()
-                || filter.program.parameters.iter().any(|p| p.kind == crate::EffectParameterKind::Texture) {
-                return Err("Texture programs are built in".into());
-            }
-            if !filter.program.literal_labels() { return Err("Custom filters require literal labels".into()); }
-            if let Some(old) = candidate.filters.iter_mut().find(|f| f.id() == filter.id()) {
-                if matches!(mode, EffectInstallMode::Add) {
-                    return Err(format!("Filter ID already exists: {}", filter.id()));
-                }
-                *old = filter;
-            } else if matches!(mode, EffectInstallMode::Replace) {
-                return Err(format!("Cannot replace missing filter: {}", filter.id()));
-            } else {
-                candidate.filters.push(filter);
-            }
-        }
-        candidate.validate()?;
-        Ok(candidate)
     }
     fn validate(&self) -> Result<(), String> {
         if self.filters.len() > 1024 || self.categories.len() > 64 {
@@ -395,72 +339,6 @@ mod tests {
             copy, instance,
             "resolved programs remain self-contained in documents"
         );
-    }
-    #[test]
-    fn explicit_add_replace_and_failed_staging_leave_catalog_untouched() {
-        let original = disk_catalog();
-        assert!(
-            original
-                .stage(disk_catalog(), EffectInstallMode::Add)
-                .is_err()
-        );
-        let mut custom = disk_catalog();
-        custom.filters.retain(|f| f.id() == "gaussian_blur");
-        custom.filters[0].program=custom_program("gaussian_blur");
-        let p = Arc::make_mut(&mut custom.filters[0].program);
-        p.id = "user:custom".into();
-        p.label = "Custom kernel".into();
-        assert!(
-            original
-                .stage(custom.clone(), EffectInstallMode::Replace)
-                .is_err()
-        );
-        let added = original
-            .stage(custom.clone(), EffectInstallMode::Add)
-            .unwrap();
-        assert!(original.get("user:custom").is_none());
-        assert_eq!(added.filters().len(), original.filters().len() + 1);
-        Arc::make_mut(&mut custom.filters[0].program).label = "Updated kernel".into();
-        let replaced = added
-            .stage(custom.clone(), EffectInstallMode::Replace)
-            .unwrap();
-        assert_eq!(
-            replaced.get("user:custom").unwrap().label(),
-            &ResourceLabel::from("Updated kernel")
-        );
-        assert_eq!(added.get("user:custom").unwrap().label(), &ResourceLabel::from("Custom kernel"));
-        Arc::make_mut(&mut custom.filters[0].program).abi = 999;
-        assert!(added.stage(custom, EffectInstallMode::Replace).is_err());
-        assert_eq!(
-            added.get("user:custom").unwrap().program.abi,
-            crate::EFFECT_ABI
-        );
-    }
-    #[test]
-    fn resource_catalog_merge_updates_and_adds_without_changing_the_fallback() {
-        let original = disk_catalog();
-        let fallback = original.filters().to_vec();
-        let mut resources = original.clone();
-        let mut added = resources.get("gaussian_blur").unwrap().clone();
-        added.program=custom_program("gaussian_blur");
-        Arc::make_mut(&mut added.program).id = "user:new_kernel".into();
-        resources.filters.push(added);
-        let merged = original.stage(resources, EffectInstallMode::Merge).unwrap();
-        assert_eq!(merged.filters().len(), fallback.len() + 1);
-        assert!(merged.get("user:new_kernel").is_some());
-        assert_eq!(merged.filters()[0],original.filters()[0]);
-        assert_eq!(original.filters(), fallback.as_slice());
-        assert_ne!(original.filters()[0].label(), &ResourceLabel::from("Updated filter"));
-    }
-    #[test]
-    fn builtin_ids_reject_package_overrides_in_every_install_mode() {
-        let original=disk_catalog();
-        let mut replacement=original.clone();
-        replacement.filters.retain(|f|f.id()=="curves");
-        Arc::make_mut(&mut replacement.filters[0].program).label="Custom curves".into();
-        for mode in [EffectInstallMode::Add,EffectInstallMode::Replace,EffectInstallMode::Merge] {
-            assert!(original.stage(replacement.clone(),mode).is_err());
-        }
     }
     #[test]
     fn resource_message_references_are_explicit_and_structurally_bounded() {

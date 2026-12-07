@@ -38,8 +38,6 @@ pub(crate) struct Recorder {
     pub(crate) liquify_amount_batches: Vec<f32>,
     pub(crate) dabs: usize,
     pub(crate) composites: usize,
-    pub(crate) validation: Option<layer_render::EffectValidationRequest>,
-    pub(crate) validation_result: Option<layer_render::EffectValidationResult>,
     pub(crate) sample_requests: Vec<layer_render::ColorSampleRequest>,
     pub(crate) sample_reply: Option<layer_render::ColorSample>,
     pub(crate) selection_updates: Vec<layer_render::SelectionPaint>,
@@ -271,16 +269,6 @@ impl CanvasRenderer for Recorder {
     }
     fn take_color_sample(&mut self) -> Option<Result<layer_render::ColorSample, Self::Error>> {
         self.sample_reply.take().map(Ok)
-    }
-    fn request_effect_validation(
-        &mut self,
-        request: layer_render::EffectValidationRequest,
-    ) -> Result<bool, Self::Error> {
-        self.validation = Some(request);
-        Ok(true)
-    }
-    fn take_effect_validation(&mut self) -> Option<layer_render::EffectValidationResult> {
-        self.validation_result.take()
     }
     fn request_filter_previews(&mut self, request: FilterPreviewRequest) -> Result<bool, Self::Error> {
         if self.reject_filter_previews {
@@ -650,11 +638,15 @@ pub(crate) fn insert_effect(s: &mut UiSession<Recorder>, effect: &str) {
     s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: effect.into() } }).unwrap();
 }
 
-pub(crate) fn stage_candidate_library(s: &mut UiSession<Recorder>, catalog: &layer_core::EffectCatalog, label: &str, missing: &str) {
-    let mut filters = vec![custom_filter("unsharp_mask")];
-    std::sync::Arc::make_mut(&mut filters[0].program).label = label.into();
-    s.load_effect_package(&package_json(catalog.categories().to_vec(), filters),
-        |_| panic!("{missing}"), layer_core::EffectInstallMode::Merge).unwrap();
+pub(crate) fn add_custom_filters(s: &mut UiSession<Recorder>, filters: Vec<layer_core::EffectDefinition>) {
+    let catalog = s.effect_catalog.clone();
+    let mut definitions = catalog.filters().to_vec();
+    definitions.extend(filters);
+    let package = layer_core::EffectPackage::parse(&package_json(catalog.categories().to_vec(), definitions)).unwrap();
+    s.effect_catalog = package.resolve(|_| panic!("inline sources")).unwrap();
+    s.state.filter_catalog_revision = s.state.filter_catalog_revision.wrapping_add(1);
+    s.state.adjustments = effects::catalog(&s.effect_catalog, &s.state.filter_picker, &s.state.localization);
+    s.state.filter_categories = effects::categories(&s.effect_catalog, &s.state.localization);
 }
 
 pub(crate) fn tile_anchor(layout: &DockLayout, control: ToolbarControl) -> TileAnchor {

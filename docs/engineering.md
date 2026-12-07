@@ -224,16 +224,12 @@ the [GPU UI toolkit](ui/toolkit.md) lists its crates and the
 
 ## Extending the engine
 
-For a new effect, start with the
-[Tent Blur example](../examples/filters/tent-blur/README.md). Its JSON definition
-declares parameters, controls and sampling requirements. WGSL shaders prepare
-the weights and apply the blur. This kind of effect can be added without writing
-a Rust kernel or registering a new built-in filter ID.
-
-The loader validates a candidate package and its GPU resources before replacing
-the published catalog. The GTK reference app loads custom packages through
-`CAPY_FILTERS_DIR`; every other client uses the embedded catalog. There isn't an in-app shader editor, and adding a new brush engine is
-source work in `layer-engine` and `layer-render-wgpu`.
+A new effect is a JSON definition and WGSL shaders added to the bundled filter
+catalog, which every client embeds. The definition declares parameters, controls
+and sampling requirements; the shaders prepare any weights and apply the effect.
+This kind of effect needs no Rust kernel. There isn't an in-app shader editor,
+and adding a new brush engine is source work in `layer-engine` and
+`layer-render-wgpu`.
 
 Some filters need specialized controls and parameter preparation. Curves and
 Gradient Map use Rust to prepare exact curve segments and gradient stops for
@@ -241,8 +237,7 @@ their shaders to evaluate. Their implementation reaches beyond a JSON definition
 and shader pair.
 
 The [runtime filter contract](reference/runtime-filters.md#definitions-and-ownership)
-describes filter programs; [loading custom packages](reference/runtime-filters.md#use-without-rebuilding)
-covers host setup. For brushes, see [changing a brush](internals/brushes.md#changing-a-brush).
+describes filter programs. For brushes, see [changing a brush](internals/brushes.md#changing-a-brush).
 The [package map](../README.md#package-layout) links to the source entry points.
 
 ## Measuring the result

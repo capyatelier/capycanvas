@@ -202,7 +202,7 @@ pub use session::{
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
     ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, pending_close_confirm,
-    FilterLoadState, FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
+    FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };
 pub use stats::{StatRow, StatsView, stroke_recording_label};
@@ -1741,7 +1741,6 @@ pub struct UiState {
     pub filter_picker: FilterPickerState,
     pub filter_categories: Vec<FilterCategoryChoice>,
     pub filter_catalog_revision: u64,
-    pub filter_load: FilterLoadState,
     pub layer_properties: LayerPropertiesView,
     pub tabs: Vec<DocumentTab>,
     pub document_file: DocumentFileState,

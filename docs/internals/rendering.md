@@ -1194,16 +1194,14 @@ capture halos, damage and window budgets along actual dependency paths.
 
 A runtime filter consists of a JSON definition and WGSL shader code. The definition
 describes its parameters, inputs and execution requirements. Shared code validates
-it, supplies the control descriptions and prepares the GPU pipeline. The same runtime handles
-built-in and imported filters.
+it, supplies the control descriptions and prepares the GPU pipeline.
 
 Curves and Gradient Map retain specialized Rust interpolation and lookup-table
 preparation. They should not be used as examples of a filter that can be expressed
 entirely by adding a JSON/WGSL pair.
 
 The [runtime filter reference](../reference/runtime-filters.md) is the contract
-for implementing a filter. The [Tent Blur example](../../examples/filters/tent-blur)
-provides a small package to study.
+for implementing a filter.
 
 ## Shader fusion and intermediate images
 
@@ -1287,7 +1285,7 @@ Built-in filters ship that result as 480 × 80 lossy WebP files in
 [`assets/filter-previews`](../../assets/filter-previews). Every host
 shows them at the row's full width and the strip's 6:1 shape, decoding off the UI
 thread, so opening the drawer runs no GPU work. `AdjustmentChoice::bundled_preview` marks rows whose definition matches the
-built-in catalog. Installed and custom filters render live on the same tiles:
+built-in catalog. Filters without a bundled image render live on the same tiles:
 the renderer uploads them once in its working space, and the atlas draw
 box-filters each result down to the same 480 × 80 row. Filters that analyze
 their input build one private guide from the tiles and reuse it until the drawer

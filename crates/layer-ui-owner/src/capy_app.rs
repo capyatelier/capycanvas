@@ -43,8 +43,8 @@ pub fn tile_image_pool() -> TexturePoolSpec {
     TexturePoolSpec::LruPool { pool_id: TextureNamespace::TileImage.id(), base_texture_id: TextureNamespace::TileImage.texture_base(), capacity: 128 }
 }
 
-pub fn filter_preview_key(id: &str, revision: Option<u64>) -> TextureKey {
-    TextureKey { namespace: TextureNamespace::FilterPreview.id(), id: ctk::hash_key(id), sub_id: u64::from(revision.is_none()), revision: revision.unwrap_or_default() }
+pub fn filter_preview_key(id: &str) -> TextureKey {
+    TextureKey { namespace: TextureNamespace::FilterPreview.id(), id: ctk::hash_key(id), sub_id: 0, revision: 0 }
 }
 
 pub fn filter_preview_pool() -> TexturePoolSpec {
@@ -147,7 +147,6 @@ pub enum CapyUiEvent {
     SystemStatus(SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
     GesturePolicy(ctk::GesturePolicy),
-    FilterPreviewStatus { key: String, revision: u64, retained: Vec<Arc<str>> },
     WorkspaceCloseRecovery(bool),
     SessionRecovery(Option<Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>),
     ShowDrawings,
@@ -748,9 +747,6 @@ pub struct CapyCtkApp {
     waveform_revision: Option<u64>,
     navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
-    filter_preview_key: Option<String>,
-    filter_preview_revision: u64,
-    filter_preview_retained: Vec<Arc<str>>,
     filter_preview_dirty: bool,
     chrome: ChromePublisher,
     env_dark_override: Option<bool>,
@@ -772,9 +768,6 @@ impl CapyCtkApp {
             waveform_revision: None,
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
-            filter_preview_key: None,
-            filter_preview_revision: 0,
-            filter_preview_retained: Vec::new(),
             filter_preview_dirty: false,
             chrome: ChromePublisher {
                 chrome,
@@ -1120,15 +1113,8 @@ impl CtkApp for CapyCtkApp {
                     Some(TextureNamespace::BrushStamp) => false,
                     Some(TextureNamespace::StrokePad) if Some(key.id) == self.pad_token => self.host.set_brush_pad(Some(texture_id)),
                     Some(TextureNamespace::StrokePad) => false,
-                    Some(TextureNamespace::FilterPreview)
-                        if key.sub_id == 1 || (key.revision == self.filter_preview_revision
-                            && self.filter_preview_retained.iter().any(|id| ctk::hash_key(id.as_ref()) == key.id)) => {
-                        let changed = self.host.set_filter_preview_texture(key.id, key.sub_id == 1, key.revision, texture_id);
-                        self.filter_preview_dirty |= changed;
-                        changed
-                    }
                     Some(TextureNamespace::FilterPreview) => {
-                        let changed = self.host.discard_filter_preview_slot(texture_id);
+                        let changed = self.host.set_filter_preview_texture(key.id, texture_id);
                         self.filter_preview_dirty |= changed;
                         changed
                     }
@@ -1195,16 +1181,6 @@ impl CtkApp for CapyCtkApp {
                     CapyUiEvent::CanvasCursorHint(cursor) => {
                         self.host.set_canvas_cursor_hint(cursor);
                         AppDirty::default()
-                    }
-                    CapyUiEvent::FilterPreviewStatus { key, revision, retained } => {
-                        let changed = self.filter_preview_key.as_ref() != Some(&key)
-                            || self.filter_preview_revision != revision || self.filter_preview_retained != retained;
-                        self.filter_preview_key = Some(key);
-                        self.filter_preview_revision = revision;
-                        self.filter_preview_retained = retained;
-                        let removed = self.host.retain_filter_previews(revision, &self.filter_preview_retained);
-                        self.filter_preview_dirty |= changed || removed;
-                        AppDirty { rebuild: changed || removed, ..Default::default() }
                     }
                     CapyUiEvent::SystemStatus(status) => {
                         let changed = self.host.set_system_status(status);
@@ -1340,18 +1316,13 @@ impl CtkApp for CapyCtkApp {
             if !pad { self.host.set_brush_pad(None); }
             actions.push(CapyAction(OwnerMsg::SetBrushPad(self.pad_token)));
         }
-        let catalog_rev = self.host.snapshot().map_or(0, |snap| snap.filter_catalog_revision);
         let mut visible = built.panels.requested_filter_previews;
         visible.truncate(64);
-        if self.filter_preview_dirty || self.filter_preview_demand.visible != visible
-            || (!visible.is_empty() && self.filter_preview_demand.catalog_rev != catalog_rev)
-        {
+        if self.filter_preview_dirty || self.filter_preview_demand.visible != visible {
             self.filter_preview_dirty = false;
             let demand = FilterPreviewDemand {
-                cached_custom: self.filter_preview_retained.iter().filter(|id| self.host.filter_preview_texture(id, false).is_some()).cloned().collect(),
-                cached_bundled: visible.iter().filter(|id| self.host.filter_preview_texture(id, true).is_some()).cloned().collect(),
-                visible, catalog_rev,
-                cache_key: self.filter_preview_key.clone(),
+                cached: visible.iter().filter(|id| self.host.filter_preview_texture(id).is_some()).cloned().collect(),
+                visible,
             };
             if demand != self.filter_preview_demand {
                 self.filter_preview_demand = demand.clone();

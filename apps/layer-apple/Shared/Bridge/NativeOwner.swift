@@ -596,7 +596,7 @@ final class NativeOwner: @unchecked Sendable {
         @Sendable func poll() {
             // Inspection validates a committed snapshot in Rust; it does not
             // wait for unrelated filter-library compilation or block drawing.
-            let ready = kind == .lookup || kind == .clip ? 0 : kind == .save ? capy_apple_prepare_recovery(nativeValue(handle), FrameTrace.now()) : capy_apple_project_ready(nativeValue(handle))
+            let ready = kind == .save ? capy_apple_prepare_recovery(nativeValue(handle), FrameTrace.now()) : 0
             if ready == 1 {
                 if DispatchTime.now() < deadline { queue.asyncAfter(deadline: .now() + .milliseconds(16), execute: poll) }
                 else { completion(nil, "Document preparation timed out") }
@@ -719,8 +719,7 @@ final class NativeOwner: @unchecked Sendable {
         let deadline = DispatchTime.now() + .seconds(30)
         @Sendable func poll() {
             var pointer: UInt64 = 0
-            let ready = capy_apple_project_ready(nativeValue(handle))
-            let result = ready == 1 ? 0 : capy_apple_export_task(nativeValue(handle), UInt32(id), FrameTrace.now(), &pointer)
+            let result = capy_apple_export_task(nativeValue(handle), UInt32(id), FrameTrace.now(), &pointer)
             if result < 0 { completion(nil, takeNativeText(capy_apple_error(nativeValue(handle))) ?? "Export failed") }
             else if let pointer = nativeHandle(pointer) { completion(NativeProjectTask(pointer), nil) }
             else if DispatchTime.now() >= deadline { completion(nil, "The canvas is not ready to export") }

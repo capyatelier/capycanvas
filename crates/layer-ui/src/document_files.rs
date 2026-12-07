@@ -1234,15 +1234,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.document_interaction_idle_reason(false).map_or(Ok(()), |reason| Err(reason.message(self.localization()).to_string()))
     }
     pub fn document_idle_reason(&self) -> Option<DocumentIdleReason> {
-        self.document_interaction_idle_reason(false).or_else(|| self.pending_filters.is_some().then_some(DocumentIdleReason::CanvasOperation))
+        self.document_interaction_idle_reason(false)
     }
     pub(crate) fn require_proof_idle(&self) -> Result<(), crate::ColorFeatureError> {
         self.document_idle_reason().map_or(Ok(()), |reason| Err(reason.into()))
     }
 
-    /// Catalog validation owns private GPU work and cannot change document
-    /// or workspace values. Closing and immutable saves may proceed, including
-    /// their unsaved-changes decisions. Replacing the document still waits.
     pub fn require_document_snapshot_idle(&self) -> Result<(), String> {
         if self.painted_selections.busy() { return Err(FileFailure::SelectionCapture.message(self.localization())); }
         self.require_document_interaction_idle()?;
@@ -1253,7 +1250,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         (self.operation.active() || self.objects.placing()) && self.require_action_idle().is_ok()
     }
     pub(super) fn require_action_idle(&self) -> Result<(), String> {
-        self.document_interaction_idle_reason(true).or_else(|| self.pending_filters.is_some().then_some(DocumentIdleReason::CanvasOperation))
+        self.document_interaction_idle_reason(true)
             .map_or(Ok(()), |reason| Err(reason.message(self.localization()).to_string()))
     }
 

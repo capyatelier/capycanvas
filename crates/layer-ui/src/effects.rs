@@ -1707,7 +1707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
-    use layer_core::{EffectCatalog, EffectInstallMode, EffectPackage};
+    use layer_core::{EffectCatalog, EffectPackage};
 
     #[test]
     fn properties_titles_identify_nonpaint_layers_without_repeating_matching_names() {
@@ -1800,32 +1800,6 @@ mod resource_tests {
             assert_eq!(before.gpu_parameters(layer_core::color::RgbSpace::Srgb).unwrap(),
                 bundled.get("curves").unwrap().preview().unwrap().gpu_parameters(layer_core::color::RgbSpace::Srgb).unwrap());
         }
-    }
-
-    #[test]
-    fn resource_custom_literal_definition_survives_localization_and_serialization() {
-        let l = Localizer::shared(UiLanguage::Japanese);
-        let mut replacement = package();
-        replacement.filters=vec![crate::session::test_support::custom_filter("curves")];
-        let program = Arc::make_mut(&mut replacement.filters[0].program);
-        program.label = "私の \"曲線\" {名前} 🎨".into();
-        let parameters = Arc::make_mut(&mut program.parameters);
-        parameters[0].label = "한글 설정".into();
-        parameters[0].section = Some("我的分组".into());
-        let candidate = layer_core::bundled_effect_catalog()
-            .stage(resolve(replacement), EffectInstallMode::Add).unwrap();
-        validate_catalog_labels(&candidate, &l).unwrap();
-        let picker = FilterPickerState { search: Some("曲".into()), ..FilterPickerState::new(&l) };
-        let choices = catalog(&candidate, &picker, &l);
-        let choices:Vec<_>=choices.into_iter().filter(|c|c.id.as_ref()=="test:curves").collect();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(&*choices[0].label, "私の \"曲線\" {名前} 🎨");
-        let instance = EffectInstance::new(candidate.get("test:curves").unwrap().program());
-        let copy: EffectInstance = serde_json::from_str(&serde_json::to_string(&instance).unwrap()).unwrap();
-        assert_eq!(copy, instance);
-        let control = control(7, &copy.program.parameters[0], copy.values[0].clone(), &l).unwrap();
-        assert_eq!(control.label, "한글 설정");
-        assert_eq!(control.section.as_deref(), Some("我的分组"));
     }
 
     #[test]

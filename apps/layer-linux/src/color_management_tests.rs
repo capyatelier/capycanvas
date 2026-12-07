@@ -8,7 +8,6 @@ fn sdr_ready(w: &Rc<Workspace>) {
         if w.gpu.borrow().as_ref().is_some_and(|g| {
             g.session.engine().backend().startup.complete
                 && g.session.state().workspace_ready
-                && !g.session.state().filter_load.pending
                 && !g.session.engine().has_pending_document_edits()
         }) {
             return;

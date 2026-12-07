@@ -3,13 +3,13 @@
 [Linux development](../../docs/development/linux.md)
 
 `capycanvas-git/` contains the AUR recipe and `.SRCINFO`. It builds upstream Git
-with desktop integration, runtime filters, original license notices and a private
+with desktop integration, original license notices and a private
 patched GTK 4.24.1, GLib 2.90.1 and Pango 1.58.2 runtime. A Wayland session and a
 hardware Vulkan driver are required; older system GTK libraries remain untouched.
 
 The recipe downloads checksum-pinned GTK, GLib, Pango and codec sources through makepkg.
 `prepare()` fetches Rust dependencies and original license notices; compilation
-and checks run offline. Filters install under `/usr/share/capycanvas/filters`.
+and checks run offline.
 The native packager strips application debug data; makepkg preserves the bundled
 GTK library so its installed checksum manifest remains valid.
 makepkg's LTO is disabled because bundled SQLite's GCC objects cannot link with

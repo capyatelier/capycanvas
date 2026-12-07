@@ -223,7 +223,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn can_switch_document(&self) -> bool {
         self.document_switch_interaction_idle(self.rendering_suspended, &[])
-            && (self.rendering_suspended || self.pending_filters.is_none() && self.document_interaction_idle_reason_for_switch(true,true).is_none())
+            && (self.rendering_suspended || self.document_interaction_idle_reason_for_switch(true,true).is_none())
     }
     pub fn prepare_document_switch(&mut self) -> Result<DocumentSwitch, String> {
         let switch = self.hold_document_switch()?;
@@ -489,11 +489,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.input_pending = false;
         self.pen_contact = false;
         self.discard_render_requests();
-        if self.pending_filters.take().is_some() {
-            self.state.filter_load.pending = false;
-            self.state.filter_load.error =
-                Some("Filter validation stopped because painting is unavailable".into());
-        }
         self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
         self.rendering_suspended = true;
         self.storage_activity.set_busy(false);self.storage_activity.touch();
@@ -530,19 +525,12 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Retain document history, tool settings, camera and workspace. GPU-only
     /// readbacks are cancelled; pending filter validation resumes from retained
     /// source bytes before it can publish a catalog or edit.
-    pub fn replace_renderer(&mut self, mut renderer: R) -> Result<(R, UiChange), String> {
+    pub fn replace_renderer(&mut self, renderer: R) -> Result<(R, UiChange), String> {
         self.release_switch_contacts();
         if (!self.engine.document().artwork.objects.is_empty() || self.engine.document().artwork.paint.iter().any(|(_, _, source)| source.base.is_some()))
             && !renderer.supports_tiled_sources()
         {
             return Err("The replacement renderer does not support tiled photo documents".into());
-        }
-        if let Some(pending) = &self.pending_filters
-            && !renderer
-                .request_effect_validation(pending.validation.clone())
-                .map_err(error)?
-        {
-            return Err("The replacement GPU could not resume filter validation".into());
         }
         // Capture failures can arrive after suspension, while the old GPU is
         // being retired. Recheck before allowing its history onto a new device.
@@ -564,9 +552,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.set_host_error(None);
         }
         self.rendering_suspended = false;
-        if let Some(pending) = &mut self.pending_filters {
-            pending.validated = false;
-        }
         self.refresh_commands();
         let transition = self.begin_canvas_transition();
         self.preparation_context = None;
@@ -985,22 +970,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_can_park_while_private_filter_validation_blocks_switching() {
-        let mut drawing = session(Platform::Gtk);
-        drawing.frame(0, 0).unwrap();
-        let package = package_json(drawing.effect_catalog.categories().to_vec(), vec![custom_filter("unsharp_mask")]);
-        drawing.load_effect_package(&package, |_| panic!("inline package"), layer_core::EffectInstallMode::Merge).unwrap();
-        assert!(drawing.pending_filters.is_some());
-        assert!(!drawing.can_switch_document());
-        assert!(!drawing.can_park_document());
-        drawing.request_session_close().unwrap();
-        assert!(!drawing.can_switch_document());
-        assert!(drawing.can_park_document());
-        drawing.park_document().unwrap();
-        assert!(drawing.rendering_suspended());
-    }
-
-    #[test]
     fn reactivation_keeps_the_drawing_camera_exactly_until_the_window_changes() {
         let mut drawing = session(Platform::Gtk);
         drawing.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
@@ -1309,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_clears_gpu_waits_and_resumes_filter_validation() {
+    fn replacement_clears_gpu_waits() {
         let mut s = UiSession::new(
             Recorder::default(),
             Document::new(layer_core::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }),
@@ -1322,41 +1291,7 @@ mod tests {
             .queue(layer_render::ColorSampleSource::Composite, [10, 10]);
         s.eyedropper.poll(s.engine.backend_mut(), layer_core::color::RgbSpace::Srgb).unwrap();
         assert!(s.eyedropper.busy());
-        let original = s.effect_catalog.clone();
-        stage_candidate_library(&mut s, &original, "Recovered candidate", "resolved sources");
-        assert!(s.state.filter_load.pending);
-        let original_validation = s.engine.backend().validation.as_ref().unwrap().clone();
-        assert_eq!(original_validation.programs.len(), 1);
         s.replace_renderer(Recorder::default()).unwrap();
-        assert!(s.state.filter_load.pending);
-        let resumed = s.engine.backend().validation.as_ref().unwrap();
-        assert!(std::sync::Arc::ptr_eq(
-            &resumed.programs[0],
-            &original_validation.programs[0]
-        ));
-        let request = resumed.request_id;
-        assert_eq!(request, s.state.filter_load.request_id);
-        s.renderer_mut().validation_result = Some(layer_render::EffectValidationResult {
-            request_id: request,
-            result: Ok(()),
-        });
-        s.frame(1, 1).unwrap();
-        assert!(
-            s.state.filter_load.pending,
-            "publication waits for reconstruction replay"
-        );
-        assert_eq!(s.effect_catalog.filters(), original.filters());
-        s.frame(2, 2).unwrap();
-        assert!(!s.state.filter_load.pending);
-        assert!(s.state.filter_load.error.is_none());
-        assert_eq!(
-            s.effect_catalog
-                .get(&original_validation.programs[0].id)
-                .unwrap()
-                .program
-                .label,
-            layer_core::ResourceLabel::from("Recovered candidate")
-        );
         assert!(!s.eyedropper.busy());
         s.eyedropper
             .queue(layer_render::ColorSampleSource::Composite, [10, 10]);
@@ -1365,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn suspension_cancels_transform_and_filter_candidate_without_changing_sources() {
+    fn suspension_cancels_transform_without_changing_sources() {
         let mut s = UiSession::new(
             sources(),
             Document::new(layer_core::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }),
@@ -1377,16 +1312,10 @@ mod tests {
         s.frame(0, 0).unwrap();
         let document = s.engine.document().clone();
         let imported = document.working.occurrence.unwrap();
-        let catalog = s.effect_catalog.clone();
-        stage_candidate_library(&mut s, &catalog, "Unpublished candidate", "owned sources");
         invoke(&mut s, CommandId::ScaleRotate);
         assert!(s.operation.active());
-        assert!(s.state.filter_load.pending);
         s.suspend_renderer().unwrap();
         assert!(!s.operation.active());
-        assert!(!s.state.filter_load.pending);
-        assert!(s.state.filter_load.error.is_some());
-        assert_eq!(s.effect_catalog.filters(), catalog.filters());
         assert_eq!(s.engine.document(), &document);
         let recovered = s.capture_artwork().unwrap();
         let paint = match document.scene().occurrence(imported).unwrap().content { OccurrenceContent::Paint(paint) => paint, _ => unreachable!() };

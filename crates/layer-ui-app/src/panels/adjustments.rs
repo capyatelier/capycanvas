@@ -107,7 +107,7 @@ impl PanelModule for AdjustmentsPanel {
                     if visible {
                         ctx.output.requested_filter_previews.push(item.id.clone());
                     }
-                    let texture = ctx.shared.filter_preview_texture(&item.id, item.bundled_preview);
+                    let texture = ctx.shared.filter_preview_texture(&item.id);
                     let (prev_r, ir, tr) = paint_adjustment_item_row(&mut ctx.paint, ctx.theme, r, item, state, texture);
                     ctx.record(ElementKind::ListRow, r, None);
                     ctx.record(ElementKind::CustomDrawing, prev_r, None);

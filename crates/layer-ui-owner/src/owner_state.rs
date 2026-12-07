@@ -8,10 +8,7 @@ use std::sync::{Arc, mpsc};
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct FilterPreviewDemand {
     pub visible: Vec<Arc<str>>,
-    pub catalog_rev: u64,
-    pub cache_key: Option<String>,
-    pub cached_custom: Vec<Arc<str>>,
-    pub cached_bundled: Vec<Arc<str>>,
+    pub cached: Vec<Arc<str>>,
 }
 
 pub struct DecodedFilterPreview {
@@ -132,7 +129,7 @@ pub enum OwnerMsg {
     BrushPixelsReady(BrushPixelsReady),
     TileImageReady(ctk_runtime::state::CompMsg),
     SetFilterPreviewDemand(FilterPreviewDemand),
-    DecodedFilterPreviews { revision: Option<u64>, rows: Vec<DecodedFilterPreview> },
+    DecodedFilterPreviews { rows: Vec<DecodedFilterPreview> },
     SetWaveform(Option<layer_ui::snapshot::WaveformRequest>),
     SetNavigator(Option<layer_ui_kit::components::charts::NavigatorOverviewSpec>),
     WaveformPrepared { revision: u64, pixels: Option<([u32; 2], Vec<u8>)> },

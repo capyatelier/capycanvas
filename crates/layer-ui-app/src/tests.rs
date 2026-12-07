@@ -10127,7 +10127,7 @@ fn photo_filters_scene(filtered: bool) -> (crate::BuiltScene, crate::WorkspaceIn
     let choice = snap.document.adjustments.first().expect("first visible filter").clone();
     let mut host = WorkspaceHost::new();
     for (index, item) in snap.document.adjustments.iter().enumerate() {
-        host.set_filter_preview_texture(ctk::hash_key(item.id.as_ref()), item.bundled_preview, 1, 23_456 + index as u64);
+        host.set_filter_preview_texture(ctk::hash_key(item.id.as_ref()), 23_456 + index as u64);
     }
     host.update_snapshot(snap, 0);
     let (scene, inventory) = host.build_scene_with_inventory(viewport, 1., Some(true), 0);

@@ -175,47 +175,6 @@ fn zero_pixel_periods_and_large_lengths_render_finite_pixels() {
 }
 
 #[test]
-fn runtime_manifest_loads_a_new_filter_and_its_preparation() {
-    let directory =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/filters/tent-blur");
-    let manifest = std::fs::read_to_string(directory.join("manifest.json")).unwrap();
-    let catalog = layer_core::EffectPackage::parse(&manifest)
-        .unwrap()
-        .resolve(|name| {
-            std::fs::read_to_string(directory.join(name))
-                .map(Arc::from)
-                .map_err(|e| e.to_string())
-        })
-        .unwrap();
-    let definition = catalog.get("example:tent_blur").unwrap();
-    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let base = setup(EXTENT);
-    submit(
-        &mut r,
-        EXTENT,
-        &base,
-        0.,
-        true,
-        true,
-        None,
-    );
-    let original = image(&mut r);
-    let (mut document,target)=filtered(&base,filter(definition));
-    submit(&mut r, EXTENT, &document, 0., false, true, None);
-    assert_ne!(image(&mut r), original);
-    assert_eq!(r.scene.as_ref().unwrap().effects.preparation_count(), 1);
-    set_effect(&mut document,target,"radius",EffectValue::Number(0.));
-    submit(&mut r, EXTENT, &document, 0., false, true, None);
-    assert!(
-        image(&mut r)
-            .iter()
-            .zip(original)
-            .all(|(a, b)| a.abs_diff(b) <= 1)
-    );
-    assert_eq!(r.scene.as_ref().unwrap().effects.preparation_count(), 2);
-}
-
-#[test]
 fn entire_filter_catalog_renders_masks_freezes_and_animates() {
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).expect("physical GPU required");
     let base = setup(EXTENT);

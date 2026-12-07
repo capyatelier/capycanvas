@@ -49,7 +49,6 @@ fn check_gpu_failure_recovery(app: &adw::Application, color: layer_core::color::
         || {
             w.gpu.borrow().as_ref().is_some_and(|g| {
                 g.session.engine().backend().startup.complete
-                    && !g.session.state().filter_load.pending
             })
         },
         "canvas startup",

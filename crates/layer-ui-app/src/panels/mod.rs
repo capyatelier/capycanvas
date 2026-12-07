@@ -468,7 +468,7 @@ pub struct PanelSharedData {
     pub layer_thumbnails: HashMap<(u64, bool), (u64, u64)>,
     brush_swatches: HashMap<u32, BrushSwatch>,
     pub toolbar_stamp: Option<(u64, u32, u32, f32, f32)>,
-    pub filter_preview_textures: HashMap<(u64, bool), (u64, u64)>,
+    pub filter_preview_textures: HashMap<u64, u64>,
     pub waveform_texture: Option<(u64, u64, u32, u32)>,
     pub desired_waveform_key: Option<u64>,
     pub proof_texture_ready: bool,
@@ -488,8 +488,8 @@ impl PanelSharedData {
     pub(crate) fn brush_swatch_needs_request(&self, id: u32, generation: u64) -> bool {
         self.brush_swatches.get(&id).is_none_or(|slot| slot.image.is_none() || id >= layer_ui::OWN_BRUSH_FIRST && slot.generation != Some(generation))
     }
-    pub fn filter_preview_texture(&self, id: &str, bundled: bool) -> Option<u64> {
-        self.filter_preview_textures.get(&(ctk::hash_key(id), bundled)).map(|(_, texture)| *texture)
+    pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
+        self.filter_preview_textures.get(&ctk::hash_key(id)).copied()
     }
 }
 

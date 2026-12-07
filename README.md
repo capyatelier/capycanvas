@@ -181,11 +181,8 @@ show where we meet the targets and where we don't. The
 ## Contributing
 
 The idea of artists building their own tools is something we want people to
-actually try. For an effect shader, the [Tent Blur example](examples/filters/tent-blur)
-is a place to start. It defines a filter and its controls in JSON and WGSL,
-without adding a Rust kernel. The [extension guide](docs/engineering.md#extending-the-engine)
-covers how to load it. Building a new brush engine involves the shared code;
-the [brush guide](docs/internals/brushes.md#changing-a-brush) points to that.
+actually try. Building a new brush engine involves the shared code; the
+[brush guide](docs/internals/brushes.md#changing-a-brush) points to that.
 
 We also need help with interface design and testing the app with actual drawings.
 If a tool gets in the way of how you work, [tell us](https://github.com/capyatelier/capycanvas/issues)

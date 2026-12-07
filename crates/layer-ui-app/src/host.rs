@@ -720,25 +720,13 @@ impl WorkspaceHost {
     pub fn set_layer_thumbnail(&mut self, id: u64, mask: bool, rev: u64, tex: u64) -> bool {
         self.state.panels.set_layer_thumbnail(id, mask, rev, tex)
     }
-    pub fn filter_preview_texture(&self, id: &str, bundled: bool) -> Option<u64> {
-        self.state.panels.shared.filter_preview_texture(id, bundled)
+    pub fn filter_preview_texture(&self, id: &str) -> Option<u64> {
+        self.state.panels.shared.filter_preview_texture(id)
     }
-    pub fn discard_filter_preview_slot(&mut self, tex: u64) -> bool {
+    pub fn set_filter_preview_texture(&mut self, id: u64, tex: u64) -> bool {
         let shared = &mut self.state.panels.shared;
-        let before = shared.filter_preview_textures.len();
-        shared.filter_preview_textures.retain(|_, (_, existing)| *existing != tex);
-        shared.filter_preview_textures.len() != before
-    }
-    pub fn set_filter_preview_texture(&mut self, id: u64, bundled: bool, generation: u64, tex: u64) -> bool {
-        let shared = &mut self.state.panels.shared;
-        shared.filter_preview_textures.retain(|key, (_, existing)| *key == (id, bundled) || *existing != tex);
-        shared.filter_preview_textures.insert((id, bundled), (generation, tex)) != Some((generation, tex))
-    }
-    pub fn retain_filter_previews(&mut self, generation: u64, rows: &[std::sync::Arc<str>]) -> bool {
-        let shared = &mut self.state.panels.shared;
-        let before = shared.filter_preview_textures.len();
-        shared.filter_preview_textures.retain(|(id, bundled), (rev, _)| *bundled || (*rev == generation && rows.iter().any(|r| ctk::hash_key(r.as_ref()) == *id)));
-        shared.filter_preview_textures.len() != before
+        shared.filter_preview_textures.retain(|key, existing| *key == id || *existing != tex);
+        shared.filter_preview_textures.insert(id, tex) != Some(tex)
     }
     pub fn set_brush_pad(&mut self, texture: Option<u64>) -> bool {
         std::mem::replace(&mut self.state.brush_settings.pad, texture) != texture

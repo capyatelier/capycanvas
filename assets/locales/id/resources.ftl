@@ -491,7 +491,6 @@ resources-opacity = Opasitas
 
 resources-blend-mode = Mode baur
 
-resources-error-package-pending = Paket filter sedang divalidasi
 
 resources-error-invalid-curve-coordinate = Koordinat kurva tidak valid
 
@@ -515,7 +514,6 @@ resources-error-select-layer = Pilih lapisan terlebih dahulu
 
 resources-error-select-property-layer = Pilih lapisan ini sebelum mengedit propertinya
 
-resources-error-device-busy = GPU tidak tersedia atau sibuk memvalidasi filter
 
 resources-error-layer-locked = Lapisan ini dikunci
 
@@ -529,13 +527,10 @@ resources-error-unknown-layer = Lapisan tidak dikenal
 
 resources-error-unknown-property = Properti tidak dikenal
 
-resources-package-failed = Paket filter ini tidak dapat dimuat. Pilih paket lain.
 
-resources-package-conflict = Paket filter ini bertentangan dengan filter terpasang. Pilih paket dengan identitas berbeda atau ganti filter yang ada.
 
 resources-document-filter-conflict = Gambar ini sudah berisi filter berbeda dengan identitas yang sama.
 
-resources-package-validation-failed = Filter ini tidak dapat dijalankan pada perangkat grafis.
 
 resources-update-failed = Tidak dapat memperbarui { $name }.
 

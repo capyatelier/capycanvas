@@ -14,7 +14,6 @@ fn readiness_facts(w: &Rc<Workspace>) -> String {
         "frames_idle": g.session.engine().backend().frames_idle(),
         "suspended": g.session.rendering_suspended(),
         "paint_ready": g.session.engine().backend().paint_ready(g.session.engine().document(), g.session.engine().configured_brush(), false),
-        "filter_pending": g.session.state().filter_load.pending,
         "pending_edits": g.session.engine().has_pending_document_edits(),
     }));
     format!("workspace_ready={} busy={} accepts_input={} gpu={} servicing={} pending_open={} changing={} paused={} dialog={:?} status={:?} session={session:?}",
@@ -41,7 +40,6 @@ pub(crate) fn ready(w: &Rc<Workspace>) {
                         g.session.engine().configured_brush(),
                         g.session.engine().transform_preview().is_some(),
                     )
-                    && !g.session.state().filter_load.pending
                     && !g.session.engine().has_pending_document_edits()
             })
         {

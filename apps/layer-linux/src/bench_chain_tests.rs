@@ -198,7 +198,6 @@ impl Bench {
                 engine.metrics().frames > 0
                     && engine.backend().startup.complete
                     && engine.backend().paint_ready(engine.document(), engine.configured_brush(), engine.transform_preview().is_some())
-                    && !g.session.state().filter_load.pending
             })
     }
     fn check_host(&self) -> Outcome {
