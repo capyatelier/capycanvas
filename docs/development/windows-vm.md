@@ -18,7 +18,7 @@ The table below describes what the worktree's own VM can run without a GPU:
 | Runs in a VM | Needs a hardware GPU |
 | --- | --- |
 | `check`: the optimized build and the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests | `fixtures`: the GPU UI fixtures, `layer-render-wgpu` unit tests and `gpu-check` |
-| | `tools/performance` scripts, PresentMon, physical pens and touch screens, HDR output, multiple displays and visual parity captures |
+| | `tools/performance` scripts, PresentMon, physical pens and touch screens, HDR output and multiple displays |
 
 Requirements: x86_64 Linux with KVM, Python 3, about 150 GB of free disk space for
 the base image plus 10–30 GB for each VM, and network access. `setup` installs

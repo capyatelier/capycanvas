@@ -34,9 +34,8 @@ equal pixel size, and compares every pixel. It writes the raw difference, an
 amplified heatmap, a 50% overlay and JSON statistics, and exits with status 1 on
 failure. It never rescales, crops or masks.
 
-Native window captures record negotiated `colorimetry` (primaries, transfer,
-matrix and range as GStreamer enum values) in their existing same-stem JSON.
-For BT.709/gamma2.2 RGB
+A capture's same-stem JSON can declare its `colorimetry` (primaries, transfer,
+matrix and range as GStreamer enum values). For BT.709/gamma2.2 RGB
 captures with full or unspecified range, the comparator verifies the paired
 ICC profile's three single-gamma TRCs and D50-adapted sRGB colorants before
 using that same ICC transform for both images. Single-gamma `curv` and type-0
@@ -44,8 +43,7 @@ using that same ICC transform for both images. Single-gamma `curv` and type-0
 match [Skia's ICC fixed-point sRGB matrix](https://raw.githubusercontent.com/google/skia/main/include/core/SkColorSpace.h)
 within one s15Fixed16 unit. Unsupported declarations or mismatched profiles
 are refused. Undeclared untagged captures retain the reported sRGB assumption;
-older captures must be regenerated to record their encoding. PNG pixels and
-profiles are never changed by the capture metadata writer.
+older captures must be regenerated to record their encoding.
 
 Phone captures are a PNG and a same-stem JSON that names the capture's family,
 state, case, theme, text size and fixture. Compare candidates with a reference

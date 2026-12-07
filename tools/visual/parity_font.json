@@ -1,9 +1,0 @@
-{
-  "schema": 2,
-  "family": "Adwaita Sans",
-  "glyphs": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~°·×•…−—",
-  "columns": 20,
-  "cell": [20, 24],
-  "origin": [2, 18],
-  "styles": [[15019, 400], [15019, 500], [15019, 600], [15019, 700], [13517, 400], [12429, 400]]
-}
