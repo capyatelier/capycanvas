@@ -92,6 +92,18 @@ impl Drop for PendingSubmission {
     }
 }
 
+pub(crate) type WashClock = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+pub(crate) struct WashMark { clock: WashClock, submitted: std::sync::OnceLock<u64>, ahead: std::sync::Arc<std::sync::OnceLock<u64>>, done: std::sync::OnceLock<std::sync::Arc<std::sync::OnceLock<u64>>> }
+
+impl WashMark {
+    pub(crate) fn charged(&self) -> Option<u64> {
+        Some(self.done.get()?.get()?.saturating_sub((*self.submitted.get()?).max(*self.ahead.get()?)))
+    }
+}
+
+struct Chunk { commands: wgpu::CommandEncoder, wash: Option<std::sync::Arc<WashMark>>, drains: bool }
+
 pub(crate) struct CommandEncoder {
     submission: Option<PendingSubmission>,
     compute: Option<wgpu::ComputePass<'static>>,
@@ -99,7 +111,7 @@ pub(crate) struct CommandEncoder {
     prologue: Option<wgpu::CommandEncoder>,
     label: Option<String>,
     current: std::cell::OnceCell<wgpu::CommandEncoder>,
-    earlier: std::collections::VecDeque<wgpu::CommandEncoder>,
+    earlier: std::collections::VecDeque<Chunk>,
     passes: usize,
     total_passes: u64,
     wash_groups: u32,
@@ -109,6 +121,8 @@ pub(crate) struct CommandEncoder {
     wash_chunks: usize,
     previous_wash: [u32; 3],
     wash_limit: [u32; 2],
+    wash_clock: Option<WashClock>,
+    wash_mark: Option<std::sync::Arc<WashMark>>,
     resource_work: bool,
     completions: std::cell::RefCell<Vec<Box<dyn FnOnce()+Send>>>,
     latest: std::sync::Arc<std::sync::Mutex<LatestSubmission>>,
@@ -145,6 +159,8 @@ impl CommandEncoder {
             wash_chunks: 0,
             previous_wash: [0; 3],
             wash_limit: [Self::WASH_GROUPS, Self::WASH_VISITS],
+            wash_clock: None,
+            wash_mark: None,
             resource_work: false,
             completions: Default::default(),
             latest: device.latest_submission.clone(),
@@ -166,9 +182,35 @@ impl CommandEncoder {
     fn begin_pass(&mut self) {
         self.reserve_passes(1);
     }
+    fn end_wash(&mut self) {
+        if self.wash_mark.is_some() { self.split(false); }
+    }
+    fn stamp_on_done(&self, encoder: &wgpu::CommandEncoder, clock: WashClock) -> std::sync::Arc<std::sync::OnceLock<u64>> {
+        #[cfg(test)] crate::test_support::PassCounts {completion_callbacks:1,..Default::default()}.record();
+        let stamp = std::sync::Arc::new(std::sync::OnceLock::new());
+        let done = stamp.clone();
+        let complete = move |()| { let _ = done.set(clock()); };
+        #[cfg(not(target_arch="wasm32"))]
+        let complete = self.poll.callback(&self.device, complete);
+        #[cfg(target_arch="wasm32")]
+        let complete = self.loss.completion(complete);
+        encoder.on_submitted_work_done(move || complete(()));
+        stamp
+    }
+    fn open_wash(&mut self) {
+        let Some(clock) = self.wash_clock.clone() else { return };
+        if self.wash_mark.is_some() { return; }
+        if self.current.get().is_some() || self.earlier.is_empty() { self.split(false); }
+        let ahead = self.stamp_on_done(&self.earlier.back().unwrap().commands, clock.clone());
+        self.wash_mark = Some(std::sync::Arc::new(WashMark { clock, submitted: Default::default(), ahead, done: Default::default() }));
+    }
     /// Account for a bounded helper that records raw wgpu passes. Rotate before
     /// the helper so its complete batch fits the same command-buffer ceiling.
     pub fn reserve_passes(&mut self, count: usize) {
+        self.end_wash();
+        self.reserve(count);
+    }
+    fn reserve(&mut self, count: usize) {
         assert!(count <= Self::PASSES_PER_SUBMISSION);
         #[cfg(test)]
         crate::test_support::PassCounts {total:count as u64,..Default::default()}.record();
@@ -184,11 +226,15 @@ impl CommandEncoder {
     pub(crate) const WASH_VISITS: u32 = 4 * 1024 * 1024;
     pub(crate) const WASH_PAGES: u32 = 256;
 
-    fn rotate(&mut self) {
+    fn split(&mut self, drains: bool) {
         self.compute = None;
         self.current();
-        self.earlier.push_back(self.current.take().unwrap());
+        self.earlier.push_back(Chunk { commands: self.current.take().unwrap(), wash: self.wash_mark.take(), drains });
         self.passes = 0;
+    }
+
+    fn rotate(&mut self) {
+        self.split(true);
         if self.wash_groups != 0 { self.previous_wash = [self.wash_groups, self.wash_visits, self.wash_pages]; }
         self.wash_groups = 0;
         self.wash_pages = 0;
@@ -205,8 +251,16 @@ impl CommandEncoder {
             || bake && self.wash_pages == Self::WASH_PAGES {
             self.rotate();
         }
+        if self.wash_mark.is_none() || self.compute.is_none() {
+            self.open_wash();
+            if self.compute.is_none() { self.reserve(1); }
+            self.open_wash();
+        }
         if self.compute.is_none() {
-            self.compute_pass();
+            self.compute = Some(self.current_mut().begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("watercolor wash"),
+                timestamp_writes: None,
+            }).forget_lifetime());
         }
         self.wash_chunks += usize::from(self.wash_groups == 0 && groups != 0);
         self.wash_groups += groups;
@@ -217,8 +271,12 @@ impl CommandEncoder {
         self.compute.as_mut().unwrap()
     }
 
-    pub(crate) fn limit_wash(&mut self, limit: [u32; 2]) { self.wash_limit = limit; }
+    pub(crate) fn limit_wash(&mut self, limit: [u32; 2], clock: WashClock) { (self.wash_limit, self.wash_clock) = (limit, Some(clock)); }
+    pub(crate) fn wash_marks(&self) -> Vec<std::sync::Arc<WashMark>> {
+        self.earlier.iter().filter_map(|chunk| chunk.wash.clone()).chain(self.wash_mark.clone()).collect()
+    }
     pub(crate) fn wash_limit(&self) -> [u32; 2] { self.wash_limit }
+    pub(crate) fn wash_load(&self) -> [u32; 2] { self.ordinary_wash().map_or(self.wash_limit, |[groups, visits, _]| [groups, visits]) }
 
     pub(crate) fn ordinary_wash(&self) -> Option<[u32; 3]> {
         (self.wash_chunks == 1).then_some(if self.wash_groups == 0 { self.previous_wash }
@@ -227,10 +285,13 @@ impl CommandEncoder {
     pub fn needs_wash_drain(&self) -> bool { self.wash_chunks > 1 }
 
     pub fn take_prefix(&mut self, device: &crate::PipelineDevice) -> Option<Self> {
-        let current = self.earlier.pop_front()?;
+        let end = self.earlier.iter().position(|chunk| chunk.drains)?;
         let mut prefix = Self::new(device, &wgpu::CommandEncoderDescriptor::default());
+        prefix.earlier = self.earlier.drain(..end).collect();
+        let last = self.earlier.pop_front().unwrap();
         prefix.prologue = self.prologue.take();
-        prefix.current = current.into();
+        prefix.current = last.commands.into();
+        (prefix.wash_mark, prefix.wash_limit) = (last.wash, self.wash_limit);
         prefix.resource_work = true;
         Some(prefix)
     }
@@ -258,6 +319,7 @@ impl CommandEncoder {
     /// A compute pass that consecutive dispatches share until any other pass,
     /// copy or command ends it.
     pub fn compute_pass(&mut self) -> &mut wgpu::ComputePass<'static> {
+        self.end_wash();
         if self.compute.is_none() {
             self.begin_pass();
             self.compute = Some(self.current_mut().begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -296,12 +358,18 @@ impl CommandEncoder {
         #[cfg(target_arch="wasm32")]
         let complete=self.loss.completion(move|()|complete());
         self.current().on_submitted_work_done(move||complete(()));
+        let marks=self.wash_marks();
+        if let Some(clock)=marks.first().map(|mark|mark.clock.clone()) {
+            let done=self.stamp_on_done(self.current(),clock);
+            for mark in marks {let _=mark.done.set(done.clone());}
+        }
         #[cfg(not(target_arch="wasm32"))]
         let poll=self.poll.clone();
         #[cfg(not(target_arch="wasm32"))]
         let device=self.device.clone();
+        let current=self.current.take().map(|current|(current,self.wash_mark.take()));
         let work=|| {
-            let mut chunks=self.earlier.into_iter().chain(self.current.into_inner());
+            let mut chunks=self.earlier.into_iter().map(|chunk|(chunk.commands,chunk.wash)).chain(current).map(|(encoder,mark)| {if let Some(mark)=mark {let _=mark.submitted.set((mark.clock)());} encoder});
             let mut index=submit_traced(queue,self.prologue.take().into_iter().chain(chunks.next()),!self.resource_work);
             for encoder in chunks {index=submit_traced(queue,[encoder],!self.resource_work);}
             self.latest.lock().unwrap().record(&index,completed,true);
@@ -611,6 +679,62 @@ mod tests {
         let mut e = encoder(&r);
         e.prologue().insert_debug_marker("raw prologue");
         assert!(e.resource_work);
+    }
+
+    fn wash_clock() -> (Arc<std::sync::atomic::AtomicU64>, WashClock) {
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = now.clone();
+        (now, Arc::new(move || clock.load(Ordering::Acquire)))
+    }
+
+    #[test]
+    fn each_part_of_a_drained_wash_carries_the_cap_not_a_full_load() {
+        let r = renderer();
+        let mut e = encoder(&r);
+        e.limit_wash([1, CommandEncoder::WASH_VISITS], wash_clock().1);
+        e.watercolor_pass([1, 1, 1], false, 1);
+        e.watercolor_pass([1, 1, 1], false, 1);
+        assert!(e.needs_wash_drain());
+        let prefix = e.take_prefix(&r.device).unwrap();
+        assert!(e.take_prefix(&r.device).is_none(), "the last wash chunk goes out with the rest of the frame");
+        assert_eq!([prefix.wash_load(), e.wash_load()], [[1, CommandEncoder::WASH_VISITS]; 2]);
+        prefix.submit(&r.queue);
+        e.submit(&r.queue);
+        crate::test_support::complete(&r);
+    }
+
+    #[test]
+    fn a_wash_is_submitted_on_its_own_between_the_frame_work_before_and_after_it() {
+        let r = renderer();
+        let mut e = encoder(&r);
+        e.limit_wash([CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS], wash_clock().1);
+        e.compute_pass();
+        e.watercolor_pass([1, 1, 1], false, 1);
+        e.watercolor_pass([1, 1, 1], false, 1);
+        e.compute_pass();
+        assert_eq!((e.earlier.iter().map(|chunk| chunk.wash.is_some()).collect::<Vec<_>>(), e.wash_mark.is_some()), (vec![false, true], false));
+        let marks = e.wash_marks();
+        e.submit(&r.queue);
+        crate::test_support::complete(&r);
+        assert!(marks.iter().all(|mark| mark.charged().is_some()), "the wash and the work ahead of it each report their completion");
+    }
+
+    #[test]
+    fn a_first_wash_is_charged_from_its_submission_not_from_when_the_budget_saw_it() {
+        let r = renderer();
+        let (now, clock) = wash_clock();
+        let mut budget = crate::watercolor::WashBudget::new(clock);
+        let mut e = encoder(&r);
+        budget.limit_wash(&mut e);
+        e.watercolor_pass([1, 1, 1], false, 1);
+        budget.time(&e);
+        now.store(100_000_000, Ordering::Release);
+        e.compute_pass();
+        e.submit(&r.queue);
+        crate::test_support::complete(&r);
+        budget.settle(16_666_667);
+        assert_eq!(budget.limit(), [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS],
+            "100 ms of encoding after the wash, such as first-use pipeline builds, is not wash GPU time");
     }
 
     #[test]

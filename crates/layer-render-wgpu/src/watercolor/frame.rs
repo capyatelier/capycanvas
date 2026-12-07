@@ -1,7 +1,7 @@
 use super::wet::{painting, preview_batch_support, simulated, tile_grid, Context, Op, Plan, StrokeRecord, Watermark, Writes, PAGE_BYTES};
 use super::timeline::MAX_STEPS_PER_FRAME;
 use super::{Finish, WetLayer};
-use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::CommandEncoder, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
+use crate::{frame_demand, paper, prepared_raster_output, source_access, submission::{CommandEncoder, WashClock, WashMark}, GpuRasterError, PixelRect, RasterOutput, WgpuRasterizer, PAGE_SIZE};
 use layer_core::{raster::{RasterPlane, TileKey, MAX_PUBLICATION_BYTES}, ProjectLimits, SceneView, SourceTarget, StrokeId};
 use layer_render::{DabBatch, DabBatchKind, DabStyle, FramePacket};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,16 +64,15 @@ impl WashFlights {
 
 pub(crate) struct WashBudget {
     share: f64,
-    flights: std::collections::VecDeque<(u64, Arc<std::sync::OnceLock<u64>>, f64, bool)>,
-    last_done: Option<u64>,
-    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    flights: std::collections::VecDeque<(f64, Vec<Arc<WashMark>>)>,
+    clock: WashClock,
 }
 
 impl WashBudget {
-    pub(crate) fn new(clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
-        Self { share: 1., flights: Default::default(), last_done: None, clock }
+    pub(crate) fn new(clock: WashClock) -> Self {
+        Self { share: 1., flights: Default::default(), clock }
     }
-    pub(crate) fn set_clock(&mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) { self.clock = clock; }
+    pub(crate) fn set_clock(&mut self, clock: WashClock) { self.clock = clock; }
 }
 
 impl WashBudget {
@@ -82,29 +81,29 @@ impl WashBudget {
 
     pub(crate) fn limit(&self) -> [u32; 2] { Self::MOST.map(|most| ((f64::from(most) * self.share) as u32).max(1)) }
 
+    pub(crate) fn limit_wash(&self, encoder: &mut CommandEncoder) { encoder.limit_wash(self.limit(), self.clock.clone()); }
+
     fn share_of(load: [u32; 2]) -> f64 {
         (f64::from(load[0]) / f64::from(Self::MOST[0])).max(f64::from(load[1]) / f64::from(Self::MOST[1]))
     }
 
-    pub(crate) fn time(&mut self, encoder: &CommandEncoder, load: Option<[u32; 2]>) {
-        let done = Arc::new(std::sync::OnceLock::new());
-        let (stamp, clock) = (done.clone(), self.clock.clone());
-        encoder.on_submitted_work_done(move || { let _ = stamp.set(clock()); });
-        self.flights.push_back(((self.clock)(), done, Self::share_of(load.unwrap_or_else(|| self.limit())), load.is_none()));
+    pub(crate) fn time(&mut self, encoder: &CommandEncoder) {
+        let marks = encoder.wash_marks();
+        if !marks.is_empty() { self.flights.push_back((Self::share_of(encoder.wash_load()), marks)); }
     }
 
     pub(crate) fn settle(&mut self, period_ns: u64) {
-        while let Some(&done) = self.flights.front().and_then(|(_, done, ..)| done.get()) {
-            let (submitted, _, share, full) = self.flights.pop_front().unwrap();
-            let began = self.last_done.map_or(submitted, |last| last.max(submitted));
-            self.last_done = Some(done);
-            self.observe(done.saturating_sub(began), share, full, period_ns);
+        while let Some(charged) = self.flights.front().and_then(|(_, marks)| marks.iter().map(|mark| mark.charged()).collect::<Option<Vec<_>>>()?.into_iter().max()) {
+            let (share, _) = self.flights.pop_front().unwrap();
+            self.observe(charged, share, period_ns);
         }
     }
 
-    pub(crate) fn observe(&mut self, gpu_ns: u64, share: f64, full: bool, period_ns: u64) {
-        if gpu_ns > period_ns { self.share = self.share.min(share * period_ns as f64 / gpu_ns as f64).max(Self::LEAST); }
-        else if full && gpu_ns * 2 < period_ns { self.share = (self.share * 2.).min(1.); }
+    pub(crate) fn observe(&mut self, gpu_ns: u64, share: f64, period_ns: u64) {
+        let fits = |budget_ns: u64| share * budget_ns as f64 / gpu_ns.max(1) as f64;
+        self.share = if gpu_ns > period_ns { self.share.min(fits(period_ns)) } else { self.share.max(fits(period_ns / 2).min(self.share * 2.)) }.clamp(Self::LEAST, 1.);
+        crate::performance_trace::counter(c"Capy wash cap visits", u64::from(self.limit()[1]));
+        crate::performance_trace::counter(c"Capy wash charged ns", gpu_ns);
     }
 
     pub(crate) fn adopt(&mut self, previous: &Self) { (self.share, self.clock) = (previous.share, previous.clock.clone()); }
@@ -156,7 +155,7 @@ impl WgpuRasterizer {
         let Some(mut work) = self.wash_work.take() else { return Ok(()) };
         if work.encoder.needs_wash_drain() && let Some(prefix) = work.encoder.take_prefix(&self.device) {
             self.hold_background(false, &prefix);
-            self.wash_budget.time(&prefix, None);
+            self.wash_budget.time(&prefix);
             self.last_submission = Some(prefix.submit(&self.queue)
                 .ok_or_else(|| self.retired_wash())?);
             self.wash_work = Some(work);
@@ -166,7 +165,7 @@ impl WgpuRasterizer {
                 [CommandEncoder::WASH_GROUPS, CommandEncoder::WASH_VISITS, CommandEncoder::WASH_PAGES]
             };
             self.wash_flights.issued(work.encoder.submission(), load);
-            self.wash_budget.time(&work.encoder, Some([load[0], load[1]]));
+            self.wash_budget.time(&work.encoder);
             self.last_submission = Some(self.submit_observed(work.encoder, work.begun, work.timed).map_err(|_| self.retired_wash())?);
             self.drawn = work.drawn;
             self.accept_wet();

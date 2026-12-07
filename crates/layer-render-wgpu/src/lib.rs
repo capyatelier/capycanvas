@@ -4863,7 +4863,7 @@ impl WgpuRasterizer {
             },
         );
         self.wash_budget.settle(self.wet.period_ns());
-        encoder.limit_wash(self.wash_budget.limit());
+        self.wash_budget.limit_wash(&mut encoder);
         self.source_tiles.get_mut().flush_retired(&mut encoder);
         let timed = self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions + 1);
         let moving_images_changed = self.prepare_moving_images(packet, &mut encoder, &mut work)?;
@@ -5297,7 +5297,7 @@ impl WgpuRasterizer {
 
         if let Some(load) = encoder.ordinary_wash() {
             self.wash_flights.issued(encoder.submission(), load);
-            self.wash_budget.time(&encoder, Some([load[0], load[1]]));
+            self.wash_budget.time(&encoder);
         }
         let stamp_merging = self.stamp.merge_pending();
         if self.settling.is_some()

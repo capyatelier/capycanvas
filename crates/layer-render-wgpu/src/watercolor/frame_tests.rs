@@ -4575,16 +4575,31 @@ fn wash_chunks_hold_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back
             let mut budget = super::WashBudget::new(Arc::new(|| 0));
             let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
             let partial_within_period = sample < most[1] && cost(sample) <= period;
-            budget.observe(cost(sample), f64::from(sample) / f64::from(most[1]), sample == most[1], period);
+            budget.observe(cost(sample), f64::from(sample) / f64::from(most[1]), period);
             for chunk in 0..64 {
                 let visits = budget.limit()[1];
                 assert!(cost(visits) <= period || chunk == 0 && partial_within_period,
                     "{picos_per_visit} ps per visit after a {sample}-visit sample: chunk {chunk} queues {} ns of GPU work ahead of the next frame", cost(visits));
-                budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), true, period);
+                budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), period);
             }
             if picos_per_visit == 5 { assert_eq!(budget.limit(), most, "a fast queue keeps the full wash load"); }
         }
     }
+}
+
+#[test]
+fn small_washes_that_finish_well_within_the_period_lift_a_floored_cap_toward_what_fits() {
+    let period = 16_666_667u64;
+    let most = crate::submission::CommandEncoder::WASH_VISITS;
+    let mut budget = super::WashBudget::new(Arc::new(|| 0));
+    budget.observe(period * 4096, 1., period);
+    let floor = budget.limit()[1];
+    let caps: Vec<_> = (0..12).map(|_| {
+        budget.observe(1_000_000, f64::from(budget.limit()[1]) / f64::from(most) / 2., period);
+        budget.limit()[1]
+    }).collect();
+    assert!(caps.windows(2).all(|pair| pair[1] <= pair[0] * 2 + 1) && caps[0] > floor && caps[11] == most,
+        "washes carrying half the cap in 1 ms double it each time up to the full load: {floor} then {caps:?}");
 }
 
 fn pinned_renderer(color: layer_core::color::DocumentColor) -> Result<WgpuRasterizer, crate::GpuRasterError> {
