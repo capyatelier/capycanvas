@@ -8,7 +8,7 @@ use wayland_protocols::wp::color_management::v1::client::{
     wp_image_description_info_v1 as info, wp_image_description_v1 as description,
 };
 
-type Slot = Option<PopupSlot>;
+type Slot = PopupSlot;
 type Image = description::WpImageDescriptionV1;
 type Feedback = feedback::WpColorManagementSurfaceFeedbackV1;
 pub(super) use manager::WpColorManagerV1 as ColorManager;
@@ -100,7 +100,7 @@ impl SurfaceFeedback {
         let key = (space, output.as_ref().map(|o| o.identity));
         if self.applied != key {
             self.applied = key;
-            let _ = tx.send(CompMsg::SurfaceWorkingSpace { surface: slot, space, output });
+            let _ = tx.send(CompMsg::SurfaceWorkingSpace { surface: Some(slot), space, output });
         }
     }
 }
@@ -126,8 +126,7 @@ impl Dispatch<ColorManager, ()> for ShellState {
             }
             manager::Event::Done => {
                 let color = &mut state.color_feedback;
-                for (slot, surface) in [(None, &state.surface), (Some(PopupSlot::Menu), &state.menu_surface),
-                                        (Some(PopupSlot::Tooltip), &state.tooltip_surface)] {
+                for (slot, surface) in [(PopupSlot::Menu, &state.menu_surface), (PopupSlot::Tooltip, &state.tooltip_surface)] {
                     let mut watch = SurfaceFeedback {
                         feedback: manager.get_surface_feedback(surface, qh, slot),
                         image: None, color: PreferredColor::default(), applied: (ChromeWorkingSpace::Srgb, None),

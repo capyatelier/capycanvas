@@ -31,8 +31,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 pub struct Parent {
     display: usize,
     surface: usize,
-    manage_opaque_region: bool,
-    use_viewport: bool,
+    window: bool,
 }
 
 impl Parent {
@@ -40,20 +39,10 @@ impl Parent {
         if display == 0 || surface == 0 {
             return Err("Wayland handles unavailable".into());
         }
-        Ok(Self {
-            display,
-            surface,
-            manage_opaque_region: false,
-            use_viewport: false,
-        })
+        Ok(Self { display, surface, window: false })
     }
-    pub fn with_managed_opaque_region(mut self) -> Self {
-        self.manage_opaque_region = true;
-        self
-    }
-    pub fn with_viewport_crop(mut self) -> Self {
-        self.use_viewport = true;
-        self
+    pub fn window(display: usize, surface: usize) -> Result<Self, String> {
+        Ok(Self { window: true, ..Self::from_raw(display, surface)? })
     }
     pub fn display_ptr(self) -> usize { self.display }
     pub fn surface_ptr(self) -> usize { self.surface }
@@ -95,7 +84,7 @@ pub fn opaque_region_rects(size: [i32; 2], corner_radius: f32) -> Vec<[i32; 4]> 
 pub struct Child {
     pub surface: wl_surface::WlSurface,
     parent: wl_surface::WlSurface,
-    subsurface: wl_subsurface::WlSubsurface,
+    subsurface: Option<wl_subsurface::WlSubsurface>,
     compositor: Option<wl_compositor::WlCompositor>,
     connection: Connection,
     events: EventQueue<Events>,
@@ -140,25 +129,29 @@ impl Child {
         let qh = events.handle();
         let compositor: wl_compositor::WlCompositor =
             globals.bind(&qh, 4..=4, ()).map_err(error)?;
-        let subcompositor: wl_subcompositor::WlSubcompositor =
-            globals.bind(&qh, 1..=1, ()).map_err(error)?;
-        let manage_opaque_region = parent.manage_opaque_region;
-        let use_viewport = parent.use_viewport;
+        let window = parent.window;
         let parent = unsafe {
             ObjectId::from_ptr(wl_surface::WlSurface::interface(), parent.surface as *mut _)
         }
         .map_err(error)?;
         let parent = wl_surface::WlSurface::from_id(&connection, parent).map_err(error)?;
-        let surface = compositor.create_surface(&qh, ());
-        let region = compositor.create_region(&qh, ());
-        surface.set_input_region(Some(&region));
-        region.destroy();
-        let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
-        subsurface.place_below(&parent);
-        subsurface.set_desync();
-        subcompositor.destroy();
-        let compositor = manage_opaque_region.then_some(compositor);
-        let viewporter: Option<wp_viewporter::WpViewporter> = if use_viewport {
+        let (surface, subsurface) = if window {
+            (parent.clone(), None)
+        } else {
+            let subcompositor: wl_subcompositor::WlSubcompositor =
+                globals.bind(&qh, 1..=1, ()).map_err(error)?;
+            let surface = compositor.create_surface(&qh, ());
+            let region = compositor.create_region(&qh, ());
+            surface.set_input_region(Some(&region));
+            region.destroy();
+            let subsurface = subcompositor.get_subsurface(&surface, &parent, &qh, ());
+            subsurface.place_below(&parent);
+            subsurface.set_desync();
+            subcompositor.destroy();
+            (surface, Some(subsurface))
+        };
+        let compositor = window.then_some(compositor);
+        let viewporter: Option<wp_viewporter::WpViewporter> = if window {
             globals.bind(&qh, 1..=1, ()).ok()
         } else {
             None
@@ -243,8 +236,9 @@ impl Child {
 
     pub fn geometry(&mut self, geometry: Geometry) -> bool {
         if self.geometry != Some(geometry) {
-            self.subsurface
-                .set_position(geometry.position[0], geometry.position[1]);
+            if let Some(subsurface) = &self.subsurface {
+                subsurface.set_position(geometry.position[0], geometry.position[1]);
+            }
             if self.viewport.is_none() {
                 self.surface.set_buffer_scale(geometry.scale.factor().round().max(1.) as i32);
             }
@@ -258,10 +252,10 @@ impl Child {
     }
 
     pub fn synchronize(&mut self, synchronized: bool) -> Result<(), String> {
-        if synchronized {
-            self.subsurface.set_sync();
-        } else {
-            self.subsurface.set_desync();
+        match &self.subsurface {
+            Some(subsurface) if synchronized => subsurface.set_sync(),
+            Some(subsurface) => subsurface.set_desync(),
+            None => (),
         }
         self.connection.flush().map_err(error)
     }
@@ -384,8 +378,10 @@ impl Drop for Child {
         if let Some(viewporter) = self.viewporter.take() {
             viewporter.destroy();
         }
-        self.subsurface.destroy();
-        self.surface.destroy();
+        if let Some(subsurface) = self.subsurface.take() {
+            subsurface.destroy();
+            self.surface.destroy();
+        }
         if let Some(presentation) = &self.presentation {
             presentation.destroy();
         }
@@ -487,7 +483,7 @@ mod launch_tests {
         let parent_id = parent.id().protocol_id();
         let child_id = surface.id().protocol_id();
         let subsurface = subcompositor.get_subsurface(&surface, &parent, &handle, ());
-        let child = Child {surface, parent, subsurface, compositor: None, connection, events,
+        let child = Child {surface, parent, subsurface: Some(subsurface), compositor: None, connection, events,
             state: Events::default(), geometry: None, logical_extent: None, opaque_state: None,
             presentation: None, color: None, dmabuf: None,
             viewporter: None, viewport: None, viewport_crop: None};
@@ -547,14 +543,9 @@ mod launch_tests {
 
     #[test]
     fn default_parent_does_not_manage_opaque_region_on_viewport_crop() {
-        let parent = Parent::from_raw(1, 2).unwrap();
-        assert!(!parent.manage_opaque_region);
-        assert!(!parent.use_viewport);
-        let managed = parent.with_managed_opaque_region();
-        assert!(managed.manage_opaque_region);
-        assert!(!managed.use_viewport);
-        let cropped = managed.with_viewport_crop();
-        assert!(cropped.use_viewport);
+        assert!(!Parent::from_raw(1, 2).unwrap().window);
+        assert!(Parent::window(1, 2).unwrap().window);
+        assert!(Parent::window(0, 2).is_err());
 
         let (client, _server) = UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
@@ -569,7 +560,7 @@ mod launch_tests {
         let mut child = Child {
             surface,
             parent: parent_surf,
-            subsurface,
+            subsurface: Some(subsurface),
             compositor: None,
             connection,
             events,
@@ -586,5 +577,64 @@ mod launch_tests {
         };
         child.set_viewport_crop([1200, 800], OutputScale::ONE);
         assert_eq!(child.opaque_state, None);
+    }
+
+    type Request = (u32, u32, Vec<u32>);
+
+    fn serve_one_compositor(mut socket: UnixStream) -> (Vec<u32>, Vec<Request>) {
+        use std::io::Write;
+        let mut reader = socket.try_clone().unwrap();
+        let mut send = |object: u32, opcode: u32, args: &[u32]| {
+            let words = [&[object, (((args.len() as u32 + 2) * 4) << 16) | opcode][..], args].concat();
+            socket.write_all(&words.iter().flat_map(|word| word.to_ne_bytes()).collect::<Vec<_>>()).unwrap();
+        };
+        let compositor_global = [1, 14, u32::from_ne_bytes(*b"wl_c"), u32::from_ne_bytes(*b"ompo"),
+            u32::from_ne_bytes(*b"sito"), u32::from_ne_bytes(*b"r\0\0\0"), 4];
+        let (mut registries, mut compositors, mut requests) = (Vec::new(), Vec::new(), Vec::new());
+        let mut header = [0; 8];
+        while reader.read_exact(&mut header).is_ok() {
+            let object = u32::from_ne_bytes(header[..4].try_into().unwrap());
+            let message = u32::from_ne_bytes(header[4..].try_into().unwrap());
+            let mut body = vec![0; (message >> 16) as usize - 8];
+            reader.read_exact(&mut body).unwrap();
+            let args: Vec<u32> = body.chunks(4).map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect();
+            match (object, message & 0xffff) {
+                (1, 0) => {
+                    send(args[0], 0, &[1]);
+                    send(1, 1, &[args[0]]);
+                }
+                (1, 1) => {
+                    registries.push(args[0]);
+                    send(args[0], 0, &compositor_global);
+                }
+                (registry, 0) if registries.contains(&registry) => compositors.push(*args.last().unwrap()),
+                _ => requests.push((object, message & 0xffff, args)),
+            }
+        }
+        (compositors, requests)
+    }
+
+    #[test]
+    fn a_window_canvas_presents_on_the_window_surface_and_leaves_it_to_the_window() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || serve_one_compositor(server));
+        let connection = Connection::from_socket(client).unwrap();
+        let (globals, events) = registry_queue_init::<Events>(&connection).unwrap();
+        let compositor: wl_compositor::WlCompositor = globals.bind(&events.handle(), 4..=4, ()).unwrap();
+        let window = compositor.create_surface(&events.handle(), ());
+        let window_ptr = window.id().as_ptr() as usize;
+        let child = Child::new(Parent::window(connection.backend().display_ptr() as usize, window_ptr).unwrap(), Arc::default()).unwrap();
+        let wgpu::SurfaceTargetUnsafe::RawHandle { raw_window_handle: raw_window_handle::RawWindowHandle::Wayland(target), .. } = child.target()
+        else { panic!("a Wayland surface target") };
+        assert_eq!(target.surface.as_ptr() as usize, window_ptr);
+        drop(child);
+        connection.flush().unwrap();
+        let window = window.id().protocol_id();
+        drop((compositor, globals, events, connection));
+        let (compositors, requests) = server.join().unwrap();
+        let created = requests.iter().filter(|(object, opcode, _)| compositors.contains(object) && *opcode == 0).count();
+        assert_eq!(created, 1, "the canvas presents on the window surface instead of a surface of its own");
+        assert!(requests.iter().all(|(object, opcode, _)| *object != window || ![0, 5].contains(opcode)),
+            "the canvas neither clears the window's input region nor destroys the window surface");
     }
 }

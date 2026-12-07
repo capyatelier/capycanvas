@@ -17,15 +17,15 @@ impl Drop for ReadyImage {
 pub(super) struct ColorOutputs {
     pub support: OnceLock<(manager::WpColorManagerV1, manager::TransferFunction)>,
     fallback: OnceLock<Option<Arc<ReadyImage>>>,
-    surfaces: [OnceLock<Surface>; 3],
+    surfaces: [OnceLock<Surface>; 2],
 }
 
 impl ColorOutputs {
-    fn surface(&self, slot: Option<PopupSlot>) -> &OnceLock<Surface> {
-        &self.surfaces[match slot { None => 0, Some(PopupSlot::Menu) => 1, Some(PopupSlot::Tooltip) => 2 }]
+    fn surface(&self, slot: PopupSlot) -> &OnceLock<Surface> {
+        &self.surfaces[match slot { PopupSlot::Menu => 0, PopupSlot::Tooltip => 1 }]
     }
 
-    pub(super) fn prepare(self: &Arc<Self>, slot: Option<PopupSlot>, wl_surface: &WlSurface,
+    pub(super) fn prepare(self: &Arc<Self>, slot: PopupSlot, wl_surface: &WlSurface,
         conn: &Connection, qh: &QueueHandle<ShellState>,
     ) -> Option<DescribeSurface> {
         let (manager, tf) = self.support.get()?;
@@ -34,7 +34,7 @@ impl ColorOutputs {
         Some(self.publisher(slot, fallback))
     }
 
-    pub(super) fn publisher(self: &Arc<Self>, slot: Option<PopupSlot>, image: Arc<ReadyImage>) -> DescribeSurface {
+    pub(super) fn publisher(self: &Arc<Self>, slot: PopupSlot, image: Arc<ReadyImage>) -> DescribeSurface {
         let outputs = self.clone();
         Arc::new(move || {
             if let Some(surface) = outputs.surface(slot).get() {

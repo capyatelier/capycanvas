@@ -1618,7 +1618,6 @@ struct WaylandCompositorPlatform {
     qh: QueueHandle<ShellState>,
     surface: WlSurface,
     xdg_surface: XdgSurface,
-    viewport: Option<WpViewport>,
     presentation: Option<WpPresentation>,
     menu_surface: WlSurface,
     menu_viewport: Option<WpViewport>,
@@ -1627,12 +1626,30 @@ struct WaylandCompositorPlatform {
     popup_cleared: calloop::channel::Sender<(PopupSlot, u64)>,
 }
 
-impl WaylandCompositorPlatform {
-    fn create_surface(
+impl CompositorPlatform for WaylandCompositorPlatform {
+    fn srgb_description(&self, slot: Option<PopupSlot>) -> Option<ctk_runtime::platform::DescribeSurface> {
+        let slot = slot?;
+        let surface = match slot { PopupSlot::Menu => &self.menu_surface, PopupSlot::Tooltip => &self.tooltip_surface };
+        self.colors.prepare(slot, surface, &self.conn, &self.qh)
+    }
+
+    fn composes_chrome(&self) -> bool {
+        true
+    }
+
+    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        Err("The canvas composes the UI into the window surface".into())
+    }
+
+    fn create_popup_surface(
         &self,
         instance: &wgpu::Instance,
-        wl_surface: &WlSurface,
+        slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String> {
+        let wl_surface = match slot {
+            PopupSlot::Menu => &self.menu_surface,
+            PopupSlot::Tooltip => &self.tooltip_surface,
+        };
         let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(self.conn.backend().display_ptr().cast())
                 .ok_or("null Wayland display pointer")?,
@@ -1648,39 +1665,6 @@ impl WaylandCompositorPlatform {
                     raw_window_handle,
                 })
                 .map_err(|e| e.to_string())
-        }
-    }
-}
-
-impl CompositorPlatform for WaylandCompositorPlatform {
-    fn srgb_description(&self, slot: Option<PopupSlot>) -> Option<ctk_runtime::platform::DescribeSurface> {
-        let surface = match slot { None => &self.surface, Some(PopupSlot::Menu) => &self.menu_surface, Some(PopupSlot::Tooltip) => &self.tooltip_surface };
-        self.colors.prepare(slot, surface, &self.conn, &self.qh)
-    }
-
-    fn create_main_surface(
-        &self,
-        instance: &wgpu::Instance,
-    ) -> Result<wgpu::Surface<'static>, String> {
-        self.create_surface(instance, &self.surface)
-    }
-
-    fn create_popup_surface(
-        &self,
-        instance: &wgpu::Instance,
-        slot: PopupSlot,
-    ) -> Result<wgpu::Surface<'static>, String> {
-        let surface = match slot {
-            PopupSlot::Menu => &self.menu_surface,
-            PopupSlot::Tooltip => &self.tooltip_surface,
-        };
-        self.create_surface(instance, surface)
-    }
-
-    fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
-        if let Some(viewport) = &self.viewport {
-            viewport.set_source(source.0, source.1, source.2, source.3);
-            viewport.set_destination(dest.0, dest.1);
         }
     }
 
@@ -1757,10 +1741,7 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         true
     }
 
-    fn commit_main_only(&self) {
-        self.surface.commit();
-        let _ = self.conn.flush();
-    }
+    fn commit_main_only(&self) {}
 
     fn flush_before_main_present(&self) {
         self.flush();
@@ -1859,7 +1840,6 @@ struct ShellState {
     cursor_shape_device: Option<WpCursorShapeDeviceV1>,
     fractional_scale: Option<WpFractionalScaleV1>,
     presentation_monotonic: bool,
-    viewport: Option<WpViewport>,
     tablet: TabletRegistry,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
@@ -2559,7 +2539,6 @@ fn run_shell(
     let surface = wl_compositor.create_surface(&qh, ());
     let menu_surface = wl_compositor.create_surface(&qh, PopupSlot::Menu);
     let tooltip_surface = wl_compositor.create_surface(&qh, PopupSlot::Tooltip);
-    let viewport = viewporter.as_ref().map(|vp| vp.get_viewport(&surface, &qh, ()));
     let menu_viewport = viewporter
         .as_ref()
         .map(|vp| vp.get_viewport(&menu_surface, &qh, ()));
@@ -2633,7 +2612,6 @@ fn run_shell(
         qh: qh.clone(),
         surface: surface.clone(),
         xdg_surface: xdg_surface.clone(),
-        viewport: viewport.clone(),
         presentation,
         menu_surface: menu_surface.clone(),
         menu_viewport: menu_viewport.clone(),
@@ -2686,7 +2664,6 @@ fn run_shell(
         cursor_shape_device: None,
         fractional_scale,
         presentation_monotonic: false,
-        viewport,
         tablet: TabletRegistry::default(),
         compose: crate::text_input::Compose::from_locale(&xkb_context),
         composed_keys: ctk_runtime::ime::ComposedKeys::default(),
@@ -2805,9 +2782,6 @@ fn run_shell(
     }
     state.xdg_toplevel.destroy();
     state.xdg_surface.destroy();
-    if let Some(vp) = state.viewport.take() {
-        vp.destroy();
-    }
     if let Some(vp) = state.menu_viewport.take() {
         vp.destroy();
     }

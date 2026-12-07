@@ -115,9 +115,7 @@ pub fn launch_app(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String
         Arc::new(LinuxHostServices),
         Box::new(WaylandRuntimePlatform),
         |embedded: WaylandEmbeddedSurface| {
-            let parent = Parent::from_raw(embedded.display_ptr, embedded.surface_ptr)?
-                .with_managed_opaque_region()
-                .with_viewport_crop();
+            let parent = Parent::window(embedded.display_ptr, embedded.surface_ptr)?;
             let screen = embedded.screen_extent.map(|extent| ScreenInfo {
                 extent,
                 ppi: embedded.screen_ppi,

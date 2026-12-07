@@ -46,9 +46,9 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
         assert_eq!(surfaces.len(), 3);
         let mut watches = Vec::new();
         let mut images = Vec::new();
-        for &surface in &surfaces {
+        for &surface in &surfaces[1..] {
             let args = server.wait_request(manager, manager::REQ_GET_SURFACE_FEEDBACK_OPCODE);
-            assert_eq!(args[1], surface);
+            assert_eq!(args[1], surface, "the window surface's colour belongs to the canvas that presents on it");
             watches.push(args[0]);
             images.push(server.wait_request(args[0], preferred)[0]);
         }
@@ -78,53 +78,41 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             _ => None,
         }).collect::<Vec<_>>();
 
-        let main = open_info(&mut server, images[0], 10);
-        let menu = open_info(&mut server, images[1], 11);
-        let tip = open_info(&mut server, images[2], 12);
-        fields(&mut server, main, P::Srgb, T::Gamma22);
+        let menu = open_info(&mut server, images[0], 11);
+        let tip = open_info(&mut server, images[1], 12);
         fields(&mut server, menu, P::Srgb, T::Srgb);
         fields(&mut server, tip, P::Bt2020, T::St2084Pq);
         server.event(tip, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(1);
         assert_eq!(updates(), [(Some(PopupSlot::Tooltip), Rec2100Pq)]);
 
-        let next = change(&mut server, 1, 13);
+        let next = change(&mut server, 0, 13);
         let next_menu = open_info(&mut server, next, 13);
         fields(&mut server, next_menu, P::DisplayP3, T::ExtSrgb);
         server.event(next_menu, info::EVT_DONE_OPCODE, &[]);
         server.event(menu, info::EVT_DONE_OPCODE, &[]);
         server.event(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[700, 500, 0]);
         server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
-        server.event(main, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(2);
-        assert_eq!(updates(), [(Some(PopupSlot::Menu), Rec2100Pq), (None, Rec2100Pq)]);
+        assert_eq!(updates(), [(Some(PopupSlot::Menu), Rec2100Pq)]);
 
-        let main_again = change(&mut server, 0, 14);
-        let main_again = open_info(&mut server, main_again, 14);
-        fields(&mut server, main_again, P::Srgb, T::Gamma22);
-        server.event(main_again, info::EVT_DONE_OPCODE, &[]);
-        let unknown = change(&mut server, 1, 15);
+        let unknown = change(&mut server, 0, 15);
         let unknown = open_info(&mut server, unknown, 15);
         server.event(unknown, info::EVT_TF_NAMED_OPCODE, &[99]);
         server.event(unknown, info::EVT_DONE_OPCODE, &[]);
-        let failed = change(&mut server, 2, 16);
+        let failed = change(&mut server, 1, 16);
         server.event(failed, description::EVT_FAILED_OPCODE, &[0, 1, 0]);
         server.roundtrip(3);
         assert_eq!(updates(), [(Some(PopupSlot::Menu), Srgb), (Some(PopupSlot::Tooltip), Srgb)]);
-
-        let srgb = change(&mut server, 0, 17);
-        let srgb = open_info(&mut server, srgb, 17);
-        fields(&mut server, srgb, P::Srgb, T::Srgb);
-        server.event(srgb, info::EVT_DONE_OPCODE, &[]);
-        server.roundtrip(4);
-        assert_eq!(updates(), [(None, Srgb)]);
+        assert!(ready.compositor.srgb_description(None).is_none());
         if version == 3 {
             use wayland_protocols::wp::color_management::v1::client::{
                 wp_color_management_surface_v1 as surface, wp_image_description_creator_params_v1 as params,
             };
             let compositor = ready.compositor;
+            let slot = Some(PopupSlot::Menu);
             let init = std::thread::spawn(move || {
-                let fallback = compositor.srgb_description(None).unwrap();
+                let fallback = compositor.srgb_description(slot).unwrap();
                 compositor.flush();
                 (compositor, fallback)
             });
@@ -134,15 +122,10 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             let fallback_image = server.wait_request(creator, params::REQ_CREATE_OPCODE)[0];
             server.event(fallback_image, description::EVT_READY2_OPCODE, &[8, 21]);
             server.flush();
-            let (compositor, fallback) = init.join().unwrap();
-            let setter = server.wait_request(manager, manager::REQ_GET_SURFACE_OPCODE);
-            assert_eq!(setter[1], surfaces[0]);
-            let slot = Some(PopupSlot::Menu);
-            let popup_fallback = compositor.srgb_description(slot).unwrap();
-            compositor.flush();
+            let (compositor, popup_fallback) = init.join().unwrap();
             let popup_setter = server.wait_request(manager, manager::REQ_GET_SURFACE_OPCODE);
             assert_eq!(popup_setter[1], surfaces[1]);
-            let next = change(&mut server, 1, 29);
+            let next = change(&mut server, 0, 29);
             let id = open_info(&mut server, next, 29);
             fields(&mut server, id, P::DisplayP3, T::Gamma28);
             server.event(id, info::EVT_LUMINANCES_OPCODE, &[2000, 80, 80]);
@@ -155,16 +138,12 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             assert_eq!(preferred.identity, (7u64 << 32) | 29);
             assert_eq!(preferred.encoding.primaries, ctk_runtime::platform::OutputPrimaries::DisplayP3);
             assert_eq!(preferred.encoding.transfer, ctk_runtime::platform::OutputTransfer::Gamma28);
-            fallback();
             (preferred.describe)();
             popup_fallback();
             compositor.flush();
             let intent = manager::RenderIntent::Perceptual as u32;
-            assert_eq!(server.wait_request(setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [fallback_image, intent]);
             assert_eq!(server.wait_request(popup_setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [next, intent]);
             assert_eq!(server.wait_request(popup_setter[0], surface::REQ_SET_IMAGE_DESCRIPTION_OPCODE), [fallback_image, intent]);
-        } else {
-            assert!(ready.compositor.srgb_description(None).is_none());
         }
         ready.shell.send(ShellCmd::CloseWindow);
         shell.shell.join().unwrap().unwrap();
