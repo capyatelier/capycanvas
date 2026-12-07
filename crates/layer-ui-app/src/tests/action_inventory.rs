@@ -6,6 +6,8 @@ const FAILING_ROWS: usize = 7;
 const UNREACHED_ROWS: usize = 149;
 const EXCLUDED_ROWS: usize = 59;
 
+fn px(value: u16) -> f32 { f32::from(value) }
+
 struct InventoryRow<'a> { id: &'a str, area: &'a str, element: &'a str, gesture: &'a str, sites: &'a str, scene: &'a str, locator: &'a str, expect: &'a str }
 
 fn inventory_rows() -> Vec<InventoryRow<'static>> {
@@ -52,8 +54,8 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "newdrawing" => desktop(&[invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
         "newdrawingown" => desktop(&[UiAction::NewDocumentPreferences { action: layer_ui::NewDocumentAction::SaveSetup { name: "Studio".into(), group: layer_ui::PresetGroup::Yours, setup: layer_ui::default_setup() } },
             invoke(CommandId::NewDocument), UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 } }], None),
-        "brush" => Scene { viewport: [1000 as f32, 500 as f32], ..desktop(&[invoke(CommandId::EditBrush)], None) },
-        "calibration" => Scene { viewport: [DESKTOP[0] as f32, 220 as f32], ..desktop(&[invoke(CommandId::PenPressure)], None) },
+        "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
+        "calibration" => Scene { viewport: [DESKTOP[0] as f32, px(220)], ..desktop(&[invoke(CommandId::PenPressure)], None) },
         "paper" => {
             let mut scene = desktop(&[], None);
             let layer = paper_layer(&mut scene.session);
@@ -72,14 +74,14 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             let mut scene = desktop(&[], None);
             let viewport = scene.viewport;
             let grab = layer_ui::BubbleGrab::Variant { variant: layer_ui::ToolVariant::BrushPreset { id: 1 } };
-            for (phase, position) in [(ContactPhase::Down, [120 as f32, 200 as f32]), (ContactPhase::Move, [700 as f32, 360 as f32]), (ContactPhase::Up, [700 as f32, 360 as f32])] {
+            for (phase, position) in [(ContactPhase::Down, [px(120), px(200)]), (ContactPhase::Move, [px(700), px(360)]), (ContactPhase::Up, [px(700), px(360)])] {
                 scene.session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport } }).unwrap();
             }
             scene
         }
         "phone" => {
-            let scale = 21 as f32 / 8 as f32;
-            let viewport = [1080 as f32 / scale, 2280 as f32 / scale];
+            let scale = px(21) / px(8);
+            let viewport = [px(1080) / scale, px(2280) / scale];
             let mut session = test_session_with_preset(Platform::Android, [1080, 2280], WorkspacePreset::Painter);
             let _ = session.set_host_attention(true);
             Scene { session, viewport, scale, layers: None, phone: true, tabs: false }
@@ -268,7 +270,7 @@ impl LiveRig {
                 self.apply(out);
                 for step in 1..=12 {
                     self.now += 8_000_000;
-                    let f = step as f32 / 12 as f32;
+                    let f = step as f32 / px(12);
                     let out = self.press(ContactPhase::Move, [at[0] + delta[0] * f, at[1] + delta[1] * f], finger);
                     self.apply(out);
                 }
