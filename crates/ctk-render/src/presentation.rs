@@ -30,6 +30,7 @@ impl ChromeWorkingSpace {
 
 pub struct SurfaceComposition {
     format: wgpu::TextureFormat,
+    renderer_format: wgpu::TextureFormat,
     space: ChromeWorkingSpace,
     output: ChromeOutput,
     quarter_turns: u32,
@@ -52,7 +53,7 @@ pub fn rotate_to_buffer(rect: PixelRect, logical: [u32; 2], quarter_turns: u32) 
 
 impl SurfaceComposition {
     pub fn new(format: wgpu::TextureFormat) -> Self {
-        Self { format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), quarter_turns: 0, resolve: None, cross_fade: None, changed: false }
+        Self { format, renderer_format: format, space: ChromeWorkingSpace::Srgb, output: ChromeOutput::default(), quarter_turns: 0, resolve: None, cross_fade: None, changed: false }
     }
 
     pub fn set_rotation(&mut self, quarter_turns: u32) -> bool {
@@ -67,7 +68,7 @@ impl SurfaceComposition {
     pub fn quarter_turns(&self) -> u32 { self.quarter_turns }
 
     fn working_format(&self) -> wgpu::TextureFormat {
-        if self.space == ChromeWorkingSpace::Rec2100Pq { wgpu::TextureFormat::Rgba16Float } else { self.format }
+        if self.space == ChromeWorkingSpace::Rec2100Pq { wgpu::TextureFormat::Rgba16Float } else { self.renderer_format }
     }
 
     pub fn set_color_policy(&mut self, space: ChromeWorkingSpace, output: ChromeOutput) -> bool {
@@ -114,14 +115,15 @@ impl SurfaceComposition {
     }
 
     fn resolves(&self) -> bool {
-        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0
+        self.space == ChromeWorkingSpace::Rec2100Pq || self.quarter_turns != 0 || self.renderer_format != self.format
     }
 
     pub fn select(&mut self, renderer: &mut UiRenderer, device: &wgpu::Device) {
         renderer.select_working_space(device, self.space);
+        self.renderer_format = renderer.pipeline_format();
         if self.resolves() && self.resolve.is_none() {
             let pq = self.space == ChromeWorkingSpace::Rec2100Pq;
-            self.resolve = Some(ColorResolve::new(device, renderer.pipeline_host(), self.format, self.output, pq, self.quarter_turns));
+            self.resolve = Some(ColorResolve::new(device, renderer.pipeline_host(), self.format, self.working_format(), self.output, pq, self.quarter_turns));
         }
     }
 
@@ -175,9 +177,9 @@ struct ColorResolve {
 }
 
 impl ColorResolve {
-    fn new(device: &wgpu::Device, host: &PipelineHost, format: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
-        let source = crate::shaders::resolve_shader(format, output, pq, quarter_turns);
-        Self { pipeline: TexelPipeline::new(device, host, "UI working color to surface", source, format, None), working: None }
+    fn new(device: &wgpu::Device, host: &PipelineHost, target: wgpu::TextureFormat, working: wgpu::TextureFormat, output: ChromeOutput, pq: bool, quarter_turns: u32) -> Self {
+        let source = crate::shaders::resolve_shader(target, working, output, pq, quarter_turns);
+        Self { pipeline: TexelPipeline::new(device, host, "UI working color to surface", source, target, None), working: None }
     }
 
     fn ensure_buffer(&mut self, device: &wgpu::Device, size: wgpu::Extent3d, format: wgpu::TextureFormat) {
@@ -202,7 +204,7 @@ struct CrossFade {
 
 impl CrossFade {
     fn new(device: &wgpu::Device, host: &PipelineHost, format: wgpu::TextureFormat) -> Self {
-        let source = crate::shaders::resolve_shader(format, ChromeOutput::default(), false, 0);
+        let source = crate::shaders::resolve_shader(format, format, ChromeOutput::default(), false, 0);
         let blend = wgpu::BlendState { color: OUTGOING_BLEND, alpha: OUTGOING_BLEND };
         Self { pipeline: TexelPipeline::new(device, host, "UI cross-fade", source, format, Some(blend)), outgoing: None, opacity: 1.0 }
     }

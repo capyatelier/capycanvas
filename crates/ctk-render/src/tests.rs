@@ -2383,6 +2383,48 @@ fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha
 }
 
 #[test]
+fn a_menu_and_a_tooltip_draw_on_every_surface_format_whichever_format_the_ui_pipelines_were_built_for() {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb};
+    let (device, queue) = headless_device();
+    let extent = [48u32, 32];
+    let popup = |fill: [f32; 4]| {
+        let mut list = DisplayList::new(Size::new(48., 32.), 1.);
+        list.push(DrawCmd::QuadSdf { rect: Rect::new(0., 0., 48., 32.), radii: Radii::uniform(0.),
+            shape: ShapeKind::Squircle, fill, border_color: [0.; 4], border_width: 0.,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+        empty_tx(list, ClipTree::new())
+    };
+    let popups = [("menu", popup([0.8, 0.4, 0.2, 1.0]), [204u8, 102, 51, 255]), ("tooltip", popup([0.1, 0.5, 0.9, 1.0]), [26, 128, 230, 255])];
+    for renderer_format in [Rgba8Unorm, Bgra8Unorm, Rgba8UnormSrgb, Bgra8UnormSrgb] {
+        let mut renderer = UiRenderer::new(&device, &queue, renderer_format, SurfaceColorSpace::Srgb, None);
+        for surface_format in [Bgra8Unorm, Rgba8Unorm, Bgra8UnormSrgb, Rgba8UnormSrgb] {
+            for (slot, scene, expected) in &popups {
+                let context = format!("{slot} on {surface_format:?} with pipelines for {renderer_format:?}");
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("popup surface"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: surface_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let mut composition = crate::SurfaceComposition::new(surface_format);
+                let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+                composition.select(&mut renderer, &device);
+                renderer.prepare_scene(&device, &queue, scene, extent, None, None);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                let redraw = [ctk_scene::PixelRect::full(extent)];
+                composition.encode(&renderer, &device, &mut encoder, crate::PassTarget { view: &view, redraw_rects: &redraw, is_full: true }, None, None);
+                queue.submit([encoder.finish()]);
+                let invalid = pollster::block_on(validation.pop());
+                assert!(invalid.is_none(), "{context}: {invalid:?}");
+                let mut pixel = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 24, 16);
+                if matches!(surface_format, Bgra8Unorm | Bgra8UnormSrgb) { pixel.swap(0, 2); }
+                assert!(pixel.iter().zip(expected).all(|(got, want)| got.abs_diff(*want) <= 2), "{context}: drew {pixel:?}, expected {expected:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rotated_surface_receives_the_logical_scene_and_its_damage_turned_into_buffer_orientation() {
     let (device, queue) = headless_device();
     let (logical, buffer) = ([96, 32], [32, 96]);

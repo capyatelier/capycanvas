@@ -210,23 +210,43 @@ fn logical_texel(quarter_turns: u32) -> String {
     format!("fn logical_texel(p: vec2<i32>) -> vec2<i32> {{ let size = vec2<i32>(textureDimensions(working)); return {texel}; }}")
 }
 
-pub(crate) fn resolve_shader(format: wgpu::TextureFormat, output: crate::ChromeOutput, pq: bool, quarter_turns: u32) -> String {
+pub(crate) fn resolve_shader(target: wgpu::TextureFormat, working: wgpu::TextureFormat, output: crate::ChromeOutput, pq: bool, quarter_turns: u32) -> String {
     let lookup = logical_texel(quarter_turns);
     if pq {
-        format!("{}\n{lookup}", resolve_pq_shader(format, output))
+        format!("{}\n{lookup}", resolve_pq_shader(target, output))
     } else {
-        format!("{COPY_WGSL}\n{lookup}")
+        format!("{}\n{lookup}", copy_shader(target, working))
     }
 }
 
-const COPY_WGSL: &str = r#"
+fn copy_shader(target: wgpu::TextureFormat, working: wgpu::TextureFormat) -> String {
+    let convert = match (working.is_srgb(), target.is_srgb()) {
+        (false, true) => "sdr_decode(rgb)",
+        (true, false) => "sdr_encode(rgb)",
+        _ => return format!("{FULLSCREEN_TRIANGLE_WGSL}\n{COPY_FRAGMENT_WGSL}"),
+    };
+    format!("{TRANSFER_WGSL}\nfn convert_ui_rgb(rgb: vec3<f32>) -> vec3<f32> {{ return {convert}; }}\n{FULLSCREEN_TRIANGLE_WGSL}\n{CONVERTING_COPY_FRAGMENT_WGSL}")
+}
+
+const FULLSCREEN_TRIANGLE_WGSL: &str = r#"
 @group(0) @binding(0) var working: texture_2d<f32>;
 @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let corners = array(vec2(-1., -1.), vec2(3., -1.), vec2(-1., 3.));
     return vec4(corners[i], 0., 1.);
 }
+"#;
+
+const COPY_FRAGMENT_WGSL: &str = r#"
 @fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(working, logical_texel(vec2<i32>(p.xy)), 0);
+}
+"#;
+
+const CONVERTING_COPY_FRAGMENT_WGSL: &str = r#"
+@fragment fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let texel = textureLoad(working, logical_texel(vec2<i32>(p.xy)), 0);
+    if texel.a <= 0.0 { return vec4<f32>(0.0); }
+    return vec4<f32>(convert_ui_rgb(texel.rgb / texel.a) * texel.a, texel.a);
 }
 "#;
 

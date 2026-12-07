@@ -772,6 +772,10 @@ impl UiRenderer {
         self.custom_nodes.insert(id, node);
     }
 
+    pub(crate) fn pipeline_format(&self) -> wgpu::TextureFormat {
+        self.pipelines.format
+    }
+
     pub(crate) fn select_working_space(&mut self, device: &wgpu::Device, space: crate::ChromeWorkingSpace) {
         if self.working_space == space { return; }
         let alternate = self.alternate_pipelines.get_or_insert_with(|| UiPipelines::compile(
@@ -2911,7 +2915,7 @@ impl UiRenderer {
         }
     }
 
-    pub fn encode_pass(
+    pub(crate) fn encode_pass(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
