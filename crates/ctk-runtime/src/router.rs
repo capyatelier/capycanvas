@@ -220,6 +220,9 @@ pub enum RouterInput {
         key: ctk::KeyEvent,
         time_ns: u64,
     },
+    Back {
+        time_ns: u64,
+    },
     Ime {
         ime: ImeEvent,
         time_ns: u64,
@@ -1201,6 +1204,11 @@ impl InputRouter {
                     key,
                     input_ns: time_ns,
                 });
+            }
+            RouterInput::Back { time_ns } => {
+                self.flush_touch(&mut emit);
+                self.note_ui_input(time_ns);
+                self.ui_tx.send(ShellUiMsg::Back { input_ns: time_ns });
             }
             RouterInput::Ime { ime, time_ns } => {
                 self.flush_touch(&mut emit);

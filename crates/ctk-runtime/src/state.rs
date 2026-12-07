@@ -1208,6 +1208,7 @@ pub enum ShellUiMsg {
         key: ctk::KeyEvent,
         input_ns: u64,
     },
+    Back { input_ns: u64 },
     Ime {
         ime: ImeEvent,
         input_ns: u64,
@@ -1340,6 +1341,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
             ShellUiMsg::TransientDismissed { generation, input_ns } =>
                 UiMsg::TransientDismissed { generation, input_ns },
             ShellUiMsg::Key { key, input_ns } => UiMsg::Key { key, input_ns },
+            ShellUiMsg::Back { input_ns } => UiMsg::Back { input_ns },
             ShellUiMsg::Ime { ime, input_ns } => UiMsg::Ime { ime, input_ns },
             ShellUiMsg::Drop { input, presentation } => UiMsg::Drop { input, presentation },
             ShellUiMsg::WindowFocus(focused) => UiMsg::WindowFocus(focused),
@@ -1413,6 +1415,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         key: ctk::KeyEvent,
         input_ns: u64,
     },
+    Back { input_ns: u64 },
     Ime {
         ime: ImeEvent,
         input_ns: u64,

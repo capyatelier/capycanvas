@@ -388,7 +388,7 @@ impl ShellState {
                     self.route_input(RouterInput::Drop(input));
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
-                ShellEvent::Back => self.content.request_close(&self.shared),
+                ShellEvent::Back => self.route_input(RouterInput::Back { time_ns: ctk_runtime::linux::monotonic_ns() }),
                 ShellEvent::Platform(ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state)) => {
                     self.activity = state;
                     self.publish_lifecycle();

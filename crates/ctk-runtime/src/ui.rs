@@ -888,6 +888,18 @@ impl<App: CtkApp> UiLoop<App> {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(AppInput::Key { key, input_ns, now_ns: now }, input_ns)
             }
+            UiMsg::Back { input_ns } => {
+                self.latest_input_ns = self.latest_input_ns.max(input_ns);
+                let escape = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+                let pressed = self.app.handle_input(AppInput::Key { key: escape.into(), input_ns, now_ns: now });
+                let dismissed = pressed.consumed;
+                self.dispatch_input_outcome(pressed, input_ns, 0);
+                let released = ctk::KeyEvent::End(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_ESCAPE));
+                let released = self.app.handle_input(AppInput::Key { key: released, input_ns, now_ns: now });
+                self.dispatch_input_outcome(released, input_ns, 0);
+                if !dismissed { self.shell.send(ShellCmd::RequestClose); }
+                return;
+            }
             UiMsg::Ime { ime, input_ns } => {
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::input(AppInput::Ime { ime, input_ns, now_ns: now }, input_ns)
@@ -1551,6 +1563,7 @@ mod tests {
                     self.cursors.lock().unwrap().push(icon.idle);
                     "cursor"
                 }
+                ShellCmd::RequestClose => "request_close",
                 _ => "other",
             };
             self.cmds.lock().unwrap().push(tag);
@@ -1666,6 +1679,10 @@ mod tests {
                     )
                 }
                 AppInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Released(0x61)), .. } => ("key_release", InputOutcome::default()),
+                AppInput::Key { key: ctk::KeyEvent::Press { key, .. }, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE => {
+                    let dismissed = self.popup_id.take().is_some();
+                    ("escape", InputOutcome { consumed: dismissed, ..Default::default() })
+                }
                 AppInput::Key { .. } => (
                     "key",
                     InputOutcome { ops: vec![OutcomeOp::Action("key")], ..Default::default() },
@@ -1921,6 +1938,36 @@ mod tests {
         assert_eq!(count("scene_presented"), presentation_count + 1);
         assert_eq!(count("a11y_tree"), tree_count + 1);
         assert_eq!(shared.ui.presented_scene_seq(), first.scene_seq);
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn back_closes_the_open_popup_first_and_leaves_only_when_nothing_is_open() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let shell = Arc::new(RecordingShell::default());
+        let app = ToyApp::new();
+        let inputs = Arc::clone(&app.inputs);
+        let handle = start_ui_loop(ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: true, updates: Vec::new() })), Arc::new(RecordingSink::default()), shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default())).unwrap();
+        ui_tx.send(UiMsg::Snapshot(Arc::new(1))).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx.send(UiMsg::PointerSecondary {
+            source: PointerSource::Mouse { button: MouseButton::Secondary }, position_logical: [12.0, 14.0],
+            modifiers: KeyModifiers::default(), presentation: None, input_ns: 120,
+        }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let closes = || shell.cmds.lock().unwrap().iter().filter(|cmd| **cmd == "request_close").count();
+        ui_tx.send(UiMsg::Back { input_ns: 130 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(closes(), 0, "Back with a popup open closes the popup and keeps the window");
+        assert!(inputs.lock().unwrap().contains(&"escape"), "Back reaches the app as Escape");
+        ui_tx.send(UiMsg::Back { input_ns: 140 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(closes(), 1, "Back with nothing open asks to close the window");
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }
