@@ -45,6 +45,13 @@ impl HostServices for WebHostServices {
     fn settings_store(&self) -> Result<Option<SettingsStore>, String> {
         Ok(Some(SettingsStore::browser()))
     }
+
+    fn remember_theme(&self, theme: layer_ui::Theme) {
+        let storage = web_sys::window().and_then(|window| window.local_storage().ok().flatten());
+        if let Some(storage) = storage {
+            let _ = storage.set_item(layer_ui::THEME_HINT_KEY, theme.hint());
+        }
+    }
 }
 
 fn pen_device_info(device: &InputDevice) -> Arc<PenDeviceInfo> {

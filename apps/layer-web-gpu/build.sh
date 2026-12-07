@@ -9,4 +9,6 @@ if [[ "$profile" == dev || "$profile" == test ]]; then directory=debug; fi
 mkdir -p "$site"
 "${LAYER_WASM_BINDGEN:-wasm-bindgen}" --target web --no-typescript --out-dir "$site/pkg" \
   "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/$directory/layer_web_gpu.wasm"
-cp apps/layer-web-gpu/index.html apps/layer-web-gpu/manifest.webmanifest apps/layer-web-gpu/workspace-worker.js apps/layer-web-gpu/workspace-store.js apps/layer-web-gpu/gpu.js "$site/"
+LAUNCH_THEME="$(cargo run --locked --quiet -p layer-web-gpu --example launch_theme)" \
+  awk '$0 == "@@launch-theme@@" { print ENVIRON["LAUNCH_THEME"]; next } { print }' apps/layer-web-gpu/index.html > "$site/index.html"
+cp apps/layer-web-gpu/manifest.webmanifest apps/layer-web-gpu/workspace-worker.js apps/layer-web-gpu/workspace-store.js apps/layer-web-gpu/gpu.js "$site/"

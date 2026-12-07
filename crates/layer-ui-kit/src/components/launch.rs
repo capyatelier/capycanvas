@@ -190,4 +190,18 @@ mod tests {
             assert!(worst < 0.02, "the mark drifts {worst:.3} from a {size_px} px raster at {scale}x");
         }
     }
+
+    #[test]
+    fn launch_colors_are_what_the_cover_paints() {
+        let settings = layer_ui::Settings::default();
+        for theme in [layer_ui::Theme::Dark, layer_ui::Theme::Light] {
+            let colors = layer_ui::LaunchColors::of(&settings.palette(theme, layer_ui::Platform::Web, None));
+            let cover = CapyTheme::for_theme(&settings, theme, layer_ui::Platform::Web);
+            assert_eq!(cover.palette.surround, crate::color_from_hex(colors.background, 1.0), "{theme:?} background");
+            assert_eq!(cover.palette.text, crate::color_from_hex(colors.mark, 1.0), "{theme:?} mark");
+            assert_eq!(cover.palette.secondary_text, crate::color_from_hex(colors.notice, 1.0), "{theme:?} notice");
+            let (pixels, _, _) = render_cover(&cover, layer_ui::ZenIcon::LookingUp.launch_mark(), 1.0);
+            assert_eq!(pixels[..3], colors.background.0, "{theme:?} first pixel");
+        }
+    }
 }

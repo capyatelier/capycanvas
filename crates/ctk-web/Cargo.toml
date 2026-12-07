@@ -43,6 +43,7 @@ web-sys = { version = "0.3", features = [
     "HtmlTextAreaElement",
     "InputEvent",
     "KeyboardEvent",
+    "MediaQueryList",
     "MessageChannel",
     "MessageEvent",
     "MessagePort",

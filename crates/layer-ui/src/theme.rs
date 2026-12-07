@@ -8,7 +8,15 @@ pub enum Theme {
     Light,
     Dark,
 }
+pub const THEME_HINT_KEY: &str = "capy-theme-hint";
+
 impl Theme {
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
     pub const fn default_base(self) -> HexColor {
         HexColor([if matches!(self, Self::Dark) { 51 } else { 184 }; 3])
     }
@@ -273,6 +281,17 @@ pub struct ThemePalette {
     /// Prepared once when settings/theme change, not converted per frame.
     pub surround_linear: [f32; 4],
     pub glass: crate::GlassPalette,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchColors {
+    pub background: HexColor,
+    pub mark: HexColor,
+    pub notice: HexColor,
+}
+impl LaunchColors {
+    pub fn of(palette: &ThemePalette) -> Self {
+        Self { background: palette.bg, mark: palette.text, notice: palette.settings_secondary }
+    }
 }
 impl ThemePalette {
     pub fn histogram_colors(self) -> [HexColor; 4] {

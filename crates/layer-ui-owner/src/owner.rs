@@ -676,6 +676,7 @@ struct OwnerRuntime {
     last_camera_moving: bool,
     last_canvas_cursor: ctk_scene::CursorIcon,
     env_dark_override: Option<bool>,
+    remembered_theme: Option<layer_ui::Theme>,
     deferred_ui_snapshot: bool,
     last_ui_notify_slot: u64,
     last_continuous_edit_ns: u64,
@@ -1541,6 +1542,7 @@ impl OwnerRuntime {
         next.display_headroom = headroom;
         self.sync_tabs_snapshot(&mut next);
         self.snapshot = next;
+        self.remember_theme();
         self.sync_window_title();
         let arc = self.share_snapshot();
         let now_ns = self.now_ns();
@@ -1821,6 +1823,13 @@ impl OwnerRuntime {
             Err(_) => {
                 self.batch_force_notify = true;
             }
+        }
+    }
+
+    fn remember_theme(&mut self) {
+        let theme = if self.resolved_dark() { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+        if self.remembered_theme.replace(theme) != Some(theme) {
+            self.services.remember_theme(theme);
         }
     }
 
@@ -3066,6 +3075,7 @@ impl OwnerRuntime {
             last_camera_moving: false,
             last_canvas_cursor: ctk_scene::CursorIcon::Default,
             env_dark_override: dark_theme_override_from_env(),
+            remembered_theme: None,
             deferred_ui_snapshot: false,
             last_ui_notify_slot: 0,
             last_continuous_edit_ns: 0,

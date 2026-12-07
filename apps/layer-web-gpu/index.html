@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Capy Canvas</title>
 <link rel="manifest" href="manifest.webmanifest">
+@@launch-theme@@
 <style>
-:root { color-scheme: dark light; --launch-background: #333333; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-mark-size: min(252px, calc(0.4 * min(100vw, 100dvh))); }
-@media (prefers-color-scheme: light) { :root { --launch-background: #b8b8b8; --launch-mark: #2e2e32; --launch-notice: #666666; } }
+:root { --launch-mark-size: min(252px, calc(0.4 * min(100vw, 100dvh))); }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); }
 #capy { width: 100vw; height: 100dvh; }
 #launch { position: fixed; inset: 0; z-index: 1; background: var(--launch-background); }

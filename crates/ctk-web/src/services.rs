@@ -3,20 +3,37 @@ use ctk_runtime::services::{
     AppData, ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending, PlatformServices,
     ServiceError, SystemSettings, SystemSettingsSource,
 };
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 pub struct WebServices {
-    settings: SystemSettingsSource,
+    settings: Arc<SystemSettingsSource>,
     app_types: Mutex<Vec<&'static str>>,
 }
 
 impl WebServices {
     pub fn new(languages: Vec<String>) -> Self {
-        Self { settings: SystemSettingsSource::new(SystemSettings { languages, ..SystemSettings::default() }), app_types: Mutex::default() }
+        let color_scheme = web_sys::window().and_then(|window| window.match_media("(prefers-color-scheme: dark)").ok().flatten());
+        let initial = SystemSettings { dark: color_scheme.as_ref().map(|query| query.matches()), languages, ..SystemSettings::default() };
+        let settings = Arc::new(SystemSettingsSource::new(initial));
+        if let Some(query) = color_scheme {
+            follow_color_scheme(&query, &settings);
+        }
+        Self { settings, app_types: Mutex::default() }
     }
+}
+
+fn follow_color_scheme(query: &web_sys::MediaQueryList, settings: &Arc<SystemSettingsSource>) {
+    let (watched, source) = (query.clone(), settings.clone());
+    let changed = Closure::<dyn FnMut()>::new(move || {
+        let mut next = SystemSettings::clone(&source.current());
+        next.dark = Some(watched.matches());
+        source.publish(next);
+    });
+    query.set_onchange(Some(changed.as_ref().unchecked_ref()));
+    changed.forget();
 }
 
 fn clipboard() -> Result<JsValue, ServiceError> {

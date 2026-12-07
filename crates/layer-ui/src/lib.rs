@@ -264,8 +264,8 @@ pub use shortcuts::{
     TextEditMenuItem, text_edit_context_menu, text_edit_menu, text_edit_menu_localized,
 };
 pub use theme::{
-    ACCENTS, DEFAULT_ACCENT, HexColor, TRANSPARENCY_CHECKER, TRANSPARENCY_CHECKER_CELL, Theme,
-    ThemePalette,
+    ACCENTS, DEFAULT_ACCENT, HexColor, LaunchColors, THEME_HINT_KEY, TRANSPARENCY_CHECKER, TRANSPARENCY_CHECKER_CELL,
+    Theme, ThemePalette,
 };
 pub use workspace::{
     LayoutEdit, LayoutHead, LayoutHistory, LayoutRead, LayoutRevision, LayoutChange, LayoutPanelAction, LayoutPanelName, EditingState, WorkspaceCapture, WorkspaceState, WorkspaceWorkingState,
