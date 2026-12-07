@@ -14,7 +14,7 @@ const STYLED_WIDGETS: &[&str] = &["Button", "IconButton", "Checkbox", "ToggleSwi
 const KIT_STYLE_RULES: [&str; 3] = ["component reads text input tokens outside the text input catalog",
     "component paints a literal colour", "component paints a literal radius"];
 const KIT_STYLE_ALLOWANCE: &[(&str, usize, usize)] = &[
-    ("components/bubble.rs", 1, 2), ("components/charts.rs", 0, 2), ("components/charts.rs", 1, 1), ("components/charts.rs", 2, 3),
+    ("components/bubble.rs", 1, 2), ("components/charts.rs", 0, 2), ("components/charts.rs", 1, 1), ("components/charts.rs", 2, 2),
     ("components/curve.rs", 2, 1), ("components/form.rs", 1, 3), ("components/header/overlays.rs", 1, 1),
     ("components/layer_row.rs", 0, 1), ("components/layer_row.rs", 2, 4), ("components/number_row.rs", 1, 1),
 ];

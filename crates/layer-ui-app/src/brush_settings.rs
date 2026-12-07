@@ -143,7 +143,7 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
     let mut blocks = Vec::new();
     if let Some(kind) = &view.brush_type {
         let current = kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label);
-        blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::Type), label: &kind.label, description: "", control: FormControl::Menu(current), enabled: true }));
+        blocks.push(FormBlock::Quiet(FormRow { id: item(BrushItem::Type), label: &kind.label, description: "", control: FormControl::Menu(current), enabled: true }));
     }
     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::Search), label: "", description: "", enabled: true,
         control: FormControl::Field { field, placeholder: search, unit: "", steps: false } }));

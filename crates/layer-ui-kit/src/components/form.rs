@@ -194,6 +194,7 @@ pub enum FormBlock<'a, I> {
     Error(&'a str),
     Row(FormRow<'a, I>),
     Flat(FormRow<'a, I>),
+    Quiet(FormRow<'a, I>),
     Break,
     Setting(FormSetting<'a, I>),
     List { id: I, entries: Vec<FormEntry<'a>> },
@@ -219,7 +220,7 @@ impl<I: Hash> FormBlock<'_, I> {
         let kind = std::mem::discriminant(self);
         match self {
             Self::Heading(text) | Self::Title(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
-            Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
+            Self::Row(row) | Self::Flat(row) | Self::Quiet(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
             Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Tiles { id, .. }
             | Self::Swatches { id, .. } | Self::Picker { id, .. } | Self::Curve { id, .. } | Self::Preview { id, .. } => hash_key((kind, id)),
             Self::Inline { cells, .. } => hash_key((kind, cells.first().map(|cell| &cell.row.id))),
@@ -329,6 +330,7 @@ impl Metrics {
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn flat(&self) -> Self { Self { boxed: false, ..*self } }
+    fn quiet(&self) -> Self { Self { label: TypeStyle { size: self.f.quiet_label_size, ..self.label }, fg: self.dim, ..*self } }
     fn stacked<I>(&self, control: &FormControl<'_, I>) -> bool { !self.boxed && !self.panel && matches!(control, FormControl::Slider { .. }) }
     fn cell(&self) -> f32 { if self.panel { self.control } else { self.f.field_height } }
     fn check(&self) -> (CapyCheckbox, f32) {
@@ -577,6 +579,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Row(_) if boxed && self.titles_content(index) => m.f.image_row_top * 2.0 + m.label.line_height,
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, width),
                 FormBlock::Flat(row) => self.row_height(ctx, theme, &m.flat(), row, width),
+                FormBlock::Quiet(row) => self.row_height(ctx, theme, &m.quiet(), row, width),
                 FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, width - m.trailing(setting)),
                 FormBlock::Chips { entries, .. } => m.chips(ctx, theme, entries, width).last().map_or(0.0, |(cell, _)| cell.max_y() + m.gap),
@@ -720,6 +723,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             match block {
                 FormBlock::Heading("") | FormBlock::Break => {}
                 FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding, false),
+                FormBlock::Quiet(row) => self.paint_row(ctx, theme, &m.quiet(), row, None, area, Radii::ZERO, binding, false),
                 FormBlock::Title(text) => {
                     let title = theme.metrics.display.title2;
                     ctx.declare(Rect::new(area.x, area.y, area.width, title.line_height)).text(*text, title, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
@@ -1374,7 +1378,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         node.set_has_popup(accesskit::HasPopup::Menu);
                         node
                     });
-                    Button::new(CapyButton::Ghost, r).icon(theme.metrics.icons.dropdown_arrow).state(state).paint(ctx, theme);
+                    Button::new(CapyButton::Ghost, r).radius(m.f.affix_menu_radius).icon(theme.metrics.icons.dropdown_arrow).state(state).paint(ctx, theme);
                 }
             }
             FormControl::Toggle { icon, on } => {
@@ -1594,6 +1598,7 @@ fn paint_toggle<O: Copy + Eq + Hash, I>(
     });
     let (text, f) = (theme.palette.text, &theme.metrics.form);
     let ink = match toggle.ink {
+        ToggleInk::Input if toggle.on == Some(false) => text.with_alpha(text.0[3] * f.pen_add_opacity),
         ToggleInk::Eye if toggle.on == Some(false) || !toggle.enabled => text.with_alpha(text.0[3] * f.toggle_fade[usize::from(state.is_hovered() && toggle.enabled)]),
         ToggleInk::Link if toggle.on == Some(true) => theme.palette.standalone_accent,
         ToggleInk::Link => text.with_alpha(text.0[3] * f.link_toggle_alpha),

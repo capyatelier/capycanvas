@@ -843,7 +843,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, page: Some(panel.page), rows: Some(m.motion.list()) };
     DialogSurface {
-        class: CapyDialog::Floating, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
+        class: if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating }, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion: panel.motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
@@ -860,7 +860,11 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
             ctx.hit_unconditional(full, grip);
             let [inset_left, inset_right] = [m.form.panel_header_pad[3], m.form.panel_header_pad[1]].map(|pad| pad - m.spacing.lg);
             let rect = Rect::new(full.x + inset_left, full.y, (full.width - inset_left - inset_right).max(0.0), full.height);
-            let side = m.form.panel_header_button[0].min(rect.height);
+            let [side, button_radius] = match panel.id {
+                a11y::FloatingPanelId::Calibration => m.form.utility_button,
+                a11y::FloatingPanelId::BrushSettings => m.form.panel_header_button,
+            };
+            let side = side.min(rect.height);
             let mut right = rect.max_x();
             for (tool, node, hit) in tools.iter().rev() {
                 right -= side;
@@ -868,7 +872,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                 right -= m.spacing.xs;
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
                     .bind(ctx, owner, r, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, r));
-                let button = ctk::Button::new(tool.class, r).radius(m.form.panel_header_button[1]).state(state.with(Interaction::DISABLED, !tool.enabled));
+                let button = ctk::Button::new(tool.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
             }
             let titles = Rect::new(rect.x, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,

@@ -216,7 +216,7 @@ fn typography() -> Vec<Row> {
         src!("type.title2.size", "label.title-2 calc(ui*1.36)", |_d| n(UI_TEXT_PX * 1.36), "components/form.rs", "let title = theme.metrics.display.title2;", |d| n(d.theme.metrics.display.title2.size)),
         row!("type.badge.size", "label.badge font-size .85em", |_d| n(UI_TEXT_PX * 0.85), |d| n(d.theme.metrics.display.badge.size)),
         row!("type.brushname.size", ".brush-settings-name font-size 14px bold", |_d| n(14.0), |d| n(d.theme.metrics.display.brush_name.size)),
-        absent!("type.brushtype.size", ".brush-settings-type-label font-size 12.5px", |_d| n(12.5), "no kit type token at 12.5"),
+        src!("type.brushtype.size", ".brush-settings-type-label font-size 12.5px", |_d| n(12.5), "components/form.rs", "size: self.f.quiet_label_size", |d| n(d.theme.metrics.form.quiet_label_size)),
         row!("type.eyebrow.size", ".brush-settings-eyebrow font-size 10.5px", |_d| n(10.5), |d| n(d.theme.metrics.display.eyebrow.size)),
         row!("type.hex.size", ".edit-color-hex label font-size calc(ui*1.6)", |_d| n(UI_TEXT_PX * 1.6), |d| n(d.theme.metrics.typography.body.size * d.theme.metrics.form.large_readout[0])),
         row!("type.battery.size", ".battery-percent font-family Capy Battery Numerals 11px bold", |_d| n(11.0), |d| n(d.theme.metrics.display.battery.size)),

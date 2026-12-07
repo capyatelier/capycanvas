@@ -145,6 +145,7 @@ pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
 
 const DISABLED_BAR_ALPHA: f32 = 0.30;
 const CAPTION_ALPHA: f32 = 0.80;
+pub(crate) const BATTERY_BOLT_STROKE: f32 = 1.75;
 const TAB_CLOSE_SIZE: f32 = 24.0;
 const TAB_CLOSE_ICON_SIZE: f32 = 16.0;
 const TAB_DIVIDER_HEIGHT_RATIO: f32 = 0.80;
@@ -822,7 +823,7 @@ impl BatteryGlyph {
             let verts: Vec<PolylineVertex> = pts
                 .iter()
                 .map(|&[px, py]| PolylineVertex::new(
-                    [ox + px * scale, oy + py * scale], 1.4 * scale, bolt_color.0,
+                    [ox + px * scale, oy + py * scale], BATTERY_BOLT_STROKE * scale, bolt_color.0,
                 ))
                 .collect();
             ctx.polyline(verts, true);

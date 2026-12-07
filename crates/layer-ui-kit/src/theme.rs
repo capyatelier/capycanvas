@@ -553,6 +553,11 @@ pub struct FormMetrics {
     pub panel_rail_pad: [f32; 2],
     pub panel_header_pad: [f32; 4],
     pub toggle_fade: [f32; 2],
+    pub quiet_label_size: f32,
+    pub phone_panel_radius: f32,
+    pub pen_add_opacity: f32,
+    pub utility_button: [f32; 2],
+    pub affix_menu_radius: f32,
     pub nested_fill: f32,
     pub button_row_height: f32,
     pub change_button: f32,
@@ -669,6 +674,11 @@ impl FormMetrics {
         panel_rail_pad: [6.0, 10.0],
         panel_header_pad: [10.0, 10.0, 8.0, 14.0],
         toggle_fade: [0.35, 0.7],
+        quiet_label_size: 12.5,
+        phone_panel_radius: 16.0,
+        pen_add_opacity: 0.45,
+        utility_button: [24.0, 13.0],
+        affix_menu_radius: 13.0 - 2.0 / CORNER_FIT,
         nested_fill: 0.5,
         button_row_height: 40.0,
         change_button: 20.0,
@@ -1036,6 +1046,7 @@ pub enum CapyDialog {
     Search,
     Sheet,
     Floating,
+    FloatingSheet,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1966,11 +1977,14 @@ impl DialogCatalog for CapyTheme {
         use DefaultDialogClass::{Modal, Search};
         let dc = if class == CapyDialog::Search { Search } else { Modal };
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
-        if matches!(class, CapyDialog::Search | CapyDialog::Floating) {
+        if matches!(class, CapyDialog::Search | CapyDialog::Floating | CapyDialog::FloatingSheet) {
             s.surface_fill = self.palette.popup_surface;
             s.surface_border = self.std_border(self.palette.popover_border);
             if class == CapyDialog::Floating {
                 s.radius = FLOATING_PANEL_RADIUS;
+            }
+            if class == CapyDialog::FloatingSheet {
+                s.radius = self.metrics.form.phone_panel_radius;
             }
             if class == CapyDialog::Search {
                 s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32;

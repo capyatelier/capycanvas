@@ -481,6 +481,8 @@ pub fn palette_choice_rows(count: usize, m: &CapyMetrics) -> ctk::VirtualList {
     ctk::VirtualList::new(count, height, height)
 }
 
+pub const PALETTE_PREVIEW_RADIUS: f32 = 3.0;
+
 pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect,
     palette: &layer_ui::ColorPalette, display: (f32, SdrRendition), state: Interaction,
 ) {
@@ -495,7 +497,7 @@ pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
         Span::Center { size: m.typography.body.line_height });
     ctx.declare(label).text(&palette.name[..], m.typography.body, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-    ctx.with_clip(preview, Radii::uniform(3.), |ctx| {
+    ctx.with_clip(preview, Radii::uniform(PALETTE_PREVIEW_RADIUS), |ctx| {
         for (index, color) in colors.enumerate() {
             let dx = width / count as f32;
             let rect = Rect::new(preview.x + index as f32 * dx, preview.y, dx, preview.height);

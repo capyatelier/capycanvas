@@ -239,7 +239,7 @@ impl<'a> PenDynamicsButton<'a> {
         mut record: impl FnMut(super::ElementKind, Rect, Option<&str>)) {
         use super::ElementKind;
         let dim = if theme.high_contrast { 0.90 } else { 0.55 };
-        let opacity = if self.inputs.is_empty() { dim * 0.45 } else { dim };
+        let opacity = if self.inputs.is_empty() { dim * theme.metrics.form.pen_add_opacity } else { dim };
         let ink = theme.palette.text.with_alpha(opacity);
         let fill = theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
         if state.is_hovered() || state.is_pressed() || state.is_focus_visible() {
