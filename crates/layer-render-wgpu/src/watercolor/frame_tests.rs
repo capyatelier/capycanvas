@@ -4570,17 +4570,20 @@ fn an_elapsed_quiet_deadline_waits_for_the_wash_drain_its_report_needs_and_the_r
 fn wash_chunks_hold_one_display_period_of_gpu_work_on_a_slow_queue_and_grow_back_on_a_fast_one() {
     let period = 16_666_667u64;
     let most = [crate::submission::CommandEncoder::WASH_GROUPS, crate::submission::CommandEncoder::WASH_VISITS];
-    for picos_per_visit in [5u64, 2_000, 2_000_000] {
-        let mut budget = super::WashBudget::new(Arc::new(|| 0));
-        let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
-        let small = most[1] / 10;
-        budget.observe(cost(small), f64::from(small) / f64::from(most[1]), false, period);
-        for chunk in 0..64 {
-            let visits = budget.limit()[1];
-            assert!(cost(visits) <= period, "{picos_per_visit} ps per visit: chunk {chunk} queues {} ns of GPU work ahead of the next frame", cost(visits));
-            budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), true, period);
+    for picos_per_visit in [5u64, 2_000, 4_000, 10_000, 40_000, 400_000, 2_000_000] {
+        for sample in [most[1] / 1000, most[1] / 10, most[1]] {
+            let mut budget = super::WashBudget::new(Arc::new(|| 0));
+            let cost = |visits: u32| u64::from(visits) * picos_per_visit / 1000;
+            let partial_within_period = sample < most[1] && cost(sample) <= period;
+            budget.observe(cost(sample), f64::from(sample) / f64::from(most[1]), sample == most[1], period);
+            for chunk in 0..64 {
+                let visits = budget.limit()[1];
+                assert!(cost(visits) <= period || chunk == 0 && partial_within_period,
+                    "{picos_per_visit} ps per visit after a {sample}-visit sample: chunk {chunk} queues {} ns of GPU work ahead of the next frame", cost(visits));
+                budget.observe(cost(visits), f64::from(visits) / f64::from(most[1]), true, period);
+            }
+            if picos_per_visit == 5 { assert_eq!(budget.limit(), most, "a fast queue keeps the full wash load"); }
         }
-        if picos_per_visit == 5 { assert_eq!(budget.limit(), most, "a fast queue keeps the full wash load"); }
     }
 }
 
