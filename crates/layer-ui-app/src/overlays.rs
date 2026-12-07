@@ -9,7 +9,8 @@ use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, Comman
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::{bounds_to_rect, components::form::FormSwatch};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
     a11y, hit::ComponentKey,
@@ -27,6 +28,7 @@ pub(crate) fn canvas_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.frame().snapshot.is_some_and(|s| {
         s.canvas_bar.is_some() || s.host.host_error.is_some() || s.host.notice.is_some()
             || s.workspace_manager.as_ref().is_some_and(|view| view.status.is_some())
+            || s.color_editor.as_ref().is_some_and(|view| view.strip.is_some())
     }) || ctx.state().file_drop.current().is_some_and(|hint| hint.label.is_some())
 }
 fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
@@ -59,10 +61,25 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
     let file_drop = inputs.read(|ctx| ctx.state().file_drop.current().and_then(|hint| hint.label.clone()));
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
+    let picked = inputs.read(|ctx| ctx.frame().snapshot.and_then(|s| s.color_editor.as_deref())
+        .and_then(|editor| Some((editor.strip.clone()?, editor.copy.picking_strip.clone()))));
+    let strip = picked.as_ref().map(|(strip, tip)| (strip, &**tip));
+    let placement = strip.map(|_| inputs.read(|ctx| {
+        let (state, frame) = (ctx.state(), ctx.frame());
+        let area = frame.resolved.map_or(Rect::new(0.0, 0.0, frame.viewport[0], frame.viewport[1]), |r| bounds_to_rect(r.work_area));
+        let scale = state.last_scale.max(0.5);
+        let avoid: Vec<[f32; 2]> = frame.snapshot.map(|s| [s.brush.color_picker.sample_point, s.brush.color_picker.loupe_point]).into_iter().flatten().flatten()
+            .map(|p| p.map(|v| v / scale)).collect();
+        (area, avoid, state.strip_corner.get())
+    }));
     let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), workspace: workspace.as_ref(),
         file_drop: file_drop.as_deref(), placement: base_notice,
-        bar, presentation, has_more, open_menu, notice_transform };
-    let parts = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
+        bar, presentation, has_more, open_menu, notice_transform,
+        strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {
+            view: &strip.view, colors: strip.colors.map(|color| FormSwatch::rgb(color, None).color), tip, area: *area, avoid, corner: *corner,
+        }) };
+    let (parts, corner) = mount_canvas_overlay(out, ComponentKey::Canvas, mount, view, canvas_bar_part);
+    if let Some(corner) = corner { inputs.publish(corner, |ctx, corner| ctx.state().strip_corner.set(corner)); }
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
@@ -113,6 +130,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
             .is_some_and(|n| n.id == *notice_id && n.actions.iter().any(|a| a.id == *action_id && a.enabled)) =>
             Some(AppIntent::from(UiAction::Notice { id: *notice_id, accept: true, action: Some(*action_id) })),
         OverlayPart::RestartCanvas if snap.host.host_error.is_some() => Some(AppIntent::Session(SessionCommand::RestartCanvas)),
+        OverlayPart::ColorStrip if snap.brush.color_picker.editor => Some(AppIntent::from(UiAction::ColorPicker { action: layer_ui::ColorPickerAction::Toggle })),
         OverlayPart::WorkspaceStatusAction { retry } => {
             let status = snap.workspace_manager.as_ref()?.status.as_ref()?;
             let input = if *retry { status.retry.then_some(WorkspaceInput::Retry)? } else { WorkspaceInput::Form { action: status.action.as_ref()?.action.clone() } };

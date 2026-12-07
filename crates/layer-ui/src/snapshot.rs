@@ -853,7 +853,7 @@ impl UiSnapshot {
             next.source_dialog = session.source_dialog().map(Arc::new);
             next.color_change_dialog = session.color_change_dialog().map(Arc::new);
         }
-        if mask & (regions::HOST | regions::BRUSH | regions::SETTINGS) != 0 {
+        if mask & (regions::HOST | regions::BRUSH | regions::SETTINGS | regions::COLOR_PREVIEW) != 0 {
             next.color_editor = session.color_editor_view().map(Arc::new);
             next.palette_prompt = session.palette_prompt_view().map(Arc::new);
         }

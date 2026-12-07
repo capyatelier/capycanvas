@@ -12128,6 +12128,44 @@ fn ce_1_color_editor_puts_its_wheel_pane_beside_one_line_value_rows_and_its_resp
 }
 
 #[test]
+fn ce_5_eyedropper_hides_the_color_editor_behind_a_pick_strip_that_ends_the_pick() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{ColorEditorDialogAction, ColorPickerAction, ColorSlot, HostRequestKind};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+    let request = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+    session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request } }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    for t in 0..30 { host.build_scene([1200.0, 900.0], 1.0, Some(true), t * 20_000_000); }
+    let pick = dialog_node(D::ColorPick, T::Activate);
+    let bounds = node_bounds(&host, pick);
+    assert_eq!([bounds.width, bounds.height], [48.0, 48.0], "the eyedropper is a 48 px button");
+    click_dialog(&mut host, &mut session, pick, &mut snap, 1_000_000_000);
+    let editor = snap.color_editor.as_ref().expect("picking keeps the editor session");
+    let strip = editor.strip.as_ref().expect("picking shows the strip");
+    assert_eq!(strip.colors, [editor.editor.value; 2], "the strip starts from the draft");
+    let tree = host.build_accessibility_tree();
+    assert!(tree.nodes.iter().all(|(id, _)| *id != pick), "the editor hides while picking");
+    let (strip_node, node) = tree.nodes.iter().find(|(_, node)| node.author_id() == Some("edit-color-strip")).expect("the pick strip is mounted");
+    assert_eq!(node.label(), Some(&*editor.copy.picking_strip));
+    let area = snap.layout_input.resolve([1200.0, 900.0]).work_area;
+    let placed = node_bounds(&host, *strip_node);
+    assert!((placed.max_x() - (area.x + area.width - 12.0)).abs() < 1.0 && (placed.y - (area.y + 12.0)).abs() < 1.0, "the strip opens in the top right corner of {area:?}: {placed:?}");
+    let actions = click_actions(&mut host, *strip_node, 2_000_000_000);
+    assert!(actions.contains(&UiAction::ColorPicker { action: ColorPickerAction::Toggle }), "{actions:?}");
+    for action in actions { session.dispatch(action).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 3);
+    host.update_snapshot(snap.clone(), 3_000_000_000);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 3_000_000_000);
+    assert!(snap.color_editor.as_ref().is_some_and(|editor| !editor.picking && editor.strip.is_none()));
+    assert!(host.build_accessibility_tree().nodes.iter().all(|(_, node)| node.author_id() != Some("edit-color-strip")));
+}
+
+#[test]
 fn act18_color_editor_copies_and_pastes_its_hex_outside_its_fields() {
     use layer_ui::{ColorEditorAction, ColorEditorDialogAction, ColorSlot, HostRequestKind};
     use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;

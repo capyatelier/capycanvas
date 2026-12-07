@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -159,6 +159,7 @@ pub(crate) struct HostState {
     pub(crate) reports: SessionReports,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
+    pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -205,6 +206,7 @@ impl HostState {
             reports: SessionReports::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
+            strip_corner: Cell::default(),
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {

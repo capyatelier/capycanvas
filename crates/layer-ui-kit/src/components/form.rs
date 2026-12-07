@@ -53,6 +53,7 @@ pub enum FormControl<'a, I> {
     Icon { icon: &'static str, label: &'a str },
     Button { label: &'a str, icon: Option<&'static str>, destructive: bool, tip: &'a str },
     Actions(Vec<FormAction<'a>>),
+    Eyedropper(&'a str),
     Field { field: Option<&'a TextField>, placeholder: &'a str, unit: &'a str, steps: bool },
     Fields(Vec<FormField<'a, I>>, Option<FormIcon<'a>>),
     Value(&'a str),
@@ -299,6 +300,7 @@ impl Metrics {
             FormControl::Status { .. } | FormControl::Badge(_) => self.detail.line_height,
             FormControl::Pair { .. } => self.f.pair_patch[1] + self.f.subtitle_gap + self.detail.line_height,
             FormControl::FlatMenu(_) => self.f.flat_menu_height,
+            FormControl::Eyedropper(_) => self.f.pick_button[0],
             FormControl::Fields(fields, _) if readouts(fields) => self.f.readout_height[usize::from(fields.iter().any(|f| f.readout.is_some_and(|r| r.large)))],
             _ => self.f.field_height,
         }
@@ -449,6 +451,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Action(label) => theme.button_natural_width(m.raised(), ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Accent(label) => theme.button_natural_width(CapyButton::Suggested, ctx.tone, |style| ctx.measure_text(label, style, None).width.ceil()),
             FormControl::Icon { .. } => m.control,
+            FormControl::Eyedropper(_) => m.f.pick_button[0],
             FormControl::Field { .. } | FormControl::Actions(_) if row.label.is_empty() => f32::MAX,
             FormControl::Actions(actions) => actions.iter().map(|a| if a.text { text(a.label) + m.pad * 2.0 + m.control } else { m.f.field_height } + m.gap).sum::<f32>() - m.gap,
             FormControl::Field { field, steps: true, .. } if m.spin() => m.spin_width(text(field.map_or("", |f| f.text())).max(text(SPIN_MIN_TEXT))),
@@ -1249,6 +1252,16 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let size = theme.metrics.icon.md;
                 ctx.declare(Rect::new(button.x + (m.control - size) * 0.5, button.y + (m.control - size) * 0.5, size, size))
                     .icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
+            }
+            FormControl::Eyedropper(label) => {
+                let [side, icon] = m.f.pick_button;
+                let button = Rect::new(control.x, control.y + ((control.height - side) * 0.5).round(), side, side);
+                let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), button, row.enabled, MountedFocus::Button, label,
+                    |r| labeled_node(Role::Button, "", *label, Some(r)));
+                Button::new(CapyButton::Raised, button).state(state).paint(ctx, theme);
+                let ink = ctk::ButtonCatalog::button_style(theme, CapyButton::Raised, ctx.tone, state).icon_color;
+                ctx.declare(Rect::new(button.x + (side - icon) * 0.5, button.y + (side - icon) * 0.5, icon, icon))
+                    .icon_id(ctk_scene::IconId::intern("layer-eyedropper-symbolic"), ink, Some(icon)).finish();
             }
             FormControl::Actions(actions) => {
                 let width = if actions.iter().any(|a| a.text) { (control.width - m.gap * actions.len().saturating_sub(1) as f32) / actions.len().max(1) as f32 } else { m.f.field_height };

@@ -1220,7 +1220,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, (headroom, rendition):
     let mut values = vec![
         cells(vec![
             cell(D::ColorPair, &copy.current, pair, Caption::Hidden, 0.0),
-            cell(D::ColorPick, &copy.pick_canvas, FormControl::Actions(vec![FormAction { label: &copy.pick_canvas, icon: "layer-eyedropper-symbolic", text: false, flat: false, enabled: true }]), Caption::Hidden, 0.0),
+            cell(D::ColorPick, &copy.pick_canvas, FormControl::Eyedropper(&copy.pick_canvas), Caption::Hidden, 0.0),
             cell(D::ColorHex, note, FormControl::Badge(note), Caption::Hidden, 0.0),
             cell(D::ColorHex, &copy.hex, FormControl::Fields(vec![input(D::ColorHex, &*copy.hex, invalid(ColorEditorField::Hex), &editor.hex, true)], copy_icon()), Caption::Hidden, 1.0),
         ]),

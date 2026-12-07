@@ -87,6 +87,10 @@ fn chips_and_tiles() -> Vec<Row> {
     ]
 }
 
+fn strip(d: &Ctx) -> ctk::DialogStyle {
+    d.theme.dialog_style(crate::theme::CapyDialog::Strip, SurfaceTone::Opaque, Interaction::NONE)
+}
+
 fn chip(d: &Ctx, state: Interaction) -> ctk::style::ButtonStyle {
     d.theme.button_style(crate::theme::CapyButton::Chip, SurfaceTone::Glass, state)
 }
@@ -120,11 +124,20 @@ fn dialog_areas() -> Vec<Row> {
         row!("edit.number.height", ".picker-dialog button.number-value min-height 28px", |_d| n(28.0), |d| n(d.theme.metrics.form.readout_height[0])),
         row!("edit.number.fill", ".picker-dialog entry.number-entry background alpha(currentColor,.10)", |d| c(d.fg(0.10)), |d| c(d.theme.picker_field_fill())),
         row!("edit.hex.height", ".picker-dialog button.number-value.edit-color-hex min-height 40px", |_d| n(40.0), |d| n(d.theme.metrics.form.readout_height[1])),
-        absent!("edit.pick.size", "button.edit-color-pick min 48x48 radius var(--control-radius)", |_d| n(48.0), "the ctk colour editor has no eyedropper button yet; the eyedropper flow is owned by PARITY-4"),
+        src!("edit.pick.size", "button.edit-color-pick min 48x48 radius var(--control-radius)", |_d| n(48.0), "components/form.rs", "let [side, icon] = m.f.pick_button;", |d| n(d.theme.metrics.form.pick_button[0])),
+        src!("edit.pick.radius", "button.edit-color-pick border-radius var(--control-radius)", |_d| n(13.0 * CORNER_FIT), "components/form.rs", "Button::new(CapyButton::Raised, button).state(state).paint(ctx, theme);", |d| { let s = d.theme.button_style(crate::theme::CapyButton::Raised, SurfaceTone::Opaque, Interaction::NONE); n(eff(s.radius, s.shape)) }),
         src!("edit.copy.size", "button.edit-color-copy min 28x28", |_d| n(28.0), "components/form.rs", "let button = Rect::new(control.max_x() - m.f.copy_button - m.f.copy_margin,", |d| n(d.theme.metrics.form.copy_button)),
         src!("edit.more.size", "button.edit-color-more min 34x34", |_d| n(34.0), "components/form.rs", "} else { m.f.field_height };", |d| n(d.theme.metrics.form.field_height)),
         row!("edit.badge.fill", ".edit-color-badge background alpha(currentColor,.08) padding 0 5 radius calc(8px*fit)", |d| c(d.fg(0.08)), |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * d.theme.metrics.form.badge[1]))),
-        absent!("edit.strip.shadow", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25) padding 8px 12px radius var(--surface-radius)", |_d| n(12.0), "kit has no edit-colour strip"),
+        row!("edit.strip.shadow", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25)", |_d| n(12.0), |d| n(strip(d).shadows[0].blur)),
+        row!("edit.strip.shadow.offset", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25)", |_d| n(2.0), |d| n(strip(d).shadows[0].offset[1])),
+        row!("edit.strip.shadow.color", ".edit-color-strip box-shadow 0 2px 12px alpha(black,.25)", |_d| c(Color::rgba(0.0, 0.0, 0.0, 0.25)), |d| c(strip(d).shadows[0].color)),
+        row!("edit.strip.fill", ".edit-color-strip background var(--dialog-bg-color)", |d| c(d.hex(d.pal.settings)), |d| c(strip(d).surface_fill)),
+        row!("edit.strip.color", ".edit-color-strip color var(--dialog-fg-color)", |d| c(d.native_fg()), |d| c(strip(d).body_color)),
+        row!("edit.strip.radius", ".edit-color-strip border-radius var(--surface-radius)", |_d| n(fit(18.0)), |d| n(fit(strip(d).radius))),
+        row!("edit.strip.weight", ".edit-color-strip font-weight 400", |_d| n(400.0), |d| n(strip(d).body.weight)),
+        row!("edit.strip.hex.weight", ".edit-color-strip-hex font-weight 500", |_d| n(500.0), |d| n(strip(d).heading.weight)),
+        row!("edit.strip.pair.radius", ".edit-color-strip .edit-color-pair border-radius calc(8px*fit)", |_d| n(8.0), |d| n(d.theme.metrics.form.strip_patch[2])),
         row!("edit.hex.size", ".edit-color-hex label font-size calc(ui*1.6) weight 500", |_d| n(layer_ui::UI_TEXT_PX * 1.6), |d| n(d.theme.metrics.typography.body.size * d.theme.metrics.form.large_readout[0])),
         src!("newdrawing.sheet.shadow.near", ".new-drawing-sheet box-shadow 0 1px 2px alpha(black,.18)", |_d| n(0.18), F, "BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[0]), offset: [0.0, 1.0], blur: 2.0, spread: 0.0 }", |d| n(d.theme.metrics.form.sheet_shadow_alpha[0])),
         src!("newdrawing.sheet.shadow.far", ".new-drawing-sheet box-shadow 0 4px 14px alpha(black,.14)", |_d| n(0.14), F, "BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[1]), offset: [0.0, 4.0], blur: 14.0, spread: 0.0 }", |d| n(d.theme.metrics.form.sheet_shadow_alpha[1])),

@@ -22,6 +22,7 @@ const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
 const RESTART_CANVAS_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 300);
 const WORKSPACE_STATUS_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 310;
 const FORM_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 400;
+const COLOR_STRIP_NODE_ID: NodeId = NodeId(a11y::CANVAS_BAR_ITEM_BASE + 320);
 const FLOATING_PANEL_MIN_WIDTH: f32 = 200.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +42,7 @@ pub enum OverlayPart<A, I = ()> {
     DialogBody(ScrollAreaKey),
     ProgressCancel { job: u64 },
     LaunchCover,
+    ColorStrip,
 }
 impl<A, I: Hash> OverlayPart<A, I> {
     pub fn gesture_offers(&self, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
@@ -73,6 +75,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::CommandSearchInput => Some(a11y::COMMAND_SEARCH_NODE_ID),
             Self::Form(_) => Some(ctk::a11y::keyed_node(FORM_NODE_BASE, self.part_key())),
             Self::ProgressCancel { .. } => Some(a11y::PROGRESS_CANCEL_NODE_ID),
+            Self::ColorStrip => Some(COLOR_STRIP_NODE_ID),
             _ => None,
         }
     }
@@ -96,6 +99,7 @@ impl<A, I: Hash> OverlayPart<A, I> {
             Self::DialogBody(_) => hash_key(14u8),
             Self::ProgressCancel { job } => hash_key((15u8, *job)),
             Self::LaunchCover => hash_key(17u8),
+            Self::ColorStrip => hash_key(19u8),
         }
     }
 }
@@ -119,11 +123,67 @@ pub struct CanvasOverlayView<'a> {
     pub has_more: bool,
     pub open_menu: Option<CanvasBarMenuId>,
     pub notice_transform: TransformId,
+    pub strip: Option<ColorStrip<'a>>,
+}
+
+pub struct ColorStrip<'a> {
+    pub view: &'a layer_ui::ColorStripView,
+    pub colors: [ctk_scene::Color; 2],
+    pub tip: &'a str,
+    pub area: Rect,
+    pub avoid: &'a [[f32; 2]],
+    pub corner: layer_ui::ColorStripCorner,
+}
+
+impl ColorStrip<'_> {
+    fn paint<O: Copy + Eq + Hash, A, I: Hash>(&self, out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, theme: &CapyTheme) -> (Rect, layer_ui::ColorStripCorner) {
+        let f = &theme.metrics.form;
+        let style = theme.dialog_style(CapyDialog::Strip, out.tone, Interaction::NONE);
+        let [patch_w, patch_h, radius] = f.strip_patch;
+        let [pad_y, pad_x] = f.strip_pad;
+        let [content_gap, column_gap, line_gap] = f.strip_gap;
+        let values = self.view.values.join("  ");
+        let dim = style.body_color.with_alpha(style.body_color.0[3] * f.dim_opacity);
+        let lines = [(self.view.hex.as_str(), style.heading, style.heading_color, self.view.intensity.as_deref()), (self.view.label, style.body, dim, Some(values.as_str()))];
+        let measure = |out: &PaintCtx<'_, LocalHit, O>, text: &str, style: TypeStyle| out.measure_styled_text(ctk_scene::TextMeasureRequest::new(text,
+            ctk_scene::TextStyle::from(style).with_tabular_nums(true))).width.ceil();
+        let widths = lines.map(|(lead, lead_style, _, trail)| [measure(out, lead, lead_style), trail.map_or(0.0, |text| measure(out, text, style.body))]);
+        let text_w = widths.iter().map(|[lead, trail]| lead + trail + if *trail > 0.0 { column_gap } else { 0.0 }).fold(0.0, f32::max);
+        let size = [f.strip_width.max(pad_x * 2.0 + patch_w * 2.0 + content_gap + text_w), patch_h.max(style.body.line_height * 2.0 + line_gap) + pad_y * 2.0];
+        let area = [self.area.x, self.area.y, self.area.width, self.area.height];
+        let placement = layer_ui::ColorStripPlacement::new(area, size, 1.0, self.avoid, self.corner);
+        let rect = Rect::new(placement.origin[0], placement.origin[1], size[0], size[1]);
+        let owner = controls.owner;
+        controls.button(OverlayPart::ColorStrip, true)
+            .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("edit-color-strip", self.tip, rect));
+        let shadow = style.shadows[0];
+        out.declare(rect).radius(style.radius).shape(ctk_scene::ShapeKind::Squircle).fill(style.surface_fill)
+            .shadow(ctk::Shadow { color: shadow.color, offset: shadow.offset, blur_radius: shadow.blur }).finish();
+        let pair = Rect::new(rect.x + pad_x, rect.y + ((size[1] - patch_h) * 0.5).round(), patch_w * 2.0, patch_h);
+        for (index, color) in self.colors.into_iter().enumerate() {
+            let corners = if index == 0 { Radii::new(radius, 0.0, 0.0, radius) } else { Radii::new(0.0, radius, radius, 0.0) };
+            out.declare(Rect::new(pair.x + patch_w * index as f32, pair.y, patch_w, patch_h)).radii(corners).fill(color).finish();
+        }
+        out.declare(pair).radius(radius).border(ctk::Border::new(theme.palette.border, theme.metrics.border.thin)).finish();
+        let text_x = pair.max_x() + content_gap;
+        let right = rect.max_x() - pad_x;
+        let top = rect.y + ((size[1] - style.body.line_height * 2.0 - line_gap) * 0.5).round();
+        for (row, ((lead, lead_style, lead_color, trail), [lead_w, trail_w])) in lines.into_iter().zip(widths).enumerate() {
+            let y = top + row as f32 * (style.body.line_height + line_gap);
+            out.declare(Rect::new(text_x, y, lead_w, style.body.line_height)).text(lead, lead_style, lead_color, TextAlign::Start)
+                .text_tabular_nums(true).max_lines(Some(1)).finish();
+            if let Some(text) = trail {
+                out.declare(Rect::new(right - trail_w, y, trail_w, style.body.line_height)).text(text, style.body, style.body_color, TextAlign::End)
+                    .text_tabular_nums(true).max_lines(Some(1)).finish();
+            }
+        }
+        (rect, placement.corner)
+    }
 }
 
 pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
-) -> ctk::PartTable<OverlayPart<A, I>> {
+) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>) {
     let (loc, theme, glass) = (view.loc, view.theme, view.glass);
     let mut controls = ChromeMount::new(owner, mount);
     let mut bounds = Rect::ZERO;
@@ -201,6 +261,13 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         stacked = Some(rect);
     }
 
+    let corner = view.strip.as_ref().map(|strip| {
+        let (rect, corner) = strip.paint(out, &mut controls, theme);
+        out.record_damage(rect);
+        bounds = bounds.union(rect);
+        corner
+    });
+
     if let Some(hint) = view.file_drop {
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
         let rect = paint_status_banner(out, theme, StatusBanner { message: hint, actions: &[], error: false }, placement, glass, |_, _, _| Interaction::default());
@@ -210,7 +277,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     }
 
     out.set_base_rect(bounds, false);
-    controls.parts
+    (controls.parts, corner)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

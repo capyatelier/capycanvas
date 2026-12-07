@@ -80,6 +80,12 @@ pub struct ColorChipView {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorPickStrip {
+    pub view: ColorStripView,
+    pub colors: [RgbColor; 2],
+}
+
 #[derive(Clone, Debug)]
 pub struct ColorEditorDialogView {
     pub editor: ColorEditorView,
@@ -93,6 +99,7 @@ pub struct ColorEditorDialogView {
     pub recent: Vec<ColorChipView>,
     pub sheet: Option<SwatchSheetView>,
     pub picking: bool,
+    pub strip: Option<ColorPickStrip>,
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -104,6 +111,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         let sheet = (editor.route == ColorEditorRoute::Swatches)
             .then(|| SwatchSheetView::new(library, &editor.search, editor.value, |color| color.rgba, l));
         let picker = dialog.editor.picker().clone();
+        let original = dialog.editor.value();
+        let sample = self.state.color_picker.preview.unwrap_or(original);
+        let strip = self.eyedropper.editor.then(|| dialog.editor.strip(sample).ok()).flatten()
+            .map(|view| ColorPickStrip { view, colors: [original, sample] });
         Some(ColorEditorDialogView {
             hdr_range: editor.stops.map(|stops| HdrIntensityArc::range(stops, picker.hdr_depth())),
             picker,
@@ -116,6 +127,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             recent: library.history.iter().map(|&color| ColorChipView { color, detail: ColorLibrary::tile_detail("", color) }).collect(),
             sheet,
             picking: self.eyedropper.editor,
+            strip,
         })
     }
 

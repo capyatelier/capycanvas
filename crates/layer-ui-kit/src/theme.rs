@@ -41,6 +41,7 @@ const FLOATING_PANEL_RADIUS: f32 = 12.0;
 const BRUSH_SETTINGS_TROUGH_ALPHA: f32 = 0.12;
 const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
 const COMMAND_BAR_SHADOW: [f32; 3] = [8.0, 24.0, 0.20];
+const COLOR_STRIP_SHADOW: [f32; 3] = [2.0, 12.0, 0.25];
 const DIAL_MARKER_RING_ALPHA: f32 = 0.65;
 const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
@@ -593,6 +594,11 @@ pub struct FormMetrics {
     pub tile_thumb: f32,
     pub tile_pad: [f32; 2],
     pub pair_patch: [f32; 2],
+    pub pick_button: [f32; 2],
+    pub strip_pad: [f32; 2],
+    pub strip_width: f32,
+    pub strip_patch: [f32; 3],
+    pub strip_gap: [f32; 3],
     pub preview_radius: f32,
     pub preview_gap: f32,
     pub page_pad: [f32; 3],
@@ -720,6 +726,11 @@ impl FormMetrics {
         tile_thumb: 36.0,
         tile_pad: [4.0, 12.0],
         pair_patch: [54.0, 46.0],
+        pick_button: [48.0, 24.0],
+        strip_pad: [8.0, 12.0],
+        strip_width: 248.0,
+        strip_patch: [20.0, 40.0, 8.0],
+        strip_gap: [10.0, 8.0, 2.0],
         preview_radius: 22.0,
         preview_gap: 8.0,
         page_pad: [18.0, 20.0, 16.0],
@@ -1061,6 +1072,7 @@ pub enum CapyDialog {
     Sheet,
     Floating,
     FloatingSheet,
+    Strip,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -2016,6 +2028,17 @@ impl DialogCatalog for CapyTheme {
                 let [offset, blur, alpha] = COMMAND_BAR_SHADOW;
                 s.shadows = [BoxShadow { color: self.palette.shadow.with_alpha(alpha), offset: [0.0, offset], blur, spread: 0.0 }; 3];
             }
+            return s;
+        }
+        if class == CapyDialog::Strip {
+            let [offset, blur, alpha] = COLOR_STRIP_SHADOW;
+            s.surface_fill = self.palette.settings;
+            s.radius = self.metrics.radius.surface;
+            s.shadows = [BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, alpha), offset: [0.0, offset], blur, spread: 0.0 }, BoxShadow::NONE, BoxShadow::NONE];
+            s.body = TypeStyle { weight: 400.0, ..self.metrics.typography.body };
+            s.heading = TypeStyle { weight: 500.0, ..self.metrics.typography.body };
+            s.body_color = self.palette.view_foreground;
+            s.heading_color = self.palette.view_foreground;
             return s;
         }
         let shade = |alpha: f32| Color::rgba(0.0, 0.0, 6.0 / 255.0, alpha);
