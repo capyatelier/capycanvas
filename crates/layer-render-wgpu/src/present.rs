@@ -670,10 +670,24 @@ impl ViewportPresenter {
     pub async fn readback_rgba8(
         &mut self, renderer: &WgpuRasterizer, view: ViewState, surround: [f32;4],
     ) -> Result<layer_render::ReadbackImage, GpuRasterError> {
+        self.prepare(renderer).await?;
+        self.submit_readback_rgba8(renderer, view, surround)?.await
+    }
+
+    pub fn readback_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
+        self.prepare_paper_lighting(renderer);
+        let presenter = self.pipelines_ready(renderer);
+        let extra = renderer.compilation.require([&self.picker.pipeline].into_iter().chain(self.recipes.overviews[1].get()), crate::startup::DOCUMENT);
+        let scale = renderer.compilation.require(renderer.scene_pipelines.scale_pipelines(wgpu::TextureFormat::Rgba32Float), crate::startup::DOCUMENT);
+        presenter & extra & scale
+    }
+
+    pub fn submit_readback_rgba8(
+        &mut self, renderer: &WgpuRasterizer, view: ViewState, surround: [f32;4],
+    ) -> Result<impl std::future::Future<Output = Result<layer_render::ReadbackImage, GpuRasterError>> + 'static, GpuRasterError> {
         if !matches!(self.format,wgpu::TextureFormat::Rgba8Unorm|wgpu::TextureFormat::Rgba8UnormSrgb) {
             return Err(GpuRasterError::InvalidImage);
         }
-        self.prepare(renderer).await?;
         let (texture,target)=crate::create_target(&renderer.device,[view.width_px,view.height_px],
             self.format,"explicit viewport capture");
         let mut encoder=renderer.device.create_command_encoder(&Default::default());
@@ -690,8 +704,11 @@ impl ViewportPresenter {
             layout:wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(stride),rows_per_image:None},
         },texture.size());
         renderer.submit_commands([encoder.finish()]);
-        let bytes=crate::raster::read_mapped(&renderer.device,&buffer).await.map_err(GpuRasterError::MapFailed)?;
-        Ok(layer_render::ReadbackImage {request_id:0,width:view.width_px,height:view.height_px,stride,bytes})
+        let device=renderer.device.clone();
+        Ok(async move {
+            let bytes=crate::raster::read_mapped(&device,&buffer).await.map_err(GpuRasterError::MapFailed)?;
+            Ok(layer_render::ReadbackImage {request_id:0,width:view.width_px,height:view.height_px,stride,bytes})
+        })
     }
 
     pub fn prepare_paper_lighting(&mut self, renderer: &WgpuRasterizer) -> bool {
@@ -2040,6 +2057,30 @@ mod tests {
             layer_render::FramePacket {scene:replacement.scene().with_scope(&backdrop),..crate::test_support::packet(replacement.scene(),extent)});
         assert_eq!(pixels(&renderer, &mut presenter), hidden);
     }
+    #[test]
+    fn an_explicit_capture_waits_for_held_pipelines_without_blocking_and_maps_on_its_own() {
+        let extent=[64;2];
+        let document=layer_core::Document::new(layer_core::PortableId::random(),extent[0],extent[1],
+            layer_core::DocumentNames {paint:"Ink".into(),paper:"Paper".into()});
+        let mut renderer=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let (signal,woken)=std::sync::mpsc::channel();
+        renderer.set_preparation_wake(std::sync::Arc::new(move || { let _=signal.send(()); }));
+        crate::test_support::submit_settled(&mut renderer,crate::test_support::packet(document.scene(),extent));
+        renderer.shader_idle(false,false);
+        let mut capture=ViewportPresenter::for_surface(&renderer,wgpu::TextureFormat::Rgba8UnormSrgb,SdrSurfaceColor::Srgb).unwrap();
+        let held=renderer.compilation.batch();
+        assert!(!capture.readback_ready(&renderer),"a capture whose pipelines are compiling is not ready, and asking returns at once");
+        drop(held);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+        while !capture.readback_ready(&renderer) {
+            assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),"the compile never woke the waiting capture");
+        }
+        let mapped=capture.submit_readback_rgba8(&renderer,crate::test_support::view(extent),[0.;4]).unwrap();
+        drop(capture);
+        let image=pollster::block_on(mapped).unwrap();
+        assert_eq!((image.width,image.height),(extent[0],extent[1]),"the map owns what it reads once the presenter is gone");
+    }
+
     #[test]
     fn first_explicit_readback_prepares_the_surface_format_and_visible_overview() {
         let extent=[64;2];

@@ -2379,6 +2379,8 @@ struct Worker {
     transition: Option<CanvasTransition>,
     preparation: Option<Arc<PreparationSignal>>,
     head_hold: layer_render_wgpu::HeadHold,
+    captures: VecDeque<PendingCapture>,
+    capture_flights: Vec<CaptureFlight>,
     preparation_wake:Option<layer_host::PreparationWake>,
     watch: layer_host::DeviceWatch,
     device_failure: Option<layer_host::gpu::FailureWake>,
@@ -2520,6 +2522,7 @@ impl Worker {
         let mut command_streak = 0;
         loop {
             wait.park(std::mem::replace(&mut demand, Demand::Runnable)).await;
+            self.advance_captures().await;
             let reserve = command_streak >= SERVICE_RESERVE;
             let preparation_progress = self.renderer.preparation_progress();
             if !matches!(self.chrome.first, FirstChrome::Granted | FirstChrome::Submitted) {
@@ -3111,9 +3114,7 @@ impl Worker {
                         bytes,
                     }));
                 }
-                Command::Capture(view, reply) => {
-                    reply.send(self.capture(view).await);
-                }
+                Command::Capture(color, reply) => self.captures.push_back(PendingCapture { color, reply, presenter: None }),
                 Command::CanvasTransition(alpha) => {
                     self.renderer.set_canvas_transition(alpha);
                     self.pending_present |= self.last_view.is_some_and(|view| {
@@ -3263,7 +3264,7 @@ impl Worker {
             transition,
             watch: gpu.watch,
             device_failure: None,
-            preparation:None,head_hold:Default::default(),preparation_wake:None,
+            preparation:None,head_hold:Default::default(),captures:VecDeque::new(),capture_flights:Vec::new(),preparation_wake:None,
             view_color,
             overlays: None,
             platform,
@@ -4005,8 +4006,7 @@ impl Worker {
         self.renderer.after_present();
         Ok(())
     }
-    async fn capture(&mut self, color: crate::display_color::ViewColor) -> Result<ReadbackImage, String> {
-        let (view, geometry) = self.last_view.zip(self.geometry).ok_or("Canvas has not rendered")?;
+    fn capture_presenter(&self, color: crate::display_color::ViewColor, geometry: Geometry) -> Result<ViewportPresenter, String> {
         let mut presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, color.surface()).map_err(error)?;
         presenter.inherit_proof(&self.renderer, &self.presenter);
         presenter.inherit_backdrop(&self.renderer, &self.presenter);
@@ -4015,9 +4015,56 @@ impl Worker {
         presenter.set_color_picker(self.picker);
         presenter.set_cursor(self.renderer.device(), &self.cursor, geometry.scale);
         presenter.set_overviews(&self.renderer, &self.overviews);
-        presenter.readback_rgba8(&self.renderer, view, self.surround).await.map_err(error)
+        Ok(presenter)
+    }
+    fn submit_captures(&mut self) {
+        while let Some(capture) = self.captures.front_mut() {
+            let Some((view, geometry)) = self.last_view.zip(self.geometry) else {
+                let capture = self.captures.pop_front().unwrap();
+                capture.reply.send(Err("Canvas has not rendered".into()));
+                continue;
+            };
+            let (held, color) = (capture.presenter.take(), capture.color);
+            let presenter = match held.map_or_else(|| self.capture_presenter(color, geometry), Ok) {
+                Ok(presenter) => presenter,
+                Err(failure) => {
+                    let capture = self.captures.pop_front().unwrap();
+                    capture.reply.send(Err(failure));
+                    continue;
+                }
+            };
+            let capture = self.captures.front_mut().unwrap();
+            let presenter = capture.presenter.insert(presenter);
+            if !presenter.readback_ready(&self.renderer) { return; }
+            let mut capture = self.captures.pop_front().unwrap();
+            match capture.presenter.as_mut().unwrap().submit_readback_rgba8(&self.renderer, view, self.surround) {
+                Ok(mapped) => self.capture_flights.push((Box::pin(mapped), capture.reply)),
+                Err(failure) => capture.reply.send(Err(error(failure))),
+            }
+        }
+    }
+    async fn advance_captures(&mut self) {
+        self.submit_captures();
+        if self.capture_flights.is_empty() { return; }
+        std::future::poll_fn(|context| {
+            let mut index = 0;
+            while index < self.capture_flights.len() {
+                match self.capture_flights[index].0.as_mut().poll(context) {
+                    Poll::Ready(result) => self.capture_flights.swap_remove(index).1.send(result.map_err(error)),
+                    Poll::Pending => index += 1,
+                }
+            }
+            Poll::Ready(())
+        }).await
     }
 }
+
+struct PendingCapture {
+    color: crate::display_color::ViewColor,
+    reply: ReadbackReply,
+    presenter: Option<ViewportPresenter>,
+}
+type CaptureFlight = (Pin<Box<dyn Future<Output = Result<ReadbackImage, layer_render_wgpu::GpuRasterError>>>>, ReadbackReply);
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_worker {
