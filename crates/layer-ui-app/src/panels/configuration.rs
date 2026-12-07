@@ -1,22 +1,25 @@
-use ctk::hash_key;
+use ctk::{Interaction, hash_key};
 use ctk_scene::Rect;
-use layer_ui::{CustomizationAction, UiAction};
-use layer_ui_kit::components::panel_configuration::{PanelConfiguration, PanelConfigurationLayout, PresentedExpansion};
+use layer_ui::{ColorSlot, CommandId, ContextMenu, ContextMenuItem, CustomizationAction, PanelControl, UiAction};
+use layer_ui_kit::components::charts::{BrushSizeGrid, paint_palette_swatch_tile, paint_size_preset_tile_flat};
+use layer_ui_kit::components::panel_configuration::{ConfigurationField, PanelConfiguration, PanelConfigurationLayout, PresentedExpansion, command_cells};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
-use crate::panels::{PanelButtonOptions, bind_panel_button};
+use crate::panels::{PanelButtonOptions, bind_panel_button, paint_context_menu_button};
+use crate::SliderId;
 
-pub(crate) fn paint(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansion, area: Rect) {
+pub(crate) fn paint(ctx: &mut PanelContentContext<'_>, presented: &PresentedExpansion, area: Rect) {
+    let view = &presented.1;
     let config = PanelConfiguration::of(view);
     let layout = config.measured_layout(ctx.theme, area);
-    ctx.with_scroll(area, layout.height, |ctx, _| paint_content(ctx, view, &config, &layout));
+    ctx.with_scroll(area, layout.height, |ctx, _| paint_content(ctx, presented, &config, &layout));
 }
 
-fn paint_content(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelView, config: &PanelConfiguration<'_>, layout: &PanelConfigurationLayout) {
+fn paint_content(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansion, config: &PanelConfiguration<'_>, layout: &PanelConfigurationLayout) {
     config.paint_frame(&mut ctx.paint, ctx.theme, layout);
     ctx.record(ElementKind::TextRun, layout.title, Some(config.title));
-    for ((control, (label, on)), rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks) {
+    for (((control, (label, on, field)), rect), field_rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks).zip(&layout.fields) {
         let key = hash_key(("panel-visible", format!("{:?}", control.control)));
         let state = ctx.action_state(key, true);
         PanelConfiguration::paint_check(&mut ctx.paint, ctx.theme, *rect, label, *on, state);
@@ -25,6 +28,14 @@ fn paint_content(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelView, 
         bind_panel_button(ctx, *rect, key, action, label, PanelButtonOptions {
             role: accesskit::Role::CheckBox, author_id: Some(&format!("panel-visible-{:?}", control.control)), toggled: Some(*on), ..Default::default()
         });
+        if let (Some(field), Some(field_rect)) = (field, field_rect) {
+            let group = accesskit::NodeId(hash_key(("configure", view.id, control.control)));
+            ctx.declare_scrolled(None, group, *field_rect, || ctk::a11y::container_node(accesskit::Role::Group, format!("configure-{:?}-{:?}", view.id, control.control),
+                *label, ctk::a11y::ak_rect(*field_rect), Vec::new()));
+            let parent = std::mem::replace(&mut ctx.a11y_parent, group);
+            paint_field(ctx, control.control, *field, label, *field_rect);
+            ctx.a11y_parent = parent;
+        }
     }
     let items = view.toolbar_options.iter().map(|section| section.iter().filter_map(|item| item.action.as_ref()));
     for (s, ((actions, options), rows)) in items.zip(&config.sections).zip(&layout.options).enumerate() {
@@ -37,6 +48,73 @@ fn paint_content(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelView, 
             bind_panel_button(ctx, *rect, key, action.clone(), option.label, PanelButtonOptions {
                 role, enabled: option.enabled, toggled: option.selected, ..Default::default()
             });
+        }
+    }
+}
+
+fn paint_field(ctx: &mut PanelContentContext<'_>, control: PanelControl, field: ConfigurationField, label: &str, rect: Rect) {
+    let snapshot = ctx.snapshot;
+    let key = |part: u64| hash_key(("configure-field", control, part));
+    match field {
+        ConfigurationField::Slider => {
+            let (numeric, value) = match control {
+                PanelControl::LayerOpacity => {
+                    let Some(layer) = snapshot.document.layers.iter().find(|layer| layer.editing) else { return };
+                    (layer_ui::NumericControl::percent(), layer.opacity)
+                }
+                _ => {
+                    let Some(setting) = snapshot.brush.setting(if control == PanelControl::BrushOpacity { "opacity" } else { "size" }) else { return };
+                    (setting.numeric.clone(), setting.value)
+                }
+            };
+            ctx.numeric_slider(SliderId::Configuration(control), label, &numeric, value, rect, true);
+        }
+        ConfigurationField::Color => {
+            let swatch = rect;
+            let state = ctx.action_state(key(0), true);
+            let (headroom, rendition) = crate::panels::color::snapshot_color_display(snapshot, ctx.optimistic_sdr);
+            let color = layer_ui_kit::theme::linear_srgb_from_rgb_color(snapshot.brush.colors.foreground);
+            ctx.with_inventory(|paint, theme, record| {
+                paint_palette_swatch_tile(paint, theme, swatch, Some(color), headroom, rendition, false, state);
+                record(crate::inventory::ElementKind::Button, swatch, Some(label));
+            });
+            bind_panel_button(ctx, swatch, key(0), UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }, label, PanelButtonOptions::default());
+        }
+        ConfigurationField::Menu => {
+            let l = &snapshot.settings.localization;
+            let items: Vec<(String, UiAction, bool)> = if control == PanelControl::Layers {
+                snapshot.document.layers.iter().map(|layer| (layer.label.clone(), UiAction::SelectLayer { id: layer.id }, layer.editing)).collect()
+            } else {
+                layer_ui::brush_catalog_localized(l).map(|brush| (brush.label.to_string(), UiAction::SelectBrush { id: brush.id }, brush.id == snapshot.brush.brush.preset)).collect()
+            };
+            let current = items.iter().find(|(.., selected)| *selected).map_or_else(String::new, |(name, ..)| name.clone());
+            let menu = ContextMenu { title: label.to_owned(), sections: vec![items.into_iter().map(|(name, action, selected)| ContextMenuItem::command(name, action).radio(selected)).collect()] };
+            paint_context_menu_button(ctx, rect, layer_ui_kit::CapyMenuButton::ChoiceField, None, &current, key(0), Some(menu));
+        }
+        ConfigurationField::SizePresets => {
+            let grid = BrushSizeGrid::new(rect.width, false, true, &ctx.theme.metrics);
+            let current = snapshot.brush.brush.diameter;
+            for (index, preset, tile) in grid.visible(rect, 0.0) {
+                let selected = (current - preset.value).abs() < super::sizes::POLICY_PRESET_MATCH_EPSILON;
+                let state = ctx.action_state(key(1 + index as u64), true).with(Interaction::SELECTED, selected);
+                let name = preset.label.as_str();
+                ctx.with_inventory(|paint, theme, record| {
+                    paint_size_preset_tile_flat(paint, theme, tile, preset.preview_diameter, name, selected, state);
+                    record(crate::inventory::ElementKind::Button, tile, Some(name));
+                });
+                bind_panel_button(ctx, tile, key(1 + index as u64), UiAction::SetBrushSize { value: preset.value }, &format!("{name} px"), PanelButtonOptions::default());
+            }
+        }
+        ConfigurationField::Commands => {
+            for (index, (command, cell)) in CommandId::LAYERS.into_iter().zip(command_cells(ctx.theme, rect, CommandId::LAYERS.len())).enumerate() {
+                let Some(state) = snapshot.commands.iter().find(|state| state.id == command) else { continue };
+                let interaction = ctx.action_state(key(100 + index as u64), state.enabled);
+                ctx.with_inventory(|paint, theme, record| {
+                    PanelConfiguration::paint_command(paint, theme, cell, &state.label, interaction);
+                    record(crate::inventory::ElementKind::Button, cell, Some(&state.label));
+                });
+                bind_panel_button(ctx, cell, key(100 + index as u64), UiAction::Invoke { command }, &state.label, PanelButtonOptions { enabled: state.enabled, ..Default::default() });
+            }
         }
     }
 }

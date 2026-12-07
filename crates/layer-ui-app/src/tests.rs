@@ -15261,3 +15261,62 @@ fn configuring_the_first_tab_of_a_right_column_joins_it_to_the_configuration_col
     assert!(feet.iter().any(|(rect, fill)| (rect.x - at[0]).abs() < 1.0 && (rect.y - at[1]).abs() < 1.0 && panels.contains(fill)),
         "an {join} px concave foot in the panel colour joins the tab to the column at {at:?}: {feet:?}");
 }
+
+#[test]
+fn configuration_fields_under_the_checks_drive_the_brush_colour_and_layer_like_gtk() {
+    use layer_ui::{CustomizationAction, PanelControl};
+    let viewport = [1440.0_f32, 900.0_f32];
+    let configured = |panel: Panel| {
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel, visible: true } }).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::ShowAllControls { panel } }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(true);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 0);
+        for t in 0..4 { let _ = host.build_scene(viewport, 1.0, Some(true), t * 200_000_000); }
+        host
+    };
+    let field = |host: &WorkspaceHost, panel: Panel, control: PanelControl| {
+        let tree = host.build_accessibility_tree();
+        let author = format!("configure-{panel:?}-{control:?}");
+        let (_, group) = tree.nodes.iter().find(|(_, node)| node.author_id() == Some(author.as_str())).unwrap_or_else(|| panic!("{author} is mounted"));
+        let child = *group.children().first().unwrap_or_else(|| panic!("{author} holds its field"));
+        let b = tree.nodes.iter().find(|(id, _)| *id == child).and_then(|(_, node)| node.bounds()).unwrap();
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+    let tap = |host: &mut WorkspaceHost, rect: ctk_scene::Rect, t: u64| -> Vec<UiAction> {
+        let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, t).into_ui_actions().collect();
+        actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, t + 1).into_ui_actions());
+        actions
+    };
+    let drag = |host: &mut WorkspaceHost, rect: ctk_scene::Rect, t: u64| -> Vec<UiAction> {
+        let y = rect.y + rect.height * 0.5;
+        let mut actions: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [rect.x + rect.width * 0.2, y], viewport, t).into_ui_actions().collect();
+        actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [rect.x + rect.width * 0.7, y], viewport, t + 30_000_000).into_ui_actions());
+        actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [rect.x + rect.width * 0.7, y], viewport, t + 60_000_000).into_ui_actions());
+        actions
+    };
+
+    let mut sizes = configured(Panel::Sizes);
+    let preset = field(&sizes, Panel::Sizes, PanelControl::SizePresets);
+    assert!(tap(&mut sizes, preset, 1_000_000_000).iter().any(|a| matches!(a, UiAction::SetBrushSize { .. })), "a size preset sets the brush size");
+
+    let mut brushes = configured(Panel::Brushes);
+    let size = field(&brushes, Panel::Brushes, PanelControl::BrushSize);
+    assert!(drag(&mut brushes, size, 1_000_000_000).iter().any(|a| matches!(a, UiAction::ToolSettingContact { id, .. } if id == "size")), "the size slider drags the brush size");
+    let color = field(&brushes, Panel::Brushes, PanelControl::BrushColor);
+    assert!(tap(&mut brushes, color, 2_000_000_000).contains(&UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }), "the colour well edits the paint colour");
+    let menu = field(&brushes, Panel::Brushes, PanelControl::Brushes);
+    let _ = tap(&mut brushes, menu, 3_000_000_000);
+    let popup = brushes.active_menu_popup().expect("the brush field opens its choices");
+    assert!(popup.items.iter().any(|item| matches!(item.action, Some(UiAction::SelectBrush { .. }))), "the brush choices select a brush");
+
+    let mut layers = configured(Panel::Layers);
+    let opacity = field(&layers, Panel::Layers, PanelControl::LayerOpacity);
+    assert!(drag(&mut layers, opacity, 1_000_000_000).iter().any(|a| matches!(a, UiAction::SetLayerOpacity { id: None, .. })), "the opacity slider sets the layer opacity");
+    let actions = field(&layers, Panel::Layers, PanelControl::LayerActions);
+    assert!(tap(&mut layers, actions, 2_000_000_000).iter().any(|a| matches!(a, UiAction::Invoke { command } if layer_ui::CommandId::LAYERS.contains(command))), "the first layer action runs");
+}

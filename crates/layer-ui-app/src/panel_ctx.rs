@@ -139,6 +139,7 @@ pub(crate) fn paint_mounted_panel<'a>(
         if let Some((presented, area)) = configuration {
             pctx.panel_clip = area;
             pctx.scroll_state = Some(&s.configuration_scroll);
+            pctx.slider_overrides = Some(&s.configuration_sliders);
             crate::panels::configuration::paint(&mut pctx, presented, area);
         }
     }
@@ -492,6 +493,7 @@ fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, boo
         SliderId::ToolSetting(name) => (format!("tool-setting-{name}"), snap.brush.setting(name)
             .map_or_else(|| (*name).to_owned(), |setting| setting.label.to_string()), true),
         SliderId::LayerOpacity(_) => ("layer-opacity".into(), text(MessageId::RESOURCES_OPACITY), true),
+        SliderId::Configuration(control) => (format!("configure-slider-{control:?}"), control.localized_label(&snap.settings.localization).to_string(), true),
         SliderId::ToolbarSize(tool) => (format!("toolbar-size-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE), false),
         SliderId::ToolbarStrength(tool) => (format!("toolbar-strength-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY), false),
         SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}"), snap.document.layer_properties.controls.iter()

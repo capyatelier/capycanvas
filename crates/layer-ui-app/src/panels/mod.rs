@@ -1167,6 +1167,10 @@ pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
         SliderId::ToolSetting(id) => AppIntent::from(UiAction::ToolSettingContact {
             id: (*id).into(), phase, value: Some(value),
         }),
+        SliderId::Configuration(layer_ui::PanelControl::LayerOpacity) => AppIntent::from(UiAction::SetLayerOpacity { id: None, opacity: value }),
+        SliderId::Configuration(control) => AppIntent::from(UiAction::ToolSettingContact {
+            id: if *control == layer_ui::PanelControl::BrushOpacity { "opacity" } else { "size" }.into(), phase, value: Some(value),
+        }),
         SliderId::LayerOpacity(l) => gesture(EffectAction::LayerOpacity { layer: *l, opacity: value }),
         SliderId::LayerProperty { layer, key } => gesture(EffectAction::Number {
             layer: *layer, key: key.clone(), operation: NumericOperation::Value { value: f64::from(value) },

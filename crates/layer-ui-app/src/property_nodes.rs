@@ -7,6 +7,7 @@ pub enum SliderId {
     ToolbarSize(u32),
     ToolbarStrength(u32),
     ToolSetting(&'static str),
+    Configuration(layer_ui::PanelControl),
     LayerOpacity(u64),
     LayerProperty { layer: u64, key: String },
     GradientPosition { target: layer_ui::GradientDestination, index: usize },

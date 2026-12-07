@@ -164,6 +164,7 @@ pub(crate) struct HostState {
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
     pub(crate) window_active: bool,
     pub(crate) configuration_scroll: ScrollView,
+    pub(crate) configuration_sliders: crate::panels::AppSliderGroup,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -213,6 +214,7 @@ impl HostState {
             strip_corner: Cell::default(),
             window_active: true,
             configuration_scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("panel-configuration"))),
+            configuration_sliders: ctk::SliderGroup::with_filter(|id| matches!(id, crate::SliderId::Configuration(_))),
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -264,11 +266,7 @@ impl HostState {
     ) -> Option<R> {
         let had_rename = self.panels.mount_has_inline_rename(mount);
         let result = {
-            let mut ctx = PanelEventCtx {
-                panel_mount: mount, is_primary: self.panels.is_primary(mount), snapshot: self.snapshot.as_deref(), hits: &layout.hits,
-                parts: &layout.parts, scroll_offsets, scroll_bindings: &layout.scroll_bindings,
-                scale: layout.scale, next_action_seq: &mut self.shell.next_action_seq,
-            };
+            let mut ctx = panel_event_ctx(self.panels.is_primary(mount), self.snapshot.as_deref(), layout, mount, scroll_offsets, &mut self.shell.next_action_seq);
             f(self.panels.get_mut_by_mount(mount)?, &mut ctx)
         };
         let has_rename = self.panels.mount_has_inline_rename(mount);
@@ -419,11 +417,27 @@ impl<'a> CapyEventCtx<'a> {
         }
     }
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
+    pub(crate) fn with_configuration_sliders(
+        &mut self, mount: MountId,
+        f: impl FnOnce(&mut crate::panels::AppSliderGroup, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
+    ) -> ctk::Update<AppIntent> {
+        let state = &mut *self.state;
+        let mut ctx = panel_event_ctx(state.panels.is_primary(mount), state.snapshot.as_deref(), &self.layout, mount, self.scroll_offsets, &mut state.shell.next_action_seq);
+        f(&mut state.configuration_sliders, &mut ctx)
+    }
     pub(crate) fn with_panel(
         &mut self, mount: MountId,
         f: impl FnOnce(&mut dyn PanelModule, &mut PanelEventCtx<'_>) -> ctk::Update<AppIntent>,
     ) -> ctk::Update<AppIntent> {
         self.state.with_panel(&self.layout, mount, self.scroll_offsets, f).unwrap_or_else(ctk::Update::ignored)
+    }
+}
+fn panel_event_ctx<'a>(
+    is_primary: bool, snapshot: Option<&'a UiSnapshot>, layout: &'a LayoutTree, mount: MountId, scroll_offsets: &'a [ScrollHitOffset], next_action_seq: &'a mut u64,
+) -> PanelEventCtx<'a> {
+    PanelEventCtx {
+        panel_mount: mount, is_primary, snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
+        scroll_bindings: &layout.scroll_bindings, scale: layout.scale, next_action_seq,
     }
 }
 pub(crate) fn empty_event_ctx(state: &mut HostState) -> CapyEventCtx<'_> {

@@ -13,7 +13,7 @@ use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
 use crate::panels::{bind_panel_button, PanelButtonOptions};
 
-const POLICY_PRESET_MATCH_EPSILON: f32 = 0.05;
+pub(super) const POLICY_PRESET_MATCH_EPSILON: f32 = 0.05;
 
 pub(super) fn sizes_visibility(snapshot: &layer_ui::UiSnapshot) -> (bool, bool) {
     let cfg = snapshot.layout.workspace.layout.panel(Panel::Sizes).ok();

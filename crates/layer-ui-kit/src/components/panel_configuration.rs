@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use ctk::{AnimProp, Button, Checkbox, Interaction, LocalHit, PaintCtx, StyleTweens, Transition, TypeStyle};
 use ctk_scene::{Radii, Rect, TextAlign, TextMeasureRequest};
-use layer_ui::{DockLayout, Panel, PanelExpansion, PanelView};
+use layer_ui::{DockLayout, Panel, PanelControl, PanelExpansion, PanelView};
 
 use super::controls::{TextRole, paint_text_styled};
 use super::form::paint_card;
-use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, GAP, JOIN, MARGIN, ROW_SPACING};
+use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, COMMAND_COLUMNS, COMMAND_GAP, COMMAND_MIN_WIDTH, GAP, JOIN, MARGIN, ROW_SPACING};
 use crate::{CAPY_METRICS, CapyButton, CapyCheckbox, CapyTheme};
 
 pub struct ConfigurationOption<'a> {
@@ -16,10 +16,49 @@ pub struct ConfigurationOption<'a> {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigurationField { Slider, Color, Menu, SizePresets, Commands }
+
+impl ConfigurationField {
+    pub fn of(control: PanelControl) -> Option<Self> {
+        Some(match control {
+            PanelControl::BrushSize | PanelControl::BrushOpacity | PanelControl::LayerOpacity => Self::Slider,
+            PanelControl::BrushColor => Self::Color,
+            PanelControl::Brushes | PanelControl::Layers => Self::Menu,
+            PanelControl::SizePresets => Self::SizePresets,
+            PanelControl::LayerActions => Self::Commands,
+            _ => return None,
+        })
+    }
+
+    fn height(self, theme: &CapyTheme, width: f32) -> f32 {
+        match self {
+            Self::Slider => crate::metrics::sizes::SLIDER_HEIGHT,
+            Self::Color | Self::Menu => theme.metrics.control_height,
+            Self::SizePresets => super::charts::BrushSizeGrid::new(width, false, true, &theme.metrics).height(),
+            Self::Commands => {
+                let rows = layer_ui::CommandId::LAYERS.len().div_ceil(command_columns(width));
+                rows as f32 * theme.metrics.control_height + rows.saturating_sub(1) as f32 * COMMAND_GAP
+            }
+        }
+    }
+}
+
+fn command_columns(width: f32) -> usize {
+    (((width + COMMAND_GAP) / (COMMAND_MIN_WIDTH + COMMAND_GAP)).floor() as usize).clamp(COMMAND_COLUMNS[0], COMMAND_COLUMNS[1])
+}
+
+pub fn command_cells(theme: &CapyTheme, rect: Rect, count: usize) -> Vec<Rect> {
+    let columns = command_columns(rect.width);
+    let width = (rect.width - COMMAND_GAP * (columns - 1) as f32) / columns as f32;
+    let height = theme.metrics.control_height;
+    (0..count).map(|i| Rect::new(rect.x + (i % columns) as f32 * (width + COMMAND_GAP), rect.y + (i / columns) as f32 * (height + COMMAND_GAP), width, height)).collect()
+}
+
 pub struct PanelConfiguration<'a> {
     pub title: &'a str,
     pub hint: &'a str,
-    pub checks: Vec<(&'a str, bool)>,
+    pub checks: Vec<(&'a str, bool, Option<ConfigurationField>)>,
     pub sections: Vec<Vec<ConfigurationOption<'a>>>,
 }
 
@@ -28,6 +67,7 @@ pub struct PanelConfigurationLayout {
     pub title: Rect,
     pub hint: Rect,
     pub checks: Vec<Rect>,
+    pub fields: Vec<Option<Rect>>,
     pub cards: Vec<Rect>,
     pub options: Vec<Vec<Rect>>,
     pub height: f32,
@@ -43,7 +83,7 @@ impl<'a> PanelConfiguration<'a> {
         Self {
             title: &view.configuration_title,
             hint: &view.configuration_hint,
-            checks: view.controls.iter().map(|control| (control.label.as_ref(), control.visible_in_panel)).collect(),
+            checks: view.controls.iter().map(|control| (control.label.as_ref(), control.visible_in_panel, ConfigurationField::of(control.control))).collect(),
             sections: view.toolbar_options.iter().map(|section| section.iter().filter(|item| item.action.is_some()).map(|item| ConfigurationOption {
                 label: &item.label, hint: &item.hint, selected: item.selected, enabled: item.enabled,
             }).collect()).collect(),
@@ -67,10 +107,12 @@ impl<'a> PanelConfiguration<'a> {
         let title = place(t.header.line_height);
         let hint = place(measure(self.hint, t.body, width).max(t.body.line_height));
         let check = check_height(theme);
-        let checks = self.checks.iter().map(|_| {
-            let row = place(check + ROW_SPACING);
-            Rect::new(row.x, row.y, row.width, check)
-        }).collect();
+        let (checks, fields) = self.checks.iter().map(|(.., kind)| {
+            let field = kind.map(|kind| kind.height(theme, width));
+            let row = place(check + ROW_SPACING + field.map_or(0.0, |height| height + ROW_SPACING));
+            let field_width = if *kind == Some(ConfigurationField::Color) { theme.metrics.control_height * 2.0 } else { row.width };
+            (Rect::new(row.x, row.y, row.width, check), field.map(|height| Rect::new(row.x, row.y + check + ROW_SPACING, field_width, height)))
+        }).unzip();
         let separator = theme.metrics.boxed_list.separator;
         let (mut cards, mut options) = (Vec::new(), Vec::new());
         for section in self.sections.iter().filter(|section| !section.is_empty()) {
@@ -85,7 +127,7 @@ impl<'a> PanelConfiguration<'a> {
             cards.push(card);
         }
         let height = (y - GAP + MARGIN - area.y).max(0.0);
-        PanelConfigurationLayout { title, hint, checks, cards, options, height }
+        PanelConfigurationLayout { title, hint, checks, fields, cards, options, height }
     }
 
     pub fn paint_frame<O>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, layout: &PanelConfigurationLayout) {
@@ -100,6 +142,10 @@ impl<'a> PanelConfiguration<'a> {
                 ctx.declare(Rect::new(row.x, row.y - separator, row.width, separator)).fill(theme.palette.card_shade).finish();
             }
         }
+    }
+
+    pub fn paint_command<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, label: &str, state: Interaction) {
+        Button::new(CapyButton::Raised, rect).label(label).state(state).paint(ctx, theme);
     }
 
     pub fn paint_check<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, rect: Rect, label: &str, on: bool, state: Interaction) {

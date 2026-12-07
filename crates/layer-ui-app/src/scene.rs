@@ -345,9 +345,12 @@ impl CapyComponent {
                                 part.is_button().then(|| part.clone())
                             }).flatten())
                         } else { part(down_hit) };
-                        let mut update = ctx.with_panel(mount, |v, pc| {
-                            v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc })
-                        });
+                        let mut update = if let Some(slider @ crate::panels::PanelPart::Slider { id: crate::SliderId::Configuration(_), .. }) = p.as_ref() {
+                            ctx.with_configuration_sliders(mount, |sliders, pc| crate::panels::handle_slider_group_pointer(sliders, ev, Some(slider), hit_rect, pc)
+                                .unwrap_or_else(Update::ignored))
+                        } else {
+                            ctx.with_panel(mount, |v, pc| v.event(PanelEvent::Pointer { event: ev, part: p.as_ref(), hit_rect, ctx: pc }))
+                        };
                         if !update.consumed && let Some(hit) = hit_target
                             && ctx.parts().with_panel(hit, |_, part| part.is_button()) == Some(true)
                         {
@@ -458,6 +461,7 @@ pub(crate) fn update_snapshot(
 
     sync_drawer_transitions(state, &next, now_ns);
     state.expansion.sync(next.panel_configuration.as_ref(), &next.layout.workspace.layout, now_ns, state.motion.reduced_motion());
+    let _ = state.configuration_sliders.reconcile(next.acked_action_seq);
 
     let search = next.command_search.as_ref().as_ref();
     let param_key = search.and_then(|s| s.parameter.as_ref()).map(|p| p.id.as_str());

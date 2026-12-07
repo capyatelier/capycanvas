@@ -198,7 +198,7 @@ impl From<TileStyle> for TilePresentation {
 }
 
 crate::variants! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum PanelControl {
         Brushes,
