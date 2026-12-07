@@ -1,8 +1,8 @@
 use ctk::{Interaction, hash_key};
 use ctk_scene::Rect;
-use layer_ui::{ColorSlot, CommandId, ContextMenu, ContextMenuItem, CustomizationAction, PanelControl, UiAction};
+use layer_ui::{ColorSlot, ContextMenu, ContextMenuItem, CustomizationAction, PanelControl, UiAction};
 use layer_ui_kit::components::charts::{BrushSizeGrid, paint_palette_swatch_tile, paint_size_preset_tile_flat};
-use layer_ui_kit::components::panel_configuration::{ConfigurationField, PanelConfiguration, PanelConfigurationLayout, PresentedExpansion, command_cells};
+use layer_ui_kit::components::panel_configuration::{ConfigurationField, PanelConfiguration, PanelConfigurationLayout, PresentedExpansion};
 
 use crate::inventory::ElementKind;
 use crate::panel_ctx::PanelContentContext;
@@ -19,7 +19,7 @@ pub(crate) fn paint(ctx: &mut PanelContentContext<'_>, presented: &PresentedExpa
 fn paint_content(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansion, config: &PanelConfiguration<'_>, layout: &PanelConfigurationLayout) {
     config.paint_frame(&mut ctx.paint, ctx.theme, layout);
     ctx.record(ElementKind::TextRun, layout.title, Some(config.title));
-    for (((control, (label, on, field)), rect), field_rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks).zip(&layout.fields) {
+    for (((control, (label, on, field, _)), rect), field_rect) in view.controls.iter().zip(&config.checks).zip(&layout.checks).zip(&layout.fields) {
         let key = hash_key(("panel-visible", format!("{:?}", control.control)));
         let state = ctx.action_state(key, true);
         PanelConfiguration::paint_check(&mut ctx.paint, ctx.theme, *rect, label, *on, state);
@@ -33,7 +33,7 @@ fn paint_content(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansi
             ctx.declare_scrolled(None, group, *field_rect, || ctk::a11y::container_node(accesskit::Role::Group, format!("configure-{:?}-{:?}", view.id, control.control),
                 *label, ctk::a11y::ak_rect(*field_rect), Vec::new()));
             let parent = std::mem::replace(&mut ctx.a11y_parent, group);
-            paint_field(ctx, control.control, *field, label, *field_rect);
+            paint_field(ctx, control, *field, label, *field_rect, &layout.commands);
             ctx.a11y_parent = parent;
         }
     }
@@ -52,7 +52,8 @@ fn paint_content(ctx: &mut PanelContentContext<'_>, (_, view): &PresentedExpansi
     }
 }
 
-fn paint_field(ctx: &mut PanelContentContext<'_>, control: PanelControl, field: ConfigurationField, label: &str, rect: Rect) {
+fn paint_field(ctx: &mut PanelContentContext<'_>, view: &layer_ui::PanelControlView, field: ConfigurationField, label: &str, rect: Rect, cells: &[Rect]) {
+    let control = view.control;
     let snapshot = ctx.snapshot;
     let key = |part: u64| hash_key(("configure-field", control, part));
     match field {
@@ -106,7 +107,7 @@ fn paint_field(ctx: &mut PanelContentContext<'_>, control: PanelControl, field: 
             }
         }
         ConfigurationField::Commands => {
-            for (index, (command, cell)) in CommandId::LAYERS.into_iter().zip(command_cells(ctx.theme, rect, CommandId::LAYERS.len())).enumerate() {
+            for (index, (&(command, _), &cell)) in view.commands.iter().zip(cells).enumerate() {
                 let Some(state) = snapshot.commands.iter().find(|state| state.id == command) else { continue };
                 let interaction = ctx.action_state(key(100 + index as u64), state.enabled);
                 ctx.with_inventory(|paint, theme, record| {

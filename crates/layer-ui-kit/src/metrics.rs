@@ -15,7 +15,6 @@ pub mod configuration {
     pub const JOIN: f32 = 8.0;
     pub const COMMAND_GAP: f32 = 2.0;
     pub const COMMAND_COLUMNS: [usize; 2] = [2, 6];
-    pub const COMMAND_MIN_WIDTH: f32 = 128.0;
 }
 
 pub mod adjustments {

@@ -1713,6 +1713,7 @@ pub struct PanelControlView {
     pub control: PanelControl,
     pub label: std::sync::Arc<str>,
     pub visible_in_panel: bool,
+    pub commands: Vec<(CommandId, std::sync::Arc<str>)>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TileView {
@@ -1855,6 +1856,7 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
             control,
             label: control.localized_label(localization),
             visible_in_panel: config.shows(control),
+            commands: if control == PanelControl::LayerActions { CommandId::LAYERS.iter().map(|&command| (command, command.localized_label(localization))).collect() } else { Vec::new() },
         })
         .collect();
     let tiles = config

@@ -6,7 +6,7 @@ use layer_ui::{DockLayout, Panel, PanelControl, PanelExpansion, PanelView};
 
 use super::controls::{TextRole, paint_text_styled};
 use super::form::paint_card;
-use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, COMMAND_COLUMNS, COMMAND_GAP, COMMAND_MIN_WIDTH, GAP, JOIN, MARGIN, ROW_SPACING};
+use crate::metrics::configuration::{BUTTON_ROW_HEIGHT, CHECK_MARGIN, COMMAND_COLUMNS, COMMAND_GAP, GAP, JOIN, MARGIN, ROW_SPACING};
 use crate::{CAPY_METRICS, CapyButton, CapyCheckbox, CapyTheme};
 
 pub struct ConfigurationOption<'a> {
@@ -36,29 +36,32 @@ impl ConfigurationField {
             Self::Slider => crate::metrics::sizes::SLIDER_HEIGHT,
             Self::Color | Self::Menu => theme.metrics.control_height,
             Self::SizePresets => super::charts::BrushSizeGrid::new(width, false, true, &theme.metrics).height(),
-            Self::Commands => {
-                let rows = layer_ui::CommandId::LAYERS.len().div_ceil(command_columns(width));
-                rows as f32 * theme.metrics.control_height + rows.saturating_sub(1) as f32 * COMMAND_GAP
-            }
+            Self::Commands => 0.0,
         }
     }
 }
 
-fn command_columns(width: f32) -> usize {
-    (((width + COMMAND_GAP) / (COMMAND_MIN_WIDTH + COMMAND_GAP)).floor() as usize).clamp(COMMAND_COLUMNS[0], COMMAND_COLUMNS[1])
-}
-
-pub fn command_cells(theme: &CapyTheme, rect: Rect, count: usize) -> Vec<Rect> {
-    let columns = command_columns(rect.width);
-    let width = (rect.width - COMMAND_GAP * (columns - 1) as f32) / columns as f32;
+fn command_cells(theme: &CapyTheme, width: f32, naturals: &[f32]) -> Vec<Rect> {
+    let fits = |columns: usize| {
+        let widths: Vec<f32> = (0..columns).map(|column| naturals.iter().skip(column).step_by(columns).fold(0.0, |a: f32, b| a.max(*b))).collect();
+        (widths.iter().sum::<f32>() + COMMAND_GAP * (columns - 1) as f32 <= width).then_some(widths)
+    };
+    let most = COMMAND_COLUMNS[1].min(naturals.len()).max(COMMAND_COLUMNS[0]);
+    let (columns, widths) = (COMMAND_COLUMNS[0]..=most).rev().find_map(|columns| fits(columns).map(|widths| (columns, widths)))
+        .unwrap_or_else(|| (COMMAND_COLUMNS[0], vec![0.0; COMMAND_COLUMNS[0]]));
+    let extra = ((width - widths.iter().sum::<f32>() - COMMAND_GAP * (columns - 1) as f32) / columns as f32).max(0.0);
     let height = theme.metrics.control_height;
-    (0..count).map(|i| Rect::new(rect.x + (i % columns) as f32 * (width + COMMAND_GAP), rect.y + (i / columns) as f32 * (height + COMMAND_GAP), width, height)).collect()
+    naturals.iter().enumerate().map(|(index, _)| {
+        let column = index % columns;
+        let x = widths[..column].iter().map(|w| w + extra + COMMAND_GAP).sum::<f32>();
+        Rect::new(x, (index / columns) as f32 * (height + COMMAND_GAP), widths[column] + extra, height)
+    }).collect()
 }
 
 pub struct PanelConfiguration<'a> {
     pub title: &'a str,
     pub hint: &'a str,
-    pub checks: Vec<(&'a str, bool, Option<ConfigurationField>)>,
+    pub checks: Vec<(&'a str, bool, Option<ConfigurationField>, Vec<&'a str>)>,
     pub sections: Vec<Vec<ConfigurationOption<'a>>>,
 }
 
@@ -68,6 +71,7 @@ pub struct PanelConfigurationLayout {
     pub hint: Rect,
     pub checks: Vec<Rect>,
     pub fields: Vec<Option<Rect>>,
+    pub commands: Vec<Rect>,
     pub cards: Vec<Rect>,
     pub options: Vec<Vec<Rect>>,
     pub height: f32,
@@ -83,7 +87,8 @@ impl<'a> PanelConfiguration<'a> {
         Self {
             title: &view.configuration_title,
             hint: &view.configuration_hint,
-            checks: view.controls.iter().map(|control| (control.label.as_ref(), control.visible_in_panel, ConfigurationField::of(control.control))).collect(),
+            checks: view.controls.iter().map(|control| (control.label.as_ref(), control.visible_in_panel, ConfigurationField::of(control.control),
+                control.commands.iter().map(|(_, label)| label.as_ref()).collect())).collect(),
             sections: view.toolbar_options.iter().map(|section| section.iter().filter(|item| item.action.is_some()).map(|item| ConfigurationOption {
                 label: &item.label, hint: &item.hint, selected: item.selected, enabled: item.enabled,
             }).collect()).collect(),
@@ -91,11 +96,13 @@ impl<'a> PanelConfiguration<'a> {
     }
 
     pub fn measured_layout(&self, theme: &CapyTheme, area: Rect) -> PanelConfigurationLayout {
-        self.layout(theme, area, |text, style, width| ctk::with_shared_measurer(|m|
-            m.measure(TextMeasureRequest::new(text, style.into()).with_max_width(Some(width))).height))
+        self.layout(theme, area, |text, style, width| ctk::with_shared_measurer(|m| {
+            let size = m.measure(TextMeasureRequest::new(text, style.into()).with_max_width(width));
+            [size.width, size.height]
+        }))
     }
 
-    pub fn layout(&self, theme: &CapyTheme, area: Rect, measure: impl Fn(&str, TypeStyle, f32) -> f32) -> PanelConfigurationLayout {
+    pub fn layout(&self, theme: &CapyTheme, area: Rect, measure: impl Fn(&str, TypeStyle, Option<f32>) -> [f32; 2]) -> PanelConfigurationLayout {
         let t = &theme.metrics.typography;
         let (x, width) = (area.x + MARGIN, (area.width - MARGIN * 2.0).max(0.0));
         let mut y = area.y + MARGIN;
@@ -105,11 +112,15 @@ impl<'a> PanelConfiguration<'a> {
             rect
         };
         let title = place(t.header.line_height);
-        let hint = place(measure(self.hint, t.body, width).max(t.body.line_height));
+        let hint = place(measure(self.hint, t.body, Some(width))[1].max(t.body.line_height));
         let check = check_height(theme);
-        let (checks, fields) = self.checks.iter().map(|(.., kind)| {
-            let field = kind.map(|kind| kind.height(theme, width));
+        let mut commands = Vec::new();
+        let (checks, fields) = self.checks.iter().map(|(_, _, kind, labels)| {
+            let naturals: Vec<f32> = labels.iter().map(|label| theme.button_natural_width(CapyButton::Raised, ctk::SurfaceTone::Opaque, |style| measure(label, style, None)[0].ceil())).collect();
+            let cells = command_cells(theme, width, &naturals);
+            let field = kind.map(|kind| if kind == ConfigurationField::Commands { cells.iter().map(|cell| cell.max_y()).fold(0.0, f32::max) } else { kind.height(theme, width) });
             let row = place(check + ROW_SPACING + field.map_or(0.0, |height| height + ROW_SPACING));
+            commands.extend(cells.into_iter().map(|cell| cell.translate(row.x, row.y + check + ROW_SPACING)));
             let field_width = if *kind == Some(ConfigurationField::Color) { theme.metrics.control_height * 2.0 } else { row.width };
             (Rect::new(row.x, row.y, row.width, check), field.map(|height| Rect::new(row.x, row.y + check + ROW_SPACING, field_width, height)))
         }).unzip();
@@ -127,7 +138,7 @@ impl<'a> PanelConfiguration<'a> {
             cards.push(card);
         }
         let height = (y - GAP + MARGIN - area.y).max(0.0);
-        PanelConfigurationLayout { title, hint, checks, fields, cards, options, height }
+        PanelConfigurationLayout { title, hint, checks, fields, commands, cards, options, height }
     }
 
     pub fn paint_frame<O>(&self, ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, layout: &PanelConfigurationLayout) {
@@ -230,5 +241,24 @@ impl ExpansionMotion {
         let content = PanelConfiguration::of(&view).measured_layout(theme, Rect::new(0.0, 0.0, sizing.configuration.width, 0.0)).height;
         let progress = self.tween.sample(&(), self.target, now_ns);
         layout.expanded_panel(viewport, view.id, [0.0, content], progress).map(|expansion| (expansion, view))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_actions_wrap_at_their_natural_widths_like_gtk_flow_box() {
+        let theme = CapyTheme::light_default();
+        let naturals = [104.0, 156.0, 110.0, 98.0, 102.0];
+        let cells = command_cells(&theme, 400.0, &naturals);
+        let columns = cells.iter().filter(|cell| cell.y == 0.0).count();
+        assert_eq!(columns, 3, "as many columns as the natural widths fit: {cells:?}");
+        assert!(cells.iter().zip(&naturals).all(|(cell, natural)| cell.width >= *natural - 0.5), "no button is narrower than its label: {cells:?}");
+        assert!(cells[1].width > cells[0].width, "a column takes its widest label's width: {cells:?}");
+        assert!(cells.iter().all(|cell| cell.max_x() <= 400.0 + 0.5) && command_cells(&theme, 360.0, &naturals).iter().filter(|cell| cell.y == 0.0).count() == 2, "the rows fill the field and wrap when the widths do not fit: {cells:?}");
+        assert_eq!(command_cells(&theme, 356.0, &[300.0; 5]).iter().filter(|cell| cell.y == 0.0).count(), COMMAND_COLUMNS[0], "a line holds at least two buttons");
+        assert_eq!(command_cells(&theme, 2000.0, &[60.0; 8]).iter().filter(|cell| cell.y == 0.0).count(), COMMAND_COLUMNS[1], "a line holds at most six buttons");
     }
 }
