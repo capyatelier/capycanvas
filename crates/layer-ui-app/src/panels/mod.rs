@@ -683,7 +683,7 @@ impl PanelRegistry {
 
     pub(crate) fn sync_mounts(
         &mut self, mounts: &MountRegistry<ComponentKey>, keys: &[ComponentKey],
-        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>,
+        snapshot: Option<&UiSnapshot>, scale: f32, preferred_rename_mount: Option<MountId>, drawers: &[crate::drawers::PresentedDrawer],
     ) {
         let rename_requested = snapshot.is_some_and(|s| s.document.layer_tools.rename_layer.is_some());
         let had_layers = rename_requested && self.instances.values().any(|i| i.panel == Panel::Layers);
@@ -757,10 +757,15 @@ impl PanelRegistry {
                 self.instances.get_mut(&mount).unwrap().body.reconcile(snap, scale, Some(mount) == owner);
             }
             for instance in self.instances.values_mut() {
-                let (PanelSlot::Bubble(id), PanelBody::Layers(layers)) = (instance.slot, &mut instance.body) else { continue };
-                if let Some(card) = snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()) {
-                    layers.reveal_editing_row(snap, card);
-                }
+                let PanelBody::Layers(layers) = &mut instance.body else { continue };
+                let list = match instance.slot {
+                    PanelSlot::Bubble(id) => snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref())
+                        .map(|card| layer_ui_kit::components::panel_layout::LayerPanelLayout::bubble_card(card.size, card.full, &CAPY_METRICS).list),
+                    PanelSlot::Drawer(id) => crate::drawers::panel_body(drawers, snap, id, Panel::Layers)
+                        .map(|body| layer_ui_kit::components::panel_layout::LayerPanelLayout::new(body, false, &CAPY_METRICS).list),
+                    _ => None,
+                };
+                if let Some(list) = list { layers.reveal_editing_row(snap, list); }
             }
         }
     }

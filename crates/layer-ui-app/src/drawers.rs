@@ -28,6 +28,12 @@ pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDra
 pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDrawer> {
     all_drawers(snap).find(|d| DrawerId::from_anchor(d.anchor) == id)
 }
+pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {
+    let drawer = find_drawer(snap, id)?;
+    let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
+    let (_, bodies) = layer_ui_kit::components::surface::drawer_panel_bodies(&layer_ui_kit::CAPY_METRICS, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry);
+    bodies.into_iter().find_map(|(shown, body)| (shown == panel).then_some(body))
+}
 pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawer_placement};
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
@@ -273,6 +279,41 @@ mod tests {
             None => UiSnapshot::from_state(session.state(), change, 0).publish_session(session, change, seq),
         };
         Arc::new(next)
+    }
+
+    #[test]
+    fn lb2_a_layers_drawer_scrolls_the_editing_layer_into_view_like_gtk() {
+        use crate::{hit::{ComponentKey, PanelSlot}, panels::PanelPart};
+        use layer_ui::LayerAction;
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        for _ in 0..40 { session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap(); }
+        let bottom = session.state().layers.last().unwrap().id;
+        session.dispatch(UiAction::Layer { action: LayerAction::Select { id: bottom, mask: false } }).unwrap();
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Layers).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Layers } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        let s0 = snap(&mut session, None, 1);
+        host.update_snapshot(s0.clone(), 0);
+        let built = host.build_scene(vp, 1.0, Some(true), 0);
+        for action in built.actions.iter().filter(|a| matches!(a, UiAction::MeasureColumnDrawers { .. })) {
+            session.dispatch(action.clone()).unwrap();
+        }
+        session.dispatch(super::measure_column_drawers_action(&s0, vp)).unwrap();
+        host.update_snapshot(snap(&mut session, Some(&s0), 2), 1);
+        for t in 1..40 { host.build_scene(vp, 1.0, Some(true), t * 20_000_000); }
+        let layout = host.latest_layout();
+        let drawer_layers = |owner: &ComponentKey| matches!(owner, ComponentKey::Panel(PanelSlot::Drawer(_), layer_ui::Panel::Layers));
+        let list = layout.hits.iter_entries().find_map(|(r, _, owner, hit)| (drawer_layers(owner)
+            && matches!(layout.parts.panel(*hit)?.1, PanelPart::ScrollArea { .. })).then_some(*r)).expect("the drawer's layer list");
+        let row = layout.hits.iter_entries().find_map(|(r, _, owner, hit)| (drawer_layers(owner)
+            && matches!(layout.parts.panel(*hit)?.1, PanelPart::LayerRow { id, .. } if id == bottom)).then_some(*r)).expect("the editing row is mounted");
+        let offset = layout.scroll_bindings.iter().find(|(_, binding)| binding.viewport_rect == list).map_or(0.0, |(_, binding)| binding.built_offset_y);
+        assert!(offset > 0.0, "the drawer's list scrolled to the bottom layer");
+        assert!(row.y >= list.y - 0.5 && row.max_y() <= list.max_y() + 0.5, "the editing row is in view: {row:?} {list:?} {offset}");
     }
 
     #[test]

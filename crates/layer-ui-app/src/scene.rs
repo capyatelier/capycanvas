@@ -581,19 +581,19 @@ pub(crate) fn build_scene_inner(
     let prev_rename = state.panels.inline_rename_focus_node();
     let preferred_rename_mount = components.focused_owner()
         .and_then(|key| components.mounts().get(&key));
+    let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&**s.layout_input));
+    let drawers: Arc<[crate::drawers::PresentedDrawer]> = if repaint.is_some() { state.layout.drawers.clone() } else {
+        crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns).into()
+    };
     state.panels.sync_mounts(
-        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount,
+        components.mounts(), &scene_keys, snapshot.as_deref(), scale, preferred_rename_mount, &drawers,
     );
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     if state.popups.is_opener_stale(components.mounts()) {
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
 
-    let effective_layout = snapshot.as_deref().map(|s| opt_layout.as_ref().unwrap_or(&**s.layout_input));
     let mut splice = assembly.splice_target();
-    let drawers = if repaint.is_some() { state.layout.drawers.clone() } else {
-        crate::drawers::presented_drawers(state, snapshot.as_deref(), effective_layout, viewport, scale, now_ns).into()
-    };
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, bridges: &bridges,
         header_geometry: header_geom.as_deref(), theme, chrome,

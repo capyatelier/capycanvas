@@ -459,15 +459,13 @@ pub fn resolve_drawer_placement(
     drawer.placement_in(input, viewport, &heights, color.as_ref())
 }
 
-pub fn paint_drawer_columns<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, drawer: &ContentDrawer, layout: &DockLayout,
-    placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry,
-    mut paint: impl FnMut(&mut PaintCtx<'_, T, O>, Panel, Rect),
-) {
-    let m = &theme.metrics;
+pub fn drawer_panel_bodies(
+    m: &crate::CapyMetrics, drawer: &ContentDrawer, layout: &DockLayout, placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry,
+) -> (Vec<Rect>, Vec<(Panel, Rect)>) {
     let tab_h = if drawer.tabs.is_some() { m.tab_bar_height } else { 0.0 };
     let (rect, content_rect) = (geometry.rect, geometry.content);
     let default_y = rect.y + tab_h;
+    let (mut columns, mut bodies) = (Vec::new(), Vec::new());
     for (idx, panels) in drawer.columns.iter().enumerate() {
         let col = placement.columns.get(idx).map_or_else(
             || Rect::new(content_rect.x, default_y, content_rect.width, (content_rect.max_y() - default_y).max(0.0)),
@@ -476,17 +474,28 @@ pub fn paint_drawer_columns<T, O>(
                 Rect::new(rect.x + c.x, rect.y + y, c.width, (c.y + c.height - y).max(0.0))
             },
         );
-        if idx > 0 { drawer_column_divider(ctx, theme, col.x, col.y, col.height); }
+        columns.push(col);
         if panels.is_empty() || col.width < 1.0 || col.height < 1.0 { continue; }
         let total = panels.iter().map(|&p| drawer_body_height(drawer, layout, p, m)).sum::<f32>().max(1.0);
         let available = (col.height - m.spacing.sm * panels.len().saturating_sub(1) as f32).max(0.0);
         let mut y = col.y;
         for &panel in panels {
             let height = available * drawer_body_height(drawer, layout, panel, m) / total;
-            if height >= 1.0 { paint(ctx, drawer.page_panel(panel), Rect::new(col.x, y, col.width, height)); }
+            if height >= 1.0 { bodies.push((drawer.page_panel(panel), Rect::new(col.x, y, col.width, height))); }
             y += height + m.spacing.sm;
         }
     }
+    (columns, bodies)
+}
+
+pub fn paint_drawer_columns<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, drawer: &ContentDrawer, layout: &DockLayout,
+    placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry,
+    mut paint: impl FnMut(&mut PaintCtx<'_, T, O>, Panel, Rect),
+) {
+    let (columns, bodies) = drawer_panel_bodies(&theme.metrics, drawer, layout, placement, geometry);
+    for col in columns.iter().skip(1) { drawer_column_divider(ctx, theme, col.x, col.y, col.height); }
+    for (panel, body) in bodies { paint(ctx, panel, body); }
 }
 
 pub fn drawer_column_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, x: f32, y: f32, height: f32) {

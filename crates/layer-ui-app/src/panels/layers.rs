@@ -151,12 +151,11 @@ impl LayersPanel {
         }
     }
 
-    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, card: &layer_ui::BubbleCard) {
+    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, list: Rect) {
         let (document, m) = (&snapshot.document, &layer_ui_kit::CAPY_METRICS);
         let epoch = document.document_file.epoch;
         let target = (epoch, document.layer_tools.editing_layer.as_ref().map(|layer| layer.id));
         let Some(index) = document.layer_tools.drawer_reveal_row(&document.layers, epoch, self.revealed.replace(target)) else { return };
-        let list = LayerPanelLayout::bubble_card(card.size, card.full, m).list;
         let (row, offset) = (m.layer_row_height, self.scroll.offset_y());
         let height = document.layer_tools.presented_rows(&document.layers) as f32 * row;
         self.scroll.sync_offset(offset + ctk::widget::reveal_delta(index as f32 * row, row, offset, list.height), Some(height - list.height));
