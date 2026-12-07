@@ -1847,7 +1847,6 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
     });
     let (init, tip, dabs) = simple_brush_and_dabs(&[wash([256., 128.], 500.), wash([258., 2.], 1.), wash([1000., 1000.], 1.)]).unwrap();
-    let packet = layer.dab_packet(&dabs, &[a, b]).unwrap();
     let slots: Vec<_> = std::iter::repeat_n(a, CONTACT_TILES).chain([b]).collect();
     h.run_with_uploads(|encoder, uploads| {
         layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
@@ -1858,11 +1857,11 @@ fn compact_contact_selector_bounds_full_tail_and_empty_descriptors() {
     });
     assert_eq!(list.counts, [CONTACT_TILES as u32, 1]);
     let select = |encoder: &mut CommandEncoder, chunk: usize, dab: u32| {
-        let meta = layer.dab_meta([0, 0, list.counts[chunk] << 2, dab]).unwrap();
+        let meta = layer.select_meta([0, 0, list.counts[chunk] << 4, dab], &dabs[dab as usize]).unwrap();
         layer.dispatch(encoder, Entry::SelectDabGroups, &[
-            layer.slots.as_entire_binding(), list.buffers[chunk].as_entire_binding(), packet.as_entire_binding(),
+            layer.slots.as_entire_binding(), list.buffers[chunk].as_entire_binding(),
             layer.brush_record.as_entire_binding(), meta.as_entire_binding(), groups[chunk].as_entire_binding(),
-            layer.tile_flags.as_entire_binding(),
+            layer.tile_flags.as_entire_binding(), layer.disp_state.as_entire_binding(),
         ], [1; 3]);
     };
     let read = |chunk: usize| {
@@ -5248,7 +5247,7 @@ fn a_ridge_moves_water_and_its_suspended_colour_together() {
     let run = |layer: &mut WetLayer| h.run_with_uploads(|enc, uploads| {
         layer.prepare(enc, uploads).unwrap();
         layer.write_inject_list(enc, uploads, &[slot]).unwrap();
-        layer.displace_ridge(enc, &layer.dab_packet(&dabs, &[slot]).unwrap(), &layer.dab_meta([0, 0.15f32.to_bits(), 0, 0]).unwrap());
+        layer.displace_ridge(enc, &layer.dab_packet(&dabs, &[slot]).unwrap(), &layer.dab_meta([0, 0.15f32.to_bits(), 0, 0]).unwrap()).unwrap();
     });
     let initial = h.tile_rgba(&layer, 0, tile);
     layer.set_test_disp_blocks(&h.r.queue, slot, 0, &[], 0);
@@ -6857,7 +6856,7 @@ fn half_load_round_wash_preserves_inner_ring_suction_pickup() {
     let tiles = [[0, 0]];
     let extent = [256, 256];
     let mut full_body_sim = include_str!("sim.wgsl").to_owned();
-    let sig = "fn tight_body_block_hit(bslot: u32, d: Dab, centre: vec2<f32>) -> bool {";
+    let sig = "fn tight_body_block_hit(b: BodyTest, centre: vec2<f32>) -> bool {";
     let start = full_body_sim.find(sig).unwrap() + sig.len();
     let end = start + full_body_sim[start..].find("\n}").unwrap();
     full_body_sim.replace_range(start..end, " return true;");
@@ -7504,5 +7503,189 @@ fn carry_free_water_mask_matches_contact_capacity_at_rounding_boundaries() {
         ] {
             run_case(&format!("byte {b} {tag}"), &|_, _| b, halo_w, expect_halo);
         }
+    }
+}
+
+#[test]
+fn moving_same_support_dabs_keep_single_compute_pass_and_exact_disp_lists() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let tiles = [[0, 0], [1, 0]];
+        let extent = [512, 256];
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+        brush.diameter = 32.0;
+        brush.transport.as_mut().unwrap().water_load = 1.0;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let first = crate::tests::test_dab([100.0, 128.0], [0.15, 0.08, 0.03, 1.0], 0.8);
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+        assert!(rec.ridge_k > 0.0 && rec.shear_k > 0.0);
+        let mut dabs = Vec::new();
+        for step in 0..8 {
+            let mut d = crate::tests::test_dab([100.0 + step as f32 * 4.0, 128.0], [0.15, 0.08, 0.03, 1.0], 0.8);
+            d.radii = [16.0, 16.0];
+            d.motion = [4.0, 0.0];
+            d.contact = [1.0, 0.0, 0.0, 1.0];
+            d.previous_contact = [1.0 / 240.0, 1.0, 0.0, 0.0];
+            if let Some((mut gd, _)) = rec.advance(&d, &style) {
+                gd.speed = 1.5;
+                dabs.push(gd);
+            }
+        }
+        assert_eq!(dabs.len(), 8);
+
+        let mut layer = h.layer_at_pitch(pitch, &tiles, extent);
+        h.run_with_uploads(|enc, uploads| {
+            layer.prepare(enc, uploads).unwrap();
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+        });
+        let mut passes = 0u64;
+        h.run_with_uploads(|enc, uploads| {
+            let before = enc.pass_count();
+            layer.inject_stroke(enc, uploads, 0, &dabs, true, true).unwrap();
+            passes = enc.pass_count() - before;
+        });
+        assert_eq!(passes, 1, "{pitch:?}: 8 same-support moving dabs must stay inside 1 shared compute pass, got {passes}");
+        let counts = layer.contact_list_counts(&h.r.device, &h.r.queue);
+        assert_eq!(counts[4], 0, "{pitch:?}: fresh loaded stroke must emit 0 ridge workgroups, got {}", counts[4]);
+        assert!(counts[5] > 0, "{pitch:?}: overlapping wet moving dabs must emit shear workgroups");
+    }
+}
+
+#[test]
+fn broad_2048px_wash_exceeding_4096_blocks_consumes_full_disp_mask_bit_exact() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let extent = [4096, 4096];
+    let tiles: Vec<[u32; 2]> = (0..16u32).flat_map(|ty| (0..16u32).map(move |tx| [tx, ty])).collect();
+    let full_chunked_sim = include_str!("sim.wgsl").replace(
+        "mask = vec2<u32>(atomicLoad(&disp_state.mask[base]), atomicLoad(&disp_state.mask[base + 1u]));",
+        "mask = vec2<u32>(0xffffffffu, 0xffffffffu);",
+    );
+    let ref_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &full_chunked_sim, CellPitch::Fine));
+    pollster::block_on(h.r.device.compilation().unwrap().prepare_all(ref_p.kernels())).unwrap();
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorWash);
+    brush.diameter = 2048.0;
+    brush.transport.as_mut().unwrap().water_load = 1.0;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut d = crate::tests::test_dab([2048.0, 2048.0], [0.55, 0.08, 0.06, 1.0], 1.0);
+    d.radii = [1024.0, 1024.0];
+    d.motion = [80.0, 0.0];
+    d.contact = [1.0, 0.0, 0.0, 1.0];
+    d.previous_contact = [1.0 / 60.0, 1.0, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d, &style, CellPitch::Fine);
+    let (mut dab, _) = rec.advance(&d, &style).unwrap();
+    dab.centre = [511.5, 511.5];
+    dab.axis = [1.0, 0.0];
+    dab.move_dir = [1.0, 0.0];
+    dab.chisel = [1.0, 0.0];
+    dab.rb = 281.6;
+    dab.lp = 462.3872;
+    dab.elong_s = 0.6;
+    dab.pressure = 1.0;
+    dab.speed = 1.0;
+    dab.sweep = [0.0, 0.0];
+    dab.contact_reach_cells = 550.0;
+    dab.reach_cells = 550.0;
+    dab.exposure = 4.0;
+
+    let run_broad = |pipelines: Option<Arc<Pipelines>>| {
+        let mut layer = match pipelines {
+            Some(p) => h.layer_with(p, &tiles, extent),
+            None => h.layer_in(&tiles, extent),
+        };
+        h.run_with_uploads(|enc, uploads| layer.prepare(enc, uploads).unwrap());
+        let link_size = layer.atlas.link.texture.size();
+        let link_raw = h.read_region(layer.atlas.link.texture.as_image_copy(), link_size);
+        let mut link_out = Vec::with_capacity(link_raw.len());
+        for chunk in link_raw.chunks_exact(8) {
+            let w0 = (u32::from_le_bytes(chunk[..4].try_into().unwrap()) & !255u32) | 128u32;
+            link_out.extend_from_slice(&w0.to_le_bytes());
+            link_out.extend_from_slice(&chunk[4..8]);
+        }
+        h.r.queue.write_texture(
+            layer.atlas.link.texture.as_image_copy(),
+            &link_out,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(link_size.width * 8), rows_per_image: Some(link_size.height) },
+            link_size,
+        );
+        let atlas_size = layer.fields()[0].size();
+        let texels = (atlas_size.width * atlas_size.height) as usize;
+        let fill_f32x4 = |tex: &wgpu::Texture, v: [f32; 4]| {
+            let cell: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let data = cell.repeat(texels);
+            h.r.queue.write_texture(
+                tex.as_image_copy(),
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas_size.width * 16), rows_per_image: Some(atlas_size.height) },
+                atlas_size,
+            );
+        };
+        fill_f32x4(layer.fields()[0], [1.1, 0.35, 0.15, 0.08]);
+        fill_f32x4(layer.fields()[1], [1.1 / 6.0; 4]);
+        fill_f32x4(layer.fields()[2], [0.05, 0.05, 0.05, 1.8]);
+        let words_data = u32::MAX.to_le_bytes().repeat(texels);
+        h.r.queue.write_texture(
+            layer.fields()[3].as_image_copy(),
+            &words_data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(atlas_size.width * 4), rows_per_image: Some(atlas_size.height) },
+            atlas_size,
+        );
+        let dirty: Vec<u8> = std::iter::repeat_n(1u32.to_le_bytes(), layer.atlas.capacity() as usize * 4)
+            .chain(std::iter::repeat_n(u32::MAX.to_le_bytes(), layer.atlas.capacity() as usize * 4))
+            .flatten().collect();
+        h.r.queue.write_buffer(&layer.tile_flags, 0, &dirty);
+
+        h.run_with_uploads(|enc, uploads| {
+            layer.open_brush(enc, uploads, 0, &init, tip).unwrap();
+            layer.inject_stroke(enc, uploads, 0, &[dab], true, true).unwrap();
+        });
+        assert_eq!(layer.inject_list.counts.len(), 4);
+        assert!(!layer.span_wide_disp(layer.inject_list.counts.iter().sum()));
+        let ridge_mask = layer.disp_mask_blocks(&h.r.device, &h.r.queue, true);
+        let shear_mask = layer.disp_mask_blocks(&h.r.device, &h.r.queue, false);
+        let ridge_keys = layer.consumed_disp_keys(&h.r.device, &h.r.queue, true);
+        let shear_keys = layer.consumed_disp_keys(&h.r.device, &h.r.queue, false);
+        let fields = [
+            h.read_region(layer.fields()[0].as_image_copy(), atlas_size),
+            h.read_region(layer.fields()[1].as_image_copy(), atlas_size),
+            h.read_region(layer.fields()[2].as_image_copy(), atlas_size),
+        ];
+        (ridge_mask, shear_mask, ridge_keys, shear_keys, fields)
+    };
+
+    let (ridge_mask, shear_mask, ridge_keys, shear_keys, act_fields) = run_broad(None);
+    assert!(
+        ridge_mask.len() > DISPATCH_SLOTS,
+        "2048px broad wash must exceed 4096 active ridge blocks, got {}",
+        ridge_mask.len(),
+    );
+    assert_eq!(ridge_keys.len(), ridge_mask.len(), "each active ridge key must appear once");
+    assert_eq!(
+        ridge_keys.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+        ridge_mask,
+        "consumed ridge key set must equal full ridge mask",
+    );
+    assert!(shear_mask.len() > 0, "broad wash must exercise active shear blocks");
+    assert_eq!(shear_keys.len(), shear_mask.len(), "each active shear key must appear once");
+    assert_eq!(
+        shear_keys.iter().copied().collect::<std::collections::BTreeSet<_>>(),
+        shear_mask,
+        "consumed shear key set must equal full shear mask",
+    );
+
+    let (_, _, ridge_keys_2, shear_keys_2, act_fields_2) = run_broad(None);
+    assert_eq!(ridge_keys, ridge_keys_2, "chunked ridge keys must be deterministic");
+    assert_eq!(shear_keys, shear_keys_2, "chunked shear keys must be deterministic");
+    assert_eq!(act_fields, act_fields_2, "repeated broad runs must match bit-for-bit");
+
+    let (_, _, _, _, ref_fields) = run_broad(Some(ref_p));
+    for (idx, (act, exp)) in act_fields.iter().zip(&ref_fields).enumerate() {
+        assert_eq!(act, exp, "broad 2048px field {idx} differed from full chunked reference");
     }
 }

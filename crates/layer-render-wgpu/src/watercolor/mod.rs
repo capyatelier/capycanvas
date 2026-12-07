@@ -25,14 +25,15 @@ const DISPATCH_SLOTS: usize = 4096;
 const INJECT_GROUPS_PER_TILE: usize = (SLOT_CELLS / 8 * (SLOT_CELLS / 8)) as usize;
 const CONTACT_TILES: usize = DISPATCH_SLOTS / INJECT_GROUPS_PER_TILE;
 const CONTACT_LIST_STRIDE: u64 = DISPATCH_BYTES as u64 + 256;
-const CONTACT_LISTS: u64 = 6;
+const CONTACT_LISTS: u64 = 4;
 const CONTACT_BYTES: u64 = CONTACT_LISTS * CONTACT_LIST_STRIDE;
 const LIST_CONTACT: u64 = 0;
 const LIST_BODY: u64 = 1;
 const LIST_DEMAND: u64 = 2;
 const LIST_FIELDS: u64 = 3;
-const LIST_RIDGE: u64 = 4;
-const LIST_SHEAR: u64 = 5;
+const DISP_SHEAR_LIST: u64 = 0;
+const DISP_RIDGE_LIST: u64 = 1;
+const DISP_LISTS_BYTES: u64 = 2 * CONTACT_LIST_STRIDE;
 const DISPATCH_BYTES: usize = DISPATCH_SLOTS * 4;
 const BRUSH_SLOTS: u32 = 8;
 pub(crate) const BRUSH_RECORD_STRIDE: u64 = 288;
@@ -49,7 +50,7 @@ const REACH_SLOTS_BYTES: u64 = REACH_CHUNKS as u64 * REACH_STRIDE;
 const ACTIVITY_BYTES: u64 = 20;
 pub(super) const TILE_FLAGS_PLANES: u64 = 8;
 const TILE_FLAGS_BYTES: u64 = TILE_FLAGS_PLANES * 4;
-const DISP_MASK_BYTES: u64 = 16;
+const DISP_MASK_BYTES: u64 = 24;
 const SLOT_BYTES: usize = 48;
 const MISSING: u32 = u32::MAX;
 pub(crate) const SAMPLES: usize = 4;
@@ -86,7 +87,8 @@ impl CellPitch {
         }
     }
     const fn fine_fixed_bytes(self) -> u64 {
-        BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
+        BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + DISP_LISTS_BYTES
+            + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
     }
     pub(crate) fn shader_header(self) -> String {
         format!("const CELL_PX: u32 = {};\nconst SLOT: i32 = {};\nconst PITCH: i32 = {};\nconst SUB_PITCH: i32 = {};\nconst SCALE: f32 = {}.0;",
@@ -245,7 +247,7 @@ impl Params {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Entry {
     FillPaper, Links, TopoUpdate, ClearTopoDirty, FluxLbm, Settle, ReduceActivity, Grow,
-    SampleStartWet, SelectDabGroups, DabFields, CompactShearGroups, DabRelMax, DabPatchRelMax, DabBellyDemand, DabBellyBudget, Inject,
+    SampleStartWet, SelectDabGroups, DabFields, CompactDispChunk, DabRelMax, DabPatchRelMax, DabBellyDemand, DabBellyBudget, Inject,
     DabTipBudget, DabTip, DabSync, DabCommitBrush, SettleBrush,
     DabRidge, PublishContact, PublishRidge, ShearFwd, ShearMc, ShearSumTiles, ShearScales, ShearApply,
     BeadSamples, BeadSolve, BeadWeights, BeadBisect, BeadApply, BeadDebit,
@@ -270,12 +272,12 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("grow", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Words, Binding::Link, Binding::Paper, Binding::WordsOut,
         Binding::Activity, Binding::GatherSampler, Binding::TileFlags], true),
     ("sample_start_wet", &[Binding::State, Binding::Link, Binding::BrushRecordsRw, Binding::DabMeta], false),
-    ("select_dab_groups", &[Binding::Slots, Binding::Dispatch, Binding::Dabs, Binding::BrushRecords, Binding::DabMeta,
-        Binding::ContactGroups, Binding::TileFlagsRo], false),
+    ("select_dab_groups", &[Binding::Slots, Binding::Dispatch, Binding::BrushRecords, Binding::SelectMeta,
+        Binding::ContactGroups, Binding::TileFlagsRo, Binding::DispStateRw], false),
     ("dab_fields", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Deposit, Binding::Link,
-        Binding::Dabs, Binding::FluxAOut, Binding::ActR32Out, Binding::BrushRecords, Binding::DabMeta,
-        Binding::DispMaskRw], true),
-    ("compact_shear_groups", &[Binding::Dispatch, Binding::DabMeta, Binding::DispMaskRo, Binding::ContactGroups], false),
+        Binding::FluxAOut, Binding::ActR32Out, Binding::BrushRecords, Binding::SelectMeta,
+        Binding::DispStateRw], true),
+    ("compact_disp_chunk", &[Binding::Dispatch, Binding::DabMeta, Binding::DispStateRw], false),
     ("dab_rel_max", &[Binding::Slots, Binding::Dispatch, Binding::Params, Binding::State, Binding::Link, Binding::Dabs, Binding::BrushRecords,
         Binding::DabMeta, Binding::RelMaxRw], true),
     ("dab_patch_rel_max", &[Binding::DabsRw, Binding::RelMaxRo, Binding::DabMeta], false),
@@ -345,7 +347,7 @@ enum Binding {
     LinearClamp, StepParity, BatchIndex,
     DryCov, Hold, DryCovOut, HoldOut, BrushRecords, BrushRecordsRw, BrushDelta, DabMeta, BeadParams, BeadResultRo, BeadResultRw,
     ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRo, RelMaxRw, ContactGroups, PrepR, PrepSub, PrepROut, PrepSubOut,
-    DispMaskRw, DispMaskRo,
+    DispStateRw, DispMaskRo, SelectMeta,
 }
 impl Binding {
     fn entry(self) -> wgpu::BindGroupLayoutEntry {
@@ -357,13 +359,13 @@ impl Binding {
             Binding::Slots | Binding::Dabs | Binding::TileFlagsRo | Binding::BeadResultRo | Binding::ShearSumsRo | Binding::RelMaxRo | Binding::DispMaskRo => {
                 buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: true }, false, None)
             }
-            Binding::Dispatch | Binding::Params | Binding::Baked | Binding::StepParity | Binding::BrushRecords | Binding::DabMeta | Binding::BeadParams => {
+            Binding::Dispatch | Binding::Params | Binding::Baked | Binding::StepParity | Binding::BrushRecords | Binding::DabMeta | Binding::BeadParams | Binding::SelectMeta => {
                 buffer(n, stage, wgpu::BufferBindingType::Uniform, false, None)
             }
             Binding::BakeBatch => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(BAKE_META_SIZE)),
             Binding::BatchIndex => buffer(n, stage, wgpu::BufferBindingType::Uniform, true, wgpu::BufferSize::new(16)),
             Binding::Activity | Binding::TileFlags | Binding::BrushRecordsRw | Binding::BrushDelta | Binding::BeadResultRw | Binding::ShearSumsRw
-            | Binding::DabsRw | Binding::RelMaxRw | Binding::ContactGroups | Binding::DispMaskRw => {
+            | Binding::DabsRw | Binding::RelMaxRw | Binding::ContactGroups | Binding::DispStateRw => {
                 buffer(n, stage, wgpu::BufferBindingType::Storage { read_only: false }, false, None)
             }
             Binding::State | Binding::Pops | Binding::Deposit | Binding::Paper | Binding::Base | Binding::Reach | Binding::Hold | Binding::DepSpareIn => {
@@ -733,7 +735,7 @@ pub(crate) struct WetLayer {
     growing: Growing,
     inject_list: DispatchList,
     contact_groups: Vec<wgpu::Buffer>,
-    disp_mask: wgpu::Buffer,
+    disp_state: wgpu::Buffer,
     inject_receipt: Option<Submission>,
     dryness: Dryness,
     step_params: wgpu::Buffer,
@@ -833,7 +835,7 @@ impl WetLayer {
             growing: Growing::new(device, capacity),
             inject_list: DispatchList::new(device, "Watercolor inject", capacity as usize, CONTACT_TILES),
             contact_groups: Self::new_contact_groups(device, 0, capacity),
-            disp_mask: Self::disp_mask_buffer(device, capacity),
+            disp_state: Self::disp_state_buffer(device, capacity),
             inject_receipt: None,
             dryness,
             step_params: crate::initialized_buffer(device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor step parameters"),
@@ -946,7 +948,7 @@ impl WetLayer {
     pub(crate) fn bytes(&self) -> u64 {
         self.atlas.planes().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
             + self.activity.size() + self.readbacks.iter().map(wgpu::Buffer::size).sum::<u64>()
-            + self.slots.size() + self.tile_flags.size() + self.disp_mask.size()
+            + self.slots.size() + self.tile_flags.size() + self.disp_state.size()
             + self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES
             + self.brush_record.size() + self.brush_delta.size() + self.bead_result.size()
             + crate::texture_bytes(&self.reach_h.texture)
@@ -983,10 +985,11 @@ impl WetLayer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         })
     }
-    fn disp_mask_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
+    fn disp_state_buffer(device: &PipelineDevice, capacity: u32) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Watercolor displacement mask"), size: u64::from(capacity) * DISP_MASK_BYTES, mapped_at_creation: false,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            label: Some("Watercolor displacement state"), size: DISP_LISTS_BYTES + u64::from(capacity) * DISP_MASK_BYTES, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         })
     }
     pub(super) fn mark_water_masks_high(&self, encoder: &mut CommandEncoder) {
@@ -1127,7 +1130,7 @@ impl WetLayer {
         self.atlas = atlas;
         self.activity = activity;
         self.tile_flags = tile_flags;
-        self.disp_mask = Self::disp_mask_buffer(&self.device, capacity);
+        self.disp_state = Self::disp_state_buffer(&self.device, capacity);
         self.readbacks = Self::readback_ring(&self.device, capacity);
         self.slots = Self::slot_buffer(&self.device, capacity);
         self.occupants.resize(capacity as usize, None);
@@ -1309,10 +1312,46 @@ impl WetLayer {
         })
     }
 
+    fn disp_mask_ro(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.disp_state,
+            offset: DISP_LISTS_BYTES,
+            size: None,
+        })
+    }
+
+    fn span_wide_disp(&self, total_tiles: u32) -> bool {
+        let blocks_per_tile = (self.pitch().slot_cells() / 8) * (self.pitch().slot_cells() / 8);
+        total_tiles.saturating_mul(blocks_per_tile) <= DISPATCH_SLOTS as u32
+    }
+
+    fn compact_disp_chunk(&self, encoder: &mut CommandEncoder, tiles: &wgpu::Buffer, count: u32, is_ridge: bool) -> Result<(), GpuRasterError> {
+        let meta = self.dab_meta([count, u32::from(is_ridge), 0, 0])?;
+        self.dispatch(encoder, Entry::CompactDispChunk, &[
+            tiles.as_entire_binding(), meta.as_entire_binding(), self.disp_state.as_entire_binding(),
+        ], [1, 1, 1]);
+        Ok(())
+    }
+
     fn dab_meta(&self, words: [u32; 4]) -> Result<wgpu::Buffer, GpuRasterError> {
         crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
             label: Some("Watercolor dab meta"),
             contents: &words.map(u32::to_le_bytes).concat(),
+            usage: wgpu::BufferUsages::UNIFORM,
+        })
+    }
+
+    fn select_meta(&self, words: [u32; 4], dab: &Dab) -> Result<wgpu::Buffer, GpuRasterError> {
+        let mut bytes = [0u8; 128];
+        for (dst, word) in bytes[..16].as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *dst = word.to_le_bytes();
+        }
+        for (dst, word) in bytes[16..].as_chunks_mut::<4>().0.iter_mut().zip(dab.words()) {
+            *dst = word.to_le_bytes();
+        }
+        crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor {
+            label: Some("Watercolor select meta"),
+            contents: &bytes,
             usage: wgpu::BufferUsages::UNIFORM,
         })
     }
@@ -1435,26 +1474,31 @@ impl WetLayer {
             let run_ridge = run_ridge && dab.speed > 1e-3;
             let run_shear = run_shear && dab.speed > 1e-3;
             let flags = u32::from(run_shear) | (u32::from(run_ridge) << 1);
-            let meta_for = |count: u32| self.dab_meta([slot, ridge_cap.to_bits(), flags | (count << 2), i as u32]);
+            let clear_disp = u32::from(flags != 0) << 2;
+            let append_disp = u32::from(flags != 0 && self.span_wide_disp(support.len() as u32)) << 3;
             let first_count = self.inject_list.counts.first().copied().unwrap_or(0);
-            let meta = meta_for(first_count)?;
-            for ((tiles, count), groups) in self.inject_list.chunks().zip(&self.contact_groups) {
+            let meta = self.select_meta([slot, ridge_cap.to_bits(), flags | clear_disp | append_disp | (first_count << 4), i as u32], dab)?;
+            for (chunk_idx, ((tiles, count), groups)) in self.inject_list.chunks().zip(&self.contact_groups).enumerate() {
                 let tail;
-                let chunk_meta = if count == first_count { &meta } else { tail = meta_for(count)?; &tail };
+                let chunk_meta = if chunk_idx == 0 {
+                    &meta
+                } else {
+                    tail = self.select_meta([slot, ridge_cap.to_bits(), flags | append_disp | (count << 4), i as u32], dab)?;
+                    &tail
+                };
                 self.dispatch(encoder, Entry::SelectDabGroups, &[
-                    self.slots.as_entire_binding(), tiles.as_entire_binding(), buffer.as_entire_binding(),
+                    self.slots.as_entire_binding(), tiles.as_entire_binding(),
                     self.brush_record.as_entire_binding(), chunk_meta.as_entire_binding(), groups.as_entire_binding(),
-                    self.tile_flags.as_entire_binding(),
+                    self.tile_flags.as_entire_binding(), self.disp_state.as_entire_binding(),
                 ], [1, 1, 1]);
             }
             if run_shear || run_ridge {
-                encoder.clear_buffer(&self.disp_mask, 0, None);
                 for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
                     self.dispatch_contact(encoder, Entry::DabFields, &[
                         self.slots.as_entire_binding(), Self::contact_keys(list, LIST_FIELDS), self.step_params.as_entire_binding(),
-                        current.state.resource(), current.deposit.resource(), self.atlas.link.resource(), buffer.as_entire_binding(),
+                        current.state.resource(), current.deposit.resource(), self.atlas.link.resource(),
                         self.atlas.flux_a.resource(), self.atlas.act_r32.resource(), self.brush_record.as_entire_binding(), meta.as_entire_binding(),
-                        self.disp_mask.as_entire_binding(),
+                        self.disp_state.as_entire_binding(),
                     ], count, list, LIST_FIELDS);
                 }
             }
@@ -1515,7 +1559,7 @@ impl WetLayer {
             self.dispatch(encoder, Entry::DabCommitBrush, &[
                 self.brush_record.as_entire_binding(), self.brush_delta.as_entire_binding(), meta.as_entire_binding(),
             ], [1, 1, 1]);
-            if run_ridge { self.displace_ridge(encoder, &buffer, &meta); }
+            if run_ridge { self.displace_ridge(encoder, &buffer, &meta)?; }
             if run_shear && !support.is_empty() { self.displace_hair(encoder, support.len() as u32)?; }
         }
         self.brush_dirty_mask |= 1u8 << slot;
@@ -1525,67 +1569,101 @@ impl WetLayer {
 
     fn displace_hair(&self, encoder: &mut CommandEncoder, total_touched: u32) -> Result<(), GpuRasterError> {
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
-        let mut chunk_metas = Vec::with_capacity(self.inject_list.counts.len());
-        let mut offset = 0u32;
-        for ((tiles, count), groups) in self.inject_list.chunks().zip(&self.contact_groups) {
-            let sum_meta = self.dab_meta([offset, total_touched, count, 0])?;
-            self.dispatch(encoder, Entry::CompactShearGroups, &[
-                tiles.as_entire_binding(), sum_meta.as_entire_binding(), self.disp_mask.as_entire_binding(), groups.as_entire_binding(),
-            ], [1, 1, 1]);
-            chunk_metas.push(sum_meta);
-            offset += count;
-        }
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+        if self.span_wide_disp(total_touched) {
             self.dispatch_contact(encoder, Entry::ShearFwd, &[
-                self.slots.as_entire_binding(), Self::contact_keys(list, LIST_SHEAR), self.step_params.as_entire_binding(),
+                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
                 current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
-                self.disp_mask.as_entire_binding(),
-            ], count, list, LIST_SHEAR);
-        }
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+                self.disp_mask_ro(),
+            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
             self.dispatch_contact(encoder, Entry::ShearMc, &[
-                self.slots.as_entire_binding(), Self::contact_keys(list, LIST_SHEAR), self.step_params.as_entire_binding(),
+                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
                 current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
-                self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), self.disp_mask.as_entire_binding(),
-            ], count, list, LIST_SHEAR);
+                self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), self.disp_mask_ro(),
+            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
+        } else {
+            for (tiles, count) in self.inject_list.chunks() {
+                self.compact_disp_chunk(encoder, tiles, count, false)?;
+                self.dispatch_contact(encoder, Entry::ShearFwd, &[
+                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
+                    current.state.resource(), self.atlas.link.resource(), spare.state.resource(), self.atlas.flux_a.resource(),
+                    self.disp_mask_ro(),
+                ], count, &self.disp_state, DISP_SHEAR_LIST);
+            }
+            for (tiles, count) in self.inject_list.chunks() {
+                self.compact_disp_chunk(encoder, tiles, count, false)?;
+                self.dispatch_contact(encoder, Entry::ShearMc, &[
+                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), self.step_params.as_entire_binding(),
+                    current.state.resource(), spare.state.resource(), self.atlas.link.resource(),
+                    self.atlas.flux_a.resource(), self.atlas.flux_b.resource(), self.disp_mask_ro(),
+                ], count, &self.disp_state, DISP_SHEAR_LIST);
+            }
         }
-        for ((list, count), sum_meta) in self.inject_list.chunks().zip(&chunk_metas) {
+        let mut offset = 0u32;
+        for (list, count) in self.inject_list.chunks() {
+            let sum_meta = self.dab_meta([offset, total_touched, 0, 0])?;
             self.dispatch(encoder, Entry::ShearSumTiles, &[
                 list.as_entire_binding(), current.state.resource(), spare.state.resource(), self.atlas.flux_b.resource(),
                 sum_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
-                self.disp_mask.as_entire_binding(),
+                self.disp_mask_ro(),
             ], [1, 1, count]);
+            offset += count;
         }
         let scale_meta = self.dab_meta([0, total_touched, 0, 0])?;
         self.dispatch(encoder, Entry::ShearScales, &[
             scale_meta.as_entire_binding(), self.coarse.tile_sums().as_entire_binding(),
         ], [1, 1, 1]);
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+        if self.span_wide_disp(total_touched) {
             self.dispatch_contact(encoder, Entry::ShearApply, &[
-                self.slots.as_entire_binding(), Self::contact_keys(list, LIST_SHEAR), spare.state.resource(),
+                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), spare.state.resource(),
                 current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
-            ], count, list, LIST_SHEAR);
+            ], total_touched, &self.disp_state, DISP_SHEAR_LIST);
+        } else {
+            for (tiles, count) in self.inject_list.chunks() {
+                self.compact_disp_chunk(encoder, tiles, count, false)?;
+                self.dispatch_contact(encoder, Entry::ShearApply, &[
+                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_SHEAR_LIST), spare.state.resource(),
+                    current.state.resource(), self.atlas.flux_b.resource(), self.coarse.tile_sums().as_entire_binding(),
+                ], count, &self.disp_state, DISP_SHEAR_LIST);
+            }
         }
         Ok(())
     }
 
-    fn displace_ridge(&self, encoder: &mut CommandEncoder, dabs: &wgpu::Buffer, meta: &wgpu::Buffer) {
+    fn displace_ridge(&self, encoder: &mut CommandEncoder, dabs: &wgpu::Buffer, meta: &wgpu::Buffer) -> Result<(), GpuRasterError> {
+        let total_touched: u32 = self.inject_list.counts.iter().sum();
         let (current, spare) = (&self.atlas.fields[self.parity], &self.atlas.fields[1 - self.parity]);
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+        if self.span_wide_disp(total_touched) {
             self.dispatch_contact(encoder, Entry::DabRidge, &[
-                self.slots.as_entire_binding(), Self::contact_keys(list, LIST_RIDGE), current.state.resource(), current.pops.resource(),
+                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), current.state.resource(), current.pops.resource(),
                 current.deposit.resource(), self.atlas.link.resource(), self.atlas.act_r32.resource(),
                 self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
                 dabs.as_entire_binding(), meta.as_entire_binding(),
-                self.disp_mask.as_entire_binding(),
-            ], count, list, LIST_RIDGE);
-        }
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+                self.disp_mask_ro(),
+            ], total_touched, &self.disp_state, DISP_RIDGE_LIST);
             self.dispatch_contact(encoder, Entry::PublishRidge, &[
-                self.slots.as_entire_binding(), Self::contact_keys(list, LIST_RIDGE), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
+                self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
                 current.state.resource(), current.pops.resource(), current.deposit.resource(),
-            ], count, list, LIST_RIDGE);
+            ], total_touched, &self.disp_state, DISP_RIDGE_LIST);
+        } else {
+            for (tiles, count) in self.inject_list.chunks() {
+                self.compact_disp_chunk(encoder, tiles, count, true)?;
+                self.dispatch_contact(encoder, Entry::DabRidge, &[
+                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), current.state.resource(), current.pops.resource(),
+                    current.deposit.resource(), self.atlas.link.resource(), self.atlas.act_r32.resource(),
+                    self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(), self.tile_flags.as_entire_binding(),
+                    dabs.as_entire_binding(), meta.as_entire_binding(),
+                    self.disp_mask_ro(),
+                ], count, &self.disp_state, DISP_RIDGE_LIST);
+            }
+            for (tiles, count) in self.inject_list.chunks() {
+                self.compact_disp_chunk(encoder, tiles, count, true)?;
+                self.dispatch_contact(encoder, Entry::PublishRidge, &[
+                    self.slots.as_entire_binding(), Self::contact_keys(&self.disp_state, DISP_RIDGE_LIST), self.atlas.flux_b.resource(), spare.pops.resource(), spare.deposit.resource(),
+                    current.state.resource(), current.pops.resource(), current.deposit.resource(),
+                ], count, &self.disp_state, DISP_RIDGE_LIST);
+            }
         }
+        Ok(())
     }
 
     fn publish_contact(&self, encoder: &mut CommandEncoder) {
@@ -2161,20 +2239,26 @@ impl WetLayer {
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
+        let read_dim_z = |buf: &wgpu::Buffer, offset: u64| {
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(buf, offset, &staging, 0, 16);
+            queue.submit([enc.finish()]);
+            staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            crate::test_support::complete_device(device);
+            let data = staging.slice(..).get_mapped_range().unwrap();
+            let n = u32::from_le_bytes(data[8..12].try_into().unwrap());
+            drop(data);
+            staging.unmap();
+            n
+        };
         for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
             if count == 0 { continue; }
-            for i in 0..6usize {
-                let mut enc = device.create_command_encoder(&Default::default());
-                enc.copy_buffer_to_buffer(list, i as u64 * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64, &staging, 0, 16);
-                queue.submit([enc.finish()]);
-                staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
-                crate::test_support::complete_device(device);
-                let data = staging.slice(..).get_mapped_range().unwrap();
-                totals[i] += u32::from_le_bytes(data[8..12].try_into().unwrap());
-                drop(data);
-                staging.unmap();
+            for i in 0..CONTACT_LISTS as usize {
+                totals[i] += read_dim_z(list, i as u64 * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
             }
         }
+        totals[4] = read_dim_z(&self.disp_state, DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
+        totals[5] = read_dim_z(&self.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64);
         totals
     }
 
@@ -2184,10 +2268,9 @@ impl WetLayer {
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: None, size: CONTACT_LIST_STRIDE, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
         });
-        for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
-            if count == 0 { continue; }
+        let mut read_list = |buf: &wgpu::Buffer, offset: u64| {
             let mut enc = device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(list, list_index * CONTACT_LIST_STRIDE, &staging, 0, CONTACT_LIST_STRIDE);
+            enc.copy_buffer_to_buffer(buf, offset, &staging, 0, CONTACT_LIST_STRIDE);
             queue.submit([enc.finish()]);
             staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             crate::test_support::complete_device(device);
@@ -2198,24 +2281,93 @@ impl WetLayer {
             }
             drop(data);
             staging.unmap();
+        };
+        if list_index < CONTACT_LISTS {
+            for (list, &count) in self.contact_groups.iter().zip(&self.inject_list.counts) {
+                if count == 0 { continue; }
+                read_list(list, list_index * CONTACT_LIST_STRIDE);
+            }
+        } else {
+            let disp_list = if list_index == 4 { DISP_RIDGE_LIST } else { DISP_SHEAR_LIST };
+            read_list(&self.disp_state, disp_list * CONTACT_LIST_STRIDE);
         }
         keys
     }
 
     #[cfg(test)]
     fn set_test_disp_blocks(&mut self, queue: &wgpu::Queue, slot: u32, ridge_mask: u64, ridge_blocks: &[[u32; 2]], shear_mask: u64) {
-        let zeros = vec![0u8; self.disp_mask.size() as usize];
-        queue.write_buffer(&self.disp_mask, 0, &zeros);
-        let words = [shear_mask as u32, (shear_mask >> 32) as u32, ridge_mask as u32, (ridge_mask >> 32) as u32];
-        let base = u64::from(slot) * DISP_MASK_BYTES;
-        queue.write_buffer(&self.disp_mask, base, &words.map(u32::to_le_bytes).concat());
+        let zeros = vec![0u8; self.disp_state.size() as usize];
+        queue.write_buffer(&self.disp_state, 0, &zeros);
+        let words = [
+            shear_mask as u32, (shear_mask >> 32) as u32,
+            ridge_mask as u32, (ridge_mask >> 32) as u32,
+            ridge_mask as u32, (ridge_mask >> 32) as u32,
+        ];
+        let base = DISP_LISTS_BYTES + u64::from(slot) * DISP_MASK_BYTES;
+        queue.write_buffer(&self.disp_state, base, &words.map(u32::to_le_bytes).concat());
+        let shear_keys: Vec<u32> = (0..64u32).filter(|&b| ((shear_mask >> b) & 1) != 0).map(|b| (slot << 6) | b).collect();
+        if !shear_keys.is_empty() {
+            let bytes: Vec<u8> = shear_keys.iter().flat_map(|k| k.to_le_bytes()).collect();
+            queue.write_buffer(&self.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE, &bytes);
+        }
+        queue.write_buffer(&self.disp_state, DISP_SHEAR_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64,
+            &[1u32, 1, shear_keys.len() as u32, 0].map(u32::to_le_bytes).concat());
         let ridge_keys: Vec<u32> = ridge_blocks.iter().map(|&[bx, by]| (slot << 6) | (by << 3) | bx).collect();
         if !ridge_keys.is_empty() {
             let bytes: Vec<u8> = ridge_keys.iter().flat_map(|k| k.to_le_bytes()).collect();
-            queue.write_buffer(&self.contact_groups[0], LIST_RIDGE * CONTACT_LIST_STRIDE, &bytes);
+            queue.write_buffer(&self.disp_state, DISP_RIDGE_LIST * CONTACT_LIST_STRIDE, &bytes);
         }
-        queue.write_buffer(&self.contact_groups[0], LIST_RIDGE * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64,
+        queue.write_buffer(&self.disp_state, DISP_RIDGE_LIST * CONTACT_LIST_STRIDE + DISPATCH_BYTES as u64,
             &[1u32, 1, ridge_keys.len() as u32, 0].map(u32::to_le_bytes).concat());
+    }
+
+    #[cfg(test)]
+    fn disp_mask_blocks(&self, device: &PipelineDevice, queue: &wgpu::Queue, is_ridge: bool) -> BTreeSet<u32> {
+        let mask_bytes = self.disp_state.size() - DISP_LISTS_BYTES;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: mask_bytes, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&self.disp_state, DISP_LISTS_BYTES, &staging, 0, mask_bytes);
+        queue.submit([enc.finish()]);
+        staging.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        crate::test_support::complete_device(device);
+        let data = staging.slice(..).get_mapped_range().unwrap();
+        let word_off = if is_ridge { 4 } else { 0 };
+        let mut out = BTreeSet::new();
+        for (slot, chunk) in data.chunks_exact(DISP_MASK_BYTES as usize).enumerate() {
+            let lo = u32::from_le_bytes(chunk[word_off * 4..word_off * 4 + 4].try_into().unwrap());
+            let hi = u32::from_le_bytes(chunk[(word_off + 1) * 4..(word_off + 1) * 4 + 4].try_into().unwrap());
+            let bits = u64::from(lo) | (u64::from(hi) << 32);
+            for blk in 0..64u32 {
+                if ((bits >> blk) & 1) != 0 {
+                    out.insert(((slot as u32) << 6) | blk);
+                }
+            }
+        }
+        drop(data);
+        staging.unmap();
+        out
+    }
+
+    #[cfg(test)]
+    fn consumed_disp_keys(&self, device: &PipelineDevice, queue: &wgpu::Queue, is_ridge: bool) -> Vec<u32> {
+        let list_idx = if is_ridge { 4 } else { 5 };
+        let total: u32 = self.inject_list.counts.iter().sum();
+        if self.span_wide_disp(total) {
+            return self.contact_list_keys(device, queue, list_idx);
+        }
+        let mut keys = Vec::new();
+        for (tiles, count) in self.inject_list.chunks() {
+            let mut enc = CommandEncoder::new(device, &wgpu::CommandEncoderDescriptor::default());
+            self.compact_disp_chunk(&mut enc, tiles, count, is_ridge).unwrap();
+            let _ = enc.submit(queue);
+            crate::test_support::complete_device(device);
+            let chunk_keys = self.contact_list_keys(device, queue, list_idx);
+            assert!(chunk_keys.len() <= DISPATCH_SLOTS);
+            keys.extend(chunk_keys);
+        }
+        keys
     }
 }
 

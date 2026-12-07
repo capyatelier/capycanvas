@@ -2407,6 +2407,24 @@ pacing regression on main, so its rates are lower than the rows above.
 | Detail Round 32 px, R5 scene strokes | 25.6 → 37.3 |
 | Detail Round 20 px, ten-second tier stroke | 1.50 → 1.50 |
 
+### Watercolor contact culled to the brush
+
+Measured 2026-12-07 with three quiet trials per row against `f203ca206e`, using the same
+completed-update count. Contact now covers the brush's oriented body. Halo blocks without
+free water skip the exchange, and displacement runs over compact block lists. Contact
+GPU time per span fell from 14.7 to 6.2 ms on the wash and from 1.08 to 0.93 ms on the fast
+Detail Round on TCL TAB 11 Gen 2. Detail Round 32 px completes above the 60 Hz display,
+where presents stayed at 59.25/s.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U3-regate/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 2.50 → 4.10 |
+| Owner diagonal 479 px | 2.02 → 3.57 |
+| Owner scrub 396 px | 8.24 → 9.74 |
+| Detail Round 32 px, R5 scene strokes | 76.0 → 73.2 |
+| Detail Round 20 px, ten-second tier stroke | 1.90 → 1.90 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One

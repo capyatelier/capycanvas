@@ -179,15 +179,33 @@ struct ContactList {
     dimensions: vec4<u32>,
     pad: array<vec4<u32>, 15>,
 }
-struct ContactGroups { lists: array<ContactList, 6> }
+struct ContactGroups { lists: array<ContactList, 4> }
+struct DispList {
+    keys: array<u32, 4096>,
+    dim_x: u32,
+    dim_y: u32,
+    dim_z: atomic<u32>,
+    dim_pad: u32,
+    pad: array<vec4<u32>, 15>,
+}
+struct DispState {
+    shear: DispList,
+    ridge: DispList,
+    mask: array<atomic<u32>>,
+}
+struct SelectMeta {
+    info: vec4<u32>,
+    dab: Dab,
+}
 @group(0) @binding(60) var<storage, read_write> contact_groups: ContactGroups;
 @group(0) @binding(61) var prep_r_in: texture_2d<f32>;
 @group(0) @binding(62) var prep_sub_in: texture_2d<f32>;
 @group(0) @binding(63) var prep_r_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(64) var prep_sub_out: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(65) var<storage, read_write> disp_mask: array<atomic<u32>>;
+@group(0) @binding(65) var<storage, read_write> disp_state: DispState;
 @group(0) @binding(66) var<storage, read> disp_mask_ro: array<u32>;
-var<workgroup> contact_offsets: array<u32, 64>;
+@group(0) @binding(67) var<uniform> select_meta: SelectMeta;
+var<workgroup> contact_offsets: array<u32, 256>;
 
 fn dab_at(i: u32) -> Dab {
     let k = 7u * i;
@@ -315,13 +333,17 @@ fn exchange_suction(bslot: u32) -> bool {
     return (brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6)) * 2.0 < 1.0;
 }
 
-fn within_dab(i: u32, pos: vec2<f32>, suction: bool) -> bool {
-    if dab_at(i).rate.z <= 0.0 { return false; }
-    let r = pos - dab_at(i).pos.xy;
-    if suction && length(r) <= dab_at(i).pos.w { return true; }
-    let sweep = vec2<f32>(dab_at(i).motion.w, dab_at(i).abs_col.w);
+fn within_dab_of(d: Dab, pos: vec2<f32>, suction: bool) -> bool {
+    if d.rate.z <= 0.0 { return false; }
+    let r = pos - d.pos.xy;
+    if suction && length(r) <= d.pos.w { return true; }
+    let sweep = vec2<f32>(d.motion.w, d.abs_col.w);
     let t = clamp(-dot(r, sweep) / max(dot(sweep, sweep), 1e-20), 0.0, 1.0);
-    return length(r + t * sweep) <= dab_at(i).pos.z;
+    return length(r + t * sweep) <= d.pos.z;
+}
+
+fn within_dab(i: u32, pos: vec2<f32>, suction: bool) -> bool {
+    return within_dab_of(dab_at(i), pos, suction);
 }
 
 fn dab_tile(index: u32) -> u32 {
@@ -336,12 +358,58 @@ fn group_contact(centre: vec2<f32>, pos: vec4<f32>, sweep: vec2<f32>) -> vec2<bo
     return vec2<bool>(contact, contact || length(delta) <= pos.w + 5.0);
 }
 
-fn round_teardrop_box_hit(r0: vec2<f32>, sweep: vec2<f32>, axis: vec2<f32>, rb: f32, lp: f32, elong_s: f32, m: f32) -> bool {
-    let h = 4.0 * (abs(axis.x) + abs(axis.y));
+struct BodyTest {
+    pos: vec2<f32>,
+    axis0: vec2<f32>,
+    axis1: vec2<f32>,
+    has_axis1: bool,
+    h0: f32,
+    h1: f32,
+    u_sw0: f32,
+    t_sw0: f32,
+    u_sw1: f32,
+    t_sw1: f32,
+    rb: f32,
+    rb_safe: f32,
+    rb085_safe: f32,
+    lp_safe: f32,
+    elong_s: f32,
+    m: f32,
+    kind: u32,
+    chisel_scale: vec2<f32>,
+}
+
+fn make_body_test(bslot: u32, d: Dab, sweep: vec2<f32>) -> BodyTest {
+    let kind = u32(round(brush_records[bslot].aux_p.z));
+    let axis0 = select(d.chisel.xy, d.dir.xy, kind == 0u);
+    let axis1 = d.chisel.xy;
+    let has_axis1 = kind == 0u && any(d.dir.xy != d.chisel.xy);
+    let max_bump = 0.075 + 0.5 * abs(brush_records[bslot].char_p.z * (1.5 - 0.5 * d.geom.w)) + 1e-4;
+    return BodyTest(
+        d.pos.xy,
+        axis0,
+        axis1,
+        has_axis1,
+        4.0 * (abs(axis0.x) + abs(axis0.y)),
+        4.0 * (abs(axis1.x) + abs(axis1.y)),
+        dot(sweep, axis0),
+        -sweep.x * axis0.y + sweep.y * axis0.x,
+        dot(sweep, axis1),
+        -sweep.x * axis1.y + sweep.y * axis1.x,
+        d.geom.x,
+        max(d.geom.x, 1e-4),
+        max(0.85 * d.geom.x, 1e-4),
+        max(d.geom.y, 1e-4),
+        d.geom.z,
+        1.0 + max_bump,
+        kind,
+        max(vec2<f32>(d.geom.y, d.geom.x), vec2<f32>(0.25 / SCALE)),
+    );
+}
+
+fn round_teardrop_box_hit(r0: vec2<f32>, axis: vec2<f32>, h: f32, u_sw: f32, t_sw: f32, rb: f32, rb_safe: f32, rb085_safe: f32, lp_safe: f32, elong_s: f32, m: f32) -> bool {
     let u0 = dot(r0, axis);
     let t0 = -r0.x * axis.y + r0.y * axis.x;
-    let u_sw = dot(sweep, axis);
-    let t_sw = -sweep.x * axis.y + sweep.y * axis.x;
     let u_lo = u0 - h + min(0.0, u_sw);
     let u_hi = u0 + h + max(0.0, u_sw);
     let t_lo = t0 - h + min(0.0, t_sw);
@@ -349,87 +417,84 @@ fn round_teardrop_box_hit(r0: vec2<f32>, sweep: vec2<f32>, axis: vec2<f32>, rb: 
     let t_min = max(0.0, max(t_lo, -t_hi));
     if u_hi >= 0.0 {
         let u_pos = max(0.0, u_lo);
-        if length(vec2<f32>(u_pos / max(0.85 * rb, 1e-4), t_min / max(rb, 1e-4))) < m {
+        if length(vec2<f32>(u_pos / rb085_safe, t_min / rb_safe)) < m {
             return true;
         }
     }
     if u_lo < 0.0 {
-        let s_min = max(0.0, -u_hi / max(lp, 1e-4));
-        let taper = clamp(1.0 - s_min, 0.0, 1.0);
-        let tp = select(0.0, pow(taper, 0.7), taper > 0.0);
-        let hw = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_min * s_min, 0.0))) + 0.3 / SCALE;
-        if max(s_min, t_min / max(hw, 1e-4)) < m {
-            return true;
+        let s_min = max(0.0, -u_hi / lp_safe);
+        if s_min < m {
+            if t_min == 0.0 { return true; }
+            let taper = clamp(1.0 - s_min, 0.0, 1.0);
+            let tp = select(0.0, pow(taper, 0.7), taper > 0.0);
+            let hw = rb * (elong_s * tp + (1.0 - elong_s) * sqrt(max(1.0 - s_min * s_min, 0.0))) + 0.3 / SCALE;
+            if t_min / max(hw, 1e-4) < m {
+                return true;
+            }
         }
     }
     return false;
 }
 
-fn tight_body_block_hit(bslot: u32, d: Dab, centre: vec2<f32>) -> bool {
-    let r0 = centre - d.pos.xy;
-    let sweep = vec2<f32>(d.motion.w, d.abs_col.w);
-    let max_bump = 0.075 + 0.5 * abs(brush_records[bslot].char_p.z * (1.5 - 0.5 * d.geom.w)) + 1e-4;
-    let m = 1.0 + max_bump;
-    let kind = u32(round(brush_records[bslot].aux_p.z));
-    if kind == 0u {
-        if round_teardrop_box_hit(r0, sweep, d.dir.xy, d.geom.x, d.geom.y, d.geom.z, m) {
+fn tight_body_block_hit(b: BodyTest, centre: vec2<f32>) -> bool {
+    let r0 = centre - b.pos;
+    if b.kind == 0u {
+        if round_teardrop_box_hit(r0, b.axis0, b.h0, b.u_sw0, b.t_sw0, b.rb, b.rb_safe, b.rb085_safe, b.lp_safe, b.elong_s, b.m) {
             return true;
         }
-        return any(d.dir.xy != d.chisel.xy)
-            && round_teardrop_box_hit(r0, sweep, d.chisel.xy, d.geom.x, d.geom.y, d.geom.z, m);
+        return b.has_axis1
+            && round_teardrop_box_hit(r0, b.axis1, b.h1, b.u_sw1, b.t_sw1, b.rb, b.rb_safe, b.rb085_safe, b.lp_safe, b.elong_s, b.m);
     }
-    let axis = d.chisel.xy;
-    let h = 4.0 * (abs(axis.x) + abs(axis.y));
-    let u0 = dot(r0, axis);
-    let t0 = -r0.x * axis.y + r0.y * axis.x;
-    let u_sw = dot(sweep, axis);
-    let t_sw = -sweep.x * axis.y + sweep.y * axis.x;
-    let u_lo = u0 - h + min(0.0, u_sw);
-    let u_hi = u0 + h + max(0.0, u_sw);
-    let t_lo = t0 - h + min(0.0, t_sw);
-    let t_hi = t0 + h + max(0.0, t_sw);
+    let u0 = dot(r0, b.axis0);
+    let t0 = -r0.x * b.axis0.y + r0.y * b.axis0.x;
+    let u_lo = u0 - b.h0 + min(0.0, b.u_sw0);
+    let u_hi = u0 + b.h0 + max(0.0, b.u_sw0);
+    let t_lo = t0 - b.h0 + min(0.0, b.t_sw0);
+    let t_hi = t0 + b.h0 + max(0.0, b.t_sw0);
     let u_min = max(0.0, max(u_lo, -u_hi));
     let t_min = max(0.0, max(t_lo, -t_hi));
-    let uv = vec2<f32>(u_min, t_min) / max(vec2<f32>(d.geom.y, d.geom.x), vec2<f32>(0.25 / SCALE));
+    let uv = vec2<f32>(u_min, t_min) / b.chisel_scale;
     var d_min = sqrt(dot(uv, uv));
-    if kind == 1u {
+    if b.kind == 1u {
         let sq = uv * uv;
         d_min = sqrt(sqrt(dot(sq, sq)));
-    } else if kind == 4u {
+    } else if b.kind == 4u {
         let sum = dot(uv * uv, sqrt(uv));
         d_min = select(0.0, pow(sum, 0.4), sum > 0.0);
     }
-    return d_min < m;
-}
-
-fn tight_ridge_block_hit(bslot: u32, d: Dab, centre: vec2<f32>, half_box: f32) -> bool {
-    if d.motion.x <= 1e-3 || brush_records[bslot].dyn_p.x <= 0.0 || d.rate.z <= 0.0 { return false; }
-    let axis = d.dir.zw;
-    let rb_s = max(d.geom.x, 1.0 / SCALE);
-    let lp = d.geom.y;
-    let r0 = centre - d.pos.xy;
-    let h = half_box * (abs(axis.x) + abs(axis.y));
-    let u0 = dot(r0, axis);
-    let t0 = -r0.x * axis.y + r0.y * axis.x;
-    let mid = 0.5 * (0.85 * rb_s - lp);
-    let half_e = max(0.5 * (0.85 * rb_s + lp), 1e-6);
-    return abs(u0 - mid) < half_e + h && abs(t0) < 1.15 * rb_s + h;
+    return d_min < b.m;
 }
 
 @compute @workgroup_size(8, 8)
 fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
-    let flags = dab_meta.z & 3u;
-    let count = dab_meta.z >> 2u;
+    let flags = select_meta.info.z & 15u;
+    let count = select_meta.info.z >> 4u;
+    if (flags & 4u) != 0u {
+        if lane == 0u {
+            disp_state.shear.dim_x = 1u;
+            disp_state.shear.dim_y = 1u;
+            atomicStore(&disp_state.shear.dim_z, 0u);
+            disp_state.shear.dim_pad = 0u;
+            disp_state.ridge.dim_x = 1u;
+            disp_state.ridge.dim_y = 1u;
+            atomicStore(&disp_state.ridge.dim_z, 0u);
+            disp_state.ridge.dim_pad = 0u;
+        }
+        let n_mask = arrayLength(&disp_state.mask);
+        for (var w = lane; w < n_mask; w += 64u) {
+            atomicStore(&disp_state.mask[w], 0u);
+        }
+    }
     var index = 0u;
     var contact_mask = vec2<u32>(0u);
     var body_mask = vec2<u32>(0u);
     var demand_mask = vec2<u32>(0u);
     var fields_mask = vec2<u32>(0u);
-    var ridge_mask = vec2<u32>(0u);
+    let list_count = select(3u, 4u, (flags & 3u) != 0u);
     if lane < count {
         index = dispatched(lane);
-        let bslot = dab_meta.x;
-        let dab = dab_at(dab_meta.w);
+        let bslot = select_meta.info.x;
+        let dab = select_meta.dab;
         if dab.rate.z > 0.0 {
             let stride = flag_stride_ro();
             let free_w = vec2<u32>(tile_flags_ro[4u * stride + index], tile_flags_ro[5u * stride + index]);
@@ -437,77 +502,112 @@ fn select_dab_groups(@builtin(local_invocation_index) lane: u32) {
             let suction = suction_enabled(bslot);
             let ex_suction = exchange_suction(bslot);
             let do_shear = (flags & 1u) != 0u && brush_records[bslot].dyn_p.y > 0.0;
-            let do_ridge = (flags & 2u) != 0u && brush_records[bslot].dyn_p.x > 0.0;
+            let do_ridge = (flags & 2u) != 0u && dab.motion.x > 1e-3 && brush_records[bslot].dyn_p.x > 0.0;
             let sweep = vec2<f32>(dab.motion.w, dab.abs_col.w);
+            let p0 = dab.pos.xy;
+            let p1 = p0 - sweep;
+            let r_c = dab.pos.z + 5.0;
+            var lo = min(p0, p1) - r_c;
+            var hi = max(p0, p1) + r_c;
+            if suction {
+                let r_s = dab.pos.w + 5.0;
+                lo = min(lo, p0 - r_s);
+                hi = max(hi, p0 + r_s);
+            }
             let base = global_cell(index, vec2<i32>(0));
             let blocks = u32(SLOT / 8);
-            for (var by = 0u; by < blocks; by++) {
-                for (var bx = 0u; bx < blocks; bx++) {
-                    let block = (by << 3u) | bx;
-                    let word = block >> 5u;
-                    let bit = 1u << (block & 31u);
-                    let centre = vec2<f32>(base + vec2<i32>(i32(bx), i32(by)) * 8) + 3.5;
-                    let hit = group_contact(centre, dab.pos, sweep);
-                    let is_body = hit.x && tight_body_block_hit(bslot, dab, centre);
-                    let is_halo = !is_body && select(hit.x, hit.y, suction);
-                    if is_body {
-                        body_mask[word] |= bit;
-                        demand_mask[word] |= bit;
-                        contact_mask[word] |= bit;
-                    } else if is_halo {
-                        let has_free = (free_w[word] & bit) != 0u;
-                        let has_any = (any_w[word] & bit) != 0u;
-                        if has_any || has_free {
-                            contact_mask[word] |= bit;
-                        }
-                        if ex_suction && has_free {
+            let base_f = vec2<f32>(base) + 3.5;
+            let bx_lo = i32(clamp(ceil((lo.x - base_f.x - 1e-3) * 0.125), 0.0, f32(blocks)));
+            let by_lo = i32(clamp(ceil((lo.y - base_f.y - 1e-3) * 0.125), 0.0, f32(blocks)));
+            let bx_hi = i32(clamp(floor((hi.x - base_f.x + 1e-3) * 0.125), -1.0, f32(blocks) - 1.0));
+            let by_hi = i32(clamp(floor((hi.y - base_f.y + 1e-3) * 0.125), -1.0, f32(blocks) - 1.0));
+            if bx_lo <= bx_hi && by_lo <= by_hi {
+                let body = make_body_test(bslot, dab, sweep);
+                let ridge_axis = dab.dir.zw;
+                let ridge_rb_s = max(dab.geom.x, 1.0 / SCALE);
+                let ridge_mid = 0.5 * (0.85 * ridge_rb_s - dab.geom.y);
+                let ridge_half_e = max(0.5 * (0.85 * ridge_rb_s + dab.geom.y), 1e-6);
+                let ridge_h = 4.0 * (abs(ridge_axis.x) + abs(ridge_axis.y));
+                let ridge_u_lim = ridge_half_e + ridge_h;
+                let ridge_t_lim = 1.15 * ridge_rb_s + ridge_h;
+                for (var by = u32(by_lo); by <= u32(by_hi); by++) {
+                    for (var bx = u32(bx_lo); bx <= u32(bx_hi); bx++) {
+                        let block = (by << 3u) | bx;
+                        let word = block >> 5u;
+                        let bit = 1u << (block & 31u);
+                        let centre = base_f + vec2<f32>(f32(bx), f32(by)) * 8.0;
+                        let hit = group_contact(centre, dab.pos, sweep);
+                        let is_body = hit.x && tight_body_block_hit(body, centre);
+                        let is_halo = !is_body && select(hit.x, hit.y, suction);
+                        if is_body {
+                            body_mask[word] |= bit;
                             demand_mask[word] |= bit;
+                            contact_mask[word] |= bit;
+                        } else if is_halo {
+                            let has_free = (free_w[word] & bit) != 0u;
+                            let has_any = (any_w[word] & bit) != 0u;
+                            if has_any || has_free {
+                                contact_mask[word] |= bit;
+                            }
+                            if ex_suction && has_free {
+                                demand_mask[word] |= bit;
+                            }
                         }
-                    }
-                    let ridge_field = do_ridge && hit.x && tight_ridge_block_hit(bslot, dab, centre, 4.0);
-                    if (do_shear && is_body) || ridge_field {
-                        fields_mask[word] |= bit;
-                    }
-                    if do_ridge && tight_ridge_block_hit(bslot, dab, centre, 5.0) {
-                        ridge_mask[word] |= bit;
+                        var ridge_field = false;
+                        if do_ridge && hit.x {
+                            let rr = centre - p0;
+                            let ru = dot(rr, ridge_axis);
+                            let rt = -rr.x * ridge_axis.y + rr.y * ridge_axis.x;
+                            ridge_field = abs(ru - ridge_mid) < ridge_u_lim && abs(rt) < ridge_t_lim;
+                        }
+                        if (do_shear && is_body) || ridge_field {
+                            fields_mask[word] |= bit;
+                        }
                     }
                 }
             }
         }
+        contact_offsets[lane] = countOneBits(contact_mask.x) + countOneBits(contact_mask.y);
+        contact_offsets[64u + lane] = countOneBits(body_mask.x) + countOneBits(body_mask.y);
+        contact_offsets[128u + lane] = countOneBits(demand_mask.x) + countOneBits(demand_mask.y);
+        if list_count > 3u {
+            contact_offsets[192u + lane] = countOneBits(fields_mask.x) + countOneBits(fields_mask.y);
+        }
     }
-    let list_count = select(3u, select(4u, 5u, (flags & 2u) != 0u), flags != 0u);
-    for (var list_idx = 0u; list_idx < list_count; list_idx++) {
-        var mask = contact_mask;
-        if list_idx == 1u { mask = body_mask; }
-        else if list_idx == 2u { mask = demand_mask; }
-        else if list_idx == 3u { mask = fields_mask; }
-        else if list_idx == 4u { mask = ridge_mask; }
-        contact_offsets[lane] = countOneBits(mask.x) + countOneBits(mask.y);
-        workgroupBarrier();
-        if lane == 0u {
-            var total = 0u;
-            for (var i = 0u; i < 64u; i++) {
-                let c = contact_offsets[i];
-                contact_offsets[i] = total;
-                total += c;
-            }
-            contact_groups.lists[list_idx].dimensions = vec4<u32>(1u, 1u, total, 0u);
+    workgroupBarrier();
+    if lane < list_count {
+        let base_off = lane * 64u;
+        var total = 0u;
+        for (var i = 0u; i < count; i++) {
+            let c = contact_offsets[base_off + i];
+            contact_offsets[base_off + i] = total;
+            total += c;
         }
-        workgroupBarrier();
-        var offset = contact_offsets[lane];
-        let tag_body = list_idx == 0u || list_idx == 2u || list_idx == 3u;
-        for (var half = 0u; half < 2u; half++) {
-            var bits = mask[half];
-            while bits != 0u {
-                let bit_idx = firstTrailingBit(bits);
-                let block = half * 32u + bit_idx;
-                let body_bit = select(0u, 0x80000000u, tag_body && ((body_mask[half] >> bit_idx) & 1u) != 0u);
-                contact_groups.lists[list_idx].keys[offset] = body_bit | (index << 6u) | block;
-                offset++;
-                bits &= bits - 1u;
+        contact_groups.lists[lane].dimensions = vec4<u32>(1u, 1u, total, 0u);
+    }
+    workgroupBarrier();
+    if lane < count {
+        let key_base = index << 6u;
+        for (var list_idx = 0u; list_idx < list_count; list_idx++) {
+            var mask = contact_mask;
+            if list_idx == 1u { mask = body_mask; }
+            else if list_idx == 2u { mask = demand_mask; }
+            else if list_idx == 3u { mask = fields_mask; }
+            if (mask.x | mask.y) == 0u { continue; }
+            var offset = contact_offsets[list_idx * 64u + lane];
+            let tag_body = list_idx != 1u;
+            for (var half = 0u; half < 2u; half++) {
+                var bits = mask[half];
+                while bits != 0u {
+                    let bit_idx = firstTrailingBit(bits);
+                    let block = half * 32u + bit_idx;
+                    let body_bit = select(0u, 0x80000000u, tag_body && ((body_mask[half] >> bit_idx) & 1u) != 0u);
+                    contact_groups.lists[list_idx].keys[offset] = body_bit | key_base | block;
+                    offset++;
+                    bits &= bits - 1u;
+                }
             }
         }
-        workgroupBarrier();
     }
 }
 
@@ -1362,20 +1462,26 @@ fn tip_distance(kind: u32, pos: vec2<f32>, axis: vec2<f32>, width: f32, length: 
     return sqrt(dot(uv, uv));
 }
 
-fn dab_distance(bslot: u32, i: u32, pos: vec2<f32>, scale: f32) -> f32 {
-    let d = dab_at(i);
+fn dab_distance_of(bslot: u32, d: Dab, pos: vec2<f32>, scale: f32) -> f32 {
     let kind = u32(round(brush_records[bslot].aux_p.z));
     return tip_distance(kind, pos - d.pos.xy, d.chisel.xy, d.geom.x * scale, d.geom.y * scale, d.geom.z);
 }
 
-fn eval_dab_shape(bslot: u32, i: u32, pos: vec2<f32>, bump: f32) -> vec2<f32> {
-    let d = dab_at(i);
+fn dab_distance(bslot: u32, i: u32, pos: vec2<f32>, scale: f32) -> f32 {
+    return dab_distance_of(bslot, dab_at(i), pos, scale);
+}
+
+fn eval_dab_shape_of(bslot: u32, d: Dab, pos: vec2<f32>, bump: f32) -> vec2<f32> {
     let sharp = brush_records[bslot].phys.w;
     if brush_records[bslot].aux_p.z == 0.0 {
         return round_teardrop(pos - d.pos.xy, d.dir.xy, d.geom.x, d.geom.y, d.geom.z, d.geom.w, bump, sharp);
     }
-    let a = clamp((1.0 - dab_distance(bslot, i, pos, 1.0) + bump) * sharp, 0.0, 1.0) * min(4.0 * d.geom.w, 1.0);
+    let a = clamp((1.0 - dab_distance_of(bslot, d, pos, 1.0) + bump) * sharp, 0.0, 1.0) * min(4.0 * d.geom.w, 1.0);
     return vec2<f32>(a);
+}
+
+fn eval_dab_shape(bslot: u32, i: u32, pos: vec2<f32>, bump: f32) -> vec2<f32> {
+    return eval_dab_shape_of(bslot, dab_at(i), pos, bump);
 }
 
 fn raise_word(word: u32, mask: u32) -> u32 {
@@ -1458,15 +1564,15 @@ fn eval_sel_mask(global: vec2<i32>) -> u32 {
     return mask;
 }
 
-fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32, brush_sat: f32) -> vec2<f32> {
-    let speed = dab_at(dab_idx).motion.x;
+fn hair_drag(bslot: u32, d: Dab, cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32, brush_sat: f32) -> vec2<f32> {
+    let speed = d.motion.x;
     if speed <= 1e-3 { return vec2<f32>(0.0); }
-    let rxc = cell_pos - dab_at(dab_idx).pos.xy;
-    let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
+    let rxc = cell_pos - d.pos.xy;
+    let axis = d.dir.zw;
+    let rb_s = max(d.geom.x, 1.0 / SCALE);
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
-    let travel = dab_at(dab_idx).motion.y;
-    let exposure = dab_at(dab_idx).rate.w;
+    let travel = d.motion.y;
+    let exposure = d.rate.w;
     let film_h = max(w_h - c_h, 0.0);
     let shear_k = brush_records[bslot].dyn_p.y;
     if shear_k > 0.0 && a_sel > 0.0 {
@@ -1488,23 +1594,23 @@ fn hair_drag(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, a_sel: f32, w_h: f32
         hair += t45a.z * exp(-abs(ell - c4) / width) + t45a.w * exp(-abs(ell - c5) / width);
         hair = min(hair * ((0.6 / SCALE) / width), 1.0);
         let mob = smoothstep(0.3, 1.0, w_h / c_h) * (1.0 - 0.75 * smoothstep(0.3, 0.8, film_h));
-        return ((0.35 / SCALE) * shear_k * min(4.0 * speed, 3.0) * a_sel * mob * hair * exposure) * dab_at(dab_idx).dir.zw;
+        return ((0.35 / SCALE) * shear_k * min(4.0 * speed, 3.0) * a_sel * mob * hair * exposure) * d.dir.zw;
     }
 
     return vec2<f32>(0.0);
 }
 
-fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, w_h: f32, c_h: f32, dep_w: f32) -> f32 {
-    let speed = dab_at(dab_idx).motion.x;
+fn ridge_strength(bslot: u32, d: Dab, cell_pos: vec2<f32>, sel_frac: f32, w_h: f32, c_h: f32, dep_w: f32) -> f32 {
+    let speed = d.motion.x;
     if speed <= 1e-3 { return 0.0; }
-    let rxc = cell_pos - dab_at(dab_idx).pos.xy;
-    let axis = dab_at(dab_idx).dir.zw;
-    let rb_s = max(dab_at(dab_idx).geom.x, 1.0 / SCALE);
-    let lp = dab_at(dab_idx).geom.y;
+    let rxc = cell_pos - d.pos.xy;
+    let axis = d.dir.zw;
+    let rb_s = max(d.geom.x, 1.0 / SCALE);
+    let lp = d.geom.y;
     let lat = (-rxc.x * axis.y + rxc.y * axis.x) / rb_s;
     let u_loc = dot(rxc, axis);
-    let travel = dab_at(dab_idx).motion.y;
-    let exposure = dab_at(dab_idx).rate.w;
+    let travel = d.motion.y;
+    let exposure = d.rate.w;
     let film_h = max(w_h - c_h, 0.0);
     let ridge_k = brush_records[bslot].dyn_p.x;
     if ridge_k > 0.0 {
@@ -1514,8 +1620,8 @@ fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, 
         let env = clamp(1.0 - ((u_loc - mid) / half_e) * ((u_loc - mid) / half_e), 0.0, 1.0);
         if env > 0.0 && uu > 0.0 && uu < 1.0 {
             let along = (travel + u_loc) / (2.0 * rb_s);
-            let turn_bias = dab_at(dab_idx).motion.z;
-            let press = dab_at(dab_idx).geom.w;
+            let turn_bias = d.motion.z;
+            let press = d.geom.w;
             let sgn = select(-1.0, 1.0, lat >= 0.0);
             let side = sgn * 6.75 * uu * uu * (1.0 - uu)
                 * (0.4 + 1.2 * vnoise(2.0 * lat + 5.0, 1.5 * along + brush_records[bslot].dyn_p.w, 0.0))
@@ -1530,6 +1636,23 @@ fn ridge_strength(bslot: u32, dab_idx: u32, cell_pos: vec2<f32>, sel_frac: f32, 
     return 0.0;
 }
 
+fn mark_ridge_block(slot: u32, blk: u32, append: bool) {
+    let word = blk >> 5u;
+    let bit = 1u << (blk & 31u);
+    let prev = atomicOr(&disp_state.mask[slot * 6u + 4u + word], bit);
+    if append && (prev & bit) == 0u {
+        let dst = atomicAdd(&disp_state.ridge.dim_z, 1u);
+        disp_state.ridge.keys[dst] = (slot << 6u) | blk;
+    }
+}
+
+fn mark_ridge_neighbour(index: u32, loc: vec2<i32>, append: bool) {
+    let nb = source(index, loc);
+    if !nb.inside { return; }
+    let nblk = (u32(nb.local.y >> 3) << 3u) | u32(nb.local.x >> 3);
+    mark_ridge_block(nb.slot, nblk, append);
+}
+
 var<workgroup> displacement_flags: atomic<u32>;
 
 @compute @workgroup_size(8, 8)
@@ -1539,28 +1662,28 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
     let index = (key >> 6u) & 0x01ffffffu;
     let block = vec2<u32>(key & 7u, (key >> 3u) & 7u);
     let local = vec2<i32>(block * 8u + id.xy);
-    let i = dab_meta.w;
+    let bslot = select_meta.info.x;
+    let d = select_meta.dab;
     let at = padded(index) + local;
     var magnitude = 0.0;
     var d_shear = vec2<f32>(0.0);
     var brush_sat = 0.0;
     if lane == 0u { atomicStore(&displacement_flags, 0u); }
     workgroupBarrier();
-    if (dab_meta.z & 2u) != 0u {
+    if (select_meta.info.z & 2u) != 0u {
         let global = global_cell(index, local);
         let word = textureLoad(link, at, 0).x;
-        if (word & LINK_ADMITTED) != 0u && within_dab(i, vec2<f32>(global), false) {
+        if (word & LINK_ADMITTED) != 0u && within_dab_of(d, vec2<f32>(global), false) {
             let selection = eval_sel_frac(global);
             if selection > 0.0 {
-                magnitude = ridge_strength(dab_meta.x, i, vec2<f32>(global), selection, textureLoad(state_in, at, 0).x,
+                magnitude = ridge_strength(bslot, d, vec2<f32>(global), selection, textureLoad(state_in, at, 0).x,
                     capacity(height_of(word)), textureLoad(dep_in, at, 0).w);
             }
         }
         textureStore(act_r32_out, origin(index) + local, vec4<u32>(bitcast<u32>(magnitude), 0u, 0u, 0u));
     }
-    if (dab_meta.z & 1u) != 0u {
-        let bslot = dab_meta.x;
-        brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * dab_at(i).geom.w);
+    if (select_meta.info.z & 1u) != 0u {
+        brush_sat = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6) * 2.0 * (0.45 + 0.55 * d.geom.w);
         if is_body {
             let global = global_cell(index, local);
             let lword = textureLoad(link, at, 0).x;
@@ -1573,16 +1696,23 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
                     let w_h = textureLoad(state_in, at, 0).x;
                     let bxy = (cell_pos * SCALE + 0.5 * (SCALE - 1.0)) / max(brush_records[bslot].char_p.w, 0.5);
                     let blot = 0.7 * vnoise(bxy.x, bxy.y, 0.0) + 0.3 * vnoise(bxy.x * 2.17 + 17.3, bxy.y * 2.17 + 17.3, 0.0);
-                    if dab_at(i).motion.x > 1e-3 && within_dab(i, cell_pos, false) {
-                        let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * dab_at(i).geom.w) * (blot - 0.5);
-                        let a = eval_dab_shape(bslot, i, cell_pos, bump).x;
-                        d_shear = hair_drag(bslot, i, cell_pos, a * sel_frac, w_h, c_h, brush_sat);
+                    if d.motion.x > 1e-3 && within_dab_of(d, cell_pos, false) {
+                        let bump = 0.15 * (p_cell - 0.5) + brush_records[bslot].char_p.z * (1.5 - 0.5 * d.geom.w) * (blot - 0.5);
+                        let a = eval_dab_shape_of(bslot, d, cell_pos, bump).x;
+                        d_shear = hair_drag(bslot, d, cell_pos, a * sel_frac, w_h, c_h, brush_sat);
                     }
                 }
             }
         }
     }
-    let flags = select(0u, 1u, length(shear_clamp_d(d_shear)) > 0.02) | select(0u, 2u, magnitude != 0.0);
+    var flags = select(0u, 1u, length(shear_clamp_d(d_shear)) > 0.02);
+    if magnitude != 0.0 {
+        flags |= 2u
+            | select(0u, 4u, id.x == 7u)
+            | select(0u, 8u, id.x == 0u)
+            | select(0u, 16u, id.y == 7u)
+            | select(0u, 32u, id.y == 0u);
+    }
     if flags != 0u { atomicOr(&displacement_flags, flags); }
     workgroupBarrier();
     let mask = atomicLoad(&displacement_flags);
@@ -1590,55 +1720,85 @@ fn dab_fields(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_i
         let blk = (block.y << 3u) | block.x;
         let word = blk >> 5u;
         let bit = 1u << (blk & 31u);
-        let base = index << 2u;
+        let base = index * 6u;
+        let append = (select_meta.info.z & 8u) != 0u;
         if (mask & 1u) != 0u {
-            atomicOr(&disp_mask[base + word], bit);
+            atomicOr(&disp_state.mask[base + word], bit);
+            if append {
+                let dst = atomicAdd(&disp_state.shear.dim_z, 1u);
+                disp_state.shear.keys[dst] = (index << 6u) | blk;
+            }
         }
         if (mask & 2u) != 0u {
-            atomicOr(&disp_mask[base + 2u + word], bit);
+            atomicOr(&disp_state.mask[base + 2u + word], bit);
+            mark_ridge_block(index, blk, append);
+            let block_origin = vec2<i32>(block * 8u);
+            if (mask & 4u) != 0u { mark_ridge_neighbour(index, block_origin + vec2<i32>(8, 0), append); }
+            if (mask & 8u) != 0u { mark_ridge_neighbour(index, block_origin + vec2<i32>(-1, 0), append); }
+            if (mask & 16u) != 0u { mark_ridge_neighbour(index, block_origin + vec2<i32>(0, 8), append); }
+            if (mask & 32u) != 0u { mark_ridge_neighbour(index, block_origin + vec2<i32>(0, -1), append); }
         }
     }
     if (mask & 1u) != 0u {
-        textureStore(flux_a_out, at, vec4<u32>(bitcast<u32>(brush_sat), mask, bitcast<vec2<u32>>(d_shear)));
+        textureStore(flux_a_out, at, vec4<u32>(bitcast<u32>(brush_sat), mask & 3u, bitcast<vec2<u32>>(d_shear)));
     }
 }
 
 @compute @workgroup_size(8, 8)
-fn compact_shear_groups(@builtin(local_invocation_index) lane: u32) {
-    let count = dab_meta.z;
+fn compact_disp_chunk(@builtin(local_invocation_index) lane: u32) {
+    let count = dab_meta.x;
+    let is_ridge = dab_meta.y != 0u;
+    let mask_off = select(0u, 4u, is_ridge);
     var index = 0u;
     var mask = vec2<u32>(0u);
     if lane < count {
         index = dispatched(lane);
-        let base = index << 2u;
-        mask = vec2<u32>(disp_mask_ro[base], disp_mask_ro[base + 1u]);
+        let base = index * 6u + mask_off;
+        mask = vec2<u32>(atomicLoad(&disp_state.mask[base]), atomicLoad(&disp_state.mask[base + 1u]));
+        contact_offsets[lane] = countOneBits(mask.x) + countOneBits(mask.y);
     }
-    contact_offsets[lane] = countOneBits(mask.x) + countOneBits(mask.y);
     workgroupBarrier();
     if lane == 0u {
         var total = 0u;
-        for (var i = 0u; i < 64u; i++) {
+        for (var i = 0u; i < count; i++) {
             let c = contact_offsets[i];
             contact_offsets[i] = total;
             total += c;
         }
-        contact_groups.lists[5].dimensions = vec4<u32>(1u, 1u, total, 0u);
+        if is_ridge {
+            disp_state.ridge.dim_x = 1u;
+            disp_state.ridge.dim_y = 1u;
+            atomicStore(&disp_state.ridge.dim_z, total);
+            disp_state.ridge.dim_pad = 0u;
+        } else {
+            disp_state.shear.dim_x = 1u;
+            disp_state.shear.dim_y = 1u;
+            atomicStore(&disp_state.shear.dim_z, total);
+            disp_state.shear.dim_pad = 0u;
+        }
     }
     workgroupBarrier();
-    var offset = contact_offsets[lane];
-    for (var half = 0u; half < 2u; half++) {
-        var bits = mask[half];
-        while bits != 0u {
-            let block = half * 32u + firstTrailingBit(bits);
-            contact_groups.lists[5].keys[offset] = (index << 6u) | block;
-            offset++;
-            bits &= bits - 1u;
+    if lane < count && (mask.x | mask.y) != 0u {
+        var offset = contact_offsets[lane];
+        let key_base = index << 6u;
+        for (var half = 0u; half < 2u; half++) {
+            var bits = mask[half];
+            while bits != 0u {
+                let block = half * 32u + firstTrailingBit(bits);
+                if is_ridge {
+                    disp_state.ridge.keys[offset] = key_base | block;
+                } else {
+                    disp_state.shear.keys[offset] = key_base | block;
+                }
+                offset++;
+                bits &= bits - 1u;
+            }
         }
     }
 }
 
 fn displacement_group(index: u32, local: vec2<i32>) -> u32 {
-    let base = index << 2u;
+    let base = index * 6u;
     let blk = (u32(local.y >> 3) << 3u) | u32(local.x >> 3);
     let word = blk >> 5u;
     let bit = 1u << (blk & 31u);
@@ -1647,7 +1807,7 @@ fn displacement_group(index: u32, local: vec2<i32>) -> u32 {
 }
 
 fn tile_has_shear(index: u32) -> bool {
-    let base = index << 2u;
+    let base = index * 6u;
     return (disp_mask_ro[base] | disp_mask_ro[base + 1u]) != 0u;
 }
 

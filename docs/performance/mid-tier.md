@@ -1483,6 +1483,20 @@ Watercolor stays on 4 px cells here.
 | Detail Round 32 px, R5 scene strokes | 88.5 → 120.7 |
 | Detail Round 20 px, ten-second tier stroke | 1.90 → 2.10 |
 
+### Watercolor contact culled to the brush
+
+Measured 2026-12-07 on MovinkPad 11 against `f203ca206e`, with one paired quiet trial per
+row and the same completed-update count. Contact covers the brush's oriented body, halo
+blocks without free water skip the exchange, and displacement runs over compact lists.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U3-regate/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 2.20 → 3.70 |
+| Owner diagonal 479 px | 1.71 → 3.88 |
+| Owner scrub 396 px | 8.25 → 12.74 |
+| Detail Round 32 px, R5 scene strokes | 139.1 → 140.1 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on MovinkPad 11, 6000 × 4000. One
