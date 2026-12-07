@@ -20,7 +20,7 @@ use layer_ui_kit::components::layer_row::{
     layer_swipe_tone, paint_add_paper_row, paint_layer_connections_mode, paint_layer_drag_ghost, paint_layer_drop_hint,
     paint_layer_footer_button,
 };
-use layer_ui_kit::components::swipe::{SwipeTray, swipe_motion};
+use layer_ui_kit::components::swipe::SwipeTray;
 use layer_ui_kit::metrics::layers::*;
 use layer_ui_kit::components::panel_layout::LayerPanelLayout;
 
@@ -608,7 +608,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             }
             let layer = &layers[idx];
             let swipe = LayerSwipePolicy::for_layer(layer, row_r.width);
-            let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), swipe_motion(ctx.theme)));
+            let offset = swipe.offset(0., -state.swipe.presented(&mut ctx.paint, &(document, layer.id), ctk::settle::CAROUSEL_SPRING));
             let tray = SwipeTray::new(row_r, swipe.reveal_width(), offset, layer.swipe_actions.len());
             if tray.is_shown() {
                 for (ai, sa) in layer.swipe_actions.iter().enumerate() {

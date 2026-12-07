@@ -3,6 +3,12 @@ use crate::anim::{AnimProp, Curve, SpringParams};
 const COAST_STOP_VELOCITY: f32 = 8.0;
 const RELEASE_WINDOW_NS: u64 = 50_000_000;
 pub const RUBBER_BAND: f32 = 0.55;
+pub const CAROUSEL_SPRING: SpringParams = SpringParams::new(1.0, 0.5, 500.0);
+
+pub fn free_spec(spring: SpringParams) -> SettleSpec {
+    SettleSpec { free: [f32::MIN, f32::MAX], below: Zone::Free, above: Zone::Free, detents: Vec::new(), snaps: SnapPoints::Range,
+        spring, fling_velocity: 0.0, deceleration: 0.0 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Zone { Free, Resist { max_travel: f32, stiffness: f32 }, Locked }

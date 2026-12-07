@@ -1554,7 +1554,6 @@ struct ThumbDragState {
     start_offset_y: f32,
 }
 
-const SCROLL_SPRING: crate::SpringParams = crate::SpringParams::new(1.0, 0.5, 500.0);
 const SCROLL_DECELERATION: f32 = 4.2;
 const SCROLL_REACH: f32 = 400.0;
 
@@ -1562,7 +1561,7 @@ pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {
     let edge = crate::settle::Zone::Resist { max_travel: reach.max(1.0), stiffness: crate::settle::RUBBER_BAND };
     crate::SettleSpec {
         free: [0.0, max_scroll_y.max(0.0)], below: edge, above: edge, detents: Vec::new(), snaps: crate::SnapPoints::Range,
-        spring: SCROLL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION,
+        spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION,
     }
 }
 

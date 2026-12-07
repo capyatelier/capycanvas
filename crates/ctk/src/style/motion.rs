@@ -180,6 +180,7 @@ pub(crate) trait TransitionResolver {
         now_ns: u64,
     ) -> Color;
     fn resolve_value(&self, key: u64, initial: Option<f32>, target: f32, transition: Option<Transition>, now_ns: u64) -> f32;
+    fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
@@ -207,6 +208,7 @@ pub struct ControlTransitions<O> {
     last_targets: HashMap<u64, (Color, u8)>,
     values: HashMap<u64, ValueMotion>,
     value_targets: HashMap<u64, f32>,
+    settles: HashMap<u64, crate::DragSettle>,
     surfaces: StyleTweens<u64, SurfaceFrame>,
     pub(crate) retiring: HashMap<u64, SurfaceFrame>,
     rings: HashMap<u64, RingShape>,
@@ -227,6 +229,7 @@ impl<O> Default for ControlTransitions<O> {
             last_targets: HashMap::new(),
             values: HashMap::new(),
             value_targets: HashMap::new(),
+            settles: HashMap::new(),
             surfaces: StyleTweens::new(),
             retiring: HashMap::new(),
             rings: HashMap::new(),
@@ -246,6 +249,7 @@ impl<O: Clone> ControlTransitions<O> {
     pub fn new() -> Self { Self::default() }
     pub fn has_active(&self) -> bool {
         !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty() || self.lists.values().any(|list| !list.exits.is_empty())
+            || self.settles.values().any(crate::DragSettle::is_moving)
     }
     pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() + self.surfaces.len() }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
@@ -255,6 +259,7 @@ impl<O: Clone> ControlTransitions<O> {
         if reduced {
             self.tweens.clear();
             self.values.clear();
+            self.settles.clear();
             self.surfaces.clear();
             self.active_owners.clear();
             self.lists.values_mut().for_each(|list| list.exits.clear());
@@ -268,6 +273,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.last_targets.clear();
             self.values.clear();
             self.value_targets.clear();
+            self.settles.clear();
             self.rings.clear();
             self.lists.clear();
             self.key_owners.clear();
@@ -309,6 +315,7 @@ impl<O: Clone> ControlTransitions<O> {
                 self.tweens.remove(key);
                 self.value_targets.remove(key);
                 self.values.remove(key);
+                self.settles.remove(key);
                 self.rings.remove(key);
                 self.lists.remove(key);
                 self.active_owners.remove(key);
@@ -330,7 +337,10 @@ impl<O: Clone> ControlTransitions<O> {
             exiting |= !list.exits.is_empty();
         }
         self.values.retain(|_, motion| motion.state(now_ns).is_some());
-        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | exiting;
+        self.settles.values_mut().for_each(|settle| { settle.finish(now_ns); });
+        self.settles.retain(|_, settle| settle.is_moving() || settle.is_held());
+        let settling = !self.settles.is_empty();
+        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | exiting | settling;
         let lists = &self.lists;
         self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key)
             || lists.get(key).is_some_and(|list| !list.exits.is_empty()));
@@ -354,6 +364,22 @@ impl<O: Clone> ControlTransitions<O> {
         let Some((value, _)) = self.values.get(&key).and_then(|motion| motion.state(now_ns)) else { return target };
         self.active_owners.insert(key, owner.clone());
         value
+    }
+
+    pub fn resolve_settle_for(&mut self, owner: &O, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32 {
+        self.key_owners.insert(key, owner.clone());
+        let reduced = self.reduced_motion;
+        let settle = self.settles.entry(key).or_insert_with(|| crate::DragSettle::at(target));
+        let spec = crate::settle::free_spec(spring);
+        if held {
+            if !settle.is_held() { settle.press(now_ns); }
+            settle.drag(&spec, target, now_ns, reduced);
+        } else if settle.target() != target || settle.is_held() {
+            let (from, velocity) = (settle.sample(now_ns), if settle.is_held() { settle.velocity(now_ns) } else { settle.motion_velocity(now_ns) });
+            settle.spring_to(&spec, from, target, if (target - from) * velocity > 0.0 { velocity } else { 0.0 }, now_ns, reduced);
+        }
+        if settle.settling(now_ns) { self.active_owners.insert(key, owner.clone()); }
+        settle.sample(now_ns)
     }
 
     pub(crate) fn sync_list_for(&mut self, owner: &O, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
@@ -444,6 +470,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return target };
         this.resolve_value_for(&owner, crate::tree::hash_key((&owner, key)), initial, target, transition, now_ns)
+    }
+
+    fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32 {
+        let mut this = self.borrow_mut();
+        let Some(owner) = this.current_owner.clone() else { return target };
+        this.resolve_settle_for(&owner, crate::tree::hash_key((&owner, key)), target, held, spring, now_ns)
     }
 
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {

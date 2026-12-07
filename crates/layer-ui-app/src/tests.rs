@@ -10802,7 +10802,7 @@ fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_
     present(&mut host, 900_000);
     open(&mut host, 1, 1_000_000);
     present(&mut host, 2_000_000);
-    let opened = present(&mut host, 202_000_000);
+    let opened = present(&mut host, 402_000_000);
     assert_eq!(grip_alpha(&host, &opened), 0., "an open row hides its grip");
     let actions = tray(&host);
     assert_eq!(actions.len(), 3, "all three real enabled actions must own mounted hits");
@@ -10812,43 +10812,43 @@ fn mounted_layer_swipe_reveals_text_actions_fades_the_grip_and_settles_from_the_
     assert!((actions[2].0.max_x() - original.max_x()).abs() < 0.01);
     let a = actions[0].0;
     let point = [a.x + a.width * 0.5, a.y + a.height * 0.5];
-    host.touch_event(2, ContactPhase::Down, point, viewport, 300_000_000);
+    host.touch_event(2, ContactPhase::Down, point, viewport, 500_000_000);
     let close = [point[0] + 48., point[1]];
-    assert!(host.touch_event(2, ContactPhase::Move, close, viewport, 300_000_001).needs_rebuild);
-    present(&mut host, 300_000_001);
-    let up = host.touch_event(2, ContactPhase::Up, close, viewport, 300_000_002);
+    assert!(host.touch_event(2, ContactPhase::Move, close, viewport, 500_000_001).needs_rebuild);
+    present(&mut host, 500_000_001);
+    let up = host.touch_event(2, ContactPhase::Up, close, viewport, 500_000_002);
     assert!(up.ui_actions().next().is_none(), "closing the tray does not invoke its pressed action");
-    present(&mut host, 300_000_003);
+    present(&mut host, 500_000_003);
     let released = original.x - row(&host, id).unwrap().1.x;
     assert!((released - (width - 48.)).abs() < 0.5, "the settle starts from the released offset");
-    present(&mut host, 375_000_000);
+    present(&mut host, 575_000_000);
     let settling = original.x - row(&host, id).unwrap().1.x;
-    assert!(settling > 0. && settling < released * 0.5, "the row settles with fast-out-slow-in motion: {settling}");
+    assert!(settling > 0. && settling < released * 0.5, "the row settles on its spring: {settling}");
     assert!(host.has_active_transitions());
     let grab = [start[0] - settling, start[1]];
-    assert!(host.touch_event(5, ContactPhase::Down, grab, viewport, 375_000_001).consumed);
-    host.touch_event(5, ContactPhase::Move, [grab[0] - 20., grab[1]], viewport, 375_000_002);
-    present(&mut host, 375_000_003);
+    assert!(host.touch_event(5, ContactPhase::Down, grab, viewport, 575_000_001).consumed);
+    host.touch_event(5, ContactPhase::Move, [grab[0] - 20., grab[1]], viewport, 575_000_002);
+    present(&mut host, 575_000_003);
     let dragged = original.x - row(&host, id).unwrap().1.x;
     assert!((dragged - (settling + 20.)).abs() < 0.01, "grabbing a settling row continues from its painted offset: {dragged} after {settling}");
-    host.touch_event(5, ContactPhase::Move, [grab[0] + 200., grab[1]], viewport, 375_000_004);
-    present(&mut host, 375_000_005);
-    host.touch_event(5, ContactPhase::Up, [grab[0] + 200., grab[1]], viewport, 375_000_006);
-    present(&mut host, 500_000_000);
+    host.touch_event(5, ContactPhase::Move, [grab[0] + 200., grab[1]], viewport, 575_000_004);
+    present(&mut host, 575_000_005);
+    host.touch_event(5, ContactPhase::Up, [grab[0] + 200., grab[1]], viewport, 575_000_006);
+    present(&mut host, 1_000_000_000);
     assert!(tray(&host).is_empty());
     assert_eq!(row(&host, id).unwrap().1, original);
 
-    open(&mut host, 3, 600_000_000);
-    present(&mut host, 601_000_000);
-    present(&mut host, 801_000_000);
+    open(&mut host, 3, 1_100_000_000);
+    present(&mut host, 1_101_000_000);
+    present(&mut host, 1_501_000_000);
     let (action_rect, action) = tray(&host).into_iter().find(|(_, a)| matches!(a,
         UiAction::Layer { action: LayerAction::Duplicate { .. } })).unwrap();
     let p = [action_rect.x + action_rect.width * 0.5, action_rect.y + action_rect.height * 0.5];
-    host.touch_event(4, ContactPhase::Down, p, viewport, 900_000_000);
-    let up = host.touch_event(4, ContactPhase::Up, p, viewport, 900_000_001);
+    host.touch_event(4, ContactPhase::Down, p, viewport, 1_600_000_000);
+    let up = host.touch_event(4, ContactPhase::Up, p, viewport, 1_600_000_001);
     assert!(up.ui_actions().any(|a| a == &action));
-    present(&mut host, 900_000_002);
-    present(&mut host, 1_100_000_000);
+    present(&mut host, 1_600_000_002);
+    present(&mut host, 2_000_000_000);
     assert!(tray(&host).is_empty(), "invoking an actual tray action closes its reveal");
 }
 
@@ -10875,8 +10875,8 @@ fn mounted_layer_right_swipe_follows_the_finger_caps_and_springs_back_without_ov
     let start = [original.x + original.width * 0.5, original.y + original.height * 0.5];
     let shift = |host: &WorkspaceHost| row(host).unwrap().x - original.x;
     let cap = layer_ui::PANEL_CONTROL_METRICS.layer_swipe_action_width;
-    let ctk::Curve::Spring { stiffness, .. } = layer_ui_kit::CAPY_METRICS.motion.spring_soft else { panic!("spring token") };
-    let omega = stiffness.sqrt();
+    let ctk::Curve::Spring { stiffness, mass, .. } = ctk::settle::CAROUSEL_SPRING.curve() else { panic!("spring token") };
+    let omega = (stiffness / mass).sqrt();
     assert!(host.touch_event(1, ContactPhase::Down, start, viewport, 1_000_000).consumed);
     host.touch_event(1, ContactPhase::Move, [start[0] + 40., start[1]], viewport, 2_000_000);
     present(&mut host, 2_000_000);
@@ -14063,7 +14063,7 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon> }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool }
 
 impl ClaimSeen {
     fn acted(&self, needle: &str) -> bool { self.actions.iter().any(|a| a.contains(needle)) }
@@ -14174,6 +14174,7 @@ impl ClaimRig {
                 record(&mut seen, out, false);
                 for settle in [100_000_000, 600_000_000] { let _ = host.build_scene(vp, self.scale, Some(true), t + settle); }
                 seen.swipe = Self::swiped(&host);
+                seen.settled = !host.has_active_transitions();
             }
         }
         seen.menu |= host.active_menu_popup().is_some();
@@ -14320,7 +14321,9 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("6.1 list row finger and pen vertical drag scrolls the list, never pulls a bubble or moves the panel", "input.rs:258", Workspace, Box::new(query(TargetQuery::BrushesList)),
             vec![Finger, Pen], Drag([0.0, -160.0]), Box::new(|s| s.scrolled && !s.acted("Bubble") && !s.moved_panel())),
         ("SPR-1 list finger and pen overdrag past the top springs back to the edge", "gtkscrolledwindow.c overshoot", Workspace, Box::new(query(TargetQuery::BrushesList)),
-            vec![Finger, Pen], Drag([0.0, 160.0]), Box::new(|s| s.scroll_travel == 0.0 && !s.moved_panel())),
+            vec![Finger, Pen], Drag([0.0, 160.0]), Box::new(|s| s.scroll_travel == 0.0 && s.settled && !s.moved_panel())),
+        ("SPR-2 layer row finger and pen swipe settles open on its spring", "swipe_row.rs:174", Workspace, Box::new(layer_row),
+            vec![Finger, Pen], Drag([-90.0, 0.0]), Box::new(|s| s.swipe && s.settled)),
         ("6.1 list scrollbar thumb mouse drag scrolls the list", "input.rs:202", Workspace,
             Box::new(|h: &WorkspaceHost| h.latest_layout().hits.iter().find_map(|(_, hit)| match h.latest_layout().parts.panel(*hit) {
                 Some((_, PP::Scrollbar { key, track })) if key == crate::panel_ctx::scroll_keys::LAYERS => Some(track.thumb(h.scroll_offset(key))),
