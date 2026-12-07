@@ -1023,6 +1023,7 @@ pub enum CapyButton {
     ResponseSuggested,
     WindowClose,
     PaneHeader,
+    ColorStrip,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1521,6 +1522,11 @@ impl ButtonCatalog for CapyTheme {
                     s.fill = c.selection;
                 }
             }
+            CapyButton::ColorStrip => {
+                s.fill = if sel || pre { c.alert_controls[2] } else if hov { c.alert_controls[1] } else { c.settings };
+                (s.shape, s.radius) = (ShapeKind::Squircle, m.radius.surface);
+                set_fg(&mut s, c.view_foreground);
+            }
             CapyButton::Raised | CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response => {
                 s.fill = match class {
                     CapyButton::Raised if sel => c.control_active,
@@ -1562,7 +1568,7 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, ACCENT_BUTTON_HOVER_ALPHA);
             }
-        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised)) {
+        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised | CapyButton::ColorStrip)) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {

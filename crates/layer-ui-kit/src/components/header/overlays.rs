@@ -155,11 +155,11 @@ impl ColorStrip<'_> {
         let placement = layer_ui::ColorStripPlacement::new(area, size, 1.0, self.avoid, self.corner);
         let rect = Rect::new(placement.origin[0], placement.origin[1], size[0], size[1]);
         let owner = controls.owner;
-        controls.button(OverlayPart::ColorStrip, true)
+        let state = controls.button(OverlayPart::ColorStrip, true)
             .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("edit-color-strip", self.tip, rect));
         let shadow = style.shadows[0];
-        out.declare(rect).radius(style.radius).shape(ctk_scene::ShapeKind::Squircle).fill(style.surface_fill)
-            .shadow(ctk::Shadow { color: shadow.color, offset: shadow.offset, blur_radius: shadow.blur }).finish();
+        out.declare(rect).radius(style.radius).shape(ctk_scene::ShapeKind::Squircle).shadow(ctk::Shadow { color: shadow.color, offset: shadow.offset, blur_radius: shadow.blur }).finish();
+        ctk::Button::new(CapyButton::ColorStrip, rect).state(state).paint(out, theme);
         let pair = Rect::new(rect.x + pad_x, rect.y + ((size[1] - patch_h) * 0.5).round(), patch_w * 2.0, patch_h);
         for (index, color) in self.colors.into_iter().enumerate() {
             let corners = if index == 0 { Radii::new(radius, 0.0, 0.0, radius) } else { Radii::new(0.0, radius, radius, 0.0) };
