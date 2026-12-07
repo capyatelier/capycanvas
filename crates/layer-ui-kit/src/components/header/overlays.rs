@@ -692,7 +692,8 @@ fn paint_page_header<'p, O: Copy + Eq + Hash, A, I: Copy + Hash>(
     let bar = Rect::new(rect.x + pad_x, rect.y + pad_y, rect.width - pad_x * 2.0, rect.height - pad_y * 2.0);
     let (start, end) = (start.map(|b| header_button(controls, b, theme, pane)), end.map(|b| header_button(controls, b, theme, pane)));
     let style = if pane { ctk::DialogStyle { heading_color: theme.palette.view_foreground, ..*style } } else { *style };
-    DialogHeaderBar { title, start, end, dialog, owner: controls.owner }.paint(ctx, theme, &style, bar);
+    let opacity = theme.backdrop_content_opacity(ctx, ("header", pane));
+    ctx.with_opacity(opacity, |ctx| DialogHeaderBar { title, start, end, dialog, owner: controls.owner }.paint(ctx, theme, &style, bar));
 }
 
 fn alert_response(class: CapyButton) -> CapyButton {
@@ -791,7 +792,8 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
     if let (Some(side), Some(pane)) = (page.side, pane) {
         if page.rail.is_some() {
-            ctx.declare(pane).fill(theme.palette.sidebar).finish();
+            let sidebar = theme.backdrop_sidebar(ctx, "rail");
+            ctx.declare(pane).fill(sidebar).finish();
             ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
         }
         let [pad_x, pad_y] = if page.rail.is_some() { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
@@ -843,7 +845,8 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill);
     if let Some((side, r)) = sidebar {
         let radius = style.radius;
-        ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(c.sidebar).finish();
+        let sidebar = theme.backdrop_sidebar(ctx, "sidebar");
+        ctx.declare(r).shape(style.shape).radii(Radii::new(radius, 0.0, 0.0, radius)).fill(sidebar).finish();
         ctx.declare(Rect::new(r.max_x() - 1.0, r.y, 1.0, r.height)).fill(c.sidebar_border).finish();
         let bar = Rect::new(r.x, r.y, r.width - 1.0, header);
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);

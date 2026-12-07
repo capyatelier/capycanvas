@@ -187,7 +187,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "app.picker_none", gtk: "style.css:514 (picker dialog entries and buttons: transition none)", trigger: "hover in the tool picker",
             want: want(timed(0.0, LINEAR), T::Color), ctk: C::CtkOnly("ctk controls keep their 100 ms state fade; GTK has none here") },
         Row { id: "backdrop", gtk: "_header-bar.scss:43,49, _sidebars.scss:7,50, _toolbars.scss:127-302, _window.scss:27 ($backdrop_transition 200 ms ease-out)", trigger: "the window loses or gains focus",
-            want: want(timed(200.0, CSS_EASE_OUT), T::Color), ctk: C::Missing("ctk has no backdrop state") },
+            want: want(timed(200.0, CSS_EASE_OUT), T::Color), ctk: C::Ctk("layer-ui-kit CapyTheme::backdrop_amount, MotionTokens::tint", tint) },
         Row { id: "popover.open", gtk: "gtkpopover.c (no show or hide transition in GTK 4)", trigger: "open a menu or popover", want: want(timed(0.0, LINEAR), T::Opacity),
             ctk: C::CtkOnly("popups fade and scale in over 150 ms (MotionTokens::popup); GTK 4 popovers appear at once") },
         Row { id: "popover.menubar_switch", gtk: "gtkpopovermenubar.c (one popover per menu, swapped at once)", trigger: "hover from one menu bar menu to the next", want: want(timed(0.0, LINEAR), T::Position),

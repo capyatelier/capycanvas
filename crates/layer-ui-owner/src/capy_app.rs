@@ -1047,16 +1047,18 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.focus_canvas(now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::WindowFocus { focused: false, now_ns } => {
-                let mut out = self.host.end_key(ctk::KeyEnd::Cancel, now_ns);
-                self.host.dismiss_all_popups(&mut out);
+            AppInput::WindowFocus { focused, now_ns } => {
+                let mut out = if focused { UiEventOutcome::default() } else { self.host.end_key(ctk::KeyEnd::Cancel, now_ns) };
+                if !focused { self.host.dismiss_all_popups(&mut out); }
+                out.needs_rebuild |= self.host.set_window_active(focused);
                 let mut outcome = self.convert_outcome(out, now_ns);
-                self.owner_keys.clear();
-                self.owner_repeat = None;
-                outcome.push_action(CapyAction(OwnerMsg::Blur));
+                if !focused {
+                    self.owner_keys.clear();
+                    self.owner_repeat = None;
+                    outcome.push_action(CapyAction(OwnerMsg::Blur));
+                }
                 outcome
             }
-            AppInput::WindowFocus { focused: true, .. } => InputOutcome::default(),
             AppInput::AccessibilityAction { request, now_ns } => {
                 let out = self.host.apply_accessibility_action(request, now_ns);
                 self.convert_outcome(out, now_ns)

@@ -162,6 +162,7 @@ pub(crate) struct HostState {
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
+    pub(crate) window_active: bool,
 }
 
 impl Deref for HostState { type Target = CapyShell; fn deref(&self) -> &CapyShell { &self.shell } }
@@ -209,6 +210,7 @@ impl HostState {
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
+            window_active: true,
         }
     }
     pub(crate) fn frame_theme(&self, dark: Option<bool>) -> CapyTheme {
@@ -223,7 +225,7 @@ impl HostState {
         if let Some((cs, cp, cd, chc, theme)) = self.cached_theme.borrow().as_ref()
             && *cp == platform && *cd == dark && *chc == high_contrast
             && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
-        { return *theme; }
+        { return theme.with_backdrop(!self.window_active); }
         let theme_enum = if dark { Theme::Dark } else { Theme::Light };
         let computed = match settings_arc {
             Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
@@ -231,7 +233,7 @@ impl HostState {
         }
         .with_high_contrast(high_contrast);
         *self.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
-        computed
+        computed.with_backdrop(!self.window_active)
     }
 
     pub(crate) fn localizer(&self) -> Arc<Localizer> {
@@ -616,6 +618,7 @@ impl WorkspaceHost {
         self.state.shell.set_reduced_motion(reduced);
         self.components.set_reduced_motion(reduced);
     }
+    pub fn set_window_active(&mut self, active: bool) -> bool { std::mem::replace(&mut self.state.window_active, active) != active }
     pub fn has_active_transitions(&self) -> bool { self.state.is_animating(&self.components) }
     pub fn close_tooltip_popup(&mut self) -> bool { self.state.shell.close_tooltip() }
     pub fn file_drag(&mut self, drag: FileDrag, pos: [f32; 2], names: Option<&[&str]>, scene: Option<PresentedScene<'_>>,

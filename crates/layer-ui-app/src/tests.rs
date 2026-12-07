@@ -13642,6 +13642,46 @@ fn p2_zen_icon_choices_are_icon_toggles() {
 }
 
 #[test]
+fn a_dialog_sidebar_fades_to_its_backdrop_colour_when_the_window_loses_focus_and_back_when_it_returns() {
+    let mut dialog = PrefsDialog::open(layer_ui::SettingsPage::Appearance);
+    let theme = layer_ui_kit::CapyTheme::from_palette(&dialog.snap.settings.palette_for(layer_ui::Theme::Dark), true);
+    let [active, backdrop] = [theme.palette.sidebar.0, theme.palette.sidebar_backdrop.0];
+    assert_ne!(active, backdrop);
+    let fills = |host: &mut WorkspaceHost, now: u64| -> Vec<[f32; 4]> {
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), now).scene.display_list.commands.iter()
+            .filter_map(|cmd| match cmd { DrawCmd::QuadSdf { fill, .. } => Some(*fill), _ => None }).collect()
+    };
+    let between = |fills: &[[f32; 4]]| fills.iter().any(|fill| (0..3).all(|c| {
+        let [low, high] = [active[c].min(backdrop[c]), active[c].max(backdrop[c])];
+        fill[c] > low + 1e-4 && fill[c] < high - 1e-4
+    }));
+    let dimmed = |host: &mut WorkspaceHost, now: u64| {
+        let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), now);
+        built.scene.display_list.commands.iter().any(|cmd| built.scene.effects.effective_opacity(cmd.effect()) == 0.5)
+    };
+    let state = control_state_ns();
+    let opened = 2_000_000_000;
+    let rest = fills(&mut dialog.host, opened);
+    assert!(rest.contains(&active) && !rest.contains(&backdrop));
+    assert!(!dimmed(&mut dialog.host, opened), "an active window dims nothing");
+
+    assert!(dialog.host.set_window_active(false));
+    let [start, mid, end] = [opened, opened + state / 2, opened + state + 1_000_000].map(|now| fills(&mut dialog.host, now));
+    assert!(start.contains(&active), "the fade starts from the focused colour");
+    assert!(between(&mid), "the sidebar is part way to its backdrop colour");
+    assert!(end.contains(&backdrop) && !end.contains(&active));
+    assert!(dimmed(&mut dialog.host, opened + state + 2_000_000), "the dialog header content dims to half");
+
+    assert!(dialog.host.set_window_active(true));
+    let back = opened + 20_000_000 + state;
+    let [start, end] = [back, back + state + 1_000_000].map(|now| fills(&mut dialog.host, now));
+    assert!(start.contains(&backdrop));
+    assert!(end.contains(&active) && !end.contains(&backdrop));
+    assert!(!dimmed(&mut dialog.host, back + state + 2_000_000));
+    assert!(!dialog.host.set_window_active(true), "an unchanged focus is not a change");
+}
+
+#[test]
 fn st_preference_rows_follow_gtk_titled_rows_and_the_sidebar_pill_spans_the_sidebar() {
     use crate::dialogs::DialogItem as D;
     use layer_ui::{PreferenceId, SettingsPage};

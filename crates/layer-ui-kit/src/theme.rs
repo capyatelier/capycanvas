@@ -46,6 +46,7 @@ const DIAL_MARKER_RING_ALPHA: f32 = 0.65;
 const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
 const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
+pub(crate) const BACKDROP_CONTENT_OPACITY: f32 = 0.5;
 const HIGH_CONTRAST_DISABLED_OPACITY: f32 = 0.40;
 const HIGH_CONTRAST_DIM_OPACITY: f32 = 0.90;
 const SWITCH_TRACK_ALPHA: [f32; 2] = [0.15, 0.20];
@@ -234,6 +235,7 @@ pub struct CapyPalette {
     pub default_swatch_fallback: Color,
     pub settings: Color,
     pub sidebar: Color,
+    pub sidebar_backdrop: Color,
     pub sidebar_border: Color,
     pub card_shade: Color,
     pub raised_bar: Color,
@@ -338,6 +340,7 @@ impl CapyPalette {
             default_swatch_fallback: secondary_text,
             settings: color_from_hex(palette.settings, 1.0),
             sidebar: color_from_hex(palette.sidebar, 1.0),
+            sidebar_backdrop: color_from_hex(palette.sidebar_backdrop, 1.0),
             sidebar_border: color_from_glass(palette.lines.sidebar_border),
             card_shade: color_from_glass(palette.lines.settings.card_shade),
             raised_bar: color_from_glass(palette.lines.settings.raised),
@@ -423,6 +426,7 @@ impl CapyPalette {
             default_swatch_fallback: c.secondary_text,
             settings: c.surface,
             sidebar: c.surface_strip,
+            sidebar_backdrop: c.surface_strip,
             sidebar_border: c.divider,
             card_shade: c.divider,
             raised_bar: c.shadow,
@@ -470,7 +474,7 @@ impl CapyPalette {
             self.border, self.divider, self.popover_border, self.shadow, self.expanded_shadow,
             self.drop_hint_body, self.drop_hint_border, self.popup_surface, self.text_input_fill,
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
-            self.settings, self.sidebar, self.sidebar_border, self.card_shade, self.card_ring,
+            self.settings, self.sidebar, self.sidebar_backdrop, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
             self.brush_ink, self.brush_pad_border, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
@@ -1123,6 +1127,7 @@ pub struct CapyTheme {
     pub palette: CapyPalette,
     pub metrics: CapyMetrics,
     pub high_contrast: bool,
+    pub backdrop: bool,
     tokens: Tokens,
 }
 
@@ -1215,6 +1220,7 @@ impl CapyTheme {
             palette: capy,
             metrics,
             high_contrast: false,
+            backdrop: false,
         }
     }
 
@@ -1230,6 +1236,7 @@ impl CapyTheme {
             palette: capy,
             metrics,
             high_contrast: false,
+            backdrop: false,
         }
     }
 
@@ -1238,6 +1245,23 @@ impl CapyTheme {
         self.palette.surface_strip = self.palette.tabbar_opaque;
         self.tokens = Self::build_tokens(self.palette, self.metrics);
         self
+    }
+
+    pub const fn with_backdrop(mut self, backdrop: bool) -> Self {
+        self.backdrop = backdrop;
+        self
+    }
+
+    pub fn backdrop_amount<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
+        ctx.transition_value(("backdrop", part), f32::from(u8::from(self.backdrop)), Some(self.metrics.motion.tint()))
+    }
+
+    pub fn backdrop_sidebar<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> Color {
+        ctk::Lerp::lerp(self.palette.sidebar, self.palette.sidebar_backdrop, self.backdrop_amount(ctx, part))
+    }
+
+    pub fn backdrop_content_opacity<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
+        ctk::Lerp::lerp(1.0, BACKDROP_CONTENT_OPACITY, self.backdrop_amount(ctx, part))
     }
 
     pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
