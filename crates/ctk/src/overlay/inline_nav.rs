@@ -44,6 +44,7 @@ impl<P: Copy> InlineMenuNav<P> {
     pub fn scroll_mut(&mut self) -> &mut ScrollView { &mut self.scroll }
 
     pub fn reveal(&self) -> f32 { self.reveal }
+    pub fn tracking(&self) -> bool { self.press.is_some() }
 
     pub fn show_page(&mut self, page: u64) {
         if std::mem::replace(&mut self.page, page) != page { self.scroll = ScrollView::new(self.scroll.key()); }

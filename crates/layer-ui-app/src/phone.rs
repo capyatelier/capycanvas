@@ -330,8 +330,10 @@ impl PhoneMenuComponent {
         let navigation = &snap.layout.phone.menu_navigation;
         let (route, parent) = (navigation.current(), navigation.parent());
         self.nav.show_page(ctk::hash_key(route.name()));
+        let width = frame.geometry.list.width.max(1.);
+        let reveal = out.settle_value(("phone-menu-reveal", route.name()), self.nav.reveal() * width, self.nav.tracking(), f.theme.metrics.motion.navigation) / width;
         let content = PhoneMenuContent {
-            view, frame: &frame, route: &route, parent: parent.as_ref(), reveal: self.nav.reveal(), close_width: view.close_width,
+            view, frame: &frame, route: &route, parent: parent.as_ref(), reveal, close_width: view.close_width,
             viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), scrollbars: f.scrollbars, pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
         let (mode, backdrop) = ctx.state().glass.surface_state(GlassSurfaceId::Header, false);

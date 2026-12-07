@@ -725,6 +725,39 @@ fn inp_r5_every_phone_bar_part_and_menu_row_answers_a_finger_at_the_note_10_layo
 }
 
 #[test]
+fn spr7_a_short_slow_menu_swipe_back_springs_the_page_home_instead_of_snapping() {
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    let mut phone = Phone::note10();
+    let actions = phone.tap(center(phone.layout().capy));
+    phone.apply(actions);
+    let root = phone.snap.phone_menu.clone().unwrap().pages.iter().find(|page| page.parent.is_none()).unwrap().clone();
+    let (position, target_label) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+        .find_map(|(position, row)| row.target.as_ref().map(|_| (position, row.label.clone()))).unwrap();
+    let parent_label = root.sections.iter().flatten().map(|row| row.label.clone()).find(|label| *label != target_label).unwrap();
+    let row = menu_rect(&phone, M::Row(position)).unwrap();
+    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
+    phone.apply(actions);
+    let page = menu_rect(&phone, M::Page).unwrap();
+    let back = menu_rect(&phone, M::Back).unwrap();
+    let start = [back.x + 8., back.y + back.height * 2.5];
+    let frame = |phone: &mut Phone| {
+        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+        built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if *run.text == *parent_label))
+    };
+    let mut swiped = touch(&mut phone, ContactPhase::Down, start, 1_000_000);
+    for step in 1..=6 {
+        swiped.extend(touch(&mut phone, ContactPhase::Move, [start[0] + page.width * 0.035 * step as f32, start[1]], 120_000_000));
+    }
+    assert!(frame(&mut phone), "the held swipe reveals the parent page");
+    swiped.extend(touch(&mut phone, ContactPhase::Up, [start[0] + page.width * 0.21, start[1]], 120_000_000));
+    assert!(swiped.is_empty(), "a short slow swipe does not go back: {swiped:?}");
+    phone.now += 8_000_000;
+    assert!(frame(&mut phone) && phone.host.has_active_transitions(), "the page springs home from where the finger left it");
+    phone.now += 600_000_000;
+    assert!(!frame(&mut phone) && !phone.host.has_active_transitions(), "and settles there");
+}
+
+#[test]
 fn inp_r6_a_short_back_flick_whose_moves_arrive_in_one_ui_tick_goes_back_by_its_device_speed() {
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
     let mut phone = Phone::note10();
