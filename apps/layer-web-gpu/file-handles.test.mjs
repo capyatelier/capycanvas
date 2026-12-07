@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {writeDocumentFile} from './file-handles.js';
+import {createFileHandleStore,writeDocumentFile} from './file-handles.js';
+import {createLegacyRestartReader} from './legacy-restart-store.js';
+import {createWorkspaceStore} from './workspace-store.js';
 
 function fixture() {
   let bytes='original',staged,closed=0,aborted=0;
@@ -28,4 +30,37 @@ for(const reason of ['quota exceeded','IO failed'])test(`Save-over refusal keeps
 test('Save As to a different entry does not wait for a package copy',async()=>{
   const f=fixture();await writeDocumentFile(f.handle,'saved',[{id:7,handle:{}}],()=>assert.fail('Unrelated source'));
   assert.equal(f.bytes,'saved');assert.equal(f.closed,1);
+});
+
+function blockedOnce() {
+  let opens=0;
+  const indexedDB={open(){
+    const request={};opens++;
+    queueMicrotask(()=>opens===1?request.onblocked():(request.result={transaction(){throw Error('opened');},close(){}},request.onsuccess()));
+    return request;
+  }};
+  return {indexedDB,opens:()=>opens};
+}
+
+test('T6: a blocked file destination store rejects with its notice and the next request opens again',async()=>{
+  const f=blockedOnce(),store=createFileHandleStore({indexedDB:f.indexedDB});
+  await assert.rejects(store.read('browser:painting'),{message:'File destination storage is unavailable'});
+  await assert.rejects(store.read('browser:painting'),{message:'opened'});
+  assert.equal(f.opens(),2);
+});
+
+test('T6: a blocked saved-session store rejects with its notice and the next read opens again',async()=>{
+  const f=blockedOnce(),reader=createLegacyRestartReader({indexedDB:f.indexedDB});
+  await assert.rejects(reader.windows(),{message:'Session storage is unavailable'});
+  await assert.rejects(reader.windows());
+  assert.equal(f.opens(),2);
+});
+
+test('T6: a blocked workspace store rejects the request with its notice and the next request opens again',async()=>{
+  const f=blockedOnce();
+  globalThis.navigator??={};
+  const store=createWorkspaceStore(()=>assert.fail('a blocked open reaches no reducer'),{indexedDB:f.indexedDB});
+  await assert.rejects(store.execute('{"type":"list"}'),reason=>JSON.parse(reason).message.startsWith('Close older CapyCanvas tabs'));
+  await assert.rejects(store.execute('{"type":"list"}'));
+  assert.equal(f.opens(),2);
 });
