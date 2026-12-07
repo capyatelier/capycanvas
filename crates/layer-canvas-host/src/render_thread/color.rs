@@ -200,9 +200,6 @@ impl Worker {
         renderer.resize_surface(request.view.width_px, request.view.height_px).map_err(error)?;
         renderer.prepare_startup(&request.project, &request.brush, false).map_err(error)?;
         renderer.finish_startup_catalog();
-        if let Some(preparation) = self.preparation.clone() {
-            renderer.set_preparation_wake(Arc::new(move || preparation.notify()));
-        }
         Ok(renderer)
     }
 

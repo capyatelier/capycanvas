@@ -1327,8 +1327,6 @@ impl RenderWorker {
                 let mut worker = Worker::new(WorkerHost { platform, parent, transition, runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, (worker_backdrop, worker_navigator), color, &localization).await?;
                 worker.probe_info = worker_probe_info;
                 worker.latency_trace = worker_latency_trace;
-                let runtime = worker_wait.clock.clone();
-                worker.renderer.set_runtime_clock(Arc::new(move || runtime.now_ns()));
                 worker.bind_preparation(preparation);
                 worker.run(
                     (&worker_receiver, &chrome_requests, &worker_reply),
@@ -3247,6 +3245,8 @@ impl Worker {
                 )
             };
         let mut renderer = *gpu.factory.rasterizer(color).map_err(error)?;
+        let renderer_runtime = runtime.clone();
+        renderer.set_runtime_clock(Arc::new(move || renderer_runtime.now_ns()));
         renderer.drive_shader_compilation();
         renderer.configure_ui_previews(view_color.space()).map_err(error)?;
         let mut presenter = workspace_presenter(&renderer, config.format, hdr_encoding.unwrap_or_else(|| view_color.surface()))?;

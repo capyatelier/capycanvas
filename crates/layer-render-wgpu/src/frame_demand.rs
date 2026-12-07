@@ -672,6 +672,32 @@ mod tests {
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn astra8_an_adopted_color_candidate_wakes_its_worker_when_a_pipeline_unique_to_it_compiles() {
+        let mut current = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let (signal, woken) = std::sync::mpsc::channel();
+        current.set_preparation_wake(Arc::new(move || { let _ = signal.send(()); }));
+        let color = layer_core::color::DocumentColor { depth: layer_core::color::SampleDepth::F16, ..Default::default() };
+        let mut document = layer_core::Document::new(layer_core::PortableId::random(), 512, 512, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let root = document.artwork.root;
+        document.artwork.compositions.get_mut(root).unwrap().color = color;
+        let mut adopted = current.color_candidate_staged(color).unwrap();
+        drop(current);
+        adopted.finish_startup_catalog();
+        let packet = crate::test_support::packet(document.scene(), [512; 2]);
+        let paused = adopted.compilation.batch();
+        assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut adopted, packet, None), layer_render::SubmissionTurn::Held), "the adopted renderer holds a frame for its own cold pipelines");
+        assert!(adopted.outstanding_terms().contains(&("held frame", Outstanding::Blocked(Input::Compile))), "the held frame sleeps on the compile: {:?}", adopted.outstanding_terms());
+        while woken.try_recv().is_ok() {}
+        drop(paused);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while adopted.frame_demand() != FrameDemand::Work {
+            assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(),
+                "the adopted renderer's compile never woke the worker: {:?}", adopted.outstanding_terms());
+        }
+        assert!(matches!(layer_render::CanvasRenderer::submission_turn(&mut adopted, packet, None), layer_render::SubmissionTurn::Ready(_)), "the frame enters once its pipelines compile");
+    }
     #[test]
     fn a_reply_whose_producer_leaves_without_sending_has_arrived_as_a_disconnect() {
         let (tx, delivery) = Delivery::<u32>::channel(&Default::default());

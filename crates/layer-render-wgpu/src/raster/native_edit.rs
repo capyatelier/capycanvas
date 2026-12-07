@@ -240,7 +240,10 @@ impl WgpuRasterizer {
     ) -> Result<Self, GpuRasterError> {
         let mut device = self.factory.pipeline_device(color);
         device.source_samples = self.device.source_samples.clone();
-        Self::native_staged_on_factory(self.factory.clone(), device, color).map(|renderer| *renderer)
+        let mut candidate = Self::native_staged_on_factory(self.factory.clone(), device, color)?;
+        candidate.set_runtime_clock(self.runtime.clone());
+        if let Some(wake) = self.preparation_wake.clone() { candidate.set_preparation_wake(wake); }
+        Ok(*candidate)
     }
 
     /// Portable native integer SDR backing with Float32 working pixels.

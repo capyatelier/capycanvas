@@ -4481,27 +4481,49 @@ fn coarse_pitch_selection_strip_rebake_and_tapered_seam() {
     assert_eq!(after_east, forced(&rn, [1, 0]), "page [1, 0] matches full bake");
 }
 
-#[test]
-fn a_quiet_repeat_armed_on_the_runtime_clock_is_due_when_that_clock_alone_reaches_it() {
-    use crate::frame_demand::{classify, Demand, DemandState, Outlook};
-    let mut r = pinned_renderer(Default::default()).unwrap();
+fn worker_clock(r: &mut WgpuRasterizer) -> Arc<std::sync::atomic::AtomicU64> {
     let runtime = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000_000));
     let clock = runtime.clone();
     r.set_runtime_clock(Arc::new(move || clock.load(std::sync::atomic::Ordering::Acquire)));
+    runtime
+}
+
+fn quiet_repeat_reaches_the_worker_on_its_clock(r: &mut WgpuRasterizer, runtime: &std::sync::atomic::AtomicU64) {
+    use crate::frame_demand::{classify, Demand, DemandState, Outlook};
     let mut artwork = layer_core::authored::Artwork::new(EXTENT).unwrap();
     let (_, still) = crate::test_support::add_paint(&mut artwork, "still", EXTENT);
     let layer = Document::from_artwork(artwork).unwrap();
     let contact = blue([200., 200.], 60.);
-    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[DabBatch { target: still, ..stroke_of(&layer, drying(), 1, &contact) }], ..packet(layer.scene(), EXTENT) }).unwrap();
-    until(&mut r, &layer, "the wash freezes and stops asking for frames", |r| frozen(r, still) && !r.outstanding_terms().iter().any(|(term, _)| *term == "watercolor"));
+    submit_ready(r, FramePacket { dabs: &[contact], dab_batches: &[DabBatch { target: still, ..stroke_of(&layer, drying(), 1, &contact) }], ..packet(layer.scene(), EXTENT) }).unwrap();
+    until(r, &layer, "the wash freezes and stops asking for frames", |r| frozen(r, still) && !r.outstanding_terms().iter().any(|(term, _)| *term == "watercolor"));
     assert_eq!(r.wet_status().quiet.iter().map(|(target, _)| *target).collect::<Vec<_>>(), vec![still], "the still wash reports quiet at 1 s");
     let armed = r.outlook(crate::Stamp::at(1_000_000_000)).quiet.expect("the quiet repeat is armed").at;
     assert_eq!(armed, 1_000_000_000 + super::wet::QUIET_REPEAT.as_nanos() as u64, "the worker arms the repeat on its runtime clock");
     runtime.store(armed, std::sync::atomic::Ordering::Release);
     let stamp = crate::Stamp::at(armed);
+    let worker = |r: &WgpuRasterizer| classify(&DemandState::worker(stamp.ns, Outlook { quiet: r.outlook(stamp).quiet, ..Default::default() }, Default::default()));
     assert_eq!(r.outlook(stamp).quiet.map(|quiet| quiet.at), Some(armed), "the armed deadline does not move when the runtime clock reaches it");
-    assert_eq!(classify(&DemandState::worker(stamp.ns, Outlook { quiet: r.outlook(stamp).quiet, ..Default::default() }, Default::default())), Demand::Runnable);
+    assert_eq!(worker(r), Demand::Runnable);
     assert_eq!(r.wet_status().quiet.iter().map(|(target, _)| *target).collect::<Vec<_>>(), vec![still], "the timer's wake alone delivers the repeat");
+    assert_eq!(worker(r), Demand::Due(armed + super::wet::QUIET_REPEAT.as_nanos() as u64), "the delivered repeat rearms, so the same instant schedules no second turn");
+}
+
+#[test]
+fn a_quiet_repeat_armed_on_the_runtime_clock_is_due_when_that_clock_alone_reaches_it() {
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    let runtime = worker_clock(&mut r);
+    quiet_repeat_reaches_the_worker_on_its_clock(&mut r, &runtime);
+}
+
+#[test]
+fn astra12_an_adopted_color_candidate_arms_and_delivers_the_wet_quiet_repeat_on_the_worker_clock() {
+    let mut current = pinned_renderer(Default::default()).unwrap();
+    let runtime = worker_clock(&mut current);
+    let mut adopted = current.color_candidate_staged(Default::default()).unwrap();
+    drop(current);
+    adopted.set_gpu_clock(Arc::new(|| 0));
+    adopted.finish_startup_catalog();
+    quiet_repeat_reaches_the_worker_on_its_clock(&mut adopted, &runtime);
 }
 
 #[test]
