@@ -381,6 +381,13 @@ impl InputRouter {
         (self.menu_generation.is_none() && regions.1.is_none()).then(|| regions.window_part_at(pos)).flatten()
     }
 
+    pub fn caption_band(&self) -> Option<f32> {
+        self.shared.ui.presented_hits.load().regions.0.iter()
+            .filter(|region| region.window_part == Some(ctk_scene::WindowPart::Caption) && region.rect.y <= 0.5)
+            .map(|region| region.rect.y + region.rect.height)
+            .reduce(f32::max)
+    }
+
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {
         self.shared.ui.pin_presented_scene_at(pos)
     }

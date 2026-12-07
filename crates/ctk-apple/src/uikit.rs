@@ -996,6 +996,8 @@ impl NativeWindow for UIKitWindow {
 
     fn set_cursor(&self, _icon: CursorIcon) {}
 
+    fn set_titlebar_band(&self, _band: f32) {}
+
     fn start_move(&self) {}
 
     fn accessibility_view(&self) -> *mut std::ffi::c_void {

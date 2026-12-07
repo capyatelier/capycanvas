@@ -26,7 +26,7 @@ objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = "0.27"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSCell", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient", "NSTextInputContext", "NSTrackingArea", "NSView", "NSWindow", "NSOpenPanel", "NSPanel", "NSSavePanel"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "objc2-quartz-core", "NSApplication", "NSButton", "NSCell", "NSControl", "NSCursor", "NSDragging", "NSEvent", "NSGraphics", "NSMenu", "NSMenuItem", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSRunningApplication", "NSScreen", "NSTextInputClient", "NSTextInputContext", "NSTrackingArea", "NSView", "NSWindow", "NSOpenPanel", "NSPanel", "NSSavePanel"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 accesskit_ios = "0.2"

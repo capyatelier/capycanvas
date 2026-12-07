@@ -186,6 +186,7 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         tooltip_popup: None,
         desired_cursor: CursorIcon::Default,
         pointer_inside: false,
+        titlebar_band: None,
         next_press_gen: 0,
         ime: ImeComposer::default(),
         composed_keys: ComposedKeys::default(),
@@ -277,8 +278,7 @@ fn close_window() {
 }
 
 fn drain_commands() {
-    loop {
-        let Some(Ok(cmd)) = with_state(|state| state.cmd_rx.try_recv()) else { return };
+    while let Some(Ok(cmd)) = with_state(|state| state.cmd_rx.try_recv()) {
         match cmd {
             ShellCmd::OpenPopup(spec) => {
                 with_state(|state| state.open_popup(spec));
@@ -325,6 +325,7 @@ fn drain_commands() {
             }
         }
     }
+    with_state(ShellState::sync_titlebar_band);
 }
 
 struct AppleShellHandle {
@@ -424,6 +425,7 @@ pub(crate) struct ShellState {
     tooltip_popup: Option<ActivePopup>,
     desired_cursor: CursorIcon,
     pointer_inside: bool,
+    titlebar_band: Option<f32>,
     next_press_gen: u64,
     ime: ImeComposer,
     composed_keys: ComposedKeys,
@@ -434,6 +436,13 @@ pub(crate) struct ShellState {
 impl ShellState {
     pub(crate) fn scale(&self) -> f32 {
         self.native.scale().max(0.5) as f32
+    }
+
+    fn sync_titlebar_band(&mut self) {
+        let Some(band) = self.router.caption_band().filter(|band| Some(*band) != self.titlebar_band) else { return };
+        self.titlebar_band = Some(band);
+        self.native.set_titlebar_band(band);
+        self.publish_layout(uptime_ns());
     }
 
     pub(crate) fn publish_layout(&mut self, input_ns: u64) {

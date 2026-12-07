@@ -4,7 +4,7 @@ use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
 use crate::text_input::{self, KeyCode, NOT_FOUND};
 use ctk_runtime::ime::ImeFocus;
 use crate::vsync::{Vsync, VsyncTarget};
-use ctk::{DoubleClickPolicy, KeyModifiers, MouseButton, WindowCapabilities, WindowInsets};
+use ctk::{DoubleClickPolicy, EdgeInsets, KeyModifiers, MouseButton, WindowCapabilities, WindowInsets};
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use ctk_runtime::platform::ShellLaunchConfig;
@@ -24,9 +24,9 @@ use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooser
 use block2::RcBlock;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSDisplayGamut, NSApplicationDelegate, NSApplicationTerminateReply, NSBackingStoreType, NSModalResponseOK,
-    NSOpenPanel, NSSavePanel, NSCursor, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
+    NSButton, NSOpenPanel, NSSavePanel, NSCursor, NSViewFrameDidChangeNotification, NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardTypeFileURL,
     NSEventModifierFlags, NSEventPhase, NSEventSubtype, NSPointingDeviceType, NSResponder, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
+    NSWindowButton, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize,
@@ -62,6 +62,11 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(mouseDownCanMoveWindow))]
+        fn mouse_down_can_move_window(&self) -> bool {
+            false
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -390,11 +395,23 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             self.lifecycle_changed();
+            shell::layout_changed();
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             self.lifecycle_changed();
+            shell::layout_changed();
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            shell::layout_changed();
+        }
+
+        #[unsafe(method(titlebarButtonMoved:))]
+        fn titlebar_button_moved(&self, _notification: &NSNotification) {
+            dispatch2::DispatchQueue::main().exec_async(shell::layout_changed);
         }
     }
 );
@@ -571,11 +588,70 @@ fn chosen_urls(urls: &NSArray<NSURL>) -> Vec<String> {
 struct AppKitWindow {
     window: Retained<NSWindow>,
     view: Retained<CtkView>,
+    titlebar_band: Cell<Option<f64>>,
+    button_gap: Cell<Option<f64>>,
 }
 
 impl AppKitWindow {
     fn fullscreen(&self) -> bool {
         self.window.styleMask().contains(NSWindowStyleMask::FullScreen)
+    }
+
+    fn titlebar_buttons(&self) -> EdgeInsets {
+        if self.fullscreen() {
+            return EdgeInsets::default();
+        }
+        let buttons: Vec<_> = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton].into_iter()
+            .filter_map(|kind| self.window.standardWindowButton(kind))
+            .collect();
+        if let Some(band) = self.titlebar_band.get() {
+            self.place_titlebar_buttons(&buttons, band);
+        }
+        crate::insets::titlebar_buttons(buttons.iter()
+            .filter(|button| !button.isHidden())
+            .map(|button| {
+                let frame = self.view.convertRect_fromView(button.convertRect_toView(button.bounds(), None), None);
+                [frame.origin.x, frame.origin.x + frame.size.width]
+            }))
+    }
+
+    fn place_titlebar_buttons(&self, buttons: &[Retained<NSButton>], band: f64) {
+        let (Some(first), Some(second)) = (buttons.first(), buttons.get(1)) else { return };
+        let Some(row) = (unsafe { first.superview() }) else { return };
+        let Some(container) = (unsafe { row.superview() }) else { return };
+        let size = first.frame().size;
+        let native_gap = second.frame().origin.x - (first.frame().origin.x + size.width);
+        let Some(gap) = self.button_gap.get().or((native_gap >= 0.).then_some(native_gap)) else { return };
+        self.button_gap.set(Some(gap));
+        let pad = crate::insets::titlebar_padding(band, size.height);
+        let mut frame = container.frame();
+        frame.size.height = band;
+        frame.origin.y = self.window.frame().size.height - band;
+        if container.frame() != frame {
+            container.setFrame(frame);
+        }
+        let y = if row.isFlipped() { pad } else { row.frame().size.height - pad - size.height };
+        let mut moved = false;
+        for (index, button) in buttons.iter().enumerate() {
+            let origin = NSPoint::new(pad + index as f64 * (size.width + gap), y);
+            if button.frame().origin != origin {
+                button.setFrameOrigin(origin);
+                moved = true;
+            }
+        }
+        if moved {
+            row.updateTrackingAreas();
+        }
+    }
+
+    fn titlebar_double_click(&self) {
+        let defaults: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSUserDefaults), standardUserDefaults] };
+        let action: Option<Retained<NSString>> = unsafe { msg_send![&defaults, stringForKey: &*NSString::from_str("AppleActionOnDoubleClick")] };
+        match action.map(|action| action.to_string()).as_deref() {
+            Some("Minimize") => self.window.miniaturize(None),
+            Some("None") => {}
+            _ => self.window.zoom(None),
+        }
     }
 }
 
@@ -591,7 +667,7 @@ impl NativeWindow for AppKitWindow {
 
     fn window_state(&self) -> WindowState {
         WindowState {
-            insets: WindowInsets::default(),
+            insets: WindowInsets { safe_area: self.titlebar_buttons(), ..WindowInsets::default() },
             maximized: self.window.isZoomed(),
             fullscreen: self.fullscreen(),
             tiled: NATIVE_FRAME,
@@ -608,7 +684,7 @@ impl NativeWindow for AppKitWindow {
             ShellCmd::Minimize => self.window.miniaturize(None),
             ShellCmd::Maximize if !self.window.isZoomed() => self.window.zoom(None),
             ShellCmd::Unmaximize if self.window.isZoomed() => self.window.zoom(None),
-            ShellCmd::ToggleMaximize => self.window.zoom(None),
+            ShellCmd::ToggleMaximize => self.titlebar_double_click(),
             ShellCmd::SetFullscreen(fullscreen) if *fullscreen != self.fullscreen() => self.window.toggleFullScreen(None),
             ShellCmd::SetLogicalSize([width, height]) => self.window.setContentSize(NSSize::new(f64::from(*width), f64::from(*height))),
             ShellCmd::SetTitle(title) => self.window.setTitle(&NSString::from_str(title)),
@@ -618,6 +694,10 @@ impl NativeWindow for AppKitWindow {
 
     fn set_cursor(&self, icon: CursorIcon) {
         self.view.show_cursor(icon);
+    }
+
+    fn set_titlebar_band(&self, band: f32) {
+        self.titlebar_band.set(Some(f64::from(band)));
     }
 
     fn start_move(&self) {
@@ -755,17 +835,27 @@ thread_local! {
 pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsync: &Arc<Vsync>) -> Result<OpenedWindow, String> {
     let size = config.initial_size.map(|n| f64::from(n.max(1)));
     let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(size[0], size[1]));
-    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable;
+    let style = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), content, style, NSBackingStoreType::Buffered, false)
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&NSString::from_str(&config.title));
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
     window.setContentMinSize(NSSize::new(f64::from(config.min_size[0]), f64::from(config.min_size[1])));
     let view = CtkView::new(mtm, content);
     view.setWantsLayer(true);
     window.setContentView(Some(&view));
     window.setDelegate(Some(ProtocolObject::from_ref(&*view)));
+    let center: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSNotificationCenter), defaultCenter] };
+    for button in [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton].into_iter().filter_map(|kind| window.standardWindowButton(kind)) {
+        button.setPostsFrameChangedNotifications(true);
+        let _: () = unsafe {
+            msg_send![&center, addObserver: &*view, selector: sel!(titlebarButtonMoved:), name: NSViewFrameDidChangeNotification, object: &*button]
+        };
+    }
     let tracking = NSTrackingAreaOptions::MouseEnteredAndExited
         | NSTrackingAreaOptions::MouseMoved
         | NSTrackingAreaOptions::CursorUpdate
@@ -789,7 +879,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, config: &ShellLaunchConfig, vsy
     window.makeFirstResponder(Some(&view));
     NSApplication::sharedApplication(mtm).activate();
     Ok(OpenedWindow {
-        native: Rc::new(AppKitWindow { window, view }),
+        native: Rc::new(AppKitWindow { window, view, titlebar_band: Cell::new(None), button_gap: Cell::new(None) }),
         host_layer,
         link: Some(link),
         screen_extent,
