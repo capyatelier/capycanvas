@@ -360,7 +360,9 @@ impl Metrics {
     fn ordered_height(&self, entry: &FormEntry<'_>) -> f32 {
         if self.panel { self.entry_height(entry) } else { self.entry_height(entry).max(self.list.row_height) }
     }
-    fn nav_height(&self, count: usize) -> f32 { count as f32 * (self.f.nav_row_height + self.f.nav_row_gap) }
+    fn nav_row_height(&self) -> f32 { if self.panel { self.label.line_height + 2.0 * self.f.panel_nav_pad[1] } else { self.f.nav_row_height } }
+    fn nav_row_pad(&self) -> f32 { if self.panel { self.f.panel_nav_pad[0] } else { self.f.nav_row_pad } }
+    fn nav_height(&self, count: usize) -> f32 { count as f32 * (self.nav_row_height() + self.f.nav_row_gap) }
     fn stage_height(&self, tile: f32) -> f32 { (tile * 0.62).min(self.control * 4.0) }
     fn comparison_cells(&self, width: f32) -> [Rect; 2] {
         let layout = layer_ui::comparison_layout(width);
@@ -551,7 +553,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             }
             let (x, w) = match block {
                 FormBlock::Tiles { .. } | FormBlock::Swatches { .. } if boxed => (m.f.row_pad[0], width - m.f.row_pad[0] * 2.0),
-                FormBlock::List { .. } => (m.f.nav_row_margin, width - m.f.nav_row_margin * 2.0),
+                FormBlock::List { .. } if !m.panel => (m.f.nav_row_margin, width - m.f.nav_row_margin * 2.0),
                 _ => (0.0, width),
             };
             let height = match block {
@@ -758,8 +760,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::List { id, entries } => {
                     let mut top = area.y;
                     for (index, entry) in entries.iter().enumerate() {
-                        let cell = Rect::new(area.x, top, area.width, m.f.nav_row_height);
-                        top += m.f.nav_row_height + m.f.nav_row_gap;
+                        let cell = Rect::new(area.x, top, area.width, m.nav_row_height());
+                        top += m.nav_row_height() + m.f.nav_row_gap;
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
                         paint_nav_entry(ctx, theme, &m, entry, cell, state);
@@ -1769,7 +1771,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     ctx.declare(cell).radius(if m.panel { m.f.panel_nav_radius } else { m.f.nav_row_radius }).shape(ShapeKind::Circle).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.fg } else { m.off };
     let size = theme.metrics.icon.md;
-    let mut x = cell.x + m.f.nav_row_pad;
+    let mut x = cell.x + m.nav_row_pad();
     if let Some(icon) = entry.icon {
         ctx.declare(Rect::new(x, cell.y + ((cell.height - size) * 0.5).round(), size, size)).icon_id(ctk_scene::IconId::intern(icon), ink, Some(size)).finish();
         x += size + m.f.nav_icon_gap;
@@ -1780,7 +1782,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     }
     let lines = m.label.line_height + if entry.detail.is_empty() { 0.0 } else { m.subtitle.line_height };
     let top = cell.y + ((cell.height - lines) * 0.5).round();
-    let width = (cell.max_x() - m.f.nav_row_pad - x).max(0.0);
+    let width = (cell.max_x() - m.nav_row_pad() - x).max(0.0);
     ctx.declare(Rect::new(x, top, width, m.label.line_height)).text(entry.label, m.label, ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
     if !entry.detail.is_empty() {
         ctx.declare(Rect::new(x, top + m.label.line_height, width, m.subtitle.line_height)).text(entry.detail, m.subtitle, m.dim, TextAlign::Start)

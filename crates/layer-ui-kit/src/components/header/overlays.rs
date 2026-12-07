@@ -698,7 +698,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             ctx.declare(pane).fill(theme.palette.sidebar).finish();
             ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
         }
-        side.paint(ctx, theme, pane, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
+        let [pad_x, pad_y] = if page.rail.is_some() { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
+        let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, (pane.width - 2.0 * pad_x).max(0.0), (pane.height - 2.0 * pad_y).max(0.0));
+        side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
     }
     if let Some((side, head)) = head {
         side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side") });
@@ -851,8 +853,10 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
                     ctx.declare(area).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
                 }
             }
-            let rect = Rect::new(rect.x, rect.y, rect.width, header_height);
-            ctx.hit_unconditional(rect, grip);
+            let full = Rect::new(rect.x, rect.y, rect.width, header_height);
+            ctx.hit_unconditional(full, grip);
+            let [inset_left, inset_right] = [m.form.panel_header_pad[3], m.form.panel_header_pad[1]].map(|pad| pad - m.spacing.lg);
+            let rect = Rect::new(full.x + inset_left, full.y, (full.width - inset_left - inset_right).max(0.0), full.height);
             let side = m.form.panel_header_button[0].min(rect.height);
             let mut right = rect.max_x();
             for (tool, node, hit) in tools.iter().rev() {
