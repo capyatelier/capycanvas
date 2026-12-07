@@ -9,7 +9,7 @@ use layer_ui::{DocumentRequest, Localizer};
 use crate::theme::CapyTheme;
 
 const PULSE_SPAN: f32 = 0.3;
-const PULSE_PERIOD_NS: u64 = 1_500_000_000;
+const PULSE_PERIOD_NS: u64 = 1_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProgressAmount {
