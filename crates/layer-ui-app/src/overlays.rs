@@ -323,6 +323,7 @@ fn modal_key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Option<Update<AppInt
     if ctx.state().snapshot.as_deref().is_some_and(key_capture) { return Some(Update::ignored()); }
     let focused = ctx.focused();
     ctx.state().snapshot.as_deref().is_some_and(modal_open).then(|| {
+        if ctk::text_edit::context_menu_key(key) && let Some(update) = focused.and_then(|node| ctx.show_context_node(node)) { return update; }
         let surface = focused.and_then(|node| ctx.hits().iter().find_map(|(_, hit)| ctx.parts().with_overlay(*hit, |part| match part {
             OverlayPart::Form(form) if form.target == FormTarget::Surface && part.node() == Some(node) => Some(form.item),
             _ => None,

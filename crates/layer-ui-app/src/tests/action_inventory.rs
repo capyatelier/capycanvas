@@ -2,7 +2,7 @@ use super::*;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const ROWS: &str = include_str!("action_inventory.rows");
-const FAILING_ROWS: usize = 14;
+const FAILING_ROWS: usize = 12;
 const UNREACHED_ROWS: usize = 0;
 const EXCLUDED_ROWS: usize = 67;
 
@@ -538,7 +538,7 @@ fn run_row(row: &InventoryRow, scene: Scene) -> Result<(), String> {
     }
     rig.actions.clear();
     let at = if row.locator == "-" { [0.0, 0.0] } else { rig.at(row.locator).ok_or_else(|| format!("not mounted ({})", row.locator))? };
-    if row.gesture.starts_with("key:") && row.locator != "-" {
+    if row.gesture.starts_with("key:") && row.locator != "-" && !row.scene.contains(">focus@") {
         rig.gesture("tap", at);
         rig.actions.clear();
     }
