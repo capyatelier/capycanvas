@@ -293,10 +293,22 @@ pub struct LaunchColors {
     pub background: HexColor,
     pub mark: HexColor,
     pub notice: HexColor,
+    pub track: HexColor,
+    pub fill: HexColor,
 }
 impl LaunchColors {
     pub fn of(palette: &ThemePalette) -> Self {
-        Self { background: palette.bg, mark: palette.text, notice: palette.settings_secondary }
+        let over = |under: HexColor, alpha: f32| HexColor(std::array::from_fn(|channel| {
+            (f32::from(under.0[channel]) * (1.0 - alpha) + f32::from(palette.text.0[channel]) * alpha).round() as u8
+        }));
+        let track = over(palette.bg, crate::LAUNCH_TRACK_ALPHA);
+        Self {
+            background: palette.bg,
+            mark: palette.text,
+            notice: palette.settings_secondary,
+            track,
+            fill: over(track, crate::LAUNCH_FILL_ALPHA),
+        }
     }
 }
 impl ThemePalette {

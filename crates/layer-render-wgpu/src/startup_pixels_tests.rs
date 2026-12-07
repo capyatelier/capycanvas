@@ -69,3 +69,34 @@ fn staged_startup_matches_eager_pixels_and_waits_for_catalog() {
         assert_eq!(renderer.readback_srgb_rgba8().unwrap(), expected);
     }
 }
+
+#[test]
+fn startup_reports_shader_progress_that_rises_to_one_as_the_required_compiles_finish() {
+    use crate::WgpuRasterizer;
+    let instance = WgpuRasterizer::headless_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: crate::rendering_features(&adapter),
+        ..Default::default()
+    }))
+    .unwrap();
+    let doc = layer_core::Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+    let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+    let mut renderer = WgpuRasterizer::from_wgpu_native_staged(adapter, device, queue, layer_core::color::DocumentColor::default()).unwrap();
+    renderer.prepare_startup(&doc, &brush, false).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut seen = Vec::new();
+    loop {
+        let progress = renderer.poll_startup().unwrap();
+        seen.push(progress.shaders);
+        if progress.brush_ready && renderer.startup.as_ref().unwrap().compiler.pending() == 0 { break; }
+        assert!(std::time::Instant::now() < deadline, "Startup compilation timed out: {progress:?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    renderer.finish_startup_catalog();
+    crate::test_support::wait_startup(&mut renderer, deadline, |progress| progress.complete, format_args!("Startup compilation timed out"));
+    seen.push(renderer.poll_startup().unwrap().shaders);
+    assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]), "shader progress went back: {seen:?}");
+    assert!(seen[0] < 1.0 && seen.iter().all(|shaders| (0.0..=1.0).contains(shaders)), "{seen:?}");
+    assert_eq!(seen.last(), Some(&1.0));
+}

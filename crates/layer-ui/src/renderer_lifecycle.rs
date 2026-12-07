@@ -8,6 +8,18 @@ pub const LAUNCH_MARK_MAX_FRACTION: f32 = 0.4;
 pub const LAUNCH_CAPTION_GAP: f32 = crate::layout::TILE_SIZE * 0.5;
 pub const LAUNCH_CAPTION_SIZE: f32 = crate::UI_TEXT_PT as f32 * 96. / 72.;
 pub const LAUNCH_CAPTION_COLOR_ROLE: &str = "settings_secondary";
+pub const LAUNCH_BAR_WIDTH_RATIO: f32 = 0.5;
+pub const LAUNCH_BAR_HEIGHT: f32 = 4.0;
+pub const LAUNCH_TRACK_ALPHA: f32 = 0.12;
+pub const LAUNCH_FILL_ALPHA: f32 = 0.45;
+pub const LAUNCH_DOWNLOAD_END: f32 = 0.7;
+pub const LAUNCH_WASM_END: f32 = 0.85;
+pub const LAUNCH_PROGRESS_CAP: f32 = 0.99;
+
+pub fn launch_bar_fraction(platform: crate::Platform, progress: f32) -> f32 {
+    let floor = if platform == crate::Platform::Web { LAUNCH_WASM_END } else { 0.0 };
+    floor + (1.0 - floor) * progress.clamp(0.0, 1.0)
+}
 
 pub fn launch_mark_size(viewport: [f32; 2]) -> f32 {
     LAUNCH_MARK_SIZE.min(viewport[0].min(viewport[1]).max(0.) * LAUNCH_MARK_MAX_FRACTION)
@@ -59,16 +71,17 @@ pub struct LaunchReadiness {
     pub failed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct LaunchView {
     pub visible: bool,
     pub finished: bool,
     pub revealing: bool,
     pub frame: Option<u64>,
+    pub progress: f32,
 }
 
 impl LaunchView {
-    pub const SETTLED: Self = Self { visible: false, finished: true, revealing: false, frame: None };
+    pub const SETTLED: Self = Self { visible: false, finished: true, revealing: false, frame: None, progress: 1.0 };
 }
 
 /// Accepted layer-preview requests of one drawing. After a renderer
@@ -161,6 +174,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             finished: self.launch_finished,
             revealing: self.launch_revealing,
             frame,
+            progress: if self.launch_finished { 1.0 } else { 0.0 },
         }
     }
 
@@ -614,6 +628,20 @@ mod tests {
         app.set_workspace_read_only(false);
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert!(app.launch_presented(current, LAUNCH_READY));
+    }
+
+    #[test]
+    fn launch_progress_is_full_once_launch_finishes_and_the_web_bar_continues_from_its_own_segments() {
+        let mut app = launching();
+        assert_eq!(app.launch_state(LAUNCH_READY).progress, 0.0);
+        let frame = app.launch_state(LAUNCH_READY).frame.unwrap();
+        assert!(app.launch_presented(frame, LAUNCH_READY));
+        assert_eq!(app.launch_state(LAUNCH_READY).progress, 1.0);
+        let web = |progress| launch_bar_fraction(crate::Platform::Web, progress);
+        let native = |progress| launch_bar_fraction(crate::Platform::Gtk, progress);
+        assert_eq!((web(0.0), web(1.0)), (LAUNCH_WASM_END, 1.0));
+        assert_eq!((native(0.0), native(0.5), native(1.0)), (0.0, 0.5, 1.0));
+        const { assert!(LAUNCH_DOWNLOAD_END < LAUNCH_WASM_END && LAUNCH_WASM_END < 1.0 && LAUNCH_PROGRESS_CAP < 1.0) };
     }
 
     #[test]

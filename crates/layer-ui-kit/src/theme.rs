@@ -1124,6 +1124,9 @@ pub static UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::te
 };
 
 impl CapyTheme {
+    pub fn launch_trough(&self) -> SliderStyle {
+        self.slider_style(CapySlider::BrushSettings, SurfaceTone::Opaque, Interaction::NONE)
+    }
     pub fn progress_style(&self, tone: SurfaceTone) -> ProgressStyle {
         let c = &self.palette;
         let track_fill = if tone == SurfaceTone::Opaque { c.text_input_fill } else { c.text.with_alpha(0.12) };

@@ -46,7 +46,7 @@ mod canvas_transition;
 use canvas_transition::CanvasTransition;
 pub use renderer_lifecycle::{CanvasNotice, LaunchMark, LaunchReadiness, LaunchView, LAUNCH_CAPTION_DELAY_MS, LAUNCH_REVEAL_MS,
     LAUNCH_MARK_SIZE, LAUNCH_MARK_MAX_FRACTION, LAUNCH_CAPTION_GAP, LAUNCH_CAPTION_SIZE, LAUNCH_CAPTION_COLOR_ROLE,
-    launch_mark_size};
+    LAUNCH_BAR_WIDTH_RATIO, LAUNCH_BAR_HEIGHT, LAUNCH_TRACK_ALPHA, LAUNCH_FILL_ALPHA, LAUNCH_DOWNLOAD_END, LAUNCH_WASM_END, LAUNCH_PROGRESS_CAP, launch_bar_fraction, launch_mark_size};
 #[path = "session_bubbles.rs"]
 mod session_bubbles;
 #[path = "session_brush_settings.rs"]

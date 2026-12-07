@@ -518,7 +518,6 @@ pub(crate) fn build_scene_inner(
     }
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
-    components.schedule(ctk::hash_key("launch-caption"), state.launch.caption_due(now_ns).map(|due| (due, Update::ignored().with_rebuild())));
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
     let launch = launch.map(|frame| (launch_effect, frame));
     damage.begin_frame();

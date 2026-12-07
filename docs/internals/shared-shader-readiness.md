@@ -165,12 +165,17 @@ drawing switch or renderer recovery. The reveal releases input and fades the
 cover over `BootstrapView.launch_reveal_ms` while `LaunchView.revealing` holds.
 A canvas contact clears `revealing`, and hosts then remove the cover at once.
 
-The cover shows only the painter's chosen Zen capy and, after the delay, its
-caption. `BootstrapView.launch_mark` names the capy and its ink placement; hosts
-draw no capy until it is known.
+The cover shows the painter's chosen Zen capy and, below it, a thin bar drawn
+like a slider trough. `BootstrapView.launch_mark` names the capy and its ink
+placement; hosts draw no capy until it is known. The bar fills with
+`LaunchView.progress`: the share of the startup shaders required before painting
+that have compiled. The owner keeps it from going back, holds it below 1 until the
+launch frame is ready, and `launch_state` reports 1 once the reveal starts. On the
+web the bar starts with the page's own download and Wasm compile segments, and
+`launch_bar_fraction` maps the shader share into what remains.
 
-Caption timing uses `layer_ui::LAUNCH_CAPTION_DELAY_MS`, exported as
-`BootstrapView.launch_caption_delay_ms`; hosts own their clocks and fades.
+The GTK window predating the GPU UI still shows `BootstrapView.launch_caption`
+after `launch_caption_delay_ms` instead of the bar.
 
 The first frame follows normal document and raster admission with the full scene.
 An already prepared drawing supplies its first surface presentation without

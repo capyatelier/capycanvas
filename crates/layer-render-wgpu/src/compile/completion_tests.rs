@@ -251,9 +251,11 @@ fn a_required_compile_that_keeps_failing_gives_up_and_fails_only_that_recipe() {
         assert!(queue.take(Instant::now(),true).is_none(),"attempt {attempt} retried before its backoff");
         assert!(queue.wake_in(Instant::now()).is_some_and(|wait| wait<=retry_delay(attempt)),"compile threads sleep until the retry");
         assert!(queue.check(owner).is_ok());
+        assert_eq!(queue.pending(owner),1,"attempt {attempt} still counts as pending");
     }
     let job=queue.take(Instant::now()+Duration::from_secs(3600),true).unwrap();
     queue.finish(job.key,job.class,job.independent,Err(Failed::Durable("internal".into())));
     assert!(!queue.entries.contains_key(&Key::Job(1)));
+    assert_eq!(queue.pending(owner),0,"the final failure counts as done");
     assert!(queue.check(owner).unwrap_err().to_string().contains("internal"));
 }

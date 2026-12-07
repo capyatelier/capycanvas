@@ -22,15 +22,16 @@ pub fn enqueue_compiler_failure(renderer: &WgpuRasterizer, cause: &'static str) 
     result
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StartupProgress {
     pub canvas_ready: bool,
     pub brush_ready: bool,
     pub brush_unavailable: bool,
     pub complete: bool,
+    pub shaders: f32,
 }
 impl StartupProgress {
-    pub const COMPLETE: Self = Self { canvas_ready: true, brush_ready: true, brush_unavailable: false, complete: true };
+    pub const COMPLETE: Self = Self { canvas_ready: true, brush_ready: true, brush_unavailable: false, complete: true, shaders: 1.0 };
 }
 /// Only changes that can require different pipelines invalidate readiness.
 /// Ordinary raster/parameter edits reuse their prepared dependencies. The
@@ -396,6 +397,8 @@ pub(super) struct Startup {
     pub(super) finished: bool,
     pub(super) brush_ready: bool,
     pub(super) brush_unavailable: bool,
+    shader_peak: usize,
+    shaders: f32,
 }
 #[derive(PartialEq, Eq)]
 pub struct ShaderBrushKey {
@@ -458,6 +461,8 @@ impl Startup {
             finished: false,
             brush_ready: false,
             brush_unavailable: false,
+            shader_peak: 0,
+            shaders: 0.0,
         })
     }
     /// Pipelines a selected tool draws with, compiled before pen-down.
@@ -819,11 +824,17 @@ impl WgpuRasterizer {
         if startup.finished && !was_finished {
             startup.compiler.save();
         }
+        let pending = startup.compiler.pending();
+        startup.shader_peak = startup.shader_peak.max(pending);
+        if startup.shader_peak > 0 {
+            startup.shaders = startup.shaders.max(1.0 - pending as f32 / startup.shader_peak as f32);
+        }
         let progress = StartupProgress {
             canvas_ready,
             brush_ready,
             brush_unavailable: startup.brush_unavailable,
             complete: startup.finished,
+            shaders: if startup.finished || startup.brush_unavailable && pending == 0 { 1.0 } else { startup.shaders },
         };
         if canvas_ready && self.scene.is_none() {
             self.scene = Some(scene::Scene::new(self)?);
@@ -1482,6 +1493,7 @@ mod gpu_tests {
         assert!(r.compilation.check().is_ok(), "a failed kernel must not fail the renderer");
         let progress = r.poll_startup().unwrap();
         assert!(!progress.brush_ready && progress.brush_unavailable, "{progress:?}");
+        assert_eq!(progress.shaders, 1.0, "a failed kernel counts as done for the launch bar");
         assert_eq!(r.frame_demand(), layer_render::FrameDemand::Wait, "the failed brush waits without spinning");
         let healthy = Deferred::new(|| 3u32);
         assert!(!r.compilation.require([&healthy], BRUSH));

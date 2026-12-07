@@ -206,7 +206,7 @@ mod tests {
         assert_eq!(icon.compute_bounds(&window).unwrap(), bounds, "caption reveal keeps the mark centered");
         geometry();
         capture("launch-after-caption.png");
-        let view = layer_ui::LaunchView {visible: false, finished: true, revealing: true, frame: None};
+        let view = layer_ui::LaunchView {visible: false, finished: true, revealing: true, frame: None, progress: 1.0};
         splash.update(view, &localization);
         assert!(splash.root.reveals_child() && splash.root.can_target(), "readiness does not reveal an unpainted editor");
         assert!(splash.paint.borrow().is_some());

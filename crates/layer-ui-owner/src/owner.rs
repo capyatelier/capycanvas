@@ -729,6 +729,7 @@ struct OwnerRuntime {
     last_window_title: String,
     last_unsaved_work: bool,
     launch_probe_emitted: bool,
+    launch_progress: f32,
     awaiting_document_frame: Option<u64>,
     non_canvas_focus: Arc<AtomicBool>,
     drawing_tabs: DrawingTabStore<RenderWorker>,
@@ -1328,6 +1329,22 @@ impl OwnerRuntime {
         }
     }
 
+    fn startup_shaders(&self) -> f32 {
+        self.session.engine().backend().startup.shaders.min(layer_ui::LAUNCH_PROGRESS_CAP)
+    }
+
+    fn launch_progress_due(&self) -> bool {
+        !self.session.launch_state(self.launch_readiness()).finished && self.startup_shaders() > self.launch_progress
+    }
+
+    fn publish_launch_progress(&mut self) {
+        if self.launch_progress_due() {
+            self.launch_progress = self.startup_shaders();
+            let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() };
+            self.publish_snapshot(change, SnapshotSource::Change);
+        }
+    }
+
     fn launch_request_due(&self) -> bool {
         let frame = self.session.launch_state(self.launch_readiness()).frame;
         self.session.engine().backend().launch_request_due(frame)
@@ -1346,6 +1363,7 @@ impl OwnerRuntime {
         };
         if self.needs_present
             || self.launch_request_due()
+            || self.launch_progress_due()
             || self.session.holding_input()
             || self
                 .awaiting_document_frame
@@ -1581,6 +1599,7 @@ impl OwnerRuntime {
         let mut next = self.snapshot.publish_session_with_proof(&mut self.session, change, self.action_seq,
             Some(proof), |session| self.proof.sync(session));
         next.display_headroom = headroom;
+        next.launch.progress = if next.launch.finished { 1.0 } else { self.launch_progress };
         self.sync_tabs_snapshot(&mut next);
         self.snapshot = next;
         self.remember_theme();
@@ -2428,6 +2447,7 @@ impl OwnerRuntime {
             Err(error) => return self.stop_canvas(error),
         };
         self.waiting_for_worker = !ready;
+        self.publish_launch_progress();
         let renderer = self.session.renderer_mut();
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
@@ -3146,6 +3166,7 @@ impl OwnerRuntime {
             last_window_title: String::new(),
             last_unsaved_work: false,
             launch_probe_emitted: false,
+            launch_progress: 0.0,
             awaiting_document_frame: None,
             non_canvas_focus: init.non_canvas_focus,
             chrome: init.chrome,
@@ -3971,6 +3992,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.waiting_for_worker = false;
             self.rt.needs_present = true;
         }
+        self.rt.publish_launch_progress();
     }
 
     fn now_ns(&self) -> u64 {
@@ -4519,6 +4541,21 @@ mod tests {
         owner.turn();
         assert_eq!(owner.worker.take_launch_requests().into_iter().flatten().count(), 1, "that frame requests the launch frame");
         owner.settle(64);
+    }
+
+    #[test]
+    fn launch_progress_follows_the_reported_shader_compiles_and_never_goes_back() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.show_drawing();
+        owner.deliver();
+        let mut seen = vec![owner.runtime().snapshot.launch.progress];
+        for shaders in [0.25, 0.5, 0.4, 0.75, 1.0] {
+            owner.worker.report_startup(layer_render_wgpu::StartupProgress { shaders, ..Default::default() });
+            owner.settle(64);
+            seen.push(owner.runtime().snapshot.launch.progress);
+        }
+        assert_eq!(seen, [0.0, 0.25, 0.5, 0.5, 0.75, layer_ui::LAUNCH_PROGRESS_CAP]);
     }
 
     #[test]
