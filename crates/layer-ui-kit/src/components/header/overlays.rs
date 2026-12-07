@@ -360,7 +360,7 @@ pub struct FloatingPad {
 impl<I, K> FloatingPanel<'_, I, K> {
     fn header_height(theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
-        (m.typography.caption.line_height + m.typography.header.line_height).max(m.control_height) + m.spacing.sm
+        (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + m.spacing.sm
     }
 
     fn frame(theme: &CapyTheme, bounds: Rect) -> DialogFrame {
@@ -813,7 +813,7 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
     let m = &theme.metrics;
-    let (caption, heading) = (m.typography.caption, m.typography.header);
+    let (caption, heading) = (m.display.eyebrow, m.display.brush_name);
     let header_height = FloatingPanel::<I, K>::header_height(theme);
     let [header_slot, footer_height] = panel.slots(theme);
     let layout = FloatingPanel::<I, K>::frame(theme, panel.bounds).layout([header_slot, panel.bounds.height, footer_height]);

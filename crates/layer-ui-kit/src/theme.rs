@@ -27,12 +27,26 @@ use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     BOXED_LIST_METRICS, Bounds, BoxedListMetrics, FIELD_METRICS, FieldMetrics, PANEL_CONTENT_INSET, SEGMENTED_METRICS, SegmentedMetrics, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
     SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, TOOLBAR_SLIDER_PAINT, Theme, ThemePalette,
-    UI_TEXT_PX, squircle_radius,
+    CORNER_FIT, UI_TEXT_PX, squircle_radius,
 };
 
 const ALERT_RADIUS: f32 = 18.0;
 const BODY_LINE_SCALE: f32 = 1.4;
 pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
+pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
+const ADW_WINDOW_BG: [Color; 2] = [Color::rgba(0xfa as f32 / 255.0, 0xfa as f32 / 255.0, 0xfb as f32 / 255.0, 1.0), Color::rgba(0x22 as f32 / 255.0, 0x22 as f32 / 255.0, 0x26 as f32 / 255.0, 1.0)];
+const PILL_RADIUS: f32 = 999.0;
+const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
+const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
+const HIGH_CONTRAST_DISABLED_OPACITY: f32 = 0.40;
+const HIGH_CONTRAST_DIM_OPACITY: f32 = 0.90;
+const SWITCH_TRACK_ALPHA: [f32; 2] = [0.15, 0.20];
+const SCROLLBAR_THUMB_ALPHA: [f32; 3] = [0.20, 0.40, 0.60];
+const SCROLLBAR_TRACK_HOVER_ALPHA: f32 = 0.10;
+const CHIP_FILL_ALPHA: f32 = 0.08;
+const ACCENT_BUTTON_HOVER_ALPHA: f32 = 0.10;
+const ACCENT_BUTTON_PRESS_SHADE: Color = Color::rgba(0.0, 0.0, 6.0 / 255.0, 0.20);
+const DESTRUCTIVE_BUTTON_FILL_ALPHA: [f32; 3] = [0.15, 0.20, 0.35];
 const NO_SHADOW: Shadow = Shadow { color: Color::TRANSPARENT, offset: [0.0, 0.0], blur_radius: 0.0 };
 
 pub const CAPY_ICONS: IconNames = IconNames {
@@ -185,6 +199,7 @@ pub struct CapyPalette {
     pub brush_pad_fill: Color,
     pub proof_secondary_arc: Color,
     pub swipe_destructive_fill: Color,
+    pub swipe_ground: Color,
     pub marker_outer_ring: Color,
     pub marker_inner_ring: Color,
     pub default_swatch_fallback: Color,
@@ -276,6 +291,7 @@ impl CapyPalette {
             brush_pad_fill: BRUSH_PAD_PAPER,
             proof_secondary_arc: relationship,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
+            swipe_ground: ADW_WINDOW_BG[dark as usize],
             marker_outer_ring: Color::rgba(0.0, 0.0, 0.0, 0.5),
             marker_inner_ring: Color::WHITE,
             default_swatch_fallback: secondary_text,
@@ -350,6 +366,7 @@ impl CapyPalette {
             brush_pad_fill: BRUSH_PAD_PAPER,
             proof_secondary_arc: c.destructive,
             swipe_destructive_fill: SWIPE_DESTRUCTIVE_FILL,
+            swipe_ground: c.surface_strip,
             marker_outer_ring: c.shadow.with_alpha(0.5),
             marker_inner_ring: c.accent_fg,
             default_swatch_fallback: c.secondary_text,
@@ -442,6 +459,7 @@ pub struct FormMetrics {
     pub field_height: f32,
     pub field_radius: f32,
     pub dim_opacity: f32,
+    pub affix_opacity: f32,
     pub disabled_opacity: f32,
     pub sheet_margin: f32,
     pub sheet_gap: f32,
@@ -451,8 +469,11 @@ pub struct FormMetrics {
     pub sheet_width: f32,
     pub footer_pad: [f32; 3],
     pub footer_gap: f32,
+    pub footer_button_pad: f32,
+    pub chip_height: f32,
     pub spin_pad: f32,
     pub entry_pad: f32,
+    pub alert_entry_pad: f32,
     pub check_box: [f32; 3],
     pub check_gap: f32,
     pub check_pad: f32,
@@ -520,8 +541,9 @@ impl FormMetrics {
         switch_size: [46.0, 26.0],
         switch_knob: 20.0,
         field_height: FIELD_METRICS.dialog_height,
-        field_radius: FIELD_METRICS.dialog_radius,
+        field_radius: PANEL_CONTROL_METRICS.control_radius * CORNER_FIT,
         dim_opacity: 0.55,
+        affix_opacity: 0.62,
         disabled_opacity: FIELD_METRICS.disabled_opacity,
         sheet_margin: 18.0,
         sheet_gap: 12.0,
@@ -530,12 +552,15 @@ impl FormMetrics {
         sheet_width: 360.0,
         footer_pad: [0.0, 20.0, 20.0],
         footer_gap: 8.0,
+        footer_button_pad: 16.0,
+        chip_height: 24.0,
         alert_spacing: [
             ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },
             ctk::AlertSpacing { inset: 18.0, top: 24.0, heading_body: 6.0, before_child: [18.0, 14.0], before_responses: 18.0 },
         ],
-        spin_pad: 7.0,
+        spin_pad: 10.0,
         entry_pad: 9.0,
+        alert_entry_pad: 10.0,
         check_box: [20.0, 6.0, 14.0],
         check_gap: 4.0,
         check_pad: 3.0,
@@ -578,8 +603,36 @@ impl FormMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DisplayType {
+    pub title2: TypeStyle,
+    pub title4: TypeStyle,
+    pub subtitle: TypeStyle,
+    pub badge: TypeStyle,
+    pub brush_name: TypeStyle,
+    pub eyebrow: TypeStyle,
+    pub hex: TypeStyle,
+    pub battery: TypeStyle,
+    pub battery_full: TypeStyle,
+}
+
+impl DisplayType {
+    pub const DEFAULT: Self = Self {
+        title2: TypeStyle { size: UI_TEXT_PX * 1.36, line_height: 26.0, weight: 800.0 },
+        title4: TypeStyle { size: UI_TEXT_PX * 1.18, line_height: 22.0, weight: 700.0 },
+        subtitle: TypeStyle { size: UI_TEXT_PX / 1.2, line_height: 15.0, weight: 400.0 },
+        badge: TypeStyle { size: UI_TEXT_PX * 0.85, line_height: 16.0, weight: 600.0 },
+        brush_name: TypeStyle { size: 14.0, line_height: 18.0, weight: 700.0 },
+        eyebrow: TypeStyle { size: 10.5, line_height: 14.0, weight: 400.0 },
+        hex: TypeStyle { size: UI_TEXT_PX * 1.6, line_height: 30.0, weight: 500.0 },
+        battery: TypeStyle { size: 11.0, line_height: 14.0, weight: 700.0 },
+        battery_full: TypeStyle { size: 10.0, line_height: 14.0, weight: 700.0 },
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyMetrics {
     pub typography: TypographyTokens,
+    pub display: DisplayType,
     pub spacing: SpacingTokens,
     pub radius: RadiusTokens,
     pub border: BorderTokens,
@@ -677,6 +730,7 @@ impl CapyMetrics {
         };
         Self {
             typography,
+            display: DisplayType::DEFAULT,
             spacing,
             radius: RadiusTokens { control: m.control_radius, surface: SURFACE_RADIUS, corner_shape: ShapeKind::Squircle, ..base.radius },
             border: base.border,
@@ -778,6 +832,7 @@ pub enum CapyButton {
     ListRow,
     CompactAction,
     PanelAction,
+    Chip,
     Raised,
     AlertControl,
     Suggested,
@@ -989,6 +1044,9 @@ impl CapyTheme {
 
     pub const fn with_high_contrast(mut self, high_contrast: bool) -> Self {
         self.high_contrast = high_contrast;
+        let defaults = FormMetrics::ADWAITA;
+        self.metrics.form.disabled_opacity = if high_contrast { HIGH_CONTRAST_DISABLED_OPACITY } else { defaults.disabled_opacity };
+        self.metrics.form.dim_opacity = if high_contrast { HIGH_CONTRAST_DIM_OPACITY } else { defaults.dim_opacity };
         self
     }
 
@@ -1016,7 +1074,8 @@ impl CapyTheme {
 
     pub(crate) const fn high_contrast_border(&self) -> Border {
         if self.high_contrast {
-            self.std_border(self.palette.border)
+            let text = self.palette.text;
+            self.std_border(text.with_alpha(text.0[3] * HIGH_CONTRAST_BORDER_ALPHA))
         } else {
             Border::NONE
         }
@@ -1106,6 +1165,7 @@ impl ButtonCatalog for CapyTheme {
         };
         let (hover_a, press_a) = match class {
             CapyButton::Header | CapyButton::PaneHeader => (0.10, 0.16),
+            CapyButton::Standard => (FLAT_BUTTON_TINT[0], FLAT_BUTTON_TINT[1]),
             _ => (0.08, 0.16),
         };
         match class {
@@ -1115,17 +1175,17 @@ impl ButtonCatalog for CapyTheme {
                 set_fg(&mut s, c.accent_fg);
                 s.text = t.header;
                 if class == CapyButton::Suggested {
-                    s.shape = ShapeKind::Circle;
-                    s.radius = m.form.field_radius;
-                    s.pad_x = m.form.row_pad[0] + 3.0;
+                    s.text = t.label;
+                    s.pad_x = m.form.footer_button_pad;
                 } else if class == CapyButton::ResponseSuggested {
                     s.shape = ShapeKind::Circle;
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
                 }
             }
             CapyButton::Destructive => {
-                s.fill = c.destructive_fill;
-                s.border = self.std_border(c.destructive);
+                let [rest, hover, press] = DESTRUCTIVE_BUTTON_FILL_ALPHA;
+                s.fill = c.destructive.with_alpha(if pre { press } else if hov { hover } else { rest });
+                s.border = if self.high_contrast { self.std_border(c.destructive) } else { Border::NONE };
                 set_fg(&mut s, c.destructive);
                 s.text = t.header;
             }
@@ -1199,6 +1259,17 @@ impl ButtonCatalog for CapyTheme {
             CapyButton::PanelAction => {
                 s.fill = if sel { c.selection } else { c.control_fill };
             }
+            CapyButton::Chip => {
+                s.shape = ShapeKind::Circle;
+                s.radius = PILL_RADIUS;
+                s.pad_x = m.spacing.xl;
+                if sel {
+                    s.fill = c.accent;
+                    set_fg(&mut s, c.accent_fg);
+                } else {
+                    s.fill = c.text.with_alpha(c.text.0[3] * CHIP_FILL_ALPHA);
+                }
+            }
             CapyButton::CompactAction => {
                 s.pad_x = m.spacing.sm;
             }
@@ -1218,10 +1289,15 @@ impl ButtonCatalog for CapyTheme {
                     _ if hov => c.alert_controls[1],
                     _ => c.alert_controls[0],
                 };
-                s.shape = ShapeKind::Circle;
-                s.radius = m.form.field_radius;
-                s.text = t.header;
-                s.pad_x = m.form.row_pad[0] + 3.0;
+                if matches!(class, CapyButton::Raised | CapyButton::AlertControl) {
+                    s.text = t.label;
+                    s.pad_x = m.form.footer_button_pad;
+                } else {
+                    s.shape = ShapeKind::Circle;
+                    s.radius = m.form.field_radius;
+                    s.text = t.header;
+                    s.pad_x = m.form.row_pad[0] + 3.0;
+                }
                 if class == CapyButton::WindowClose {
                     s.radius = m.form.close_diameter * 0.5;
                 } else if class == CapyButton::Response {
@@ -1235,13 +1311,13 @@ impl ButtonCatalog for CapyTheme {
         if dis {
             let fade = |color: Color| color.with_alpha(color.0[3] * m.form.disabled_opacity);
             (s.text_color, s.icon_color, s.fill) = (fade(s.text_color), fade(s.icon_color), fade(s.fill));
-        } else if matches!(class, CapyButton::Accent | CapyButton::Suggested | CapyButton::ResponseSuggested) {
+        } else if matches!(class, CapyButton::Accent | CapyButton::Suggested | CapyButton::ResponseSuggested) || (class == CapyButton::Chip && sel) {
             if pre {
-                s.fill = alpha_over(s.fill, c.accent_fg, 0.16);
+                s.fill = alpha_over(s.fill, ACCENT_BUTTON_PRESS_SHADE, ACCENT_BUTTON_PRESS_SHADE.0[3]);
             } else if hov {
-                s.fill = alpha_over(s.fill, c.accent_fg, 0.08);
+                s.fill = alpha_over(s.fill, c.accent_fg, ACCENT_BUTTON_HOVER_ALPHA);
             }
-        } else if sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response) {
+        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response)) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {
@@ -1277,7 +1353,7 @@ impl SliderCatalog for CapyTheme {
                 s.track_height = 4.0;
                 s.track_fill = self.state_tint(c.text_input_fill, state, 0.08, 0.16);
                 s.track_filled = if state.contains(Interaction::DISABLED) {
-                    neutral_fill.with_alpha(0.35)
+                    neutral_fill.with_alpha(m.form.disabled_opacity)
                 } else {
                     neutral_fill
                 };
@@ -1320,7 +1396,16 @@ impl ToggleCatalog for CapyTheme {
     fn toggle_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ToggleStyle {
         let mut s = self.ctk_base().toggle_style(DefaultClass, tone, state);
         let c = &self.palette;
-        if !state.contains(Interaction::SELECTED) {
+        if state.contains(Interaction::SELECTED) {
+            if state.contains(Interaction::DISABLED) {
+                s.track_fill = c.accent.with_alpha(self.metrics.form.disabled_opacity);
+            }
+        } else if self.high_contrast {
+            s.track_fill = c.text.with_alpha(c.text.0[3] * HIGH_CONTRAST_SWITCH_ALPHA);
+        } else if state.contains(Interaction::HOVER) && !state.intersects(Interaction::PRESSED | Interaction::DISABLED) {
+            let [rest, hover] = SWITCH_TRACK_ALPHA;
+            s.track_fill = c.switch_track.with_alpha(c.switch_track.0[3] * hover / rest);
+        } else {
             s.track_fill = self.state_tint(c.switch_track, state, 0.08, 0.16);
         }
         s.focus_ring = self.focus_ring(state);
@@ -1385,7 +1470,7 @@ impl SegmentedCatalog for CapyTheme {
         s.container_fill = Color::TRANSPARENT;
         s.container_border = Border::NONE;
         s.pad = 0.0;
-        s.gap = if class == CapySegmented::Flat { m.spacing.separator + 2.0 } else { m.spacing.xs };
+        s.gap = if class == CapySegmented::Flat { m.spacing.separator + 2.0 } else { 0.0 };
         s.item_radius = m.radius.control;
         s.focus_ring = self.focus_ring(state);
         if class == CapySegmented::Well {
@@ -1395,15 +1480,16 @@ impl SegmentedCatalog for CapyTheme {
             s.pad = m.segmented.well_pad;
             s.gap = 0.0;
             s.item_fill = if state.contains(Interaction::DISABLED) { Color::TRANSPARENT }
+                else if selected && state.contains(Interaction::HOVER) && !state.contains(Interaction::PRESSED) { c.header_selection_hover }
                 else if selected { self.state_tint(c.header_selection, state, 0.0, 0.08) }
                 else { self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16) };
-            s.text_color = c.view_foreground;
-            s.icon_color = c.view_foreground;
+            s.text_color = c.text;
+            s.icon_color = c.text;
             s.text = m.typography.label;
             return s;
         }
         if state.contains(Interaction::DISABLED) {
-            s.item_fill = c.control_fill.with_alpha(0.25);
+            s.item_fill = c.native_control_fill.with_alpha(c.native_control_fill.0[3] * m.form.disabled_opacity);
         } else if state.contains(Interaction::SELECTED) {
             let selected = if class == CapySegmented::Flat { c.native_control_fill } else { c.selection };
             s.item_fill = self.state_tint(selected, state, 0.08, 0.16);
@@ -1412,7 +1498,10 @@ impl SegmentedCatalog for CapyTheme {
             s.item_fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
             s.text_color = c.text;
         }
-        s.text = if class == CapySegmented::Flat { m.typography.header } else { m.typography.body };
+        s.text = m.typography.header;
+        if state.contains(Interaction::SELECTED) {
+            s.item_border = self.high_contrast_border();
+        }
         s
     }
 }
@@ -1484,7 +1573,7 @@ impl MenuButtonCatalog for CapyTheme {
                 s.metrics.pad_x = m.form.flat_menu_pad;
             }
             CapyMenuButton::PaletteSelector => {
-                s.fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
+                s.fill = self.flat_tint(state);
                 s.border = Border::NONE;
                 s.text = m.typography.body;
                 s.metrics.chevron_size = m.icon.sm;
@@ -1511,26 +1600,27 @@ impl TextInputCatalog for CapyTheme {
             CapyTextInput::Alert => self.dialog_field_fill(),
             CapyTextInput::Spin => Color::TRANSPARENT,
         };
-        let ink = if class == CapyTextInput::Field { c.text } else { c.view_foreground };
+        let ink = if matches!(class, CapyTextInput::Field | CapyTextInput::Alert) { c.text } else { c.view_foreground };
         let [red, green, blue] = f.error_color.map(|channel| channel as f32 / 255.0);
         TextInputStyle {
             fill: dim(fill),
-            border: Border::NONE,
+            border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
-            radius: if dialog { squircle_radius(f.dialog_radius) } else { m.radius.control },
+            radius: if dialog && class != CapyTextInput::Alert { squircle_radius(f.dialog_radius) } else { m.radius.control },
             icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
             clear: (kind == TextFieldKind::Search).then_some(("edit-clear-symbolic", f.icon_size)),
             text_color: dim(ink),
-            placeholder_color: dim(c.secondary_text),
+            placeholder_color: dim(ink.with_alpha(ink.0[3] * m.form.dim_opacity)),
             selection_fill: c.accent.with_alpha(f.selection_opacity),
             preedit_color: c.accent,
             caret_color: ink,
             caret_width: f.caret_width,
             text: m.typography.body,
             pad_x: match class {
-                CapyTextInput::Field => m.spacing.sm,
+                CapyTextInput::Field => PANEL_CONTROL_METRICS.field_padding,
                 CapyTextInput::Spin => m.form.spin_pad,
-                CapyTextInput::Page | CapyTextInput::Alert => m.form.entry_pad,
+                CapyTextInput::Page => m.form.entry_pad,
+                CapyTextInput::Alert => m.form.alert_entry_pad,
             },
             height: if dialog { f.dialog_height } else { m.control_height },
             focus_ring: (class != CapyTextInput::Spin).then(|| self.field_focus_ring(state)).flatten(),
@@ -1581,6 +1671,9 @@ impl TabBarCatalog for CapyTheme {
                     Color::TRANSPARENT
                 };
                 s.tab_fill = self.state_tint(base, state, hov_a, pre_a);
+                if sel {
+                    s.tab_border = self.high_contrast_border();
+                }
                 s.text_color = c.text;
                 s.text = m.typography.body;
             }
@@ -1605,8 +1698,13 @@ impl ScrollbarCatalog for CapyTheme {
     }
     fn panel_scrollbar_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> ScrollbarStyle {
         let expanded = state.is_hovered() || state.is_pressed();
+        let ink = |alpha: f32| self.palette.text.with_alpha(self.palette.text.0[3] * alpha);
+        let [rest, hover, press] = SCROLLBAR_THUMB_ALPHA;
         ScrollbarStyle { end_inset: 9., edge_inset: if expanded { 8. } else { 4. }, min_length: 40.,
-            thickness: if expanded { 8. } else { 3. }, ..self.scrollbar_style(class, tone, state) }
+            thickness: if expanded { 8. } else { 3. },
+            thumb_fill: ink(if state.is_pressed() { press } else if state.is_hovered() { hover } else { rest }),
+            track_fill: if expanded { ink(SCROLLBAR_TRACK_HOVER_ALPHA) } else { Color::TRANSPARENT },
+            ..self.scrollbar_style(class, tone, state) }
     }
 
 }
@@ -1733,7 +1831,7 @@ impl DialogCatalog for CapyTheme {
         ];
         s.highlight = self.palette.dialog_highlight;
         if class == CapyDialog::Modal {
-            s.heading = self.metrics.typography.title;
+            s.heading = self.metrics.display.title4;
             s.heading_color = self.palette.text;
         }
         if class == CapyDialog::Sheet { s.scrim = Color::TRANSPARENT; }

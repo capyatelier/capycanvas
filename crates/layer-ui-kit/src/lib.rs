@@ -459,10 +459,13 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let entry = |class| theme.text_input_style(class, ctk::TextFieldKind::Text, SurfaceTone::Opaque, Interaction::NONE);
             let page_button = theme.button_style(CapyButton::Raised, SurfaceTone::Opaque, Interaction::NONE).fill;
-            for (input, fill) in [(CapyTextInput::Page, page_button), (CapyTextInput::Alert, theme.dialog_field_fill())] {
+            let alert_pad = theme.metrics.form.alert_entry_pad;
+            for (input, fill, radius, pad) in [
+                (CapyTextInput::Page, page_button, layer_ui::squircle_radius(f.dialog_radius), 9.0),
+                (CapyTextInput::Alert, theme.dialog_field_fill(), theme.metrics.radius.control, alert_pad),
+            ] {
                 let style = entry(input);
-                assert_eq!((style.fill, style.border, style.radius, style.pad_x, style.height),
-                    (fill, ctk::Border::NONE, layer_ui::squircle_radius(f.dialog_radius), 9.0, f.dialog_height));
+                assert_eq!((style.fill, style.border, style.radius, style.pad_x, style.height), (fill, ctk::Border::NONE, radius, pad, f.dialog_height));
             }
             let text = theme.palette.text;
             assert_eq!(theme.dialog_field_fill(), text.with_alpha(text.0[3] * f.fill_opacity));

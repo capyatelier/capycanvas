@@ -9,7 +9,7 @@ use layer_ui::{LayerConnection, LayerDropPosition, LayerRelationKind, LayerState
 
 use crate::CapyMetrics;
 use crate::metrics::layers as lm;
-use crate::theme::{CapyTextInput, CapyTheme};
+use crate::theme::{CapyTextInput, CapyTheme, LIST_ROW_TINT};
 
 pub const LAYER_TYPE_BADGE_SIZE: f32 = 14.0;
 pub const LAYER_TYPE_BADGE_ICON: f32 = 12.0;
@@ -445,13 +445,11 @@ pub fn paint_layer_connections_mode<T, O>(
     }
 }
 
-pub(super) fn mix_opaque(base: Color, tint: Color, t: f32) -> Color {
+pub(super) fn mix(base: Color, tint: Color, t: f32) -> Color {
     let mut out = base;
-    let inv = 1.0 - t;
-    out.0[0] = base.0[0] * inv + tint.0[0] * t;
-    out.0[1] = base.0[1] * inv + tint.0[1] * t;
-    out.0[2] = base.0[2] * inv + tint.0[2] * t;
-    out.0[3] = 1.0;
+    for channel in 0..4 {
+        out.0[channel] = base.0[channel] * (1.0 - t) + tint.0[channel] * t;
+    }
     out
 }
 
@@ -469,12 +467,13 @@ pub fn paint_layer_row_frame<T, O>(
     state: Interaction,
 ) {
     let c = &theme.palette;
+    let [hover, press] = LIST_ROW_TINT;
     let fill = if state.contains(Interaction::SELECTED) {
-        theme.state_tint(c.selection, state, 0.025, 0.04)
+        theme.state_tint(c.selection, state, 0.0, press)
     } else if state.contains(Interaction::PRESSED) {
-        c.text.with_alpha(0.10)
+        c.text.with_alpha(press)
     } else if state.contains(Interaction::HOVER) {
-        c.text.with_alpha(0.05)
+        c.text.with_alpha(hover)
     } else {
         Color::TRANSPARENT
     };
@@ -585,7 +584,7 @@ pub fn paint_paper_tile<T, O>(
     ring: impl Hash, editing: bool, state: Interaction,
 ) {
     let c = &theme.palette;
-    tile_background(ctx, theme, rect, Some(mix_opaque(c.panel_opaque, c.text, 0.14)));
+    tile_background(ctx, theme, rect, Some(mix(c.panel_opaque, c.text, 0.14)));
     tile_state(ctx, theme, rect, &ring, state);
     if texture_id.is_some() {
         tile_content(ctx, theme, rect, texture_id, Color::WHITE, None);
@@ -605,10 +604,11 @@ pub fn paint_add_paper_row<T, O>(
 ) {
     let c = &theme.palette;
     let m = &theme.metrics;
+    let [hover, press] = LIST_ROW_TINT;
     let fill = if state.contains(Interaction::PRESSED) {
-        c.text.with_alpha(0.12)
+        c.text.with_alpha(press)
     } else if state.contains(Interaction::HOVER) {
-        c.text.with_alpha(0.06)
+        c.text.with_alpha(hover)
     } else {
         Color::TRANSPARENT
     };
@@ -840,21 +840,12 @@ pub fn paint_layer_drop_hint<T, O>(
         }
         LayerDropPosition::Into => {
             ctx.declare(row_rect)
-                .fill(accent.with_alpha(0.08))
-                .radii(Radii::ZERO)
-                .finish();
-            ctx.declare(row_rect)
                 .radii(Radii::ZERO)
                 .stroke(accent, 2.0, 0.0, StrokeAlign::Inside)
                 .finish();
         }
         LayerDropPosition::Attach => {
             let radii = Radii::uniform(lm::THUMB_RADIUS);
-            ctx.declare(thumb_rect)
-                .fill(accent.with_alpha(0.12))
-                .radii(radii)
-                .shape(theme.metrics.radius.corner_shape)
-                .finish();
             ctx.declare(thumb_rect)
                 .radii(radii)
                 .shape(theme.metrics.radius.corner_shape)

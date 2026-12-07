@@ -16,7 +16,9 @@ use crate::color_shaders::{ColorControlKind, color_control_cmd};
 use crate::metrics::{adjustments as am, properties as prm, sizes as sm, stats as stm};
 use crate::theme::{CapyCheckbox, CapyMenuButton, CapySeparator, CapyTheme};
 
-pub const SWATCH_TILE_RADIUS: f32 = 4.0;
+pub const SWATCH_TILE_RADIUS: f32 = layer_ui::PANEL_CONTROL_METRICS.control_radius;
+pub(crate) const PALETTE_TILE_HOVER_ALPHA: f32 = 0.08;
+const PALETTE_ADD_RADIUS_EXTRA: f32 = 3.0;
 pub const PALETTE_TILE_INSET: f32 = 3.0;
 const PALETTE_ADD_ICON: &str = "list-add-symbolic";
 pub const SWATCH_FG_HALO: f32 = 3.0;
@@ -1021,7 +1023,8 @@ fn paint_swatch_outline<T, O>(
     } else if state.contains(Interaction::PRESSED) {
         (c.accent, 2.0, 0.0, StrokeAlign::Inside)
     } else if state.contains(Interaction::HOVER) {
-        (c.text.with_alpha(0.55), 1.5, 0.0, StrokeAlign::Inside)
+        ctx.declare(rect).radii(radii).shape(shape).fill(c.text.with_alpha(PALETTE_TILE_HOVER_ALPHA)).finish();
+        return;
     } else { return; };
     ctx.declare(rect).radii(radii).shape(shape).stroke(color, width, offset, align).finish();
 }
@@ -1061,17 +1064,13 @@ pub fn paint_palette_add_tile<T, O>(
     let disabled = state.contains(Interaction::DISABLED);
     let fill = if disabled {
         c.text_input_fill.with_alpha(0.45)
-    } else if state.contains(Interaction::PRESSED) {
-        c.control_active
-    } else if state.contains(Interaction::HOVER) {
-        c.control_hover
     } else {
-        c.text_input_fill
+        theme.state_tint(c.text_input_fill, state, 0.08, 0.16)
     };
     let ink = if disabled { c.secondary_text.with_alpha(0.42) } else { c.text };
     ctx.declare(inner)
         .fill(fill)
-        .radius(m.radius.control)
+        .radius(layer_ui::squircle_radius(m.radius.control * layer_ui::CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
         .shape(ShapeKind::Squircle)
         .finish();
     ctx.declare(inner)
@@ -1614,7 +1613,7 @@ pub fn paint_stats_chip<T, O>(
         .radius(rect.height * 0.5)
         .finish();
     ctx.declare(rect.inset(Edges::all(2.0)))
-        .text(label, theme.metrics.typography.caption, ink, TextAlign::Center)
+        .text(label, theme.metrics.display.badge, ink, TextAlign::Center)
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
 }
@@ -1639,7 +1638,7 @@ fn paint_stats_metric_row<T, O>(
         .text_tabular_nums(true)
         .finish();
     let lead_width = (val_r.x - theme.metrics.spacing.sm - rect.x).max(0.);
-    let chip_width = chip.map_or(0., |(s, _)| ctx.measure_text(s, theme.metrics.typography.caption, None).width.ceil() + 10.);
+    let chip_width = chip.map_or(0., |(s, _)| ctx.measure_text(s, theme.metrics.display.badge, None).width.ceil() + 10.);
     let gap = if chip.is_some() { theme.metrics.spacing.md } else { 0. };
     let name_width = ctx.measure_text(label, ts, None).width.ceil().min((lead_width - gap - chip_width).max(0.));
     let label_rect = (name_width > 0.).then(|| Rect::new(rect.x, rect.y, name_width, rect.height));
@@ -1865,7 +1864,7 @@ fn paint_stats_section_header<T, O>(
     let gap = theme.metrics.spacing.md;
     let mut right = rect.max_x();
     if let Some((label, warning)) = chip {
-        let width = (ctx.measure_text(label, theme.metrics.typography.caption, None).width.ceil() + 10.).min(rect.width);
+        let width = (ctx.measure_text(label, theme.metrics.display.badge, None).width.ceil() + 10.).min(rect.width);
         let bounds = Rect::new(right - width, rect.y + (rect.height - STATS_CHIP_HEIGHT) * 0.5, width, STATS_CHIP_HEIGHT);
         paint_stats_chip(ctx, theme, bounds, label, warning);
         right = bounds.x - gap;
@@ -2599,7 +2598,7 @@ mod tests {
     }
 
     #[test]
-    fn paint_palette_add_tile_paints_input_fill_with_control_radius_and_plus_icon() {
+    fn paint_palette_add_tile_paints_input_fill_with_the_control_radius_plus_three_pixels_and_plus_icon() {
         let theme = CapyTheme::dark_default();
         let cmds = paint_with(|ctx, t| {
             paint_palette_add_tile(ctx, t, Rect::new(0.0, 0.0, 34.0, 34.0), Interaction::default());
@@ -2607,7 +2606,8 @@ mod tests {
         assert!(cmds.iter().any(|c| matches!(
             c,
             DrawCmd::QuadSdf { fill, radii, shape: ShapeKind::Squircle, .. }
-                if *fill == theme.palette.text_input_fill.0 && *radii == Radii::uniform(theme.metrics.radius.control)
+                if *fill == theme.palette.text_input_fill.0
+                    && *radii == Radii::uniform(layer_ui::squircle_radius(theme.metrics.radius.control * layer_ui::CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
         )));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "list-add-symbolic" && rect.width == 14.)));
     }

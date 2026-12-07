@@ -16,7 +16,6 @@ use crate::theme::{CapyTheme, bounds_to_rect, rect_to_bounds};
 const WEDGE_ALPHA: f32 = 0.22;
 const OPACITY_LOW_ALPHA: f32 = 0.06;
 const OPACITY_HIGH_ALPHA: f32 = 0.28;
-const DISABLED_ALPHA: f32 = 0.35;
 const THUMB_BORDER_ALPHA: f32 = 0.6;
 const UNIT_ALPHA: f32 = 0.65;
 const TITLE_FONT_RATIO: f32 = 0.75;
@@ -258,7 +257,7 @@ impl BrushWedgeSlider<'_> {
         let geom = self.geom;
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.state.contains(Interaction::DISABLED);
-        let alpha_mul = if disabled { DISABLED_ALPHA } else { 1.0 };
+        let alpha_mul = if disabled { m.form.disabled_opacity } else { 1.0 };
         let scale = geom.scale;
         let paint = TOOLBAR_SLIDER_PAINT;
         let tr = geom.travel_rect;
@@ -310,7 +309,7 @@ impl BrushWedgeSlider<'_> {
 
         let base_thumb = geom.thumb_rect_at(0.0);
         let thumb_fill = if disabled {
-            c.thumb.with_alpha(DISABLED_ALPHA)
+            c.thumb.with_alpha(m.form.disabled_opacity)
         } else {
             theme.state_tint(c.thumb, self.state, 0.0, 0.16)
         };
@@ -356,7 +355,7 @@ impl BrushWedgeSlider<'_> {
         }
         if !self.geom.show_value { return; }
         let readout_metrics = toolbar_slider_readout_metrics(self.tile_style, if self.geom.vertical { Axis::Vertical } else { Axis::Horizontal }, self.value_text);
-        let alpha = if disabled { DISABLED_ALPHA } else { 1.0 };
+        let alpha = if disabled { m.form.disabled_opacity } else { 1.0 };
         let val_color = c.text.with_alpha(alpha);
         let unit_color = c.text.with_alpha(UNIT_ALPHA * alpha);
         let inset = readout_metrics.inset.min(cap.width * 0.2);

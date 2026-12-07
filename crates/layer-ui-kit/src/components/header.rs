@@ -145,7 +145,6 @@ pub fn header_clock_measured_width(text: &str, m: &CapyMetrics) -> f32 {
     (w + m.header_title_pad).ceil().max(m.header_clock_width)
 }
 
-const DISABLED_TOOL_ALPHA: f32 = 0.45;
 const DISABLED_BAR_ALPHA: f32 = 0.30;
 const CAPTION_ALPHA: f32 = 0.80;
 const TAB_CLOSE_SIZE: f32 = 24.0;
@@ -158,7 +157,7 @@ const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
 const CANVAS_BAR_CAPTION_LEADING: f32 = 12.0;
 const CANVAS_BAR_CAPTION_TRAILING: f32 = 8.0;
 const NOTICE_PAD_X: f32 = 12.0;
-const NOTICE_PAD_Y: f32 = 8.0;
+const NOTICE_PAD_Y: f32 = 6.0;
 const NOTICE_ACTION_GAP: f32 = 6.0;
 const NOTICE_ROW_GAP: f32 = 8.0;
 
@@ -176,7 +175,7 @@ fn measure_text_style(text: &str, style: TypeStyle, max_width: Option<f32>, max_
     })
 }
 
-fn bar_button_fill(theme: &CapyTheme, accent: bool, selected: bool, state: Interaction) -> Color {
+pub(crate) fn bar_button_fill(theme: &CapyTheme, accent: bool, selected: bool, state: Interaction) -> Color {
     let c = &theme.palette;
     if state.is_disabled() {
         return if accent {
@@ -226,7 +225,7 @@ pub fn paint_zen_button<T, O>(
         .min((rect.width - 2.0).max(theme.metrics.icon.sm))
         .max(theme.metrics.icon.sm);
     let tint = if state.is_disabled() {
-        theme.palette.text.with_alpha(DISABLED_TOOL_ALPHA)
+        theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity)
     } else {
         theme.palette.text
     };
@@ -252,7 +251,7 @@ fn paint_header_menu_bar<T, O>(
         let fill = ctx.transition_fill(header_menu_fill(c.text, state), style.transition);
         let radius = if compact_icon_size.is_some() { r.height * 0.5 } else { (r.height * 0.5).min(m.radius.control) };
         ctx.declare(r).radius(radius).fill(fill).focus_ring(style.focus_ring).finish();
-        let fg = if state.is_disabled() { c.text.with_alpha(DISABLED_TOOL_ALPHA) } else { c.text };
+        let fg = if state.is_disabled() { c.text.with_alpha(theme.metrics.field.disabled_opacity) } else { c.text };
         if let Some(size) = compact_icon_size {
             let size = size.min(r.height - m.spacing.lg).max(m.icon.sm);
             ctx.declare(r).icon(m.icons.menu, fg, Some(size)).finish();
@@ -739,7 +738,7 @@ pub fn paint_header_tool_tile<T, O>(
     let fill = ctx.transition_fill(target_fill, style.transition);
     ctx.declare(spec.rect).radii(radii).fill(fill).focus_ring(style.focus_ring).finish();
     let tint = if spec.state.is_disabled() {
-        c.text.with_alpha(DISABLED_TOOL_ALPHA)
+        c.text.with_alpha(theme.metrics.field.disabled_opacity)
     } else {
         c.text
     };
@@ -836,11 +835,12 @@ impl BatteryGlyph {
             let nub = Rect::new(ox + 23.0 * scale, oy + 5.0 * scale, 2.0 * scale, 4.0 * scale);
             ctx.declare(nub).radius(scale).fill(track).finish();
         }
-        let font_sz = (if percent >= 100 { 9.5 } else { 10.5 }) * scale;
+        let digits = if percent >= 100 { theme.metrics.display.battery_full } else { theme.metrics.display.battery };
+        let font_sz = digits.size * scale;
         let pct_style = TypeStyle {
             size: font_sz,
             line_height: (font_sz * 1.15).min(body.height),
-            weight: 700.0,
+            weight: digits.weight,
         };
         let label = format!("{percent}");
         ctx.declare(Rect::new(

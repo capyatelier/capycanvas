@@ -1,10 +1,10 @@
-use ctk::{ButtonCatalog, Interaction, ScrollbarCatalog, SliderCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog};
+use ctk::{DialogCatalog, Interaction, ScrollbarCatalog, SliderCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog};
 use ctk_scene::Color;
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
 use super::{Have, Row, c, fit, n};
 use crate::metrics::layers as lm;
-use crate::theme::{CapyButton, CapyClass, CapySlider};
+use crate::theme::{CapyClass, CapySlider};
 
 pub(super) fn all() -> Vec<Row> {
     let mut rows = Vec::new();
@@ -27,7 +27,7 @@ fn header() -> Vec<Row> {
     vec![
         row!("header.tool.size", ".window-bar windowcontrols button / .zen-capy min-width 36px (TILE_SIZE)", |_d| n(36.0), |d| n(d.theme.metrics.tile_size)),
         src!("header.tool.radius", ".window-bar .header-tool border-radius var(--header-radius) calc(18px*fit)", |_d| n(fit(18.0)), H, "let r = spec.rect.height * 0.5;", |d| n(fit(d.theme.metrics.tile_size * 0.5))),
-        src!("header.tool.disabled.alpha", "button:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), H, "const DISABLED_TOOL_ALPHA: f32 = 0.45;", |_d| n(0.45)),
+        src!("header.tool.disabled.alpha", "button:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), H, "c.text.with_alpha(theme.metrics.field.disabled_opacity)", |d| n(d.theme.metrics.field.disabled_opacity)),
         src!("header.tool.unavailable.alpha", "button.flat.unavailable-tool > * color alpha(currentColor,.3)", |_d| n(0.3), "components/controls.rs", "pub const UNAVAILABLE_TOOL_ALPHA: f32 = 0.30;", |_d| n(0.30)),
         src!("header.title.weight", ".document-title font-weight 600", |_d| n(600.0), H, "let style = TypeStyle { weight: 600.0, ..m.typography.body };", |_d| n(600.0)),
         row!("header.title.pad_x", ".document-title padding 6px 8px / .header-clock padding 0 8px", |_d| n(8.0), |d| n(d.theme.metrics.header_title_pad * 0.5)),
@@ -40,10 +40,10 @@ fn header() -> Vec<Row> {
         src!("header.canvasbar.caption.leading", ".canvas-action-bar-label padding 0 8px 0 12px", |_d| n(12.0), H, "const CANVAS_BAR_CAPTION_LEADING: f32 = 12.0;", |_d| n(12.0)),
         src!("header.canvasbar.caption.trailing", ".canvas-action-bar-label padding 0 8px 0 12px", |_d| n(8.0), H, "const CANVAS_BAR_CAPTION_TRAILING: f32 = 8.0;", |_d| n(8.0)),
         src!("header.canvasbar.caption.alpha", ".canvas-action-bar-label opacity .8", |_d| n(0.8), H, "const CAPTION_ALPHA: f32 = 0.80;", |_d| n(0.80)),
-        src!("header.notice.pad_y", ".canvas-notice .canvas-action-bar-label padding-top/bottom 6px", |_d| n(6.0), H, "const NOTICE_PAD_Y: f32 = 8.0;", |_d| n(8.0)),
+        src!("header.notice.pad_y", ".canvas-notice .canvas-action-bar-label padding-top/bottom 6px", |_d| n(6.0), H, "const NOTICE_PAD_Y: f32 = 6.0;", |_d| n(6.0)),
         src!("header.notice.pad_x", ".canvas-notice.text-only .canvas-action-bar-label padding-right 12px", |_d| n(12.0), H, "const NOTICE_PAD_X: f32 = 12.0;", |_d| n(12.0)),
-        row!("header.canvasbar.item.hover.fill", ".canvas-action-bar button:hover:not(:active) image(alpha(window-fg,.08))", |d| c(d.fg(0.08)), |d| c(d.theme.button_style(CapyButton::Header, SurfaceTone::Glass, Interaction::HOVER).fill)),
-        row!("header.canvasbar.item.checked.fill", ".canvas-action-bar button:checked background var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), |d| c(d.theme.button_style(CapyButton::Header, SurfaceTone::Glass, Interaction::SELECTED).fill)),
+        row!("header.canvasbar.item.hover.fill", ".canvas-action-bar button:hover:not(:active) image(alpha(window-fg,.08))", |d| c(d.fg(0.08)), |d| c(crate::components::header::bar_button_fill(&d.theme, false, false, Interaction::HOVER))),
+        row!("header.canvasbar.item.checked.fill", ".canvas-action-bar button:checked background var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), |d| c(crate::components::header::bar_button_fill(&d.theme, false, true, Interaction::SELECTED))),
         row!("header.status.radius", ".status-bubble border-radius calc(12px*fit)", |_d| n(fit(12.0)), |d| n(fit(d.theme.metrics.status_radius))),
         src!("header.status.pad_x", ".status-bubble padding 3px 10px", |_d| n(10.0), "components/surface.rs", "const STATUS_PILL_PAD_X: f32 = 10.0;", |_d| n(10.0)),
         src!("header.status.pad_y", ".status-bubble padding 3px 10px", |_d| n(3.0), "components/surface.rs", "const STATUS_PILL_PAD_Y: f32 = 3.0;", |_d| n(3.0)),
@@ -83,10 +83,10 @@ fn layers() -> Vec<Row> {
     const L: &str = "components/layer_row.rs";
     vec![
         row!("layers.row.height", ".layer-row min-height 36px + padding 2px*2", |_d| n(40.0), |d| n(d.theme.metrics.layer_row_height)),
-        src!("layers.row.selected.fill", ".layer-row.selected background var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), L, "theme.state_tint(c.selection, state, 0.025, 0.04)", |d| c(d.theme.palette.selection)),
-        src!("layers.row.selected.hover.fill", ".layer-row.selected has no hover rule (selected fill unchanged)", |d| c(d.glass(d.pal.glass.selection)), L, "theme.state_tint(c.selection, state, 0.025, 0.04)", |d| c(d.theme.state_tint(d.theme.palette.selection, Interaction::HOVER | Interaction::SELECTED, 0.025, 0.04))),
-        src!("layers.row.hover.fill", "listview > row.activatable:hover color-mix(currentColor 4%) (.layer-list ListView items)", |d| c(d.fg(0.04)), L, "c.text.with_alpha(0.05)", |d| c(d.text().with_alpha(0.05))),
-        src!("layers.row.press.fill", "listview > row.activatable:active color-mix(currentColor 8%) (.layer-list ListView items)", |d| c(d.fg(0.08)), L, "c.text.with_alpha(0.10)", |d| c(d.text().with_alpha(0.10))),
+        src!("layers.row.selected.fill", ".layer-row.selected background var(--glass-selection)", |d| c(d.glass(d.pal.glass.selection)), L, "theme.state_tint(c.selection, state, 0.0, press)", |d| c(d.theme.palette.selection)),
+        src!("layers.row.selected.hover.fill", ".layer-row.selected has no hover rule (selected fill unchanged)", |d| c(d.glass(d.pal.glass.selection)), L, "theme.state_tint(c.selection, state, 0.0, press)", |d| c(d.theme.state_tint(d.theme.palette.selection, Interaction::HOVER | Interaction::SELECTED, 0.0, crate::theme::LIST_ROW_TINT[1]))),
+        src!("layers.row.hover.fill", "listview > row.activatable:hover color-mix(currentColor 4%) (.layer-list ListView items)", |d| c(d.fg(0.04)), L, "c.text.with_alpha(hover)", |d| c(d.text().with_alpha(crate::theme::LIST_ROW_TINT[0]))),
+        src!("layers.row.press.fill", "listview > row.activatable:active color-mix(currentColor 8%) (.layer-list ListView items)", |d| c(d.fg(0.08)), L, "c.text.with_alpha(press)", |d| c(d.text().with_alpha(crate::theme::LIST_ROW_TINT[1]))),
         row!("layers.thumb.size", ".layers-panel button.layer-thumbnail min-width 28px + border 1px*2", |_d| n(30.0), |_d| n(lm::THUMB_SIZE)),
         row!("layers.thumb.radius", ".layer-thumbnail border-radius calc(15px*fit)", |_d| n(fit(15.0)), |_d| n(fit(lm::THUMB_RADIUS))),
         row!("layers.thumb.picture.radius", ".layer-thumbnail picture border-radius calc(14px*fit)", |_d| n(fit(14.0)), |_d| n(fit(lm::THUMB_PICTURE_RADIUS))),
@@ -96,19 +96,19 @@ fn layers() -> Vec<Row> {
         src!("layers.thumb.hover", ".layers-panel button.layer-thumbnail:hover image(alpha(window-fg,.08))", |_d| n(0.08), L, "else if state.is_hovered() { 0.08 }", |_d| n(0.08)),
         src!("layers.thumb.press", ".layers-panel button.layer-thumbnail:active image(alpha(window-fg,.16))", |_d| n(0.16), L, "else if state.is_pressed() { 0.16 }", |_d| n(0.16)),
         src!("layers.drop.line.height", ".layer-drop-before box-shadow inset 0 2px accent", |_d| n(2.0), L, "Rect::new(row_rect.x, row_rect.y, row_rect.width, 2.0)", |_d| n(2.0)),
-        src!("layers.drop.into.fill", ".layer-drop-into box-shadow inset 0 0 0 2px accent (no fill)", |_d| n(0.0), L, ".fill(accent.with_alpha(0.08))", |_d| n(0.08)),
-        src!("layers.drop.attach.fill", ".layer-drop-attach box-shadow inset 0 0 0 2px accent (no fill)", |_d| n(0.0), L, ".fill(accent.with_alpha(0.12))", |_d| n(0.12)),
+        src!("layers.drop.into.fill", ".layer-drop-into box-shadow inset 0 0 0 2px accent (no fill)", |_d| n(0.0), L, ".stroke(accent, 2.0, 0.0, StrokeAlign::Inside)", |_d| n(0.0)),
+        src!("layers.drop.attach.fill", ".layer-drop-attach box-shadow inset 0 0 0 2px accent (no fill)", |_d| n(0.0), L, ".stroke(accent, 2.0, 0.0, StrokeAlign::Inside)", |_d| n(0.0)),
         src!("layers.drop.ring.width", ".layer-drop-into box-shadow inset 0 0 0 2px", |_d| n(2.0), L, ".stroke(accent, 2.0, 0.0, StrokeAlign::Inside)", |_d| n(2.0)),
         src!("layers.badge.radius", ".layer-type-symbol border-radius 2px", |_d| n(2.0), L, "ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0))", |_d| n(2.0)),
         row!("layers.badge.fill", ".layer-type-symbol background var(--input-bg)", |d| c(d.hex(d.pal.input)), |d| c(d.theme.palette.text_input_fill)),
         row!("layers.swipe.delete.fill", ".layer-swipe-actions button.layer-swipe-delete background #c01c28", |_d| c(Color::from_rgb_u8([0xc0, 0x1c, 0x28], 1.0)), |d| c(d.theme.palette.swipe_destructive_fill)),
-        src!("layers.swipe.neutral.fill", ".layer-swipe-actions button background mix(@window_bg_color,@window_fg_color,.16)", |d| c(d.mix(d.adw_window_bg(), d.native_fg(), 0.16)), "components/swipe.rs", "SwipeTone::Neutral => (mix_opaque(c.panel_opaque, c.text, 0.16), c.text)", |d| c(d.mix(d.theme.palette.panel_opaque, d.theme.palette.text, 0.16))),
-        src!("layers.swipe.strong.fill", ".layer-swipe-duplicate background mix(@window_bg_color,@window_fg_color,.24)", |d| c(d.mix(d.adw_window_bg(), d.native_fg(), 0.24)), "components/swipe.rs", "SwipeTone::Strong => (mix_opaque(c.panel_opaque, c.text, 0.24), c.text)", |d| c(d.mix(d.theme.palette.panel_opaque, d.theme.palette.text, 0.24))),
+        src!("layers.swipe.neutral.fill", ".layer-swipe-actions button background mix(@window_bg_color,@window_fg_color,.16)", |d| c(d.mix(d.adw_window_bg(), d.native_fg(), 0.16)), "components/swipe.rs", "SwipeTone::Neutral => (mix(c.swipe_ground, c.view_foreground, 0.16), c.text)", |d| c(d.mix(d.theme.palette.swipe_ground, d.theme.palette.view_foreground, 0.16))),
+        src!("layers.swipe.strong.fill", ".layer-swipe-duplicate background mix(@window_bg_color,@window_fg_color,.24)", |d| c(d.mix(d.adw_window_bg(), d.native_fg(), 0.24)), "components/swipe.rs", "SwipeTone::Strong => (mix(c.swipe_ground, c.view_foreground, 0.24), c.text)", |d| c(d.mix(d.theme.palette.swipe_ground, d.theme.palette.view_foreground, 0.24))),
         row!("layers.swipe.width", "layer swipe action width (layer_ui constant read by both hosts)", |_d| n(72.0), |_d| n(lm::SWIPE_ACTION_WIDTH)),
         row!("layers.rename.height", ".layer-name-entry min-height var(--panel-control-height)", |_d| n(26.0), |_d| n(lm::RENAME_BOX_HEIGHT)),
         row!("layers.action.size", ".layers-panel button.layer-icon min-width var(--panel-control-height)", |_d| n(26.0), |_d| n(lm::ACTION_BTN_SIZE)),
-        src!("layers.addpaper.hover", ".layer-row#layer-add-paper inside the ListView row: row.activatable:hover 4%", |d| c(d.fg(0.04)), L, "c.text.with_alpha(0.06)", |d| c(d.text().with_alpha(0.06))),
-        src!("layers.addpaper.press", ".layer-row#layer-add-paper inside the ListView row: row.activatable:active 8%", |d| c(d.fg(0.08)), L, "c.text.with_alpha(0.12)", |d| c(d.text().with_alpha(0.12))),
+        src!("layers.addpaper.hover", ".layer-row#layer-add-paper inside the ListView row: row.activatable:hover 4%", |d| c(d.fg(0.04)), L, "c.text.with_alpha(hover)", |d| c(d.text().with_alpha(crate::theme::LIST_ROW_TINT[0]))),
+        src!("layers.addpaper.press", ".layer-row#layer-add-paper inside the ListView row: row.activatable:active 8%", |d| c(d.fg(0.08)), L, "c.text.with_alpha(press)", |d| c(d.text().with_alpha(crate::theme::LIST_ROW_TINT[1]))),
     ]
 }
 
@@ -125,7 +125,7 @@ fn numbers() -> Vec<Row> {
         src!("number.brush.unit.alpha", ".toolbar-component .slider-unit opacity .65", |_d| n(0.65), N, "const UNIT_ALPHA: f32 = 0.65;", |_d| n(0.65)),
         src!("number.brush.title.ratio", ".toolbar-component .slider-value-title font-size calc(ui*.75)", |_d| n(0.75), N, "const TITLE_FONT_RATIO: f32 = 0.75;", |_d| n(0.75)),
         src!("number.brush.thumb.border.alpha", ".brush-track slider border 1px alpha(currentColor,.6)", |_d| n(0.6), N, "const THUMB_BORDER_ALPHA: f32 = 0.6;", |_d| n(0.6)),
-        src!("number.brush.disabled.alpha", "scale:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), N, "const DISABLED_ALPHA: f32 = 0.35;", |_d| n(0.35)),
+        src!("number.brush.disabled.alpha", "scale:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), N, "let alpha_mul = if disabled { m.form.disabled_opacity } else { 1.0 };", |d| n(d.theme.metrics.form.disabled_opacity)),
         row!("number.brush.thumb.radius", ".brush-track slider border-radius var(--slider-radius)", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.radius), |d| n(d.theme.metrics.brush_thumb_radius * CORNER_FIT)),
         row!("number.panel.trough.dialog", "window.capy-workspace dialog .number-panel.number-control scale trough background var(--panel-bg)", |d| c(d.hex(d.pal.panel)), |d| c(d.theme.slider_style(CapySlider::Labeled, SurfaceTone::Glass, Interaction::NONE).track_fill)),
         row!("number.preference.trough", ".number-preference scale trough background var(--capy-preference-trough)", |d| c(d.glass(d.pal.controls.preference_trough)), |d| c(d.theme.slider_style(CapySlider::Labeled, SurfaceTone::Glass, Interaction::NONE).track_fill)),
@@ -133,7 +133,7 @@ fn numbers() -> Vec<Row> {
         row!("number.brushsettings.highlight", "#brush-settings-form .number-control scale highlight background alpha(window-fg,.45)", |d| c(d.fg(0.45)), |d| c(d.theme.slider_style(CapySlider::Labeled, SurfaceTone::Glass, Interaction::NONE).track_filled)),
         src!("number.readout.hover", "button.flat:hover color-mix(currentColor 7%) on .number-value", |_d| n(0.07), "components/number_row.rs", "theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)", |_d| n(0.08)),
         src!("number.readout.press", "button.flat:active color-mix(currentColor 16%) on .number-value", |_d| n(0.16), "components/number_row.rs", "theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)", |_d| n(0.16)),
-        src!("number.readout.disabled.text", "button:disabled filter opacity(50%)", |d| c(d.text().with_alpha(0.5)), "components/number_row.rs", "c.secondary_text.with_alpha(0.45)", |d| c(d.theme.palette.secondary_text.with_alpha(0.45))),
+        src!("number.readout.disabled.text", "button:disabled filter opacity(50%)", |d| c(d.text().with_alpha(0.5)), "components/number_row.rs", "c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity)", |d| c(d.theme.palette.text.with_alpha(d.theme.palette.text.0[3] * d.theme.metrics.form.disabled_opacity))),
         src!("number.readout.pad_x", ".number-control button.number-value padding 0 6px", |_d| n(6.0), "components/number_row.rs", "pad_x: READOUT_PAD_X,", |_d| n(ctk::widget::READOUT_PAD_X)),
         row!("number.dial.size", ".number-panel .number-dial (dial square)", |_d| n(crate::components::number_row::NUMBER_DIAL_SIZE), |_d| n(crate::components::number_row::NUMBER_DIAL_SIZE)),
     ]
@@ -187,7 +187,7 @@ fn forms() -> Vec<Row> {
         row!("form.dialog.tile.pad", "button.new-drawing-paper-tile padding 4px 12px 4px 4px", |_d| n(12.0), |d| n(d.theme.metrics.form.tile_pad[1])),
         row!("form.dialog.affix.pad", ".new-drawing-combo > .new-drawing-affix:last-child padding-right 10px", |_d| n(10.0), |d| n(d.theme.metrics.form.affix_pad)),
         row!("form.dialog.swatch.gap", ".palette-panel / swatch flowbox spacing (adw wrapbox)", |_d| n(10.0), |d| n(d.theme.metrics.form.swatch_gap)),
-        row!("form.dialog.entry.pad", ".new-drawing-dialog entry padding 0 10px", |_d| n(10.0), |d| n(d.theme.metrics.form.entry_pad)),
+        row!("form.dialog.entry.pad", ".new-drawing-dialog entry padding 0 10px", |_d| n(10.0), |d| n(d.theme.metrics.form.alert_entry_pad)),
         row!("form.dialog.spin.pad", ".new-drawing-field padding-left 10px (entry.number-entry padding 0 10px 0 4px)", |_d| n(10.0), |d| n(d.theme.metrics.form.spin_pad)),
         row!("form.dialog.field.height", ".new-drawing-dialog entry min-height var(--field-height)", |_d| n(34.0), |d| n(d.theme.metrics.form.field_height)),
         row!("form.dialog.field.radius", ".new-drawing-dialog entry border-radius var(--control-radius)", |_d| n(fit(13.0)), |d| n(d.theme.metrics.form.field_radius)),
@@ -206,20 +206,20 @@ fn typography() -> Vec<Row> {
         row!("type.header.weight", ".heading / adw button font-weight 700", |_d| n(700.0), |d| n(d.theme.metrics.typography.header.weight)),
         row!("type.title.weight", ".utility-title font-weight 700", |_d| n(700.0), |d| n(d.theme.metrics.typography.title.weight)),
         row!("type.caption.size", ".caption font-size 82%", |_d| n(UI_TEXT_PX * 0.82), |d| n(d.theme.metrics.typography.sm.size)),
-        row!("type.title4.size", "label.title-4 font-size 118%", |_d| n(UI_TEXT_PX * 1.18), |d| n(d.theme.metrics.typography.title.size)),
-        row!("type.title2.weight", "label.title-2 font-weight 800", |_d| n(800.0), |d| n(d.theme.metrics.typography.title.weight)),
+        row!("type.title4.size", "label.title-4 font-size 118%", |_d| n(UI_TEXT_PX * 1.18), |d| n(d.theme.dialog_style(crate::CapyDialog::Modal, SurfaceTone::Opaque, Interaction::NONE).heading.size)),
+        row!("type.title2.weight", "label.title-2 font-weight 800", |_d| n(800.0), |d| n(d.theme.metrics.display.title2.weight)),
         row!("type.captionheading.size", ".caption-heading font-size 82%", |_d| n(UI_TEXT_PX * 0.82), |d| n(d.theme.metrics.typography.sm.size)),
         row!("type.dim.opacity", ".dim-label opacity var(--dim-opacity) 55%", |_d| n(0.55), |d| n(d.theme.metrics.form.dim_opacity)),
         row!("type.small.size", ".new-drawing-small font-size .9em", |_d| n(UI_TEXT_PX * 0.9), |d| n(d.theme.metrics.typography.caption.size)),
-        row!("type.subtitle.size", "label.subtitle font-size smaller (x0.8333)", |_d| n(UI_TEXT_PX / 1.2), |d| n(d.theme.metrics.typography.sm.size)),
+        row!("type.subtitle.size", "label.subtitle font-size smaller (x0.8333)", |_d| n(UI_TEXT_PX / 1.2), |d| n(d.theme.metrics.display.subtitle.size)),
         row!("type.xs.size", ".toolbar-component .slider-value-title font-size calc(ui*.75)", |_d| n(UI_TEXT_PX * 0.75), |d| n(d.theme.metrics.typography.xs.size)),
-        row!("type.title2.size", "label.title-2 calc(ui*1.36)", |_d| n(UI_TEXT_PX * 1.36), |d| n(d.theme.metrics.typography.title.size)),
-        row!("type.badge.size", "label.badge font-size .85em", |_d| n(UI_TEXT_PX * 0.85), |d| n(d.theme.metrics.typography.caption.size)),
-        absent!("type.brushname.size", ".brush-settings-name font-size 14px bold", |_d| n(14.0), "no kit type token between body 14.67 and sm 12"),
+        row!("type.title2.size", "label.title-2 calc(ui*1.36)", |_d| n(UI_TEXT_PX * 1.36), |d| n(d.theme.metrics.display.title2.size)),
+        row!("type.badge.size", "label.badge font-size .85em", |_d| n(UI_TEXT_PX * 0.85), |d| n(d.theme.metrics.display.badge.size)),
+        row!("type.brushname.size", ".brush-settings-name font-size 14px bold", |_d| n(14.0), |d| n(d.theme.metrics.display.brush_name.size)),
         absent!("type.brushtype.size", ".brush-settings-type-label font-size 12.5px", |_d| n(12.5), "no kit type token at 12.5"),
-        absent!("type.eyebrow.size", ".brush-settings-eyebrow font-size 10.5px", |_d| n(10.5), "no kit type token at 10.5"),
+        row!("type.eyebrow.size", ".brush-settings-eyebrow font-size 10.5px", |_d| n(10.5), |d| n(d.theme.metrics.display.eyebrow.size)),
         absent!("type.hex.size", ".edit-color-hex label font-size calc(ui*1.6)", |_d| n(UI_TEXT_PX * 1.6), "no kit type token for the colour hex readout"),
-        absent!("type.battery.size", ".battery-percent font-family Capy Battery Numerals 11px bold", |_d| n(11.0), "battery numerals drawn from a bundled GTK font"),
+        row!("type.battery.size", ".battery-percent font-family Capy Battery Numerals 11px bold", |_d| n(11.0), |d| n(d.theme.metrics.display.battery.size)),
     ]
 }
 
@@ -239,7 +239,7 @@ fn palette() -> Vec<Row> {
         row!("palette.accent.foreground", "--accent-fg-color var(--capy-accent-foreground)", |d| c(d.hex(d.pal.accent_foreground)), |d| c(d.theme.palette.accent_fg)),
         row!("palette.text.color", "--window-fg-color var(--capy-text)", |d| c(d.hex(d.pal.text)), |d| c(d.theme.palette.text)),
         row!("palette.destructive.color", "button.destructive-action color --destructive-color oklab(from @red_3 light / @red_4 dark, clamped)", |d| c(d.standalone(if d.dark { [0xc0, 0x1c, 0x28] } else { [0xe0, 0x1b, 0x24] })), |d| c(d.theme.palette.destructive)),
-        row!("palette.error.adw", ".error / label.error color --error-color oklab(from @red_3 light / @red_4 dark, clamped)", |d| c(d.standalone(if d.dark { [0xc0, 0x1c, 0x28] } else { [0xe0, 0x1b, 0x24] })), |d| c(d.theme.palette.error)),
+        row!("palette.error.adw", ".error / label.error color --error-color oklab(from @red_3 light / @red_4 dark, clamped)", |d| c(d.standalone(if d.dark { [0xc0, 0x1c, 0x28] } else { [0xe0, 0x1b, 0x24] })), |d| c(d.theme.palette.destructive)),
         row!("palette.accent.standalone", "--accent-color oklab(from var(--accent-bg-color) clamped) (links, focus ring, .navigator-overview)", |d| c(d.standalone(d.pal.accent.0)), |d| c(d.theme.palette.standalone_accent)),
         row!("palette.error.color", "--capy-error", |d| c(d.hex(d.pal.error)), |d| c(d.theme.palette.error)),
         row!("palette.relationship.color", ".layer-connections color var(--capy-relationship)", |d| c(d.hex(d.pal.relationship)), |d| c(d.theme.palette.relationship)),

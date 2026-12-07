@@ -189,7 +189,7 @@ pub fn paint_numeric_readout<T, O>(
     state: Interaction, editor: Option<&TextField>, invalid: bool,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    let text_color = if state.contains(Interaction::DISABLED) { c.secondary_text.with_alpha(0.45) } else { c.text };
+    let text_color = if state.contains(Interaction::DISABLED) { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
     let fill = if state.contains(Interaction::DISABLED) {
         Color::TRANSPARENT
     } else {
@@ -453,7 +453,7 @@ impl NumberRow<'_> {
         let layout = self.layout;
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.row_state.contains(Interaction::DISABLED);
-        let text_color = if disabled { c.secondary_text.with_alpha(0.45) } else { c.text };
+        let text_color = if disabled { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
 
         if !layout.label_rect.is_empty() {
             ctx.declare(layout.label_rect)
@@ -621,7 +621,7 @@ impl RangeSliderRow<'_> {
     ) -> RangeSliderRowLayout {
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.state.contains(Interaction::DISABLED);
-        let text_color = if disabled { c.secondary_text.with_alpha(0.45) } else { c.text };
+        let text_color = if disabled { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
         let lh = m.typography.body.line_height;
         let readout_w = (self.rect.width * 0.45).clamp(48.0, 112.0);
         let label_rect = Rect::new(
@@ -662,7 +662,7 @@ impl RangeSliderRow<'_> {
     ) -> RangeSliderRowLayout {
         let (m, c) = (&theme.metrics, &theme.palette);
         let disabled = self.state.contains(Interaction::DISABLED);
-        let text_color = if disabled { c.secondary_text.with_alpha(0.45) } else { c.text };
+        let text_color = if disabled { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
         let rh = m.typography.xs.line_height.min(self.rect.height * 0.35);
         let readout_rect = Rect::new(self.rect.x + 2.0, self.rect.y + 2.0, (self.rect.width - 4.0).max(8.0), rh);
         ctx.declare(readout_rect)

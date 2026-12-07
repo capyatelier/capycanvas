@@ -1,7 +1,7 @@
 use ctk::{Interaction, PaintCtx};
 use ctk_scene::{Color, Radii, Rect, TextAlign, TextTruncate};
 
-use super::layer_row::mix_opaque;
+use super::layer_row::mix;
 use crate::theme::CapyTheme;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,16 +37,16 @@ impl SwipeTray {
         ctx.with_clip(self.clip, Radii::ZERO, |ctx| {
             let c = &theme.palette;
             let (base, ink) = match tone {
-                SwipeTone::Neutral => (mix_opaque(c.panel_opaque, c.text, 0.16), c.text),
-                SwipeTone::Strong => (mix_opaque(c.panel_opaque, c.text, 0.24), c.text),
+                SwipeTone::Neutral => (mix(c.swipe_ground, c.view_foreground, 0.16), c.text),
+                SwipeTone::Strong => (mix(c.swipe_ground, c.view_foreground, 0.24), c.text),
                 SwipeTone::Destructive => (c.swipe_destructive_fill, Color::WHITE),
             };
             let (fill, ink) = if state.contains(Interaction::DISABLED) {
                 (base.with_alpha(0.45), ink.with_alpha(0.45))
             } else if state.contains(Interaction::PRESSED) {
-                (mix_opaque(base, ink, 0.16), ink)
+                (mix(base, ink, 0.16), ink)
             } else if state.contains(Interaction::HOVER) {
-                (mix_opaque(base, ink, 0.08), ink)
+                (mix(base, ink, 0.08), ink)
             } else {
                 (base, ink)
             };

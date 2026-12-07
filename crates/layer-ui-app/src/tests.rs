@@ -13968,7 +13968,7 @@ fn ex7_preset_operations_show_their_help_as_tooltips_and_a_failed_status_is_red(
     for step in 0..30 { built = Some(host.build_scene(viewport, 1.0, Some(false), 1 + step * 20_000_000)); }
     let built = built.unwrap();
     let ink = built.scene.text_runs_in_view().find(|(run, _)| *run.text == *status).map(|(run, _)| run.color).expect("status row painted");
-    let error = layer_ui_kit::CapyTheme::light_default().palette.error;
+    let error = layer_ui_kit::CapyTheme::light_default().palette.destructive;
     assert_eq!(ink, error.0, "a failed preset status is GTK's .error row");
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
