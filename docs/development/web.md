@@ -72,7 +72,13 @@ Where to look in [`apps/layer-web`](../../apps/layer-web):
 and serves it at `http://127.0.0.1:4174` (`LAYER_WEB_GPU_PORT`,
 `LAYER_WEB_GPU_SITE`). The page calls `start` with its glue URL so Workers can
 instantiate the same module: byte jobs run on `ctk-web` worker lanes, and
-workspaces use its `workspace-store.js` on `workspace-worker.js`.
+workspaces use its `workspace-store.js` on `workspace-worker.js`. The page hands
+`store-worker.js` to `configure_store_transport`; `layer_host::browser_recovery`
+keeps the recovery copies in OPFS `capy-session-store` (`windows/<key>`,
+`drawings/<key>`), as the shipped web app did, and imports its released
+`capy-session-restart` copies once.
+`node apps/layer-web-gpu/smoke/recovery-smoke.mjs` seeds a released 1.0.15
+recovery copy and checks that the app restores it, also after a relaunch;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
@@ -182,8 +188,8 @@ checksums, leased package reads, source loss, and CDP teardown. Package leases
 use the built Wasm module; none requires WebGPU:
 
 ```bash
-node apps/layer-web/restart-store.test.mjs
-node apps/layer-web/store-worker.test.mjs
+node apps/layer-web-gpu/restart-store.test.mjs
+node apps/layer-web-gpu/store-worker.test.mjs
 node apps/layer-web/package-leases.test.mjs
 node apps/layer-web/source-generation.test.mjs
 node --test tools/cdp.test.mjs

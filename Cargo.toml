@@ -27,6 +27,7 @@ members = [
     "crates/layer-ui-driver",
     "crates/layer-workspace",
     "crates/layer-host",
+    "crates/layer-web-store",
     "crates/layer-canvas-host",
     "crates/layer-linux-common",
     "crates/layer-windows-common",

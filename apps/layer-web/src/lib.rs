@@ -7,7 +7,7 @@ mod document_storage;
 mod store_transport;
 mod session_restart;
 mod session_files;
-mod legacy_import;
+use layer_host::browser_recovery::legacy_import;
 mod image_import;
 mod color_edit;
 mod source_edit;

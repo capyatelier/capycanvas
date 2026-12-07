@@ -1,4 +1,5 @@
-import init, {start} from "./pkg/layer_web_gpu.js";
+import init, {configure_store_transport, start} from "./pkg/layer_web_gpu.js";
+import {createStoreWorker} from "./store-worker-client.js";
 import {createWorkspaceClient} from "./workspace-store.js";
 import {gpuEnvironment} from "./gpu.js";
 
@@ -12,7 +13,9 @@ function unsupportedNotice() {
 }
 
 const workspaces = createWorkspaceClient(new URL("./workspace-worker.js", import.meta.url), {preload: true});
+const sessions = createStoreWorker(() => {});
 await init();
+configure_store_transport(sessions, () => {});
 try {
   await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
   document.getElementById("launch").remove();

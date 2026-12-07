@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {installSessionStoreFixture} from './session-store-fixture.mjs';
+import {installSessionStoreFixture} from '../layer-web-gpu/smoke/session-store-fixture.mjs';
 
 export async function checkLegacySessionImport({evaluate,settle}) {
   await evaluate(`new Promise((resolve,reject)=>{const end=performance.now()+60000;function check(){if(window.layerApp&&layerApp.startupTimes.complete!==null&&layerApp.app.brush_ready()&&!layerApp.documents.busy()&&layerApp.app.document_park_ready())resolve();else if(performance.now()>end)reject(Error('Legacy import fixture startup did not finish'));else setTimeout(check,30);}check();})`);

@@ -13,6 +13,7 @@ impl SessionLayout {
     pub const WINDOWS: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
     pub const APPLE: Self = Self { manifest: "window.json", lock: ".lock", per_window: true };
     pub const ANDROID: Self = Self { manifest: "session.json", lock: "owner.lock", per_window: true };
+    pub const WEB: Self = Self { manifest: "", lock: "", per_window: true };
 
     pub fn released(platform: layer_ui::Platform) -> Option<Self> {
         match platform {
@@ -20,7 +21,7 @@ impl SessionLayout {
             layer_ui::Platform::Windows => Some(Self::WINDOWS),
             layer_ui::Platform::Mac | layer_ui::Platform::Ios => Some(Self::APPLE),
             layer_ui::Platform::Android => Some(Self::ANDROID),
-            layer_ui::Platform::Web => None,
+            layer_ui::Platform::Web => Some(Self::WEB),
         }
     }
 
@@ -81,5 +82,11 @@ pub fn open(sessions: &Path, layout: SessionLayout) -> Pending<'_, Option<Opened
 
 #[cfg(target_arch = "wasm32")]
 pub fn open(_sessions: &Path, _layout: SessionLayout) -> Pending<'_, Option<Opened>> {
-    Box::pin(std::future::ready(None))
+    Box::pin(async { Some(crate::browser_recovery::open().await) })
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sessions(roots: Option<&crate::StorageRoots>) -> Option<PathBuf> { roots.map(crate::StorageRoots::sessions) }
+
+#[cfg(target_arch = "wasm32")]
+pub fn sessions(_roots: Option<&crate::StorageRoots>) -> Option<PathBuf> { Some(PathBuf::new()) }

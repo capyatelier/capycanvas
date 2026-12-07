@@ -58,7 +58,7 @@ function install() {
   }
   async function windows() {
     const result=[];
-    for(const key of await layerApp.app.session_windows())result.push({key,manifest:(await index(`windows/${key}`))?.current.metadata??null});
+    for await(const [key,handle] of (await directory('windows')).entries())if(handle.kind==='directory')result.push({key,manifest:(await index(`windows/${key}`))?.current.metadata??null});
     return result;
   }
   async function copy(source,target) {

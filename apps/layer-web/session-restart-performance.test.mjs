@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {installSessionStoreFixture} from './session-store-fixture.mjs';
+import {installSessionStoreFixture} from '../layer-web-gpu/smoke/session-store-fixture.mjs';
 import {mkdir,writeFile} from 'node:fs/promises';
 const summary=values=>{const sorted=values.toSorted((a,b)=>a-b),at=q=>sorted[Math.floor((sorted.length-1)*q)];return sorted.length?{count:sorted.length,p50:at(.5),p95:at(.95),p99:at(.99),max:sorted.at(-1)}:null;};
 

@@ -1,11 +1,14 @@
-use super::*;
+use crate::session_stores::{SessionStores,StoreResult};
 use layer_core::{PortableId,ProjectLimits,package::{ImmutableBacking,session_store::{ImportFailure,MetadataStore}},tile_io::{ReadCache,RangeReader,ReadCompletion}};
-use layer_host::session_stores::{SessionStores,StoreResult};
+use layer_web_store as store_transport;
+use serde::Deserialize;
+use wasm_bindgen::{JsCast,JsValue};
 use layer_ui::session_recovery::{SessionManifest,import::{ImportLedger,ImportRecord,SourceVersion,merge_window}};
 use std::{collections::BTreeMap,sync::Arc};
 use wasm_bindgen_futures::spawn_local;
 
 fn error(value:JsValue)->String {value.as_string().unwrap_or_else(||format!("{value:?}"))}
+fn js(value:&str)->JsValue {JsValue::from_str(value)}
 #[derive(Deserialize)]
 struct Checkpoint {generation:u64,metadata:String,metadata_sha256:String}
 impl Checkpoint {
@@ -166,8 +169,8 @@ async fn import_sources(stores:&SessionStores,only:Option<&str>)->Result<Vec<Str
         }
     }Ok(warnings)
 }
-pub(super) async fn import_all(stores:&SessionStores)->Result<Vec<String>,String> {import_sources(stores,None).await}
-pub(super) async fn ensure_copy(stores:&SessionStores,key:&str)->Result<Option<String>,String> {
+pub async fn import_all(stores:&SessionStores)->Result<Vec<String>,String> {import_sources(stores,None).await}
+pub async fn ensure_copy(stores:&SessionStores,key:&str)->Result<Option<String>,String> {
     let Some(io)=store_transport::transport("imports").await? else {return Ok(None);};
     let index=MetadataStore::new(io,ProjectLimits::for_import().metadata_bytes);
     let ledger:ImportLedger=match index.read().await? {Some(bytes)=>serde_json::from_slice(&bytes).map_err(|error|error.to_string())?,None=>return Ok(Some(key.into()))};ledger.validate()?;

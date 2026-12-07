@@ -1,6 +1,6 @@
 use super::*;
 use layer_core::package::session_store::{check_store_key,MetadataStore};
-use layer_host::session_stores::StoreResult;
+use layer_host::{browser_recovery::collect_unreferenced,session_stores::StoreResult};
 use layer_ui::session_recovery::{RecoveryStep,RestoreCause,RestoreChoice,RestoreTicket,SessionDrawing,SessionManifest,SessionRecovery};
 use std::{cell::RefCell,collections::BTreeMap,rc::Rc,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 use wasm_bindgen_futures::{future_to_promise,JsFuture};
@@ -167,13 +167,3 @@ impl WebApp {
     }
 }
 
-async fn collect_unreferenced(stores:&layer_host::session_stores::SessionStores) {
-    let mut roots:std::collections::BTreeSet<_>=stores.bindings().into_iter().map(|(_,binding)|binding.key().to_owned()).collect();
-    let (Ok(windows),Ok(drawings))=(store_transport::directories("windows").await,store_transport::directories("drawings").await) else {return};
-    for key in windows {
-        let Ok(Some(io))=store_transport::transport(&format!("windows/{key}")).await else {return};
-        let Ok(manifest)=SessionManifest::read_index(&MetadataStore::new(io,WINDOW_BYTES)).await else {return};
-        roots.extend(manifest.into_iter().flat_map(|manifest|manifest.drawings).map(|drawing|drawing.key));
-    }
-    for key in drawings.into_iter().filter(|key|!roots.contains(key)) {store_transport::collect_unreferenced(&format!("drawings/{key}")).await;}
-}

@@ -2273,9 +2273,11 @@ dependencies = [
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-web-store",
  "percent-encoding",
  "pollster",
  "serde",
+ "serde-wasm-bindgen",
  "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
@@ -2536,6 +2538,7 @@ dependencies = [
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-web-store",
  "layer-workspace",
  "serde",
  "serde-wasm-bindgen",
@@ -2576,6 +2579,19 @@ name = "layer-web-link"
 version = "1.1.0"
 dependencies = [
  "layer-web",
+]
+
+[[package]]
+name = "layer-web-store"
+version = "1.1.0"
+dependencies = [
+ "js-sys",
+ "layer-core",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

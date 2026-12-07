@@ -66,6 +66,7 @@ function assertResolved(dir, names) {
 test("production module imports and worker URLs resolve to packaged files", (t) => {
   const modules = readdirSync(new URL("./", import.meta.url)).filter(path => path.endsWith(".js") && path !== "sw.js");
   const dir = runtimeFixture(t, Object.fromEntries([...modules.map(path => [path, readFileSync(new URL(path, import.meta.url), "utf8")]),
+    ["file-handles.js", readFileSync(new URL("../layer-web/file-handles.js", import.meta.url), "utf8")],
     ["pkg/layer_web_gpu.js", "export default new URL('layer_web_gpu_bg.wasm', import.meta.url);"],
     ["pkg/layer_web_gpu_bg.wasm", Buffer.from([0, 97, 115, 109])]]));
   const names = fingerprintAssets(dir);

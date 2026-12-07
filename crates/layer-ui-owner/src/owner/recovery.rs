@@ -141,7 +141,7 @@ fn prompt_cause(cause: RestoreCause) -> Option<String> {
 
 impl OwnerRuntime {
     pub(super) fn start_recovery(&mut self, owner: OwnerSender) {
-        let sessions = self.services.storage_roots().ok().flatten().map(|roots| roots.sessions());
+        let sessions = layer_host::recovery::sessions(self.services.storage_roots().ok().flatten().as_ref());
         let Some((sessions, layout)) = sessions.zip(SessionLayout::released(self.services.platform())) else { return };
         let lane = match self.loop_host.job_lane("capy-recovery") {
             Ok(lane) => lane,

@@ -27,7 +27,7 @@ if [[ "$layer_profile" == dev || "$layer_profile" == test ]]; then layer_directo
 python3 tools/build/web-icons.py "$(dirname -- "${1:-apps/layer-web/pkg}")/icons.svg"
 for asset in icons brush-previews filter-previews; do ln -sfn "../../assets/$asset" "apps/layer-web/$asset"; done
 ln -sfn ../../crates/layer-core/tests/fixtures apps/layer-web/fixtures
-cp apps/layer-web-gpu/gpu.js apps/layer-web-gpu/workspace-store.js apps/layer-web/
+cp apps/layer-web-gpu/{gpu,workspace-store,store-worker,store-worker-client,store-sources,legacy-restart-store}.js apps/layer-web/
 layer_launch_path="$(dirname -- "${1:-apps/layer-web/pkg}")/launch.css"
 layer_launch_tmp=$(mktemp "${layer_launch_path}.XXXXXX")
 trap 'rm -f -- "$layer_launch_tmp"' EXIT

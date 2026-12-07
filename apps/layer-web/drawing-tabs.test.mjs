@@ -1,6 +1,6 @@
 import {readPackage,authoredIdentity,packageResourceIdentity} from './package-fixture.test.mjs';
 import assert from 'node:assert/strict';
-import {installSessionStoreFixture,sessionStoreFixtureSource} from './session-store-fixture.mjs';
+import {installSessionStoreFixture,sessionStoreFixtureSource} from '../layer-web-gpu/smoke/session-store-fixture.mjs';
 import {tracePipelineCalls} from './pipeline-trace.test.mjs';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {createDrawing} from './new-drawing-fixture.mjs';

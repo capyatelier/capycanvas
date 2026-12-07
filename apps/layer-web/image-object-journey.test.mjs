@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readPackage,packageObjects,packageOccurrences,packageObject,sourceIdentity} from './package-fixture.test.mjs';
 import {histogramJourney} from './histogram-journey.mjs';
 import {dropdownChoice} from './dropdown-fixture.mjs';
-import {installSessionStoreFixture} from './session-store-fixture.mjs';
+import {installSessionStoreFixture} from '../layer-web-gpu/smoke/session-store-fixture.mjs';
 
 export async function checkImageObjectFixture({call,evaluate,settle,canvasPixels}) {
   const onlyObjects=process.env.LAYER_OBJECT_ONLY_FIXTURE==='1';
