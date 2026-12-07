@@ -233,6 +233,10 @@ impl WorkspaceController {
             _ => None,
         }
     }
+    pub(crate) fn tab_strip_dragging(&self, group: u32, drag_pres: Option<&WorkspaceDragPresentation>) -> bool {
+        drag_pres.and_then(|d| d.tab.as_ref()).is_some_and(|tab| tab.group == group)
+            || is_group_dragged(group, drag_pres, self.drag.as_ref()) || self.is_dragging_tab_in(group)
+    }
     pub(crate) fn is_dragging_tab_in(&self, group: u32) -> bool {
         self.drag.as_ref().is_some_and(|d| {
             !d.is_released()
@@ -401,7 +405,7 @@ impl WorkspaceController {
                 Some(P::PanelTab { group, panel, .. }) => {
                     let Some(drag) = ev.container_drag().and_then(|container| start_group_drag(state, group, DockItem::Panel { panel }, container))
                         else { return Update::ignored() };
-                    Update::intent(drag).with_capture()
+                    if state.workspace.tab_press_pending() { Update::consumed().with_capture() } else { Update::intent(drag).with_capture() }
                 }
                 Some(P::FloatingResize { group, edge }) => {
                     let start_bounds = layout.resolved.as_ref()
@@ -460,14 +464,20 @@ impl WorkspaceController {
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.kind.contact
                 {
                     if let Some((tabs, clip)) = pending_tab.take() {
+                        if let D::WorkspaceItem { item, .. } = drag.kind.contact {
+                            update.push_intent(AppIntent::from(UiAction::DragWorkspace { item, phase: C::Down, position: drag.origin, viewport: vp, tabs: tabs.clone() }));
+                        }
                         update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
                     }
                     state.shell.set_capture_cursor(Some(CursorIcon::Grabbing));
                 }
-                if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(pos, delta, vp, &snap.layout_input); }
-                if ev.activation().is_some() && let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.kind.contact {
-                    update.push_intent(AppIntent::from(UiAction::SelectPanelTab { group, panel }));
+                if let D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), pending_tab: Some(_), .. } = drag.kind.contact {
+                    if !up { return update; }
+                    state.workspace.drag = None;
+                    let selected = ev.activation().map(|_| AppIntent::from(UiAction::SelectPanelTab { group, panel }));
+                    return selected.map_or_else(Update::consumed, Update::intent).with_release().with_rebuild();
                 }
+                if let Some(snap) = state.snapshot.as_ref() { drag.kind.update_layout(pos, delta, vp, &snap.layout_input); }
                 update.push_intent(drag.kind.action(phase, pos, vp, &layout.tabs).into());
                 if up {
                     update = update.with_release();
@@ -519,8 +529,15 @@ impl WorkspaceController {
         let [dx, dy] = drag.delta();
         Some((panel, tile, bounds_to_rect(origin_bounds).translate(dx, dy)))
     }
+    fn tab_press_pending(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| matches!(d.kind.contact, WorkspaceDragKind::WorkspaceItem { pending_tab: Some(_), .. }))
+    }
     fn cancel_interaction(&mut self, event: &PointerEvent, tabs: &DockTabSnapshot, seq: u64) -> Update<AppIntent> {
         self.edge_drag = None;
+        if self.tab_press_pending() {
+            self.drag = None;
+            return Update::consumed().with_release().with_rebuild();
+        }
         let Some(drag) = self.drag.as_mut().filter(|d| !d.is_released()) else { return Update::ignored() };
         let intent = drag.kind.action(ContactPhase::Cancel, event.pos, event.viewport, tabs);
         drag.kind.cancel();
@@ -806,7 +823,7 @@ impl MountedDockSurface {
                         rect, radii, glass: glass.mode, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, translation,
-                        dragging: tab_drag.is_some() || is_group_dragged(gid, drag_pres, s.workspace.drag.as_ref()) || s.workspace.is_dragging_tab_in(gid),
+                        dragging: s.workspace.tab_strip_dragging(gid, drag_pres),
                         now_ns: f.now_ns, reduced_motion: s.motion.reduced_motion() || snapshot.settings.reduced_motion,
                     });
                 } else {
@@ -1664,7 +1681,8 @@ mod tests {
             _ => None,
         }).unwrap();
         let before = visible(&host);
-        let old_x = first_x(&host.touch_event(1, ContactPhase::Down, before, viewport, 2));
+        host.touch_event(1, ContactPhase::Down, before, viewport, 2);
+        let old_x = first_x(&host.touch_event(1, ContactPhase::Move, [before[0] + 20.0, before[1]], viewport, 2));
         host.touch_event(1, ContactPhase::Cancel, before, viewport, 3);
         assert!(host.scroll_event(before, [80.0, 0.0], 4).needs_rebuild);
         host.build_scene(viewport, 1.0, Some(true), 5);
@@ -1679,7 +1697,8 @@ mod tests {
         assert_eq!(first_receipt.tabs.strip(group), Some(&original));
         assert_tabs(&host);
         let after = visible(&host);
-        assert!(first_x(&host.touch_event(2, ContactPhase::Down, after, viewport, 6)) < old_x);
+        host.touch_event(2, ContactPhase::Down, after, viewport, 6);
+        assert!(first_x(&host.touch_event(2, ContactPhase::Move, [after[0] + 20.0, after[1]], viewport, 6)) < old_x);
         let cancel = host.touch_event(2, ContactPhase::Cancel, after, viewport, 7);
         for action in cancel.into_ui_actions() { session.dispatch(action).unwrap(); }
         let panel = *initially_hidden.last().unwrap();
@@ -1795,12 +1814,16 @@ mod tests {
             UiAction::DragWorkspace { tabs, .. } => Some(tabs.clone()), _ => None,
         }).unwrap();
         let down = host.dispatch_pointer_for_scene(contact(ctk::PointerPhase::Down, 0.0, 4), 1, None);
-        let press = geometry(&down);
-        assert!(press.iter().any(|tab| tab.group == retire));
+        assert!(down.ui_actions().next().is_none(), "a tab press tells the session nothing until it moves past slop");
         host.ack_scene_presented(2);
         let moved = host.dispatch_pointer_for_scene(contact(ctk::PointerPhase::Move, 18.0, 5), 0, None);
+        let phased = |phase| moved.ui_actions().find_map(|a| match a {
+            UiAction::DragWorkspace { tabs, phase: p, .. } if *p == phase => Some(tabs.clone()), _ => None,
+        }).unwrap();
+        let press = phased(ContactPhase::Down);
+        assert!(press.iter().any(|tab| tab.group == retire));
         assert!(moved.ui_actions().any(|action| matches!(action, UiAction::BeginTabDrag { tabs, .. } if Arc::ptr_eq(tabs, &press))));
-        let live = geometry(&moved);
+        let live = phased(ContactPhase::Move);
         assert!(!live.iter().any(|tab| tab.group == retire));
         let next = host.dispatch_pointer_for_scene(contact(ctk::PointerPhase::Move, 24.0, 6), 0, None);
         assert!(Arc::ptr_eq(&live, &geometry(&next)));

@@ -14513,7 +14513,7 @@ fn mp2_the_wheel_reaches_the_innermost_numeric_control_then_its_scroll_area_and_
 }
 
 #[test]
-fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_shows_its_panel_in_docked_and_floating_groups() {
+fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_goes_pressed_then_selected_in_docked_and_floating_groups() {
     use crate::workspace::WorkspacePart as W;
     #[derive(Clone, Copy, Debug)]
     enum Device { Mouse, Finger, Pen }
@@ -14567,8 +14567,14 @@ fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_shows_its_panel_in_docked_and_
                 let _ = rig.step(Device::Mouse, ContactPhase::Up, [760., 460.]);
             }
             let (panel, at) = rig.inactive_tab(floating).unwrap_or_else(|| panic!("an inactive tab, floating {floating}"));
-            let _ = rig.step(device, ContactPhase::Down, at);
-            let _ = rig.step(device, ContactPhase::Up, at);
+            let group = rig.session.state().workspace.layout.panel_group(panel).expect("its group");
+            let mut looks = vec![rig.host.tab_look(group, panel)];
+            for (phase, to) in [(ContactPhase::Down, at), (ContactPhase::Move, [at[0] + 3., at[1] + 2.]), (ContactPhase::Up, [at[0] + 3., at[1] + 2.])] {
+                let _ = rig.step(device, phase, to);
+                looks.push(rig.host.tab_look(group, panel));
+            }
+            assert_eq!(looks, [(false, false, false), (true, false, false), (true, false, false), (false, false, true)],
+                "{device:?} tapping {panel:?} shows (pressed, dragging, selected) only pressed then selected, floating {floating}");
             assert_eq!(rig.session.state().workspace.layout.active_panel(panel), Some(panel), "{device:?} on {panel:?}, floating {floating}");
             let (other, at) = rig.inactive_tab(floating).unwrap_or_else(|| panic!("another inactive tab, floating {floating}"));
             let mut dragged = rig.step(device, ContactPhase::Down, at);

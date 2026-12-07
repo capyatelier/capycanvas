@@ -1390,6 +1390,13 @@ impl WorkspaceHost {
         built
     }
 
+    #[cfg(test)] pub(crate) fn tab_look(&self, group: u32, panel: Panel) -> (bool, bool, bool) {
+        let drag_pres = self.state.snapshot.as_deref().and_then(|snap| self.state.workspace.drag_presentation(snap));
+        let pressed = self.components.pressed().is_some_and(|(_, hit)| matches!(self.state.layout.parts.workspace(*hit),
+            Some(crate::workspace::WorkspacePart::PanelTab { group: g, panel: p, .. }) if g == group && p == panel));
+        let active = self.state.snapshot.as_ref().is_some_and(|snap| snap.layout.workspace.layout.active_panel(panel) == Some(panel));
+        (pressed, drag_pres.is_some() || self.state.workspace.tab_strip_dragging(group, drag_pres), active)
+    }
     #[cfg(test)] pub(crate) fn popups_len(&self) -> usize {
         self.components.mounts().get(&ComponentKey::Popups).map_or(0, |mount| self.state.layout.parts.overlay_len(mount))
     }
