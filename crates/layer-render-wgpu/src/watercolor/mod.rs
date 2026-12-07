@@ -698,6 +698,24 @@ impl Growing {
     fn listed(&self) -> &[u32] { &self.slots[..self.count] }
 }
 
+struct DabContact<'a> {
+    dab: &'a Dab,
+    run_ridge: bool,
+    run_shear: bool,
+    meta_offset: u32,
+    mid_offset: Option<u32>,
+    last_offset: Option<u32>,
+}
+
+struct BakeRequest<'a> {
+    tile: [u32; 2],
+    base: Option<&'a wgpu::TextureView>,
+    out: &'a wgpu::TextureView,
+    finish: Finish,
+    bounds: crate::PixelRect,
+    packed: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct WetLayer {
     device: PipelineDevice,
@@ -1620,7 +1638,14 @@ impl WetLayer {
                     }
                     let (dab_ridge, dab_shear) = dab_flags[i];
                     let (meta_offset, shear_offset) = meta_offsets[local_i];
-                    self.run_dab_contact(encoder, &dabs[i], dab_ridge, dab_shear, meta_offset, None, None);
+                    self.run_dab_contact(encoder, DabContact {
+                        dab: &dabs[i],
+                        run_ridge: dab_ridge,
+                        run_shear: dab_shear,
+                        meta_offset,
+                        mid_offset: None,
+                        last_offset: None,
+                    });
                     if dab_ridge { self.displace_ridge_with(encoder, meta_offset, None)?; }
                     if let Some(s_off) = shear_offset { self.displace_hair_single(encoder, support.len() as u32, s_off); }
                 }
@@ -1687,7 +1712,14 @@ impl WetLayer {
                     }
                 })?;
                 let meta_offset = base_offset as u32;
-                self.run_dab_contact(encoder, dab, dab_ridge, dab_shear, meta_offset, mid_off, last_off);
+                self.run_dab_contact(encoder, DabContact {
+                    dab,
+                    run_ridge: dab_ridge,
+                    run_shear: dab_shear,
+                    meta_offset,
+                    mid_offset: mid_off,
+                    last_offset: last_off,
+                });
                 if dab_ridge { self.displace_ridge_with(encoder, meta_offset, ridge_compact)?; }
                 if dab_shear && !support.is_empty() { self.displace_hair(encoder, uploads, support.len() as u32)?; }
             }
@@ -1697,16 +1729,8 @@ impl WetLayer {
         Ok(())
     }
 
-    fn run_dab_contact(
-        &mut self,
-        encoder: &mut CommandEncoder,
-        dab: &Dab,
-        run_ridge: bool,
-        run_shear: bool,
-        meta_offset: u32,
-        mid_offset: Option<u32>,
-        last_offset: Option<u32>,
-    ) {
+    fn run_dab_contact(&mut self, encoder: &mut CommandEncoder, contact: DabContact<'_>) {
+        let DabContact { dab, run_ridge, run_shear, meta_offset, mid_offset, last_offset } = contact;
         let side = self.pitch().slot_cells();
         let chunks = self.inject_list.counts.len();
         for chunk in 0..chunks {
@@ -2468,15 +2492,16 @@ impl WetLayer {
 
     pub(crate) fn bake_region(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
         let packed = self.pitch() == CellPitch::Coarse && finish.mode != 2.0;
-        self.bake_region_with(encoder, tile, base, out, finish, bounds, packed)
+        self.bake_region_with(encoder, BakeRequest { tile, base, out, finish, bounds, packed })
     }
 
     #[cfg(test)]
     pub(crate) fn bake_region_direct(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
-        self.bake_region_with(encoder, tile, base, out, finish, bounds, false)
+        self.bake_region_with(encoder, BakeRequest { tile, base, out, finish, bounds, packed: false })
     }
 
-    fn bake_region_with(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect, packed: bool) -> Result<(), GpuRasterError> {
+    fn bake_region_with(&mut self, encoder: &mut CommandEncoder, req: BakeRequest<'_>) -> Result<(), GpuRasterError> {
+        let BakeRequest { tile, base, out, finish, bounds, packed } = req;
         if bounds.is_empty() { return Ok(()); }
         let Some(slot) = self.slot(tile) else { return Ok(()) };
         let batch_idx = self.prep_slots.iter().position(|&s| s == slot).ok_or(GpuRasterError::Invariant("a baked tile was not prepared in the current batch"))?;
