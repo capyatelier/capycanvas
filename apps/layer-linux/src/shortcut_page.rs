@@ -33,7 +33,7 @@ struct Sheet {
 
 impl Sheet {
     fn new(name: &str, height: i32) -> Self {
-        let dialog = adw::Dialog::builder().content_width(460).content_height(height).build();
+        let dialog = adw::Dialog::builder().content_width(layer_ui::SHORTCUT_SHEET_SIZE[0] as i32).content_height(height).build();
         dialog.add_css_class("layer-preferences");
         dialog.set_widget_name(name);
         let title = adw::WindowTitle::new("", "");
@@ -558,11 +558,11 @@ impl ShortcutPage {
         let keymap_combo = adw::ComboRow::new();
         keymap_combo.set_widget_name("keymap-preset");
         let keymap_group = adw::PreferencesGroup::new();
-        let details = Sheet::new("keymap-details", 600);
+        let details = Sheet::new("keymap-details", layer_ui::SHORTCUT_SHEET_SIZE[1] as i32);
         let details_body = gtk::Box::new(gtk::Orientation::Vertical, 12);
         super::margins(&details_body, 12);
         details.view.set_content(Some(&details_body));
-        let picker = Sheet::new("action-picker", 600);
+        let picker = Sheet::new("action-picker", layer_ui::SHORTCUT_SHEET_SIZE[1] as i32);
         let picker_reset = gtk::Button::new();
         picker_reset.set_widget_name("action-picker-reset");
         picker.header.pack_start(&picker_reset);

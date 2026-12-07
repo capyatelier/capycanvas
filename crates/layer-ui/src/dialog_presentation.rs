@@ -203,6 +203,7 @@ pub fn new_drawing_layout(width: f32) -> NewDrawingLayout {
 pub const NEW_DRAWING_DIALOG_SIZE: [f32; 2] = [720., 500.];
 pub const PREFERENCES_DIALOG_SIZE: [f32; 2] = [1000., 744.];
 pub const TOOL_PICKER_DIALOG_SIZE: [f32; 2] = [480., 560.];
+pub const SHORTCUT_SHEET_SIZE: [f32; 2] = [460., 600.];
 pub const TOOLBAR_MANAGER_DIALOG_SIZE: [f32; 2] = [480., 420.];
 pub const EXPORT_DIALOG_SIZE: [f32; 2] = [480., 680.];
 pub const DOCUMENT_PROPERTIES_DIALOG_SIZE: [f32; 2] = [440., 450.];

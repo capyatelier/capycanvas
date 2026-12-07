@@ -5,7 +5,7 @@ use layer_ui::{
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue};
-use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog}};
+use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog, PageHeight}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
@@ -199,22 +199,22 @@ pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Op
 pub(super) fn sheet<'a>(
     view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, shows_scrollbar: bool,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
-    let (intent, form) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker, fields)) }
-        else if let Some(editor) = editor(view) { (editor.dialog, editor_form(view, editor)) }
-        else if details(view) { (view.keymap.dialog, details_form(view)) }
+    let (intent, form, height) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker, fields), PageHeight::Natural) }
+        else if let Some(editor) = editor(view) { (editor.dialog, editor_form(view, editor), PageHeight::Content) }
+        else if details(view) { (view.keymap.dialog, details_form(view), PageHeight::Natural) }
         else {
             let capture = modifier_capture(view)?;
             let mut blocks = vec![FormBlock::Lead(&view.shortcut_copy.press_hold_key)];
             capture_blocks(view, capture, &mut blocks);
-            (view.dialog, Form { blocks })
+            (view.dialog, Form { blocks }, PageHeight::Content)
         };
     let title = title(view)?;
     let close = PageButton { item: FormPart { item: D::ShortcutSheetClose, target: FormTarget::Activate }, label: &view.close_label, icon: None,
         kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };
     let layer = page_dialog_node(1);
     Some(PageDialog {
-        name: title, title, intent, natural: layer_ui::TOOL_PICKER_DIALOG_SIZE, presentation,
-        start: None, end: Some(close), footer: Default::default(), height: Default::default(), side: None,
+        name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
+        start: None, end: Some(close), footer: Default::default(), height, side: None,
         form, style: FormStyle::Preferences,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, shows_scrollbar,
         page: ctk::DialogPage { key: ctk::hash_key(("shortcut-sheet", title)), direction: std::cmp::Ordering::Equal,
@@ -432,6 +432,11 @@ mod tests {
             let _ = self.host.build_scene(self.viewport, 1.0, Some(true), self.t);
         }
         fn view(&mut self) -> PreferencesView { snapshot_of(&mut self.session).preferences.as_ref().clone().unwrap() }
+        fn sheet(&self) -> ctk_scene::Rect {
+            let layout = self.host.latest_layout();
+            layout.hits.iter().filter_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| (*part == OverlayPart::DialogCard).then_some(*rect)).flatten())
+                .min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height))).expect("a sheet card")
+        }
         fn hit(&self, item: D, target: FormTarget) -> Option<ctk_scene::Rect> {
             let layout = self.host.latest_layout();
             layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
@@ -794,6 +799,28 @@ mod tests {
         assert_eq!(label[0], row.x + f.row_pad[0]);
         assert_eq!(count[0] + count[2], row.max_x() - f.row_pad[0] - theme.metrics.icon.md - f.suffix_gap, "the count sits right, before the chevron");
         assert_eq!(label[1], count[1]);
+    }
+
+    #[test]
+    fn d10_each_shortcut_sheet_follows_its_content_up_to_the_shared_size() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let [width, tallest] = layer_ui::SHORTCUT_SHEET_SIZE;
+        m.sync([preference(PreferenceAction::EditShortcut { id: layer_ui::CommandId::Redo.shortcut_id() })]);
+        assert!(!m.view().shortcut_editor.as_ref().unwrap().gestures.is_empty());
+        let editor = m.sheet();
+        let id = m.view().shortcuts.iter().find(|row| !row.bindings.is_empty() && row.id != layer_ui::CommandId::Redo.shortcut_id()
+            && !row.shortcut.contains('·')).unwrap().id.clone();
+        m.sync([PreferenceAction::CloseShortcutEditor, PreferenceAction::EditShortcut { id }].map(preference));
+        let plain = m.sheet();
+        assert_eq!([editor.width, plain.width], [width; 2]);
+        assert!(plain.height < editor.height && editor.height < tallest, "the editor grows with its gesture group: {plain:?} {editor:?}");
+        m.sync([PreferenceAction::CloseShortcutEditor, PreferenceAction::AddModifierKey].map(preference));
+        let capture = m.sheet();
+        assert!(capture.width == width && capture.height < plain.height, "the modifier recorder is only its prompt: {capture:?}");
+        m.sync([PreferenceAction::CloseModifierKey, PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() }].map(preference));
+        assert_eq!([m.sheet().width, m.sheet().height], [width, tallest], "the action list fills the shared sheet size");
+        m.sync([PreferenceAction::CloseActionPicker, PreferenceAction::KeymapDetails { open: true }].map(preference));
+        assert_eq!([m.sheet().width, m.sheet().height], [width, tallest]);
     }
 
     #[test]
