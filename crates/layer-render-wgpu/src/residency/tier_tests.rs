@@ -22,7 +22,7 @@ fn seeded_charges_frees_and_retirements_match_a_full_walk() {
                 let charge = live.swap_remove((roll >> 8) as usize % live.len());
                 let fence = Arc::new(AtomicBool::new(false));
                 retired.push((charge.bytes(), fence.clone()));
-                edge.dispose_when(charge, move |_| fence.load(Ordering::Acquire));
+                edge.dispose_when(vec![charge], move |_| fence.load(Ordering::Acquire));
             },
             4 if !retired.is_empty() => {
                 let (_, fence) = retired.swap_remove((roll >> 8) as usize % retired.len());

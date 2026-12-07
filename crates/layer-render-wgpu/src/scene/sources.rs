@@ -1554,7 +1554,7 @@ impl DecodedTiles {
     }
     pub(crate) fn retire_evicted(&mut self) -> u64 {
         if !self.evicted.swap(false, Ordering::AcqRel) { return 0; }
-        let (mut bytes, mut index) = (0, 0);
+        let (mut bytes, mut index, mut retired) = (0, 0, Vec::new());
         while index < self.slots.len() {
             let slot = &self.slots[index];
             if !slot.lease.evicted() { index += 1; continue; }
@@ -1562,9 +1562,11 @@ impl DecodedTiles {
             let slot = self.remove_slot(index);
             bytes += slot.bytes();
             self.evictions += u64::from(slot.valid.load(Ordering::Acquire));
-            let completion = self.retire(slot);
+            let (value, completion) = self.retire(slot);
+            retired.push(value);
             self.retiring.push(completion);
         }
+        self.dispose(retired);
         bytes
     }
     pub(crate) fn admit_upload(&self, class: crate::residency::Class, bytes: u64) -> Result<crate::residency::Reservation, crate::residency::Blocked> {
@@ -1595,19 +1597,22 @@ impl DecodedTiles {
         slot.charge.lock().unwrap().resize(0);
         Ok(Seat {reservation:seat,_paid:PaidSlot(Arc::downgrade(&slot.charge),slot.bytes())})
     }
-    fn retire(&mut self,slot:Slot)->SourceRetirement {
+    fn retire(&mut self,slot:Slot)->(RetiredSlot,SourceRetirement) {
         let completed=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completing=self.completing.charge(slot.bytes());
         let value=RetiredSlot {_charge:[self.retired_bytes.charge(slot.bytes()),self.retiring_bytes.as_ref().unwrap().charge(slot.bytes())],_batch:slot.lease.take_batch(),_layer:slot.layer,encoded:slot.encoded.map(|weak|weak.into_inner().unwrap()).unwrap_or_default(),completed:completed.clone()};
         let owner=self.retirement.as_ref().unwrap();
         let completion=RetirementCompletion {completed,wake:owner.release_wake(),_completing:completing};
         #[cfg(not(target_arch="wasm32"))]
-        owner.dispose_when(value,RetiredSlot::ready);
-        #[cfg(target_arch="wasm32")]
-        owner.send(value);
-        #[cfg(not(target_arch="wasm32"))]
         let completion=owner.retirement(completion);
-        completion
+        (value,completion)
+    }
+    fn dispose(&self,retired:Vec<RetiredSlot>) {
+        let owner=self.retirement.as_ref().unwrap();
+        #[cfg(not(target_arch="wasm32"))]
+        owner.dispose_when(retired,RetiredSlot::ready);
+        #[cfg(target_arch="wasm32")]
+        for value in retired { owner.send(value); }
     }
     pub(crate) fn retired_tier(&self)->Arc<crate::residency::Tier> {self.retired_bytes.clone()}
     pub(crate) fn flush_retired(&mut self, encoder: &mut crate::submission::CommandEncoder) {
@@ -1841,7 +1846,8 @@ impl DecodedTiles {
         let old = std::mem::replace(slot, replacement);
         Self::recharge(slot);slot.offer();
         let dependency=old.pending.clone();
-        let completion = self.retire(old);
+        let (retired, completion) = self.retire(old);
+        self.dispose(vec![retired]);
         let data = samples.parameters(tile.texture.format());
         let pending=PendingTile {
             pixels: Pixels::Resident, texture:texture.clone(), view:view.clone(), data: Some(data), write, receipt: Default::default(), dependency,

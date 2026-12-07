@@ -8,7 +8,7 @@ impl<T:Send,R:Fn(&T)->bool+Send> Conditional for Waiting<T,R> {fn ready(&self)->
 trait Abandon:Send+Sync {fn abandon(&self);}
 struct Ticket<F> {value:Mutex<Option<F>>}
 impl<F:Send> Abandon for Ticket<F> {fn abandon(&self) {let value=self.value.lock().unwrap().take();drop(value);}}
-enum Message {Dispose(Action),AfterGpu(Action),Flush(mpsc::Sender<()>)}
+pub(crate) enum Message {Dispose(Action),AfterGpu(Action),Flush(mpsc::Sender<()>)}
 enum Sink {Open(mpsc::Sender<Message>),Closing {sender:mpsc::Sender<Message>,after_gpu:Vec<Action>},Closed}
 struct Mailbox {
     sink:Mutex<Sink>,
@@ -26,7 +26,7 @@ struct Mailbox {
 #[derive(Clone)]
 pub(crate) struct RetirementHandle(Arc<Mailbox>);
 impl RetirementHandle {
-    fn channel()->(Self,mpsc::Receiver<Message>) {
+    pub(crate) fn channel()->(Self,mpsc::Receiver<Message>) {
         let (sender,receiver)=mpsc::channel();
         (Self(Arc::new(Mailbox {sink:Mutex::new(Sink::Open(sender)),retired:Default::default(),tickets:Mutex::new(Some(Vec::new())),rooms:Default::default(),armed:AtomicBool::new(false),released:AtomicBool::new(false),woken:AtomicBool::new(false),terminal:Default::default(),completion:Default::default(),completions:Default::default(),thread:OnceLock::new()})),receiver)
     }
@@ -59,12 +59,15 @@ impl RetirementHandle {
         self.wake();if let Some(action)=action {action();}
     }
     pub fn retirement<T:Send+'static>(&self,value:T)->Retirement<T> {Retirement {value:Some(value),handle:self.clone()}}
-    pub fn dispose_when<T:Send+'static>(&self,value:T,ready:impl Fn(&T)->bool+Send+'static) {
-        self.0.retired.lock().unwrap().push(Box::new(Waiting {value,ready}));self.pulse();
+    pub fn dispose_when<T:Send+'static,R:Fn(&T)->bool+Clone+Send+'static>(&self,values:Vec<T>,ready:R) {
+        if values.is_empty() {return;}
+        self.0.retired.lock().unwrap().extend(values.into_iter().map(|value|Box::new(Waiting {value,ready:ready.clone()}) as Box<dyn Conditional>));
+        self.pulse();
     }
     fn reap(&self) {
-        let ready={let mut retired=self.0.retired.lock().unwrap();let mut ready=Vec::new();let mut index=0;
-            while index<retired.len() {if retired[index].ready() {ready.push(retired.swap_remove(index));}else {index+=1;}}ready};
+        let retired=std::mem::take(&mut *self.0.retired.lock().unwrap());
+        let (ready,waiting):(Vec<_>,Vec<_>)=retired.into_iter().partition(|entry|entry.ready());
+        self.0.retired.lock().unwrap().extend(waiting);
         drop(ready);
     }
     fn release(&self) {
@@ -892,12 +895,26 @@ mod tests {
         assert!(invalid.is_empty(),"registration/abandon race left callbacks unresolved or late: count={}, indices={missing:?}",invalid.len());
     }
     #[test]
+    fn a_reap_checks_readiness_outside_the_lock_so_a_disposal_never_waits_for_it() {
+        let (handle,_messages)=RetirementHandle::channel();
+        let (entered,checking)=mpsc::channel();let (release,released)=mpsc::channel::<()>();
+        let released=Arc::new(Mutex::new(released));
+        handle.dispose_when(vec![()],move|_|{let _=entered.send(());let _=released.lock().unwrap().recv();true});
+        let reaper={let handle=handle.clone();std::thread::spawn(move||handle.reap())};
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (pushed,done)=mpsc::channel();
+        let disposer={let handle=handle.clone();std::thread::spawn(move||{handle.dispose_when(vec![();64],|_|true);let _=pushed.send(());})};
+        let disposed=done.recv_timeout(Duration::from_secs(1)).is_ok();
+        release.send(()).unwrap();reaper.join().unwrap();disposer.join().unwrap();
+        assert!(disposed,"a disposal waited for a reap's readiness checks");
+    }
+    #[test]
     fn a_disposal_that_drops_no_charge_does_not_wake_a_capacity_waiter() {
         use crate::residency::Tier;
         let mut owner=owner(||Ok(false));let handle=owner.handle.clone();
         let tier=Arc::new(Tier::default());let (notify,woken)=mpsc::channel();
         handle.on_release(&tier.admit(crate::residency::Class::Visible,1).err().unwrap(),&(Arc::new(move||{let _=notify.send(());}) as Notify));
-        handle.run(||{});drop(handle.retirement(()));handle.dispose_when((),|_|true);handle.flush().unwrap();
+        handle.run(||{});drop(handle.retirement(()));handle.dispose_when(vec![()],|_|true);handle.flush().unwrap();
         let spurious=woken.try_recv();
         tier.set_limit(1,0);let raised=woken.recv_timeout(Duration::from_secs(1));owner.shutdown();
         assert!(spurious.is_err(),"a disposal that frees no capacity woke a capacity waiter");

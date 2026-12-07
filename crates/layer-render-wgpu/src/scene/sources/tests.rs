@@ -146,6 +146,23 @@ fn borrowed_source_tiles_survive_eviction_and_release_their_capacity() {
     drop((first_write, second_write, third_write));
 }
 
+#[test]
+fn evicted_source_tiles_reach_the_poll_owner_in_one_message_per_retirement_pass() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (display, mut cache) = standalone();
+    let (handle, messages) = crate::device_poll::RetirementHandle::channel();
+    cache.retirement = Some(handle);
+    let source = scan_source(8, 0);
+    let writes: Vec<_> = (0..8u32)
+        .map(|column| cache.plan_key(&r, Key::raster(&source.tiles[&[column, 0]], RgbSpace::Srgb, RgbSpace::Srgb)).unwrap().1)
+        .collect();
+    let page = cache.slots[0].bytes();
+    let before = messages.try_iter().count();
+    assert_eq!(evict(&display, &mut cache, u64::MAX), 8 * page);
+    assert_eq!(messages.try_iter().count(), 1, "one retirement pass wakes the poll owner once, not once per tile ({before} before)");
+    drop(writes);
+}
+
 fn scan_source(tiles: usize, offset: u8) -> Arc<SourceImage> {
     let columns = (tiles as u32).min(128);
     layer_core::color::source::rgba8_source([columns * PAGE_SIZE, (tiles as u32).div_ceil(columns) * PAGE_SIZE], |x, y| {
@@ -1228,7 +1245,8 @@ fn retired_source_texture_waits_for_its_fence_and_last_encoded_consumer_after_ca
     let bytes=crate::resident::Storage::storage_bytes(&raw);
     let retired=cache.retired_bytes.clone();
     let slot=cache.remove_slot(0);
-    let completion=cache.retire(slot);
+    let (slot,completion)=cache.retire(slot);
+    cache.dispose(vec![slot]);
     let encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     let usable=|texture:&TileTexture| {
         let scope=r.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1278,7 +1296,8 @@ fn discarded_retirement_encoder_keeps_a_previously_used_source_until_its_gpu_fen
     r.device.request_poll();
     let before_discard=!fence.load(Ordering::Acquire);
     let slot=cache.remove_slot(0);
-    let completion=cache.retire(slot);
+    let (slot,completion)=cache.retire(slot);
+    cache.dispose(vec![slot]);
     cache.retiring.push(completion);
     let mut abandoned=crate::submission::CommandEncoder::new(&r.device,&Default::default());
     cache.flush_retired(&mut abandoned);
