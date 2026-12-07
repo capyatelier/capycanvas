@@ -62,14 +62,25 @@ impl CellPitch {
     pub(crate) const fn paper_width(self) -> u32 { ATLAS_SLOTS * self.slot_cells() * CELL_PIXELS }
     pub(crate) const fn slot_extent(self) -> wgpu::Extent3d { wgpu::Extent3d { width: self.slot_cells(), height: self.slot_cells(), depth_or_array_layers: 1 } }
     const fn reach_h_bytes(self) -> u64 { (self.pitch() * self.reach_rows() * BAKE_BATCH as u32 * 8) as u64 }
+    const fn subcell_pitch(self) -> u32 { self.slot_cells() * 4 + 2 }
     const fn bake_prep_size(self) -> [u32; 2] { [self.pitch() * REACH_COLS, self.pitch() * (BAKE_BATCH as u32 / REACH_COLS)] }
-    const fn bake_prep_bytes(self) -> u64 { let [w, h] = self.bake_prep_size(); 2 * (w * h * 8) as u64 }
+    const fn bake_subcell_size(self) -> [u32; 2] { [self.subcell_pitch() * REACH_COLS, self.subcell_pitch() * (BAKE_BATCH as u32 / REACH_COLS)] }
+    const fn bake_prep_bytes(self) -> u64 {
+        let [w, h] = self.bake_prep_size();
+        match self {
+            Self::Fine => 2 * (w * h * 8) as u64,
+            Self::Coarse => {
+                let [sw, sh] = self.bake_subcell_size();
+                3 * (w * h * 8) as u64 + (sw * sh * 4) as u64
+            }
+        }
+    }
     const fn fine_fixed_bytes(self) -> u64 {
         BRUSH_RECORD_BYTES + BRUSH_DELTA_BYTES + BEAD_RESULT_BYTES + self.reach_h_bytes() + self.bake_prep_bytes() + REACH_SLOTS_BYTES + SAMPLES as u64 * coarse::STATE_FLAGS_BYTES
     }
     pub(crate) fn shader_header(self) -> String {
-        format!("const CELL_PX: u32 = {};\nconst SLOT: i32 = {};\nconst PITCH: i32 = {};\nconst SCALE: f32 = {}.0;",
-            self.cell_pixels(), self.slot_cells(), self.pitch(), self.scale())
+        format!("const CELL_PX: u32 = {};\nconst SLOT: i32 = {};\nconst PITCH: i32 = {};\nconst SUB_PITCH: i32 = {};\nconst SCALE: f32 = {}.0;",
+            self.cell_pixels(), self.slot_cells(), self.pitch(), self.subcell_pitch(), self.scale())
     }
 }
 
@@ -228,7 +239,7 @@ enum Entry {
     DabTipBudget, DabTip, DabSync, DabCommitBrush, SettleBrush,
     DabRidge, PublishContact, ShearFwd, ShearMc, ShearSumTiles, ShearScales, ShearApply,
     BeadSamples, BeadSolve, BeadWeights, BeadBisect, BeadApply, BeadDebit,
-    ReachH, ReachV, ClearReachDirty, BakePrep, BakeSample,
+    ReachH, ReachV, ClearReachDirty, BakePrep, BakePrepCoarse, BakeSubcells, BakeSample, BakeSamplePacked,
     BorderValues, HaloValues, BorderWords, HaloWords, BorderLinks, HaloLinks, BorderScalar, HaloScalar, ClearHold,
     MidpointBellyDemand, MidpointInject,
 }
@@ -291,8 +302,13 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::MidpointInject as usize + 1] = 
     ("clear_reach_dirty", &[Binding::BakeBatch, Binding::TileFlags], false),
     ("bake_prep", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::PaperSource, Binding::PaperSampler,
         Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut], false),
+    ("bake_prep_coarse", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::Reach, Binding::DryCov,
+        Binding::PaperSource, Binding::PaperSampler, Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut, Binding::PrepROut], false),
+    ("bake_subcells", &[Binding::Params, Binding::Words, Binding::DryCov, Binding::BakeBatch, Binding::PrepSubOut], false),
     ("bake_sample", &[Binding::Params, Binding::Words, Binding::Paper, Binding::Reach, Binding::PrepA, Binding::PrepB, Binding::LinearClamp,
         Binding::BatchIndex, Binding::DryCov, Binding::BakeBatch, Binding::PaperSource, Binding::PaperSampler], false),
+    ("bake_sample_packed", &[Binding::Params, Binding::PrepA, Binding::PrepB, Binding::PrepR, Binding::PrepSub, Binding::LinearClamp,
+        Binding::BatchIndex, Binding::BakeBatch, Binding::PaperSource, Binding::PaperSampler], false),
     ("border_values", &[Binding::Slots, Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("halo_values", &[Binding::Dispatch, Binding::State, Binding::StateOut], false),
     ("border_words", &[Binding::Slots, Binding::Dispatch, Binding::Words, Binding::WordsOut], false),
@@ -314,7 +330,7 @@ enum Binding {
     TileFlags, TileFlagsRo, FluxA, FluxB, FluxAOut, FluxBOut, ActR32, ActR32Out, PrepA, PrepB, PrepAOut, PrepBOut,
     LinearClamp, StepParity, BatchIndex,
     DryCov, Hold, DryCovOut, HoldOut, BrushRecords, BrushRecordsRw, BrushDelta, DabMeta, BeadParams, BeadResultRo, BeadResultRw,
-    ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRo, RelMaxRw, ContactGroups,
+    ShearSumsRo, ShearSumsRw, DepSpareIn, DabsRw, RelMaxRo, RelMaxRw, ContactGroups, PrepR, PrepSub, PrepROut, PrepSubOut,
 }
 impl Binding {
     fn entry(self) -> wgpu::BindGroupLayoutEntry {
@@ -341,16 +357,16 @@ impl Binding {
             Binding::Words | Binding::Link | Binding::DryCov | Binding::ReachH | Binding::FluxA | Binding::FluxB | Binding::ActR32 => {
                 texture_of(n, stage, wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2)
             }
-            Binding::PaperSource | Binding::PrepA | Binding::PrepB => texture(n, stage, true),
+            Binding::PaperSource | Binding::PrepA | Binding::PrepB | Binding::PrepR | Binding::PrepSub => texture(n, stage, true),
             Binding::PaperSampler | Binding::LinearClamp => sampler(n, stage, wgpu::SamplerBindingType::Filtering),
             Binding::GatherSampler => sampler(n, stage, wgpu::SamplerBindingType::NonFiltering),
             Binding::StateOut | Binding::PopsOut | Binding::DepositOut | Binding::PaintOut => write(wgpu::TextureFormat::Rgba32Float),
             Binding::WordsOut | Binding::ActR32Out => write(wgpu::TextureFormat::R32Uint),
             Binding::LinkOut | Binding::DryCovOut | Binding::ReachHOut => write(wgpu::TextureFormat::Rg32Uint),
             Binding::FluxAOut | Binding::FluxBOut => write(wgpu::TextureFormat::Rgba32Uint),
-            Binding::PrepAOut | Binding::PrepBOut => write(wgpu::TextureFormat::Rgba16Float),
+            Binding::PrepAOut | Binding::PrepBOut | Binding::PrepROut => write(wgpu::TextureFormat::Rgba16Float),
             Binding::ReachOut | Binding::HoldOut => write(wgpu::TextureFormat::R32Float),
-            Binding::PaperOut => write(wgpu::TextureFormat::Rgba8Unorm),
+            Binding::PaperOut | Binding::PrepSubOut => write(wgpu::TextureFormat::Rgba8Unorm),
         }
     }
 }
@@ -386,7 +402,7 @@ impl Pipelines {
         let page = crate::bindings::layout(device, "Watercolor page", &page_entries);
         let (layouts, pipelines): (Vec<_>, Vec<_>) = ENTRIES.iter().enumerate().map(|(index, &(name, bindings, selected))| {
             let layout = crate::bindings::layout(device, name, &bindings.iter().map(|b| b.entry()).collect::<Vec<_>>());
-            let second = if selected { Some(&selection) } else { (index == Entry::BakeSample as usize).then_some(&page) };
+            let second = if selected { Some(&selection) } else { (index == Entry::BakeSample as usize || index == Entry::BakeSamplePacked as usize).then_some(&page) };
             let groups = [Some(&layout), second];
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name),
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
@@ -674,7 +690,10 @@ pub(crate) struct WetLayer {
     bead_result: wgpu::Buffer,
     reach_h: Plane,
     prep: [Plane; 2],
+    prep_coarse: Option<[Plane; 2]>,
     prep_slots: [u32; BAKE_BATCH],
+    prep_bounds: [crate::PixelRect; BAKE_BATCH],
+    prep_packed: bool,
     reach_slots: wgpu::Buffer,
     tile_flags: wgpu::Buffer,
     reach_ones: wgpu::Buffer,
@@ -756,7 +775,13 @@ impl WetLayer {
                 Plane::new(device, "Watercolor bake prep A", prep_size, wgpu::TextureFormat::Rgba16Float),
                 Plane::new(device, "Watercolor bake prep B", prep_size, wgpu::TextureFormat::Rgba16Float),
             ],
+            prep_coarse: (pitch == CellPitch::Coarse).then(|| [
+                Plane::new(device, "Watercolor bake prep reach", prep_size, wgpu::TextureFormat::Rgba16Float),
+                Plane::new(device, "Watercolor bake prep subcells", pitch.bake_subcell_size(), wgpu::TextureFormat::Rgba8Unorm),
+            ]),
             prep_slots: [MISSING; BAKE_BATCH],
+            prep_bounds: [crate::PixelRect::EMPTY; BAKE_BATCH],
+            prep_packed: false,
             reach_slots: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Watercolor bake batch"), size: REACH_SLOTS_BYTES,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
@@ -906,7 +931,7 @@ impl WetLayer {
             + self.resident.bytes() + self.growing.list.bytes() + self.inject_list.bytes() + self.contact_groups.len() as u64 * CONTACT_BYTES
             + self.brush_record.size() + self.brush_delta.size() + self.bead_result.size()
             + crate::texture_bytes(&self.reach_h.texture)
-            + self.prep.iter().map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
+            + self.prep.iter().chain(self.prep_coarse.iter().flatten()).map(|plane| crate::texture_bytes(&plane.texture)).sum::<u64>()
             + self.reach_slots.size()
             + self.coarse.bytes()
     }
@@ -1071,6 +1096,8 @@ impl WetLayer {
         self.generations.resize(capacity as usize, 0);
         self.slot_present.resize(capacity as usize, 0);
         self.prep_slots.fill(MISSING);
+        self.prep_bounds.fill(crate::PixelRect::EMPTY);
+        self.prep_packed = false;
         self.dryness.resize(capacity as usize);
         self.resident.reserve(&self.device, "Watercolor resident", capacity as usize, DISPATCH_SLOTS);
         self.growing.resize(&self.device, capacity);
@@ -1180,7 +1207,7 @@ impl WetLayer {
                 resident_list.as_entire_binding(), self.tile_flags.as_entire_binding(),
             ], [count, 1, 1]);
         }
-        self.groups.retain(|&(entry, ..), _| matches!(entry, Entry::BakeSample | Entry::BakePrep | Entry::ReachH | Entry::ReachV | Entry::ClearReachDirty));
+        self.groups.retain(|&(entry, ..), _| matches!(entry, Entry::BakeSample | Entry::BakeSamplePacked | Entry::BakePrep | Entry::BakePrepCoarse | Entry::BakeSubcells | Entry::ReachH | Entry::ReachV | Entry::ClearReachDirty));
         Ok(())
     }
     fn params(&self, params: Params) -> Result<wgpu::Buffer, GpuRasterError> {
@@ -1212,7 +1239,7 @@ impl WetLayer {
         let visits = if entry == Entry::SelectDabGroups { CONTACT_TILES as u32 } else if contacts { encoder.wash_dabs } else if entry == Entry::ShearScales {
             self.tiles.len().div_ceil(64) as u32
         } else { 1 };
-        let pass = encoder.watercolor_pass(workgroups, entry == Entry::BakeSample, visits);
+        let pass = encoder.watercolor_pass(workgroups, matches!(entry, Entry::BakeSample | Entry::BakeSamplePacked), visits);
         pass.set_pipeline(self.pipelines.pipelines[entry as usize].compile());
         for (index, group) in groups.iter().enumerate() { pass.set_bind_group(index as u32, *group, if index == 0 { offsets } else { &[] }); }
         if let Some(buffer) = indirect { pass.dispatch_workgroups_indirect(buffer, DISPATCH_BYTES as u64); }
@@ -1810,10 +1837,10 @@ impl WetLayer {
 
     #[cfg(test)]
     pub(crate) fn prepare_reach(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]]) -> Result<(), GpuRasterError> {
-        self.prepare_bake(encoder, uploads, tiles, |_| crate::PixelRect::full([TILE_PIXELS; 2]))
+        self.prepare_bake(encoder, uploads, tiles, Finish::default(), |_| crate::PixelRect::full([TILE_PIXELS; 2]))
     }
 
-    pub(crate) fn prepare_bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]], region: impl Fn([u32; 2]) -> crate::PixelRect) -> Result<(), GpuRasterError> {
+    pub(crate) fn prepare_bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tiles: &[[u32; 2]], finish: Finish, region: impl Fn([u32; 2]) -> crate::PixelRect) -> Result<(), GpuRasterError> {
         self.prepare(encoder, uploads)?;
         let mut seen = BTreeSet::new();
         let slots: Vec<(u32, [u32; 2])> = tiles.iter().filter_map(|&tile| Some((self.slot(tile)?, tile))).filter(|&(slot, _)| seen.insert(slot)).collect();
@@ -1848,17 +1875,44 @@ impl WetLayer {
             });
             layer.bound(Entry::ClearReachDirty, &[list, layer.tile_flags.as_entire_binding()])
         });
-        let bake_prep = self.cached(Entry::BakePrep, 0, |layer| {
-            let fields = &layer.atlas.fields[layer.parity];
+        let packed_prep = self.pitch() == CellPitch::Coarse && finish.mode != 2.0;
+        let bake_prep = if packed_prep {
+            self.cached(Entry::BakePrepCoarse, 0, |layer| {
+                let fields = &layer.atlas.fields[layer.parity];
+                let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE),
+                });
+                let prep_r = &layer.prep_coarse.as_ref().unwrap()[0];
+                layer.bound(Entry::BakePrepCoarse, &[
+                    layer.step_params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(), layer.atlas.link.resource(),
+                    layer.atlas.reach.resource(), layer.atlas.dry_cov.resource(),
+                    wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
+                    list, layer.prep[0].resource(), layer.prep[1].resource(), prep_r.resource(),
+                ])
+            })
+        } else {
+            self.cached(Entry::BakePrep, 0, |layer| {
+                let fields = &layer.atlas.fields[layer.parity];
+                let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE),
+                });
+                layer.bound(Entry::BakePrep, &[
+                    layer.step_params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(), layer.atlas.link.resource(),
+                    wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
+                    list, layer.prep[0].resource(), layer.prep[1].resource(),
+                ])
+            })
+        };
+        let bake_subcells = packed_prep.then(|| self.cached(Entry::BakeSubcells, 0, |layer| {
             let list = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE),
             });
-            layer.bound(Entry::BakePrep, &[
-                layer.step_params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(), layer.atlas.link.resource(),
-                wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
-                list, layer.prep[0].resource(), layer.prep[1].resource(),
+            let prep_sub = &layer.prep_coarse.as_ref().unwrap()[1];
+            layer.bound(Entry::BakeSubcells, &[
+                layer.step_params.as_entire_binding(), layer.atlas.fields[layer.word_parity].words.resource(),
+                layer.atlas.dry_cov.resource(), list, prep_sub.resource(),
             ])
-        });
+        }));
         for chunk in slots.chunks(BAKE_BATCH) {
             let wrapped = self.reach_cursor >= REACH_CHUNKS;
             let slot_idx = if wrapped { self.reach_cursor % REACH_CHUNKS } else { self.reach_cursor };
@@ -1868,12 +1922,15 @@ impl WetLayer {
             let count = chunk.len() as u32;
             let mut packed = [0u32; (BAKE_META_SIZE / 4) as usize];
             self.prep_slots.fill(MISSING);
+            self.prep_bounds.fill(crate::PixelRect::EMPTY);
+            self.prep_packed = packed_prep;
             for (i, &(slot, tile)) in chunk.iter().enumerate() {
                 self.prep_slots[i] = slot;
                 packed[i * 4] = slot;
                 packed[i * 4 + 1] = tile[0];
                 packed[i * 4 + 2] = tile[1];
                 let bounds = region(tile);
+                self.prep_bounds[i] = bounds;
                 packed[i * 4 + 3] = self.slot_present[slot as usize];
                 packed[52 + i] = (bounds.min_x() / 16) | ((bounds.min_y() / 16) << 8)
                     | ((bounds.max_x() / 16) << 16) | ((bounds.max_y() / 16) << 24);
@@ -1887,7 +1944,10 @@ impl WetLayer {
             self.run_offset(encoder, Entry::ReachH, &[&reach_h], &dyn_offset, [p_groups, pitch.reach_rows().div_ceil(8), count]);
             self.run_offset(encoder, Entry::ReachV, &[&reach_v], &dyn_offset, [p_groups, p_groups, count]);
             self.run_offset(encoder, Entry::ClearReachDirty, &[&clear_reach], &dyn_offset, [1, 1, 1]);
-            self.run_offset(encoder, Entry::BakePrep, &[&bake_prep], &dyn_offset, [p_groups, p_groups, count]);
+            self.run_offset(encoder, if packed_prep { Entry::BakePrepCoarse } else { Entry::BakePrep }, &[&bake_prep], &dyn_offset, [p_groups, p_groups, count]);
+            if let Some(subcells) = &bake_subcells {
+                self.run_offset(encoder, Entry::BakeSubcells, &[subcells], &dyn_offset, [p_groups, p_groups, count]);
+            }
         }
         Ok(())
     }
@@ -1898,25 +1958,59 @@ impl WetLayer {
     }
 
     pub(crate) fn bake_region(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
+        let packed = self.pitch() == CellPitch::Coarse && finish.mode != 2.0;
+        self.bake_region_with(encoder, tile, base, out, finish, bounds, packed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bake_region_direct(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect) -> Result<(), GpuRasterError> {
+        self.bake_region_with(encoder, tile, base, out, finish, bounds, false)
+    }
+
+    fn bake_region_with(&mut self, encoder: &mut CommandEncoder, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish, bounds: crate::PixelRect, packed: bool) -> Result<(), GpuRasterError> {
         if bounds.is_empty() { return Ok(()); }
         let Some(slot) = self.slot(tile) else { return Ok(()) };
         let batch_idx = self.prep_slots.iter().position(|&s| s == slot).ok_or(GpuRasterError::Invariant("a baked tile was not prepared in the current batch"))?;
+        if self.prep_bounds[batch_idx] != bounds {
+            return Err(GpuRasterError::Invariant("a baked tile bounds mismatch its prepared rectangle"));
+        }
+        if packed && !self.prep_packed {
+            return Err(GpuRasterError::Invariant("a packed bake was not prepared in packed mode"));
+        }
         if self.finished.as_ref().is_none_or(|(finished, _)| *finished != finish) {
             self.finished = Some((finish, self.params(Params { finish, ..Default::default() })?));
-            self.groups.retain(|&(entry, ..), _| entry != Entry::BakeSample);
+            self.groups.retain(|&(entry, ..), _| !matches!(entry, Entry::BakeSample | Entry::BakeSamplePacked));
         }
-        let fields = self.cached(Entry::BakeSample, 0, |layer| {
-            let idx_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: &layer.pipelines.batch_indices, offset: 0, size: wgpu::BufferSize::new(16),
+        let (entry, fields) = if packed {
+            let group = self.cached(Entry::BakeSamplePacked, 0, |layer| {
+                let idx_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer.pipelines.batch_indices, offset: 0, size: wgpu::BufferSize::new(16),
+                });
+                let [prep_r, prep_sub] = layer.prep_coarse.as_ref().unwrap();
+                layer.bound(Entry::BakeSamplePacked, &[
+                    layer.finished.as_ref().unwrap().1.as_entire_binding(),
+                    layer.prep[0].resource(), layer.prep[1].resource(), prep_r.resource(), prep_sub.resource(),
+                    wgpu::BindingResource::Sampler(&layer.pipelines.linear_clamp), idx_res,
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE) }),
+                    wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
+                ])
             });
-            layer.bound(Entry::BakeSample, &[
-                layer.finished.as_ref().unwrap().1.as_entire_binding(), layer.atlas.fields[layer.word_parity].words.resource(),
-                layer.atlas.paper.resource(), layer.atlas.reach.resource(), layer.prep[0].resource(), layer.prep[1].resource(),
-                wgpu::BindingResource::Sampler(&layer.pipelines.linear_clamp), idx_res, layer.atlas.dry_cov.resource(),
-                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE) }),
-                wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
-            ])
-        });
+            (Entry::BakeSamplePacked, group)
+        } else {
+            let group = self.cached(Entry::BakeSample, 0, |layer| {
+                let idx_res = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer.pipelines.batch_indices, offset: 0, size: wgpu::BufferSize::new(16),
+                });
+                layer.bound(Entry::BakeSample, &[
+                    layer.finished.as_ref().unwrap().1.as_entire_binding(), layer.atlas.fields[layer.word_parity].words.resource(),
+                    layer.atlas.paper.resource(), layer.atlas.reach.resource(), layer.prep[0].resource(), layer.prep[1].resource(),
+                    wgpu::BindingResource::Sampler(&layer.pipelines.linear_clamp), idx_res, layer.atlas.dry_cov.resource(),
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &layer.reach_slots, offset: 0, size: wgpu::BufferSize::new(BAKE_META_SIZE) }),
+                    wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
+                ])
+            });
+            (Entry::BakeSample, group)
+        };
         let generation = self.generations[slot as usize];
         if self.pages.get(&slot).is_none_or(|page| page.generation != generation || page.base.as_ref() != base || page.out != *out) {
             let index = crate::initialized_buffer(&self.device, &wgpu::util::BufferInitDescriptor { label: Some("Watercolor baked slot"),
@@ -1935,13 +2029,13 @@ impl WetLayer {
         }
         let batch = (self.reach_cursor - 1) % REACH_CHUNKS;
         let dyn_offset = [batch as u32 * REACH_STRIDE as u32, batch_idx as u32 * REACH_STRIDE as u32];
-        self.run_offset(encoder, Entry::BakeSample, &[&fields, &self.pages[&slot].group], &dyn_offset, [bounds.width() / 16, bounds.height() / 16, 1]);
+        self.run_offset(encoder, entry, &[&fields, &self.pages[&slot].group], &dyn_offset, [bounds.width() / 16, bounds.height() / 16, 1]);
         Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn bake(&mut self, encoder: &mut CommandEncoder, uploads: &mut Uploads, tile: [u32; 2], base: Option<&wgpu::TextureView>, out: &wgpu::TextureView, finish: Finish) -> Result<(), GpuRasterError> {
-        self.prepare_reach(encoder, uploads, &[tile])?;
+        self.prepare_bake(encoder, uploads, &[tile], finish, |_| crate::PixelRect::full([TILE_PIXELS; 2]))?;
         self.bake_prepared(encoder, tile, base, out, finish)
     }
 

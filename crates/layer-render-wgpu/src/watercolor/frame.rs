@@ -734,24 +734,37 @@ impl WgpuRasterizer {
         let [mode, threshold, ..] = crate::layer_color_parameters(scene.color_mode(target), self.document_color);
         let finish = Finish { mode, threshold, alpha_locked, luma: self.document_color.space.to_xyz()[1].map(|v| v as f32) };
         let layer = self.paint_layers.iter().position(|layer| layer.id == target);
+        let receipt = encoder.submission();
         for chunk in ready.chunks(super::BAKE_BATCH) {
-            let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
-            let states = &wet.state.written;
-            wet.layer.prepare_bake(encoder, &mut self.uploads, chunk, |tile| states.get(&tile).copied().unwrap_or_default().bake_region(tile))?;
+            let mut planned = Vec::with_capacity(chunk.len());
             for &tile in chunk {
                 self.accepted_raster_output(target, RasterOutput::Color(tile))?;
-                let receipt = encoder.submission();
                 let intent = self.raster_intent(target, RasterPlane::Color, tile)?;
-                let layer = layer.map(|index| &mut self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-                let page = prepared_raster_output(layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
+                let paint_layer = layer.map(|index| &self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
+                let page = prepared_raster_output(paint_layer.pages.iter().find(|page| page.coordinate == tile))?;
+                let complete = page.active().read(intent.version(), Some(&receipt)).is_some_and(|read| read.complete());
+                let wet = self.wet.target(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
+                let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
+                let previous = wet.state.written.get(&tile).copied().unwrap_or_default();
+                let same_base = previous.baked.is_some_and(|(name, old_finish)| old_finish == finish && intent.version().matches(&name.into()) == Some(true))
+                    || base.is_none() && intent.version().matches(&crate::raster::contents::empty_page(wet.layer.extent(), RasterPlane::Color, tile)) == Some(true);
+                let bounds = if complete && same_base { previous.bake_region(tile) } else { PixelRect::full([PAGE_SIZE; 2]) };
+                planned.push((tile, intent, bounds));
+            }
+            let active: Vec<[u32; 2]> = planned.iter().filter(|(_, _, bounds)| !bounds.is_empty()).map(|&(tile, _, _)| tile).collect();
+            if !active.is_empty() {
+                let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
+                wet.layer.prepare_bake(encoder, &mut self.uploads, &active, finish, |tile| {
+                    planned.iter().find_map(|&(t, _, bounds)| (t == tile).then_some(bounds)).unwrap_or_default()
+                })?;
+            }
+            for (tile, intent, bounds) in planned {
+                let paint_layer = layer.map(|index| &mut self.paint_layers[index]).ok_or(GpuRasterError::MissingPaintLayer(target))?;
+                let page = prepared_raster_output(paint_layer.pages.iter_mut().find(|page| page.coordinate == tile))?;
                 let write = page.active_mut().write(&intent, &receipt).ok_or(GpuRasterError::Invariant("a wet tile's live page is not writable"))?;
                 let wet = self.wet.stepping_mut(target).ok_or(GpuRasterError::Invariant("a written wet tile has no wash"))?;
                 let base = wet.state.bases.get(&tile).ok_or(GpuRasterError::Invariant("a wet tile has no base"))?.as_ref();
                 write.value().preview.set(None);
-                let previous = wet.state.written.get(&tile).copied().unwrap_or_default();
-                let same_base = previous.baked.is_some_and(|(name, old_finish)| old_finish == finish && intent.version().matches(&name.into()) == Some(true))
-                    || base.is_none() && intent.version().matches(&crate::raster::contents::empty_page(wet.layer.extent(), RasterPlane::Color, tile)) == Some(true);
-                let bounds = if write.complete() && same_base { previous.bake_region(tile) } else { PixelRect::full([PAGE_SIZE; 2]) };
                 if bounds.is_empty() {
                     self.wet.wrote(target, tile);
                     continue;

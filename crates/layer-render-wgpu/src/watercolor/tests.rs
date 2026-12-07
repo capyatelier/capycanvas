@@ -6468,7 +6468,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
     let hv = Harness::new(false);
     let bake_clear = |l: &mut WetLayer, rect: crate::PixelRect| {
         let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
-        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| rect).unwrap(); l.bake_region(e, [0, 0], None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap(); });
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| rect).unwrap(); l.bake_region(e, [0, 0], None, &out.create_view(&Default::default()), Finish::default(), rect).unwrap(); });
         float_pixels(&hv.r, &out)
     };
     let mut seam = hv.layer_at_pitch(pitch, &[[0, 0]], [512, 512]);
@@ -6510,7 +6510,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
     let full = crate::PixelRect::full([PAGE_SIZE; 2]);
     h.run_with_uploads(|e, u| {
         dilute.prepare(e, u).unwrap();
-        dilute.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap();
+        dilute.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| full).unwrap();
         dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), Finish::default(), full).unwrap();
     });
     let dpx = float_pixels(&h.r, &dout);
@@ -6529,7 +6529,7 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
         let out = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
         let full = crate::PixelRect::full([PAGE_SIZE; 2]);
         let lock = Finish { alpha_locked: true, ..Finish::default() };
-        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], |_| full).unwrap(); l.bake_region(e, [0, 0], Some(&base_view), &out.create_view(&Default::default()), lock, full).unwrap(); });
+        hv.run_with_uploads(|e, u| { l.prepare_bake(e, u, &[[0, 0]], lock, |_| full).unwrap(); l.bake_region(e, [0, 0], Some(&base_view), &out.create_view(&Default::default()), lock, full).unwrap(); });
         let px = float_pixels(&hv.r, &out)[0][0];
         if p == CellPitch::Coarse {
             assert_eq!(px.to_bits(), 0.42f32.to_bits(), "Coarse alpha-lock unit-t bypass");
@@ -6574,4 +6574,150 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
     let ((w_one, m_one), (w_four, m_four)) = (dose_at(129.), dose_at(135.));
     assert!(w_one > 0. && (w_four / w_one - 4.0).abs() < 0.15, "small-brush orientation dose: {w_one} vs {w_four}");
     assert!((m_one & 3) != 0 && ((m_four >> 6) & 3) != 0, "coverage words: {m_one:#x}, {m_four:#x}");
+}
+
+#[test]
+fn coarse_packed_bake_matches_direct_across_subcell_phases_ramps_seams_corners_selection_and_binary() {
+    let pitch = CellPitch::Coarse;
+    let h = Harness::new(false);
+    let compare = |l: &mut WetLayer, tile: [u32; 2], finish: Finish, rect: crate::PixelRect| -> (Vec<[f32; 4]>, Vec<[f32; 4]>, (f32, u32, u32, [f32; 4], [f32; 4])) {
+        let out_p = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+        let out_d = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+        h.run_with_uploads(|e, u| {
+            l.prepare_bake(e, u, &[tile], finish, |_| rect).unwrap();
+            l.bake_region(e, tile, None, &out_p.create_view(&Default::default()), finish, rect).unwrap();
+            l.bake_region_direct(e, tile, None, &out_d.create_view(&Default::default()), finish, rect).unwrap();
+        });
+        let packed = float_pixels(&h.r, &out_p);
+        let direct = float_pixels(&h.r, &out_d);
+        let mut worst = (0.0_f32, 0u32, 0u32, [0.; 4], [0.; 4]);
+        for (i, (&a, &b)) in packed.iter().zip(&direct).enumerate() {
+            let d = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+            if d > worst.0 { worst = (d, i as u32 % PAGE_SIZE, i as u32 / PAGE_SIZE, a, b); }
+        }
+        (packed, direct, worst)
+    };
+    let write_dry = |l: &WetLayer, tile: [u32; 2], dry: &[u32]| {
+        h.r.queue.write_texture(slot_copy(l.dry_cov_texture(), l.slot(tile).unwrap(), pitch),
+            &dry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 8), rows_per_image: Some(32) }, pitch.slot_extent());
+    };
+    let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+
+    let mut phases = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
+    assert_eq!(phases.bytes(), WetLayer::atlas_bytes([256, 256], &[[0, 0]], pitch));
+    let mut dry = vec![0u32; 32 * 32 * 2];
+    let mut words = vec![0u32; 32 * 32];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let idx = y * 32 + x;
+            let (mut word, mut cword) = (0u32, 0u32);
+            for bit in 0..16u32 {
+                let l = (idx + bit * 3 + x) & 3;
+                let c = ((idx * 5 + bit) & 3).min(l);
+                word |= l << (2 * bit);
+                cword |= c << (2 * bit);
+            }
+            words[idx as usize] = word;
+            dry[(idx * 2 + 1) as usize] = cword;
+        }
+    }
+    h.set_tile(&phases, [0, 0], |[x, y]| Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.05, 0.2, 0.4, 0.12], word: words[(y * 32 + x) as usize] });
+    write_dry(&phases, [0, 0], &dry);
+    h.run_with_uploads(|e, u| phases.prepare(e, u).unwrap());
+    let (_, _, phase_diff) = compare(&mut phases, [0, 0], Finish::default(), full);
+    assert!(phase_diff.0 < 1e-5, "4-phase RGBA8Unorm subcell recovery matches direct taps: worst={phase_diff:?}");
+
+    let mut ramp = h.layer_at_pitch(pitch, &[[0, 0], [1, 0], [1, 1]], [512, 512]);
+    let mut dry_w = vec![0u32; 32 * 32 * 2];
+    let mut dry_e = vec![0u32; 32 * 32 * 2];
+    let mut dry_se = vec![0u32; 32 * 32 * 2];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let idx = y * 32 + x;
+            dry_w[idx * 2] = if y >= 16 { ((x as f32 / 31.0) * 0.8).to_bits() } else { 0 };
+            dry_w[idx * 2 + 1] = if x == 31 && y >= 24 { 0xC0C0C0C0 } else { 0 };
+            dry_e[idx * 2] = if x == 0 && y >= 16 { 0.42f32.to_bits() } else { 0 };
+            dry_e[idx * 2 + 1] = if x == 0 && y == 31 { 0xFFFF0000 } else { 0 };
+            dry_se[idx * 2 + 1] = if x == 0 && y == 0 { 0x000000FF } else { 0 };
+        }
+    }
+    h.set_tile(&ramp, [0, 0], |[x, y]| {
+        let w = if y < 16 { (x as f32 / 31.0) * 1.4 } else { 0.0 };
+        Cell { state: [w, 0.4 * w, 0.1 * w, 0.8 * w], pops: [0.; 4], deposit: [0.25, 0.1, 0.35, 0.25 * (x as f32 / 31.0)], word: if x >= 4 { u32::MAX } else { 0 } }
+    });
+    h.set_tile(&ramp, [1, 0], |[x, y]| {
+        Cell { state: [if x == 0 && y < 16 { 0.55 } else { 0.0 }, 0.2, 0.3, 0.1], pops: [0.; 4], deposit: [0.1, 0.2, 0.15, 0.1], word: if x == 0 { u32::MAX } else { 0 } }
+    });
+    h.set_tile(&ramp, [1, 1], |[x, y]| {
+        Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.3, 0.05, 0.2, 0.15], word: if x == 0 && y == 0 { u32::MAX } else { 0 } }
+    });
+    write_dry(&ramp, [0, 0], &dry_w);
+    write_dry(&ramp, [1, 0], &dry_e);
+    write_dry(&ramp, [1, 1], &dry_se);
+    h.run_with_uploads(|e, u| ramp.prepare(e, u).unwrap());
+    for tile in [[0, 0], [1, 0], [1, 1]] {
+        let (_, _, diff) = compare(&mut ramp, tile, Finish::default(), full);
+        assert!(diff.0 < 0.005, "tile {tile:?} faint ramp + dilute seam + absent-south neighbour worst={diff:?}");
+    }
+    let partial_rect = crate::PixelRect::new(16, 16, 96, 80);
+    let (p_rect, d_rect, rect_diff) = compare(&mut ramp, [0, 0], Finish::default(), partial_rect);
+    assert!(rect_diff.0 < 0.005, "partial dirty rect worst={rect_diff:?}");
+    assert!(p_rect.iter().zip(&d_rect).enumerate().all(|(i, (a, b))| {
+        let (x, y) = (i as u32 % PAGE_SIZE, i as u32 / PAGE_SIZE);
+        let inside = x >= partial_rect.min_x() && x < partial_rect.max_x() && y >= partial_rect.min_y() && y < partial_rect.max_y();
+        inside || (*a == [0.; 4] && *b == [0.; 4])
+    }));
+
+    let mut corner = h.layer_at_pitch(pitch, &[[0, 0]], [101, 103]);
+    let mut cdry = vec![0u32; 32 * 32 * 2];
+    for idx in 0..32 * 32 {
+        cdry[idx * 2] = 0.45f32.to_bits();
+        cdry[idx * 2 + 1] = 0xFFFFFFFF;
+    }
+    h.set_tile(&corner, [0, 0], |_| Cell { state: [1.1, 0.5, 0.2, 0.7], pops: [0.; 4], deposit: [0.3, 0.2, 0.4, 0.5], word: u32::MAX });
+    write_dry(&corner, [0, 0], &cdry);
+    h.run_with_uploads(|e, u| corner.prepare(e, u).unwrap());
+    let (cp, cd, corner_diff) = compare(&mut corner, [0, 0], Finish::default(), full);
+    assert!(corner_diff.0 < 0.005, "partial-extent canvas corner worst={corner_diff:?}");
+    assert_eq!(cp[103 * PAGE_SIZE as usize + 101], [0.; 4]);
+    assert_eq!(cd[103 * PAGE_SIZE as usize + 101], [0.; 4]);
+
+    let mut mask = vec![255u8; 256 * 256];
+    mask[64 * 256 + 64] = 0;
+    for y in 80..88 { for x in 80..88 { mask[y * 256 + x] = 0; } }
+    mask[83 * 256 + 83] = 255;
+    let sbytes: Vec<u8> = [0u32, 0, 256, 256, 0, 2, 0, 0].into_iter().flat_map(u32::to_le_bytes).chain(mask).collect();
+    let sel = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &sbytes, usage: wgpu::BufferUsages::STORAGE });
+    phases.select(Some(&sel));
+    let (sp, sd, sel_diff) = compare(&mut phases, [0, 0], Finish::default(), full);
+    assert!(sel_diff.0 < 1e-5, "partial selection hole/island worst={sel_diff:?}");
+    assert_eq!(sp[64 * PAGE_SIZE as usize + 64][3], 0.0, "single-pixel selection hole stays clear");
+    assert!(sp[83 * PAGE_SIZE as usize + 83][3] > 0.0 && sd[83 * PAGE_SIZE as usize + 83][3] > 0.0, "single-pixel selection island paints");
+
+    let binary = Finish { mode: 2.0, threshold: 0.5, ..Finish::default() };
+    let (bp, bd, bin_diff) = compare(&mut ramp, [0, 0], binary, full);
+    assert_eq!(bin_diff.0, 0.0, "binary output uses direct path with zero cutoff flips: {bin_diff:?}");
+    assert_eq!(bp.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+        bd.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>());
+    let mut bin_only = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
+    h.set_tile(&bin_only, [0, 0], |[x, y]| Cell {
+        state: [if x < 16 { 0.8 } else { 0.0 }, 0.3, 0.1, 0.5], pops: [0.; 4],
+        deposit: [0.2, 0.1, 0.3, if y < 16 { 0.2 } else { 0.0 }], word: u32::MAX,
+    });
+    h.run_with_uploads(|e, u| bin_only.prepare(e, u).unwrap());
+    let (bop, bod, bo_diff) = compare(&mut bin_only, [0, 0], binary, full);
+    assert_eq!(bo_diff.0, 0.0, "fresh binary 8px layer matches direct bake bit-for-bit: {bo_diff:?}");
+    assert!(bop.iter().any(|p| p[3] > 0.5), "binary 8px layer paints opaque pixels");
+    assert_eq!(bop.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+        bod.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>());
+    assert!(bin_only.groups.keys().any(|&(e, ..)| e == Entry::BakePrep), "binary 8px uses direct BakePrep");
+    assert!(!bin_only.groups.keys().any(|&(e, ..)| matches!(e, Entry::BakePrepCoarse | Entry::BakeSubcells | Entry::BakeSamplePacked)),
+        "binary 8px skips BakePrepCoarse, BakeSubcells, and BakeSamplePacked");
+
+    h.add(&mut ramp, &[[0, 1]]);
+    h.run_with_uploads(|e, u| ramp.prepare(e, u).unwrap());
+    let (np, nd, new_diff) = compare(&mut ramp, [0, 1], Finish::default(), full);
+    assert!(new_diff.0 < 0.005, "newly admitted empty tile [0, 1] seam/corner matches direct: worst={new_diff:?}");
+    assert!(np[0..PAGE_SIZE as usize].iter().chain(nd[0..PAGE_SIZE as usize].iter()).any(|p| p[3] > 0.01));
 }

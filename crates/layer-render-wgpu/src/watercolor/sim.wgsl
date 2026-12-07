@@ -176,6 +176,10 @@ const SUM_LIMBS: u32 = 10u;
 @group(0) @binding(59) var<storage, read_write> rel_max_rw: array<atomic<u32>>;
 struct ContactGroups { keys: array<u32, 4096>, dimensions: vec4<u32> }
 @group(0) @binding(60) var<storage, read_write> contact_groups: ContactGroups;
+@group(0) @binding(61) var prep_r_in: texture_2d<f32>;
+@group(0) @binding(62) var prep_sub_in: texture_2d<f32>;
+@group(0) @binding(63) var prep_r_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(64) var prep_sub_out: texture_storage_2d<rgba8unorm, write>;
 var<workgroup> contact_offsets: array<u32, 64>;
 
 fn dab_at(i: u32) -> Dab {
@@ -2915,6 +2919,26 @@ fn laid(existing: vec4<f32>, transmittance: vec3<f32>, minimum: f32) -> vec4<f32
     return vec4<f32>(existing.rgb * transmittance + clear * (transmittance - vec3<f32>(minimum)), existing.a + clear * (1.0 - minimum));
 }
 
+struct PrepDensity { a: vec4<f32>, b: vec4<f32> }
+
+fn prep_density_at(h: Home, g: vec2<i32>, cl: vec2<i32>, in_pad: bool) -> PrepDensity {
+    let c = cell(h, cl);
+    if in_pad && c.inside {
+        let s = textureLoad(state_in, c.at, 0);
+        let d = textureLoad(dep_in, c.at, 0);
+        let p = height_of(textureLoad(link, c.at, 0).x);
+        let cap = capacity(p);
+        let wt = clamp(max(d.w, min(s.x / cap, 2.0)), 0.0, 1.0);
+        let phi = phi_of(s.x, cap);
+        let wet_gain = 1.0 + WET_DARKENING * clamp(s.x / cap, 0.0, 1.0);
+        return PrepDensity(
+            vec4<f32>((d.xyz + s.yzw * (1.0 - phi)) * wt, wt),
+            vec4<f32>(s.yzw * (phi * wet_gain) * wt, p),
+        );
+    }
+    return PrepDensity(vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, absent_cell_height(g)));
+}
+
 @compute @workgroup_size(8, 8)
 fn bake_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
     let px = i32(id.x);
@@ -2927,32 +2951,100 @@ fn bake_prep(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id
     let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
     if groups == 0u || any(id.xy < start) || any(id.xy > end + 1u) { return; }
     let tile_info = bake_batch.tiles[batch_idx];
-    let index = tile_info.x;
     let tile_g = vec2<i32>(i32(tile_info.y), i32(tile_info.z)) * SLOT;
     let doc_max = max(doc_cells() - vec2<i32>(1), vec2<i32>(0));
     let g = clamp(tile_g + vec2<i32>(px - 1, py - 1), vec2<i32>(0), doc_max);
     let cl = g - tile_g;
-    let h = Home(padded(index), tile_info.w);
+    let h = Home(padded(tile_info.x), tile_info.w);
     let in_pad = cl.x >= -1 && cl.x <= SLOT && cl.y >= -1 && cl.y <= SLOT;
-    let c = cell(h, cl);
-    var out_a = vec4<f32>(0.0);
-    var out_b = vec4<f32>(0.0, 0.0, 0.0, 0.5);
-    if in_pad && c.inside {
-        let s = textureLoad(state_in, c.at, 0);
-        let d = textureLoad(dep_in, c.at, 0);
-        let p = height_of(textureLoad(link, c.at, 0).x);
-        let cap = capacity(p);
-        let wt = clamp(max(d.w, min(s.x / cap, 2.0)), 0.0, 1.0);
-        let phi = phi_of(s.x, cap);
-        let wet_gain = 1.0 + WET_DARKENING * clamp(s.x / cap, 0.0, 1.0);
-        out_a = vec4<f32>((d.xyz + s.yzw * (1.0 - phi)) * wt, wt);
-        out_b = vec4<f32>(s.yzw * (phi * wet_gain) * wt, p);
-    } else {
-        out_b = vec4<f32>(0.0, 0.0, 0.0, absent_cell_height(g));
+    let density = prep_density_at(h, g, cl, in_pad);
+    let dst = vec2<i32>(i32(batch_idx & 3u) * PITCH + px, i32(batch_idx >> 2u) * PITCH + py);
+    textureStore(prep_a_out, dst, density.a);
+    textureStore(prep_b_out, dst, density.b);
+}
+
+@compute @workgroup_size(8, 8)
+fn bake_prep_coarse(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
+    let px = i32(id.x);
+    let py = i32(id.y);
+    if px >= PITCH || py >= PITCH { return; }
+    let batch_idx = gid.z;
+    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let step_g = 16u / CELL_PX;
+    let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
+    let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
+    if groups == 0u || any(id.xy < start) || any(id.xy > end + 1u) { return; }
+    let tile_info = bake_batch.tiles[batch_idx];
+    let tile_g = vec2<i32>(i32(tile_info.y), i32(tile_info.z)) * SLOT;
+    let doc_max = max(doc_cells() - vec2<i32>(1), vec2<i32>(0));
+    let g = clamp(tile_g + vec2<i32>(px - 1, py - 1), vec2<i32>(0), doc_max);
+    let cl = g - tile_g;
+    let h = Home(padded(tile_info.x), tile_info.w);
+    let in_pad = cl.x >= -1 && cl.x <= SLOT && cl.y >= -1 && cl.y <= SLOT;
+    let density = prep_density_at(h, g, cl, in_pad);
+    var reach_v = 0.0;
+    var dry_v = 0.0;
+    if in_pad {
+        reach_v = textureLoad(reach_in, h.at + cl, 0).x;
+        let c = cell(h, cl);
+        if c.inside {
+            dry_v = bitcast<f32>(textureLoad(dry_cov_in, c.at, 0).x);
+        }
     }
     let dst = vec2<i32>(i32(batch_idx & 3u) * PITCH + px, i32(batch_idx >> 2u) * PITCH + py);
-    textureStore(prep_a_out, dst, out_a);
-    textureStore(prep_b_out, dst, out_b);
+    textureStore(prep_a_out, dst, density.a);
+    textureStore(prep_b_out, dst, density.b);
+    textureStore(prep_r_out, dst, vec4<f32>(reach_v, dry_v, 0.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn bake_subcells(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) gid: vec3<u32>) {
+    let px = i32(id.x);
+    let py = i32(id.y);
+    if px >= PITCH || py >= PITCH { return; }
+    let batch_idx = gid.z;
+    let groups = bake_batch.groups[batch_idx / 4u][batch_idx % 4u];
+    let step_g = 16u / CELL_PX;
+    let start = vec2<u32>(groups & 255u, (groups >> 8u) & 255u) * step_g;
+    let end = vec2<u32>((groups >> 16u) & 255u, groups >> 24u) * step_g;
+    if groups == 0u || any(id.xy < start) || any(id.xy > end + 1u) { return; }
+    let tile_info = bake_batch.tiles[batch_idx];
+    let tile_g = vec2<i32>(i32(tile_info.y), i32(tile_info.z)) * SLOT;
+    let cl = vec2<i32>(px - 1, py - 1);
+    let h = Home(padded(tile_info.x), tile_info.w);
+    let c = cell(h, cl);
+    var word = 0u;
+    var contact_word = 0u;
+    var n_lo = 0.0;
+    var n_hi = 0.0;
+    if c.inside {
+        word = textureLoad(words_in, c.at, 0).x;
+        contact_word = textureLoad(dry_cov_in, c.at, 0).y;
+        let n = covered(contact_word);
+        n_lo = f32((n & 7u) * 32u) * (1.0 / 255.0);
+        n_hi = f32((n >> 3u) * 32u) * (1.0 / 255.0);
+    }
+    let dst_base = vec2<i32>(i32(batch_idx & 3u) * SUB_PITCH, i32(batch_idx >> 2u) * SUB_PITCH);
+    let sub_lo = vec2<i32>(start * 4u);
+    let sub_hi = vec2<i32>(end * 4u) + vec2<i32>(2);
+    let tx_base = vec2<i32>(px, py) * 4 - vec2<i32>(3);
+    let d_lo = max(vec2<i32>(0), sub_lo - tx_base);
+    let d_hi = min(vec2<i32>(4), sub_hi - tx_base);
+    let ext = vec2<i32>(params.extent);
+    let cell_sub = tile_g * 4 + cl * 4;
+    for (var dy = d_lo.y; dy < d_hi.y; dy += 1) {
+        for (var dx = d_lo.x; dx < d_hi.x; dx += 1) {
+            let global_sub = cell_sub + vec2<i32>(dx, dy);
+            var out_v = vec4<f32>(0.0);
+            if c.inside && all(global_sub >= vec2<i32>(0)) && all(global_sub * SUB_PX < ext) {
+                let xy = vec2<i32>(dx, dy);
+                let lvl = level_at(word, xy);
+                let contact = min(level_at(contact_word, xy), lvl);
+                out_v = vec4<f32>(f32(lvl * 64u) * (1.0 / 255.0), f32(contact * 64u) * (1.0 / 255.0), n_lo, n_hi);
+            }
+            textureStore(prep_sub_out, dst_base + tx_base + vec2<i32>(dx, dy), out_v);
+        }
+    }
 }
 
 fn reach_tap(base_at: vec2<i32>, tile_g: vec2<i32>, doc_max: vec2<i32>, c: vec2<i32>) -> f32 {
@@ -3068,6 +3160,65 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
         if baked.y != 0u { under = textureLoad(base, pixel, 0); }
         paint = laid(under, t, min(t.r, min(t.g, t.b)));
         if params.finish.z != 0.0 && (CELL_PX == 4u || any(t != vec3<f32>(1.0))) {
+            paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a);
+        }
+        paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);
+    }
+    textureStore(paint_out, pixel, paint);
+}
+
+@compute @workgroup_size(16, 16)
+fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let bidx = batch_index.x;
+    let packed = bake_batch.groups[bidx / 4u][bidx % 4u];
+    let start = select(vec2<u32>(packed & 255u, (packed >> 8u) & 255u) * 16u, vec2<u32>(0u), all(groups.xy == vec2<u32>(16u)));
+    let pixel = vec2<i32>(id.xy + start);
+    let doc_px = vec2<i32>(baked.zw * 256u) + pixel;
+    let center = (vec2<f32>(pixel) + 0.5) / SCALE;
+    var level_f = 0.0;
+    var native_alpha = 0.0;
+    var contact_area = 0.0;
+    let in_doc = in_document(doc_px);
+    let sel_cap = select(0.0, select(1.0, f32(selected_level(doc_px)) * (1.0 / 3.0), brush_selection.info.y != 0u), in_doc);
+    if sel_cap > 0.0 {
+        let sub_base = vec2<f32>(f32(bidx & 3u) * f32(SUB_PITCH) + 1.0, f32(bidx >> 2u) * f32(SUB_PITCH) + 1.0);
+        let sub_uv = (sub_base + center) * vec2<f32>(1.0 / f32(SUB_PITCH * 4), 1.0 / f32(SUB_PITCH * 3));
+        let j = round(textureSampleLevel(prep_sub_in, linear_clamp, sub_uv, 0.0) * 255.0);
+        level_f = min(j.x * (1.0 / 192.0), sel_cap);
+        native_alpha = min(j.y * (1.0 / 192.0), level_f);
+        contact_area = (j.z + 8.0 * j.w) * (1.0 / 1536.0);
+    }
+    var paint = vec4<f32>(0.0);
+    if baked.y != 0u || level_f > 0.0 {
+        var t = vec3<f32>(1.0);
+        if level_f > 0.0 {
+            let prep_base = vec2<f32>(f32(bidx & 3u) * f32(PITCH) + 1.0, f32(bidx >> 2u) * f32(PITCH) + 1.0);
+            let uv = (prep_base + center * 0.25) * vec2<f32>(1.0 / f32(PITCH * 4), 1.0 / f32(PITCH * 3));
+            let rd = textureSampleLevel(prep_r_in, linear_clamp, uv, 0.0);
+            let cover = rd.x;
+            let dry_c = rd.y;
+            let pixel_h = round(clamp(0.5 + (paper_sample(paper_source, paper_sampler, vec2<f32>(doc_px) + 0.5, params.grain, params.axes) - 0.5) * PAPER_CONTRAST, 0.0, 1.0) * 255.0) / 255.0;
+            let wet_alpha = smoothstep(0.42, 0.58, cover + 0.35 * (pixel_h - 0.5));
+            let dry_alpha = select(0.0, smoothstep(DRY_EDGE.x, DRY_EDGE.y, dry_c + 0.6 * (pixel_h - 0.5)), dry_c > 0.0);
+            let bulk_alpha = max(wet_alpha, dry_alpha) * level_f;
+            if native_alpha > 0.0 || bulk_alpha > 0.0 {
+                let a = textureSampleLevel(prep_a_in, linear_clamp, uv, 0.0);
+                let b = textureSampleLevel(prep_b_in, linear_clamp, uv, 0.0);
+                let norm = max(a.w, 1e-3);
+                let gran_g = (GRANULATION * 0.5) * GRAN_RGB;
+                let gran = (vec3<f32>(1.0) + gran_g * (0.5 - pixel_h)) / max(vec3<f32>(1.0) + gran_g * (0.5 - b.w), vec3<f32>(1e-3));
+                let density = (a.xyz / norm) * gran + (b.xyz / norm);
+                if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
+                if native_alpha > bulk_alpha {
+                    let painted = max(1e-6, contact_area + (1.0 - contact_area) * bulk_alpha);
+                    t += (native_alpha - bulk_alpha) * (exp(-density / painted) - vec3<f32>(1.0));
+                }
+            }
+        }
+        var under = vec4<f32>(0.0);
+        if baked.y != 0u { under = textureLoad(base, pixel, 0); }
+        paint = laid(under, t, min(t.r, min(t.g, t.b)));
+        if params.finish.z != 0.0 && any(t != vec3<f32>(1.0)) {
             paint = vec4<f32>(select(vec3<f32>(0.0), paint.rgb / paint.a, paint.a >= 1.17549435e-38) * under.a, under.a);
         }
         paint = layer_color(paint, params.luma.rgb, params.finish.x, params.finish.y);

@@ -4653,3 +4653,67 @@ fn pinned_renderer(color: layer_core::color::DocumentColor) -> Result<WgpuRaster
     renderer.set_gpu_clock(Arc::new(|| 0));
     Ok(renderer)
 }
+
+#[test]
+fn coarse_packed_batch_slot_reuse_full_first_bake_preserves_underpaint_outside_wash_and_capture() {
+    let extent = [1024, 256];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r.wet = super::Wet::new(super::CellPitch::Coarse);
+    let mut doc = paint_document(extent, "8px slot reuse over underpaint");
+    let tgt = target(&doc);
+    let underpaint = [0.12, 0.72, 0.88, 1.0];
+    let bg_dabs = [ink([128., 128.], 220., underpaint), ink([896., 128.], 220., underpaint)];
+    let bg_batch = DabBatch {
+        dab_count: 2,
+        damage: bg_dabs[0].bounds().union(bg_dabs[1].bounds()),
+        ..stroke_of(&doc, dry(), 1, &bg_dabs[0])
+    };
+    submit_ready(&mut r, FramePacket { dabs: &bg_dabs, dab_batches: &[bg_batch], ..packet(doc.scene(), extent) }).unwrap();
+    let baseline = live_pixels(&r, tgt, [0, 0]);
+    let expected_cyan = at(&baseline, [250, 48]);
+    assert!(expected_cyan[2] > 0.7 && expected_cyan[0] < 0.25, "underpaint is cyan: {expected_cyan:?}");
+
+    let red = ink([1014., 48.], 24., [0.95, 0.05, 0.02, 1.]);
+    let red_dabs = [red; 6];
+    let red_batch = DabBatch { dab_count: 6, stroke_end: true, ..stroke_of(&doc, drying(), 2, &red) };
+    submit_ready(&mut r, FramePacket { dabs: &red_dabs, dab_batches: &[red_batch], composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
+    let donor = at(&live_pixels(&r, tgt, [3, 0]), [250, 48]);
+    assert!(difference(&[donor], &[expected_cyan]) > 0.3, "batch slot 0 donor tile [3, 0] glazed red at (250, 48): {donor:?}");
+    let donor_slot = r.wet.target(tgt).unwrap().layer.slot([3, 0]).unwrap();
+    assert_eq!(r.wet.target(tgt).unwrap().layer.prep_slots[0], donor_slot, "donor tile [3, 0] occupied batch slot 0");
+
+    let mut small = wash();
+    small.diameter = 20.;
+    let blue_dab = ink([80., 20.], 10., [0.05, 0.1, 0.95, 1.]);
+    let blue_dabs = [blue_dab; 4];
+    let blue_batch = DabBatch { dab_count: 4, stroke_end: true, ..stroke_of(&doc, small, 3, &blue_dab) };
+    submit_ready(&mut r, FramePacket { dabs: &blue_dabs, dab_batches: &[blue_batch], composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
+    let reused_slot = r.wet.target(tgt).unwrap().layer.slot([0, 0]).unwrap();
+    assert_eq!(r.wet.target(tgt).unwrap().layer.prep_slots[0], reused_slot, "tile [0, 0] reused batch slot 0");
+
+    let live = live_pixels(&r, tgt, [0, 0]);
+    assert!(difference(&[at(&live, [80, 20])], &[expected_cyan]) > 0.05, "new wash painted tile [0, 0] inside its support");
+    let probe = at(&live, [250, 48]);
+    assert!(difference(&[probe], &[expected_cyan]) == 0.0,
+        "full first bake reusing batch slot 0 must preserve underpaint at (250, 48): got {probe:?}, expected {expected_cyan:?}");
+    for y in 0..crate::PAGE_SIZE {
+        for x in 160..crate::PAGE_SIZE {
+            assert_eq!(at(&live, [x, y]).map(f32::to_bits), expected_cyan.map(f32::to_bits),
+                "pixel ({x},{y}) outside wash on tile [0, 0] must match underpaint");
+        }
+    }
+
+    hand_off(&mut r, &mut doc);
+    idle(&mut r, &doc);
+    backed(&doc);
+    let mut fresh = reopened(&doc);
+    let captured = stored_pixels(&mut fresh, tgt, [0, 0]);
+    assert!(difference(&[at(&captured, [250, 48])], &[expected_cyan]) <= STORED,
+        "captured tile [0, 0] at (250, 48) must match underpaint: got {:?}", at(&captured, [250, 48]));
+    for y in 0..crate::PAGE_SIZE {
+        for x in 160..crate::PAGE_SIZE {
+            assert!(difference(&[at(&captured, [x, y])], &[expected_cyan]) <= STORED,
+                "captured pixel ({x},{y}) outside wash must match underpaint");
+        }
+    }
+}

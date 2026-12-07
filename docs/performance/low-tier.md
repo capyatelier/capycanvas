@@ -2369,6 +2369,23 @@ fixes widened the 8 px bake margin.
 | Detail Round 32 px, R5 scene strokes | 59.1 → 59.8 |
 | Detail Round 20 px, ten-second tier stroke | 2.00 → 2.30 |
 
+### Packed 8 px Watercolor bake
+
+Measured 2026-12-07 with three quiet trials per row against `60d13aa2a2`, using the
+same completed-update count. On low-tier GPUs the 8 px bake now reads two
+hardware-filtered planes per pixel instead of filtering four cells by hand. On TCL
+TAB 11 Gen 2 the owner diagonal's bake fell from 38.4 to 16.0 ms per draw. The
+runs used `c0680a0a6d`, before the review fix that makes preparation cover the
+exact bake rectangle. A later run against `55644299e6`, together with the next Fit
+changes, kept the same bake cost.
+[Tablet A/B](../../artifacts/watercolor-v91/prod/tcl8-bench/U2d/report.md).
+
+| Stroke | Completed updates/s |
+| --- | ---: |
+| Round Wash 512 px, ten-second tier stroke | 3.10 → 3.30 |
+| Owner diagonal 479 px | 2.17 → 4.04 |
+| Owner scrub 396 px | 7.49 → 11.24 |
+
 ### Thin contacts and brush readiness
 
 Measured 2026-11-04 UTC: `b1b02aebb` → `20da05962` on TCL TAB 11 Gen 2, 4248 × 2832. One
