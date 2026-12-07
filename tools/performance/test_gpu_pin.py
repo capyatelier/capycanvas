@@ -95,3 +95,14 @@ class Picker(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Enumeration(unittest.TestCase):
+    def test_a_gpu_vulkan_does_not_enumerate_is_left_out_instead_of_failing(self):
+        rows = "00000000:21:00.0, GPU-a, A, 5, 100\n00000000:C1:00.0, GPU-b, A, 0, 100\n"
+        result = type("Result", (), {"stdout": rows})()
+        with patch.object(gpu_pin.subprocess, "run", lambda *a, **k: result), \
+                patch.object(gpu_pin, "vulkan_uuids", lambda: ["GPU-a"]), \
+                patch.object(gpu_pin.Path, "read_text", lambda self: "0"):
+            self.assertEqual([gpu.bus for gpu in gpu_pin.gpus()], ["21:00.0"])
+
