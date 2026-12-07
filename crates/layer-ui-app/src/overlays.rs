@@ -9,7 +9,7 @@ use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, Comman
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::{bounds_to_rect, components::form::FormSwatch};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
@@ -172,7 +172,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars)).collect();
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars))
+        .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page }).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));

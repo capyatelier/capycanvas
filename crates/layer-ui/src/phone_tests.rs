@@ -1275,8 +1275,12 @@ fn dialog_roles_follow_the_same_phone_threshold_and_safe_area_as_chrome() {
             DialogPresentation::Page(Bounds { x: 6., y: 12., width: viewport[0] - 10., height: viewport[1] - 20. }));
         assert_eq!(state.dialog_presentation(DialogRole::CanvasPanel, viewport),
             DialogPresentation::CanvasPanel(state.phone_presentation(viewport).unwrap().work_area));
-        assert_eq!(state.dialog_presentation(DialogRole::Alert, viewport), DialogPresentation::Floating);
     }
+    let screen = |[width, height]: [f32; 2]| DialogPresentation::CanvasPanel(Bounds { x: 0., y: 0., width, height });
+    assert_eq!(state.dialog_presentation(DialogRole::Alert, [412., 891.]), screen([412., 891.]), "alerts are bottom sheets at 450 px wide or narrower");
+    assert_eq!(state.dialog_presentation(DialogRole::Alert, [320., 568.]), screen([320., 568.]));
+    assert_eq!(state.dialog_presentation(DialogRole::Alert, [891., 412.]), DialogPresentation::Floating);
+    assert_eq!(state.dialog_presentation(DialogRole::Alert, [891., 360.]), screen([891., 360.]), "and at 360 px tall or shorter");
     assert_eq!(state.dialog_presentation(DialogRole::Editor, [480., 891.]), DialogPresentation::Floating);
 }
 

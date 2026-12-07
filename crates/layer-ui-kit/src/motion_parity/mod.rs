@@ -162,7 +162,7 @@ fn known(disposition: &str, ids: &[&str], exclusions: &[&str]) -> bool {
     exclusions.contains(&disposition) || disposition.strip_prefix("rows:").is_some_and(|prefix| ids.iter().any(|id| id.starts_with(prefix)))
 }
 
-const PINNED_FAILING: usize = 2;
+const PINNED_FAILING: usize = 1;
 const PINNED_DELIBERATE: usize = 6;
 
 #[test]

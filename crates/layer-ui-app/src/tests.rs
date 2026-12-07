@@ -11680,6 +11680,39 @@ fn dialogs_spring_in_with_live_input_then_settle_and_neither_scale_nor_move_unde
 }
 
 #[test]
+fn alerts_rise_as_bottom_sheets_at_450_px_wide_or_360_px_tall_and_open_as_floating_dialogs_beyond() {
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui_kit::components::header::ids::PROGRESS_DIALOG_NODE_ID;
+    let (motion, ms) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000);
+    let spring = ctk::Transition::spring(ctk::AnimProp::Translation, motion.bottom_sheet.curve());
+    let dialog = PropertyTarget::Surface(PROGRESS_DIALOG_NODE_ID);
+    for (viewport, sheet) in [([450.0, 800.0], true), ([451.0, 800.0], false), ([900.0, 360.0], true), ([900.0, 361.0], false)] {
+        let mut session = test_session();
+        let mut host = WorkspaceHost::new();
+        let idle = snap_from(&mut session, None, 1);
+        let mut saving = (*idle).clone();
+        saving.progress = Some(Arc::new(layer_ui::snapshot::RequestProgress { job: 7, title: "Saving".into(), cancellable: true }));
+        host.update_snapshot(idle, 0);
+        host.build_scene(viewport, 1.0, Some(true), 0);
+        host.update_snapshot(Arc::new(saving), 10 * ms);
+        let opened = host.build_scene(viewport, 1.0, Some(true), 10 * ms);
+        let (opacity, scale, offset) = surface_motion(&host, &opened, &dialog).expect("the alert opens with motion");
+        if !sheet {
+            assert_eq!((opacity, scale), (0.0, motion.floating_sheet_scale), "{viewport:?} floats");
+            continue;
+        }
+        assert_eq!((opacity, scale, offset[0]), (1.0, 1.0, 0.0), "{viewport:?} rises as a bottom sheet");
+        let travel = offset[1];
+        assert!(travel > 100.0, "from below the window: {travel}");
+        for sampled in [30, 60, 120] {
+            let (_, _, offset) = surface_motion_at(&mut host, 10 * ms + sampled * ms, &dialog).expect("still rising");
+            let expected = travel * (1.0 - spring.progress(sampled * ms).unwrap());
+            assert!((offset[1] - expected).abs() < travel * 0.03, "{viewport:?} at {sampled} ms: {} vs {expected}", offset[1]);
+        }
+    }
+}
+
+#[test]
 fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic_and_switch_instantly_under_reduced_motion() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui::NewDrawingAction;

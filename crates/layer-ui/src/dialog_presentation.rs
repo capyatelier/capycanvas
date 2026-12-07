@@ -146,6 +146,7 @@ pub struct AlertMetrics {
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct AlertLayout { pub width: f32, pub short: bool, pub stacked: bool }
 pub fn alert_dialog_short(height: f32) -> bool { height <= 360. }
+pub fn alert_dialog_sheet(viewport: [f32; 2]) -> bool { viewport[0] <= 450. || alert_dialog_short(viewport[1]) }
 pub const ALERT_RESPONSE_GAP: f32 = 12.;
 pub fn alert_dialog_padding(height: f32) -> f32 { if alert_dialog_short(height) { 36. } else { 48. } }
 
@@ -235,6 +236,10 @@ impl UiState {
 }
 
 pub fn dialog_presentation_in(role: DialogRole, viewport: [f32; 2], insets: [f32; 4], safe_area: [f32; 4], work_area: Option<Bounds>, visible: Bounds) -> DialogPresentation {
+    if role == DialogRole::Alert && alert_dialog_sheet(viewport) {
+        let screen = Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] };
+        return DialogPresentation::CanvasPanel(screen.intersection(visible).filter(|area| area.height >= crate::HEADER_HEIGHT.min(screen.height)).unwrap_or(screen));
+    }
     let Some(work_area) = work_area else { return DialogPresentation::Floating; };
     match role {
         DialogRole::Alert => DialogPresentation::Floating,

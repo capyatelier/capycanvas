@@ -93,7 +93,7 @@ pub(super) fn all() -> Vec<Row> {
         Row { id: "dialog.bottom.open", gtk: "adw-bottom-sheet.c:33-34,216 (AdwDialog bottom sheet at <= 450 wide or <= 360 tall; preview_dialog.rs:38 Refine and Frequency Separation)",
             trigger: "present a canvas panel (Refine, Frequency Separation)", want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::bottom_sheet via Presented::BottomSheet", bottom_sheet) },
         Row { id: "dialog.bottom.alert", gtk: "adw-dialog.c:24-25,464 (AdwAlertDialog presents as a bottom sheet at <= 450 wide or <= 360 tall)", trigger: "present an alert on a narrow window",
-            want: BOTTOM_SHEET, ctk: C::Missing("ctk alerts stay floating at every size (layer-ui dialog_presentation_in: Alert -> Floating)") },
+            want: BOTTOM_SHEET, ctk: C::Ctk("ctk MotionTokens::bottom_sheet via Presented::BottomSheet (layer-ui dialog_presentation_in: Alert -> CanvasPanel at <= 450 wide or <= 360 tall)", bottom_sheet) },
         Row { id: "dialog.bottom.drag", gtk: "adw-bottom-sheet.c:1250-1254,1350-1380 (swipe tracker, touch only without a drag handle, stops 0 and 1, overshoot past open)",
             trigger: "finger drag down on a bottom sheet", want: BOTTOM_SHEET, ctk: C::Ctk("ctk SwipeTrack on MotionTokens.bottom_sheet, overshooting (kit FormHost, app dialog_swipe_claim)", sheet_drag) },
         Row { id: "dialog.bottom.corners", gtk: "_bottom-sheet.scss:10,30 (border-radius 100ms ease-out, box-shadow 250ms ease)", trigger: "bottom sheet reaches the top edge",

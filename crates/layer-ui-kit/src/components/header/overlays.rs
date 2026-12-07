@@ -585,7 +585,7 @@ fn page_frame(presentation: DialogPresentation, viewport: [f32; 2], natural: [f3
 fn alert_frame<I, K>(page: &PageDialog<'_, I, K>) -> Option<bool> {
     match (page.intent.role, page.intent.frame, page.presentation) {
         (layer_ui::DialogRole::CanvasPanel, _, _) => Some(false),
-        (_, layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating) => Some(prefer_wide),
+        (_, layer_ui::DialogFrame::Alert { prefer_wide }, DialogPresentation::Floating | DialogPresentation::CanvasPanel(_)) => Some(prefer_wide),
         _ => None,
     }
 }
@@ -708,8 +708,9 @@ fn paint_alert_page<'p, O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, 
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     page: &PageDialog<'p, I, K>, body: &'p str, PageSurface { dialog, viewport, motion }: PageSurface, theme: &CapyTheme, prefer_wide: bool,
 ) {
-    let sheet = page.intent.role == layer_ui::DialogRole::CanvasPanel;
-    let class = if sheet { CapyDialog::Sheet } else { CapyDialog::Alert };
+    let panel = page.intent.role == layer_ui::DialogRole::CanvasPanel;
+    let sheet = panel || matches!(page.presentation, DialogPresentation::CanvasPanel(_));
+    let class = if panel { CapyDialog::Sheet } else { CapyDialog::Alert };
     let style = theme.dialog_style(class, out.tone, Interaction::NONE);
     let responses: Vec<_> = page.start.iter().chain(&page.end).chain(&page.footer.buttons).map(|button| {
         let part = OverlayPart::Form(button.item);
