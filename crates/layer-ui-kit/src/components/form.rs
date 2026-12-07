@@ -784,8 +784,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let part = |target| FormPart { item: *id, target };
                         let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::ListItem, &row.entry, r));
-                        let slots = usize::from(row.toggle.is_some()) + usize::from(row.grip);
-                        let reserve = (m.control + m.gap) * slots as f32;
+                        let (grip_width, slot_gap) = (m.f.grip_width, m.f.slot_gap);
+                        let reserve = if row.grip { grip_width + slot_gap } else { 0.0 } + if row.toggle.is_some() { m.control + slot_gap } else { 0.0 };
                         match &row.editor {
                             Some(editor) => {
                                 paint_entry(ctx, theme, &om, &FormEntry { label: "", detail: "", ..row.entry }, cell, state, Trailing::Reserve(reserve), None);
@@ -796,14 +796,14 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         }
                         states.push(state);
                         let mut right = cell.max_x() - om.pad;
-                        let mut slot = || {
-                            right -= m.control;
-                            let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, m.control, m.control);
-                            right -= m.gap;
+                        let mut slot = |width: f32| {
+                            right -= width;
+                            let r = Rect::new(right, cell.y + (cell.height - m.control) * 0.5, width, m.control);
+                            right -= slot_gap;
                             r
                         };
                         if row.grip {
-                            let r = slot();
+                            let r = slot(grip_width);
                             let (hit, node) = (binding.bind)(part(FormTarget::Grip(index)), "");
                             let cursor = ctk::CursorRole::Handle { lifted: drag.is_some() }.icon();
                             MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }
@@ -816,7 +816,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                                 .icon("layer-grip-symbolic", m.muted, Some(size)).finish();
                         }
                         if let Some(toggle) = &row.toggle {
-                            let r = slot();
+                            let r = slot(m.control);
                             let state = bind_control(ctx, binding, part(FormTarget::Toggle(index)), r, toggle.enabled, MountedFocus::Button, |r| {
                                 let mut node = labeled_node(Role::Switch, "", toggle.label, Some(r));
                                 if let Some(on) = toggle.on { node.set_toggled(toggled(on)); }

@@ -330,7 +330,7 @@ impl NumberRowLayout {
             readout_rect: Rect::new(hit_rect.max_x() + gap, rect.y, value_width, rect.height) }
     }
 
-    fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
+    pub(crate) fn panel(rect: Rect, theme: &CapyTheme, kind: NumericKind, natural: f32) -> NumberRowLayout {
         let m = &theme.metrics;
         let readout_w = natural.ceil().min((rect.width - READOUT_GAP).max(0.0));
         if kind == NumericKind::Slider {

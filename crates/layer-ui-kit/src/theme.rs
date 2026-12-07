@@ -489,6 +489,8 @@ pub struct FormMetrics {
     pub chip_height: f32,
     pub stage_pad: f32,
     pub ordered_pad: f32,
+    pub grip_width: f32,
+    pub slot_gap: f32,
     pub sheet_shadow_alpha: [f32; 2],
     pub spin_pad: f32,
     pub entry_pad: f32,
@@ -576,6 +578,8 @@ impl FormMetrics {
         chip_height: 24.0,
         stage_pad: 3.0,
         ordered_pad: 12.0,
+        grip_width: 16.0,
+        slot_gap: 8.0,
         sheet_shadow_alpha: [0.18, 0.14],
         alert_spacing: [
             ctk::AlertSpacing { inset: 24.0, top: 32.0, heading_body: 10.0, before_child: [24.0, 18.0], before_responses: 21.0 },

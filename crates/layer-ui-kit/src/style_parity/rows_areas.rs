@@ -39,7 +39,7 @@ fn editor_and_workspace() -> Vec<Row> {
         src!("workspace.notice.pad_x", ".workspace-notice padding 6px 12px", |_d| n(12.0), "components/header.rs", "const NOTICE_PAD_X: f32 = 12.0;", |_d| n(12.0)),
         row!("workspace.notice.radius", ".workspace-notice border-radius var(--surface-radius)", |_d| n(fit(18.0)), |d| n(d.theme.metrics.radius.surface * CORNER_FIT)),
         absent!("workspace.status.pad", ".workspace-status padding 0 4px / .workspace-save-status padding 6px 0", |_d| n(4.0), "status line is drawn by the window host in ctk; no kit style exists"),
-        absent!("workspace.handle.size", ".workspace-reorder-handle > button min-width 16px", |_d| n(16.0), "grip size is a form metric private to form.rs layout (no token)"),
+        row!("workspace.handle.size", ".workspace-reorder-handle > button min-width 16px", |_d| n(16.0), |d| n(d.theme.metrics.form.grip_width)),
     ]
 }
 
