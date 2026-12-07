@@ -229,6 +229,10 @@ impl AcquiredCompositorFrame {
 }
 
 impl CompositorTarget {
+    fn quarter_turns(&self, shell_turns: u32) -> u32 {
+        if matches!(self, Self::Composed { .. }) { 0 } else { shell_turns }
+    }
+
     fn pre_rotate(&self, clockwise_quarter_turns: u32) {
         if let Self::Surface(surface) = self {
             pre_rotate_hal_ui_surface(surface, clockwise_quarter_turns);
@@ -1514,7 +1518,7 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
             .fitted(self.platform.crops_swapchain(), self.current_extent, !is_resizing && configure_serial == Some(0));
-        let quarter_turns = self.shared.shell.layout.load().buffer_transform.quarter_turns();
+        let quarter_turns = self.main_target.quarter_turns(self.shared.shell.layout.load().buffer_transform.quarter_turns());
         let rotated = self.driver.composition.set_rotation(quarter_turns);
         if rotated {
             self.main_target.pre_rotate(quarter_turns);
@@ -2143,6 +2147,16 @@ mod tests {
         pacer2.observe_presentation(p0, p0 + period, period);
         pacer2.observe_presentation(p0 + period, p0 + 2 * period, period);
         assert!(pacer2.effective_lead(period) > INITIAL_LATCH_LEAD_NS);
+    }
+
+    #[test]
+    fn a_composed_ui_stays_upright_for_the_canvas_to_rotate_into_its_buffer() {
+        let composed = CompositorTarget::Composed { chrome: Arc::default(), texture: None };
+        let offscreen = CompositorTarget::Offscreen { format: wgpu::TextureFormat::Rgba8Unorm, texture: None };
+        for turns in 0..4 {
+            assert_eq!(composed.quarter_turns(turns), 0);
+            assert_eq!(offscreen.quarter_turns(turns), turns);
+        }
     }
 
     #[test]
