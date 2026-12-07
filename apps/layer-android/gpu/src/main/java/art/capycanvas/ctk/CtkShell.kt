@@ -41,8 +41,7 @@ import android.widget.FrameLayout
 import android.window.OnBackInvokedDispatcher
 
 object CtkShell : SurfaceHolder.Callback {
-    private val layerNames = arrayOf("ctk-canvas", "ctk-ui", "ctk-menu", "ctk-tooltip")
-    private const val SHOWN_LAYERS = 2
+    private val layerNames = arrayOf("ctk-canvas", "ctk-menu", "ctk-tooltip")
     private const val CHOOSER_REQUEST = 0x4300
     private const val CHOOSER_IDS = 256
     private const val APP_TYPE = "ctk.app.type"
@@ -291,7 +290,7 @@ object CtkShell : SurfaceHolder.Callback {
             created.forEachIndexed { index, layer ->
                 reparent(layer, parent)
                 setLayer(layer, index + 1)
-                if (existing == null) setVisibility(layer, index < SHOWN_LAYERS)
+                if (existing == null) setVisibility(layer, index == 0)
             }
         }.apply()
         if (existing == null) {

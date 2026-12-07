@@ -120,20 +120,19 @@ struct AndroidCompositorPlatform {
     requests: Arc<FrameRequests>,
 }
 
-impl AndroidCompositorPlatform {
-    fn surface(&self, instance: &wgpu::Instance, layer: Layer) -> Result<wgpu::Surface<'static>, String> {
-        unsafe { instance.create_surface_unsafe(self.host.window(layer).target()) }
-            .map_err(|error| format!("Android {layer:?} surface: {error}"))
-    }
-}
-
 impl CompositorPlatform for AndroidCompositorPlatform {
-    fn create_main_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        self.surface(instance, Layer::Ui)
+    fn composes_chrome(&self) -> bool {
+        true
+    }
+
+    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
+        Err("The canvas layer composes the UI".into())
     }
 
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
-        self.surface(instance, popup_layer(slot))
+        let layer = popup_layer(slot);
+        unsafe { instance.create_surface_unsafe(self.host.window(layer).target()) }
+            .map_err(|error| format!("Android {layer:?} surface: {error}"))
     }
 
     fn crops_swapchain(&self) -> bool {
@@ -248,7 +247,6 @@ impl ShellState {
     fn publish_layout(&mut self, input_ns: u64) {
         let physical = self.view.physical;
         self.host.place(Layer::Canvas, [0, 0], physical, true);
-        self.host.place(Layer::Ui, [0, 0], physical, true);
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {

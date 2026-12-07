@@ -16,13 +16,12 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
     Canvas,
-    Ui,
     Menu,
     Tooltip,
 }
 
 impl Layer {
-    const ALL: [Self; 4] = [Self::Canvas, Self::Ui, Self::Menu, Self::Tooltip];
+    const ALL: [Self; 3] = [Self::Canvas, Self::Menu, Self::Tooltip];
 
     fn index(self) -> usize {
         self as usize
@@ -105,7 +104,7 @@ pub(crate) struct Host {
     attachment: Arc<Attachment>,
     vm: JavaVM,
     shell: GlobalRef,
-    windows: [Arc<NativeWindow>; 4],
+    windows: [Arc<NativeWindow>; Layer::ALL.len()],
     inbox: Mutex<Inbox>,
     accessibility: Mutex<Weak<Mutex<AccessibilityState>>>,
     choices: Mutex<Choices>,

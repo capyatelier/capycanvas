@@ -164,8 +164,8 @@ unsupported on this target.
 
 If the canvas stops updating while menus still respond, keep the app running.
 Record a Perfetto trace with the SurfaceFlinger frame timeline during the
-gesture, and compare canvas submissions with the canvas `SurfaceView`'s latches
-and the UI layer's. Restarting the app hides the cause. Do not add device-idle
+gesture, and compare canvas submissions with the canvas layer's latches; the
+canvas frame also carries the UI. Restarting the app hides the cause. Do not add device-idle
 waits or reconfiguration loops before the missing completion or consumption
 signal is found.
 
