@@ -457,6 +457,7 @@ impl<'a> OpenDialog<'a> {
                     (D::PaperColors, T::Option(index), Some(NewDrawingDrawerView::PaperColor(drawer))) =>
                         action(NewDrawingAction::PaperColorValue { color: drawer.palette.get(index)?.color }),
                     (D::AddPaperColor, _, _) => action(NewDrawingAction::AddPaperColor),
+                    (D::PaperImport, _, _) => action(NewDrawingAction::ImportPaper),
                     _ => None,
                 }
             }
@@ -1441,7 +1442,7 @@ fn new_drawing_footer<'a>(view: &'a NewDrawingDialogView, fields: &'a FormHost<D
             let mut relief_cell = cell(D::Relief, &copy.relief, FormControl::Affixed { field: fields.field(D::Relief), prefix: "", unit: &copy.relief_unit, chars: 4, menu: false },
                 Caption::Before, 0.0);
             relief_cell.row.enabled = relief.enabled;
-            PageFooter { lead: lead(vec![relief_cell]), buttons: Vec::new() }
+            PageFooter { lead: lead(vec![cell(D::PaperImport, &copy.import, FormControl::Action(&copy.import), Caption::Hidden, 0.0), relief_cell]), buttons: Vec::new() }
         }
         Some(NewDrawingDrawerView::PaperColor(_)) => PageFooter::default(),
     }

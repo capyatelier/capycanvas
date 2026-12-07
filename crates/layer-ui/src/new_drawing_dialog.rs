@@ -44,6 +44,7 @@ pub enum NewDrawingAction {
     CancelSave,
     PickPaper { id: Option<String> },
     PaperRelief { value: f64 },
+    ImportPaper,
     UsePaper,
     PaperColorValue { color: RgbColor },
     Transparent { transparent: bool },
@@ -503,6 +504,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.new_drawing = Some(NewDrawingDialog::new(&self.state.settings.new_document, screen, self.canvas_limits(), untitled));
                 Ok(())
             }
+            NewDrawingAction::ImportPaper => {
+                if !matches!(self.new_drawing.as_ref().map(|dialog| &dialog.drawer), Some(Some(Drawer::Paper(_)))) { return Err("Paper is not open".into()); }
+                self.request(HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Import { layer: None } })
+            }
             NewDrawingAction::Create => self.create_new_drawing(),
             NewDrawingAction::Cancel => {
                 self.new_drawing = None;
@@ -546,7 +551,7 @@ impl NewDrawingDialog {
         let apply = |settings: &mut NewDocumentSettings, action| settings.apply(action).map_err(|error: NewDocumentError| error.message(l));
         let finite = |value: f64| if value.is_finite() { Ok(value) } else { Err(NewDocumentError::CanvasSize.message(l)) };
         match action {
-            NewDrawingAction::Open { .. } | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
+            NewDrawingAction::Open { .. } | NewDrawingAction::ImportPaper | NewDrawingAction::Create | NewDrawingAction::Cancel => unreachable!(),
             NewDrawingAction::Name { text } => self.name = text,
             NewDrawingAction::Width { value } => self.draft.apply(NewDrawingEdit::Width(finite(value)?)),
             NewDrawingAction::Height { value } => self.draft.apply(NewDrawingEdit::Height(finite(value)?)),
@@ -824,6 +829,17 @@ mod tests {
         assert!(s.state.settings.new_document.setups.is_empty());
         assert!(!browser(&s).can_select);
         assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::RenamePreset { index: 0 } }).is_err());
+    }
+
+    #[test]
+    fn importing_paper_queues_the_host_import_only_while_the_paper_drawer_is_open() {
+        let mut s = session(Platform::Gtk);
+        open(&mut s);
+        assert!(s.dispatch(UiAction::NewDrawing { action: NewDrawingAction::ImportPaper }).is_err());
+        act(&mut s, NewDrawingAction::Paper);
+        act(&mut s, NewDrawingAction::ImportPaper);
+        assert!(s.state.requests.iter().any(|request| matches!(request.kind,
+            HostRequestKind::Paper { request: crate::paper_library::PaperRequest::Import { layer: None } })));
     }
 
     #[test]
