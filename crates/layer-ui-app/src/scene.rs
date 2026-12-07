@@ -297,6 +297,8 @@ impl CapyComponent {
                 }).unwrap_or_else(Update::ignored)
             }
             (Self::Workspace | Self::Group(..) | Self::Drawer(..) | Self::CollapsedColumn(..), I::Scroll(scroll)) => workspace::wheel(ctx, hit_target, scroll),
+            (Self::Workspace, I::SecondaryClick(_)) if hit_target.is_some_and(|hit| matches!(ctx.layout().parts.workspace(hit), Some(workspace::WorkspacePart::CanvasViewInfo))) =>
+                ctx.state_mut().workspace.zoom.open(),
             (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, hit_target) }
             }

@@ -44,6 +44,10 @@ impl ZoomPopoverState {
         Update::consumed().with_rebuild()
     }
 
+    pub(crate) fn open(&mut self) -> Update<AppIntent> {
+        if self.is_open() { Update::consumed() } else { self.toggle() }
+    }
+
     pub(crate) fn dismiss(&mut self, generation: Option<u64>) -> bool {
         self.popover.dismiss(OWNER, generation)
     }
