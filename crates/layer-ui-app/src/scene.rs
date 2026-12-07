@@ -76,6 +76,7 @@ impl Component for CapyComponent {
         let layout = ctx.layout();
         layout.parts.opens_workspace_options(*hit)
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::dialogs::OpenDialog::of(snap).is_some_and(|dialog| dialog.context_menu(part).is_some()))
+            || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
@@ -313,7 +314,7 @@ impl CapyComponent {
             (Self::Popups, I::Ime(ime)) => crate::overlays::handle_popups_ime(ctx, ime),
             (Self::Popups, I::FocusLost(node)) => crate::overlays::handle_popups_focus_lost(ctx, node),
             (Self::BrushSettings, I::Pointer(ev, _)) => crate::brush_settings::pointer(ctx, down_hit, ev),
-            (Self::BrushSettings, I::SecondaryClick(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect),
+            (Self::BrushSettings, I::SecondaryClick(_) | I::LongPress(_)) => crate::brush_settings::secondary(ctx, hit_target, hit_rect),
             (Self::BrushSettings, I::Key(key, _)) => crate::brush_settings::key(ctx, key),
             (Self::BrushSettings, I::Ime(ime)) => crate::brush_settings::ime(ctx, ime),
             (Self::BrushSettings, I::FocusLost(node)) => crate::brush_settings::focus_lost(ctx, node),

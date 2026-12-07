@@ -143,7 +143,10 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
     let mut blocks = Vec::new();
     if let Some(kind) = &view.brush_type {
         let current = kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label);
-        blocks.push(FormBlock::Quiet(FormRow { id: item(BrushItem::Type), label: &kind.label, description: "", control: FormControl::Menu(current), enabled: true }));
+        blocks.push(FormBlock::Quiet {
+            row: FormRow { id: item(BrushItem::Type), label: &kind.label, description: "", control: FormControl::Menu(current), enabled: true },
+            reset: kind.changed.then_some(&*kind.default_tooltip),
+        });
     }
     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::Search), label: "", description: "", enabled: true,
         control: FormControl::Field { field, placeholder: search, unit: "", steps: false } }));
@@ -311,6 +314,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Close, _) => action(BrushSettingsAction::Close),
         (B::Menu, _) => Some(Activation::Menu(view.menu.clone())),
         (B::Name, T::Activate) => action(BrushSettingsAction::BeginRename),
+        (B::Type, T::Reset) => action(BrushSettingsAction::ResetSetting { id: "brush_type".into() }),
         (B::Type, _) => {
             let kind = view.brush_type.as_ref()?;
             Some(menu(&kind.label, kind.options.iter().map(|option| (option.label.to_string(), option.selected, true, option.action.clone()))))
@@ -358,6 +362,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
         (B::Close, _) => &view.close_tooltip,
         (B::Name, _) => &view.name_tooltip,
+        (B::Type, T::Reset) => &view.brush_type.as_ref()?.default_tooltip,
         (B::Type, _) => &view.brush_type.as_ref()?.description,
         (B::Sections, T::Option(index)) => &view.sections.get(index)?.description,
         (B::More, _) => &view.more.as_ref()?.tooltip,
@@ -381,6 +386,11 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         _ => return None,
     };
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+pub(crate) fn holds_row_menu(snap: &UiSnapshot, part: FormPart<DialogItem>) -> bool {
+    let DialogItem::Brush(BrushItem::Setting(id) | BrushItem::Choice(id)) = part.item else { return false };
+    view(Some(snap)).is_some_and(|view| row_menu(view, id).is_some())
 }
 
 fn row_menu(view: &BrushSettingsView, id: &str) -> Option<ContextMenu> {
@@ -529,6 +539,12 @@ pub(crate) fn secondary(ctx: &CapyEventCtx<'_>, hit: Option<LocalHit>, rect: Rec
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<AppIntent> {
     let focused = ctx.focused();
+    if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.logo && matches!(key.keysym, 0x46 | 0x66)
+        && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
+        && view(ctx.state().snapshot.as_deref()).is_some_and(|view| view.available)
+    {
+        return Update::consumed().with_focus(search);
+    }
     let surface = view(ctx.state().snapshot.as_deref()).and_then(|view| view.pen.active.iter().map(|input| item(BrushItem::Curve(input.input)))
         .find(|curve| focused.is_some() && OverlayPart::Form(FormPart { item: *curve, target: FormTarget::Surface }).node() == focused));
     if surface.is_none() && ctk::dialog_key(key) == ctk::DialogKey::Swallow && ctx.state().brush_settings.form.focused(focused).is_none() { return Update::ignored(); }
