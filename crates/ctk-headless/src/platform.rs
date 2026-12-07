@@ -73,15 +73,11 @@ impl LoopWaker for HeadlessLoopWaker {
                     return;
                 }
                 let step = (target - now).min(2_000_000);
-                let wait = Duration::from_nanos(step);
-                let (mut guard, timeout) = self.cv.wait_timeout(signaled, wait).unwrap();
-                let was_signaled = *guard;
+                let started = std::time::Instant::now();
+                let (mut guard, _) = self.cv.wait_timeout(signaled, Duration::from_nanos(step)).unwrap();
                 *guard = false;
-                if timeout.timed_out()
-                    && !was_signaled
-                    && self.driver.mode() == PresentationMode::Auto
-                {
-                    self.clock.advance_to(now.saturating_add(step));
+                if self.driver.mode() == PresentationMode::Auto {
+                    self.clock.advance_to(now.saturating_add((started.elapsed().as_nanos() as u64).min(step)));
                 }
             }
         }
@@ -1244,4 +1240,33 @@ fn run_headless_shell(
         }
     }
     bridge.close_all_popups(false);
+}
+
+#[cfg(test)]
+mod waker_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_waiting_loop_woken_more_often_than_its_wait_step_still_reaches_its_deadline() {
+        let clock = Arc::new(SyntheticClock::new(1_000_000, 60.0));
+        let driver = HeadlessPresentationDriver::new(clock.clone(), PresentationMode::Auto, wgpu::TextureFormat::Bgra8Unorm);
+        let waker = Arc::new(HeadlessLoopWaker::new(clock.clone(), driver));
+        let target = clock.now_ns() + 3_000_000;
+        let stop = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let (waker, stop) = (waker.clone(), stop.clone());
+            std::thread::spawn(move || while !stop.load(Ordering::Acquire) {
+                waker.wake();
+                std::thread::sleep(Duration::from_micros(300));
+            })
+        };
+        let started = std::time::Instant::now();
+        while clock.now_ns() < target && started.elapsed() < Duration::from_secs(2) {
+            waker.wait_until(Some(target));
+        }
+        stop.store(true, Ordering::Release);
+        poller.join().unwrap();
+        assert!(clock.now_ns() >= target, "steady wakes must not starve synthetic time: {} of {target}", clock.now_ns());
+    }
 }
