@@ -498,6 +498,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Lead(_) | FormBlock::Note(_) | FormBlock::Error(_) | FormBlock::Caption { .. } => m.note_gap,
                 FormBlock::Heading(_) => m.group_gap,
                 _ if boxed && open.is_none() && matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Inline { .. })) => m.f.sheet_gap,
+                FormBlock::Inline { .. } if matches!(index.checked_sub(1).map(|i| &self.blocks[i]), Some(FormBlock::Lead(_))) => m.f.sheet_gap,
                 _ if after_card || boxed && open.is_none() || matches!(block, FormBlock::Comparison { .. } | FormBlock::Image { .. } | FormBlock::Inline { .. }) => m.group_gap,
                 _ => 0.0,
             };
@@ -1735,6 +1736,7 @@ pub enum FormValue<'a> {
     Edit(&'a str),
     Draft(&'a str),
     Search(&'a str),
+    FocusedSearch(&'a str),
     KeySearch(&'a str),
     Scrub(&'a str),
     Number(&'a NumericControl, f64),
@@ -1846,7 +1848,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         let mut drafted = None;
         for (id, value) in values {
             live.push(id);
-            let draft = matches!(value, FormValue::Draft(_));
+            let draft = matches!(value, FormValue::Draft(_) | FormValue::FocusedSearch(_));
             let (kind, text) = match value {
                 FormValue::Text(text) | FormValue::Draft(text) => (TextFieldKind::Text, text.to_owned()),
                 FormValue::Edit(text) => {
@@ -1858,7 +1860,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
                     self.committed.insert(id, text.to_owned());
                     (TextFieldKind::Text, text.to_owned())
                 }
-                FormValue::Search(text) => (TextFieldKind::Search, text.to_owned()),
+                FormValue::Search(text) | FormValue::FocusedSearch(text) => (TextFieldKind::Search, text.to_owned()),
                 FormValue::KeySearch(text) => {
                     self.key_searches.insert(id);
                     (TextFieldKind::Search, text.to_owned())

@@ -5,7 +5,7 @@ use layer_ui::{
 };
 use layer_ui_kit::CapyButton;
 use layer_ui_kit::components::form::{Caption, Form, FormBlock, FormControl, FormEntry, FormHost, FormPart, FormRow, FormSetting, FormStyle, FormTarget, FormToggle, FormValue};
-use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog, PageHeight}};
+use layer_ui_kit::components::header::{ids::page_dialog_node, overlays::{PageButton, PageButtonKind, PageDialog, PageHeight, PageSidebar, PaneKind}};
 
 use crate::panel_ctx::scroll_keys::OverlayScroll;
 use crate::property_nodes::PropertyTarget;
@@ -74,7 +74,7 @@ pub(super) fn back(view: &PreferencesView) -> Option<PreferenceAction> {
 }
 
 pub(super) fn field_values(view: &PreferencesView) -> Option<(D, FormValue<'_>)> {
-    if let Some(picker) = picker(view) { return Some((D::PickerSearch, FormValue::Search(&picker.query))); }
+    if let Some(picker) = picker(view) { return Some((D::PickerSearch, FormValue::FocusedSearch(&picker.query))); }
     (shown(view) && view.shortcut_editor.is_none() && view.modifier_editor.is_none()).then(|| (D::ShortcutSearch, FormValue::KeySearch(&view.shortcut_query)))
 }
 
@@ -199,7 +199,7 @@ pub(super) fn form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Op
 pub(super) fn sheet<'a>(
     view: &'a PreferencesView, fields: &'a FormHost<D>, presentation: DialogPresentation, pool: &'a StableTransformPool<PropertyTarget>, scrollbars: &'a ctk::ScrollbarReveal,
 ) -> Option<PageDialog<'a, D, PropertyTarget>> {
-    let (intent, form, height) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker, fields), PageHeight::Natural) }
+    let (intent, form, height) = if let Some(picker) = picker(view) { (picker.dialog, picker_form(view, picker), PageHeight::Natural) }
         else if let Some(editor) = editor(view) { (editor.dialog, editor_form(view, editor), PageHeight::Content) }
         else if details(view) { (view.keymap.dialog, details_form(view), PageHeight::Natural) }
         else {
@@ -208,13 +208,14 @@ pub(super) fn sheet<'a>(
             capture_blocks(view, capture, &mut blocks);
             (view.dialog, Form { blocks }, PageHeight::Content)
         };
+    let side = picker(view).map(|picker| PageSidebar { kind: PaneKind::TopBar, title: "", start: None, form: picker_search(view, picker, fields) });
     let title = title(view)?;
     let close = PageButton { item: FormPart { item: D::ShortcutSheetClose, target: FormTarget::Activate }, label: &view.close_label, icon: None,
         kind: PageButtonKind::Close, class: CapyButton::Standard, enabled: true };
     let layer = page_dialog_node(1);
     Some(PageDialog {
         name: title, title, intent, natural: layer_ui::SHORTCUT_SHEET_SIZE, presentation,
-        start: None, end: Some(close), footer: Default::default(), height, side: None,
+        start: None, end: Some(close), footer: Default::default(), height, side,
         form, style: FormStyle::Preferences,
         scroll: fields.layer_scroll(), pool, scroll_key: PropertyTarget::Scroll(OverlayScroll::ShortcutSheet.key()), slider_key: PropertyTarget::FormSlider, scrollbars,
         page: ctk::DialogPage { key: ctk::hash_key(("shortcut-sheet", title)), direction: std::cmp::Ordering::Equal,
@@ -382,12 +383,17 @@ fn pen_form<'a>(view: &'a PreferencesView, editor: &'a PenButtonEditor) -> Form<
     Form { blocks }
 }
 
-fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fields: &'a FormHost<D>) -> Form<'a, D> {
+fn picker_search<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView, fields: &'a FormHost<D>) -> Form<'a, D> {
     let copy = &view.shortcut_copy;
     let search = cell(D::PickerSearch, "", FormControl::Field { field: fields.field(D::PickerSearch), placeholder: &copy.search_actions, unit: "", steps: false },
         Caption::Hidden, 1.0);
     let reset = picker.modified.then(|| cell(D::PickerReset, "", FormControl::Icon { icon: "edit-undo-symbolic", label: &copy.reset_default }, Caption::Hidden, 0.0));
-    let mut blocks = vec![FormBlock::Lead(&picker.description), cells(std::iter::once(search).chain(reset).collect())];
+    Form { blocks: vec![FormBlock::Lead(&picker.description), cells(std::iter::once(search).chain(reset).collect())] }
+}
+
+fn picker_form<'a>(view: &'a PreferencesView, picker: &'a ActionPickerView) -> Form<'a, D> {
+    let copy = &view.shortcut_copy;
+    let mut blocks = Vec::new();
     if picker.nothing_visible {
         blocks.push(FormBlock::Picks { id: D::PickerNothing, entries: vec![FormEntry { selected: picker.nothing, ..entry(&picker.nothing_label) }] });
     }
@@ -670,6 +676,39 @@ mod tests {
     }
 
     #[test]
+    fn d6_the_header_raises_a_shade_once_the_page_scrolls_under_it() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        let raised = |m: &mut Mounted| {
+            m.t += 1_000_000;
+            let built = m.host.build_scene(m.viewport, 1.0, Some(true), m.t);
+            built.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                ctk_scene::DrawCmd::ShadowSdf { offset: [0.0, 2.0], blur_radius: 4.0, spread: 0.0, .. }))
+        };
+        assert!(!raised(&mut m), "a page at its top has a flat header");
+        let card = m.sheet();
+        m.t += 1_000;
+        let _ = m.host.scroll_event([card.x + card.width * 0.6, card.y + card.height * 0.6], [0.0, 200.0], m.t);
+        assert!(raised(&mut m), "scrolled content passes under a raised header, as libadwaita's toolbar view shows");
+    }
+
+    #[test]
+    fn d11_the_action_picker_search_stays_pinned_while_its_list_scrolls() {
+        let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
+        m.sync([preference(PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() })]);
+        let before = m.hit(D::PickerSearch, FormTarget::Field).expect("the picker search");
+        let card = m.sheet();
+        assert!(before.width <= layer_ui_kit::CapyTheme::light_default().metrics.form.top_bar_width, "GTK clamps the search bar to 400 px");
+        m.t += 1_000;
+        let _ = m.host.scroll_event([card.x + card.width * 0.5, card.y + card.height * 0.7], [0.0, 300.0], m.t);
+        m.t += 1_000_000;
+        let _ = m.host.build_scene(m.viewport, 1.0, Some(true), m.t);
+        assert_eq!(m.hit(D::PickerSearch, FormTarget::Field), Some(before), "the search is a top bar, not part of the scrolling list");
+        let press = KeyPress { keysym: 'p' as u32, utf8: "p".into(), modifiers: KeyModifiers::default() };
+        let typed: Vec<_> = m.host.key_event(&press, m.t + 10).into_ui_actions().collect();
+        assert_eq!(typed, [preference(PreferenceAction::SearchActionPicker { query: "p".into() })], "the picker opens with its search focused, as GTK grabs it");
+    }
+
+    #[test]
     fn the_category_list_sits_one_group_child_gap_below_the_search_row() {
         let m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let search = m.hit(D::ShortcutSearch, FormTarget::Field).unwrap();
@@ -799,7 +838,7 @@ mod tests {
         let view = m.view();
         let picker = view.shortcut_page.picker.as_ref().unwrap();
         assert!(picker.is_empty());
-        assert!(picker_form(&view, picker, &fields).blocks.iter().any(|block| matches!(block, FormBlock::Heading(text) if *text == &*view.shortcut_copy.no_results)));
+        assert!(picker_form(&view, picker).blocks.iter().any(|block| matches!(block, FormBlock::Heading(text) if *text == &*view.shortcut_copy.no_results)));
     }
 
     #[test]

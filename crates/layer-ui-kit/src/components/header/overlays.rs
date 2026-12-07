@@ -7,7 +7,7 @@ use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
 use crate::components::form::{Form, FormBinding, FormPart, FormStyle, FormTarget};
-use ctk::TypeStyle;
+use ctk::{BoxShadow, TypeStyle};
 use ctk_scene::TextAlign;
 use crate::components::progress::Progress;
 use std::hash::Hash;
@@ -281,7 +281,7 @@ pub struct PageButton<'a, I> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaneKind { Sidebar }
+pub enum PaneKind { Sidebar, TopBar }
 
 pub struct PageSidebar<'a, I> {
     pub kind: PaneKind,
@@ -754,6 +754,15 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             PageHeader { title: page.title, dialog, buttons: [page.start.as_ref(), page.end.as_ref()], pane: false }, style, theme);
     }
     let footer = chrome.footer(ctx, page, theme, pane.width);
+    let top_bar = page.side.as_ref().filter(|side| side.kind == PaneKind::TopBar).map(|side| {
+        let [pad_y, pad_x] = f.top_bar_pad;
+        let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
+        let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
+        side.form.paint(ctx, theme, rect, page.style,
+            &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
+        rect.height + pad_y * 2.0
+    }).unwrap_or(0.0);
+    let header = header + top_bar;
     if footer > 0.0 {
         if chrome.footer_top > f.footer_pad[0] {
             ctx.declare(Rect::new(pane.x, pane.max_y() - footer, pane.width, theme.metrics.spacing.separator)).fill(c.border).finish();
@@ -791,6 +800,11 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         page.form.paint(ctx, theme, column, page.style,
             &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None });
     }));
+    if !chrome.plain && page.scroll.offset_y() > 0.0 {
+        let bar = Rect::new(pane.x, pane.y, pane.width, header);
+        let raised = [BoxShadow { color: c.raised_bar, offset: [0.0, 1.0], blur: 0.0, spread: 0.0 }, BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
+        ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, style.shape, &raised));
+    }
 }
 
 

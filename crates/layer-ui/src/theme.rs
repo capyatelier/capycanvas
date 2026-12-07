@@ -65,6 +65,7 @@ const CARD_RING: f64 = 0.03;
 const CARD_SHADOW: f64 = 0.07;
 const CARD_FAR_SHADOW: f64 = 0.03;
 const SCROLL_LINE: f64 = 0.75;
+const RAISED_BAR: f64 = 0.5;
 const BORDER_OPACITY: f64 = 0.15;
 const HIGHLIGHT: f64 = 0.07;
 const POPOVER_BORDER: f64 = 0.14;
@@ -81,6 +82,7 @@ struct Adwaita {
     card_shade: f64,
     sidebar_border: f64,
     shade: f64,
+    headerbar_shade: f64,
 }
 const ADWAITA_DARK: Adwaita = Adwaita {
     dark: true,
@@ -92,6 +94,7 @@ const ADWAITA_DARK: Adwaita = Adwaita {
     card_shade: 0.36,
     sidebar_border: 0.36,
     shade: 0.25,
+    headerbar_shade: 0.36,
 };
 const ADWAITA_LIGHT: Adwaita = Adwaita {
     dark: false,
@@ -103,6 +106,7 @@ const ADWAITA_LIGHT: Adwaita = Adwaita {
     card_shade: 0.07,
     sidebar_border: 0.07,
     shade: 0.07,
+    headerbar_shade: 0.12,
 };
 
 fn over(ink: Rgb, alpha: f64, ground: Rgb) -> Rgb {
@@ -162,6 +166,7 @@ pub struct SurfaceLines {
     pub card_shadow: crate::GlassColor,
     pub card_far_shadow: crate::GlassColor,
     pub shade: crate::GlassColor,
+    pub raised: crate::GlassColor,
     pub border: crate::GlassColor,
     pub highlight: crate::GlassColor,
 }
@@ -179,6 +184,7 @@ impl SurfaceLines {
             card_shadow: shade(CARD_SHADOW, reference, ground),
             card_far_shadow: shade(CARD_FAR_SHADOW, reference, ground),
             shade: line(SHADE, same_step(SHADE, adwaita.shade * SCROLL_LINE, reference, SHADE, ground) / SCROLL_LINE),
+            raised: shade(adwaita.headerbar_shade * RAISED_BAR, reference, ground),
             border: line(text, same_step(adwaita.text, BORDER_OPACITY * adwaita.text_alpha, reference, text, ground)),
             highlight: line(WHITE, same_step(WHITE, HIGHLIGHT, reference, WHITE, ground)),
         }
