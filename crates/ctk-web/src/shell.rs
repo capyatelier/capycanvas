@@ -895,5 +895,9 @@ impl CompositorPlatform for WebCompositor {
 
     fn commit_main_only(&self) {}
 
+    fn flush_main_commit(&self) {
+        host::main_presented();
+    }
+
     fn flush(&self) {}
 }

@@ -76,6 +76,12 @@ const seed = ({preference, hint}) => `localStorage.clear();
   window.presents = new Map();
   const current = GPUCanvasContext.prototype.getCurrentTexture;
   GPUCanvasContext.prototype.getCurrentTexture = function () { window.presents.set(this.canvas, (window.presents.get(this.canvas) || 0) + 1); return current.call(this); };
+  window.frames = [];
+  (function sample() {
+    const ui = document.querySelector('canvas.ctk-ui');
+    if (document.readyState !== 'loading') window.frames.push({splash: document.getElementById('launch') !== null, app: ui !== null && (window.presents.get(ui) || 0) > 0});
+    requestAnimationFrame(sample);
+  })();
   document.addEventListener('DOMContentLoaded', () => {
     const colour = (element, property) => getComputedStyle(element)[property];
     const mark = document.getElementById('launch-mark').getBoundingClientRect();
@@ -106,7 +112,13 @@ try {
     assert.deepEqual(before.background, expected.background, `${scenario.name}: splash pixel`);
     await cdp.call('Fetch.continueRequest', {requestId: held});
     await waitFor('document.querySelector("canvas.ctk-ui") && window.presents.get(document.querySelector("canvas.ctk-ui")) > 0', 'the UI never presented');
-    await cdp.evaluate(`document.getElementById('launch')?.remove(); document.documentElement.style.background = document.body.style.background = '#ff00ff'`);
+    await waitFor('document.getElementById("launch") === null', `${scenario.name}: the splash never handed over to the app`);
+    await waitFor('window.frames.filter(frame => !frame.splash).length >= 3', `${scenario.name}: no frame followed the hand-over`);
+    const frames = await cdp.evaluate('window.frames');
+    assert.ok(frames.some(frame => frame.splash && !frame.app), `${scenario.name}: the splash showed before the app`);
+    assert.ok(frames.some(frame => !frame.splash && frame.app), `${scenario.name}: the app showed after the splash`);
+    assert.equal(frames.filter(frame => !frame.splash && !frame.app).length, 0, `${scenario.name}: a frame showed neither the splash nor the app`);
+    await cdp.evaluate(`document.documentElement.style.background = document.body.style.background = '#ff00ff'`);
     let after = await pixels(await shot(), splash.box);
     for (let attempt = 0; attempt < 100 && ['255,0,255', '0,0,0'].includes(after.background.join()); attempt++) after = await pixels(await shot(), splash.box);
     assert.ok(!['255,0,255', '0,0,0'].includes(after.background.join()), `${scenario.name}: the launch cover painted`);

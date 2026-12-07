@@ -61,6 +61,27 @@ thread_local! {
     static SCHEDULER: FrameScheduler = FrameScheduler::new(Arc::new(wake));
     static DRIVER: Driver = Driver::new();
     static JOBS: RefCell<VecDeque<Job>> = const { RefCell::new(VecDeque::new()) };
+    static PRESENTED: Cell<bool> = const { Cell::new(false) };
+    static PRESENT_WAITERS: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn first_presented() -> js_sys::Promise {
+    js_sys::Promise::new(&mut |resolve, _| {
+        if PRESENTED.get() {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        } else {
+            PRESENT_WAITERS.with(|waiters| waiters.borrow_mut().push(resolve));
+        }
+    })
+}
+
+pub(crate) fn main_presented() {
+    if PRESENTED.replace(true) {
+        return;
+    }
+    for resolve in PRESENT_WAITERS.take() {
+        let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+    }
 }
 
 pub struct FrameLoopHost;

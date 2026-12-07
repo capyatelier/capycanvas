@@ -18,6 +18,7 @@ await init();
 configure_store_transport(sessions, () => {});
 try {
   await start(new URL("./pkg/layer_web_gpu.js", import.meta.url).href, workspaces);
+  await new Promise(requestAnimationFrame);
   document.getElementById("launch").remove();
 } catch (error) {
   console.warn(error);

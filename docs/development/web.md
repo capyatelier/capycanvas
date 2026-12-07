@@ -60,7 +60,7 @@ failure it injected;
 `node apps/layer-web-gpu/smoke/splash-smoke.mjs` loads the page with a saved theme
 hint and a system theme that disagree, and with no hint, in headed Chromium
 (`--site=DIR` reuses a built site), and checks that the static splash shows the
-launch cover's colours and that the app writes the `capy-theme-hint` key;
+launch cover's colours, that it hands over to the app with no frame showing neither, and that the app writes the `capy-theme-hint` key;
 `node crates/ctk-web/smoke/teardown.mjs` checks that a ctk web app launches in
 Chromium and with Safari's resize observer, which lacks device-pixel boxes, and
 that closing it detaches its canvases and listeners before teardown finishes;

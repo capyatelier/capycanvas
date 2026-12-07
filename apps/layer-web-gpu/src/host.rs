@@ -90,5 +90,6 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     let owner = app.owner.clone();
     ctk_web::on_launch_files(move |files| owner.send(OwnerMsg::OpenFiles(files)));
     std::mem::forget(app);
+    wasm_bindgen_futures::JsFuture::from(ctk_web::first_presented()).await?;
     Ok(())
 }
