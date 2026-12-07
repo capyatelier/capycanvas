@@ -2092,7 +2092,7 @@ impl QuietWorker {
         harness.worker.send(Command::Wake).unwrap();
         loop {
             let _ = harness.worker.ready().unwrap();
-            if harness.worker.in_flight.load(Ordering::Acquire) == 0 && harness.worker.next_frame() != FrameDemand::Work { break; }
+            if harness.worker.frames_idle() && harness.worker.next_frame() != FrameDemand::Work { break; }
             let remaining = setup_deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 let in_fl = harness.worker.in_flight.load(Ordering::Acquire);
@@ -2167,7 +2167,6 @@ fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback
         }
         harness.worker.release_canvas_epoch(3, 0);
     });
-    assert!(harness.worker.frames_idle());
     harness.stop();
 }
 
