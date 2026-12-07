@@ -79,6 +79,9 @@ These rules cover tests, benchmark harnesses and tools as much as production cod
   and reviewed your whole diff against the [commit guide](docs/COMMIT_GUIDE.md#review-the-diff).
   Report each failure with its repro and list what you couldn't run. Reproduce a
   suspected bug or drop it; fix harness faults that block you instead of listing them.
+- Until GTK is removed, a UI change is done only when the ctk app matches the GTK
+  app: the parity audits in [guards and audits](docs/ui/toolkit.md#guards) pass at
+  their pins and nothing new fails. GTK is removed once they reach zero.
 - Plans, handoffs and history docs are not evidence that something works. Check
   the code. When you steer or review another agent, review its diffs, not only
   its results.
@@ -91,7 +94,7 @@ These rules cover tests, benchmark harnesses and tools as much as production cod
 
 ### Working alongside other sessions
 
-- Run Windows fixtures with `windows-vm.py fixtures`, which shares GPU VM sessions fairly between agents. Use `--warp` or `--runners N` when a change needs WARP, within the CPU pool budget, and release runners when done.
+- Run Windows fixtures with `windows-vm.py fixtures`, which shares GPU VM sessions fairly between agents.
 - Run GPU tests and benches through `tools/gpu-pick`, which takes a per-GPU lock
   and keeps them off the display GPU ([environment](docs/development/environment.md#test-state-and-processes)).
 - Other people and agents commit, build and use devices on this machine and push
