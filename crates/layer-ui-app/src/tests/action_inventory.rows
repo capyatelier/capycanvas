@@ -116,7 +116,7 @@ COL-15|colour|colour slot menu from toolbar|hold|opens the colour slot menu|work
 COL-16|colour|palette selector button|tap|opens the palette chooser|color_library.rs:253|workspace>tap@id:panel-tab-palettes|id:palette-chooser|O:id:palette-choice-2
 COL-17|colour|palette search field|type:Pixel|filters the palette list|color_library.rs:258|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|label:Find a palette|X:id:palette-choice-37
 COL-18|colour|palette list row|tap|opens the palette|color_library.rs:263|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|id:palette-choice-20|*
-COL-19|colour|palette name button|tap|starts renaming the palette|color_library.rs:281/304|workspace>tap@id:panel-tab-palettes|id:palette-chooser|A:Rename
+COL-19|colour|colour name button|tap|starts renaming the selected colour|color_library.rs:281/304|workspace>tap@id:panel-tab-palettes|button:Charcoal|O:input:Charcoal
 COL-20|colour|Add current colour to palette button|tap|adds the current colour|color_library.rs:286|workspace>tap@id:panel-tab-palettes|label:Add current color to this palette|*
 COL-21|colour|palette tile|tap|uses the colour|color_library.rs:547|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
 COL-22|colour|palette tile|secondary|opens the tile menu|color_library.rs:684|workspace>tap@id:panel-tab-palettes|label:Deep Water|M & O:id:menu-rename-color
