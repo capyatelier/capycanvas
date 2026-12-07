@@ -984,6 +984,14 @@ pub enum DockNode {
     },
 }
 impl DockNode {
+    fn keep_active_tabs(&mut self, current: &DockLayout) {
+        match self {
+            Self::Tabs { panels, active, .. } => {
+                if let Some(shown) = panels.first().and_then(|panel| current.active_panel(*panel)).filter(|shown| panels.contains(shown)) { *active = shown; }
+            }
+            Self::Split { first, second, .. } => { first.keep_active_tabs(current); second.keep_active_tabs(current); }
+        }
+    }
     pub(crate) fn group_for(&self, panel: Panel) -> Option<(u32, Panel)> {
         match self {
             Self::Tabs {
@@ -1874,6 +1882,9 @@ impl DockLayout {
         layout
     }
 
+    pub(crate) fn keep_active_tabs(&mut self, current: &Self) {
+        for root in self.bands.iter_mut().map(|b| &mut b.root).chain(self.floating.iter_mut().map(|f| &mut f.root)) { root.keep_active_tabs(current); }
+    }
     pub fn panel_group(&self, panel: Panel) -> Option<u32> {
         self.bands
             .iter()

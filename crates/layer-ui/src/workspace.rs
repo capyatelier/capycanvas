@@ -390,14 +390,16 @@ impl WorkspaceHistory {
         }
     }
     pub fn finish_move(&mut self, state: &mut WorkspaceState) {
-        if self
-            .gesture
-            .as_ref()
-            .is_some_and(|before| before.layout.same_placement(&state.layout))
-        {
-            self.cancel(state);
-        } else {
-            self.finish(state);
+        match self.gesture.take() {
+            Some(mut before) if before.layout.same_placement(&state.layout) => {
+                self.gesture_description = None;
+                before.layout.keep_active_tabs(&state.layout);
+                Self::adopt_layout(state, before.layout);
+            }
+            gesture => {
+                self.gesture = gesture;
+                self.finish(state);
+            }
         }
     }
     pub fn cancel(&mut self, state: &mut WorkspaceState) {

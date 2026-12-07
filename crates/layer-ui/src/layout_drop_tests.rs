@@ -396,3 +396,24 @@ fn prepend_keeps_preferences_after_a_column_has_been_expanded() {
         layout.validate().unwrap();
     }
 }
+
+#[test]
+fn an_unmoved_tab_drag_keeps_changes_made_during_it_and_only_a_cancel_restores_the_press_layout() {
+    let illustrator = || { let mut s = session(Platform::Gtk); s.state.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk); s };
+    let s = illustrator();
+    let groups: Vec<_> = s.layout(VIEW).groups.into_iter().filter(|g| g.panels.len() > 1 && !g.floating).collect();
+    let (pressed, other) = (&groups[0], &groups[1]);
+    let inactive = |g: &GroupPlacement| *g.panels.iter().find(|p| **p != g.active).unwrap();
+    let at = [pressed.bounds.x + 20., pressed.bounds.y + 10.];
+    for (end, survives) in [(ContactPhase::Up, true), (ContactPhase::Cancel, false)] {
+        let mut s = illustrator();
+        let item = DockItem::Panel { panel: inactive(pressed) };
+        drag(&mut s, item, ContactPhase::Down, at, VIEW);
+        s.dispatch(UiAction::SelectPanelTab { group: pressed.id, panel: inactive(pressed) }).unwrap();
+        s.dispatch(UiAction::SelectPanelTab { group: other.id, panel: inactive(other) }).unwrap();
+        drag(&mut s, item, end, at, VIEW);
+        let layout = &s.state.workspace.layout;
+        assert_eq!(layout.active_panel(inactive(pressed)) == Some(inactive(pressed)), survives, "{end:?}: the pressed tab's selection");
+        assert_eq!(layout.active_panel(inactive(other)) == Some(inactive(other)), survives, "{end:?}: another group's selection");
+    }
+}

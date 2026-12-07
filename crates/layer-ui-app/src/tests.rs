@@ -14231,6 +14231,11 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
             vec![Mouse], Hold, Box::new(|s| !s.menu_or_request())),
         ("6.1 panel tab tap selects on release", "workspace_tab_drag.rs:186", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
             vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.released_once())),
+        ("INP-R4 a click or tap on an inactive panel tab selects it", "workspace_tab_drag.rs:186", Workspace,
+            Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Tap, Box::new(|s| s.acted("SelectPanelTab"))),
+        ("INP-R4 a panel tab drag past slop moves the tab and selects nothing", "workspace_tab_drag.rs:186", Workspace,
+            Box::new(query(TargetQuery::Tab(Panel::Palettes))), vec![Mouse, Finger, Pen], Drag([90.0, 160.0]),
+            Box::new(|s| !s.acted("SelectPanelTab"))),
         ("6.1 panel tab long press opens its context menu", "workspace_customization.rs:1537", Workspace, Box::new(query(TargetQuery::Tab(Panel::Palettes))),
             vec![Finger, Pen], Hold, Box::new(|s| s.menu_or_request())),
         ("6.1 list row mouse drag never scrolls the list", "input.rs:269", Workspace, Box::new(query(TargetQuery::BrushesList)),
@@ -14430,4 +14435,71 @@ fn mp2_the_wheel_reaches_the_innermost_numeric_control_then_its_scroll_area_and_
         crate::overlays::OverlayPart::DialogBody(key) => Some((*key, *rect)), _ => None }).flatten()).expect("the page body");
     assert!(host.scroll_event([body.x + body.width * 0.5, body.y + body.height * 0.5], [0., 60.], 2).consumed);
     assert_eq!(host.scroll_offset(page), 60.0, "the page under the pointer scrolls, not a panel beneath it");
+}
+
+#[test]
+fn inp_r4_a_click_or_tap_on_an_inactive_panel_tab_shows_its_panel_in_docked_and_floating_groups() {
+    use crate::workspace::WorkspacePart as W;
+    #[derive(Clone, Copy, Debug)]
+    enum Device { Mouse, Finger, Pen }
+    struct Rig { session: UiSession<DummyRenderer>, host: WorkspaceHost, snap: Arc<UiSnapshot>, t: u64 }
+    impl Rig {
+        fn new() -> Self {
+            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            let snap = apply_host_measurements(&mut session, [1440.0, 900.0], 1., 1);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene([1440.0, 900.0], 1.0, Some(true), 1);
+            Self { session, host, snap, t: 1_000_000_000 }
+        }
+        fn step(&mut self, device: Device, phase: ContactPhase, at: [f32; 2]) -> Vec<UiAction> {
+            self.t += 16_000_000;
+            let out = match device {
+                Device::Mouse => self.host.pointer_event(phase, PointerButton::Primary, at, [1440.0, 900.0], self.t),
+                Device::Finger => self.host.touch_event(3, phase, at, [1440.0, 900.0], self.t),
+                Device::Pen => self.host.pen_event(phase, at, [1440.0, 900.0], self.t),
+            };
+            let actions: Vec<UiAction> = out.into_ui_actions().collect();
+            for action in actions.clone() { let _ = self.session.dispatch(action); }
+            self.snap = snap_from(&mut self.session, Some(&self.snap), self.t);
+            self.host.update_snapshot(self.snap.clone(), self.t);
+            let _ = self.host.build_scene([1440.0, 900.0], 1.0, Some(true), self.t);
+            actions
+        }
+        fn inactive_tab(&self, floating: bool) -> Option<(Panel, [f32; 2])> {
+            let layout = self.host.latest_layout();
+            let state = &self.session.state().workspace.layout;
+            let floats = |group: u32| layout.resolved.as_ref().and_then(|r| r.groups.iter().find(|g| g.id == group)).is_some_and(|g| g.floating);
+            layout.hits.iter().find_map(|(rect, hit)| match layout.parts.workspace(*hit) {
+                Some(W::PanelTab { group, panel, .. }) if state.active_panel(panel) != Some(panel) && floats(group) == floating =>
+                    Some((panel, [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5])),
+                _ => None,
+            })
+        }
+    }
+    for floating in [false, true] {
+        for device in [Device::Mouse, Device::Finger, Device::Pen] {
+            let mut rig = Rig::new();
+            if floating {
+                let (panel, _) = rig.inactive_tab(false).expect("a docked group with an inactive tab");
+                let group = rig.session.state().workspace.layout.panel_group(panel).expect("its group");
+                let layout = rig.host.latest_layout();
+                let grip = layout.hits.iter().find_map(|(rect, hit)| matches!(layout.parts.workspace(*hit), Some(W::TabStripDrag { group: g, .. }) if g == group)
+                    .then_some(*rect)).expect("its tab strip");
+                let start = [grip.x + grip.width - 4., grip.y + grip.height * 0.5];
+                let _ = rig.step(Device::Mouse, ContactPhase::Down, start);
+                for i in 1..=10 { let f = i as f32 / 10.; let _ = rig.step(Device::Mouse, ContactPhase::Move, [start[0] + (760. - start[0]) * f, start[1] + (460. - start[1]) * f]); }
+                let _ = rig.step(Device::Mouse, ContactPhase::Up, [760., 460.]);
+            }
+            let (panel, at) = rig.inactive_tab(floating).unwrap_or_else(|| panic!("an inactive tab, floating {floating}"));
+            let _ = rig.step(device, ContactPhase::Down, at);
+            let _ = rig.step(device, ContactPhase::Up, at);
+            assert_eq!(rig.session.state().workspace.layout.active_panel(panel), Some(panel), "{device:?} on {panel:?}, floating {floating}");
+            let (other, at) = rig.inactive_tab(floating).unwrap_or_else(|| panic!("another inactive tab, floating {floating}"));
+            let mut dragged = rig.step(device, ContactPhase::Down, at);
+            for i in 1..=6 { dragged.extend(rig.step(device, ContactPhase::Move, [at[0] + 12. * i as f32, at[1] + 30. * i as f32])); }
+            dragged.extend(rig.step(device, ContactPhase::Up, [at[0] + 72., at[1] + 180.]));
+            assert!(!dragged.iter().any(|a| matches!(a, UiAction::SelectPanelTab { .. })), "{device:?} dragging {other:?} past slop moves it without a selection, floating {floating}");
+        }
+    }
 }
