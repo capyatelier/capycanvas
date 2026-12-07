@@ -332,7 +332,7 @@ everything else; parked tabs follow.
 | Host | Windows today | Change |
 | --- | --- | --- |
 | Linux | One `GtkApplication`; a second launch hands its files to the running instance | None |
-| Windows | New Window opens in the same process; a second launch hands its files to the running instance (`apps/layer-windows/App.cpp`) | None |
+| Windows | New Window opens in the same process; a second launch hands its files to the running instance (`claim_or_forward` in `apps/layer-windows-gpu/src/lib.rs`) | None |
 | Android, iPadOS, macOS | One process for all windows and scenes | None |
 | Web | Each tab is its own page, wasm instance and GPU device | None: each tab keeps its own budget, and the browser manages memory across tabs |
 

@@ -189,14 +189,6 @@ that does not fit is refused before allocation (`CanvasRenderer::region_fits`).
   colors, thumbnails and saved layers). `EditorLaunchTests/testSelectionMasks`
   runs the native journey on each target. Command-click a layer thumbnail to load
   it (Shift adds, Option subtracts); Control-click stays the context menu.
-- Windows: `apps/layer-windows/scripts/exercise-selection.ps1 -Executable
-  artifacts/windows/Release/CapyCanvas.exe` runs an isolated review. It covers
-  the Sketch Select drawer (eight tools, 44 DIP rows, remembered opener icon,
-  mode rows, Selection Actions and the compact Tonal range form) with mouse,
-  touch and pen. In Photo it checks presented outlines after a rectangle and an
-  Alt-latched Subtract, one-step Undo/Redo, Grow, the Tool Options range,
-  Quick Mask rows and colors, and a renamed Selection Layer with Load.
-  Ctrl-click a thumbnail to load it (Shift adds, Alt subtracts).
 - `native_selection_options_input` exercises mode controls on every tool,
   feather-radius entry, selection combinations, and single-step undo/redo.
 - `native_selection_tools_input` exercises GTK mouse/touch tool selection,

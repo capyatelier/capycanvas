@@ -104,15 +104,6 @@ WindowManager resize when the result count changes. IME insets constrain the
 scrolling results while the entry and selected-result explanation stay visible.
 The entrance uses the native animation duration scale.
 
-Windows uses a light-dismiss WinUI popup placed by `CommandSearchStyle`, with a
-native TextBox for text and IME, a search glyph and a close button. Its footer
-shows the shared `detail`, and its body joins the workspace glass regions while
-open. Result rows expose
-UI Automation names, help text and selection. While search is closed, focus
-changes under the window root report canvas, palette or text scope. Search
-packets use their own latest-value slot beside workspace motion and camera,
-so opening, typing and closing never rebuild the workspace.
-
 macOS and iPadOS present a SwiftUI card above the editor with the shared
 width, inset, gap, radius and row height; iPadOS rows are at least 48pt. It
 opens at `CommandSearchStyle::top` of the height the software keyboard leaves
@@ -174,7 +165,6 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_
 LAYER_NATIVE_CAPTURE_DIR=/tmp/command-bar-glass \
   bash tools/performance/workspace-motion.sh gtk --native-test=native_command_bar_glass --native-storage
 LAYER_TEST_ARTIFACTS=/tmp/command-search bash tools/performance/workspace-motion.sh web --command-bar
-pwsh -NoProfile -File apps/layer-windows/scripts/exercise-command-search.ps1 -Executable artifacts/windows/Release/CapyCanvas.exe
 ```
 
 `native_command_bar_glass` paints sharp stripes behind the bar at Medium and

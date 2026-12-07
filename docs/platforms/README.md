@@ -33,7 +33,7 @@ other OS integration still need tests on the actual host.
 | Android | The ctk GPU UI in a `ctk-android` activity shell; Vulkan in `SurfaceView`s. | [Android](../development/android.md) |
 | macOS | AppKit and shared Swift components; `NativeHost` and Metal in a `CAMetalLayer`. | [Apple](../development/apple.md) |
 | iPadOS | UIKit and shared Swift components; the same Rust Metal bridge, with Pencil-specific input handling. | [Apple](../development/apple.md) |
-| Windows | C++/WinRT and WinUI 3; `NativeHost` and D3D12 in a `SwapChainPanel`. | [Windows](../development/windows.md) |
+| Windows | GPU UI on `ctk-win32`; the owner runtime and D3D12 through wgpu. | [Windows](../development/windows.md) |
 
 GTK and web use `UiSession` directly. Apple and Windows share additional
 session and renderer integration through `layer-host`, with JNI or C bindings in
@@ -61,8 +61,7 @@ animation callbacks and cannot assume blocking waits or a separate thread.
 Linux currently requires Wayland, Vulkan mailbox presentation and premultiplied
 alpha. Android must handle `SurfaceView` recreation and application suspension;
 see [Android presentation](#android-presentation).
-Apple uses its native display callbacks and Metal-layer lifecycle. Windows must
-coordinate swap-chain attachment and reconfiguration with the WinUI thread.
+Apple uses its native display callbacks and Metal-layer lifecycle.
 Browser GPU availability and event delivery depend on the browser and device.
 
 The shared renderer has no software-painting fallback. Use the [performance guide](../development/testing.md#performance) to check frame

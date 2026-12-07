@@ -64,7 +64,7 @@ jobs:
         run: node --test apps/layer-web-gpu/{package,gpu,file-handles,store-sources,store-worker-client,workspace-client}.test.mjs 2>&1 | tee artifacts/release-tests/web.log
       - name: Packaging, capture and report unit tests
         if: ${{ !cancelled() }}
-        run: node --test apps/layer-linux/bench/window-capture.test.mjs tools/build/*.test.mjs tools/performance/windows-pen-report.test.mjs tools/cdp.test.mjs 2>&1 | tee artifacts/release-tests/node.log
+        run: node --test apps/layer-linux/bench/window-capture.test.mjs tools/build/*.test.mjs tools/cdp.test.mjs 2>&1 | tee artifacts/release-tests/node.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -176,9 +176,6 @@ jobs:
           cargo test --locked --release -p layer-host --example inventory 2>&1 | tee artifacts/release-tests/inventory.log
           cargo run --locked --release -p layer-host --example inventory > artifacts/release-tests/inventory.json
           python3 apps/layer-apple/scripts/test-property-audit.py artifacts/release-tests/inventory.json 2>&1 | tee artifacts/release-tests/property-audit.log
-      - name: Windows bridge lint
-        if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p layer-windows --all-targets --no-deps -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -317,13 +314,8 @@ jobs:
       - name: Windows script regressions
         timeout-minutes: 5
         run: |
-          ./apps/layer-windows/tests/script-encoding.ps1
-          ./apps/layer-windows/tests/architecture.ps1
-          ./apps/layer-windows/tests/native-test-process.ps1
-          ./apps/layer-windows/tests/application-menu.ps1
-          ./apps/layer-windows/tests/application-menu-query.ps1
-          ./apps/layer-windows/tests/model-snapshot-reader.ps1
-          ./apps/layer-windows/tests/fixture-owner-census.ps1 -Helper apps/layer-windows/scripts/CapyUia.ps1 -Output artifacts/windows/fixture-owner-census-ci
+          ./apps/layer-windows-gpu/packaging/tests/architecture.ps1
+          ./tools/windows-vm/test-native-test-process.ps1
       - name: Native Windows build and tests
         run: |
           New-Item -ItemType Directory -Force artifacts/windows | Out-Null
@@ -331,7 +323,7 @@ jobs:
           $launch = @{
             FilePath = (Get-Process -Id $PID).Path
             WorkingDirectory = $env:GITHUB_WORKSPACE
-            ArgumentList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','apps/layer-windows/scripts/test-without-gpu.ps1','-Architecture','${{ matrix.architecture }}')
+            ArgumentList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','tools/windows-vm/test-without-gpu.ps1')
             PassThru = $true
             WindowStyle = 'Hidden'
             RedirectStandardOutput = 'artifacts/windows/test-stdout.log'
@@ -340,7 +332,7 @@ jobs:
           . ./tools/windows-vm/NativeTestProcess.ps1
           $exitCode = Invoke-NativeTestProcess $launch
           if ($exitCode -ne 0) { throw "Windows tests exited $exitCode" }
-      - run: cargo clippy --locked --target ${{ matrix.target }} -p layer-windows --all-targets --no-deps -- -D warnings
+      - run: cargo clippy --locked --target ${{ matrix.target }} -p layer-windows-gpu -p ctk-win32 -p layer-windows-common --all-targets --no-deps -- -D warnings
       - name: Preserve native crash events
         if: failure()
         run: |
@@ -355,7 +347,6 @@ jobs:
           path: |
             artifacts/windows/**/*.log
             artifacts/windows/crash-events.json
-            artifacts/windows/model-snapshot-*/result.json
           if-no-files-found: warn
 
   apple:

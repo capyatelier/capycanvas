@@ -206,9 +206,3 @@ paste and Cut), `crates/layer-render-wgpu/src/snapshot/clip.rs` with
   alternate-representation fallback and preservation when every representation
   fails. `tests/editor-menu-keyboard.swift` checks native Insert normalization,
   clipboard menu shortcuts and text focus.
-- Windows: `apps/layer-windows/scripts/exercise-clipboard.ps1` (keyboard Copy,
-  Paste, Paste in Place and Cut, Copy Merged from the selection bar, standard
-  Bitmap delivery, external images and file batches, internal pixel and image-object
-  copies opened as new drawings, startup Paste, source-tab preservation, Unicode
-  saves, selected-layer regions, focused masks and a focused text field).
-  Run with `-Theme dark` and `-Theme light`.

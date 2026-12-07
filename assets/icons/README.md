@@ -22,9 +22,7 @@ checker composites; selection and rendition changes refresh existing icons.
 The Color panel's tabs and icon tiles use the same live pair. Other category
 symbols in tabs and customization lists keep the fixed SVG paints.
 Android also reads this bank directly and paints the vectors at the requested
-device size, preserving fixed swatch fills. Windows stages theme-specific copies
-for WinUI's SVG image source, replacing only `currentColor` and preserving the
-original geometry, explicit paints and opacity attributes.
+device size, preserving fixed swatch fills.
 Apple builds compile vector assets from this bank, retaining foreground and
 fixed paints in SVG drawing order. The icon design rules are in the
 [UI guide](../../docs/ui/README.md#icons).

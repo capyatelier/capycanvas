@@ -14,25 +14,6 @@ AppStream remains the shared source of translated listing text. Store overrides
 live in that repository's `store/locales.json`. Keep native capture code here;
 keep artwork and scene values in the website's showcase recipe.
 
-## Windows captures
-
-Build with `apps/layer-windows/scripts/build.ps1`, stage the same website recipe
-and artwork on Windows, then run:
-
-```powershell
-./tools/visual/windows-store-capture.ps1 `
-  -Recipe C:/capture-inputs/store-recipe.json `
-  -Executable ./artifacts/windows/Release/CapyCanvas.exe `
-  -Output ./artifacts/store/windows -Locales ja,fr
-```
-
-The coordinator calls `tools/windows-vm/test-desktop.ps1` for each variant. Its native
-adapter imports through the file picker, uses UI Automation and acknowledged
-pointer input, and takes composed GPU captures. It supports the three showcase
-scenes and their native framing; extending the showcase's brush preset requires
-extending that adapter. Use the [Windows VM helper](windows-vm.md) from Linux,
-with an owned hardware GPU VM. Store captures do not measure performance.
-
 ## Apple captures
 
 Use the same staged inputs on an Apple Silicon Mac. Build both Apple targets with

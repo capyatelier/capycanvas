@@ -348,8 +348,7 @@ Each Android pass starts with fresh benchmark app data, and warm passes reuse
 cached shaders. `--quick` runs one warm pass each and `--steps` picks steps.
 Runs land in `~/capy-bench/runs/`. `analyze RUN_DIR` prints the comparison and
 `publish RUN_DIR` appends its rows to the per-device CSVs in
-`docs/performance/results/`. The Windows PCs run the same chain over SSH with
-`bench_windows.py` (`bench-chain-windows.ps1` on the PC), the Mac and iPad
+`docs/performance/results/`. The Mac and iPad run the same chain
 with `bench_apple.py`, the GTK app with `bench_gtk.py`, and browsers with
 `bench_web.py`; all write the same run layout for `analyze`.
 
@@ -403,7 +402,7 @@ set the private monitor. Launch latency starts at application setup, not exec.
 
 [`bench-gigapixel.json`](../../tools/performance/bench-gigapixel.json) checks
 1 GP documents on main alone: pass it with `--chain` to `bench.py run`,
-`bench_apple.py` or `bench_windows.py` and name one version. It runs one cold
+or `bench_apple.py` and name one version. It runs one cold
 pass of about 20 minutes (`passes` and `pass_minutes` in the chain; `--passes 2`
 adds a warm one), and a single version is judged only on the tier targets: fps,
 update rate, gaps and pen-down meet or miss, while latency, settle, memory,
@@ -679,25 +678,6 @@ surface extent or rotation changes. Live backdrop, tint and HDR composition
 still run for each submitted frame. Include visible panels in before/after
 captures when changing this path, and run the panel-surface and backdrop pixel
 tests, including discarded submissions and rotated surfaces.
-
-**Pen latency (Windows).** The harness commits the requested brush diameter and
-checks its shared settled readout before injecting input. Against a Release
-build, run
-`tools/performance/windows-pen-latency.ps1 -Executable <exe> -Project <.capy>
--OutputDirectory <dir>`, then `node tools/performance/windows-pen-report.mjs <dir>`.
-It retains the owned drawing window and waits for the requested document,
-enabled canvas and current brush controls before committing the brush size.
-Title markers use explicit Unicode code points so Windows PowerShell 5.1 and
-PowerShell 7 enforce the same exact title checks.
-The pen driver compiles against Windows PowerShell's .NET Framework as well as
-PowerShell 7 and checks the common 64-bit Windows pointer layout.
-After three seconds of settling, it checks the arranged canvas bounds and paces
-a pen circle at up to 240 Hz, recording actual injection timestamps; a delayed
-sample never triggers a catch-up burst. The report matches inputs to DXGI frame
-statistics. Immediate presentation has no applicable refresh timestamp, so only
-a presentation observation upper bound is available in that mode. These software
-timings exclude physical digitizer and panel response. Per-window traces use
-`latency-<pid>-<window>` names. PresentMon needs administrator rights.
 
 For an in-process warmed brush series, add `-BrushPreset Pencil -Seconds 6
 -SkipPresentMon` (or explicitly select `G-Pen`). Command search selects the shared

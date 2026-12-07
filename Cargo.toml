@@ -37,8 +37,6 @@ members = [
     "apps/layer-android-gpu",
     "apps/layer-apple/native",
     "apps/layer-apple/native/link",
-    "apps/layer-windows/native",
-    "apps/layer-windows/native/link",
     "apps/layer-windows-gpu",
     "apps/layer-apple-gpu",
 ]

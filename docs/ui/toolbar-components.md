@@ -195,9 +195,8 @@ line fills the slot across the strip with a 9-pixel inset at each end
 (`TOOLBAR_DIVIDER_INSET`), so it grows with wider toolbars and returns to 18 pixels
 in a Small single-column toolbar. Horizontal toolbars apply the same inset
 vertically. Column groups and the canvas action bar use the same divider; GTK builds all three with
-`tiles::divider_slot` and `divider_line`, Apple and Android with `ToolbarDivider`, Web
-draws `.tile-divider` from `divider_metrics`, and Windows uses `dividerLine` in
-`apps/layer-windows/WorkspaceGeometry.h`.
+`tiles::divider_slot` and `divider_line`, Apple and Android with `ToolbarDivider`, and Web
+draws `.tile-divider` from `divider_metrics`.
 
 Actions use the surrounding toolbar’s tile dimensions, centered beside the
 shorter form fields. Hosts supply natural sizes and theme spacing; Rust fits

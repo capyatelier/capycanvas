@@ -40,8 +40,6 @@ No host can blur the canvas with its toolkit:
 - On macOS and iPadOS a SwiftUI material over the continuously presenting
   `CAMetalLayer` would also re-blur in the compositor every canvas frame, with
   system tints instead of the calibrated palette.
-- On Windows the canvas is a D3D12 swap chain beneath the WinUI tree, drawn by
-  the same presenter.
 
 Instead, hosts draw translucent fills and publish each fill's bounds and corner
 radii. The shared `ViewportPresenter` blurs its own artwork beneath them:
@@ -251,8 +249,6 @@ LAYER_PACING_TRANSPARENCY=medium \
 node apps/layer-linux/bench/summarize.mjs /tmp/layer-wayland-pacing.json
 LAYER_MOTION_TRANSPARENCY=medium bash tools/performance/workspace-motion.sh gtk --workspace-motion
 bash tools/performance/workspace-motion.sh web --preferences
-cargo test --locked -p layer-windows --lib glass
-pwsh -NoProfile -Sta -File ./apps/layer-windows/scripts/exercise-transparency.ps1 -Executable ./artifacts/windows/Release/CapyCanvas.exe
 ```
 
 `native_command_bar_glass` (see [command search](command-search.md)) and the

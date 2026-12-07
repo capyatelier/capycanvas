@@ -33,7 +33,7 @@ Run commands from the repository root unless a guide says otherwise. Use Rust
 | Web | [WebAssembly, DOM and WebGPU](web.md), with [static/PWA packaging](web-packaging.md). |
 | Android | [Kotlin/Compose, Android SDK/NDK and Rust JNI](android.md). |
 | macOS and iPadOS | [Xcode, AppKit/UIKit, Swift and the Rust Metal bridge](apple.md). |
-| Windows | `.\apps\layer-windows\run.cmd` builds and runs the optimized client. See [Windows setup](windows.md), or [a VM from Linux](windows-vm.md). |
+| Windows | `cargo run --locked --profile dev-perf -p layer-windows-gpu` builds and runs the client. See [Windows setup](windows.md), or [a VM from Linux](windows-vm.md). |
 
 Painting requires a hardware GPU. Building code or running model tests does not
 show that a machine can run the canvas, and a workspace-wide build is not a

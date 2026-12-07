@@ -564,7 +564,6 @@ values, updated picker previews and recovery from missing/invalid files. A separ
 hardware D3D12 full-image test verifies atomic catalog replacement/rejection and
 catalog refresh without altering the current document. These scoped checks do not
 resolve the strict v4 reference discrepancy recorded below or establish performance.
-See [Windows host commands](../development/windows.md#runtime-filter-packages).
 
 ## Persistent GPU preparation
 

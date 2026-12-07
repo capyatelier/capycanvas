@@ -95,7 +95,6 @@ source's new contacts without following another pen that reuses an ID.
 | Android | `InputDevice.descriptor`, with a shared pen fallback | Native display axes, reprojected using the current display rotation |
 | macOS | Proximity unique ID, with vendor/serial fallback | Delivered logical-tablet axes |
 | iPadOS | One `apple:pencil` profile | Fixed portrait coordinates converted into canvas coordinates |
-| Windows | WinUI pen GUID when available, then product/shared fallback | Delivered surface axes |
 
 Indistinguishable pens share a profile. Browsers and iPadOS do not expose a durable
 physical pen identity; browser pointer IDs identify contacts, and

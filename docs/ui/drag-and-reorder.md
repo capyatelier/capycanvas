@@ -139,7 +139,7 @@ create tool bubbles.
   the scroll position and viewport size.
   Hosts classify native input before scrollbar pickup; promoted mouse events
   retain their pen or touch identity. Web and Android use overlay thumbs;
-  GTK, AppKit, UIKit and WinUI retain their native scrollers.
+  GTK, AppKit and UIKit retain their native scrollers.
 - A touch or pen swipe left across a layer row reveals **Lock** (or **Unlock**),
   **Duplicate** and **Delete**. A reverse swipe or an outside click closes it.
   Shared Rust supplies their order, labels and availability. They act on the swiped row and
@@ -159,7 +159,7 @@ create tool bubbles.
   target without leaving a displaced input surface.
   Web matches its opacity and transform transitions; Compose reads the animated
   shift in `graphicsLayer`; SwiftUI uses the offset's animation transaction.
-  GTK and WinUI update native opacity beside their existing swipe transform.
+  GTK updates native opacity beside its existing swipe transform.
 - Group rows use the same right swipe to toggle Pass Through, whether the
   folder is expanded or collapsed. Returning to isolation makes the group Normal.
   Locked groups and groups needed by clipping or attached effects

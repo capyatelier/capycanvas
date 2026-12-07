@@ -166,6 +166,3 @@ place.
     bar, plus a bounds scan that finishes over several frames;
   - Android: `AndroidInteractionTest#imageCommandsAcrossDevices`, the same journeys
     with mouse, finger and stylus.
-  - Windows: `apps/layer-windows/scripts/exercise-size-dialogs.ps1`: Canvas Size
-    (typed width, anchor, Relative, units, Apply with Undo and Redo, Escape) and
-    Image Size (resampling choice, constrained width, Apply with Undo, Escape).

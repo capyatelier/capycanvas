@@ -76,8 +76,7 @@ storage only after commit, and destroy returned renderers and owners on workers.
   startup coordination and snapshots.
 - [`AttachedRenderer`](../layer-render-wgpu/src/attached.rs) forwards the rendering
   contract to the attached `WgpuRasterizer`.
-- The [Apple bridge](../../apps/layer-apple/native) and
-  [Windows bridge](../../apps/layer-windows/native) show how hosts use this crate.
+- The [Apple bridge](../../apps/layer-apple/native) shows how hosts use this crate.
 
 Read [platform integration](../../docs/platforms/README.md) for the shared/native
 boundary. This is a Rust integration layer.

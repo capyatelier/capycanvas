@@ -7,9 +7,8 @@ the same component below the wheel in its color drawer. Customized layouts can
 show Palettes through the Window menu (GTK, Android, Windows and Apple also
 through the color swatch menu's Palettes action). GTK
 ([`color_library.rs`](../../apps/layer-linux/src/color_library.rs)),
-Web (`palettes.js`),
-Apple ([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
-and Windows ([`PalettesView.cpp`](../../apps/layer-windows/PalettesView.cpp))
+Web (`palettes.js`)
+and Apple ([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
 render the shared [`PalettePanelView`](../../crates/layer-ui/src/color/palette_view.rs),
 its menus and reorder previews; the descriptions below apply to every host
 unless one is named.
@@ -239,18 +238,6 @@ bold title at the current text size and call the shared stateless
 holding both Color and Palettes measures the hidden page so switching tabs keeps
 its fitted height.
 
-Windows renders the shared view in WinUI and asks the workspace for menus,
-reorder previews and dry-run name checks. Tiles capture their pointer and start
-dragging after the system drag slop. Touch and pen holds use a WinUI gesture
-recognizer to open the shared menu as a native `MenuFlyout`. The lifted tile is
-a shadowed popup; neighbors move with 140 ms Composition animations, disabled
-when Windows animations are off. A 16 ms timer scrolls long palettes at the grid
-edges. Pointer-capture loss after the contact lifts commits like a release;
-loss during contact cancels. New, rename and remove prompts use `ContentDialog`.
-Import and export use the Windows App SDK file pickers owned by the editor
-window. A palette file thread reads imports and writes exports through a
-`.partial` file. Chooser focus follows the Web and Android opener rules.
-
 ## Checks
 
 ```sh
@@ -263,7 +250,6 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_palette_cont
 node apps/layer-web/test.mjs --headless --palettes   # LAYER_PALETTE_SAMPLES=<dir> adds real files
 node apps/layer-web/device.test.mjs --palettes
 cargo test --locked -p layer-apple palette
-./apps/layer-windows/scripts/exercise-palettes.ps1 -Executable artifacts/windows/Release/CapyCanvas.exe
 ```
 
 Android runs `art.capycanvas.AndroidPaletteTest`; `-e paletteBenchmark true`

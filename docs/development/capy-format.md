@@ -503,10 +503,9 @@ a preserved/recovered/failure package outcome; `PackageView` never adopts previe
 pixels as an editable document. Cancellation and stale preparation do not publish
 a package view or replace the incumbent editor.
 
-GTK, Apple and Windows file workers call the shared reader/writer through
-[`files.rs`](../../apps/layer-linux/src/files.rs),
-[`project.rs`](../../apps/layer-apple/native/src/project.rs) and
-[`documents.rs`](../../apps/layer-windows/native/src/documents.rs). Keep snapshots,
+GTK and Apple file workers call the shared reader/writer through
+[`files.rs`](../../apps/layer-linux/src/files.rs) and
+[`project.rs`](../../apps/layer-apple/native/src/project.rs). Keep snapshots,
 source capture, cancellation, recovery and durable-save acknowledgement in shared
 policy. Host publication guarantees still differ. ZIP local headers contain known
 sizes/CRCs; newly produced blocks/previews and compressed manifest metadata use

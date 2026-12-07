@@ -2563,26 +2563,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layer-windows"
-version = "1.1.0"
-dependencies = [
- "layer-color",
- "layer-core",
- "layer-engine",
- "layer-host",
- "layer-render",
- "layer-render-wgpu",
- "layer-ui",
- "layer-windows-common",
- "layer-workspace",
- "pollster",
- "serde",
- "serde_json",
- "wgpu",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "layer-windows-common"
 version = "1.1.0"
 dependencies = [
@@ -2611,14 +2591,6 @@ dependencies = [
  "serde_json",
  "wgpu",
  "windows 0.62.2",
-]
-
-[[package]]
-name = "layer-windows-link"
-version = "1.1.0"
-dependencies = [
- "layer-host",
- "layer-windows",
 ]
 
 [[package]]

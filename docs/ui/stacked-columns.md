@@ -280,7 +280,6 @@ performance parity require the checks below.
 | [Outer profiles](../../crates/layer-render/src/panel_profile.rs) and [panel geometry](../../crates/layer-render/src/panel_geometry.rs) | Shared profile generation, attachment fields and vector projection. GPU and vector rendering use the same build-time profile table. |
 | [GPU surfaces](../../crates/layer-render-wgpu/src/panel_surface.rs) and [shader](../../crates/layer-render-wgpu/src/panel_surface.wgsl) | Shared fill, coverage and shadow preparation. Preserve background pipeline preparation and matching geometry revisions; dragging must not compile shaders or wait for GPU completion on the UI or input thread. |
 | [Apple registry](../../apps/layer-apple/Shared/Editor/GlassSurface.swift) and [Metal presenter](../../apps/layer-apple/native/src/metal.rs) | Native measurements, stale-result rejection and presented-revision acknowledgement for macOS and iPadOS. |
-| [Windows workspace](../../apps/layer-windows/WorkspaceView.cpp) and [presenter](../../apps/layer-windows/native/src/host.rs) | The background decoder prepares an immutable Rust layout-input handle, including runtime measurements and native header geometry. Native views adopt it with the accepted snapshot and resolve it during the size-change layout pass; incoming snapshots are resolved at the current window size. Native resize ownership ends only after the final GPU scene is presented. |
 
 Shared regressions live in [column-stack tests](../../crates/layer-ui/src/column_stack_tests.rs)
 and [GPU surface tests](../../crates/layer-render-wgpu/src/panel_surface_tests.rs).
@@ -323,7 +322,6 @@ bash tools/performance/workspace-motion.sh gtk --native-test=native_layout_drop_
 bash tools/performance/workspace-motion.sh web --column-stacks
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stacks.swift
 bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stack-persistence.swift
-./apps/layer-windows/scripts/exercise-column-stacks.ps1 -Executable artifacts/windows/Release/CapyCanvas.exe -Device mouse
 ```
 
 The Windows journey covers both themes, native panel/tile bounds, all four

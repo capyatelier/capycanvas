@@ -20,7 +20,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       ubuntu: ${{ steps.modes.outputs.ubuntu }}
-      windows: ${{ steps.modes.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - id: modes
@@ -37,7 +36,6 @@ jobs:
               sys.exit('Unknown compatibility mode')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('ubuntu=' + json.dumps([mode for mode in selected if mode != 'windows']) + '\n')
-              output.write('windows=' + str('windows' in selected).lower() + '\n')
           PYTHON
 
   checks:
@@ -75,14 +73,3 @@ jobs:
             ${{ runner.temp }}/capy-compat/report.json
             ${{ runner.temp }}/capy-compat/logs/
           if-no-files-found: error
-
-  windows:
-    needs: select
-    if: needs.select.outputs.windows == 'true'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/windows-readiness.yml
-    with:
-      source_ref: ${{ github.sha }}
-      fixtures: '["saved-data"]'

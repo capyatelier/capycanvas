@@ -489,6 +489,4 @@ covers header behavior in `AndroidTitleBarTest` and switcher visibility,
 persistence and pending-save menus in `AndroidWorkspaceSwitcherTest`. These
 tests use isolated stores and never touch the normal app workspaces.
 
-Windows covers the checklist and compact menu in `exercise-switcher.ps1`, and
-the context menu during title-bar customization in `exercise-header.ps1` with
-`-Journey options`; see the [Windows guide](../development/windows.md#ui-fixtures).
+

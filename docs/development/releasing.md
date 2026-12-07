@@ -515,7 +515,7 @@ install and run.
 | Renderer | CPU renderer models, shader and workgroup contracts, Apple bridge and paper-library models, Android bridge tests, command inventory regressions and Windows bridge lint |
 | Prediction | Prediction benchmark tests, optimized replay tools and the complete recorded stroke bank's analysis checks |
 | Arch | Fresh package dependencies, native packaging and Wayland protocol tests, patched GTK/GLib/Pango runtime, codec and Wayland callback regressions, GTK model tests and offline launcher build |
-| Windows x64 and ARM64 | Native Release build, C++ input and script tests, shared color/codec/render math suites, serial Rust/document tests on WARP, isolated profile-menu storage regression, model snapshot reader and native bridge lint |
+| Windows x64 and ARM64 | Packaging and native-process script tests, the GPU UI Release build with the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests, and their Clippy lint |
 | Apple | Simulator app and XCTest bundle build; Swift state/input/persistence, offscreen SwiftUI workspace and header geometry, appearance, window state and sandbox fixtures that do not attach Metal surfaces |
 
 The Arch job builds the photo decoder in the library tests' profile so their
@@ -534,9 +534,7 @@ size, mounted-image state and disk-image creation and verification output.
 The renderer job separates CPU models from Vulkan heap reporting on a Mesa
 software adapter. Shader contract checks select individual CPU tests from modules
 that also contain GPU tests.
-Windows runs the existing native host and document suites on WARP: the system
-runtime on native x64 and the pinned development-only runtime on ARM64. Neither
-runtime enters distribution packages. Renderer
+Renderer
 pixel/reference suites, GPU telemetry and timing, staged-startup qualification,
 native canvas journeys, physical pen/touch, HDR, device loss and performance still
 need the [checks for your change](testing.md) on appropriate hardware. WARP results do not
@@ -590,8 +588,8 @@ run it only when signing is authorized. `publish` explicitly uploads the archive
 
 The Windows release matrix builds both targets on x64 runners, keeping the
 signing plugin and SDK packaging tools on their host architecture. Each package
-bundles the target's Rust DLL, DXC shader compiler, Windows App SDK and Visual C++
-runtime; packaging rejects mixed-architecture EXE/DLL payloads. CI separately
+bundles the target's `CapyCanvas.exe`, `capy-photo-reader.exe`, DXC shader compiler and
+Visual C++ runtime; packaging rejects mixed-architecture EXE/DLL payloads. CI separately
 executes the ARM64 tests on `windows-11-arm`. A hosted software-adapter pass does
 not qualify canvas behavior or performance on an ARM64 hardware GPU. Both test
 and lint commands select the matrix's MSVC target explicitly, including when

@@ -21,17 +21,6 @@ GPU validation and atomic publication. With an already-built GTK executable:
 CAPY_FILTERS_DIR=examples/filters/tent-blur CAPY_FILTERS_MODE=add ./target/debug/layer-linux
 ```
 
-For an already-built Windows app, from the repository root:
-
-```powershell
-$env:CAPY_FILTERS_DIR=(Resolve-Path examples/filters/tent-blur).Path
-$env:CAPY_FILTERS_MODE='add'
-& ./artifacts/windows/Debug/CapyCanvas.exe
-```
-
-The Windows render-owner API `capy_load_filter_directory` supports live reload
-through the ordered native command queue. See the
-[Windows host commands](../../../docs/development/windows.md#runtime-filter-packages)
-and [runtime filters](../../../docs/reference/runtime-filters.md).
+See [runtime filters](../../../docs/reference/runtime-filters.md).
 
 These files are covered by the repository's MIT OR Apache-2.0 source license.

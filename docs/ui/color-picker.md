@@ -380,7 +380,6 @@ LAYER_NATIVE_EVENT_MS=8 LAYER_MOTION_VIEWPORT=4800x3000 LAYER_MOTION_SCALE=3 \
 tools/performance/workspace-motion.sh gtk --color-panel      # or web
 node apps/layer-web/test.mjs --color-picker                   # device.test.mjs --color-picker on a tablet
 tools/windows-vm/windows-vm.py fixtures compact-color:dark compact-color:light
-./apps/layer-windows/scripts/exercise-color-picker.ps1 -Executable artifacts/windows/Release/CapyCanvas.exe
 ```
 
 - `native_color_swatch_overlap_input` checks circle borders, overlap ownership,

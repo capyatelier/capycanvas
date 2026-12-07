@@ -193,10 +193,6 @@ capture naming, hash-bound baselines and adding recordings from other tablets.
   `tools/performance/gtk-raster.sh` with isolated settings and Wayland display.
 - Android: `AndroidHostTest#strokeRecordingSavesRawStylusInput` exercises stylus
   input, the real system save dialog, cancellation and retry.
-- Windows: `stroke_recordings_save_off_thread_and_release_only_after_delivery`
-  and `apps/layer-windows/scripts/exercise-stroke-recording.ps1`, which records a
-  controlled pen stroke, saves through the owned picker, checks the CAPYPEN4 gzip
-  file, and confirms that a cancelled save keeps the recording for a retry.
 - Web: desktop and device harnesses accept `--stroke-recording`; this covers
   browser pen delivery, cancellation, provider failure, retry and binary export.
 - Shared: `cargo test -p layer-engine --features prediction-bench --lib`,

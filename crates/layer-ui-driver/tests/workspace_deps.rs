@@ -96,7 +96,6 @@ fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
     let packages = load_workspace_deps();
     let old_hosts = [
         "layer-linux",
-        "layer-windows",
         "layer-apple",
     ];
     for host in old_hosts {

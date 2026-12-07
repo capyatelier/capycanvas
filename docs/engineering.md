@@ -191,7 +191,7 @@ toolkit:
 | Client | Controls | Canvas |
 | --- | --- | --- |
 | Linux | GTK4 and libadwaita | Vulkan, presented in a Wayland subsurface |
-| Windows | WinUI 3 | Direct3D 12 through a SwapChainPanel |
+| Windows | GPU UI (`ctk-win32`) | Direct3D 12 through a DXGI swap chain |
 | Android | Jetpack Compose | Vulkan |
 | macOS | AppKit | Metal through CAMetalLayer |
 | iPadOS | UIKit | Metal through CAMetalLayer |

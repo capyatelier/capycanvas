@@ -1,3 +1,0 @@
-#include "NavigationCursors.h"
-CAPY_CURSOR_ZOOM_IN CURSOR "../../crates/ctk-win32/cursors/zoom-in.cur"
-CAPY_CURSOR_ZOOM_OUT CURSOR "../../crates/ctk-win32/cursors/zoom-out.cur"
