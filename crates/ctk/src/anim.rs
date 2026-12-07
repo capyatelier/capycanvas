@@ -33,6 +33,33 @@ impl Curve {
         Self::Spring { stiffness: omega * omega, damping: 2.0 * omega, mass: 1.0 }
     }
 
+    pub const fn is_spring(self) -> bool { matches!(self, Self::Spring { .. }) }
+
+    pub fn spring_settle_seconds(self) -> Option<f32> {
+        let Self::Spring { stiffness, damping, mass } = self else { return None };
+        let (k, m) = (stiffness.max(1e-3), mass.max(1e-3));
+        let w = (k / m).sqrt();
+        let z = damping.max(0.0) / (2.0 * (k * m).sqrt());
+        let envelope = |t: f32| if (z - 1.0).abs() < 1e-3 {
+            (1.0 + w * t) * (-w * t).exp()
+        } else if z < 1.0 {
+            (-z * w * t).exp() / (1.0 - z * z).max(1e-6).sqrt()
+        } else {
+            let root = w * (z * z - 1.0).sqrt();
+            let (r1, r2) = (-z * w + root, -z * w - root);
+            let c1 = -r2 / (r1 - r2);
+            c1.abs() * (r1 * t).exp() + (1.0 - c1).abs() * (r2 * t).exp()
+        };
+        let mut high = 1.0 / w;
+        while envelope(high) > SPRING_EPSILON && high < 600.0 { high *= 2.0; }
+        let mut low = 0.0;
+        for _ in 0..48 {
+            let mid = (low + high) * 0.5;
+            if envelope(mid) > SPRING_EPSILON { low = mid } else { high = mid }
+        }
+        Some(high)
+    }
+
     pub fn spring_state(self, displacement: f32, velocity: f32, seconds: f32) -> Option<(f32, f32)> {
         let Self::Spring { stiffness, damping, mass } = self else { return None };
         let (d, v, t) = (displacement, velocity, seconds.max(0.0));
@@ -108,10 +135,38 @@ impl Transition {
 
     pub const fn effective(self, reduced_motion: bool) -> Self {
         if reduced_motion {
-            Self { duration: Duration::ZERO, delay: Duration::ZERO, ..self }
+            Self { curve: Curve::Smoothstep, duration: Duration::ZERO, delay: Duration::ZERO, ..self }
         } else {
             self
         }
+    }
+
+    pub const fn is_instant(self) -> bool { self.duration.is_zero() && !self.curve.is_spring() }
+
+    pub fn progress(self, elapsed_ns: u64) -> Option<f32> {
+        let delay = self.delay.as_nanos() as u64;
+        if self.is_instant() { return None; }
+        if elapsed_ns < delay { return Some(0.0); }
+        let elapsed = elapsed_ns - delay;
+        if let Some(settle) = self.curve.spring_settle_seconds() {
+            let seconds = elapsed as f32 * 1e-9;
+            return (seconds < settle).then(|| 1.0 - self.curve.spring_state(1.0, 0.0, seconds).map_or(0.0, |(displacement, _)| displacement));
+        }
+        let duration = self.duration.as_nanos() as u64;
+        (elapsed < duration).then(|| self.curve.sample(elapsed as f32 / duration as f32))
+    }
+}
+
+pub const SPRING_EPSILON: f32 = 0.001;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringParams { pub damping_ratio: f32, pub mass: f32, pub stiffness: f32 }
+
+impl SpringParams {
+    pub const fn new(damping_ratio: f32, mass: f32, stiffness: f32) -> Self { Self { damping_ratio, mass, stiffness } }
+
+    pub fn curve(self) -> Curve {
+        Curve::Spring { stiffness: self.stiffness, damping: self.damping_ratio * 2.0 * (self.stiffness * self.mass).sqrt(), mass: self.mass }
     }
 }
 

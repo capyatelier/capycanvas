@@ -149,8 +149,7 @@ impl<K> RetiredSurface<K> {
     }
 
     pub(crate) fn frame(&self, now_ns: u64) -> Option<SurfaceFrame> {
-        let progress = now_ns.saturating_sub(self.start_ns) as f32 / self.transition.duration.as_nanos().max(1) as f32;
-        (progress < 1.0).then(|| SurfaceFrame::SETTLED.lerp(self.to, self.transition.curve.sample(progress)))
+        self.transition.progress(now_ns.saturating_sub(self.start_ns)).map(|progress| SurfaceFrame::SETTLED.lerp(self.to, progress))
     }
 
     pub(crate) fn splice<T, O>(&self, frame: SurfaceFrame, target: &mut SubtreeSpliceTarget<'_, T, O>) {

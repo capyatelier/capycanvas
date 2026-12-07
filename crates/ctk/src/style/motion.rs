@@ -13,7 +13,7 @@ pub trait Lerp: Copy {
 }
 
 impl Lerp for f32 {
-    fn lerp(self, other: Self, t: f32) -> Self { self + (other - self) * t.clamp(0.0, 1.0) }
+    fn lerp(self, other: Self, t: f32) -> Self { self + (other - self) * t }
 }
 
 impl Lerp for Color {
@@ -59,7 +59,7 @@ impl SurfaceFrame {
 impl Lerp for SurfaceFrame {
     fn lerp(self, other: Self, t: f32) -> Self {
         Self {
-            opacity: self.opacity.lerp(other.opacity, t), scale: self.scale.lerp(other.scale, t),
+            opacity: self.opacity.lerp(other.opacity, t).clamp(0.0, 1.0), scale: self.scale.lerp(other.scale, t),
             offset: [0, 1].map(|axis| self.offset[axis].lerp(other.offset[axis], t)),
         }
     }
@@ -69,17 +69,12 @@ impl Lerp for SurfaceFrame {
 struct TweenEntry<V> { from: V, to: V, transition: Transition, start_ns: u64 }
 
 impl<V: Lerp> TweenEntry<V> {
-    fn done(&self, now_ns: u64) -> bool {
-        self.transition.duration.is_zero() || now_ns >= self.start_ns
-            .saturating_add(self.transition.delay.as_nanos() as u64)
-            .saturating_add(self.transition.duration.as_nanos() as u64)
-    }
+    fn done(&self, now_ns: u64) -> bool { self.transition.progress(now_ns.saturating_sub(self.start_ns)).is_none() }
     fn sample(&self, now_ns: u64) -> (V, bool) {
-        if self.done(now_ns) { return (self.to, true); }
-        let dur = self.transition.duration.as_nanos() as u64;
-        let start = self.start_ns.saturating_add(self.transition.delay.as_nanos() as u64);
-        let raw = now_ns.saturating_sub(start) as f32 / dur as f32;
-        (self.from.lerp(self.to, self.transition.curve.sample(raw)), false)
+        match self.transition.progress(now_ns.saturating_sub(self.start_ns)) {
+            Some(progress) => (self.from.lerp(self.to, progress), false),
+            None => (self.to, true),
+        }
     }
 }
 
@@ -120,7 +115,7 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
 
     pub fn set_target(&mut self, key: K, target: V, transition: Transition, now_ns: u64, reduced_motion: bool) {
         let effective = transition.effective(reduced_motion);
-        if effective.duration.is_zero() { self.entries.remove(&key); return; }
+        if effective.is_instant() { self.entries.remove(&key); return; }
         let current = self.entries.get(&key).map(|e| e.sample(now_ns).0);
         if self.entries.get(&key).is_some_and(|e| e.to == target) { return; }
         let from = current.unwrap_or(target);
@@ -130,7 +125,7 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> StyleTweens<K, V> {
 
     pub fn start(&mut self, key: K, from: V, to: V, transition: Transition, now_ns: u64, reduced_motion: bool) {
         let effective = transition.effective(reduced_motion);
-        if effective.duration.is_zero() || from == to { self.entries.remove(&key); return; }
+        if effective.is_instant() || from == to { self.entries.remove(&key); return; }
         self.entries.insert(key, TweenEntry { from, to, transition: effective, start_ns: now_ns });
     }
 
@@ -158,7 +153,7 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> RetainedTweens<K, V> {
         let previous = self.entries.get(&key);
         if !reduced && previous.is_some_and(|e| e.to == target) { return; }
         let transition = transition.effective(reduced);
-        let from = if transition.duration.is_zero() { target } else { previous.map_or(initial, |e| e.sample(now_ns).0) };
+        let from = if transition.is_instant() { target } else { previous.map_or(initial, |e| e.sample(now_ns).0) };
         self.entries.insert(key, TweenEntry { from, to: target, transition, start_ns: now_ns });
     }
     pub fn target(&self, key: &K) -> Option<V> { self.entries.get(key).map(|entry| entry.to) }
@@ -499,6 +494,40 @@ mod tests {
     use std::time::Duration;
     use super::*;
     use crate::anim::{AnimProp, Curve};
+
+    #[test]
+    fn springs_settle_by_epsilon_within_their_analytic_time_at_any_frame_rate_and_snap_under_reduced_motion() {
+        use crate::anim::{SPRING_EPSILON, SpringParams};
+        let ms = 1_000_000u64;
+        let uneven: Vec<u64> = [7, 23, 4, 16, 41, 9, 2, 33, 12, 17].iter().cycle().take(400).map(|step| step * ms / 2).collect();
+        let rates = [vec![16_666_667; 400], vec![8_333_333; 800], uneven];
+        for params in [SpringParams::new(1.0, 1.0, 500.0), SpringParams::new(1.0, 1.0, 800.0), SpringParams::new(0.8, 1.0, 400.0)] {
+            let spring = Transition::spring(AnimProp::Opacity, params.curve());
+            let settle = (params.curve().spring_settle_seconds().expect("a spring settles") * 1e9) as u64;
+            let mut probes: Vec<Vec<f32>> = Vec::new();
+            for frames in &rates {
+                let mut tweens = StyleTweens::<u8, f32>::new();
+                tweens.start(0, 0.0, 1.0, spring, 0, false);
+                let (mut now, mut peak) = (0u64, 0.0f32);
+                for step in frames {
+                    now += step;
+                    peak = peak.max(tweens.sample(&0, 1.0, now));
+                    if !tweens.step(now) { break; }
+                }
+                assert!(now >= settle && now - settle <= frames.iter().copied().max().unwrap(), "{params:?} settles at its analytic time {settle} ns, not at {now}");
+                assert_eq!(tweens.sample(&0, 1.0, now), 1.0);
+                assert!((spring.progress(settle - ms).unwrap() - 1.0).abs() < SPRING_EPSILON * 2.0, "{params:?} is within epsilon of its target when it settles");
+                assert_eq!(peak > 1.0, params.damping_ratio < 1.0, "{params:?} overshoots only when underdamped");
+                let mut probe = StyleTweens::<u8, f32>::new();
+                probe.start(0, 0.0, 1.0, spring, 0, false);
+                probes.push([30, 90, 180].map(|t| probe.sample(&0, 1.0, t * ms)).to_vec());
+            }
+            assert!(probes.windows(2).all(|pair| pair[0] == pair[1]), "a spring is solved from elapsed time, so every frame rate samples the same curve");
+            let mut reduced = StyleTweens::<u8, f32>::new();
+            reduced.start(0, 0.0, 1.0, spring, 0, true);
+            assert_eq!((reduced.sample(&0, 1.0, 0), reduced.step(0)), (1.0, false), "low motion snaps a spring to its target");
+        }
+    }
 
     #[test]
     fn lerp_covers_continuous_types_and_style_tweens_advance() {

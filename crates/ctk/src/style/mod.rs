@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use ctk_scene::{Color, Rect, ShapeKind};
 
-use crate::anim::{AnimProp, Curve, Transition};
+use crate::anim::{AnimProp, Curve, SpringParams, Transition};
 use crate::interaction::Interaction;
 
 pub mod defaults;
@@ -163,6 +163,7 @@ impl IconNames {
 pub struct MotionTokens {
     pub fast: Duration, pub standard: Duration, pub emphasized: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve, pub spring_soft: Curve,
+    pub floating_sheet_open: SpringParams, pub floating_sheet_close: SpringParams,
     pub enter_scale: f32, pub enter_offset: f32,
 }
 
@@ -171,6 +172,7 @@ impl MotionTokens {
         fast: Duration::from_millis(100), standard: Duration::from_millis(150), emphasized: Duration::from_millis(200),
         ease_out: Curve::EASE_OUT_CUBIC, ease_out_quad: Curve::EASE_OUT_QUAD, fast_out_slow_in: Curve::FAST_OUT_SLOW_IN,
         spring_soft: Curve::critical_spring(15.0),
+        floating_sheet_open: SpringParams::new(1.0, 1.0, 500.0), floating_sheet_close: SpringParams::new(1.0, 1.0, 800.0),
         enter_scale: 0.96, enter_offset: 4.0,
     };
 
@@ -201,7 +203,11 @@ impl MotionTokens {
         }
     }
 
-    pub fn dialog(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.emphasized, false) }
+    pub fn dialog(self) -> SurfaceMotion {
+        let hidden = SurfaceFrame { opacity: 0.0, scale: self.enter_scale, ..SurfaceFrame::SETTLED };
+        let spring = |params: SpringParams| Transition::spring(AnimProp::Opacity, params.curve());
+        SurfaceMotion { from: hidden, enter: spring(self.floating_sheet_open), to: hidden, exit: spring(self.floating_sheet_close) }
+    }
     pub fn menu(self) -> SurfaceMotion { self.surface(self.enter_scale, [0.0, 0.0], self.standard, false) }
     pub fn sheet(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.emphasized, true) }
     pub fn page(self, direction: std::cmp::Ordering) -> SurfaceMotion { self.surface(1.0, [direction as i8 as f32, 0.0], self.standard, false) }

@@ -6063,7 +6063,7 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     let mut h = A11yHarness::windows();
     h.host.set_accessibility_active(false);
     h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
-    h.time_ns += layer_ui_kit::CAPY_METRICS.motion.emphasized.as_nanos() as u64;
+    h.time_ns += dialog_spring_ns(true);
     let state = h.host.ime_state();
     assert!(state.enabled && !state.cursor_rect.is_empty());
     let t = h.tick();
@@ -11520,6 +11520,12 @@ fn surface_motion(host: &WorkspaceHost, built: &crate::BuiltScene, target: &crat
     })
 }
 
+fn dialog_spring_ns(open: bool) -> u64 {
+    let motion = layer_ui_kit::CAPY_METRICS.motion.dialog();
+    let spring = if open { motion.enter.curve } else { motion.exit.curve };
+    (spring.spring_settle_seconds().expect("dialogs open and close on springs") * 1e9) as u64 + 1
+}
+
 fn surface_motion_at(host: &mut WorkspaceHost, t: u64, target: &crate::property_nodes::PropertyTarget) -> Option<(f32, f32, [f32; 2])> {
     let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
     surface_motion(host, &built, target)
@@ -11553,7 +11559,7 @@ fn dialogs_fade_and_scale_in_with_live_input_then_settle_and_open_instantly_unde
     let emphasized = motion.emphasized.as_nanos() as u64;
     let (opacity, scale, _) = surface_motion_at(&mut host, 10 * ms + emphasized / 2, &dialog).unwrap();
     assert!(opacity > 0.5 && opacity < 1.0 && scale > motion.enter_scale && scale < 1.0, "{opacity} {scale}");
-    assert_eq!(surface_motion_at(&mut host, 10 * ms + emphasized, &dialog), None);
+    assert_eq!(surface_motion_at(&mut host, 10 * ms + dialog_spring_ns(true), &dialog), None);
     let closed = show(&mut host, &idle, 20 * ms);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
     assert_eq!(surface_motion(&host, &closed, &dialog), None);
@@ -11584,7 +11590,7 @@ fn dialog_pages_slide_in_from_their_navigation_direction_and_switch_instantly_un
         publish_dialog(host, &mut session, crate::UiEventOutcome::default(), &mut snap, t);
         host.build_scene(viewport, 1.0, Some(true), t)
     };
-    let (opened, standard) = (motion.emphasized.as_nanos() as u64, motion.standard.as_nanos() as u64);
+    let (opened, standard) = (dialog_spring_ns(true), motion.standard.as_nanos() as u64);
     host.build_scene(viewport, 1.0, Some(true), opened);
     let forward = navigate(&mut host, NewDrawingAction::Presets, opened);
     assert_eq!(surface_motion(&host, &forward, &page), Some((0.0, 1.0, [motion.enter_offset, 0.0])));
@@ -11615,9 +11621,9 @@ fn fading_over(built: &crate::BuiltScene, area: ctk_scene::Rect) -> bool {
 }
 
 #[test]
-fn closed_dialogs_fade_out_on_the_fast_tier_while_input_reaches_what_is_beneath_and_close_instantly_under_reduced_motion() {
+fn closed_dialogs_spring_out_while_input_reaches_what_is_beneath_and_close_instantly_under_reduced_motion() {
     use layer_ui_kit::components::header::ids::PROGRESS_DIALOG_NODE_ID;
-    let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
+    let (ms, viewport) = (1_000_000, [1200.0, 900.0]);
     let mut session = test_session();
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
@@ -11629,21 +11635,21 @@ fn closed_dialogs_fade_out_on_the_fast_tier_while_input_reaches_what_is_beneath_
         host.update_snapshot(snap.clone(), t);
         host.build_scene(viewport, 1.0, Some(true), t)
     };
-    let fast = motion.fast.as_nanos() as u64;
+    let close = dialog_spring_ns(false);
     host.set_reduced_motion(true);
     show(&mut host, &saving, 0);
     let card = node_bounds(&host, PROGRESS_DIALOG_NODE_ID);
     assert!(!fading_over(&show(&mut host, &idle, ms), card), "reduced motion closes at once");
     host.set_reduced_motion(false);
     show(&mut host, &saving, 10 * ms);
-    host.build_scene(viewport, 1.0, Some(true), 10 * ms + motion.emphasized.as_nanos() as u64);
+    host.build_scene(viewport, 1.0, Some(true), 10 * ms + dialog_spring_ns(true));
     let menu = host.target_rect(TargetQuery::MainMenu).unwrap();
     show(&mut host, &idle, 20 * ms);
     assert!(host.build_accessibility_tree().nodes.iter().all(|(id, _)| *id != PROGRESS_DIALOG_NODE_ID));
-    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + fast / 2), card));
-    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5], viewport, 20 * ms + fast / 2 + 1);
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + close / 4), card));
+    let pressed = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [menu.x + menu.width * 0.5, menu.y + menu.height * 0.5], viewport, 20 * ms + close / 4 + 1);
     assert!(pressed.popup_changed && host.active_menu_popup().is_some(), "the closing dialog never takes input");
-    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + fast), card));
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 20 * ms + close), card));
 }
 
 #[test]
@@ -11693,7 +11699,7 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     let floating = layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node();
     let node = |item, target| dialog_node(DialogItem::Brush(item), target);
     let (motion, ms, viewport) = (layer_ui_kit::CAPY_METRICS.motion, 1_000_000, [1200.0, 900.0]);
-    let [fast, standard, emphasized] = [motion.fast, motion.standard, motion.emphasized].map(|d| d.as_nanos() as u64);
+    let [fast, standard] = [motion.fast, motion.standard].map(|d| d.as_nanos() as u64);
     let mut session = test_session();
     session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
@@ -11705,8 +11711,8 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
     let panel = PropertyTarget::Surface(floating);
     assert_eq!(surface_motion(&host, &opened, &panel).map(|(opacity, scale, _)| (opacity, scale)), Some((0.0, motion.enter_scale)));
     for action in opened.actions.into_iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })) { session.dispatch(action).unwrap(); }
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, emphasized);
-    assert_eq!(surface_motion_at(&mut host, emphasized, &panel), None);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
+    assert_eq!(surface_motion_at(&mut host, dialog_spring_ns(true), &panel), None);
     let area = node_bounds(&host, floating);
 
     let view = session.state().brush_settings.clone().unwrap();
@@ -11733,10 +11739,10 @@ fn brush_settings_opens_like_a_dialog_cross_fades_sections_reveals_more_settings
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 30 * ms);
-    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + fast / 2), area));
+    assert!(fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false) / 4), area));
     let centre = [area.x + area.width * 0.5, area.y + area.height * 0.5];
     assert!(host.hit_probe(&[centre])[0].as_deref().is_none_or(|hit| !hit.contains("BrushSettings")), "the closing panel never takes input");
-    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + fast), area));
+    assert!(!fading_over(&host.build_scene(viewport, 1.0, Some(true), 30 * ms + dialog_spring_ns(false)), area));
 
     host.set_reduced_motion(true);
     session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();

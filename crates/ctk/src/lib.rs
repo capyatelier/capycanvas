@@ -32,7 +32,7 @@ pub mod window_chrome;
 
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
-pub use anim::{AnimProp, Curve, Transition};
+pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use component::{
     BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController,
     SliderGroup, SliderHit, controls_revision,
