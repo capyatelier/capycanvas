@@ -32,6 +32,12 @@ class PassOrderTest(unittest.TestCase):
                          [("A", 1, True), ("B", 1, True), ("B", 2, False), ("A", 2, False), ("A", 3, False), ("B", 3, False)])
 
 
+class ParseVersionsTest(unittest.TestCase):
+    def test_a_version_is_a_ref_with_an_optional_label(self):
+        self.assertEqual(bench.parse_versions("origin/main~3, base=origin/main"),
+                         [{"ref": "origin/main~3", "label": None}, {"ref": "origin/main", "label": "base"}])
+
+
 class StepClosureTest(unittest.TestCase):
     def closure(self, *wanted):
         return bench.step_closure(CHAIN["steps"], list(wanted))

@@ -33,6 +33,10 @@ def split(text):
     return list(dict.fromkeys(item.strip() for item in text.split(",") if item.strip()))
 
 
+def parse_versions(text):
+    return [{"ref": ref, "label": label or None} for label, _, ref in (item.rpartition("=") for item in split(text))]
+
+
 def document_files(chain, steps, photo, fixtures):
     from bench_fixtures import file_name
     names = dict.fromkeys(step["document"] for step in chain["steps"] if step["do"] == "open" and (steps is None or step["id"] in steps))

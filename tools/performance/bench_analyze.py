@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Summarize bench chain passes per device, judge them on the tier targets and flag differences from the first listed version."""
+"""Summarize bench chain passes per device, judge them on the tier targets and flag differences from the first listed version.
+
+A pass step without frame or completion rows may carry `reported` metrics, {name: {"kind", "samples", "evidence"}}, for hosts whose frame timing comes from the OS or the page."""
 import argparse
 import bisect
 import itertools
@@ -17,10 +19,11 @@ LOW_MEMORY_KIB = 1 << 20
 COMPOSITE_LEVELS = 8
 OUTCOMES = ("refused", "timeout")
 TIER_RATES = {"low": 60, "mid": 90, "high": 120, "top": 120}
-TIERS = {"tcl": ("low", 60.0), "movinkpad11": ("mid", 90.0), "xppen": ("mid", 90.0), "sm_t878u": ("high", 120.0), "movinkpad14": ("top", 120.0), "sm_n970u1": ("low", 60.0)}
+TIERS = {"tcl": ("low", 60.0), "movinkpad11": ("mid", 90.0), "xppen": ("mid", 90.0), "sm_t878u": ("high", 120.0), "movinkpad14": ("top", 120.0), "sm_n970u1": ("low", 60.0),
+         "huion": ("low", 60.0)}
 MEMORY = (("os_available_min_kib", "os_available_kib", min), ("app_rss_max_kib", "app_rss_kib", max),
           ("gpu_max_kib", "gpu_kib", max))
-UNITS = {"fps": "fps", "s": "1/s", "ms": "ms", "kib": "KiB", "bytes": "bytes", "diff": "levels"}
+UNITS = {"fps": "fps", "s": "1/s", "ms": "ms", "kib": "KiB", "bytes": "bytes", "diff": "levels", "frames": "frames", "pct": "%"}
 
 
 def statistic(kind, samples):
@@ -32,6 +35,10 @@ def statistic(kind, samples):
         count, ms = map(sum, zip(*samples))
         return 1000 * count / ms if ms else None
     return quantile(samples, .99) if kind == "p99" else statistics.median(samples)
+
+
+def reported_metric(kind, samples, evidence):
+    return {"kind": kind, "samples": samples, "evidence": evidence}
 
 
 def read_jsonl(path):
@@ -110,6 +117,8 @@ def step_metrics(step, frames, memory, first_use, shown_evidence="presented"):
     add("disk_use_bytes", "median", [free[0] - free[1]] if len(free) == 2 and None not in free else [], "sampled")
     diff = composite_diff(extra.get("composite_before"), extra.get("composite_after"))
     add("composite_diff", "median", [] if diff is None else [diff], "completed")
+    for name, reported in (step.get("reported") or {}).items():
+        add(name, reported["kind"], reported["samples"], reported["evidence"])
     rows = [row for row in memory if step["begin_ns"] <= row["t_ns"] <= step["end_ns"]]
     for name, field, pick in MEMORY:
         values = [row[field] for row in rows if row.get(field) is not None]

@@ -434,6 +434,19 @@ Runners for any host read these chain fields:
   need it are skipped and the chain carries on with the next document. A
   region tap the app answers with a notice is `refused` with its text.
 
+### Composition benches
+
+Use these to compare two builds of the ctk app on pen, pan and toolbar-hover motion when a change touches
+composition or presentation. Each writes the run layout `bench.py analyze` and `publish` read; frame timing that
+comes from the OS or the page goes in a step's `reported` metrics ([`bench_analyze.py`](../../tools/performance/bench_analyze.py)).
+
+**Android.** On a reserved tablet,
+`python3 tools/performance/bench_android.py run --device movinkpad11 --versions origin/main~3,origin/main` builds each
+version under its own application ID and runs mirrored fresh-launch passes of a pen stroke, two-finger pan, toolbar hover
+and menu open and close. SurfaceFlinger time stats give displayed frames per second, present gaps, queue-to-present
+latency and client-composition frames. Input goes only to the app's focused window, and the run stops at the first other
+foreground window.
+
 **Workspace motion (desktop).** Use
 `tools/performance/workspace-motion.sh` with `LAYER_MOTION_MIN_HZ` at 95% of the
 tier rate.
