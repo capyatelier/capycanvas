@@ -199,8 +199,9 @@ impl PanelModule for PropertiesPanel {
                             let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(),
                                 epoch: control.curve.as_ref().map_or(0, |c| c.epoch), inset: control.curve.as_ref().map_or(0.0, |c| c.inset),
                                 points: match &control.value { EffectValue::Curve(points) => points.len(), _ => 0 } };
-                            if let Some(wr) = ctx.push_part_cursor(plot_r, CursorIcon::Default, part) {
-                                ctx.declare(None, NodeId(CURVE_PLOT_BASE + curve_seq), || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
+                            let node = ctx.scoped_node(NodeId(CURVE_PLOT_BASE + curve_seq));
+                            if let Some((_, wr)) = ctx.mount_control(plot_r, part, crate::panel_ctx::MountedFocus::Numeric.control(node, CursorIcon::Default), None) {
+                                ctx.declare(None, node, || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
                                 curve_seq += 1;
                             }
                         }
