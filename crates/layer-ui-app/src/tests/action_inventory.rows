@@ -228,6 +228,7 @@ BUB-04|bubbles|bubble palette step button|tap|steps the palette|workspace_bubble
 BUB-05|bubbles|bubble palette choose button|tap|opens the palette menu|workspace_bubbles.rs:998|-:needs a palette bubble; the claim table builds only a brush preset bubble|-|-
 BUB-06|bubbles|bubble|drag:60,40|moves the bubble|workspace_bubbles.rs:1374/1396/1439|bubbles|id:bubble-25|A:Bubble
 BUB-07|bubbles|bubble touch|hold|touch contacts on the bubble|workspace_bubbles.rs:1476|bubbles|id:bubble-25|*
+BUB-08|bubbles|bubble second finger beside the face|pair:100,0|a second finger within the bubble's reach plus 90 px joins the first and moves the bubble|workspace_bubbles.rs:296-308|bubbles|id:bubble-25|A:Bubble
 PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|phone|id:phone-tool-22|M
 PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|phone|id:phone-tool-23|*
 PHN-03|phone|phone Escape or deactivate|key:Escape|cancels the pending phone contact|workspace_phone.rs:259/268|phone>down@id:phone-tool-23|-|A:Shortcut Escape

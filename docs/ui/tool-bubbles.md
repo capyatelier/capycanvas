@@ -342,7 +342,7 @@ a host only presents it and captures native input.
   `palette_pill`, `RingArc::{point, fraction, icon_point, covers}` and the
   constants (`TOOL_BUBBLE`, `HISTORY_BUBBLE`, `HALO_BANDS`, `RING_ICON`,
   `RING_TRACK`, `RING_RIM`, `CHOOSER_ITEM`, `CHOOSER_TAG`, `BRUSH_PILL`,
-  `PALETTE_PILL`, `FADED_BUBBLE`, `STROKE_FADE`).
+  `PALETTE_PILL`, `FADED_BUBBLE`, `SECOND_FINGER_REACH`, `STROKE_FADE`).
   Every part uses the placement's center, including the always-visible Controls
   arcs when `halo` is absent. Native layout wrappers may exceed the viewport;
   constraining those wrappers must not recenter their contents. Hosts measure

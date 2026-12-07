@@ -139,6 +139,16 @@ impl<C: Component> MountedContacts<C> {
             self.recognizer.cancel();
         }
     }
+    fn join_reach(&self, ctx: &C::EventCtx<'_>, path: &mut OfferPath<C>, event: &PointerEvent) where C::Target: Clone + PartialEq {
+        let Some(first) = self.paths.first() else { return };
+        for ((hit, rect), _) in first {
+            let joins = C::additional_contact_reach(ctx, &hit.target, *rect).is_some_and(|reach| reach.contains(event.pos));
+            if joins && !path.iter().any(|((other, _), _)| other == hit) {
+                let offers = GestureOffers::offered::<C>(ctx, &hit.target, event, *rect).unwrap_or(GestureOffers::NONE);
+                path.push(((hit.clone(), *rect), offers));
+            }
+        }
+    }
     fn select(&mut self, intent: Intent) -> bool where C::Target: Clone + PartialEq {
         let Some(first) = self.paths.first() else { return false };
         let fingers = self.paths.len();
@@ -265,7 +275,8 @@ impl<C: Component> Components<C> {
                 self.gestures = Some(g);
                 return (Update::consumed(), CaptureTransition::Unchanged);
             }
-            let path = down_path.unwrap_or_else(|| MountedContacts::<C>::path_at(ctx, hits, scrolls, &event));
+            let mut path = down_path.unwrap_or_else(|| MountedContacts::<C>::path_at(ctx, hits, scrolls, &event));
+            if event.source.is_touch() { g.join_reach(ctx, &mut path, &event); }
             if g.directional.is_some() && matches!(g.recognizer.decided(), Some(Intent::Drag(_))) {
                 g.suppressed = true;
             }

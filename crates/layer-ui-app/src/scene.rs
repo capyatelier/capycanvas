@@ -79,6 +79,9 @@ impl Component for CapyComponent {
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
     }
+    fn additional_contact_reach(ctx: &CapyEventCtx<'_>, hit: &LocalHit, _rect: Rect) -> Option<Rect> {
+        bubbles::additional_contact_reach(ctx.layout(), *hit)
+    }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         ctx.layout().parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
     }

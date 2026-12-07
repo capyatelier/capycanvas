@@ -139,6 +139,13 @@ pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, so
     BubbleInteraction::gesture_offers(bubble_down(layout, hit)?.presented, source)
 }
 
+pub(crate) fn additional_contact_reach(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<ctk_scene::Rect> {
+    let down = bubble_down(layout, hit)?;
+    let half = down.presented.view.reach() + layer_ui::SECOND_FINGER_REACH;
+    let (x, y) = (down.face.x + down.face.width * 0.5, down.face.y + down.face.height * 0.5);
+    Some(ctk_scene::Rect::new(x - half, y - half, half * 2., half * 2.))
+}
+
 pub(crate) fn menu_opener(id: u32) -> accesskit::NodeId {
     BubbleA11y::new(a11y::WORKSPACE_CONTAINER_NODE_ID, id, BUBBLE_NODE_BASE).root
 }
@@ -1183,6 +1190,8 @@ mod tests {
     const VIEW: [f32; 2] = [1600., 1000.];
     const FACE: Spot = |c, _, _| c;
     const LEFT: Spot = |c, _, _| [c[0] - 12., c[1]];
+    const WITHIN_SECOND_FINGER_REACH: Spot = |c, v, _| [c[0] + v.reach() + layer_ui::SECOND_FINGER_REACH - 10., c[1]];
+    const BEYOND_SECOND_FINGER_REACH: Spot = |c, v, _| [c[0] + v.reach() + layer_ui::SECOND_FINGER_REACH + 10., c[1]];
     const RIGHT: Spot = |c, _, _| [c[0] + 12., c[1]];
     const PILL_NAME: Spot = |c, v, _| { let b = v.palette_bounds(); [c[0] + b.x + b.width * 0.5, c[1] + b.y + b.height * 0.5] };
     const PILL_PREVIOUS: Spot = |c, v, _| { let b = v.palette_bounds(); [c[0] + b.x + b.height * 0.5, c[1] + b.y + b.height * 0.5] };
@@ -1348,6 +1357,8 @@ mod tests {
         let grab = |_: &mut UiSession<StubRenderer>| BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
         let mut rows = face_rows(FACE, Outcome::Taps);
         rows.push((Device::Touch, Gesture::Pair(RING), FACE, Outcome::Moves));
+        rows.push((Device::Touch, Gesture::Pair(WITHIN_SECOND_FINGER_REACH), FACE, Outcome::Moves));
+        rows.push((Device::Touch, Gesture::Pair(BEYOND_SECOND_FINGER_REACH), FACE, Outcome::Nothing));
         for device in [Device::Mouse, Device::Touch, Device::Pen] {
             rows.extend([(device, Gesture::Drag, RING, Outcome::Adjusts), (device, Gesture::DoubleTap, RING, Outcome::Resets)]);
         }

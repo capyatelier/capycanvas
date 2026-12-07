@@ -424,6 +424,26 @@ impl LiveRig {
                 let out = self.press(ContactPhase::Up, [at[0] + delta[0], at[1] + delta[1]], finger);
                 self.apply(out);
             }
+            "pair" => {
+                let beside = vector();
+                let place = |finger: u64, step: u32| {
+                    let spread = px(step as u16 * 6);
+                    if finger == 5 { [at[0] - spread, at[1]] } else { [at[0] + beside[0] + spread, at[1] + beside[1]] }
+                };
+                self.now += 300_000_000;
+                let out = self.press(ContactPhase::Down, at, true);
+                self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+                self.now += 8_000_000;
+                let out = self.host.touch_event(6, ContactPhase::Down, place(6, 0), self.viewport, self.now);
+                self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+                for (phase, step) in (1..=6).map(|step| (ContactPhase::Move, step)).chain([(ContactPhase::Up, 6)]) {
+                    self.now += 8_000_000;
+                    for finger in [5, 6] {
+                        let out = self.host.touch_event(finger, phase, place(finger, step), self.viewport, self.now);
+                        self.apply_with(out, |rig| rig.settle_frames(1, 8_000_000));
+                    }
+                }
+            }
             "scroll" => {
                 self.now += 300_000_000;
                 match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {

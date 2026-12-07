@@ -30,6 +30,7 @@ const TAG_GAP: f32 = 4.;
 pub const PALETTE_PILL: [f32; 2] = [184., 30.];
 pub const STROKE_FADE: f32 = 48.;
 pub const FADED_BUBBLE: f32 = 0.2;
+pub const SECOND_FINGER_REACH: f32 = 90.;
 pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
 pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
 pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
